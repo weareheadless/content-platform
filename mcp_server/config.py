@@ -111,6 +111,10 @@ IMAGE_COMPRESS_RATIO = float(os.getenv("MCP_IMAGE_COMPRESS_RATIO", "0.9"))
 IMAGE_MAX_DIM = int(os.getenv("MCP_IMAGE_MAX_DIM", "1600"))
 # WebP quality (0-100).
 IMAGE_WEBP_QUALITY = int(os.getenv("MCP_IMAGE_WEBP_QUALITY", "80"))
+# Max images to download per development (gallery cap). Prevents the crawler
+# from pulling thousands of raw photos from large Drive folders. Documents
+# (PDFs) are never capped — only gallery images.
+MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "30"))
 
 # ── LLM (cheap text extraction) ────────────────────────────────────────────
 LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")

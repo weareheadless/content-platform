@@ -67,10 +67,19 @@ def process_development(dev: dict) -> dict:
     db.set_crawl_state(slug, "scanning", files_found=len(files))
 
     downloaded = 0
+    image_count = 0
     for f in files:
         file_id = f["id"]
         doc_type = f["doc_type"]
         mime = f.get("mimeType", "")
+
+        # Gallery cap: only download up to MAX_IMAGES_PER_DEV images per
+        # development. Documents (PDFs) are never capped — only gallery
+        # images. Prevents pulling thousands of raw photos from large folders.
+        if mime in drive.IMAGE_MIMES:
+            if image_count >= config.MAX_IMAGES_PER_DEV:
+                continue
+            image_count += 1
 
         # Skip already-processed files (md5 match) — but still propagate
         # classification improvements.
