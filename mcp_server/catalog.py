@@ -156,6 +156,80 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
     return results
 
 
+def compare_developments(names: list[str], currency: str = "USD") -> dict:
+    """Build a side-by-side comparison of multiple developments.
+
+    Resolves each name via resolve_development. For each resolved dev, builds
+    a comparison row with price (converted to the requested currency),
+    delivery, unit types, amenities, and document counts.
+
+    Names that don't resolve are collected separately in `not_found`.
+
+    Returns:
+        {
+          "rows": [
+            {
+              "name", "location", "property_type",
+              "price_range" (str, converted+formatted, or None),
+              "currency",
+              "delivery" (raw), "delivery_status",
+              "unit_types", "amenities" (list),
+              "doc_count" (int), "has_docs" (bool),
+            }, ...
+          ],
+          "not_found": [names that didn't resolve],
+        }
+    """
+    from . import currency as cur
+
+    rows = []
+    not_found = []
+    for name in names or []:
+        dev = resolve_development(name)
+        if dev is None:
+            not_found.append(name)
+            continue
+
+        slug = dev["slug"]
+        docs = db.get_documents(slug)
+        structured = _build_structured(slug, docs)
+
+        # Price converted to the requested currency (same logic as
+        # _search_by_criteria in server.py).
+        price_display = None
+        price_range = structured.get("price_range")
+        if price_range:
+            pmin, pmax = _parse_price_range(price_range)
+            src_cur = structured.get("currency") or "USD"
+            if pmin is not None:
+                pmin_c = cur.convert(pmin, src_cur, currency)
+                pmax_c = cur.convert(pmax, src_cur, currency)
+                if pmin_c is not None:
+                    if pmax_c and pmax_c != pmin_c:
+                        price_display = (
+                            f"{cur.format_price(pmin_c, currency)} - "
+                            f"{cur.format_price(pmax_c, currency)}"
+                        )
+                    else:
+                        price_display = f"from {cur.format_price(pmin_c, currency)}"
+
+        rows.append({
+            "name": dev.get("name"),
+            "location": dev.get("location"),
+            "property_type": dev.get("property_type"),
+            "price_range": price_display,
+            "currency": currency,
+            "delivery": dev.get("delivery"),
+            "delivery_status": dev.get("delivery_status"),
+            "unit_types": structured.get("unit_types"),
+            "amenities": structured.get("amenities") or [],
+            "doc_count": len(docs),
+            "has_docs": bool(docs),
+        })
+
+    return {"rows": rows, "not_found": not_found}
+
+
 def _matches_bedrooms(unit_types: str, bedrooms: int) -> bool:
     """Check if unit_types mentions the requested bedroom count."""
     if not unit_types:

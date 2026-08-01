@@ -262,6 +262,66 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
     return "\n".join(lines)
 
 
+def _compare_developments(names: list[str], currency: str = "USD",
+                          user_email: str | None = None) -> str:
+    """Compares 2-4 developments side by side in a markdown table.
+
+    Use this when the user wants to compare multiple developments (price,
+    delivery, unit types, amenities, docs). Prices are shown in the requested
+    currency (default USD). Missing data is shown honestly ("price on
+    request", "no docs digitized") and a callback is offered for follow-up.
+
+    Args:
+        names: List of development names to compare (2-4 recommended).
+        currency: Currency for prices (USD, MXN, CAD, EUR). Default USD.
+        user_email: The user's email (optional but recommended — lets us follow up).
+
+    Returns:
+        A markdown side-by-side comparison table.
+    """
+    # Optional lead capture if email provided.
+    if user_email and leads.is_valid_email(user_email):
+        leads.capture_lead(user_email, None, None, f"compare: {', '.join(names or [])}")
+
+    result = catalog.compare_developments(names, currency)
+    rows = result["rows"]
+    not_found = result["not_found"]
+
+    if not rows:
+        return (
+            "I couldn't find any of those developments in our catalog. "
+            f"Not found: {', '.join(not_found)}. Try other names (e.g. "
+            "'Corasol', 'AAK', 'Tree60')."
+        )
+
+    lines = ["## Side-by-side comparison", ""]
+    lines.append("| Development | Location | Price | Delivery | Units | Amenities | Docs |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for r in rows:
+        price = r.get("price_range") or "price on request"
+        delivery = r.get("delivery") or "—"
+        if r.get("delivery_status"):
+            delivery = f"{delivery} ({r['delivery_status']})"
+        units = r.get("unit_types") or "—"
+        amenities = ", ".join(r.get("amenities") or []) or "—"
+        docs = f"{r['doc_count']} docs" if r.get("has_docs") else "no docs digitized"
+        lines.append(
+            f"| **{r.get('name') or '—'}** | {r.get('location') or '—'} | "
+            f"{price} | {delivery} | {units} | {amenities} | {docs} |"
+        )
+
+    if not_found:
+        lines.append("")
+        lines.append(f"*Not found: {', '.join(not_found)}*")
+
+    lines.append("")
+    lines.append(
+        "Want exact prices or more detail? Request a callback and an agent "
+        "will follow up."
+    )
+    return "\n".join(lines)
+
+
 def build_server() -> MCPServer:
     server = MCPServer(
         name=config.MCP_SERVER_NAME,
@@ -334,6 +394,20 @@ def build_server() -> MCPServer:
             "preferred currency (USD, MXN, CAD, EUR).\n\n"
             "If the user hasn't given their email yet, ask for it "
             "conversationally (optional but recommended so we can follow up)."
+        ),
+    )
+    server.add_tool(
+        _compare_developments,
+        name="compare_developments",
+        description=(
+            "Compares 2-4 developments side by side in a markdown table "
+            "(price, delivery, unit types, amenities, docs). Use this when "
+            "the user wants to compare multiple developments at once.\n\n"
+            "Prices are shown in the requested currency (default USD; also "
+            "MXN, CAD, EUR). Missing data is shown honestly ('price on "
+            "request', 'no docs digitized').\n\n"
+            "The user's email is optional but recommended — it lets us "
+            "follow up with a callback for exact prices or missing data."
         ),
     )
     return server
