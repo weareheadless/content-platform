@@ -140,6 +140,10 @@ def init_db() -> None:
         conn.execute("ALTER TABLE leads ADD COLUMN callback_notes TEXT")
     if "preferred_contact" not in cols:
         conn.execute("ALTER TABLE leads ADD COLUMN preferred_contact TEXT")
+    # Phase 3: callback_wants — JSON-encoded list of structured intent options
+    # (see leads.WANTS_OPTIONS) so the broker's follow-up is actionable.
+    if "callback_wants" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN callback_wants TEXT")
 
     # Phase 2: delivery_date / delivery_status on developments (recomputed
     # each scan from the raw `delivery` string via normalize.parse_delivery).

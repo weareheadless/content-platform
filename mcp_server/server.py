@@ -124,7 +124,8 @@ def _search_developments(query: str) -> str:
 
 def _request_callback(user_email: str, development_name: str | None = None,
                       phone: str | None = None, notes: str | None = None,
-                      preferred_contact: str | None = None) -> str:
+                      preferred_contact: str | None = None,
+                      wants: list[str] | None = None) -> str:
     """Requests a callback from a Casamigo real estate agent for the user.
 
     Use this when the user wants to be contacted by an agent — e.g. to get
@@ -142,6 +143,10 @@ def _request_callback(user_email: str, development_name: str | None = None,
         notes: What the user wants to discuss (optional).
         preferred_contact: "phone" or "email" — how the user prefers to be
             contacted (optional).
+        wants: List of structured-intent options the user is interested in
+            (optional). Canonical values: "unit_prices", "hoa_estimate",
+            "site_visit", "financing", "floor_plans", "rental_projection".
+            Free-text synonyms are accepted and normalized.
 
     Returns:
         A confirmation message.
@@ -157,9 +162,11 @@ def _request_callback(user_email: str, development_name: str | None = None,
     if development_name:
         dev = catalog.resolve_development(development_name)
 
+    normalized_wants = leads.normalize_wants(wants)
+
     lead_id = leads.request_callback(
         email, dev["slug"] if dev else None, dev.get("name") if dev else development_name,
-        phone, notes, preferred_contact,
+        phone, notes, preferred_contact, normalized_wants,
     )
 
     if lead_id is None:
@@ -174,11 +181,13 @@ def _request_callback(user_email: str, development_name: str | None = None,
 
     dev_name = dev.get("name") if dev else development_name
     contact = preferred_contact or ("phone" if phone else "email")
+    wants_str = ", ".join(normalized_wants) if normalized_wants else ""
     return (
         f"✅ Callback requested! A Casamigo agent will contact {email} "
         f"{f'about {dev_name}' if development_name else ''}"
         f"{f' by {contact}' if contact else ''}"
         f"{f' at {phone}' if phone else ''}."
+        f"{f' Wants: {wants_str}' if wants_str else ''}"
         f"{f' Notes: {notes}' if notes else ''}"
     )
 
@@ -301,7 +310,17 @@ def build_server() -> MCPServer:
             "request development data).\n\n"
             "The phone number is OPTIONAL — ask for it conversationally "
             "(\"what's the best number to reach you?\") but never require it. "
-            "Respect the user's preferred_contact (phone or email)."
+            "Respect the user's preferred_contact (phone or email).\n\n"
+            "Capture the user's structured intent in the `wants` list so the "
+            "agent's follow-up is actionable. Offer these options and map the "
+            "user's words to them:\n"
+            "  - unit_prices (full price list / exact prices)\n"
+            "  - hoa_estimate (HOA / maintenance fees)\n"
+            "  - site_visit (visit / tour the property)\n"
+            "  - financing (payment plan / mortgage)\n"
+            "  - floor_plans (plans / blueprints / layouts)\n"
+            "  - rental_projection (Airbnb / rental income)\n"
+            "Include any that apply; free-text synonyms are accepted."
         ),
     )
     server.add_tool(

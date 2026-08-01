@@ -7,6 +7,7 @@ Every tool invocation with a user email is stored in the leads table
 MCP_LEAD_EMAIL_RECIPIENTS, with dedup so the same email+development isn't
 re-notified within MCP_LEAD_EMAIL_DEDUP_DAYS.
 """
+import json
 import logging
 import re
 import smtplib
@@ -18,6 +19,67 @@ from . import config, db
 log = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# Canonical structured-intent vocabulary for callback requests (ARCHITECTURE §8).
+# The broker's follow-up is actionable because the lead says exactly what they
+# want: the full price list, an HOA estimate, a site visit, financing, etc.
+WANTS_OPTIONS = [
+    "unit_prices",
+    "hoa_estimate",
+    "site_visit",
+    "financing",
+    "floor_plans",
+    "rental_projection",
+]
+
+# Free-text / synonym -> canonical option. Lowercased, whitespace-collapsed
+# input is matched against these keys (substring match on the raw text).
+_WANTS_SYNONYMS = {
+    "unit_prices": ["price list", "prices", "exact prices", "price", "pricing",
+                    "unit price", "unit prices", "cost", "quote", "precio",
+                    "lista de precios"],
+    "hoa_estimate": ["hoa", "maintenance", "hoa estimate", "maintenance fee",
+                     "maintenance fees", "cuota", "mantenimiento"],
+    "site_visit": ["visit", "tour", "site visit", "see it", "viewing", "show",
+                   "visita", "recorrido"],
+    "financing": ["payment plan", "mortgage", "financing", "finance", "loan",
+                  "payments", "plan de pagos", "hipoteca"],
+    "floor_plans": ["plans", "blueprints", "floor plan", "floor plans", "layout",
+                    "layouts", "planos"],
+    "rental_projection": ["airbnb", "rental income", "rental projection",
+                          "rental", "rent", "airbnb income", "rentabilidad",
+                          "alquiler"],
+}
+
+
+def normalize_wants(wants: list[str] | None) -> list[str]:
+    """Map free-text wants to the canonical WANTS_OPTIONS vocabulary.
+
+    - Accepts free-text wants and maps them to canonical options where possible.
+    - Drops unknown/unmapped values.
+    - Dedupes and preserves first-seen order.
+    - Returns [] if input is None/empty.
+    """
+    if not wants:
+        return []
+    seen = set()
+    result = []
+    for raw in wants:
+        if not raw:
+            continue
+        text = " ".join(str(raw).lower().split())
+        canonical = None
+        for option, synonyms in _WANTS_SYNONYMS.items():
+            if text == option:
+                canonical = option
+                break
+            if any(syn in text for syn in synonyms):
+                canonical = option
+                break
+        if canonical and canonical not in seen:
+            seen.add(canonical)
+            result.append(canonical)
+    return result
 
 
 def is_valid_email(email: str) -> bool:
@@ -42,12 +104,18 @@ def capture_lead(email: str, dev_slug: str | None, dev_name: str | None,
 
 def request_callback(email: str, dev_slug: str | None, dev_name: str | None,
                      phone: str | None = None, notes: str | None = None,
-                     preferred_contact: str | None = None) -> int:
+                     preferred_contact: str | None = None,
+                     wants: list[str] | None = None) -> int:
     """Record a callback request for an existing lead.
 
     Finds the most recent lead for this email (+dev if given) and marks it as
-    requesting a callback, storing the phone, notes, and preferred contact
-    method. Returns the lead id, or None if no matching lead exists.
+    requesting a callback, storing the phone, notes, preferred contact method,
+    and the structured intent (`wants`). Returns the lead id, or None if no
+    matching lead exists.
+
+    `wants` is a list of canonical structured-intent options (see
+    WANTS_OPTIONS) — e.g. ["unit_prices", "financing"]. It is normalized via
+    normalize_wants and stored JSON-encoded in the callback_wants column.
     """
     conn = db.get_conn()
     if dev_slug:
@@ -66,14 +134,16 @@ def request_callback(email: str, dev_slug: str | None, dev_name: str | None,
         return None
 
     lead_id = row["id"]
+    wants_json = json.dumps(normalize_wants(wants)) if wants is not None else None
     conn.execute(
         """UPDATE leads SET callback_requested = 1, callback_phone = ?,
-           callback_notes = ?, preferred_contact = ? WHERE id = ?""",
-        (phone, notes, preferred_contact, lead_id),
+           callback_notes = ?, preferred_contact = ?, callback_wants = ?
+           WHERE id = ?""",
+        (phone, notes, preferred_contact, wants_json, lead_id),
     )
     conn.commit()
     log.info(f"Callback requested for lead {lead_id} ({email}) phone={phone} "
-             f"preferred={preferred_contact}")
+             f"preferred={preferred_contact} wants={wants_json}")
     return lead_id
 
 
