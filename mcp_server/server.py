@@ -83,6 +83,15 @@ def _get_development_data(development_name: str, user_email: str) -> str:
 
     # 5. Build + format the payload.
     payload = catalog.build_payload(dev, lead_id=lead_id)
+
+    # No-data handling: if there are no documents (and no gallery/videos),
+    # return the basic row + an honest "not digitized yet" message + a
+    # callback offer — never a dead end.
+    stats = payload.get("stats") or {}
+    if stats.get("total_documents", 0) == 0 \
+            and not payload.get("gallery") and not payload.get("videos"):
+        return catalog.format_no_data_markdown(dev)
+
     return catalog.format_markdown(payload)
 
 
@@ -195,12 +204,19 @@ def _request_callback(user_email: str, development_name: str | None = None,
 def _search_by_criteria(location: str | None = None, max_price: float | None = None,
                         min_price: float | None = None, bedrooms: int | None = None,
                         amenities: list[str] | None = None,
-                        currency: str = "USD", user_email: str | None = None) -> str:
-    """Searches developments by criteria (location, price, bedrooms, amenities).
+                        currency: str = "USD",
+                        delivery_status: str | None = None,
+                        property_type: str | None = None,
+                        user_email: str | None = None) -> str:
+    """Searches developments by criteria (location, price, bedrooms, amenities,
+    delivery status, property type).
 
     Use this when the user wants to find developments matching specific
-    criteria (e.g. "2-bedroom under $200k in Tulum"). Prices are compared in
-    the user's preferred currency.
+    criteria (e.g. "2-bedroom under $200k in Tulum", "ready-to-move-in condos
+    in Playa del Carmen"). Searches the WHOLE catalog — basic filters
+    (location, property_type, delivery_status) work for every development,
+    while price/bedroom/amenity filters apply only where data is available.
+    Prices are compared in the user's preferred currency.
 
     Args:
         location: City/area (e.g. "Tulum", "Playa del Carmen").
@@ -209,6 +225,9 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
         bedrooms: Number of bedrooms.
         amenities: List of required amenities (e.g. ["pool", "gym"]).
         currency: Currency for price comparison (USD, MXN, CAD, EUR). Default USD.
+        delivery_status: Delivery status filter ("ready", "under_construction",
+            "pre_sale").
+        property_type: Property type filter (e.g. "Condos", "Villas").
         user_email: The user's email (optional but recommended — lets us follow up).
 
     Returns:
@@ -221,6 +240,7 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
     results = catalog.search_by_criteria(
         location=location, max_price=max_price, min_price=min_price,
         bedrooms=bedrooms, amenities=amenities, currency=currency,
+        delivery_status=delivery_status, property_type=property_type,
     )
 
     if not results:
@@ -228,7 +248,9 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
             f"No developments found matching your criteria"
             f"{f' in {location}' if location else ''}"
             f"{f' under {cur.format_price(max_price, currency)}' if max_price else ''}"
-            f"{f' with {bedrooms} bedrooms' if bedrooms else ''}."
+            f"{f' with {bedrooms} bedrooms' if bedrooms else ''}"
+            f"{f' ({delivery_status})' if delivery_status else ''}"
+            f"{f' ({property_type})' if property_type else ''}."
             f" Try broadening your search, or ask me for a callback and an agent "
             f"can help find the right property."
         )
@@ -250,11 +272,15 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
                         price_display = f"from {cur.format_price(pmin_c, currency)}"
 
         lines.append(f"- **{r['name']}** ({r.get('location') or '—'})")
+        if r.get("delivery_status"):
+            lines.append(f"  - Delivery: {r['delivery_status']}")
         lines.append(f"  - Price: {price_display}")
         if r.get("unit_types"):
             lines.append(f"  - Units: {r['unit_types']}")
         if r.get("amenities"):
             lines.append(f"  - Amenities: {', '.join(r['amenities'][:6])}")
+        if not r.get("has_docs"):
+            lines.append("  - ⚠️ no docs digitized yet")
         if r.get("confidence") is not None and r["confidence"] < 0.7:
             lines.append(f"  - ⚠️ data quality: {r['confidence']:.0%}")
 
@@ -388,10 +414,14 @@ def build_server() -> MCPServer:
         name="search_by_criteria",
         description=(
             "Searches developments by criteria (location, price, bedrooms, "
-            "amenities). Use this when the user wants to FIND a property "
-            "matching specific criteria (e.g. '2-bedroom under $200k in "
-            "Tulum'). Prices are compared and displayed in the user's "
-            "preferred currency (USD, MXN, CAD, EUR).\n\n"
+            "amenities, delivery status, property type). Use this when the "
+            "user wants to FIND a property matching specific criteria (e.g. "
+            "'2-bedroom under $200k in Tulum', 'ready-to-move-in condos in "
+            "Playa del Carmen'). Searches the WHOLE catalog: basic filters "
+            "(location, property_type, delivery_status) work for every "
+            "development, while price/bedroom/amenity filters apply where "
+            "data is available. Prices are compared and displayed in the "
+            "user's preferred currency (USD, MXN, CAD, EUR).\n\n"
             "If the user hasn't given their email yet, ask for it "
             "conversationally (optional but recommended so we can follow up)."
         ),

@@ -81,17 +81,29 @@ def _parse_price_range(price_range: str) -> tuple[float | None, float | None]:
 def search_by_criteria(location: str | None = None, max_price: float | None = None,
                        min_price: float | None = None, bedrooms: int | None = None,
                        amenities: list[str] | None = None,
-                       currency: str = "USD") -> list[dict]:
-    """Search developments by criteria across the catalog.
+                       currency: str = "USD",
+                       delivery_status: str | None = None,
+                       property_type: str | None = None) -> list[dict]:
+    """Search developments by criteria across the WHOLE catalog.
 
-    Filters on the structured extraction data (price_range, unit_types,
-    amenities). Prices are compared in the given currency (default USD).
+    Basic-field filters (location, property_type, delivery_status) are always
+    applied against the development row, so search works even for the ~98% of
+    developments without LLM extraction data.
 
-    Returns a list of matching developments with their key info.
+    Structured filters (bedrooms, amenities, price) are applied ONLY when the
+    development has structured data. A dev with no structured data simply
+    doesn't match a price/bedroom/amenity filter (it's excluded from those
+    filtered results, but still included when only basic filters are applied).
+
+    Prices are compared in the given currency (default USD).
+
+    Returns a list of matching developments with their key info, including
+    `delivery_status`, `property_type`, and `has_docs` (whether the dev has
+    any documents digitized).
     """
     from . import currency as cur
 
-    # Load all developments with extractions.
+    # Load all developments.
     conn = db.get_conn()
     devs = conn.execute("SELECT * FROM developments").fetchall()
     results = []
@@ -99,31 +111,47 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
     for dev_row in devs:
         dev = dict(dev_row)
         slug = dev["slug"]
-        structured = _build_structured(slug, db.get_documents(slug))
-        if not structured:
-            continue
+        docs = db.get_documents(slug)
+        structured = _build_structured(slug, docs)
 
-        # Location filter.
+        # ── Basic-field filters (always applied) ──
         if location:
             loc = (dev.get("location") or "").lower()
             if location.lower() not in loc:
                 continue
 
+        if property_type:
+            pt = (dev.get("property_type") or "").lower()
+            if property_type.lower() not in pt:
+                continue
+
+        if delivery_status:
+            ds = (dev.get("delivery_status") or "").lower()
+            if delivery_status.lower() != ds:
+                continue
+
+        # ── Structured filters (only when the dev has structured data) ──
         # Bedrooms filter (parse from unit_types like "1 Bedroom", "Studio, 1 & 2 Bed").
         if bedrooms is not None:
+            if not structured:
+                continue  # no structured data — can't match a bedroom filter
             ut = (structured.get("unit_types") or "").lower()
             if not _matches_bedrooms(ut, bedrooms):
                 continue
 
         # Amenities filter.
         if amenities:
+            if not structured:
+                continue  # no structured data — can't match an amenity filter
             dev_amenities = [a.lower() for a in (structured.get("amenities") or [])]
             if not all(any(need.lower() in a for a in dev_amenities) for need in amenities):
                 continue
 
         # Price filter (convert to target currency).
-        price_range = structured.get("price_range")
         if max_price is not None or min_price is not None:
+            if not structured:
+                continue  # no price data — can't filter reliably
+            price_range = structured.get("price_range")
             pmin, pmax = _parse_price_range(price_range)
             if pmin is None:
                 continue  # no price data — can't filter reliably
@@ -144,14 +172,17 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
             "location": dev.get("location"),
             "property_type": dev.get("property_type"),
             "delivery": dev.get("delivery"),
+            "delivery_status": dev.get("delivery_status"),
+            "zone": dev.get("zone"),
             "price_range": structured.get("price_range"),
             "currency": structured.get("currency"),
             "unit_types": structured.get("unit_types"),
             "amenities": structured.get("amenities"),
             "confidence": structured.get("confidence"),
+            "has_docs": bool(docs),
         })
 
-    # Sort by price (min) ascending.
+    # Sort by price (min) ascending; devs without a price sort last.
     results.sort(key=lambda r: _parse_price_range(r.get("price_range"))[0] or float("inf"))
     return results
 
@@ -563,4 +594,49 @@ def format_markdown(payload: dict) -> str:
 
     lines.append(f"\n---\n*{stats['total_documents']} documents indexed · "
                  f"{stats['total_images']} images · last verified {dev.get('last_verified') or 'n/a'}*")
+    return "\n".join(lines)
+
+
+def format_no_data_markdown(dev: dict) -> str:
+    """Render an honest 'no documents digitized' message for a development.
+
+    Used when a development has no documents (and no gallery/videos) — instead
+    of returning an empty payload, we show the basic row plus an honest note
+    and a callback offer (never a dead end).
+
+    Args:
+        dev: The development record (dict from the catalog DB).
+
+    Returns:
+        Markdown with the basic dev info, an honest "not digitized yet" line,
+        and a callback offer.
+    """
+    lines = []
+    lines.append(f"## {dev.get('name') or 'Development'}")
+    if dev.get("location"):
+        lines.append(f"**Location:** {dev['location']}")
+    if dev.get("property_type"):
+        lines.append(f"**Type:** {dev['property_type']}")
+    if dev.get("delivery"):
+        delivery = dev["delivery"]
+        if dev.get("delivery_status"):
+            delivery = f"{delivery} ({dev['delivery_status']})"
+        lines.append(f"**Delivery:** {delivery}")
+    elif dev.get("delivery_status"):
+        lines.append(f"**Delivery:** {dev['delivery_status']}")
+    if dev.get("zone"):
+        lines.append(f"**Zone:** {dev['zone']}")
+    if dev.get("marketer"):
+        lines.append(f"**Marketer:** {dev['marketer']}")
+    if dev.get("summary"):
+        lines.append(f"\n{dev['summary']}")
+
+    lines.append(
+        "\nWe don't have the official documents digitized for this development "
+        "yet."
+    )
+    lines.append(
+        "Leave your email and a Casamigo agent will get you the brochure and "
+        "price list."
+    )
     return "\n".join(lines)
