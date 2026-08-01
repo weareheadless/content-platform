@@ -110,9 +110,9 @@ mcp_server/server.py  (MCP server, stdio + streamable HTTP)
 |---|---|
 | `get_development_data(development_name, user_email)` | Metadata + signed PDF links for ONE dev. **Requires email** (gatekeeper). Instructs LLM to act as assistant + offer callback. |
 | `search_developments(query)` | Find devs by name/location (returns names only). |
-| `search_by_criteria(location, max_price, min_price, bedrooms, amenities, currency, user_email)` | **Cross-development filtered search** with currency conversion. Filters on basic fields too (location, property_type, delivery, zone) so it works across the whole catalog. |
-| `request_callback(user_email, development_name?, phone?, notes?, preferred_contact?)` | Arrange agent callback. Phone is OPTIONAL (privacy). Should capture **structured intent** (`wants = [unit_prices, hoa_estimate, site_visit, financing, floor_plans, rental_projection]`). |
-| `compare_developments(names, email)` *(planned)* | Side-by-side comparison table (price, delivery, unit types, amenities, docs). Shows holes → callback. |
+| `search_by_criteria(location, max_price, min_price, bedrooms, amenities, currency, delivery_status, property_type, user_email)` | **Cross-development filtered search** with currency conversion. Filters on basic fields too (location, property_type, delivery_status, zone) so it works across the whole catalog, not just extracted devs. |
+| `request_callback(user_email, development_name?, phone?, notes?, preferred_contact?, wants?)` | Arrange agent callback. Phone is OPTIONAL (privacy). Captures **structured intent** (`wants = [unit_prices, hoa_estimate, site_visit, financing, floor_plans, rental_projection]`). |
+| `compare_developments(names, currency, user_email)` | Side-by-side comparison table (price, delivery, unit types, amenities, docs). Shows holes ("price on request", "no docs digitized") → callback. |
 
 ---
 
@@ -249,11 +249,40 @@ PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/inspect_catalog.py lead
 
 # Incremental scanner (one cycle)
 /MCP/bin/launch_scanner.sh --once
+
+# Run the test suite
+/REAIupdate/reai-venv/bin/python -m unittest discover -s tests -v
 ```
 
 ---
 
-## 11. Dependencies
+## 12. Implementation status (2026-08-01)
+
+The architecture from `ARCHITECTURE.md` is implemented in phases (see
+`PHASES.md` for the full audit log). All phases committed to git.
+
+| Phase | Deliverable | Status |
+|---|---|---|
+| 0 | Git init, `.gitignore`, baseline | ✅ |
+| 1 | `normalize.py` — amenities, delivery, price, location | ✅ |
+| 2 | Incremental refresh scanner (md5, re-extract, delivery recompute, fresh_tag) | ✅ |
+| 3 | Structured callback intent (`wants[]`) | ✅ |
+| 4 | `compare_developments` tool | ✅ |
+| 5 | Search on basic fields + no-data handling | ✅ |
+| 6 | Final audit + docs | ✅ |
+
+**Test suite:** 58 tests, all passing (`tests/test_normalize.py`,
+`tests/test_scanner.py`, `tests/test_leads.py`, `tests/test_compare.py`,
+`tests/test_search.py`).
+
+**New/changed modules:** `mcp_server/normalize.py` (new), `mcp_server/db.py`
+(migrations: `delivery_date`, `delivery_status`, `fresh_tag`, `callback_wants`),
+`mcp_server/leads.py`, `mcp_server/catalog.py`, `mcp_server/server.py`,
+`scripts/scan_mcp_updates.py`.
+
+---
+
+## 13. Dependencies
 
 - Python 3.10 (uses `/REAIupdate/reai-venv`)
 - `mcp` SDK 2.0.0 (installed) — **NOTE: no `FastMCP` in v2; use `MCPServer`**

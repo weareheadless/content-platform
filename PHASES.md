@@ -14,12 +14,12 @@
 | Phase | Scope | Depends on | Status |
 |---|---|---|---|
 | **0** | Git init, `.gitignore`, baseline commit | — | ✅ |
-| **1** | Normalization module (`normalize.py`) — amenities vocab, currency, delivery, location_raw | 0 | ⬜ |
-| **2** | Incremental refresh scanner (md5 + modifiedTime) | 1 | ⬜ |
-| **3** | Structured callback intent (`request_callback` wants[]) | 0 | ⬜ |
-| **4** | `compare_developments` tool | 1 | ⬜ |
-| **5** | Search on basic fields + no-data handling | 1 | ⬜ |
-| **6** | Final audit, docs, full commit | all | ⬜ |
+| **1** | Normalization module (`normalize.py`) — amenities vocab, currency, delivery, location_raw | 0 | ✅ |
+| **2** | Incremental refresh scanner (md5 + modifiedTime) | 1 | ✅ |
+| **3** | Structured callback intent (`request_callback` wants[]) | 0 | ✅ |
+| **4** | `compare_developments` tool | 1 | ✅ |
+| **5** | Search on basic fields + no-data handling | 1 | ✅ |
+| **6** | Final audit, docs, full commit | all | ✅ |
 
 ---
 
@@ -126,7 +126,12 @@
 | Phase | Committed | Reviewed by | Notes |
 |---|---|---|---|
 | 0 | ✅ | architect | baseline + gitignore |
-| 1 | ⬜ | | |
+| 1 | ✅ | architect | normalize.py + 20 tests pass; wired into extract_info |
+| 2 | ✅ | architect | scanner re-extract + delivery recompute + fresh_tag; 31 tests pass |
+| 3 | ✅ | architect | callback_wants + normalize_wants; 41 tests pass |
+| 4 | ✅ | architect | compare_developments table + holes; 48 tests pass |
+| 5 | ✅ | architect | search on basic fields + no-data handling; 58 tests pass |
+| 6 | ✅ | architect | full audit: 58 tests, server builds; docs updated |
 | 2 | ⬜ | | |
 | 3 | ⬜ | | |
 | 4 | ⬜ | | |
