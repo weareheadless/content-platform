@@ -1,0 +1,198 @@
+# Casamigo MCP — Architecture
+
+> **Status:** Design (locked 2026-08-01)
+> **Companion to:** `PROJECT_STATUS.md` (current state) · `NORMALIZATION.md` (field specs)
+> **Guiding principle:** A **self-contained, self-refreshing, coverage-first** catalog.
+> Trade granularity for coverage. Use every data gap as a qualified callback.
+
+---
+
+## 1. Design philosophy
+
+The MCP is a **thin, standalone layer** that answers "what developments exist in
+the Riviera Maya, and what do their official brochures say?" for an LLM — without
+depending on the heavy `/REAIupdate` pipeline.
+
+Three non-negotiable principles:
+
+1. **Self-contained.** The MCP gathers, classifies, extracts, and refreshes its own
+   data. It never *requires* Qdrant, Webflow, or the heavy pipeline to function.
+   `/REAIupdate` is only a **read-only seed source** (BaseTotal snapshot,
+   `dev_data/*.json`, `exchange_rates.json`).
+2. **Coverage over depth.** We want info on **all** developments, even if less
+   accurate. Granularity (unit-level prices, geocoding, HOA) is *not* the MCP's job —
+   that's the heavy pipeline's. The MCP's job is breadth + freshness.
+3. **Gap = conversion.** Every missing or imprecise data point is an opportunity to
+   propose a **callback** from a broker. The lack of granularity is a *feature*, not a
+   bug.
+
+> **Qdrant is optional, never a dependency.** If enriched data exists for a
+> development, it may be surfaced — but the MCP must work identically without it.
+> Enrichment is a *separate, optional* product, not a coupling.
+
+---
+
+## 2. Two-tier data model
+
+| Tier | Source | Depth | Freshness | Role |
+|---|---|---|---|---|
+| **Basic** | Drive folders + brochure/price-list extraction | General info, price range, amenities, unit types, delivery, location | Incremental (md5 + modifiedTime) | Default. Powers search/compare for all devs. |
+| **Enriched** (optional) | Heavy `/REAIupdate` pipeline (Qdrant) | Unit-level prices, geocoding, HOA estimates, rental projection | Heavy, slow, costly | Surfaced *if present*; never required. |
+
+The MCP tracks a per-development **`data_tier`** (`basic` / `enriched`) and a
+**freshness date**, so the LLM can be honest about what it's looking at and when it
+was last updated.
+
+---
+
+## 3. Data flow
+
+```
+[Drive folders] ──scanner──▶ [classify by filename] ──▶ [download + compress]
+      │  (incremental: md5 + modifiedTime — only new/changed files)
+      ▼
+[extract: price(orig currency), amenities(canonical), unit_types,
+          delivery, location_raw, description]  ──▶ SQLite catalog
+      │
+      ▼
+[MCP tools: search (basic + extracted fields),
+            get_development_data, compare_developments, request_callback]
+      │
+      ▼
+[LLM: owns general knowledge (zones, beach vs centro);
+      converts currency at query time; surfaces freshness]
+```
+
+---
+
+## 4. Incremental refresh (the "easy to update" promise)
+
+Adapted from `/REAIupdate/pipeline/news_processor.py`. The MCP scanner is a
+**self-contained daemon** that keeps data fresh without the heavy pipeline.
+
+**Contract:**
+- Track per-file state: **`md5_hash` + `modifiedTime`** (already in `documents`).
+- Only reprocess files that are **new or whose md5 changed**.
+- Re-run extraction when a `price_list` / `brochure` changes →
+  **price range updates automatically** (e.g. cheap units sell out).
+- Recompute **`delivery_status`** against "today" on each scan.
+- Scan images for **new construction pictures / showroom** and tag them as fresh.
+
+**What triggers re-extraction:**
+- New file in a Drive folder.
+- Existing file with a changed `md5` (content changed).
+- Delivery date drift (recomputed, not re-extracted).
+
+**What does NOT trigger it:** unchanged files, the heavy pipeline, manual intervention.
+
+---
+
+## 5. Normalization (central spec)
+
+All field normalization lives in **one documented module** — see `NORMALIZATION.md`.
+High-level rules:
+
+- **Amenities:** map free-text (EN/ES) → a small **canonical vocabulary**
+  (`pool, gym, spa, rooftop, beach club, parking, security, elevator, jacuzzi,
+  yoga, restaurant`). Comparison/filtering only works on canonical values.
+- **Currency:** **store the price in its ORIGINAL currency + amount. Convert at
+  query time** using the current rate. Never store a static converted price.
+- **Delivery:** parse messy values (`may-2026`, `Inmediata`, `dic-2025`) → ISO date
+  + derived `delivery_status` (`ready` / `under_construction` / `pre_sale`).
+- **Location:** capture the **`location_raw` string as written in the brochure**
+  ("Tulum, Region 10", "Playa del Carmen, Centro"). The LLM interprets it with its
+  own knowledge — no geocoding, no knowledge base.
+
+---
+
+## 6. Currency policy (locked)
+
+- **MXN is the default currency** for stored prices.
+- **USD becomes the default only when no MXN price list is available.**
+- Prices are stored in their **original currency + amount**.
+- Conversion to the user's preferred currency happens **at query/compare time**
+  using the **current** `exchange_rates.json`.
+- `exchange_rates.json` must be **refreshed regularly** (small, cheap fetch) so
+  conversions are never stale.
+- Display both when useful: `2,000,000 MXN (~$105k USD)`.
+
+---
+
+## 7. Tool surface
+
+| Tool | Purpose | Notes |
+|---|---|---|
+| `search_developments(query)` | Find devs by name/location | Returns names only. |
+| `search_by_criteria(...)` | Filter by location, price, bedrooms, amenities, delivery | **Filters on basic fields too** (location, property_type, delivery, zone) so it works across the whole catalog, not just extracted devs. |
+| `get_development_data(name, email)` | Metadata + signed PDF links | Email gatekeeper. Surfaces freshness + data_tier. |
+| `compare_developments(names, email)` | Side-by-side table | Renders price, delivery, unit types, amenities, docs. Shows holes ("price on request") → callback. |
+| `request_callback(email, ...)` | Arrange broker callback | **Structured intent** (see §8). |
+
+---
+
+## 8. Structured callback intent
+
+The "gap → callback" loop is the business model. Make the gap explicit so the
+broker's follow-up is actionable.
+
+`request_callback` captures **structured intent**:
+`wants = [unit_prices, hoa_estimate, site_visit, financing, floor_plans,
+rental_projection, ...]`
+
+This turns a vague note into a **qualified lead** ("they want the full price list
+for AAK").
+
+---
+
+## 9. Honesty contract
+
+The LLM must never overstate what it knows:
+
+- **Freshness:** surface the document's `modified_time` — *"price from brochure,
+  updated 2026-07-20"*.
+- **data_tier:** *"from official brochure"* vs *"from our enriched database"*.
+- **Confidence:** keep the existing `confidence` (0-1) banner; below 0.7 → partial
+  quality warning.
+- **No-data handling:** for devs with no docs, return the **basic row** (name,
+  region, marketer, delivery, property type) + honest "not digitized yet" + callback
+  offer — never a dead end.
+
+---
+
+## 10. What the MCP deliberately does NOT do
+
+- **Unit-level price extraction** — heavy, costly, unreliable for non-standard docs.
+  That's Qdrant's job.
+- **Geocoding** — needs human-in-the-loop; defer to Qdrant. Brochure `location_raw`
+  + LLM knowledge covers it.
+- **HOA extraction** — presales rarely state it. Expose the **estimate method** from
+  `/REAIupdate` as a *broker-side* tool, delivered via callback.
+- **Rental projection** — route to callback, don't build extraction.
+- **A general real-estate knowledge base** — the LLM already knows La Veleta, beach
+  vs centro, etc. We only provide brochure-specific data.
+
+---
+
+## 11. Dependencies (kept minimal)
+
+- Python 3.10 (`/REAIupdate/reai-venv`)
+- `mcp` SDK 2.0.0 (`MCPServer`, no `FastMCP`)
+- `google-api-python-client`, `PyMuPDF`, `Pillow`, `openai`, `requests`, `python-dotenv`
+- System: `ghostscript`, `poppler-utils`
+- nginx `secure_link` (signed, expiring links)
+- **Read-only seeds:** BaseTotal snapshot, `dev_data/*.json`, `exchange_rates.json`
+- **Refreshed:** `exchange_rates.json` (currency), Drive file states (incremental scan)
+
+---
+
+## 12. Open questions / next steps
+
+1. **Enrichment seam** — if we ever surface Qdrant data, define the sync mechanism
+   (periodic copy into SQLite vs live query). Currently **deferred** — MCP is
+   standalone by default.
+2. **`compare_developments`** — build after normalization (§5) is in place so the
+   table is reliable.
+3. **Lead email enablement** — `MCP_LEAD_EMAIL_ENABLED` is off; the loop is silent
+   today. Enable when ready.
+4. **Full crawl + extraction** — the data layer is intentionally empty until the
+   architecture is locked; this doc is that lock.

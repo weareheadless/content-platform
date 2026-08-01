@@ -1,0 +1,492 @@
+# -*- coding: utf-8 -*-
+"""
+MCP Catalog — resolver.
+
+Builds the payload for the MCP server's get_development_data tool:
+  - development metadata (from the catalog DB)
+  - classified documents with signed public links
+  - unclassified ("other") documents surfaced as a lead opportunity
+  - basic info extracted from brochure text (cheap LLM, optional)
+"""
+import logging
+import re
+from pathlib import Path
+
+from . import config, db, links
+from . import extract_info
+
+log = logging.getLogger(__name__)
+
+# Doc types that are "documents" (PDFs) vs "images".
+DOC_TYPES = set(config.DOC_TYPES) - {"other"}
+IMAGE_TYPES = {"image"}
+
+# Human-readable labels for the markdown payload.
+DOC_TYPE_LABELS = {
+    "brochure": "Brochure",
+    "price_list": "Price List",
+    "availability_map": "Availability Map",
+    "financing_plan": "Financing Plan",
+    "developer_profile": "Developer Profile",
+    "technical_specs": "Technical Specs",
+    "finishes_list": "Finishes List",
+    "master_plan": "Master Plan",
+    "video_tour": "Video Tour",
+    "promo": "Promo",
+    "other": "Other Documents",
+}
+
+
+def resolve_development(query: str) -> dict | None:
+    """Resolve a user query to a development record.
+
+    Tries: exact name -> slug -> substring match (case-insensitive).
+    """
+    q = (query or "").strip()
+    if not q:
+        return None
+
+    # Exact name / slug.
+    dev = db.get_development_by_name(q)
+    if dev:
+        return dev
+
+    # Substring match (fuzzy).
+    conn = db.get_conn()
+    rows = conn.execute(
+        "SELECT * FROM developments WHERE lower(name) LIKE ? OR slug LIKE ? LIMIT 5",
+        (f"%{q.lower()}%", f"%{db.slugify(q)}%"),
+    ).fetchall()
+    if rows:
+        return dict(rows[0])
+    return None
+
+
+def _parse_price_range(price_range: str) -> tuple[float | None, float | None]:
+    """Extract (min, max) numeric prices from a price_range string.
+
+    Handles 'from 429,000 USD', '2,000,000 - 2,500,000 MXN', '450,000 - 1,200,000'.
+    Returns (min, max) or (None, None) if no numbers found.
+    """
+    if not price_range:
+        return None, None
+    nums = [float(x.replace(",", "")) for x in re.findall(r"[\d,]+\.?\d*", price_range)]
+    if not nums:
+        return None, None
+    if len(nums) == 1:
+        return nums[0], nums[0]
+    return min(nums), max(nums)
+
+
+def search_by_criteria(location: str | None = None, max_price: float | None = None,
+                       min_price: float | None = None, bedrooms: int | None = None,
+                       amenities: list[str] | None = None,
+                       currency: str = "USD") -> list[dict]:
+    """Search developments by criteria across the catalog.
+
+    Filters on the structured extraction data (price_range, unit_types,
+    amenities). Prices are compared in the given currency (default USD).
+
+    Returns a list of matching developments with their key info.
+    """
+    from . import currency as cur
+
+    # Load all developments with extractions.
+    conn = db.get_conn()
+    devs = conn.execute("SELECT * FROM developments").fetchall()
+    results = []
+
+    for dev_row in devs:
+        dev = dict(dev_row)
+        slug = dev["slug"]
+        structured = _build_structured(slug, db.get_documents(slug))
+        if not structured:
+            continue
+
+        # Location filter.
+        if location:
+            loc = (dev.get("location") or "").lower()
+            if location.lower() not in loc:
+                continue
+
+        # Bedrooms filter (parse from unit_types like "1 Bedroom", "Studio, 1 & 2 Bed").
+        if bedrooms is not None:
+            ut = (structured.get("unit_types") or "").lower()
+            if not _matches_bedrooms(ut, bedrooms):
+                continue
+
+        # Amenities filter.
+        if amenities:
+            dev_amenities = [a.lower() for a in (structured.get("amenities") or [])]
+            if not all(any(need.lower() in a for a in dev_amenities) for need in amenities):
+                continue
+
+        # Price filter (convert to target currency).
+        price_range = structured.get("price_range")
+        if max_price is not None or min_price is not None:
+            pmin, pmax = _parse_price_range(price_range)
+            if pmin is None:
+                continue  # no price data — can't filter reliably
+            src_cur = structured.get("currency") or "USD"
+            # Convert min/max to target currency.
+            pmin_c = cur.convert(pmin, src_cur, currency)
+            pmax_c = cur.convert(pmax, src_cur, currency)
+            if pmin_c is None:
+                continue
+            if max_price is not None and pmin_c > max_price:
+                continue
+            if min_price is not None and pmax_c < min_price:
+                continue
+
+        results.append({
+            "slug": slug,
+            "name": dev.get("name"),
+            "location": dev.get("location"),
+            "property_type": dev.get("property_type"),
+            "delivery": dev.get("delivery"),
+            "price_range": structured.get("price_range"),
+            "currency": structured.get("currency"),
+            "unit_types": structured.get("unit_types"),
+            "amenities": structured.get("amenities"),
+            "confidence": structured.get("confidence"),
+        })
+
+    # Sort by price (min) ascending.
+    results.sort(key=lambda r: _parse_price_range(r.get("price_range"))[0] or float("inf"))
+    return results
+
+
+def _matches_bedrooms(unit_types: str, bedrooms: int) -> bool:
+    """Check if unit_types mentions the requested bedroom count."""
+    if not unit_types:
+        return False
+    # "1 Bedroom", "2 Bedrooms", "Studio, 1 & 2 Bed", "4-Bed Villas"
+    patterns = [
+        rf"\b{bedrooms}\s*(?:bed|bedroom|bedrooms|recamara|recamaras)\b",
+        rf"\b{bedrooms}\s*-\s*bed\b",
+    ]
+    for p in patterns:
+        if re.search(p, unit_types):
+            return True
+    # Also handle ranges like "1-3" containing the number.
+    if re.search(rf"\b{bedrooms}\b", unit_types):
+        return True
+    return False
+
+
+def _doc_label(doc: dict) -> str:
+    return DOC_TYPE_LABELS.get(doc.get("doc_type"), doc.get("doc_type", "Document"))
+
+
+def build_payload(dev: dict, lead_id: int | None = None) -> dict:
+    """Assemble the full payload for a development."""
+    slug = dev["slug"]
+    docs = db.get_documents(slug)
+
+    # Split documents vs images vs videos.
+    documents = [d for d in docs if d.get("local_path", "").lower().endswith(".pdf")]
+    images = [d for d in docs if not d.get("local_path", "").lower().endswith(".pdf")
+              and not d.get("local_path", "").lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
+    videos = [d for d in docs if d.get("local_path", "").lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
+
+    # Group documents by type.
+    by_type: dict[str, list[dict]] = {}
+    for d in documents:
+        by_type.setdefault(d.get("doc_type", "other"), []).append(d)
+
+    # Primary docs: the ones users care about most.
+    primary_types = ["brochure", "price_list", "availability_map", "financing_plan", "promo"]
+    primary_docs = []
+    for t in primary_types:
+        for d in by_type.get(t, []):
+            primary_docs.append({
+                "type": t,
+                "label": _doc_label(d),
+                "name": d.get("drive_name"),
+                "url": links.make_document_url(d["local_path"], lead_id),
+                "size_bytes": d.get("size_bytes"),
+                "modified": d.get("modified_time"),
+            })
+
+    # Other docs (unclassified) — lead opportunity.
+    other_docs = []
+    for d in by_type.get("other", []):
+        other_docs.append({
+            "type": "other",
+            "label": "Other Document",
+            "name": d.get("drive_name"),
+            "url": links.make_document_url(d["local_path"], lead_id),
+            "size_bytes": d.get("size_bytes"),
+            "modified": d.get("modified_time"),
+        })
+
+    # Secondary docs (specs, finishes, master plan, developer profile).
+    secondary_types = ["developer_profile", "technical_specs", "finishes_list", "master_plan", "video_tour"]
+    secondary_docs = []
+    for t in secondary_types:
+        for d in by_type.get(t, []):
+            secondary_docs.append({
+                "type": t,
+                "label": _doc_label(d),
+                "name": d.get("drive_name"),
+                "url": links.make_document_url(d["local_path"], lead_id),
+                "size_bytes": d.get("size_bytes"),
+                "modified": d.get("modified_time"),
+            })
+
+    # Image gallery (best few).
+    gallery = []
+    for d in images[:8]:
+        gallery.append({
+            "name": d.get("drive_name"),
+            "url": links.make_document_url(d["local_path"], lead_id),
+        })
+
+    # Videos (presentation/tour videos only — classified as video_tour).
+    video_list = []
+    for d in videos:
+        if d.get("doc_type") == "video_tour":
+            video_list.append({
+                "name": d.get("drive_name"),
+                "url": links.make_document_url(d["local_path"], lead_id),
+                "size_bytes": d.get("size_bytes"),
+            })
+
+    # Basic info from extracted text (if present).
+    basic_info = _extract_basic_info(documents)
+
+    # Structured extraction results (clean JSON from the cheap LLM).
+    structured = _build_structured(slug, documents)
+
+    return {
+        "development": {
+            "name": dev.get("name"),
+            "location": dev.get("location"),
+            "property_type": dev.get("property_type"),
+            "delivery": dev.get("delivery"),
+            "zone": dev.get("zone"),
+            "marketer": dev.get("marketer"),
+            "status": dev.get("status"),
+            "last_verified": dev.get("last_verified"),
+            "summary": dev.get("summary"),
+            "price_range": dev.get("price_range"),
+            "unit_configs": dev.get("unit_configs"),
+        },
+        "documents": {
+            "primary": primary_docs,
+            "secondary": secondary_docs,
+            "other": other_docs,
+        },
+        "gallery": gallery,
+        "videos": video_list,
+        "basic_info": basic_info,
+        "structured": structured,
+        "stats": {
+            "total_documents": len(documents),
+            "total_images": len(images),
+            "unclassified": len(other_docs),
+        },
+    }
+
+
+def _build_structured(slug: str, documents: list[dict]) -> dict:
+    """Merge lightweight extraction results into a clean per-development view.
+
+    Returns:
+      {
+        "price_range": str | None,     # e.g. "2,000,000 - 2,500,000 MXN"
+        "currency": str | None,
+        "unit_types": str | None,      # e.g. "1 Bedroom"
+        "description": str | None,     # document summary
+        "confidence": float | None,    # 0-1 data quality signal
+        "sources": [str],              # which docs contributed
+      }
+    """
+    extractions = extract_info.get_extractions_for_dev(slug)
+    if not extractions:
+        return {}
+
+    # Prefer price_list for price_range/currency, brochure for unit_types/description.
+    # Pick the price_list extraction that actually has a price_range (a dev may
+    # have several price_list docs — availability maps without prices, plus the
+    # real price table).
+    price_lists = [e["data"] for e in extractions if e["doc_type"] == "price_list"]
+    price_list = next((p for p in price_lists if p.get("price_range")), None) \
+        or (price_lists[0] if price_lists else None)
+    brochure = next((e["data"] for e in extractions if e["doc_type"] == "brochure"), None)
+
+    price_range = None
+    currency = None
+    if price_list and price_list.get("price_range"):
+        price_range = price_list["price_range"]
+        currency = price_list.get("currency")
+    elif brochure and brochure.get("price_range"):
+        price_range = brochure["price_range"]
+        currency = brochure.get("currency")
+
+    unit_types = None
+    if brochure and brochure.get("unit_types"):
+        unit_types = brochure["unit_types"]
+    elif price_list and price_list.get("unit_types"):
+        unit_types = price_list["unit_types"]
+
+    # Amenities (from brochure, fall back to price_list).
+    amenities = []
+    if brochure and brochure.get("amenities"):
+        amenities = brochure["amenities"]
+    elif price_list and price_list.get("amenities"):
+        amenities = price_list["amenities"]
+
+    description = None
+    if brochure and brochure.get("description"):
+        description = brochure["description"]
+    elif price_list and price_list.get("description"):
+        description = price_list["description"]
+
+    # Confidence: worst of the contributing docs (honest signal).
+    confidences = [e["data"].get("confidence") for e in extractions
+                   if e["data"].get("confidence") is not None]
+    confidence = min(confidences) if confidences else None
+
+    return {
+        "price_range": price_range,
+        "currency": currency,
+        "unit_types": unit_types,
+        "amenities": amenities,
+        "description": description,
+        "confidence": confidence,
+        "sources": [e["doc_type"] for e in extractions],
+    }
+
+
+def _extract_basic_info(documents: list[dict]) -> dict:
+    """Pull basic info from the brochure text (cheap, no LLM).
+
+    Returns dict with keys: bedrooms, price_hint, amenities, notes.
+    """
+    # Find the brochure with the most text.
+    best = None
+    for d in documents:
+        if d.get("doc_type") == "brochure" and d.get("text_path"):
+            text_path = Path(d["text_path"])
+            if text_path.exists():
+                text = text_path.read_text(encoding="utf-8", errors="ignore")
+                if best is None or len(text) > best[1]:
+                    best = (text, len(text))
+    if not best:
+        return {}
+
+    text = best[0]
+    info = {}
+
+    # Bedrooms: "1, 2 & 3 Bedrooms" / "1 a 3 recámaras".
+    m = re.search(r"(\d[\d,\s&/-]*)\s*(?:bedrooms?|recamaras?|recámaras?|dormitorios?)", text, re.IGNORECASE)
+    if m:
+        info["bedrooms"] = m.group(1).strip()
+
+    # Price hint: "$450,000" / "USD 450,000" / "desde $450,000".
+    m = re.search(r"(?:from|desde|starting at|usd|mxn)?\s*\$?\s?([\d,]{5,})\s*(?:usd|mxn|dlls)?", text, re.IGNORECASE)
+    if m:
+        info["price_hint"] = m.group(1).strip()
+
+    # Amenities: common keywords.
+    amenity_kws = ["pool", "alberca", "gym", "gimnasio", "rooftop", "spa", "beach club",
+                   "parking", "estacionamiento", "lobby", "security", "seguridad",
+                   "elevator", "elevador", "jacuzzi", "yoga", "restaurant", "restaurante"]
+    found = [kw for kw in amenity_kws if kw in text.lower()]
+    if found:
+        info["amenities"] = found
+
+    # Notes: first meaningful sentence.
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    for s in sentences:
+        s = s.strip()
+        if 20 < len(s) < 200 and not s.lower().startswith(("www", "http", "©", "copyright")):
+            info["notes"] = s
+            break
+
+    return info
+
+
+def format_markdown(payload: dict) -> str:
+    """Render the payload as clean Markdown for the LLM to display."""
+    dev = payload["development"]
+    docs = payload["documents"]
+    stats = payload["stats"]
+    structured = payload.get("structured") or {}
+
+    lines = []
+    lines.append(f"## {dev.get('name') or 'Development'}")
+    if dev.get("location"):
+        lines.append(f"**Location:** {dev['location']}")
+    if dev.get("property_type"):
+        lines.append(f"**Type:** {dev['property_type']}")
+    if dev.get("delivery"):
+        lines.append(f"**Delivery:** {dev['delivery']}")
+    if dev.get("zone"):
+        lines.append(f"**Zone:** {dev['zone']}")
+    if dev.get("marketer"):
+        lines.append(f"**Marketer:** {dev['marketer']}")
+    if dev.get("status"):
+        lines.append(f"**Status:** {dev['status']}")
+    if dev.get("last_verified"):
+        lines.append(f"**Last Verified:** {dev['last_verified']}")
+    if dev.get("summary"):
+        lines.append(f"\n{dev['summary']}")
+
+    # ── Structured data (lightweight summary) ──
+    structured = payload.get("structured") or {}
+    if structured.get("price_range") or structured.get("unit_types") or structured.get("description"):
+        lines.append("\n### Overview")
+        if structured.get("price_range"):
+            cur = structured.get("currency")
+            lines.append(f"- **Price range:** {structured['price_range']}"
+                         f"{f' ({cur})' if cur and cur != 'unknown' else ''}")
+        if structured.get("unit_types"):
+            lines.append(f"- **Unit types:** {structured['unit_types']}")
+        if structured.get("amenities"):
+            lines.append(f"- **Amenities:** {', '.join(structured['amenities'])}")
+        if structured.get("description"):
+            lines.append(f"- {structured['description']}")
+
+        # Honest quality signal.
+        conf = structured.get("confidence")
+        if conf is not None and conf < 0.7:
+            lines.append(
+                f"\n> ⚠️ *Data quality: partial (confidence {conf:.0%}). "
+                f"The official PDFs below are the source of truth for exact "
+                f"prices and availability.*"
+            )
+
+    # ── Documents ──
+    if docs["primary"]:
+        lines.append("\n### Official Documents")
+        for d in docs["primary"]:
+            lines.append(f"- **{d['label']}:** [{d['name'] or 'Download PDF'}]({d['url']})")
+
+    if docs["secondary"]:
+        lines.append("\n### Additional Documents")
+        for d in docs["secondary"]:
+            lines.append(f"- **{d['label']}:** [{d['name'] or 'Download PDF'}]({d['url']})")
+
+    if docs["other"]:
+        lines.append("\n### More Documents Available")
+        lines.append(
+            f"We also have **{len(docs['other'])} more documents** for {dev.get('name')} "
+            f"(e.g. {docs['other'][0]['name']}). Leave your email and a Casamigo agent "
+            f"will send them to you."
+        )
+
+    if payload.get("gallery"):
+        lines.append("\n### Gallery")
+        for g in payload["gallery"][:4]:
+            lines.append(f"![{g['name']}]({g['url']})")
+
+    if payload.get("videos"):
+        lines.append("\n### Video Tour")
+        for v in payload["videos"]:
+            lines.append(f"- **{v['name']}:** [Watch video]({v['url']})")
+
+    lines.append(f"\n---\n*{stats['total_documents']} documents indexed · "
+                 f"{stats['total_images']} images · last verified {dev.get('last_verified') or 'n/a'}*")
+    return "\n".join(lines)

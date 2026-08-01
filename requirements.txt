@@ -1,0 +1,29 @@
+# Casamigo MCP Catalog — dependencies
+# Install: /REAIupdate/reai-venv/bin/pip install -r requirements.txt
+# (reuses the REAIupdate venv; the MCP system is otherwise self-contained)
+
+# MCP SDK (official)
+mcp>=1.9,<3
+
+# Google Drive API
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib
+
+# PDF text extraction
+PyMuPDF
+
+# PDF compression (Ghostscript binary required: apt install ghostscript)
+# poppler-utils required for OCR page rendering (pdftoppm)
+
+# LLM (OpenRouter — shared key with REAIupdate)
+openai
+
+# HTTP
+requests
+
+# Config
+python-dotenv
+
+# Image handling (for gallery thumbnails)
+Pillow

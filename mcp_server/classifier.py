@@ -1,0 +1,188 @@
+# -*- coding: utf-8 -*-
+"""
+MCP Catalog — document classification.
+
+Classifies Drive files into the dev_data/*.json doc-type taxonomy using
+filename + folder-path keywords (EN/ES). Files that don't match any type
+fall into "other" — those are surfaced to the user as a lead opportunity
+("we have more documents, leave your email and an agent will send them").
+
+The classifier is intentionally conservative: a file is only assigned a
+specific type on a strong keyword match. Everything else is "other".
+"""
+import re
+
+# ── Keyword tables (EN + ES) ───────────────────────────────────────────────
+
+BROCHURE_KEYWORDS = [
+    "brochure", "folleto", "presentacion", "presentation", "catalogo", "catalog",
+    "dossier", "deck", "pitch", "flyer", "trifold", "brouchure", "brochuras",
+]
+
+PRICE_LIST_KEYWORDS = [
+    "price list", "pricelist", "price-list", "lista de precios", "listado de precios",
+    "precios", "prices", "price sheet", "tarifa", "tarifas", "rate card",
+    "price table", "tabla de precios", "costos", "costs", "precio",
+]
+
+AVAILABILITY_KEYWORDS = [
+    "availability", "disponibilidad", "inventory", "inventario", "available units",
+    "unidades disponibles", "sold", "vendido", "reserved", "reservado",
+    "availability map", "mapa de disponibilidad", "stock", "vacantes",
+]
+
+FINANCING_KEYWORDS = [
+    "financing", "financiamiento", "payment plan", "plan de pago", "payment plans",
+    "planes de pago", "mortgage", "hipoteca", "credito", "credit", "financing plan",
+    "plan de financiamiento", "amortization", "amortizacion", "down payment",
+    "enganche", "monthly payment", "pago mensual", "financing options",
+]
+
+DEVELOPER_PROFILE_KEYWORDS = [
+    "developer profile", "perfil del desarrollador", "about us", "acerca de",
+    "about the developer", "company profile", "perfil de la empresa", "quienes somos",
+    "who we are", "desarrollador", "developer", "our story", "nuestra historia",
+    "the developer", "el desarrollador", "company", "empresa",
+]
+
+TECHNICAL_SPECS_KEYWORDS = [
+    "technical specs", "especificaciones tecnicas", "specs", "specifications",
+    "especificaciones", "technical specifications", "ficha tecnica", "tech sheet",
+    "construction specs", "especificaciones de construccion", "blueprint",
+    "planos", "plans", "structural", "estructural", "engineering", "ingenieria",
+]
+
+FINISHES_KEYWORDS = [
+    "finishes", "acabados", "finish list", "lista de acabados", "finishing",
+    "materiales", "materials", "spec sheet finishes", "interior finishes",
+    "acabados interiores", "finish schedule", "carta de acabados",
+]
+
+MASTER_PLAN_KEYWORDS = [
+    "master plan", "masterplan", "master-plan", "plan maestro", "site plan",
+    "plano maestro", "layout", "master layout", "overall plan", "plan general",
+    "site layout", "masterplanning",
+]
+
+VIDEO_TOUR_KEYWORDS = [
+    "video tour", "video", "tour", "recorrido", "walkthrough", "walk-through",
+    "3d tour", "virtual tour", "recorrido virtual", "drone", "aerial", "aereo",
+]
+
+PROMO_KEYWORDS = [
+    "promo", "promotion", "promocion", "oferta", "offer", "discount", "descuento",
+    "special offer", "oferta especial", "friends and family", "lanzamiento",
+    "launch", "pre-launch", "preventa", "presale", "bonus", "bono", "deal",
+    "special pricing", "precio especial", "limited time", "tiempo limitado",
+    "grand opening", "inauguracion", "open house", "casa abierta",
+]
+
+# ── Type definitions ───────────────────────────────────────────────────────
+
+DOC_TYPE_RULES = [
+    ("brochure", BROCHURE_KEYWORDS),
+    ("price_list", PRICE_LIST_KEYWORDS),
+    ("availability_map", AVAILABILITY_KEYWORDS),
+    ("financing_plan", FINANCING_KEYWORDS),
+    ("developer_profile", DEVELOPER_PROFILE_KEYWORDS),
+    ("technical_specs", TECHNICAL_SPECS_KEYWORDS),
+    ("finishes_list", FINISHES_KEYWORDS),
+    ("master_plan", MASTER_PLAN_KEYWORDS),
+    ("video_tour", VIDEO_TOUR_KEYWORDS),
+    ("promo", PROMO_KEYWORDS),
+]
+
+# Priority order for tie-breaking (brochure/price_list win over generic).
+TYPE_PRIORITY = {
+    "price_list": 10,
+    "promo": 9,
+    "availability_map": 8,
+    "financing_plan": 7,
+    "brochure": 6,
+    "developer_profile": 5,
+    "technical_specs": 4,
+    "finishes_list": 3,
+    "master_plan": 2,
+    "video_tour": 1,
+    "other": 0,
+}
+
+# Words that indicate a file is NOT a development document (skip).
+SKIP_KEYWORDS = [
+    "invoice", "factura", "receipt", "recibo", "contract", "contrato",
+    "deed", "escritura", "legal", "nota", "note", "internal", "interno",
+    "private", "privado", "confidential", "confidencial", "draft", "borrador",
+    "agenda", "meeting", "reunion", "minutes", "acta", "email", "correo",
+    "whatsapp", "chat", "signature", "firma", "bank", "banco", "payment proof",
+    "comprobante", "transfer", "transferencia", "tax", "impuesto", "nómina",
+]
+
+
+def _norm(text: str) -> str:
+    """Lowercase + strip accents for robust matching."""
+    if not text:
+        return ""
+    text = text.lower()
+    # Strip common accents (á->a, é->e, ...)
+    text = re.sub(r"[áàäâ]", "a", text)
+    text = re.sub(r"[éèëê]", "e", text)
+    text = re.sub(r"[íìïî]", "i", text)
+    text = re.sub(r"[óòöô]", "o", text)
+    text = re.sub(r"[úùüû]", "u", text)
+    text = re.sub(r"[ñ]", "n", text)
+    return text
+
+
+def classify_file(file_name: str, folder_path: str = "", mime_type: str = "") -> str:
+    """Classify a file into a doc type.
+
+    Returns one of config.DOC_TYPES. Uses filename first (stronger signal),
+    then folder path. Tie-breaks by TYPE_PRIORITY.
+    """
+    name_norm = _norm(file_name)
+    path_norm = _norm(folder_path)
+
+    # Skip administrative/private files entirely.
+    for kw in SKIP_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            return "skip"
+
+    # Videos: only classify as video_tour if the name clearly indicates a
+    # presentation/tour video. Generic videos (drone clips, raw footage) are
+    # "other" — we don't want to surface random videos as the development's
+    # official tour.
+    if mime_type.startswith("video/"):
+        for kw in VIDEO_TOUR_KEYWORDS + ["presentacion", "presentation", "video"]:
+            if kw in name_norm or kw in path_norm:
+                return "video_tour"
+        return "other"
+
+    # Images are never video_tour (drone photos, renders, etc.).
+    if mime_type.startswith("image/"):
+        # Images that are clearly renders/photos of the project -> other
+        # (they'll be surfaced as gallery images, not documents).
+        return "other"
+
+    best_type = "other"
+    best_priority = -1
+    for doc_type, keywords in DOC_TYPE_RULES:
+        for kw in keywords:
+            if kw in name_norm or kw in path_norm:
+                prio = TYPE_PRIORITY[doc_type]
+                if prio > best_priority:
+                    best_type = doc_type
+                    best_priority = prio
+                break  # one keyword per type is enough
+
+    return best_type
+
+
+def classify_documents(files: list[dict]) -> list[dict]:
+    """Classify a list of Drive file dicts; returns files with doc_type set."""
+    out = []
+    for f in files:
+        f["doc_type"] = classify_file(
+            f.get("name", ""), f.get("path", ""), f.get("mimeType", "")
+        )
+        out.append(f)
+    return out
