@@ -54,6 +54,7 @@ def trim_dev(dev_slug: str, dry_run: bool = False) -> int:
         max_files=config.MAX_FILES_PER_DEV,
         max_images=config.MAX_IMAGES_PER_DEV,
         max_other=config.MAX_OTHER_DOCS_PER_DEV,
+        max_per_type=config.MAX_DOCS_PER_TYPE,
     )
     keep_ids = {f["id"] for f in keep}
 

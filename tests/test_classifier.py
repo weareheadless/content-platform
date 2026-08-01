@@ -57,6 +57,34 @@ class SelectFilesForDownloadTest(unittest.TestCase):
         self.assertIn("price_list", types)
         self.assertIn("availability_map", types)
 
+    def test_caps_per_type(self):
+        # 7 brochures should be capped to max_per_type (default 2).
+        files = [_file(f"brochure{i}.pdf", "application/pdf", "brochure") for i in range(7)]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        brochures = [f for f in sel if f["doc_type"] == "brochure"]
+        self.assertLessEqual(len(brochures), 2)
+
+    def test_caps_per_type_custom(self):
+        files = [_file(f"brochure{i}.pdf", "application/pdf", "brochure") for i in range(7)]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3, max_per_type=1)
+        brochures = [f for f in sel if f["doc_type"] == "brochure"]
+        self.assertEqual(len(brochures), 1)
+
+
+class ClassifyFileTest(unittest.TestCase):
+    def test_skips_sensitive_docs(self):
+        # Bank account / purchase / reservation docs must be skipped.
+        for name in ["Cuenta Bancaria MXN.pdf", "Offer To Purchase.pdf",
+                     "Reservation Letter.pdf", "Bank Account USD.pdf"]:
+            self.assertEqual(classifier.classify_file(name, "", "application/pdf"), "skip",
+                             f"expected skip for {name}")
+
+    def test_classifies_price_list(self):
+        self.assertEqual(classifier.classify_file("PRICE LIST 2026.pdf", "", "application/pdf"), "price_list")
+
+    def test_classifies_brochure(self):
+        self.assertEqual(classifier.classify_file("Brochure.pdf", "", "application/pdf"), "brochure")
+
 
 if __name__ == "__main__":
     unittest.main()

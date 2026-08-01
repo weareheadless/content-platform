@@ -110,6 +110,7 @@ def process_new_files(dev: dict) -> int:
         max_files=config.MAX_FILES_PER_DEV,
         max_images=config.MAX_IMAGES_PER_DEV,
         max_other=config.MAX_OTHER_DOCS_PER_DEV,
+        max_per_type=config.MAX_DOCS_PER_TYPE,
     )
 
     new_count = 0

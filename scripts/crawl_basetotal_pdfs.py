@@ -71,6 +71,7 @@ def process_development(dev: dict) -> dict:
         max_files=config.MAX_FILES_PER_DEV,
         max_images=config.MAX_IMAGES_PER_DEV,
         max_other=config.MAX_OTHER_DOCS_PER_DEV,
+        max_per_type=config.MAX_DOCS_PER_TYPE,
     )
     log.info(f"[{slug}] Selected {len(files)} files to download (budget "
              f"{config.MAX_FILES_PER_DEV})")

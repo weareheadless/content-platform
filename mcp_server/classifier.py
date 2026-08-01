@@ -115,6 +115,13 @@ SKIP_KEYWORDS = [
     "agenda", "meeting", "reunion", "minutes", "acta", "email", "correo",
     "whatsapp", "chat", "signature", "firma", "bank", "banco", "payment proof",
     "comprobante", "transfer", "transferencia", "tax", "impuesto", "nómina",
+    # Sensitive / legal / transactional docs that must never be surfaced.
+    "cuenta bancaria", "bank account", "cuenta", "iban", "swift", "clabe",
+    "offer to purchase", "reservation letter", "carta de reserva", "reserva",
+    "purchase agreement", "contrato de compraventa", "deposit", "deposito",
+    "wire", "transferencia bancaria", "payment instructions", "instrucciones de pago",
+    "w-9", "w9", "tax id", "rfc", "curp", "passport", "pasaporte", "id card",
+    "identificacion", "identification", "power of attorney", "poder notarial",
 ]
 
 
@@ -207,18 +214,22 @@ DOWNLOAD_PRIORITY = [
 
 
 def select_files_for_download(files: list[dict], max_files: int,
-                              max_images: int, max_other: int) -> list[dict]:
+                              max_images: int, max_other: int,
+                              max_per_type: int = 2) -> list[dict]:
     """Select which classified files to download, respecting a per-dev budget.
 
     Prioritizes the key documents (brochure, price list, availability,
     financing) first, then secondary docs, then a bounded gallery of images,
-    then a few "other" docs. Enforces a hard cap on total files.
+    then a few "other" docs. Enforces a hard cap on total files and a cap on
+    how many of each doc type are taken (so we don't grab every brochure
+    variant).
 
     Args:
         files: Classified file dicts (each has doc_type + mimeType).
         max_files: Hard cap on total files selected.
         max_images: Max gallery images to select.
         max_other: Max "other" (unclassified) docs to select.
+        max_per_type: Max docs of each key type to select (default 2).
 
     Returns:
         The selected subset of files, ordered by priority.
@@ -234,21 +245,25 @@ def select_files_for_download(files: list[dict], max_files: int,
 
     selected: list[dict] = []
     budget = max_files
+    type_count: dict[str, int] = {}
 
-    # 1. Key documents by priority (never capped individually, but respect
-    #    the overall budget). "other" docs are excluded here — they're capped
-    #    separately in step 3.
+    # 1. Key documents by priority, capped per type. "other" docs are excluded
+    #    here — they're capped separately in step 3.
     for doc_type in DOWNLOAD_PRIORITY:
         if doc_type == "other":
             continue
         if budget <= 0:
             break
         for f in docs:
-            if f.get("doc_type") == doc_type:
-                selected.append(f)
-                budget -= 1
-                if budget <= 0:
-                    break
+            if f.get("doc_type") != doc_type:
+                continue
+            if type_count.get(doc_type, 0) >= max_per_type:
+                break  # already took enough of this type
+            selected.append(f)
+            type_count[doc_type] = type_count.get(doc_type, 0) + 1
+            budget -= 1
+            if budget <= 0:
+                break
 
     # 2. Bounded gallery of images.
     if budget > 0 and images:

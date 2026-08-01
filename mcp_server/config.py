@@ -123,6 +123,9 @@ MAX_FILES_PER_DEV = int(os.getenv("MCP_MAX_FILES_PER_DEV", "20"))
 MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "12"))
 # Max "other" (unclassified) documents per development (subset of budget).
 MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
+# Max documents of each key type per development (e.g. 2 brochures, 2 price
+# lists). Prevents grabbing every brochure variant from a large folder.
+MAX_DOCS_PER_TYPE = int(os.getenv("MCP_MAX_DOCS_PER_TYPE", "2"))
 
 # ── LLM (cheap text extraction) ────────────────────────────────────────────
 LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
