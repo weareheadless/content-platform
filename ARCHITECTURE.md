@@ -32,6 +32,33 @@ Three non-negotiable principles:
 
 ---
 
+## 2.5 Sub-development handling (properties, not developers)
+
+**We list properties, not developers.** A Drive folder may belong to a developer
+and contain sub-folders for multiple properties. Each sub-folder that is a
+*complete development* (brochure + price list + pictures) is a valid property and
+must be processed as its own development — never lumped into the parent.
+
+**Rules:**
+1. A sub-folder that is a complete development → process it as its own entry.
+2. If that sub-development **already exists** in the catalog (has its own Drive
+   folder) → **skip it** (don't duplicate; its own folder is the source of truth).
+3. If it's **new** → create a new development entry and crawl it with the budget.
+4. If one development has **2+ different valid folder hierarchies** (surprising
+   edge case) → **process the 1st, flag the 2nd for human review** — do NOT crawl
+   the 2nd until reviewed.
+5. **Root-level files** → belong to the parent development itself.
+
+**Detection:** an LLM structure classifier reads a **compact folder tree** (folder
+names + file counts + root files — never the full file list) plus the known
+development names, and identifies which sub-folders are complete developments vs.
+doc-type organization. The regex classifier remains the fallback.
+
+**Review queue:** flagged sub-developments are stored in a `review_queue` table
+(dev name, folder path, reason) and held until a human reviews them.
+
+---
+
 ## 2. Two-tier data model
 
 | Tier | Source | Depth | Freshness | Role |

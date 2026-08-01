@@ -125,6 +125,16 @@ def init_db() -> None:
             finished_at TEXT,
             updated_at  TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS review_queue (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_slug TEXT NOT NULL,
+            name        TEXT,
+            folder_path TEXT,
+            reason      TEXT,
+            status      TEXT DEFAULT 'pending',  -- pending | reviewed | resolved
+            created_at  TEXT NOT NULL
+        );
         """
     )
     conn.commit()
@@ -358,6 +368,38 @@ def get_crawl_state(slug: str) -> dict | None:
 def list_crawl_state() -> list[dict]:
     rows = get_conn().execute("SELECT * FROM crawl_state ORDER BY dev_slug").fetchall()
     return [dict(r) for r in rows]
+
+
+# ── Review queue ───────────────────────────────────────────────────────────
+
+def add_review_item(parent_slug: str, name: str | None, folder_path: str | None,
+                    reason: str) -> int:
+    """Add a sub-development to the review queue (held until human review)."""
+    conn = get_conn()
+    cur = conn.execute(
+        """INSERT INTO review_queue (parent_slug, name, folder_path, reason, created_at)
+           VALUES (?,?,?,?,?)""",
+        (parent_slug, name, folder_path, reason, _now()),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def list_review_queue(status: str | None = None) -> list[dict]:
+    conn = get_conn()
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM review_queue WHERE status = ? ORDER BY created_at", (status,)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM review_queue ORDER BY created_at").fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_review_resolved(review_id: int, status: str = "resolved") -> None:
+    conn = get_conn()
+    conn.execute("UPDATE review_queue SET status = ? WHERE id = ?", (status, review_id))
+    conn.commit()
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
