@@ -111,10 +111,18 @@ IMAGE_COMPRESS_RATIO = float(os.getenv("MCP_IMAGE_COMPRESS_RATIO", "0.9"))
 IMAGE_MAX_DIM = int(os.getenv("MCP_IMAGE_MAX_DIM", "1600"))
 # WebP quality (0-100).
 IMAGE_WEBP_QUALITY = int(os.getenv("MCP_IMAGE_WEBP_QUALITY", "80"))
-# Max images to download per development (gallery cap). Prevents the crawler
-# from pulling thousands of raw photos from large Drive folders. Documents
-# (PDFs) are never capped — only gallery images.
-MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "30"))
+
+# ── Per-development download budget ────────────────────────────────────────
+# Hard cap on total files downloaded per development. Prevents the crawler
+# from pulling thousands of raw photos / unclassified PDFs from large Drive
+# folders. The key documents (brochure, price list, availability, financing)
+# are always prioritized; "other" docs and gallery images fill the remaining
+# budget.
+MAX_FILES_PER_DEV = int(os.getenv("MCP_MAX_FILES_PER_DEV", "20"))
+# Max gallery images per development (subset of MAX_FILES_PER_DEV).
+MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "12"))
+# Max "other" (unclassified) documents per development (subset of budget).
+MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
 
 # ── LLM (cheap text extraction) ────────────────────────────────────────────
 LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")

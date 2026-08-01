@@ -103,8 +103,16 @@ def process_new_files(dev: dict) -> int:
     files = classifier.classify_documents(files)
     files = [f for f in files if f.get("doc_type") != "skip"]
 
+    # Select a bounded, prioritized subset (key docs first, then gallery +
+    # a few "other" docs). Never download everything.
+    files = classifier.select_files_for_download(
+        files,
+        max_files=config.MAX_FILES_PER_DEV,
+        max_images=config.MAX_IMAGES_PER_DEV,
+        max_other=config.MAX_OTHER_DOCS_PER_DEV,
+    )
+
     new_count = 0
-    image_count = 0
     for f in files:
         file_id = f["id"]
         existing = db.get_document_by_drive_id(slug, file_id)
@@ -112,12 +120,6 @@ def process_new_files(dev: dict) -> int:
             continue  # unchanged
 
         mime = f.get("mimeType", "")
-        # Gallery cap: only download up to MAX_IMAGES_PER_DEV images per dev.
-        if mime in drive.IMAGE_MIMES:
-            if image_count >= config.MAX_IMAGES_PER_DEV:
-                continue
-            image_count += 1
-
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
             subdir, ext = config.DOCS_DIR_NAME, ".pdf"
         elif mime in drive.IMAGE_MIMES:

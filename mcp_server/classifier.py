@@ -186,3 +186,93 @@ def classify_documents(files: list[dict]) -> list[dict]:
         )
         out.append(f)
     return out
+
+
+# Priority order for which doc types to download first (highest = most
+# important). The key documents a buyer needs: brochure, price list,
+# availability, financing. Everything else is secondary.
+DOWNLOAD_PRIORITY = [
+    "brochure",
+    "price_list",
+    "availability_map",
+    "financing_plan",
+    "developer_profile",
+    "technical_specs",
+    "finishes_list",
+    "master_plan",
+    "promo",
+    "video_tour",
+    "other",
+]
+
+
+def select_files_for_download(files: list[dict], max_files: int,
+                              max_images: int, max_other: int) -> list[dict]:
+    """Select which classified files to download, respecting a per-dev budget.
+
+    Prioritizes the key documents (brochure, price list, availability,
+    financing) first, then secondary docs, then a bounded gallery of images,
+    then a few "other" docs. Enforces a hard cap on total files.
+
+    Args:
+        files: Classified file dicts (each has doc_type + mimeType).
+        max_files: Hard cap on total files selected.
+        max_images: Max gallery images to select.
+        max_other: Max "other" (unclassified) docs to select.
+
+    Returns:
+        The selected subset of files, ordered by priority.
+    """
+    if not files:
+        return []
+
+    # Split into documents (PDFs) vs images vs videos.
+    docs = [f for f in files if f.get("mimeType") == "application/pdf"
+            or f.get("mimeType") in ("application/vnd.google-apps.document",)]
+    images = [f for f in files if f.get("mimeType", "").startswith("image/")]
+    videos = [f for f in files if f.get("mimeType", "").startswith("video/")]
+
+    selected: list[dict] = []
+    budget = max_files
+
+    # 1. Key documents by priority (never capped individually, but respect
+    #    the overall budget). "other" docs are excluded here — they're capped
+    #    separately in step 3.
+    for doc_type in DOWNLOAD_PRIORITY:
+        if doc_type == "other":
+            continue
+        if budget <= 0:
+            break
+        for f in docs:
+            if f.get("doc_type") == doc_type:
+                selected.append(f)
+                budget -= 1
+                if budget <= 0:
+                    break
+
+    # 2. Bounded gallery of images.
+    if budget > 0 and images:
+        for f in images[:max_images]:
+            if budget <= 0:
+                break
+            selected.append(f)
+            budget -= 1
+
+    # 3. A few "other" docs (unclassified PDFs) — lead opportunity.
+    if budget > 0:
+        other_docs = [f for f in docs if f.get("doc_type") == "other"]
+        for f in other_docs[:max_other]:
+            if budget <= 0:
+                break
+            selected.append(f)
+            budget -= 1
+
+    # 4. Videos (only if budget remains — low priority).
+    if budget > 0:
+        for f in videos[:2]:
+            if budget <= 0:
+                break
+            selected.append(f)
+            budget -= 1
+
+    return selected

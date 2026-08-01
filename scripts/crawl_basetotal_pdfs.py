@@ -64,22 +64,24 @@ def process_development(dev: dict) -> dict:
     files = classifier.classify_documents(files)
     files = [f for f in files if f.get("doc_type") != "skip"]
 
+    # Select a bounded, prioritized subset to download (key docs first, then
+    # a small gallery + a few "other" docs). Never download everything.
+    files = classifier.select_files_for_download(
+        files,
+        max_files=config.MAX_FILES_PER_DEV,
+        max_images=config.MAX_IMAGES_PER_DEV,
+        max_other=config.MAX_OTHER_DOCS_PER_DEV,
+    )
+    log.info(f"[{slug}] Selected {len(files)} files to download (budget "
+             f"{config.MAX_FILES_PER_DEV})")
+
     db.set_crawl_state(slug, "scanning", files_found=len(files))
 
     downloaded = 0
-    image_count = 0
     for f in files:
         file_id = f["id"]
         doc_type = f["doc_type"]
         mime = f.get("mimeType", "")
-
-        # Gallery cap: only download up to MAX_IMAGES_PER_DEV images per
-        # development. Documents (PDFs) are never capped — only gallery
-        # images. Prevents pulling thousands of raw photos from large folders.
-        if mime in drive.IMAGE_MIMES:
-            if image_count >= config.MAX_IMAGES_PER_DEV:
-                continue
-            image_count += 1
 
         # Skip already-processed files (md5 match) — but still propagate
         # classification improvements.
