@@ -140,6 +140,19 @@ def init_db() -> None:
         conn.execute("ALTER TABLE leads ADD COLUMN callback_notes TEXT")
     if "preferred_contact" not in cols:
         conn.execute("ALTER TABLE leads ADD COLUMN preferred_contact TEXT")
+
+    # Phase 2: delivery_date / delivery_status on developments (recomputed
+    # each scan from the raw `delivery` string via normalize.parse_delivery).
+    dcols = {r[1] for r in conn.execute("PRAGMA table_info(developments)").fetchall()}
+    if "delivery_date" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN delivery_date TEXT")
+    if "delivery_status" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN delivery_status TEXT")
+
+    # Phase 2: fresh_tag on documents (construction / showroom for images).
+    doccols = {r[1] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
+    if "fresh_tag" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN fresh_tag TEXT")
     conn.commit()
 
 
@@ -205,6 +218,21 @@ def count_developments() -> int:
     return get_conn().execute("SELECT COUNT(*) FROM developments").fetchone()[0]
 
 
+def update_development_delivery(slug: str, delivery_date: str | None,
+                                delivery_status: str | None) -> None:
+    """Store the derived delivery_date / delivery_status on a development.
+
+    Called each scan cycle after recomputing from the raw `delivery` string
+    (see normalize.parse_delivery). Idempotent.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE developments SET delivery_date = ?, delivery_status = ?, updated_at = ? WHERE slug = ?",
+        (delivery_date, delivery_status, _now(), slug),
+    )
+    conn.commit()
+
+
 # ── Documents ──────────────────────────────────────────────────────────────
 
 def upsert_document(doc: dict) -> None:
@@ -214,8 +242,8 @@ def upsert_document(doc: dict) -> None:
         """INSERT INTO documents
            (dev_slug, drive_file_id, drive_name, drive_path, doc_type, mime_type,
             size_bytes, md5, modified_time, local_path, public_url, text_path,
-            text_chars, ocr_engine, extracted_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            text_chars, ocr_engine, extracted_at, fresh_tag, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
              drive_name=excluded.drive_name, drive_path=excluded.drive_path,
              doc_type=excluded.doc_type, mime_type=excluded.mime_type,
@@ -223,13 +251,14 @@ def upsert_document(doc: dict) -> None:
              modified_time=excluded.modified_time, local_path=excluded.local_path,
              public_url=excluded.public_url, text_path=excluded.text_path,
              text_chars=excluded.text_chars, ocr_engine=excluded.ocr_engine,
-             extracted_at=excluded.extracted_at""",
+             extracted_at=excluded.extracted_at, fresh_tag=excluded.fresh_tag""",
         (
             doc["dev_slug"], doc["drive_file_id"], doc.get("drive_name"),
             doc.get("drive_path"), doc["doc_type"], doc.get("mime_type"),
             doc.get("size_bytes"), doc.get("md5"), doc.get("modified_time"),
             doc.get("local_path"), doc.get("public_url"), doc.get("text_path"),
-            doc.get("text_chars"), doc.get("ocr_engine"), doc.get("extracted_at"), now,
+            doc.get("text_chars"), doc.get("ocr_engine"), doc.get("extracted_at"),
+            doc.get("fresh_tag"), now,
         ),
     )
     conn.commit()

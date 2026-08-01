@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, compressor, extractor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
+from mcp_server import extract_info, normalize  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -34,6 +35,61 @@ logging.basicConfig(
 log = logging.getLogger("scanner")
 
 CYCLE_SLEEP_SECONDS = int(config.__dict__.get("SCAN_CYCLE_SECONDS", 3600))
+
+# Keywords (EN/ES) that suggest a fresh construction-progress or showroom
+# image. Matched case-insensitively against the Drive filename.
+FRESH_CONSTRUCTION_KEYWORDS = [
+    "construction", "construccion", "avance", "progress", "structure",
+    "estructura", "foundation", "cimentacion", "roofing", "techado",
+    "finishes", "acabados", "phase", "fase",
+]
+FRESH_SHOWROOM_KEYWORDS = ["showroom", "model home", "casa muestra", "decorated"]
+
+
+def should_process(existing_md5: str | None, new_md5: str | None) -> bool:
+    """Decide whether a file needs reprocessing.
+
+    A file is processed when it is new (no existing md5) or its content
+    changed (md5 differs). Unchanged files are skipped.
+    """
+    if existing_md5 is None:
+        return True
+    return existing_md5 != new_md5
+
+
+def detect_fresh_tag(filename: str | None) -> str | None:
+    """Tag a fresh image filename as 'construction' or 'showroom'.
+
+    Returns None for normal images / non-matching names. Only meaningful for
+    images (the caller decides whether to apply it).
+    """
+    if not filename:
+        return None
+    # Normalize separators so "model_home.jpg" matches "model home".
+    low = filename.lower().replace("_", " ").replace("-", " ")
+    if any(kw in low for kw in FRESH_SHOWROOM_KEYWORDS):
+        return "showroom"
+    if any(kw in low for kw in FRESH_CONSTRUCTION_KEYWORDS):
+        return "construction"
+    return None
+
+
+def recompute_delivery_statuses() -> int:
+    """Recompute delivery_date / delivery_status for every development.
+
+    For each development with a raw `delivery` value, parse it via
+    normalize.parse_delivery and store the derived fields back on the row.
+    Returns the number of developments updated.
+    """
+    updated = 0
+    for dev in db.list_developments(limit=100000):
+        raw = dev.get("delivery")
+        if not raw:
+            continue
+        delivery_date, delivery_status = normalize.parse_delivery(raw)
+        db.update_development_delivery(dev["slug"], delivery_date, delivery_status)
+        updated += 1
+    return updated
 
 
 def process_new_files(dev: dict) -> int:
@@ -51,7 +107,7 @@ def process_new_files(dev: dict) -> int:
     for f in files:
         file_id = f["id"]
         existing = db.get_document_by_drive_id(slug, file_id)
-        if existing and existing.get("md5") == f.get("md5Checksum"):
+        if not should_process(existing.get("md5") if existing else None, f.get("md5Checksum")):
             continue  # unchanged
 
         mime = f.get("mimeType", "")
@@ -92,6 +148,11 @@ def process_new_files(dev: dict) -> int:
                 text_chars = len(text)
                 ocr_engine = engine
 
+        # Phase 2: tag fresh construction/showroom images.
+        fresh_tag = None
+        if mime in drive.IMAGE_MIMES:
+            fresh_tag = detect_fresh_tag(f.get("name"))
+
         db.upsert_document({
             "dev_slug": slug,
             "drive_file_id": file_id,
@@ -106,9 +167,24 @@ def process_new_files(dev: dict) -> int:
             "text_path": str(text_path) if text_path else None,
             "text_chars": text_chars,
             "ocr_engine": ocr_engine,
+            "fresh_tag": fresh_tag,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
         new_count += 1
+
+        # Phase 2: re-run structured extraction when a primary doc
+        # (price_list / brochure) is new or changed, so price ranges update
+        # automatically (e.g. cheap units sell out).
+        doc_type = f.get("doc_type", "other")
+        if doc_type in extract_info.EXTRACT_TYPES and text_path:
+            doc = {"doc_type": doc_type, "text_path": str(text_path)}
+            result = extract_info.extract_document_info(dev.get("name") or slug, doc)
+            if result:
+                extract_info.store_extraction(
+                    slug, file_id, doc_type, result, config.LLM_TEXT_MODEL
+                )
+                log.info(f"[{slug}] re-extracted {doc_type} ({file_id})")
+
         time.sleep(config.DOWNLOAD_DELAY)
 
     return new_count
@@ -135,9 +211,14 @@ def run_cycle() -> dict:
         except Exception as e:
             log.exception(f"[{dev['slug']}] scan failed: {e}")
 
+    # 3. Recompute delivery status against "today" each cycle.
+    delivery_updated = recompute_delivery_statuses()
+
     log.info(f"Cycle done: scanned {scanned} devs, {total_new} new files, "
+             f"{delivery_updated} delivery statuses recomputed, "
              f"{db.count_documents()} total documents")
-    return {"scanned": scanned, "new_files": total_new, "seed": seed_summary}
+    return {"scanned": scanned, "new_files": total_new,
+            "delivery_updated": delivery_updated, "seed": seed_summary}
 
 
 def main():
