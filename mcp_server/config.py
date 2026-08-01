@@ -126,6 +126,9 @@ MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
 # Max documents of each key type per development (e.g. 2 brochures, 2 price
 # lists). Prevents grabbing every brochure variant from a large folder.
 MAX_DOCS_PER_TYPE = int(os.getenv("MCP_MAX_DOCS_PER_TYPE", "2"))
+# Max sample files to list per folder in the structure tree (so the LLM sees
+# what's in each folder without listing thousands of files).
+TREE_SAMPLE_FILES = int(os.getenv("MCP_TREE_SAMPLE_FILES", "5"))
 
 # ── LLM (cheap text extraction) ────────────────────────────────────────────
 LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")

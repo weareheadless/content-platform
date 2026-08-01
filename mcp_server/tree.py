@@ -14,35 +14,41 @@ thousands of individual filenames to the LLM. Only folder names + file counts
 import logging
 from collections import defaultdict
 
+from . import config
+
 log = logging.getLogger(__name__)
 
-# Max root-level files to list by name (beyond this, just count them).
-MAX_ROOT_FILES_LISTED = 30
 
-
-def build_tree(files: list[dict]) -> dict:
+def build_tree(files: list[dict], sample_files: int | None = None) -> dict:
     """Build a compact folder tree from a flat file list.
 
     Args:
         files: List of file dicts, each with a `path` (e.g.
             "1.- KUNE - TULUM 101/1.- BROCHURE/KUNE_brochure.pdf") and
             `mimeType`.
+        sample_files: Max sample file names to include per folder (defaults to
+            config.TREE_SAMPLE_FILES). Shows the LLM what's in each folder
+            without listing thousands of files.
 
     Returns:
         A nested dict describing the folder structure:
         {
-          "root_files": [{"name": "...", "mime": "..."}, ...],  # files in root
+          "root_files": [{"name": "...", "mime": "..."}, ...],  # sample
           "root_file_count": int,
           "folders": [
             {
               "name": "1.- KUNE - TULUM 101",
               "file_count": int,          # files directly in this folder
               "total_files": int,         # files in this folder + all descendants
+              "sample_files": [...],      # up to `sample_files` names
               "subfolders": [ ... ],      # recursive
             }, ...
           ]
         }
     """
+    if sample_files is None:
+        sample_files = config.TREE_SAMPLE_FILES
+
     # Build a tree of nodes: name -> {files: [...], children: {name: node}}
     root = {"files": [], "children": {}}
 
@@ -58,22 +64,23 @@ def build_tree(files: list[dict]) -> dict:
         # Last part is the file name.
         node["files"].append({"name": parts[-1], "mime": f.get("mimeType", "")})
 
-    return _node_to_dict(root)
+    return _node_to_dict(root, sample_files)
 
 
-def _node_to_dict(node: dict) -> dict:
+def _node_to_dict(node: dict, sample_files: int) -> dict:
     """Convert an internal node to the compact dict form."""
     result = {
-        "root_files": node["files"][:MAX_ROOT_FILES_LISTED],
+        "root_files": node["files"][:sample_files],
         "root_file_count": len(node["files"]),
         "folders": [],
     }
     for name, child in sorted(node["children"].items()):
-        sub = _node_to_dict(child)
+        sub = _node_to_dict(child, sample_files)
         result["folders"].append({
             "name": name,
             "file_count": len(child["files"]),
             "total_files": len(child["files"]) + _count_descendants(child),
+            "sample_files": [f["name"] for f in child["files"][:sample_files]],
             "subfolders": sub["folders"],
         })
     return result
@@ -102,12 +109,20 @@ def tree_to_text(tree: dict, indent: int = 0) -> str:
 
     for folder in tree.get("folders", []):
         lines.append(f"{pad}{folder['name']}/  ({folder['total_files']} files)")
+        # Sample files directly in this folder.
+        for fname in folder.get("sample_files", []):
+            lines.append(f"{pad}  - {fname}")
+        direct = folder.get("file_count", 0)
+        extra = direct - len(folder.get("sample_files", []))
+        if extra > 0:
+            lines.append(f"{pad}  ... and {extra} more files here")
         # Recurse into subfolders.
         for sub in folder.get("subfolders", []):
             lines.append(f"{pad}  {sub['name']}/  ({sub['total_files']} files)")
-        # Note files directly in this folder (not in subfolders).
-        direct = folder.get("file_count", 0)
-        if direct > 0:
-            lines.append(f"{pad}  [direct files: {direct}]")
+            for fname in sub.get("sample_files", []):
+                lines.append(f"{pad}    - {fname}")
+            sub_extra = sub.get("file_count", 0) - len(sub.get("sample_files", []))
+            if sub_extra > 0:
+                lines.append(f"{pad}    ... and {sub_extra} more files here")
 
     return "\n".join(lines)
