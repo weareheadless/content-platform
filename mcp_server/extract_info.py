@@ -21,7 +21,7 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from . import config, db
+from . import config, db, normalize
 
 log = logging.getLogger(__name__)
 
@@ -164,6 +164,9 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("amenities", [])
     result.setdefault("description", "")
     result.setdefault("confidence", None)
+
+    # Canonicalize amenities to the fixed vocabulary (see NORMALIZATION.md).
+    result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
     return result
 
 
