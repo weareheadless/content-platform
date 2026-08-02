@@ -263,6 +263,35 @@ def cmd_extract(dev_slug):
         print(json.dumps(ex["data"], indent=1, ensure_ascii=False))
 
 
+def cmd_validate(limit=20, show_all=False):
+    """Validate developments against the completeness gate."""
+    from mcp_server import validation
+
+    results = validation.validate_all()
+    summary = validation.summarize(results)
+    _hr("VALIDATION SUMMARY")
+    print(f"Total: {summary['total']} | Valid: {summary['valid']} | "
+          f"Invalid: {summary['invalid']} | With docs: {summary['with_docs']}")
+    print(f"Missing location: {summary['missing_location']} | "
+          f"Missing price/description: {summary['missing_price_or_description']} | "
+          f"Missing amenities: {summary['missing_amenities']}")
+
+    # Show invalid devs (or all if --all).
+    shown = results if show_all else [r for r in results if not r["valid"]]
+    shown = shown[:limit]
+    if not shown:
+        print("\nNo developments to show.")
+        return
+    _hr("DEVELOPMENTS")
+    for r in shown:
+        dev = db.get_development(r["slug"])
+        name = dev["name"] if dev else r["slug"]
+        status = "✅" if r["valid"] else "❌"
+        missing = ", ".join(r["missing"]) if r["missing"] else "complete"
+        docs = "docs" if r["has_docs"] else "no docs"
+        print(f"  {status} {name} ({r['slug']}) — {missing} — {docs}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Inspect the MCP catalog")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -283,6 +312,9 @@ def main():
     p_docs.add_argument("--limit", type=int, default=50)
     p_extract = sub.add_parser("extract", help="Show structured extraction for a development")
     p_extract.add_argument("dev_slug")
+    p_validate = sub.add_parser("validate", help="Validate developments (completeness gate)")
+    p_validate.add_argument("--limit", type=int, default=20, help="Show first N invalid devs")
+    p_validate.add_argument("--all", action="store_true", help="Show all devs, not just invalid")
 
     args = parser.parse_args()
     config.ensure_dirs()
@@ -297,6 +329,7 @@ def main():
         "crawl": lambda: cmd_crawl(),
         "docs": lambda: cmd_docs(args.type, args.limit),
         "extract": lambda: cmd_extract(args.dev_slug),
+        "validate": lambda: cmd_validate(args.limit, args.all),
     }[args.cmd]()
 
 
