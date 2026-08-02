@@ -97,7 +97,10 @@ OCR_MAX_PAGES = int(os.getenv("MCP_OCR_MAX_PAGES", "8"))
 # Max pages to extract text from via PyMuPDF (free path).
 TEXT_MAX_PAGES = int(os.getenv("MCP_TEXT_MAX_PAGES", "20"))
 # Minimum extracted text length (chars) below which OCR kicks in.
-TEXT_MIN_CHARS = int(os.getenv("MCP_TEXT_MIN_CHARS", "200"))
+# Raised to 1000: many brochures have a thin text layer (Issuu links, titles)
+# but the real content (amenities, descriptions) is in images. Below this
+# threshold we OCR with the vision model (qwen) to capture the image content.
+TEXT_MIN_CHARS = int(os.getenv("MCP_TEXT_MIN_CHARS", "1000"))
 
 # ── Compression ────────────────────────────────────────────────────────────
 # Compress PDFs with Ghostscript if the compressed size is < this fraction of
