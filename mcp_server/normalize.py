@@ -22,21 +22,58 @@ log = logging.getLogger(__name__)
 
 # ── Amenities ──────────────────────────────────────────────────────────────
 
-# Canonical amenity vocabulary. Each canonical value maps to its EN/ES synonyms
-# (lowercased). Matching is case-insensitive.
+# Canonical amenity categories. This is the FIXED CHECKLIST the LLM maps any
+# mentioned feature to, so "pool" and "plunge pool" both land in "pool" and
+# comparative search works. Each category maps to its EN/ES synonyms.
 AMENITY_SYNONYMS: dict[str, list[str]] = {
-    "pool": ["pool", "swimming pool", "infinity pool", "alberca", "piscina"],
+    "pool": ["pool", "swimming pool", "infinity pool", "plunge pool", "alberca", "piscina"],
     "gym": ["gym", "fitness center", "gimnasio"],
     "spa": ["spa"],
+    "sauna": ["sauna", "temazcal", "temascal", "steam room", "sweat lodge", "hammam", "baño de vapor", "bano de vapor"],
     "rooftop": ["rooftop", "roof terrace", "azotea", "terraza"],
     "beach_club": ["beach club", "club de playa"],
+    "cenote": ["cenote", "cenotes", "natural pool", "pozo natural"],
     "parking": ["parking", "garage", "estacionamiento"],
     "security": ["security", "gated", "seguridad", "vigilancia"],
     "elevator": ["elevator", "lift", "elevador"],
     "jacuzzi": ["jacuzzi", "hot tub"],
-    "yoga": ["yoga"],
+    "yoga": ["yoga", "yoga deck", "yoga studio", "estudio de yoga"],
     "restaurant": ["restaurant", "bar", "restaurante"],
+    "outdoor_kitchen": ["outdoor kitchen", "cocina exterior", "cocina al aire libre"],
+    "private_garden": ["private garden", "private yard", "jardin privado", "jardin"],
+    "terrace": ["terrace", "covered terrace", "balcony", "balcon"],
+    "co_working": ["co-working", "cowork", "co working", "espacio de cowork", "coworking"],
+    "bbq": ["bbq", "barbecue", "asador", "parrilla"],
+    "kids_area": ["kids area", "children's area", "playground", "area infantil", "juegos infantiles"],
+    "concierge": ["concierge", "conserje"],
+    "laundry": ["laundry", "lavanderia", "lavandería"],
+    "storage": ["storage", "bodega", "almacen"],
+    "pet_friendly": ["pet friendly", "pet-friendly", "petfriendly", "pet area"],
+    "wifi": ["wifi", "wi-fi", "internet"],
+    "air_conditioning": ["air conditioning", "a/c", "ac", "aire acondicionado", "clima"],
+    "furnished": ["furnished", "amueblado", "fully furnished"],
+    "ocean_view": ["ocean view", "sea view", "vista al mar", "vista al oceano"],
+    "jungle_view": ["jungle view", "vista a la selva", "vista selva"],
+    "golf": ["golf", "golf course", "campo de golf"],
+    "tennis": ["tennis", "cancha de tenis"],
+    "paddle": ["paddle", "padel", "cancha de padel"],
+    "cinema": ["cinema", "movie theater", "cine", "sala de cine"],
+    "lounge": ["lounge", "lobby", "salon", "salón"],
+    "fire_pit": ["fire pit", "fogata", "chimenea exterior"],
+    "hammock": ["hammock", "hamaca", "hammock area", "zona de hamacas"],
+    "bike_storage": ["bike storage", "bicycle storage", "biciestacionamiento", "estacionamiento de bicicletas"],
+    "ev_charging": ["ev charging", "electric vehicle charging", "cargador electrico", "carga para autos electricos"],
+    "water_treatment": ["water treatment", "tratamiento de agua", "planta de tratamiento"],
+    "solar": ["solar", "solar panels", "paneles solares", "energia solar"],
+    "backup_generator": ["backup generator", "generator", "planta de luz", "generador"],
+    "smart_home": ["smart home", "casa inteligente", "domotica"],
+    "security_24_7": ["24/7 security", "security 24/7", "seguridad 24/7", "vigilancia 24/7"],
 }
+
+# The fixed checklist of canonical amenity categories (ordered). The LLM maps
+# any mentioned feature to the closest category in this list, so variants
+# collapse into one comparable category.
+CANONICAL_AMENITIES: list[str] = list(AMENITY_SYNONYMS.keys())
 
 # Build a lookup: synonym (lowercased) -> canonical value.
 _AMENITY_LOOKUP: dict[str, str] = {}

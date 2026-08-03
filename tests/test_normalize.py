@@ -59,9 +59,22 @@ class CanonicalAmenityTest(unittest.TestCase):
         self.assertEqual(normalize.canonical_amenity("ALBERCA"), "pool")
 
     def test_unknown_returns_none(self):
-        self.assertIsNone(normalize.canonical_amenity("sauna"))
+        self.assertIsNone(normalize.canonical_amenity("unknown_feature"))
         self.assertIsNone(normalize.canonical_amenity(""))
         self.assertIsNone(normalize.canonical_amenity(None))
+
+    def test_riviera_maya_wellness(self):
+        # Temazcal and sauna collapse into the same wellness category.
+        self.assertEqual(normalize.canonical_amenity("sauna"), "sauna")
+        self.assertEqual(normalize.canonical_amenity("temazcal"), "sauna")
+        self.assertEqual(normalize.canonical_amenity("temascal"), "sauna")
+        self.assertEqual(normalize.canonical_amenity("steam room"), "sauna")
+        self.assertEqual(normalize.canonical_amenity("baño de vapor"), "sauna")
+
+    def test_riviera_maya_cenote(self):
+        self.assertEqual(normalize.canonical_amenity("cenote"), "cenote")
+        self.assertEqual(normalize.canonical_amenity("cenotes"), "cenote")
+        self.assertEqual(normalize.canonical_amenity("natural pool"), "cenote")
 
 
 class NormalizeAmenitiesTest(unittest.TestCase):

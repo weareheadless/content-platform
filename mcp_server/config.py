@@ -15,7 +15,10 @@ from dotenv import load_dotenv
 # Load .env from /REAIupdate (shared secrets: OpenRouter, Drive, Brevo).
 load_dotenv(Path(os.getenv("REAI_ROOT", "/REAIupdate")) / ".env")
 # Also load a local /MCP/.env if present (MCP-specific overrides).
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+# override=True so MCP's own .env can replace shared values (e.g. a dedicated
+# OpenRouter key) instead of being silently ignored by python-dotenv's default
+# no-override behaviour.
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
 # ── Root ────────────────────────────────────────────────────────────────────
 MCP_ROOT = Path(os.getenv("MCP_ROOT", "/MCP"))

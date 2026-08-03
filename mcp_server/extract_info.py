@@ -30,6 +30,11 @@ EXTRACT_TYPES = {"brochure", "price_list"}
 
 # ── Prompt ─────────────────────────────────────────────────────────────────
 
+# The fixed amenity checklist the LLM maps features to (single source of truth
+# in normalize.CANONICAL_AMENITIES). Kept in sync so the prompt and the
+# canonicalizer agree — variants like "plunge pool" collapse into "pool".
+_AMENITY_CHECKLIST = ", ".join(normalize.CANONICAL_AMENITIES)
+
 EXTRACT_PROMPT = """You are a real-estate data extraction engine. Extract a SHORT structured summary from this document for the development "{dev_name}".
 
 Return ONLY JSON with this exact schema:
@@ -38,15 +43,18 @@ Return ONLY JSON with this exact schema:
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or '4-Bed Villas' or null",
   "amenities": ["pool", "gym", "rooftop", ...],
-  "description": "one concise 1-2 sentence factual summary of what this document contains",
+  "region": "e.g. 'Aldea Zama', 'Region 10', 'La Veleta', 'Puerto Cancun' or null",
+  "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
   "confidence": <0.0 to 1.0 — how confident you are the extracted facts are complete and accurate>
 }}
 
 Rules:
 - price_range: the overall range or starting price mentioned. If only one price, use "from X". If none, null.
 - unit_types: the unit configurations mentioned (bedrooms, types). If none, null.
-- amenities: list the actual amenities mentioned (pool, gym, spa, rooftop, beach club, parking, security, elevator, jacuzzi, etc.). If none, [].
-- description: what THIS document is (e.g. "Official price list with unit availability and prices in MXN.").
+- amenities: CRITICAL — this is a FIXED CHECKLIST of allowed categories. Scan the ENTIRE text for EVERY feature mentioned (community amenities AND unit/villa features like plunge pool, outdoor kitchen, private garden, terrace, rooftop bar, fire pit, sunbathing area). Map each to the closest category below and include it. Do NOT skip amenities even if they appear as a list or in a section labeled "Amenities". Do NOT invent categories outside this list. Only use [] if NO features are mentioned at all.
+  Allowed categories: {checklist}
+- region: the specific neighborhood/zone/area within the city where the development is located (e.g. "Aldea Zama", "Region 10", "La Veleta", "Puerto Cancun", "Centro"). If only the city is mentioned, null.
+- description: FACT-DENSE, not marketing fluff. State the development's concrete, verifiable attributes: size (hectares, number of units), location specifics, notable design/construction details, sustainability features, and any distinctive facts. Use numbers and specifics from the text. AVOID empty adjectives like "luxury", "exclusive", "premium", "unique", "beautiful", "tropical paradise", "lifestyle" — if you can't state a concrete fact, say less. Do NOT invent facts not in the text.
 - confidence: 0.9+ if the text is clean and complete; 0.5-0.8 if partial/OCR-garbled; below 0.5 if mostly unreadable.
 - Do NOT invent data. Keep it SHORT — this is a summary, not a full extraction.
 
@@ -132,6 +140,71 @@ def _repair_json(content: str) -> dict | None:
 
 # ── Extraction ─────────────────────────────────────────────────────────────
 
+# Max chars of the document prefix to always include (price/description).
+_TEXT_PREFIX_CHARS = 1500
+# Max total chars to send to the LLM (token-budget protection).
+_TEXT_MAX_CHARS = 4000
+# Chars of context to include around each amenity keyword hit.
+_AMENITY_WINDOW = 400
+# Amenity keywords to scan for (EN/ES) so we can pull in the amenity section
+# even when it appears late in the document.
+_AMENITY_KEYWORDS = (
+    "amenit", "alberca", "piscina", "gimnasio", "gym", "pool", "jacuzzi",
+    "spa", "rooftop", "azotea", "beach club", "club de playa", "temazcal",
+    "sauna", "cenote", "padel", "parking", "estacionamiento", "seguridad",
+    "security", "elevador", "elevator", "yoga", "restaurante", "restaurant",
+    "cowork", "co-working", "terraza", "terrace", "jardin", "garden",
+)
+
+
+def _amenity_aware_text(text: str) -> str:
+    """Return a bounded slice of `text` that includes the prefix plus windows
+    around amenity keywords, so amenities aren't lost to truncation."""
+    if len(text) <= _TEXT_MAX_CHARS:
+        return text
+
+    # Always include the prefix (price/description usually appear early).
+    parts = [text[:_TEXT_PREFIX_CHARS]]
+    low = text.lower()
+    seen: set[int] = set()
+
+    for kw in _AMENITY_KEYWORDS:
+        start = 0
+        while True:
+            idx = low.find(kw, start)
+            if idx == -1:
+                break
+            # Only add a window if it's beyond the prefix we already include.
+            if idx >= _TEXT_PREFIX_CHARS:
+                lo = max(0, idx - _AMENITY_WINDOW // 2)
+                hi = min(len(text), idx + _AMENITY_WINDOW)
+                # Avoid duplicate overlapping windows.
+                if not any(lo < s < hi for s in seen):
+                    parts.append(text[lo:hi])
+                    seen.add(lo)
+            start = idx + len(kw)
+
+    joined = "\n\n".join(parts)
+    return joined[:_TEXT_MAX_CHARS]
+
+
+def _keyword_amenities(text: str) -> list[str]:
+    """Deterministic amenity extraction via keyword scan (EN/ES).
+
+    Scans the full text for amenity keywords and maps them to canonical
+    categories. Used as a fallback when the LLM returns [] for amenities
+    despite them being present (deepseek-v4-flash is sometimes inconsistent).
+    """
+    low = text.lower()
+    found: list[str] = []
+    for canonical, synonyms in normalize.AMENITY_SYNONYMS.items():
+        for syn in synonyms:
+            if syn in low:
+                found.append(canonical)
+                break
+    return normalize.normalize_amenities(found)
+
+
 def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     """Extract a short structured summary from one document's text."""
     doc_type = doc.get("doc_type")
@@ -151,8 +224,15 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
 
     # Cap input text: deepseek-v4-flash burns its token budget on reasoning
     # over long garbled OCR text (finish_reason='length', empty output).
-    # The summary only needs the key facts, which appear early in the doc.
-    prompt = EXTRACT_PROMPT.format(dev_name=dev_name, text=text[:3000])
+    # We keep the doc prefix (price/description usually appear early) PLUS
+    # windows around amenity keywords, which often appear later in the doc
+    # (after floor plans / layouts). This captures amenities without feeding
+    # the whole (possibly garbled) document to the model.
+    prompt = EXTRACT_PROMPT.format(
+        dev_name=dev_name,
+        text=_amenity_aware_text(text),
+        checklist=_AMENITY_CHECKLIST,
+    )
     result = _call_llm_json(prompt)
     if result is None:
         return None
@@ -162,11 +242,26 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
     result.setdefault("amenities", [])
+    result.setdefault("region", None)
     result.setdefault("description", "")
     result.setdefault("confidence", None)
 
     # Canonicalize amenities to the fixed vocabulary (see NORMALIZATION.md).
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
+
+    # Deterministic fallback: deepseek-v4-flash is sometimes inconsistent and
+    # returns [] for amenities even when they're clearly in the text. If the
+    # LLM found none but the text contains amenity keywords, fill them in from
+    # a keyword scan so amenities are never lost to model flakiness.
+    if not result["amenities"]:
+        kw_amenities = _keyword_amenities(text)
+        if kw_amenities:
+            result["amenities"] = kw_amenities
+            # Downgrade confidence slightly since amenities came from a
+            # heuristic rather than the LLM.
+            if result.get("confidence") is not None:
+                result["confidence"] = round(result["confidence"] * 0.9, 2)
+
     return result
 
 

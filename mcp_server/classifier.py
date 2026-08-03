@@ -17,6 +17,7 @@ import re
 BROCHURE_KEYWORDS = [
     "brochure", "folleto", "presentacion", "presentation", "catalogo", "catalog",
     "dossier", "deck", "pitch", "flyer", "trifold", "brouchure", "brochuras",
+    "amenidades", "amenities", "amenity",
 ]
 
 PRICE_LIST_KEYWORDS = [

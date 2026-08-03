@@ -418,7 +418,12 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     price_lists = [e["data"] for e in extractions if e["doc_type"] == "price_list"]
     price_list = next((p for p in price_lists if p.get("price_range")), None) \
         or (price_lists[0] if price_lists else None)
-    brochure = next((e["data"] for e in extractions if e["doc_type"] == "brochure"), None)
+    brochures = [e["data"] for e in extractions if e["doc_type"] == "brochure"]
+    # Prefer the brochure that actually has amenities (a dev may have several
+    # brochures — e.g. an Issuu link page with no content plus the real
+    # amenities brochure). Fall back to the first brochure.
+    brochure = next((b for b in brochures if b.get("amenities")), None) \
+        or (brochures[0] if brochures else None)
 
     price_range = None
     currency = None
@@ -448,6 +453,13 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     elif price_list and price_list.get("description"):
         description = price_list["description"]
 
+    # Region/neighborhood (from brochure, fall back to price_list).
+    region = None
+    if brochure and brochure.get("region"):
+        region = brochure["region"]
+    elif price_list and price_list.get("region"):
+        region = price_list["region"]
+
     # Confidence: worst of the contributing docs (honest signal).
     confidences = [e["data"].get("confidence") for e in extractions
                    if e["data"].get("confidence") is not None]
@@ -458,6 +470,7 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "currency": currency,
         "unit_types": unit_types,
         "amenities": amenities,
+        "region": region,
         "description": description,
         "confidence": confidence,
         "sources": [e["doc_type"] for e in extractions],
