@@ -202,6 +202,132 @@ def normalize_price(amount: float | None, currency_code: str | None) -> tuple[fl
     return amount, cur
 
 
+# ── Price range parsing (deterministic) ────────────────────────────────────
+
+# Currency tokens (EN/ES) that may appear next to a price. Ordered so longer
+# tokens match first (e.g. "MXN" before "M", "USD" before "US").
+_CURRENCY_TOKENS: list[tuple[str, str]] = [
+    ("mexican pesos", "MXN"), ("pesos mexicanos", "MXN"), ("pesos", "MXN"),
+    ("mxn", "MXN"), ("mx$", "MXN"), ("usd", "USD"), ("dlls", "USD"),
+    ("dolares", "USD"), ("dólares", "USD"), ("dollars", "USD"), ("us$", "USD"),
+    ("cad", "CAD"), ("canadian", "CAD"), ("eur", "EUR"), ("euros", "EUR"),
+    ("€", "EUR"), ("$", None),  # bare $ is ambiguous — resolved below
+]
+
+# Currency symbols that unambiguously map to a currency.
+_SYMBOL_CURRENCY = {"$": None, "€": "EUR", "C$": "CAD", "US$": "USD", "MX$": "MXN"}
+
+# A price number: 1,234,567 or 1234567 or 1.5 (millions) — with optional
+# thousands separators. We capture the raw digits for later cleaning.
+_PRICE_NUM_RE = re.compile(r"\d[\d,]*\.?\d*")
+
+# Currency code/symbol that appears immediately before or after a price number.
+_CURRENCY_BEFORE_RE = re.compile(r"(?i)(mxn|usd|cad|eur|mx\$|us\$|c\$|\$|€|dlls|pesos|dolares|dólares|dollars|euros)\s*$")
+_CURRENCY_AFTER_RE = re.compile(r"^\s*(?i)(mxn|usd|cad|eur|mx\$|us\$|c\$|\$|€|dlls|pesos|dolares|dólares|dollars|euros)")
+
+
+def _clean_number(raw: str) -> float:
+    """Convert a raw price token like '1,234,567' or '1.5' to a float.
+
+    Handles both comma-thousands (1,234,567) and dot-decimal (1.5 million).
+    A single trailing dot is dropped; a single comma is treated as a
+    thousands separator.
+    """
+    s = raw.strip()
+    if not s:
+        return 0.0
+    # Drop trailing separators.
+    s = s.rstrip(".,")
+    if "," in s and "." in s:
+        # Mixed: assume comma = thousands, dot = decimal (e.g. 1,234.56).
+        s = s.replace(",", "")
+    elif "," in s:
+        # Only commas: could be thousands (1,234) or decimal (1,5 in ES).
+        # If there's exactly one comma and it's followed by 1-2 digits and
+        # the integer part is small, treat as decimal; else thousands.
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) <= 2 and len(parts[0]) <= 3:
+            s = parts[0] + "." + parts[1]
+        else:
+            s = s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def _detect_currency(price_range: str) -> str:
+    """Detect the currency from a price_range string.
+
+    Returns a supported currency code (MXN/USD/CAD/EUR) or "MXN" as the
+    default when no explicit currency is found. Detection is deterministic:
+    it scans for currency tokens/symbols near price numbers.
+    """
+    if not price_range:
+        return "MXN"
+    low = price_range.lower()
+
+    # Explicit currency codes/symbols anywhere in the string.
+    for token, code in _CURRENCY_TOKENS:
+        if token in low:
+            if code is not None:
+                return code
+            # Bare "$" — ambiguous. Resolve by looking at the number scale:
+            # Riviera Maya prices in USD are typically 100k-2M; MXN are
+            # typically 2M-20M. This is a heuristic fallback only.
+            nums = [float(x.replace(",", "")) for x in _PRICE_NUM_RE.findall(price_range)]
+            if nums and max(nums) >= 2_000_000:
+                return "MXN"
+            return "USD"
+
+    # No explicit currency — default to MXN (the catalog's default currency).
+    return "MXN"
+
+
+def parse_price_range(price_range: str | None) -> dict:
+    """Deterministically parse a price_range string into structured parts.
+
+    Returns:
+        {
+          "raw": str | None,          # original string
+          "min": float | None,        # lowest price found
+          "max": float | None,        # highest price found
+          "currency": str,            # MXN/USD/CAD/EUR (default MXN)
+          "has_price": bool,          # whether any price was found
+        }
+
+    Handles:
+      - 'from 429,000 USD'            -> min=max=429000, currency=USD
+      - '2,000,000 - 2,500,000 MXN'   -> min=2M, max=2.5M, currency=MXN
+      - '450,000 - 1,200,000'         -> min=450k, max=1.2M, currency=MXN (default)
+      - 'from $450,000'               -> min=max=450k, currency=USD (heuristic)
+      - None / ''                     -> all None, has_price=False
+    """
+    if not price_range:
+        return {"raw": price_range, "min": None, "max": None,
+                "currency": "MXN", "has_price": False}
+
+    currency_code = _detect_currency(price_range)
+    nums = [_clean_number(m) for m in _PRICE_NUM_RE.findall(price_range)]
+    # Handle "1.5M" / "2.2M" / "1.5 million" shorthand (multiply by 1e6).
+    for m in re.finditer(r"(\d[\d,]*\.?\d*)\s*[mM](?:illion)?\b", price_range):
+        nums.append(_clean_number(m.group(1)) * 1_000_000)
+    # Drop implausible prices (e.g. a year like 2026, or a tiny number that
+    # is clearly not a price). Keep numbers >= 10,000 (real-estate prices).
+    prices = [n for n in nums if n >= 10_000]
+    if not prices:
+        return {"raw": price_range, "min": None, "max": None,
+                "currency": currency_code, "has_price": False}
+
+    return {
+        "raw": price_range,
+        "min": min(prices),
+        "max": max(prices),
+        "currency": currency_code,
+        "has_price": True,
+    }
+
+
 # ── Location ───────────────────────────────────────────────────────────────
 
 # Known Riviera Maya area names (case-insensitive). Kept simple per spec.

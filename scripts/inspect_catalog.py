@@ -290,6 +290,7 @@ def cmd_validate(limit=20, show_all=False):
         missing = ", ".join(r["missing"]) if r["missing"] else "complete"
         docs = "docs" if r["has_docs"] else "no docs"
         print(f"  {status} {name} ({r['slug']}) — {missing} — {docs}")
+        print(f"      ↳ {r['reason']}")
 
 
 def main():

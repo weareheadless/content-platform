@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import config, db, links
 from . import extract_info
+from . import normalize
 
 log = logging.getLogger(__name__)
 
@@ -68,14 +69,8 @@ def _parse_price_range(price_range: str) -> tuple[float | None, float | None]:
     Handles 'from 429,000 USD', '2,000,000 - 2,500,000 MXN', '450,000 - 1,200,000'.
     Returns (min, max) or (None, None) if no numbers found.
     """
-    if not price_range:
-        return None, None
-    nums = [float(x.replace(",", "")) for x in re.findall(r"[\d,]+\.?\d*", price_range)]
-    if not nums:
-        return None, None
-    if len(nums) == 1:
-        return nums[0], nums[0]
-    return min(nums), max(nums)
+    parsed = normalize.parse_price_range(price_range)
+    return parsed["min"], parsed["max"]
 
 
 def search_by_criteria(location: str | None = None, max_price: float | None = None,
@@ -152,10 +147,17 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
             if not structured:
                 continue  # no price data — can't filter reliably
             price_range = structured.get("price_range")
-            pmin, pmax = _parse_price_range(price_range)
+            parsed = normalize.parse_price_range(price_range)
+            pmin, pmax = parsed["min"], parsed["max"]
             if pmin is None:
                 continue  # no price data — can't filter reliably
-            src_cur = structured.get("currency") or "USD"
+            # Currency is detected deterministically from the price string
+            # itself (not the separate LLM `currency` field, which can be
+            # inconsistent). Fall back to the LLM field only if detection
+            # found no explicit currency.
+            src_cur = parsed["currency"]
+            if src_cur == "MXN" and (structured.get("currency") or "").upper() in ("USD", "CAD", "EUR"):
+                src_cur = structured.get("currency").upper()
             # Convert min/max to target currency.
             pmin_c = cur.convert(pmin, src_cur, currency)
             pmax_c = cur.convert(pmax, src_cur, currency)
@@ -230,8 +232,13 @@ def compare_developments(names: list[str], currency: str = "USD") -> dict:
         price_display = None
         price_range = structured.get("price_range")
         if price_range:
-            pmin, pmax = _parse_price_range(price_range)
-            src_cur = structured.get("currency") or "USD"
+            parsed = normalize.parse_price_range(price_range)
+            pmin, pmax = parsed["min"], parsed["max"]
+            # Deterministic currency from the price string; fall back to the
+            # LLM field only if detection found no explicit currency.
+            src_cur = parsed["currency"]
+            if src_cur == "MXN" and (structured.get("currency") or "").upper() in ("USD", "CAD", "EUR"):
+                src_cur = structured.get("currency").upper()
             if pmin is not None:
                 pmin_c = cur.convert(pmin, src_cur, currency)
                 pmax_c = cur.convert(pmax, src_cur, currency)
@@ -433,6 +440,16 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     elif brochure and brochure.get("price_range"):
         price_range = brochure["price_range"]
         currency = brochure.get("currency")
+
+    # Deterministic currency detection: derive the currency from the price
+    # string itself (single source of truth) so it's consistent with the
+    # numbers. Fall back to the LLM field only if detection found no explicit
+    # currency (i.e. it defaulted to MXN but the LLM said otherwise).
+    if price_range:
+        parsed = normalize.parse_price_range(price_range)
+        detected = parsed["currency"]
+        if detected != "MXN" or not currency:
+            currency = detected
 
     unit_types = None
     if brochure and brochure.get("unit_types"):

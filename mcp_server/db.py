@@ -228,6 +228,30 @@ def list_developments(limit: int = 100, offset: int = 0) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def list_crawl_targets(limit: int = 20) -> list[dict]:
+    """Select the next batch of developments to crawl.
+
+    Returns developments that:
+      - have a Drive folder, AND
+      - have NO documents yet, AND
+      - have NOT been attempted yet (not in crawl_state).
+
+    Excluding devs already in `crawl_state` is what stops empty folders
+    (a-nah-hunab, acanto, adora, ...) from reappearing in every batch — they
+    were attempted, found empty, and marked done, so they must not be
+    re-selected. Only genuinely new devs are returned.
+    """
+    rows = get_conn().execute(
+        """SELECT d.* FROM developments d
+           WHERE d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
+             AND d.slug NOT IN (SELECT DISTINCT dev_slug FROM documents)
+             AND d.slug NOT IN (SELECT DISTINCT dev_slug FROM crawl_state)
+           ORDER BY d.slug LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def count_developments() -> int:
     return get_conn().execute("SELECT COUNT(*) FROM developments").fetchone()[0]
 

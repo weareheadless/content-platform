@@ -393,9 +393,13 @@ def main():
             log.error(f"Development '{args.slug}' not found in catalog")
             sys.exit(1)
     else:
-        targets = db.list_developments(limit=args.limit or 100000)
-        # Only crawl devs with a drive folder.
-        targets = [d for d in targets if d.get("drive_folder_id")]
+        # Batch selection: only genuinely new devs (with a Drive folder, no
+        # documents, and not yet attempted). This stops empty folders from
+        # reappearing in every batch.
+        targets = db.list_crawl_targets(limit=args.limit or 20)
+        if not targets:
+            log.info("No new developments to crawl (all with folders already attempted or have docs)")
+            return
 
     log.info(f"Crawling {len(targets)} developments (limit={args.limit})")
 

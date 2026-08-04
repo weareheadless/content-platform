@@ -59,6 +59,49 @@ class ValidateDevelopmentTest(unittest.TestCase):
             result = validation.validate_development(dev, structured)
         self.assertFalse(result["has_docs"])
 
+    def test_reason_empty_drive_folder(self):
+        # No docs + crawl done -> clear "empty folder" reason (data problem).
+        dev = self._dev(location="Tulum")
+        structured = {}
+        with mock.patch("mcp_server.validation.db.get_documents", return_value=[]), \
+             mock.patch("mcp_server.validation.db.get_crawl_state",
+                        return_value={"status": "done", "error": None}):
+            result = validation.validate_development(dev, structured)
+        self.assertIn("drive folder empty", result["reason"])
+        self.assertEqual(result["crawl_status"], "done")
+
+    def test_reason_crawl_failed(self):
+        # No docs + crawl failed -> reason includes the error.
+        dev = self._dev(location="Tulum")
+        structured = {}
+        with mock.patch("mcp_server.validation.db.get_documents", return_value=[]), \
+             mock.patch("mcp_server.validation.db.get_crawl_state",
+                        return_value={"status": "failed", "error": "timeout"}):
+            result = validation.validate_development(dev, structured)
+        self.assertIn("crawl failed", result["reason"])
+        self.assertIn("timeout", result["reason"])
+
+    def test_reason_not_crawled(self):
+        # No docs + no crawl_state -> "not crawled yet".
+        dev = self._dev(location="Tulum")
+        structured = {}
+        with mock.patch("mcp_server.validation.db.get_documents", return_value=[]), \
+             mock.patch("mcp_server.validation.db.get_crawl_state", return_value=None):
+            result = validation.validate_development(dev, structured)
+        self.assertIn("not crawled yet", result["reason"])
+
+    def test_reason_extraction_incomplete(self):
+        # Docs exist but extraction produced nothing -> extraction problem.
+        dev = self._dev(location="Tulum")
+        structured = {"price_range": None, "description": None, "amenities": []}
+        with mock.patch("mcp_server.validation.db.get_documents", return_value=[{"id": 1}]), \
+             mock.patch("mcp_server.validation.db.get_crawl_state",
+                        return_value={"status": "done", "error": None}):
+            result = validation.validate_development(dev, structured)
+        self.assertIn("no price or description", result["reason"])
+        self.assertIn("no amenities", result["reason"])
+        self.assertTrue(result["has_docs"])
+
 
 class SummarizeTest(unittest.TestCase):
     def test_summarize(self):

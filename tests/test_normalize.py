@@ -162,5 +162,68 @@ class ExtractLocationRawTest(unittest.TestCase):
         self.assertIsNone(normalize.extract_location_raw(""))
 
 
+class ParsePriceRangeTest(unittest.TestCase):
+    def test_from_usd(self):
+        p = normalize.parse_price_range("from 429,000 USD")
+        self.assertEqual(p["min"], 429000.0)
+        self.assertEqual(p["max"], 429000.0)
+        self.assertEqual(p["currency"], "USD")
+        self.assertTrue(p["has_price"])
+
+    def test_range_mxn(self):
+        p = normalize.parse_price_range("2,000,000 - 2,500,000 MXN")
+        self.assertEqual(p["min"], 2000000.0)
+        self.assertEqual(p["max"], 2500000.0)
+        self.assertEqual(p["currency"], "MXN")
+
+    def test_range_no_currency_defaults_mxn(self):
+        p = normalize.parse_price_range("450,000 - 1,200,000")
+        self.assertEqual(p["min"], 450000.0)
+        self.assertEqual(p["max"], 1200000.0)
+        self.assertEqual(p["currency"], "MXN")
+
+    def test_bare_dollar_heuristic(self):
+        # Small price with bare $ -> USD.
+        p = normalize.parse_price_range("from $450,000")
+        self.assertEqual(p["currency"], "USD")
+        # Large price with bare $ -> MXN (heuristic).
+        p = normalize.parse_price_range("from $4,500,000")
+        self.assertEqual(p["currency"], "MXN")
+
+    def test_pesos_token(self):
+        p = normalize.parse_price_range("desde 3,500,000 pesos")
+        self.assertEqual(p["min"], 3500000.0)
+        self.assertEqual(p["currency"], "MXN")
+
+    def test_usd_prefix(self):
+        p = normalize.parse_price_range("USD 750,000")
+        self.assertEqual(p["min"], 750000.0)
+        self.assertEqual(p["currency"], "USD")
+
+    def test_million_shorthand(self):
+        p = normalize.parse_price_range("1.5M - 2.2M")
+        self.assertEqual(p["min"], 1500000.0)
+        self.assertEqual(p["max"], 2200000.0)
+
+    def test_no_price(self):
+        p = normalize.parse_price_range("price on request")
+        self.assertFalse(p["has_price"])
+        self.assertIsNone(p["min"])
+        self.assertIsNone(p["max"])
+
+    def test_empty_and_none(self):
+        for c in (None, ""):
+            p = normalize.parse_price_range(c)
+            self.assertFalse(p["has_price"])
+            self.assertIsNone(p["min"])
+            self.assertIsNone(p["max"])
+
+    def test_ignores_years(self):
+        # A year like 2026 should not be treated as a price.
+        p = normalize.parse_price_range("Delivery 2026, from 429,000 USD")
+        self.assertEqual(p["min"], 429000.0)
+        self.assertEqual(p["max"], 429000.0)
+
+
 if __name__ == "__main__":
     unittest.main()
