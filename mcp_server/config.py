@@ -132,6 +132,9 @@ MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
 # Max documents of each key type per development (e.g. 2 brochures, 2 price
 # lists). Prevents grabbing every brochure variant from a large folder.
 MAX_DOCS_PER_TYPE = int(os.getenv("MCP_MAX_DOCS_PER_TYPE", "2"))
+# If a Drive folder listing returns fewer than this many files, re-list once
+# to rule out a transient listing failure (which can return a tiny subset).
+MIN_FILES_RETRY_THRESHOLD = int(os.getenv("MCP_MIN_FILES_RETRY_THRESHOLD", "5"))
 # Max sample files to list per folder in the structure tree (so the LLM sees
 # what's in each folder without listing thousands of files).
 TREE_SAMPLE_FILES = int(os.getenv("MCP_TREE_SAMPLE_FILES", "5"))

@@ -201,6 +201,17 @@ def process_development(dev: dict) -> dict:
     files = drive.list_folder_files(folder_id)
     log.info(f"[{slug}] Found {len(files)} relevant files")
 
+    # Transient Drive listing failures can return a suspiciously small subset
+    # (e.g. Alux 33 returned only 2 registration forms on first pass, but a
+    # re-list found 19 real docs). If we found very few files, re-list once to
+    # confirm before treating the folder as (nearly) empty.
+    if 0 < len(files) < config.MIN_FILES_RETRY_THRESHOLD:
+        log.warning(f"[{slug}] Only {len(files)} files found — re-listing to rule out a transient failure")
+        retry_files = drive.list_folder_files(folder_id)
+        if len(retry_files) > len(files):
+            log.info(f"[{slug}] Re-list found {len(retry_files)} files (was {len(files)}) — using re-listed set")
+            files = retry_files
+
     # Detect sub-developments (properties, not developers). If the folder
     # contains complete sub-developments, we process them separately and only
     # crawl the parent's root-level files here.

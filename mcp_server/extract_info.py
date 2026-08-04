@@ -93,19 +93,26 @@ def _call_llm_json(prompt: str, max_tokens: int = 800) -> dict | None:
                 timeout=120,
             )
             content = resp.choices[0].message.content
+            finish = resp.choices[0].finish_reason
             if not content:
-                log.warning(f"LLM returned empty content (finish={resp.choices[0].finish_reason})")
+                log.warning(f"LLM returned empty content (finish={finish})")
                 continue
 
             try:
                 return json.loads(content)
             except json.JSONDecodeError:
-                # Truncated JSON — try to repair by closing open structures.
+                # Truncated JSON. If the model hit its token limit, the JSON is
+                # incomplete — retry with a higher budget rather than accepting
+                # a repaired-but-truncated result (which yields garbage like a
+                # description of just "AL").
+                if finish == "length":
+                    log.warning(f"JSON truncated (finish=length), retrying with budget {budget * 2}")
+                    continue
+                # Otherwise try to repair (e.g. a stray unclosed brace).
                 repaired = _repair_json(content)
                 if repaired is not None:
                     return repaired
-                log.warning(f"JSON parse failed (finish={resp.choices[0].finish_reason}), "
-                            f"retrying with budget {budget * 2}")
+                log.warning(f"JSON parse failed (finish={finish}), retrying with budget {budget * 2}")
                 continue
         except Exception as e:
             log.warning(f"LLM extraction failed: {e}")
@@ -235,7 +242,19 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     )
     result = _call_llm_json(prompt)
     if result is None:
-        return None
+        # LLM extraction failed entirely (e.g. repeated truncation). Still
+        # return a minimal record with keyword-derived amenities so the dev
+        # isn't completely empty — better to have partial data than none.
+        kw_amenities = _keyword_amenities(text)
+        return {
+            "price_range": None,
+            "currency": "unknown",
+            "unit_types": None,
+            "amenities": kw_amenities,
+            "region": None,
+            "description": "",
+            "confidence": 0.1,
+        }
 
     # Ensure schema fields exist.
     result.setdefault("price_range", None)
