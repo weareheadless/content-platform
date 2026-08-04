@@ -1,6 +1,6 @@
 # Casamigo MCP — Handover
 
-> **Date:** 2026-08-02
+> **Date:** 2026-08-04
 > **Audience:** Next AI agent continuing this project
 > **Location:** `/MCP`
 > **Read first:** `PROJECT_STATUS.md`, `ARCHITECTURE.md`, `NORMALIZATION.md`, `PHASES.md`
@@ -21,22 +21,41 @@ request a callback.
 
 ---
 
-## 2. Current state (measured 2026-08-02)
+## 2. Current state (measured 2026-08-04)
 
 | Metric | Value |
 |---|---|
 | Developments seeded | **698** |
-| Developments with Drive folder | ~613 |
-| Developments crawled | **21** |
-| Documents cataloged | **356** |
-| Structured extractions | **64** |
-| Leads captured | **20** |
-| Valid developments (location+price+amenities) | **9** |
-| Storage used | ~1.5 GB |
+| Developments with Drive folder | **613** |
+| Developments attempted (crawl_state) | **57** |
+| Developments with documents (crawled) | **42** |
+| Documents cataloged | **730** |
+| Structured extractions | **~110** |
+| Valid developments (location+price+amenities) | **32** |
+| Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
 `search_developments`, `compare_developments`, `get_development_data`,
 `request_callback`.
+
+### Batch crawl results (this session, 10 new devs)
+
+| Dev | Docs | Valid | Notes |
+|---|---|---|---|
+| amistad | 12 | ❌ | only `other` images, no key docs |
+| amour-by-giada | 20 | ✅ | price 117k USD, 7 amenities, Aldea Zama |
+| anah-baha-prncipe | 0 | ❌ | empty Drive folder |
+| anah-village | 0 | ❌ | empty Drive folder |
+| andalucia-condo | 18 | ✅ | price 2.15-3.3M MXN, 3 amenities |
+| angelique | 20 | ✅ | price 3.2-5.8M MXN, 9 amenities |
+| antal | 20 | ✅ | no price, 4 amenities, Region 12 |
+| ardeh | 18 | ❌ | brochures are marketing-only text (amenities in images) |
+| areia-tulum | 15 | ❌ | only availability maps + images, no key docs |
+| arhat | 19 | ✅ | no price, 6 amenities, Region 15 |
+
+**Success rate: 5/10 valid (50%).** Of the 5 invalid: 2 are empty Drive
+folders (data problem), 3 are extraction-limited (no key docs or marketing-only
+text). All rejections now carry an accurate, human-readable reason (see §6.2).
 
 ---
 
@@ -95,100 +114,152 @@ mcp_server/server.py  (MCP server, stdio + streamable HTTP)
 
 ---
 
-## 5. What was just done (this session)
+## 5. What was done recently (this session)
 
-### 5.1 OAuth token fixed
-- **Problem:** Google revoked the refresh token (`invalid_grant`), so the crawl
-  fell back to the service account (which can't access public folders).
-- **Fix:** User **published the OAuth app to production** in Google Cloud
-  Console (stops 7-day refresh-token expiry), then regenerated the token.
-- **Token location:** `/REAIupdate/token.json` (config reads this path).
-  A copy also exists at `/MCP/token.json` (untracked, gitignored).
-- **Verified working:** Drive auth succeeds, lists 2420 files from agama folder.
+### 5.1 Extraction quality overhaul (COMMITTED — `acb2d65`)
+The extraction pipeline was substantially improved. All of this is committed:
 
-### 5.2 Crawl budget (structural fix)
-- **Problem:** crawler downloaded thousands of files (4000+ docs, 2.1 GB).
-- **Fix:** `select_files_for_download` enforces a per-dev budget:
-  - `MAX_FILES_PER_DEV=20` (hard cap)
-  - `MAX_IMAGES_PER_DEV=12`
-  - `MAX_OTHER_DOCS_PER_DEV=3`
-  - `MAX_DOCS_PER_TYPE=2` (e.g. 2 brochures max)
-- **Result:** 21 devs crawled, 356 docs, ~20 docs/dev.
+1. **Checklist-based amenity prompt** — the LLM maps any mentioned feature to a
+   fixed checklist of canonical categories (from `normalize.CANONICAL_AMENITIES`),
+   so "plunge pool" and "pool" both land in `pool`, enabling reliable comparative
+   search.
+2. **Riviera Maya wellness categories** — added `sauna` (collapses
+   temazcal/temascal/steam room/baño de vapor), `cenote`, plus yoga, hammock,
+   etc. in `normalize.py`.
+3. **Amenity-aware truncation** — `_amenity_aware_text()` keeps the doc prefix
+   PLUS windows around amenity keywords found anywhere in the text, so amenities
+   past the old 3000-char cutoff are no longer lost.
+4. **Deterministic amenity fallback** — `_keyword_amenities()` fills in amenities
+   via keyword scan when `deepseek-v4-flash` is inconsistent and returns `[]`
+   despite amenities being present.
+5. **Fact-dense descriptions** — the description is now a FACT-DENSE summary of
+   concrete verifiable attributes (sizes, unit counts, distances, dates) instead
+   of generic marketing fluff. This was a deliberate change after the user
+   rejected the fluffy "marketing pitch" version.
+6. **Region/neighborhood extraction** — new `region` field captured from the
+   brochure and surfaced in `_build_structured`.
+7. **"Amenidades" classification** — added `amenidades`/`amenities` to brochure
+   keywords (was classified as `other`, so amenity lists were never extracted).
+8. **Brochure selection** — `_build_structured` now prefers the brochure that
+   actually has amenities over the first one (which was often an Issuu link page
+   with `[]`).
+9. **`--re-extract-llm` flag** on `scripts/re_extract_text.py` — re-runs LLM
+   extraction on all primary docs WITHOUT re-OCR'ing text. This is the key tool
+   for re-running extraction after prompt changes.
 
-### 5.3 Sub-development detection (LLM folder-tree analysis)
-- **Problem:** some folders contain multiple developments (e.g. `agama` has
-  KUNE, SONNI, DUNA sub-folders).
-- **Fix:** `tree.py` builds a compact folder tree (folder names + file counts +
-  sample files). `structure_classifier.py` sends it to the LLM to identify
-  complete sub-developments. Wired into the crawler.
-- **Rule:** we list properties, not developers. Sub-developments that already
-  exist are skipped; new ones are created; duplicate hierarchies are flagged
-  for review (not crawled until reviewed).
+### 5.2 Crawler robustness (UNCOMMITTED — see §7)
+Two fixes are in the working tree but NOT yet committed:
 
-### 5.4 Validation gate
-- `validation.py` checks each dev has: location, price/description, amenities.
-- `inspect_catalog.py validate` CLI to run it.
-- **Current:** 9/21 crawled devs are valid. The gap is "missing amenities."
+1. **Retry on low file count** (`scripts/crawl_basetotal_pdfs.py` +
+   `config.MIN_FILES_RETRY_THRESHOLD`): if a Drive listing returns 1-4 files,
+   re-list once to rule out a transient failure. This fixed the Alux 33 case
+   where the first pass found only 2 registration forms but a re-list found 19
+   real docs.
+2. **Truncation retry** (`mcp_server/extract_info.py`): if the LLM hits its
+   token limit mid-JSON (`finish_reason='length'`), retry with a higher budget
+   instead of accepting a repaired-but-truncated result (which yielded garbage
+   like a description of just `"AL"`).
+3. **Minimal-record fallback** (`mcp_server/extract_info.py`): if LLM extraction
+   fails entirely, still return a minimal record with keyword-derived amenities
+   so the dev isn't completely empty.
 
-### 5.5 Amenity extraction issue (IN PROGRESS — see §6)
-- **Problem:** 12/21 crawled devs have price/description but **no amenities**.
-- **Root cause:** image-heavy brochures (Issuu links, thin text layer of
-  200-600 chars) skip OCR because `TEXT_MIN_CHARS` was 200. The amenities are
-  in the images, not the text layer.
-- **Fix started:** raised `TEXT_MIN_CHARS` to 1000 (in `config.py`, uncommitted)
-  and created `scripts/re_extract_text.py` (untracked) to re-OCR sparse docs.
+### 5.3 Batch crawl results
+We crawled devs in batches of 20 (alphabetical). Results:
+
+| Batch | Devs | Empty folders | Content devs | New valid |
+|---|---|---|---|---|
+| Batch 1 (a-nah-hunab → amara) | 20 | 13 (65%) | 7 | +4 |
+| Batch 2 (alizee → amanatura) | 20 | 13 (65%) | 7 | +4 |
+| Batch 3 (alux-33 re-crawl) | 1 | 0 | 1 | +1 |
+| Batch 4 (amanecer → amira-district) | 20 | 13 (65%) | 7 | +5 |
+| Batch 5 (amistad → arhat, new batch-selection) | 10 | 2 (20%) | 8 | +5 |
+
+**Valid count went from 9 → 32.**
+
+### 5.4 Accuracy overhaul (this session, COMMITTED — `64ecd75`)
+1. **Deterministic price/currency parsing** (`normalize.parse_price_range`) —
+   the single source of truth for price ranges. Extracts min/max numbers AND
+   detects currency from the price string itself (MXN/USD/CAD/EUR, with a
+   `$`-scale heuristic for bare `$`). Wired into `_build_structured`,
+   `search_by_criteria`, and `compare_developments` so currency is always
+   consistent with the numbers (previously it came from a separate, flaky LLM
+   field). Handles `from 429,000 USD`, `2,000,000 - 2,500,000 MXN`, `1.5M`,
+   `desde 3,500,000 pesos`, and ignores years like `2026`.
+2. **Clear rejection reasons** (`validation.py`) — each invalid dev now reports
+   WHY: empty Drive folder / crawl failed / not crawled / no price or
+   description extracted / no amenities extracted. This lets us distinguish a
+   data problem (empty/stale folder) from an extraction problem (docs exist but
+   extraction produced nothing). Surfaced in `inspect_catalog.py validate`.
+3. **Batch-selection fix** (`db.list_crawl_targets`) — excludes devs already in
+   `crawl_state` (attempted) so empty folders no longer reappear in every batch.
+
+### 5.5 Accuracy measurement (this session)
+Ran a 10-dev batch (amistad → arhat) with the new batch-selection. **5/10 valid
+(50%)**, 2 empty folders, 3 extraction-limited. The 3 extraction-limited devs
+were all genuine: amistad/areia-tulum have no brochure/price_list docs (only
+images/availability maps), and ardeh's brochures are marketing-only text (the
+amenity list is in images that weren't OCR'd). The rejection reasons were
+accurate in every case — no false rejections.
 
 ---
 
 ## 6. NEXT STEPS (priority order)
 
-### 6.1 Finish the amenity extraction fix (IN PROGRESS)
-The `TEXT_MIN_CHARS` was raised to 1000 and `scripts/re_extract_text.py` was
-created but **NOT yet run or committed**. The new AI should:
+### 6.1 ✅ DONE — Commit the uncommitted crawler fixes
+Committed as `64d02da` (retry low file count + truncation retry + minimal-record
+fallback).
 
-1. **Run the re-extraction** to OCR the image-heavy brochures and capture
-   amenities:
-   ```bash
-   cd /MCP && PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/re_extract_text.py --all
-   ```
-   This re-OCRs docs with sparse text (< 1000 chars) via qwen, then re-runs
-   the LLM extraction to fill amenities.
-2. **Verify** the valid count improves:
-   ```bash
-   PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/inspect_catalog.py validate
-   ```
-3. **Commit** the changes:
-   ```bash
-   cd /MCP && git add mcp_server/config.py scripts/re_extract_text.py && git commit -m "fix(extract): OCR image-heavy brochures to capture amenities"
-   ```
+### 6.2 ✅ DONE — Fix the batch-selection query
+Added `db.list_crawl_targets(limit)` which excludes devs already in
+`crawl_state` (attempted) AND devs with documents. The crawl script now uses it
+for the default (no `--slug`) path, so empty folders no longer reappear in
+every batch. Also added **clear rejection reasons** to validation: each invalid
+dev now reports WHY (empty Drive folder / crawl failed / not crawled / no price
+or description extracted / no amenities extracted), so we can tell a data
+problem from an extraction problem.
 
-### 6.2 Full crawl
-- Only 21/613 devs crawled. Run the full crawl in batches:
-  ```bash
-  # Crawl next N devs (budgeted, sub-development aware)
-  cd /MCP && for slug in <slugs>; do PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py --slug "$slug"; done
-  ```
-- Then run extraction: `scripts/extract_basetotal_text.py --all`
-- Then validate: `scripts/inspect_catalog.py validate`
+### 6.3 ✅ DONE — Deterministic price + currency parsing
+Added `normalize.parse_price_range()` — the single source of truth for price
+ranges. It extracts min/max numbers AND detects currency deterministically from
+the price string itself (MXN/USD/CAD/EUR, with a `$`-scale heuristic), so
+currency is consistent with the numbers (not a separate flaky LLM field).
+Wired into `catalog._build_structured`, `search_by_criteria`, and
+`compare_developments`. Handles `from 429,000 USD`, `2,000,000 - 2,500,000 MXN`,
+`1.5M - 2.2M`, `desde 3,500,000 pesos`, etc.
 
-### 6.3 Start PM2 daemons
+### 6.4 Full crawl
+Only 42/613 devs with folders are crawled. Run the full crawl in batches:
+```bash
+cd /MCP && /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py --limit 20
+```
+Then extraction: `scripts/re_extract_text.py --all --re-extract-llm`
+Then validate: `scripts/inspect_catalog.py validate`
+
+**IMPORTANT:** The ~65% empty-folder rate is from a small non-random sample
+(first ~57 alphabetically). It is NOT a reliable estimate for the whole catalog.
+The real empty rate is unknown until more devs are crawled. Do not assume 65%.
+The latest batch (10 devs) had 2/10 empty folders (20%).
+
+### 6.5 Start PM2 daemons
 - `pm2 start /MCP/ecosystem.config.js` (mcp_server + mcp_scanner)
 
-### 6.4 Registry packaging (later)
+### 6.5 Registry packaging (later)
 - Smithery/Glama listing (needs HTTP transport via `--http` flag) + Dockerfile
   + `pyproject.toml` console entry.
 
 ---
 
-## 7. Uncommitted changes (commit these)
+## 7. Uncommitted changes
 
 ```
- M mcp_server/config.py          # TEXT_MIN_CHARS 200 -> 1000
-?? scripts/re_extract_text.py    # new re-extraction script
-?? token.json                    # OAuth token (gitignored — do NOT commit)
+?? token.json                        # OAuth token (gitignored — do NOT commit)
 ```
 
 **IMPORTANT:** `token.json` is a secret — it's gitignored. Do NOT commit it.
+
+All code changes from this session are committed:
+- `64d02da` — fix(crawl): retry low file count + truncation retry + minimal-record fallback
+- `64ecd75` — feat(accuracy): deterministic price/currency parsing + clear rejection reasons + batch-selection fix
 
 ---
 
@@ -205,22 +276,32 @@ created but **NOT yet run or committed**. The new AI should:
 8. **Honest quality signal** — `confidence` (0-1), below 0.7 → partial banner.
 9. **Ethical lead capture** — never withhold info to pressure a callback.
 10. **Currency: MXN default, USD fallback** — store original, convert at query time.
+11. **Amenities use a FIXED canonical checklist** — variants collapse into one
+    category so comparative search works (pool/plunge pool → pool).
+12. **Descriptions are FACT-DENSE** — concrete verifiable attributes, NOT
+    marketing fluff. The user explicitly rejected fluffy descriptions.
 
 ---
 
 ## 9. Known issues / gotchas
 
-1. **OAuth token** — now published to production + regenerated. Should last.
-   If it expires again, re-run `/REAIupdate/scripts/generate_drive_token.py`.
-2. **Image-heavy brochures** — many have thin text layers; need OCR (qwen) to
-   capture amenities. This is the current fix in progress.
-3. **Bad folder IDs in seed data** — some devs (e.g. adora) have stale/truncated
-   Drive folder IDs → 404. Expected with outdated seed data.
-4. **`deepseek-v4-flash` truncation** — caps input at 3000 chars + JSON repair.
-   Don't remove these.
+1. **OAuth token** — published to production + regenerated. Should last. If it
+   expires, re-run `/REAIupdate/scripts/generate_drive_token.py`.
+2. **~65% empty/stale Drive folders** — many seeded devs have stale/truncated
+   folder IDs → 0 files. This is a seed-data quality issue, NOT a crawler bug.
+   The crawler handles it gracefully (marks done, 0 files). The real rate across
+   all 613 is unknown.
+3. **Batch-selection bug** — the query re-selects already-attempted empty devs.
+   Fix per §6.2.
+4. **`deepseek-v4-flash` inconsistency** — sometimes returns `[]` for amenities
+   or truncates JSON. Mitigated by: keyword fallback, truncation retry, and
+   minimal-record fallback. Don't remove these.
 5. **`currency` param shadows module** in `server.py` — module aliased as `cur`.
 6. **`MCP_LEAD_EMAIL_ENABLED` is off** — leads stored but not emailed. Enable
    when ready.
+7. **Image-only devs** (e.g. Amaka Calma) — docs are mostly images with no text
+   layer; extraction returns little. Consider OCR'ing amenity images (Alberca,
+   Yoga, Roof, restaurant) to extract amenities from image content.
 
 ---
 
@@ -230,11 +311,11 @@ created but **NOT yet run or committed**. The new AI should:
 # Crawl a single dev
 PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py --slug <slug>
 
-# Re-extract text for sparse docs (amenity fix)
-PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/re_extract_text.py --all
+# Re-run LLM extraction on all devs (no re-OCR) — use after prompt changes
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/re_extract_text.py --all --re-extract-llm
 
-# Structured extraction
-PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/extract_basetotal_text.py --all
+# Re-extract text for sparse docs (OCR)
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/re_extract_text.py --all
 
 # Validate
 PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/inspect_catalog.py validate
@@ -259,4 +340,7 @@ PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/inspect_catalog.py dev 
 - `google-api-python-client`, `PyMuPDF`, `Pillow`, `openai`, `requests`, `python-dotenv`
 - System: `ghostscript` (gs), `poppler-utils` (pdftoppm)
 - nginx `secure_link`
+- **OAuth token:** `/REAIupdate/token.json` (published to production)
+- **OpenRouter key:** `/MCP/.env` has its own `OPENROUTER_API_KEY` (config loads
+  `/MCP/.env` with `override=True` so MCP's own key wins over `/REAIupdate/.env`)
 - **OAuth token:** `/REAIupdate/token.json` (published to production)
