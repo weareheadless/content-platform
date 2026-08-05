@@ -224,6 +224,27 @@ class ParsePriceRangeTest(unittest.TestCase):
         self.assertEqual(p["min"], 429000.0)
         self.assertEqual(p["max"], 429000.0)
 
+    def test_explicit_currency_flag(self):
+        # Explicit currency tokens -> currency_explicit True.
+        for c in ["from 429,000 USD", "2,000,000 - 2,500,000 MXN",
+                  "desde 3,500,000 pesos", "USD 750,000", "from 1.5 million USD"]:
+            p = normalize.parse_price_range(c)
+            self.assertTrue(p["currency_explicit"], c)
+
+    def test_ambiguous_currency_flag(self):
+        # No explicit currency token -> currency_explicit False (caller should
+        # defer to the LLM's context-derived currency field).
+        for c in ["450,000 - 1,200,000", "from $450,000", "1.5M - 2.2M",
+                  "from 2,150,000 to 3,300,000"]:
+            p = normalize.parse_price_range(c)
+            self.assertFalse(p["currency_explicit"], c)
+
+    def test_ambiguous_defaults_mxn(self):
+        # Ambiguous string with no currency -> MXN default, not explicit.
+        p = normalize.parse_price_range("450,000 - 1,200,000")
+        self.assertEqual(p["currency"], "MXN")
+        self.assertFalse(p["currency_explicit"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -149,5 +149,38 @@ class CompareDevelopmentsHandlerTest(unittest.TestCase):
         cap.assert_called_once()
 
 
+class BuildStructuredCurrencyTest(unittest.TestCase):
+    """Currency resolution in _build_structured: explicit string wins, but
+    ambiguous strings defer to the LLM's context-derived currency field."""
+
+    def _structured(self, price_range, llm_currency):
+        with mock.patch.object(catalog, "extract_info") as ei:
+            ei.get_extractions_for_dev.return_value = [
+                {"doc_type": "price_list", "data": {
+                    "price_range": price_range, "currency": llm_currency,
+                    "amenities": [], "description": "x", "confidence": 0.8}},
+            ]
+            return catalog._build_structured("test", [])
+
+    def test_ambiguous_string_defers_to_llm(self):
+        # Ambiguous price string (no currency token) + LLM says USD -> USD.
+        s = self._structured("450,000 - 1,200,000", "USD")
+        self.assertEqual(s["currency"], "USD")
+
+    def test_explicit_string_wins_over_llm(self):
+        # Explicit MXN in string + LLM says USD -> MXN (string is authoritative).
+        s = self._structured("2,000,000 - 2,500,000 MXN", "USD")
+        self.assertEqual(s["currency"], "MXN")
+
+    def test_ambiguous_string_no_llm_uses_default(self):
+        # Ambiguous string + no LLM currency -> MXN heuristic default.
+        s = self._structured("450,000 - 1,200,000", None)
+        self.assertEqual(s["currency"], "MXN")
+
+    def test_explicit_usd_string(self):
+        s = self._structured("from 429,000 USD", "MXN")
+        self.assertEqual(s["currency"], "USD")
+
+
 if __name__ == "__main__":
     unittest.main()

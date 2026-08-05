@@ -256,32 +256,38 @@ def _clean_number(raw: str) -> float:
         return 0.0
 
 
-def _detect_currency(price_range: str) -> str:
+def _detect_currency(price_range: str) -> tuple[str, bool]:
     """Detect the currency from a price_range string.
 
+    Returns (currency_code, explicit) where `explicit` is True only when the
+    currency was explicitly stated in the string (e.g. "USD", "MXN", "pesos",
+    "$"). When `explicit` is False, the currency is a best-effort guess and
+    the caller should prefer the LLM's `currency` field (which reads document
+    context) over this heuristic.
+
     Returns a supported currency code (MXN/USD/CAD/EUR) or "MXN" as the
-    default when no explicit currency is found. Detection is deterministic:
-    it scans for currency tokens/symbols near price numbers.
+    default when no explicit currency is found.
     """
     if not price_range:
-        return "MXN"
+        return "MXN", False
     low = price_range.lower()
 
     # Explicit currency codes/symbols anywhere in the string.
     for token, code in _CURRENCY_TOKENS:
         if token in low:
             if code is not None:
-                return code
-            # Bare "$" — ambiguous. Resolve by looking at the number scale:
-            # Riviera Maya prices in USD are typically 100k-2M; MXN are
-            # typically 2M-20M. This is a heuristic fallback only.
+                return code, True
+            # Bare "$" — ambiguous symbol. It IS an explicit currency marker
+            # (the author chose to write $), but the specific currency is
+            # unknown. Treat as explicit-but-unspecified so the caller can
+            # consult the LLM field; fall back to a scale heuristic.
             nums = [float(x.replace(",", "")) for x in _PRICE_NUM_RE.findall(price_range)]
             if nums and max(nums) >= 2_000_000:
-                return "MXN"
-            return "USD"
+                return "MXN", False
+            return "USD", False
 
     # No explicit currency — default to MXN (the catalog's default currency).
-    return "MXN"
+    return "MXN", False
 
 
 def parse_price_range(price_range: str | None) -> dict:
@@ -293,21 +299,22 @@ def parse_price_range(price_range: str | None) -> dict:
           "min": float | None,        # lowest price found
           "max": float | None,        # highest price found
           "currency": str,            # MXN/USD/CAD/EUR (default MXN)
+          "currency_explicit": bool,  # True if currency was stated in the string
           "has_price": bool,          # whether any price was found
         }
 
     Handles:
-      - 'from 429,000 USD'            -> min=max=429000, currency=USD
-      - '2,000,000 - 2,500,000 MXN'   -> min=2M, max=2.5M, currency=MXN
-      - '450,000 - 1,200,000'         -> min=450k, max=1.2M, currency=MXN (default)
-      - 'from $450,000'               -> min=max=450k, currency=USD (heuristic)
+      - 'from 429,000 USD'            -> min=max=429000, currency=USD, explicit=True
+      - '2,000,000 - 2,500,000 MXN'   -> min=2M, max=2.5M, currency=MXN, explicit=True
+      - '450,000 - 1,200,000'         -> min=450k, max=1.2M, currency=MXN, explicit=False
+      - 'from $450,000'               -> min=max=450k, currency=USD, explicit=False
       - None / ''                     -> all None, has_price=False
     """
     if not price_range:
         return {"raw": price_range, "min": None, "max": None,
-                "currency": "MXN", "has_price": False}
+                "currency": "MXN", "currency_explicit": False, "has_price": False}
 
-    currency_code = _detect_currency(price_range)
+    currency_code, explicit = _detect_currency(price_range)
     nums = [_clean_number(m) for m in _PRICE_NUM_RE.findall(price_range)]
     # Handle "1.5M" / "2.2M" / "1.5 million" shorthand (multiply by 1e6).
     for m in re.finditer(r"(\d[\d,]*\.?\d*)\s*[mM](?:illion)?\b", price_range):
@@ -317,13 +324,15 @@ def parse_price_range(price_range: str | None) -> dict:
     prices = [n for n in nums if n >= 10_000]
     if not prices:
         return {"raw": price_range, "min": None, "max": None,
-                "currency": currency_code, "has_price": False}
+                "currency": currency_code, "currency_explicit": explicit,
+                "has_price": False}
 
     return {
         "raw": price_range,
         "min": min(prices),
         "max": max(prices),
         "currency": currency_code,
+        "currency_explicit": explicit,
         "has_price": True,
     }
 

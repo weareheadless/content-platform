@@ -151,13 +151,13 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
             pmin, pmax = parsed["min"], parsed["max"]
             if pmin is None:
                 continue  # no price data — can't filter reliably
-            # Currency is detected deterministically from the price string
-            # itself (not the separate LLM `currency` field, which can be
-            # inconsistent). Fall back to the LLM field only if detection
-            # found no explicit currency.
-            src_cur = parsed["currency"]
-            if src_cur == "MXN" and (structured.get("currency") or "").upper() in ("USD", "CAD", "EUR"):
-                src_cur = structured.get("currency").upper()
+            # Currency: if the price string explicitly states it, trust it.
+            # If ambiguous, defer to the LLM's context-derived currency field.
+            if parsed["currency_explicit"]:
+                src_cur = parsed["currency"]
+            else:
+                llm_cur = (structured.get("currency") or "").upper()
+                src_cur = llm_cur if llm_cur in ("USD", "MXN", "CAD", "EUR") else parsed["currency"]
             # Convert min/max to target currency.
             pmin_c = cur.convert(pmin, src_cur, currency)
             pmax_c = cur.convert(pmax, src_cur, currency)
@@ -234,11 +234,13 @@ def compare_developments(names: list[str], currency: str = "USD") -> dict:
         if price_range:
             parsed = normalize.parse_price_range(price_range)
             pmin, pmax = parsed["min"], parsed["max"]
-            # Deterministic currency from the price string; fall back to the
-            # LLM field only if detection found no explicit currency.
-            src_cur = parsed["currency"]
-            if src_cur == "MXN" and (structured.get("currency") or "").upper() in ("USD", "CAD", "EUR"):
-                src_cur = structured.get("currency").upper()
+            # Currency: if the price string explicitly states it, trust it.
+            # If ambiguous, defer to the LLM's context-derived currency field.
+            if parsed["currency_explicit"]:
+                src_cur = parsed["currency"]
+            else:
+                llm_cur = (structured.get("currency") or "").upper()
+                src_cur = llm_cur if llm_cur in ("USD", "MXN", "CAD", "EUR") else parsed["currency"]
             if pmin is not None:
                 pmin_c = cur.convert(pmin, src_cur, currency)
                 pmax_c = cur.convert(pmax, src_cur, currency)
@@ -443,12 +445,21 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
 
     # Deterministic currency detection: derive the currency from the price
     # string itself (single source of truth) so it's consistent with the
-    # numbers. Fall back to the LLM field only if detection found no explicit
-    # currency (i.e. it defaulted to MXN but the LLM said otherwise).
+    # numbers. When the price string is AMBIGUOUS (no explicit currency token,
+    # e.g. just "450,000 - 1,200,000" or a bare "$"), defer to the LLM's
+    # `currency` field — the LLM reads the full document context and is the
+    # authoritative source for MXN-vs-USD in that case.
     if price_range:
         parsed = normalize.parse_price_range(price_range)
         detected = parsed["currency"]
-        if detected != "MXN" or not currency:
+        if parsed["currency_explicit"]:
+            # Currency is stated in the string — trust it.
+            currency = detected
+        elif currency and currency.upper() in ("USD", "MXN", "CAD", "EUR"):
+            # Ambiguous string — use the LLM's context-derived currency.
+            currency = currency.upper()
+        else:
+            # Ambiguous string and no LLM currency — use the heuristic default.
             currency = detected
 
     unit_types = None
