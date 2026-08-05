@@ -50,6 +50,7 @@ Return ONLY JSON with this exact schema:
 
 Rules:
 - price_range: the overall range or starting price mentioned. If only one price, use "from X". If none, null.
+- currency: CRITICAL — the currency of the UNIT PRICES in price_range. Use your full document context to determine it. A document may mention MXN for OTHER reasons (HOA/maintenance fees, payment plans, taxes, deposits) while the actual unit prices are in USD (or vice versa). The currency field must reflect the currency of the unit prices themselves, NOT any currency mentioned elsewhere. Consider the unit types and price scale to disambiguate (e.g. a studio/1-bedroom priced at ~$2M is almost certainly MXN, not USD; a villa priced at ~$400k is almost certainly USD). If you cannot determine the unit-price currency, use "unknown".
 - unit_types: the unit configurations mentioned (bedrooms, types). If none, null.
 - amenities: CRITICAL — this is a FIXED CHECKLIST of allowed categories. Scan the ENTIRE text for EVERY feature mentioned (community amenities AND unit/villa features like plunge pool, outdoor kitchen, private garden, terrace, rooftop bar, fire pit, sunbathing area). Map each to the closest category below and include it. Do NOT skip amenities even if they appear as a list or in a section labeled "Amenities". Do NOT invent categories outside this list. Only use [] if NO features are mentioned at all.
   Allowed categories: {checklist}
