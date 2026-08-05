@@ -151,13 +151,14 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
             pmin, pmax = parsed["min"], parsed["max"]
             if pmin is None:
                 continue  # no price data — can't filter reliably
-            # Currency: if the price string explicitly states it, trust it.
-            # If ambiguous, defer to the LLM's context-derived currency field.
-            if parsed["currency_explicit"]:
-                src_cur = parsed["currency"]
+            # Currency: the LLM is authoritative (it reads document context —
+            # unit types, whether MXN appears for other reasons). Fall back to
+            # the price string only when the LLM didn't provide a currency.
+            llm_cur = (structured.get("currency") or "").upper()
+            if llm_cur in ("USD", "MXN", "CAD", "EUR"):
+                src_cur = llm_cur
             else:
-                llm_cur = (structured.get("currency") or "").upper()
-                src_cur = llm_cur if llm_cur in ("USD", "MXN", "CAD", "EUR") else parsed["currency"]
+                src_cur = parsed["currency"]
             # Convert min/max to target currency.
             pmin_c = cur.convert(pmin, src_cur, currency)
             pmax_c = cur.convert(pmax, src_cur, currency)
@@ -234,13 +235,14 @@ def compare_developments(names: list[str], currency: str = "USD") -> dict:
         if price_range:
             parsed = normalize.parse_price_range(price_range)
             pmin, pmax = parsed["min"], parsed["max"]
-            # Currency: if the price string explicitly states it, trust it.
-            # If ambiguous, defer to the LLM's context-derived currency field.
-            if parsed["currency_explicit"]:
-                src_cur = parsed["currency"]
+            # Currency: the LLM is authoritative (it reads document context).
+            # Fall back to the price string only when the LLM didn't provide
+            # a currency.
+            llm_cur = (structured.get("currency") or "").upper()
+            if llm_cur in ("USD", "MXN", "CAD", "EUR"):
+                src_cur = llm_cur
             else:
-                llm_cur = (structured.get("currency") or "").upper()
-                src_cur = llm_cur if llm_cur in ("USD", "MXN", "CAD", "EUR") else parsed["currency"]
+                src_cur = parsed["currency"]
             if pmin is not None:
                 pmin_c = cur.convert(pmin, src_cur, currency)
                 pmax_c = cur.convert(pmax, src_cur, currency)
@@ -443,23 +445,28 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         price_range = brochure["price_range"]
         currency = brochure.get("currency")
 
-    # Deterministic currency detection: derive the currency from the price
-    # string itself (single source of truth) so it's consistent with the
-    # numbers. When the price string is AMBIGUOUS (no explicit currency token,
-    # e.g. just "450,000 - 1,200,000" or a bare "$"), defer to the LLM's
-    # `currency` field — the LLM reads the full document context and is the
-    # authoritative source for MXN-vs-USD in that case.
+    # Currency resolution — the LLM is AUTHORITATIVE.
+    #
+    # Only the LLM reads the full document context: unit types (studio vs
+    # villa/penthouse), whether "MXN" appears for OTHER reasons (HOA fees,
+    # payment plans, taxes) while unit prices are in USD, etc. A price string
+    # can mention a currency that is NOT the unit-price currency. So:
+    #
+    #   1. If the LLM provided a currency, trust it (it has context).
+    #   2. Only if the LLM did NOT provide one, fall back to the price string
+    #      (explicit token, else heuristic default).
+    #
+    # The string is a fallback, never an override of the LLM.
     if price_range:
         parsed = normalize.parse_price_range(price_range)
         detected = parsed["currency"]
-        if parsed["currency_explicit"]:
-            # Currency is stated in the string — trust it.
-            currency = detected
-        elif currency and currency.upper() in ("USD", "MXN", "CAD", "EUR"):
-            # Ambiguous string — use the LLM's context-derived currency.
-            currency = currency.upper()
+        llm_cur = (currency or "").upper() if currency else None
+        if llm_cur in ("USD", "MXN", "CAD", "EUR"):
+            # LLM has context — it decides the currency.
+            currency = llm_cur
         else:
-            # Ambiguous string and no LLM currency — use the heuristic default.
+            # No LLM currency — fall back to the string (explicit token, else
+            # heuristic default).
             currency = detected
 
     unit_types = None
