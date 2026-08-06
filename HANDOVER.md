@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **57** |
-| Developments with documents (crawled) | **42** |
-| Documents cataloged | **730** |
-| Structured extractions | **~110** |
-| Valid developments (location+price+amenities) | **32** |
+| Developments attempted (crawl_state) | **77** |
+| Developments with documents (crawled) | **48** |
+| Documents cataloged | **816** |
+| Structured extractions | **~130** |
+| Valid developments (location+price+amenities) | **37** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -52,6 +52,21 @@ request a callback.
 | ardeh | 18 | ❌ | brochures are marketing-only text (amenities in images) |
 | areia-tulum | 15 | ❌ | only availability maps + images, no key docs |
 | arhat | 19 | ✅ | no price, 6 amenities, Region 15 |
+
+### Batch 6 (this session, 20 new devs → 6 with content)
+
+| Dev | Docs | Valid | Notes |
+|---|---|---|---|
+| aurea | 20 | ✅ | studios, no price, 1 amenity, low conf |
+| atula | 1 | ❌ | only 1 doc, no extractable content |
+| atia-essence | 20 | ✅ | 4-bed villas, 9.5M MXN, La Veleta |
+| atia | 20 | ✅ | 3-bed villas, 6.9M MXN, Región 15 |
+| athara | 20 | ✅ | 1-3 bed + penthouse, 255-295k USD, 7 amenities |
+| aruna | 20 | ✅ | studios-3 bed, 3.15M MXN, 5 amenities |
+
+**Batch 6: 5/6 content devs valid (83%).** 14/20 devs had empty Drive folders.
+Currency detection consistent (athara=USD apartments, atia/aruna=MXN villas/condos).
+Valid count went 32 → 37.
 
 **Success rate: 5/10 valid (50%).** Of the 5 invalid: 2 are empty Drive
 folders (data problem), 3 are extraction-limited (no key docs or marketing-only
