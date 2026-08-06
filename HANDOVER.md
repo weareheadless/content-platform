@@ -30,8 +30,8 @@ request a callback.
 | Developments attempted (crawl_state) | **137** |
 | Developments with documents (crawled) | **72** |
 | Documents cataloged | **1065** |
-| Structured extractions | **~185** |
-| Valid developments (location+price+amenities) | **50** |
+| Structured extractions | **~200** |
+| Valid developments (location+price+amenities) | **52** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -268,6 +268,22 @@ were all genuine: amistad/areia-tulum have no brochure/price_list docs (only
 images/availability maps), and ardeh's brochures are marketing-only text (the
 amenity list is in images that weren't OCR'd). The rejection reasons were
 accurate in every case — no false rejections.
+
+### 5.6 Accuracy improvements (this session, COMMITTED — `8b7d78d`)
+1. **Availability maps are now extracted for prices** — `availability_map` was
+   added to `EXTRACT_TYPES` and `_build_structured` now uses it as a price
+   source. Availability maps often contain per-unit prices (e.g. ceiba-at-25's
+   inventory had "from 365,444 USD"). This recovered prices for ~16 devs that
+   previously had none (404-tulum, afrodita, agama, akua, alba, amari-tulum,
+   amira-district, arhat, aurea, baay, bodhi, ...). Valid count went 50 → 52.
+2. **LLM identifies main documents by content** — the structure-classifier LLM
+   call (which already browses the folder tree) now also returns `main_documents`
+   identifying the key docs (brochure/presentation, price list) even when their
+   filenames don't match regex keywords (e.g. a presentation named 'Preventa
+   Escritorio'). The crawl overrides the regex classification for those files so
+   they're downloaded and extracted as key docs. This addresses the gap where
+   presentation docs with arbitrary names were classified as `other` and never
+   extracted.
 
 ---
 
