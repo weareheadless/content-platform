@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **77** |
-| Developments with documents (crawled) | **48** |
-| Documents cataloged | **816** |
-| Structured extractions | **~130** |
-| Valid developments (location+price+amenities) | **37** |
+| Developments attempted (crawl_state) | **97** |
+| Developments with documents (crawled) | **56** |
+| Documents cataloged | **935** |
+| Structured extractions | **~150** |
+| Valid developments (location+price+amenities) | **42** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -67,6 +67,23 @@ request a callback.
 **Batch 6: 5/6 content devs valid (83%).** 14/20 devs had empty Drive folders.
 Currency detection consistent (athara=USD apartments, atia/aruna=MXN villas/condos).
 Valid count went 32 → 37.
+
+### Batch 7 (this session, 20 new devs → 8 with content)
+
+| Dev | Docs | Valid | Notes |
+|---|---|---|---|
+| belehu | 20 | ✅ | 3-4.7M MXN, 7 amenities, Centro |
+| bardo-residences | 15 | ❌ | only master plan + floor plans + images, no key docs |
+| baluum | 20 | ✅ | no price, 12 amenities |
+| baktun | 2 | ❌ | only 2 images (maps), no content |
+| bakaba | 20 | ✅ | 3.69M MXN, 9 amenities, Playacar |
+| baikal | 2 | ❌ | only videos (MP4), no text |
+| babel | 20 | ✅ | 3.6-10M MXN, 4 amenities, Aldea Zama |
+| baay | 20 | ✅ | 115-460k USD, 11 amenities |
+
+**Batch 7: 5/8 content devs valid (63%).** 12/20 devs had empty Drive folders.
+The 3 invalid content devs are genuine rejections (no brochure/price_list — only
+maps, images, or videos). Valid count went 37 → 42.
 
 **Success rate: 5/10 valid (50%).** Of the 5 invalid: 2 are empty Drive
 folders (data problem), 3 are extraction-limited (no key docs or marketing-only
