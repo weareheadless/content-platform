@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **97** |
-| Developments with documents (crawled) | **56** |
-| Documents cataloged | **935** |
-| Structured extractions | **~150** |
-| Valid developments (location+price+amenities) | **42** |
+| Developments attempted (crawl_state) | **117** |
+| Developments with documents (crawled) | **65** |
+| Documents cataloged | **1034** |
+| Structured extractions | **~170** |
+| Valid developments (location+price+amenities) | **47** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -84,6 +84,25 @@ Valid count went 32 → 37.
 **Batch 7: 5/8 content devs valid (63%).** 12/20 devs had empty Drive folders.
 The 3 invalid content devs are genuine rejections (no brochure/price_list — only
 maps, images, or videos). Valid count went 37 → 42.
+
+### Batch 8 (this session, 20 new devs → 9 with content)
+
+| Dev | Docs | Valid | Notes |
+|---|---|---|---|
+| cardinal-tulum | 20 | ✅ | 14.4-15.2M MXN, 3&4-bed villas |
+| canopia-villa | 1 | ✅ | 4-bed villas, 3 amenities |
+| calakmul | 1 | ❌ | only 1 doc, no extractable content |
+| buongiorno | 20 | ❌ | price_list is a furniture quote; availability has no prices |
+| brahma | 20 | ✅ | 1-3 bed + penthouse, 2 amenities |
+| boni-gardens | 2 | ❌ | only videos (MP4) |
+| bodhi | 20 | ✅ | 5.1M MXN, 3 amenities |
+| bliss | 6 | ❌ | only floor plans + renders, no key docs |
+| blas | 9 | ✅ | 10 amenities, Puerto Cancún |
+
+**Batch 8: 5/9 content devs valid (56%).** 11/20 devs had empty Drive folders.
+The 4 invalid content devs are genuine rejections (no brochure/price_list — only
+floor plans, renders, videos, or a furniture-quote misclassified as price_list).
+Valid count went 42 → 47.
 
 **Success rate: 5/10 valid (50%).** Of the 5 invalid: 2 are empty Drive
 folders (data problem), 3 are extraction-limited (no key docs or marketing-only
