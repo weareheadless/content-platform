@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **117** |
-| Developments with documents (crawled) | **65** |
-| Documents cataloged | **1034** |
-| Structured extractions | **~170** |
-| Valid developments (location+price+amenities) | **47** |
+| Developments attempted (crawl_state) | **137** |
+| Developments with documents (crawled) | **72** |
+| Documents cataloged | **1065** |
+| Structured extractions | **~185** |
+| Valid developments (location+price+amenities) | **50** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -103,6 +103,23 @@ maps, images, or videos). Valid count went 37 → 42.
 The 4 invalid content devs are genuine rejections (no brochure/price_list — only
 floor plans, renders, videos, or a furniture-quote misclassified as price_list).
 Valid count went 42 → 47.
+
+### Batch 9 (this session, 20 new devs → 7 with content)
+
+| Dev | Docs | Valid | Notes |
+|---|---|---|---|
+| ceiba-at-25 | 4 | ❌ | only availability map + registration forms |
+| casalba-alba | 2 | ✅ | 3.5M MXN, 1&2 bed |
+| casalba-alana | 1 | ❌ | only 1 interactive PDF |
+| casa-xila | 4 | ❌ | only payment form + location + renders |
+| casa-libre-airena | 17 | ✅ | 280k USD, 4 amenities, Aldea Zama |
+| casa-kaa | 2 | ✅ | 5 amenities, 3-4 bed |
+| carey | 1 | ❌ | only a promo/offer letter |
+
+**Batch 9: 3/7 content devs valid (43%).** 13/20 devs had empty Drive folders.
+The 4 invalid content devs are genuine rejections (no brochure/price_list — only
+availability maps, registration forms, renders, or promo letters). Valid count
+went 47 → 50.
 
 **Success rate: 5/10 valid (50%).** Of the 5 invalid: 2 are empty Drive
 folders (data problem), 3 are extraction-limited (no key docs or marketing-only
