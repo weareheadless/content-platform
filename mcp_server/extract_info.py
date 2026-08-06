@@ -25,8 +25,10 @@ from . import config, db, normalize
 
 log = logging.getLogger(__name__)
 
-# Doc types worth extraction (brochure + price_list only — the key docs).
-EXTRACT_TYPES = {"brochure", "price_list"}
+# Doc types worth extraction (the key docs). Availability maps are included
+# because they often contain per-unit prices (unit + price), even though they
+# are classified as availability_map rather than price_list.
+EXTRACT_TYPES = {"brochure", "price_list", "availability_map"}
 
 # ── Prompt ─────────────────────────────────────────────────────────────────
 

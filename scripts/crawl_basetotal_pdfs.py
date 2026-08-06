@@ -266,6 +266,23 @@ def process_development(dev: dict) -> dict:
     files = classifier.classify_documents(files)
     files = [f for f in files if f.get("doc_type") != "skip"]
 
+    # LLM main-document override: the structure classifier browses the folder
+    # and can identify the key documents (brochure/presentation, price list)
+    # even when their filenames don't match regex keywords (e.g. a presentation
+    # named 'Preventa Escritorio'). Override the regex classification for those
+    # files so they're downloaded and extracted as the key docs.
+    for md in plan.get("main_documents") or []:
+        target_name = (md.get("file") or "").strip()
+        doc_type = (md.get("doc_type") or "").strip()
+        if not target_name or doc_type not in config.DOC_TYPES:
+            continue
+        for f in files:
+            if (f.get("name") or "").strip() == target_name:
+                if f.get("doc_type") != doc_type:
+                    log.info(f"[{slug}] LLM override: '{target_name}' {f.get('doc_type')} -> {doc_type}")
+                    f["doc_type"] = doc_type
+                break
+
     # Select a bounded, prioritized subset to download (key docs first, then
     # a small gallery + a few "other" docs). Never download everything.
     files = classifier.select_files_for_download(

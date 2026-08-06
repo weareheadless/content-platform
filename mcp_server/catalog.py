@@ -425,10 +425,14 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # Prefer price_list for price_range/currency, brochure for unit_types/description.
     # Pick the price_list extraction that actually has a price_range (a dev may
     # have several price_list docs — availability maps without prices, plus the
-    # real price table).
+    # real price table). Availability maps are also a valid price source (they
+    # often list per-unit prices), so fall back to them.
     price_lists = [e["data"] for e in extractions if e["doc_type"] == "price_list"]
     price_list = next((p for p in price_lists if p.get("price_range")), None) \
         or (price_lists[0] if price_lists else None)
+    avail_maps = [e["data"] for e in extractions if e["doc_type"] == "availability_map"]
+    avail_map = next((a for a in avail_maps if a.get("price_range")), None) \
+        or (avail_maps[0] if avail_maps else None)
     brochures = [e["data"] for e in extractions if e["doc_type"] == "brochure"]
     # Prefer the brochure that actually has amenities (a dev may have several
     # brochures — e.g. an Issuu link page with no content plus the real
@@ -441,6 +445,9 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     if price_list and price_list.get("price_range"):
         price_range = price_list["price_range"]
         currency = price_list.get("currency")
+    elif avail_map and avail_map.get("price_range"):
+        price_range = avail_map["price_range"]
+        currency = avail_map.get("currency")
     elif brochure and brochure.get("price_range"):
         price_range = brochure["price_range"]
         currency = brochure.get("currency")

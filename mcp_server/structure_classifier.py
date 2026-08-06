@@ -48,6 +48,13 @@ Analyze the structure and return ONLY JSON with this exact schema:
     }}
   ],
   "root_files_belong_to_parent": true,
+  "main_documents": [
+    {{
+      "file": "exact root-level file name",
+      "doc_type": "brochure | price_list | availability_map | financing_plan | developer_profile | technical_specs | finishes_list | master_plan | promo | other",
+      "reason": "why this is the main <doc_type> (e.g. 'presentation/preventa deck with project overview')"
+    }}
+  ],
   "flag_for_review": [
     {{
       "name": "folder name",
@@ -62,6 +69,7 @@ Rules:
 - If a sub-development matches a KNOWN development (by name), set matches_known to that slug.
 - If the same development appears to have 2+ different valid folder hierarchies, put the 2nd+ in flag_for_review with reason "duplicate valid hierarchy".
 - root_files_belong_to_parent: true if the files directly in the root belong to the parent development (not a sub-development).
+- main_documents: IDENTIFY the key documents among the ROOT-LEVEL files by their content/name, even if the filename does NOT contain an obvious keyword. A real-estate folder almost always contains a presentation/brochure document (often named things like 'Preventa Escritorio', 'Presentación', 'Deck', 'Proyecto', 'Folleto', or a marketing PDF) and often a price list. Use your understanding of what these documents are to classify them correctly. Only list files that are clearly one of the key doc types; do NOT list floor plans, renders, photos, or registration forms as main documents. If a root file is clearly the presentation/brochure, mark it brochure even if its name is unusual.
 - Do NOT invent data. Only report what the tree shows.
 - Keep it concise."""
 
@@ -163,6 +171,7 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
             "sub_developments": [],
             "root_files": files,
             "flagged": [],
+            "main_documents": [],
             "fallback": True,
         }
 
@@ -171,6 +180,7 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
 
     sub_developments = result.get("sub_developments") or []
     flagged = result.get("flag_for_review") or []
+    main_documents = result.get("main_documents") or []
 
     # Flag any sub-development that needs review (duplicate hierarchy).
     for item in flagged:
@@ -183,5 +193,6 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
         "sub_developments": sub_developments,
         "root_files": root_files,
         "flagged": flagged,
+        "main_documents": main_documents,
         "fallback": False,
     }
