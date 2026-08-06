@@ -28,6 +28,7 @@ from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, extractor, compressor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import structure_classifier  # noqa: E402
+from mcp_server import extract_info  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -185,7 +186,38 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         downloaded += 1
         time.sleep(config.DOWNLOAD_DELAY)
 
+    # Run LLM structured extraction inline for sub-developments too.
+    _run_extraction(slug, slug)
     return downloaded
+
+
+def _run_extraction(slug: str, dev_name: str) -> int:
+    """Run LLM structured extraction on a development's primary docs.
+
+    Extracts price range, currency, unit types, amenities, region, and a
+    fact-dense description from the brochure/price_list docs that were just
+    crawled. This is the accuracy signal — it runs inline so we don't need a
+    separate re-extract pass. Returns the number of extractions stored.
+    """
+    count = 0
+    for doc in db.get_documents(slug):
+        if doc.get("doc_type") not in extract_info.EXTRACT_TYPES:
+            continue
+        text_path = doc.get("text_path")
+        if not text_path or not Path(text_path).exists():
+            continue
+        result = extract_info.extract_document_info(dev_name or slug, {
+            "doc_type": doc.get("doc_type"),
+            "text_path": text_path,
+        })
+        if result:
+            extract_info.store_extraction(
+                slug, doc["drive_file_id"], doc.get("doc_type"),
+                result, config.LLM_TEXT_MODEL,
+            )
+            count += 1
+            log.info(f"[{slug}] extracted {doc.get('doc_type')} ({doc.get('drive_name')})")
+    return count
 
 
 def process_development(dev: dict) -> dict:
@@ -354,7 +386,15 @@ def process_development(dev: dict) -> dict:
         finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
     log.info(f"[{slug}] Done: {downloaded} new files downloaded")
-    return {"slug": slug, "status": "done", "files": len(files), "downloaded": downloaded}
+
+    # Run LLM structured extraction inline (price, currency, amenities,
+    # location, description) so accuracy is available immediately after the
+    # crawl — no separate re-extract pass needed.
+    extracted = _run_extraction(slug, dev.get("name") or slug)
+    log.info(f"[{slug}] LLM extraction: {extracted} primary docs extracted")
+
+    return {"slug": slug, "status": "done", "files": len(files), "downloaded": downloaded,
+            "extracted": extracted}
 
 
 def main():
