@@ -424,14 +424,29 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     if not extractions:
         return {}
 
+    # Map drive_file_id -> modified_time so we can prefer the most recently
+    # updated price list (a dev may have several: 'pricelist june' replaced by
+    # 'pricelist july', multiple phases, or USD/MXN duplicates).
+    mod_by_file = {d.get("drive_file_id"): d.get("modified_time") for d in documents}
+
+    def _modified(e: dict) -> str:
+        return mod_by_file.get(e.get("drive_file_id")) or ""
+
     # Prefer price_list for price_range/currency, brochure for unit_types/description.
     # Pick the price_list extraction that actually has a price_range (a dev may
     # have several price_list docs — availability maps without prices, plus the
-    # real price table). Availability maps are also a valid price source (they
-    # often list per-unit prices), so fall back to them.
-    price_lists = [e["data"] for e in extractions if e["doc_type"] == "price_list"]
-    price_list = next((p for p in price_lists if p.get("price_range")), None) \
-        or (price_lists[0] if price_lists else None)
+    # real price table). Among price lists WITH a price, prefer the most
+    # recently modified (so a new 'july' price list wins over an old 'june'
+    # one). Availability maps are also a valid price source (they often list
+    # per-unit prices), so fall back to them.
+    price_list_exts = [e for e in extractions if e["doc_type"] == "price_list"]
+    priced_exts = [e for e in price_list_exts if e["data"].get("price_range")]
+    if priced_exts:
+        # Prefer the most recently modified priced price list.
+        best_ext = max(priced_exts, key=lambda e: _modified(e))
+        price_list = best_ext["data"]
+    else:
+        price_list = price_list_exts[0]["data"] if price_list_exts else None
     avail_maps = [e["data"] for e in extractions if e["doc_type"] == "availability_map"]
     avail_map = next((a for a in avail_maps if a.get("price_range")), None) \
         or (avail_maps[0] if avail_maps else None)
