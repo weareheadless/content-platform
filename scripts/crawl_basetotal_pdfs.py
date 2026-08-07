@@ -29,6 +29,7 @@ from mcp_server import drive, classifier, extractor, compressor, seeds  # noqa: 
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import structure_classifier  # noqa: E402
 from mcp_server import extract_info  # noqa: E402
+from mcp_server import image_caption  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -446,8 +447,13 @@ def process_development(dev: dict) -> dict:
     extracted = _run_extraction(slug, dev.get("name") or slug)
     log.info(f"[{slug}] LLM extraction: {extracted} primary docs extracted")
 
+    # Caption gallery images with the vision model (descriptive metadata).
+    captioned = image_caption.caption_development_images(slug)
+    if captioned:
+        log.info(f"[{slug}] Captioned {captioned} gallery images")
+
     return {"slug": slug, "status": "done", "files": len(files), "downloaded": downloaded,
-            "extracted": extracted}
+            "extracted": extracted, "captioned": captioned}
 
 
 def main():

@@ -356,6 +356,8 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
         gallery.append({
             "name": d.get("drive_name"),
             "url": links.make_document_url(d["local_path"], lead_id),
+            "caption": d.get("caption"),
+            "category": d.get("caption_category"),
         })
 
     # Videos (presentation/tour videos only — classified as video_tour).
@@ -640,7 +642,10 @@ def format_markdown(payload: dict) -> str:
     if payload.get("gallery"):
         lines.append("\n### Gallery")
         for g in payload["gallery"][:4]:
-            lines.append(f"![{g['name']}]({g['url']})")
+            alt = g.get("caption") or g.get("name") or "photo"
+            lines.append(f"![{alt}]({g['url']})")
+            if g.get("caption"):
+                lines.append(f"*{g['caption']}*")
 
     if payload.get("videos"):
         lines.append("\n### Video Tour")

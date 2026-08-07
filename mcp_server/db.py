@@ -167,6 +167,11 @@ def init_db() -> None:
     doccols = {r[1] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
     if "fresh_tag" not in doccols:
         conn.execute("ALTER TABLE documents ADD COLUMN fresh_tag TEXT")
+    # Image captioning: caption + category for gallery images (vision model).
+    if "caption" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN caption TEXT")
+    if "caption_category" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN caption_category TEXT")
     conn.commit()
 
 
@@ -316,6 +321,17 @@ def get_document_by_drive_id(dev_slug: str, drive_file_id: str) -> dict | None:
         (dev_slug, drive_file_id),
     ).fetchone()
     return dict(row) if row else None
+
+
+def update_document_caption(dev_slug: str, drive_file_id: str,
+                            category: str | None, caption: str | None) -> None:
+    """Store the vision-model caption + category for an image document."""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE documents SET caption = ?, caption_category = ? WHERE dev_slug = ? AND drive_file_id = ?",
+        (caption, category, dev_slug, drive_file_id),
+    )
+    conn.commit()
 
 
 def count_documents() -> int:

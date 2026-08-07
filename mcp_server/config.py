@@ -145,6 +145,16 @@ LLM_MAX_TOKENS = int(os.getenv("MCP_LLM_MAX_TOKENS", "1200"))
 # OpenRouter key (shared with the REAI pipeline) — used by Zerox OCR.
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 
+# ── Image captioning ───────────────────────────────────────────────────────
+# Caption gallery images with the vision model so the LLM can describe what
+# each photo shows (e.g. "master bedroom", "rooftop pool"). Uses the same
+# vision model as Zerox OCR.
+IMAGE_CAPTION_ENABLED = os.getenv("MCP_IMAGE_CAPTION_ENABLED", "true").lower() == "true"
+# Max gallery images to caption per development (cost control).
+IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
+# Vision model used for captioning (same as OCR).
+IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "qwen/qwen-2.5-vl-72b-instruct")
+
 # ── Leads ──────────────────────────────────────────────────────────────────
 LEAD_EMAIL_ENABLED = os.getenv("MCP_LEAD_EMAIL_ENABLED", "false").lower() == "true"
 LEAD_EMAIL_RECIPIENTS = os.getenv("MCP_LEAD_EMAIL_RECIPIENTS", "")  # comma-separated
