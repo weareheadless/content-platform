@@ -311,6 +311,12 @@ accurate in every case — no false rejections.
    Re-crawled all 27 with the fix — **18/27 became valid** (bojo-luxury 245k
    USD + 14 amenities, bespoke 590k + 9 amenities, beh-keech 3.1M MXN + 8
    amenities, ceiba 3.2-9M MXN, etc.). Valid count went 64 → 81.
+7. **Image/gallery coverage check** — audited image coverage across all 81
+   valid devs. 79/81 have gallery images (most 8-12). Found `adhonai` had 0
+   images despite 1259 in its folder (download budget missed them) — re-crawled
+   and recovered 10 gallery images. Remaining gaps are genuine: `amelia` has 0
+   images (folder has only 6 PDF factsheets), `afra-jungle`/`afrodita` have 2
+   (folders have few images).
 
 ---
 
