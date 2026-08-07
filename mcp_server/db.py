@@ -334,6 +334,24 @@ def update_document_caption(dev_slug: str, drive_file_id: str,
     conn.commit()
 
 
+def remove_document(dev_slug: str, drive_file_id: str) -> None:
+    """Remove a document (and its extraction) from the catalog.
+
+    Used when a Drive file is deleted, so stale documents (e.g. old price
+    lists) don't linger and get picked as the primary price.
+    """
+    conn = get_conn()
+    conn.execute(
+        "DELETE FROM documents WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    )
+    conn.execute(
+        "DELETE FROM extracted WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    )
+    conn.commit()
+
+
 def count_documents() -> int:
     return get_conn().execute("SELECT COUNT(*) FROM documents").fetchone()[0]
 

@@ -200,6 +200,37 @@ def process_new_files(dev: dict) -> int:
     return new_count
 
 
+def remove_stale_documents(dev: dict) -> int:
+    """Remove catalog documents whose Drive file no longer exists.
+
+    When a developer deletes a file from Drive (e.g. removes an old price
+    list), the catalog should drop it too — otherwise stale price lists linger
+    and could be picked as the "primary" price. Returns the number removed.
+    """
+    slug = dev["slug"]
+    folder_id = dev.get("drive_folder_id")
+    if not folder_id:
+        return 0
+
+    # Current files in Drive (by id).
+    try:
+        files = drive.list_folder_files(folder_id)
+    except Exception as e:
+        log.warning(f"[{slug}] stale-scan listing failed: {e}")
+        return 0
+    drive_ids = {f["id"] for f in files}
+
+    # Catalog documents for this dev.
+    removed = 0
+    for doc in db.get_documents(slug):
+        fid = doc.get("drive_file_id")
+        if fid and fid not in drive_ids:
+            db.remove_document(slug, fid)
+            removed += 1
+            log.info(f"[{slug}] removed stale document {doc.get('drive_name')} ({fid})")
+    return removed
+
+
 def run_cycle() -> dict:
     """One scan cycle. Returns summary."""
     # 1. Re-seed (picks up new developments from BaseTotal/dev_data).
@@ -210,14 +241,18 @@ def run_cycle() -> dict:
     devs = [d for d in devs if d.get("drive_folder_id")]
 
     total_new = 0
+    total_removed = 0
     scanned = 0
     for dev in devs:
         try:
             n = process_new_files(dev)
             total_new += n
+            # Remove docs whose Drive file no longer exists (stale price lists).
+            r = remove_stale_documents(dev)
+            total_removed += r
             scanned += 1
-            if n:
-                log.info(f"[{dev['slug']}] {n} new/changed files processed")
+            if n or r:
+                log.info(f"[{dev['slug']}] {n} new/changed, {r} stale removed")
         except Exception as e:
             log.exception(f"[{dev['slug']}] scan failed: {e}")
 
@@ -225,9 +260,10 @@ def run_cycle() -> dict:
     delivery_updated = recompute_delivery_statuses()
 
     log.info(f"Cycle done: scanned {scanned} devs, {total_new} new files, "
+             f"{total_removed} stale removed, "
              f"{delivery_updated} delivery statuses recomputed, "
              f"{db.count_documents()} total documents")
-    return {"scanned": scanned, "new_files": total_new,
+    return {"scanned": scanned, "new_files": total_new, "stale_removed": total_removed,
             "delivery_updated": delivery_updated, "seed": seed_summary}
 
 
