@@ -30,6 +30,7 @@ from mcp_server import image_compressor  # noqa: E402
 from mcp_server import structure_classifier  # noqa: E402
 from mcp_server import extract_info  # noqa: E402
 from mcp_server import image_caption  # noqa: E402
+from mcp_server import price_sqm  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -247,6 +248,17 @@ def _run_extraction(slug: str, dev_name: str) -> int:
             )
             count += 1
             log.info(f"[{slug}] extracted {doc.get('doc_type')} ({doc.get('drive_name')})")
+
+        # Sampled price/sqm per unit type (price lists only) — a representative
+        # market signal, NOT a full per-unit extraction.
+        if doc.get("doc_type") == "price_list":
+            psqm = price_sqm.extract_price_sqm(dev_name or slug, {
+                "doc_type": doc.get("doc_type"),
+                "text_path": text_path,
+            })
+            if psqm:
+                price_sqm.store_price_sqm(slug, doc["drive_file_id"], psqm)
+                log.info(f"[{slug}] price/sqm for {doc.get('drive_name')}: {psqm.get('price_per_sqm')}")
     return count
 
 
