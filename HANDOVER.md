@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **137** |
+| Developments attempted (crawl_state) | **149** |
 | Developments with documents (crawled) | **72** |
-| Documents cataloged | **1065** |
-| Structured extractions | **~210** |
-| Valid developments (location+price+amenities) | **56** |
+| Documents cataloged | **~1200** |
+| Structured extractions | **~240** |
+| Valid developments (location+price+amenities) | **64** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -293,6 +293,17 @@ accurate in every case — no false rejections.
 4. **Targeted rescan of devs missing description/amenities** — re-ran LLM
    extraction on 6 devs with key docs but missing desc/amenities. Recovered 3
    new valid devs (abund, akasha, amazonas-518). Valid count went 52 → 56.
+5. **CRITICAL BUG FIX — sub-development hallucination** — the LLM structure
+   classifier was hallucinating sub-developments from the parent's own
+   doc-type folders (e.g. '1.-BROCHURE BAIKAL', '3.-PRECIOS BAIKAL' were
+   misidentified as sub-developments named 'Baikal'). Since they matched the
+   known parent, they were skipped — stripping the parent of its key documents
+   (brochure, price list, presentation). Fixed with (a) a prompt rule that
+   doc-type folders with the parent's name are NOT sub-developments, and (b) a
+   defensive `_names_match` guard in `_process_sub_development`. Re-crawled 12
+   affected devs (aruna, atula, baktun, boni-gardens, calakmul, canopia-villa,
+   carey, casa-kaa, casa-xila, casalba-alana, casalba-alba, amelia) — 11/12
+   became valid. Valid count went 56 → 64.
 
 ---
 
