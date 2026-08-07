@@ -30,8 +30,8 @@ request a callback.
 | Developments attempted (crawl_state) | **137** |
 | Developments with documents (crawled) | **72** |
 | Documents cataloged | **1065** |
-| Structured extractions | **~200** |
-| Valid developments (location+price+amenities) | **52** |
+| Structured extractions | **~210** |
+| Valid developments (location+price+amenities) | **56** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -284,6 +284,15 @@ accurate in every case — no false rejections.
    they're downloaded and extracted as key docs. This addresses the gap where
    presentation docs with arbitrary names were classified as `other` and never
    extracted.
+3. **LLM main-doc identification extended to content folders** — the LLM now
+   looks for main documents in obvious content folders (Presentaciones,
+   Presentations, Brochure, Precios, Prices, Inventory, Ficha Tecnica, Fact
+   Sheet), not just root files. Verified on ceiba-at-25: the LLM correctly
+   identified `PRESSVENTAS_CEIBA ESCRITORIO ESP.pdf` (in `1_Presentaciones`) as
+   a brochure, recovering price + amenities + description (valid).
+4. **Targeted rescan of devs missing description/amenities** — re-ran LLM
+   extraction on 6 devs with key docs but missing desc/amenities. Recovered 3
+   new valid devs (abund, akasha, amazonas-518). Valid count went 52 → 56.
 
 ---
 
