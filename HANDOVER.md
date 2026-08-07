@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **149** |
-| Developments with documents (crawled) | **72** |
-| Documents cataloged | **~1200** |
-| Structured extractions | **~240** |
-| Valid developments (location+price+amenities) | **64** |
+| Developments attempted (crawl_state) | **176** |
+| Developments with documents (crawled) | **90** |
+| Documents cataloged | **~1300** |
+| Structured extractions | **~280** |
+| Valid developments (location+price+amenities) | **81** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -304,6 +304,13 @@ accurate in every case — no false rejections.
    affected devs (aruna, atula, baktun, boni-gardens, calakmul, canopia-villa,
    carey, casa-kaa, casa-xila, casalba-alana, casalba-alba, amelia) — 11/12
    became valid. Valid count went 56 → 64.
+6. **Broader sweep for hallucination victims** — compared actual folder file
+   counts vs crawled counts for ALL crawled devs. Found **27 more affected
+   devs** with large folders that were nearly empty in the catalog (casa-makram
+   635 files→0, bojo-luxury 354→0, bespoke 342→0, beh-keech 288→0, etc.).
+   Re-crawled all 27 with the fix — **18/27 became valid** (bojo-luxury 245k
+   USD + 14 amenities, bespoke 590k + 9 amenities, beh-keech 3.1M MXN + 8
+   amenities, ceiba 3.2-9M MXN, etc.). Valid count went 64 → 81.
 
 ---
 
