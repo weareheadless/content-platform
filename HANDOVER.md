@@ -27,11 +27,11 @@ request a callback.
 |---|---|
 | Developments seeded | **698** |
 | Developments with Drive folder | **613** |
-| Developments attempted (crawl_state) | **176** |
-| Developments with documents (crawled) | **90** |
-| Documents cataloged | **~1300** |
-| Structured extractions | **~280** |
-| Valid developments (location+price+amenities) | **81** |
+| Developments attempted (crawl_state) | **196** |
+| Developments with documents (crawled) | **103** |
+| Documents cataloged | **1905** |
+| Structured extractions | **~320** |
+| Valid developments (location+price+amenities) | **93** |
 | Leads captured | ~20 |
 
 **MCP server is LIVE and tested** in VS Code Copilot Chat. All tools work:
@@ -120,6 +120,29 @@ Valid count went 42 → 47.
 The 4 invalid content devs are genuine rejections (no brochure/price_list — only
 availability maps, registration forms, renders, or promo letters). Valid count
 went 47 → 50.
+
+### Batch 10 (this session, 20 new devs → 13 with content)
+
+| Dev | Docs | Valid | Notes |
+|---|---|---|---|
+| costa-caribe | 20 | ✅ | 219k USD, 7 amenities |
+| cosmos-by-amari | 20 | ✅ | 725k USD, 5 amenities, Tulum |
+| corazon-de-playa | 20 | ✅ | 1.2M MXN, 9 amenities, Gonzalo Guerrero |
+| constituyentes-80 | 20 | ✅ | 1.85M MXN, 5 amenities |
+| condos-8 | 20 | ✅ | 2.5-4.6M MXN, 5 amenities |
+| cocay-pi | 1 | ❌ | only 1 doc, no amenities |
+| cocay-oox | 19 | ✅ | 2.4-5.8M MXN, 1 amenity |
+| club-aqua | 20 | ✅ | 9.15M MXN, 7 amenities, Puerto Aventuras |
+| cheen-luum | 14 | ✅ | 4.05M MXN, 5 amenities, Aldea Zama |
+| chaanha-2 | 20 | ✅ | 4.43M MXN, 6 amenities, Aldea Zama |
+| centurmex-25 | 20 | ✅ | 1.75-2.5M MXN, 9 amenities |
+| centuria-zazil-ha | 20 | ✅ | 2.1-2.3M MXN, 8 amenities |
+| central-condo-living | 20 | ✅ | 2.7-5.4M MXN, 8 amenities, Puerto Morelos |
+
+**Batch 10: 12/13 content devs valid (92%)** — the highest success rate yet.
+7/20 devs had empty Drive folders. All 12 content devs got 8 captioned gallery
+images each (96 total) via the new image-captioning feature. Valid count went
+81 → 93.
 
 **Success rate: 5/10 valid (50%).** Of the 5 invalid: 2 are empty Drive
 folders (data problem), 3 are extraction-limited (no key docs or marketing-only
