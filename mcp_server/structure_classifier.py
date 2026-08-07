@@ -50,7 +50,8 @@ Analyze the structure and return ONLY JSON with this exact schema:
   "root_files_belong_to_parent": true,
   "main_documents": [
     {{
-      "file": "exact root-level file name",
+      "file": "exact file name",
+      "path": "folder path relative to root where the file lives ('' if it is a root-level file, e.g. '1_Presentaciones - Presentations')",
       "doc_type": "brochure | price_list | availability_map | financing_plan | developer_profile | technical_specs | finishes_list | master_plan | promo | other",
       "reason": "why this is the main <doc_type> (e.g. 'presentation/preventa deck with project overview')"
     }}
@@ -69,7 +70,7 @@ Rules:
 - If a sub-development matches a KNOWN development (by name), set matches_known to that slug.
 - If the same development appears to have 2+ different valid folder hierarchies, put the 2nd+ in flag_for_review with reason "duplicate valid hierarchy".
 - root_files_belong_to_parent: true if the files directly in the root belong to the parent development (not a sub-development).
-- main_documents: IDENTIFY the key documents among the ROOT-LEVEL files by their content/name, even if the filename does NOT contain an obvious keyword. A real-estate folder almost always contains a presentation/brochure document (often named things like 'Preventa Escritorio', 'Presentación', 'Deck', 'Proyecto', 'Folleto', or a marketing PDF) and often a price list. Use your understanding of what these documents are to classify them correctly. Only list files that are clearly one of the key doc types; do NOT list floor plans, renders, photos, or registration forms as main documents. If a root file is clearly the presentation/brochure, mark it brochure even if its name is unusual.
+- main_documents: IDENTIFY the key documents for the PARENT development by their content/name, even if the filename does NOT contain an obvious keyword. Look at BOTH root-level files AND files inside obvious content folders (e.g. folders named 'Presentaciones', 'Presentations', 'Brochure', 'Precios', 'Prices', 'Inventory', 'Ficha Tecnica', 'Fact Sheet'). A real-estate folder almost always contains a presentation/brochure document (often named things like 'Preventa Escritorio', 'PRESSVENTAS', 'Presentación', 'Deck', 'Proyecto', 'Folleto', or a marketing PDF) and often a price list. Use your understanding of what these documents are to classify them correctly. Only list files that are clearly one of the key doc types; do NOT list floor plans, renders, photos, or registration forms as main documents. If a file is clearly the presentation/brochure, mark it brochure even if its name is unusual. Set the 'path' to the folder where the file lives ('' for root-level files).
 - Do NOT invent data. Only report what the tree shows.
 - Keep it concise."""
 
