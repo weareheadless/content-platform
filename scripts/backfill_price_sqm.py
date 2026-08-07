@@ -1,0 +1,100 @@
+# -*- coding: utf-8 -*-
+"""
+Backfill price/sqm extraction for existing price lists.
+
+Runs the sampled price/sqm extraction (mcp_server.price_sqm) on every
+existing price_list document that has text but no price_sqm extraction yet.
+This lets us compare price/sqm across devs for market stats.
+
+Usage:
+  python scripts/backfill_price_sqm.py [--dev SLUG] [--all] [--force]
+"""
+import argparse
+import logging
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from mcp_server import config, db, price_sqm  # noqa: E402
+
+logging.basicConfig(
+    level=getattr(logging, config.LOG_LEVEL, logging.INFO),
+    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+)
+log = logging.getLogger("backfill_psqm")
+
+# Seconds to sleep between LLM calls (rate-limit politeness).
+CALL_DELAY = float(config.__dict__.get("BACKFILL_CALL_DELAY", 1.0))
+
+
+def backfill_dev(dev: dict, force: bool = False) -> int:
+    """Run price/sqm extraction on a dev's price lists. Returns count."""
+    slug = dev["slug"]
+    done = 0
+    for doc in db.get_documents(slug):
+        if doc.get("doc_type") != "price_list":
+            continue
+        text_path = doc.get("text_path")
+        if not text_path or not Path(text_path).exists():
+            continue
+
+        # Skip if already extracted (unless force).
+        if not force:
+            existing = db.get_conn().execute(
+                "SELECT 1 FROM extracted WHERE dev_slug=? AND drive_file_id=? AND doc_type='price_sqm'",
+                (slug, doc["drive_file_id"]),
+            ).fetchone()
+            if existing:
+                continue
+
+        result = price_sqm.extract_price_sqm(dev.get("name") or slug, {
+            "doc_type": "price_list",
+            "text_path": text_path,
+        })
+        if result:
+            price_sqm.store_price_sqm(slug, doc["drive_file_id"], result)
+            done += 1
+            log.info(f"[{slug}] price/sqm: {result.get('price_per_sqm')}")
+        time.sleep(CALL_DELAY)
+    return done
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Backfill price/sqm extraction")
+    parser.add_argument("--dev", type=str, default=None, help="Backfill a single dev")
+    parser.add_argument("--all", action="store_true", help="Backfill all devs with price lists")
+    parser.add_argument("--force", action="store_true", help="Re-extract even if already done")
+    args = parser.parse_args()
+
+    config.ensure_dirs()
+    db.init_db()
+
+    if args.dev:
+        dev = db.get_development(args.dev) or db.get_development_by_name(args.dev)
+        targets = [dev] if dev else []
+        if not targets:
+            log.error(f"Development '{args.dev}' not found")
+            sys.exit(1)
+    else:
+        targets = []
+        for d in db.list_developments(limit=100000):
+            pls = [x for x in db.get_documents(d["slug"])
+                   if x["doc_type"] == "price_list" and x.get("text_path")]
+            if pls:
+                targets.append(d)
+
+    log.info(f"Backfilling price/sqm for {len(targets)} devs")
+    total = 0
+    for dev in targets:
+        try:
+            n = backfill_dev(dev, force=args.force)
+            total += n
+        except Exception as e:
+            log.exception(f"[{dev['slug']}] backfill failed: {e}")
+    log.info(f"Backfill done: {total} price/sqm extractions stored")
+
+
+if __name__ == "__main__":
+    main()
