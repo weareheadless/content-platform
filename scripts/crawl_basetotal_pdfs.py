@@ -49,6 +49,26 @@ def dev_storage_dir(slug: str) -> Path:
     return config.STORAGE_DIR / slug
 
 
+def _names_match(name: str, slug: str) -> bool:
+    """Heuristic: does a sub-development name refer to the parent dev?
+
+    Compares the normalized name against the parent slug. A doc-type folder
+    like 'BROCHURE BAIKAL' or 'PRECIOS Y DISPONIBILIDAD BAIKAL' contains the
+    parent's name ('baikal') and should be treated as the parent's content
+    folder, not a separate sub-development.
+    """
+    if not name or not slug:
+        return False
+    n = name.lower().replace("-", " ").replace("_", " ").strip()
+    s = slug.lower().replace("-", " ").replace("_", " ").strip()
+    # Match if the slug's words appear in the name (e.g. 'baikal' in
+    # 'brochure baikal'), or the name is essentially the slug.
+    slug_words = [w for w in s.split() if len(w) > 2]
+    if not slug_words:
+        return False
+    return all(w in n for w in slug_words)
+
+
 def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict]) -> None:
     """Process a detected sub-development.
 
@@ -60,6 +80,15 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
     path = sub.get("path") or ""
     matches_known = sub.get("matches_known")
     is_complete = sub.get("is_complete", False)
+
+    # Defensive guard: a sub-development whose name matches the parent dev is
+    # almost certainly a doc-type organization folder (e.g. 'BROCHURE BAIKAL'
+    # inside the 'Baikal' dev), NOT a separate property. Treating it as a
+    # sub-development would strip the parent of its key documents. Skip it so
+    # the parent keeps its own content folders.
+    if name and parent_slug and _names_match(name, parent_slug):
+        log.info(f"[{parent_slug}] Sub-folder '{name}' matches parent name — treating as parent's content folder, skipping")
+        return
 
     if not is_complete:
         log.info(f"[{parent_slug}] Sub-folder '{name}' not a complete development — skipping")

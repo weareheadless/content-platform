@@ -67,6 +67,7 @@ Analyze the structure and return ONLY JSON with this exact schema:
 
 Rules:
 - A sub-folder is a COMPLETE development if it contains (or its descendants contain) a brochure, a price list, and pictures. Mark is_complete=true.
+- CRITICAL: A folder is NOT a sub-development if it is clearly a DOC-TYPE ORGANIZATION folder for the parent development. These folders are named after the document type (e.g. 'BROCHURE', 'PRECIOS', 'PRESENTACIÓN', 'PLANOS', 'RENDERS', 'TIPOLOGIAS', 'AVANCE DE OBRA', 'CONTRATOS', 'FICHA TECNICA', 'MEMORIA DESCRIPTIVA', 'SHOWROOM', 'CV DESARROLLADOR') and often include the parent dev's name (e.g. '1.-BROCHURE BAIKAL', '3.-PRECIOS Y DISPONIBILIDAD BAIKAL'). These are the PARENT's own content folders — do NOT list them as sub_developments. Only list a folder as a sub_development if it is a genuinely SEPARATE property with its own distinct name (e.g. 'KUNE - TULUM 101' inside a developer's folder).
 - If a sub-development matches a KNOWN development (by name), set matches_known to that slug.
 - If the same development appears to have 2+ different valid folder hierarchies, put the 2nd+ in flag_for_review with reason "duplicate valid hierarchy".
 - root_files_belong_to_parent: true if the files directly in the root belong to the parent development (not a sub-development).
