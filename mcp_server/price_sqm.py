@@ -11,12 +11,13 @@ each unit type it can identify. This gives a market-level signal (price/sqm
 by unit type per development) that is approximate but useful for global
 market stats, without the cost/fragility of parsing every unit.
 
-Results are stored in the `extracted` table with doc_type='price_sqm'.
+Results are stored in the dedicated `price_sqm` table (current state) plus
+`price_sqm_history` (append-only snapshots for charts / quant analysis).
 """
 import json
 import logging
 
-from . import config, db
+from . import config, db, extract_info
 
 log = logging.getLogger(__name__)
 
@@ -140,18 +141,87 @@ def _call_llm_json(prompt: str, max_tokens: int = 500) -> dict | None:
     return None
 
 
-def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict) -> None:
-    """Store the price/sqm extraction in the `extracted` table."""
-    from datetime import datetime, timezone
+def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,
+                    source_md5: str | None = None) -> None:
+    """Store the CURRENT price/sqm state in the dedicated `price_sqm` table.
 
-    conn = db.get_conn()
-    now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
-           VALUES (?,?,?,?,?,?)
-           ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
-             data=excluded.data, model=excluded.model, created_at=excluded.created_at""",
-        (dev_slug, drive_file_id, "price_sqm", json.dumps(data, ensure_ascii=False),
-         config.LLM_TEXT_MODEL, now),
+    This is the "latest" row the MCP serves. History (for charts) is captured
+    separately via capture_price_sqm_history when the value changes.
+    """
+    pps = data.get("price_per_sqm") or {}
+    db.upsert_price_sqm(
+        dev_slug, drive_file_id,
+        currency=data.get("currency"),
+        values=pps,
+        notes=data.get("notes"),
+        source_md5=source_md5,
     )
-    conn.commit()
+
+
+def resolve_currency(dev_slug: str, drive_file_id: str,
+                     llm_currency: str | None, pps: dict) -> str | None:
+    """Resolve the currency for a price/sqm extraction.
+
+    Priority:
+      1. Reuse the currency already detected by extract_info for the SAME
+         document (the main extraction reads full context and is authoritative).
+      2. Post-check: if the LLM's price/sqm magnitude is implausible for the
+         currency it guessed, flag it (e.g. ~$258/m2 in USD is almost certainly
+         a sq-ft / wrong-currency artifact). We don't silently rewrite — we
+         return the reused currency and let the caller decide.
+      3. Fall back to the LLM's own guess.
+
+    Returns (currency, warning) where warning is a human note if the LLM's
+    guess looks inconsistent with the reused currency.
+    """
+    # 1. Reuse extract_info's currency for the same file, if present.
+    reused = None
+    try:
+        ext = extract_info.get_extraction(dev_slug, drive_file_id)
+        if ext and ext.get("data", {}).get("currency"):
+            reused = (ext["data"]["currency"] or "").upper()
+    except Exception:
+        reused = None
+
+    llm = (llm_currency or "").upper() if llm_currency else None
+    if llm not in ("USD", "MXN", "CAD", "EUR"):
+        llm = None
+
+    # 2. Post-check: magnitude sanity. A price/sqm that is absurdly low for
+    #    USD (e.g. < 500) or absurdly high for MXN (e.g. > 500k) suggests the
+    #    currency was mis-detected (often a sq-ft vs m2 or unit-price vs
+    #    price/sqm confusion).
+    warning = None
+    if llm:
+        vals = [v for v in pps.values() if isinstance(v, (int, float)) and v > 0]
+        if vals:
+            med = sorted(vals)[len(vals) // 2]
+            if llm == "USD" and med < 500:
+                warning = (f"price/sqm ~{med:,.0f} USD/m2 is implausibly low — "
+                           "currency may be mis-detected (sq-ft or wrong unit)")
+            elif llm == "MXN" and med > 500_000:
+                warning = (f"price/sqm ~{med:,.0f} MXN/m2 is implausibly high — "
+                           "currency may be mis-detected")
+
+    # 3. Decide: reuse wins if we have it; else LLM guess.
+    if reused:
+        return reused, warning
+    return llm or "unknown", warning
+
+
+def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
+                    zone: str | None, location: str | None, currency: str | None,
+                    pps: dict, notes: str | None = None,
+                    source_md5: str | None = None,
+                    captured_at: str | None = None) -> None:
+    """Append a price/sqm snapshot to history (for charts / quant analysis).
+
+    Callers decide whether a snapshot is warranted (e.g. only when the value
+    changed vs the last snapshot for this file). Each row is timestamped and
+    stamped with the dev's zone/location so we can aggregate "avg 1-bed
+    price/m2 in Playa del Carmen" over time.
+    """
+    db.capture_price_sqm_history(
+        dev_slug, dev_name, drive_file_id, zone, location, currency,
+        pps, notes=notes, source_md5=source_md5, captured_at=captured_at,
+    )

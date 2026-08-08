@@ -42,10 +42,7 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
 
         # Skip if already extracted (unless force).
         if not force:
-            existing = db.get_conn().execute(
-                "SELECT 1 FROM extracted WHERE dev_slug=? AND drive_file_id=? AND doc_type='price_sqm'",
-                (slug, doc["drive_file_id"]),
-            ).fetchone()
+            existing = db.get_price_sqm(slug, doc["drive_file_id"])
             if existing:
                 continue
 
@@ -54,7 +51,27 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
             "text_path": text_path,
         })
         if result:
-            price_sqm.store_price_sqm(slug, doc["drive_file_id"], result)
+            # Reuse the currency already detected by the main extraction for
+            # this same document (authoritative), with a magnitude post-check.
+            currency, warning = price_sqm.resolve_currency(
+                slug, doc["drive_file_id"],
+                result.get("currency"), result.get("price_per_sqm") or {},
+            )
+            result["currency"] = currency
+            if warning:
+                log.warning(f"[{slug}] {warning}")
+            price_sqm.store_price_sqm(
+                slug, doc["drive_file_id"], result,
+                source_md5=doc.get("md5"),
+            )
+            # Backfill = first capture: record the initial snapshot so charts
+            # have a baseline even before the update loop sees a change.
+            price_sqm.capture_history(
+                slug, dev.get("name"), doc["drive_file_id"],
+                zone=dev.get("zone"), location=dev.get("location"),
+                currency=currency, pps=result.get("price_per_sqm") or {},
+                notes=result.get("notes"), source_md5=doc.get("md5"),
+            )
             done += 1
             log.info(f"[{slug}] price/sqm: {result.get('price_per_sqm')}")
         time.sleep(CALL_DELAY)

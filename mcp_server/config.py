@@ -162,6 +162,15 @@ LEAD_EMAIL_DEDUP_DAYS = int(os.getenv("MCP_LEAD_EMAIL_DEDUP_DAYS", "7"))
 # Reject dummy emails (case-insensitive substring match).
 DUMMY_EMAIL_PATTERNS = ["test@", "example.com", "your@email", "user@", "foo@", "bar@", "@test"]
 
+# ── SQLite / DB ─────────────────────────────────────────────────────────────
+# Connection timeout & busy-wait for cross-process writes (WAL). Prevents
+# 'database is locked' failures when the scanner and a backfill/script write
+# concurrently. Milliseconds.
+DB_BUSY_TIMEOUT_MS = int(os.getenv("MCP_DB_BUSY_TIMEOUT_MS", "30000"))
+# Auto-checkpoint every N WAL pages (~4KB each). Bounds WAL growth so committed
+# frames are written to the main DB regularly instead of accumulating.
+DB_WAL_AUTOCHECKPOINT_PAGES = int(os.getenv("MCP_DB_WAL_AUTOCHECKPOINT_PAGES", "1000"))
+
 # ── MCP server ─────────────────────────────────────────────────────────────
 MCP_SERVER_NAME = "casamigo-mcp"
 MCP_SERVER_VERSION = "0.1.0"

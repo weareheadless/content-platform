@@ -33,12 +33,57 @@ def get_conn() -> sqlite3.Connection:
     conn = getattr(_local, "conn", None)
     if conn is None:
         config.ensure_dirs()
-        conn = sqlite3.connect(str(config.CATALOG_DB), check_same_thread=False)
+        conn = sqlite3.connect(
+            str(config.CATALOG_DB),
+            check_same_thread=False,
+            timeout=config.DB_BUSY_TIMEOUT_MS / 1000.0,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL synchronous: durable against process crash while keeping
+        # cross-process write latency low. (FULL would fsync every txn; for a
+        # catalog that tolerates losing the last fraction of a second on a hard
+        # power loss this is fine and keeps the DB responsive under concurrency.)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        # Serialize writers: a writer that would otherwise get SQLITE_BUSY when
+        # another process (backfill/scanner) is mid-commit will instead WAIT up
+        # to DB_BUSY_TIMEOUT_MS before raising 'database is locked'.
+        conn.execute(f"PRAGMA busy_timeout={int(config.DB_BUSY_TIMEOUT_MS)}")
+        # Bound WAL growth so autocheckpoint moves committed frames into the
+        # main DB file regularly instead of letting the WAL balloon.
+        conn.execute(f"PRAGMA wal_autocheckpoint={int(config.DB_WAL_AUTOCHECKPOINT_PAGES)}")
         conn.execute("PRAGMA foreign_keys=ON")
         _local.conn = conn
     return conn
+
+
+def wal_checkpoint(
+    mode: str = "PASSIVE",
+) -> tuple:
+    """Force a WAL checkpoint on the calling thread's connection.
+
+    Bounds WAL growth and (for TRUNCATE) ensures committed frames are written
+    to the main DB file. Returns the (busy, log_frames, checkpointed_frames)
+    triple from PRAGMA wal_checkpoint. Safe to call any time.
+    """
+    conn = get_conn()
+    return tuple(conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone())
+
+
+def close_conn() -> None:
+    """Close this thread's connection (if any) and drop it from thread-local.
+
+    Lets long-running daemons (scanner) release their persistent connection
+    between cycles. All committed transactions are durable in WAL mode, so
+    closing between cycles is safe and frees the WAL for other processes.
+    """
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _local.conn = None
 
 
 def init_db() -> None:
@@ -135,6 +180,61 @@ def init_db() -> None:
             status      TEXT DEFAULT 'pending',  -- pending | reviewed | resolved
             created_at  TEXT NOT NULL
         );
+
+        -- ── price/sqm: CURRENT state (latest extraction per price list) ──
+        -- Stored separately from `extracted` because that table's PK is
+        -- (dev_slug, drive_file_id) WITHOUT doc_type — so two extract types
+        -- for the same file can't coexist there. A dedicated table gives the
+        -- price/sqm pipeline its own home and enables clean history capture.
+        -- Unit types are fixed columns (closed set) so SQL aggregation for
+        -- charts (e.g. AVG 1-bed price/m2 in a zone over time) is trivial.
+        CREATE TABLE IF NOT EXISTS price_sqm (
+            dev_slug        TEXT NOT NULL,
+            drive_file_id   TEXT NOT NULL,
+            currency        TEXT,
+            studio          REAL,
+            price_1_bed     REAL,
+            price_2_bed     REAL,
+            price_3_bed     REAL,
+            price_4_bed     REAL,
+            penthouse       REAL,
+            villa           REAL,
+            notes           TEXT,
+            source_md5      TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, drive_file_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_psqm_updated ON price_sqm(updated_at);
+
+        -- ── price/sqm HISTORY: append-only snapshots for quant analysis ──
+        -- One row per captured state. Keyed to drive_file_id so we can see a
+        -- single price list's evolution, and stamped with zone/location and
+        -- captured_at so we can chart "avg 1-bed price/m2 in Playa del Carmen"
+        -- over time. Dedupe by value is handled in code (only changed values
+        -- get a new snapshot).
+        CREATE TABLE IF NOT EXISTS price_sqm_history (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT NOT NULL,
+            dev_name        TEXT,
+            drive_file_id   TEXT NOT NULL,
+            zone            TEXT,
+            location        TEXT,
+            currency        TEXT,
+            studio          REAL,
+            price_1_bed     REAL,
+            price_2_bed     REAL,
+            price_3_bed     REAL,
+            price_4_bed     REAL,
+            penthouse       REAL,
+            villa           REAL,
+            notes           TEXT,
+            source_md5      TEXT,
+            captured_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_dev ON price_sqm_history(dev_slug, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_zone ON price_sqm_history(zone, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_loc  ON price_sqm_history(location, captured_at);
         """
     )
     conn.commit()
@@ -458,6 +558,142 @@ def mark_review_resolved(review_id: int, status: str = "resolved") -> None:
     conn = get_conn()
     conn.execute("UPDATE review_queue SET status = ? WHERE id = ?", (status, review_id))
     conn.commit()
+
+
+# ── price/sqm (current state + history) ────────────────────────────────────
+
+# Column name for each unit type in the price_sqm / price_sqm_history tables.
+# Fixed closed set — the schema uses these exact columns.
+PRICE_SQM_COLUMNS = [
+    "studio", "price_1_bed", "price_2_bed", "price_3_bed", "price_4_bed",
+    "penthouse", "villa",
+]
+
+# Map the canonical unit-type key (as used in the LLM JSON: studio, 1_bed,
+# 2_bed, ...) to the DB column name.
+UNIT_TYPE_TO_COL = {
+    "studio": "studio", "1_bed": "price_1_bed", "2_bed": "price_2_bed",
+    "3_bed": "price_3_bed", "4_bed": "price_4_bed",
+    "penthouse": "penthouse", "villa": "villa",
+}
+
+
+def _psqm_row(values: dict) -> list:
+    """Map a unit-type-keyed values dict to the fixed column order."""
+    return [values.get(k) for k in UNIT_TYPE_TO_COL]
+
+
+def upsert_price_sqm(dev_slug: str, drive_file_id: str, currency: str | None,
+                     values: dict, notes: str | None = None,
+                     source_md5: str | None = None) -> None:
+    """Upsert the CURRENT price/sqm state for a price list.
+
+    `values` maps unit-type keys (studio, 1_bed, 2_bed, 3_bed, 4_bed,
+    penthouse, villa) to a price/sqm number or None. Only the fixed columns
+    are written. This is the "latest" row the MCP serves.
+    """
+    conn = get_conn()
+    now = _now()
+    cols = ["dev_slug", "drive_file_id", "currency", "notes", "source_md5",
+            "created_at", "updated_at"] + PRICE_SQM_COLUMNS
+    # Build values from the canonical unit-type keys.
+    row = [dev_slug, drive_file_id, currency, notes, source_md5, now, now]
+    row += _psqm_row(values)
+    placeholders = ",".join("?" for _ in cols)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in
+                        ("dev_slug", "drive_file_id", "created_at"))
+    conn.execute(
+        f"""INSERT INTO price_sqm ({','.join(cols)}) VALUES ({placeholders})
+            ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
+              {updates}""",
+        row,
+    )
+    conn.commit()
+
+
+def get_price_sqm(dev_slug: str, drive_file_id: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM price_sqm WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_price_sqm_for_dev(dev_slug: str) -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM price_sqm WHERE dev_slug = ? ORDER BY updated_at",
+        (dev_slug,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
+                              drive_file_id: str, zone: str | None,
+                              location: str | None, currency: str | None,
+                              values: dict, notes: str | None = None,
+                              source_md5: str | None = None,
+                              captured_at: str | None = None) -> None:
+    """Append a price/sqm snapshot to history (for charts / quant analysis).
+
+    Callers decide whether a snapshot is warranted (e.g. only when the value
+    changed). Each row is timestamped and stamped with the dev's zone/location
+    so we can aggregate "avg 1-bed price/m2 in Playa del Carmen" over time.
+    """
+    conn = get_conn()
+    now = captured_at or _now()
+    cols = ["dev_slug", "dev_name", "drive_file_id", "zone", "location",
+            "currency", "notes", "source_md5", "captured_at"] + PRICE_SQM_COLUMNS
+    row = [dev_slug, dev_name, drive_file_id, zone, location, currency, notes,
+           source_md5, now]
+    row += _psqm_row(values)
+    placeholders = ",".join("?" for _ in cols)
+    conn.execute(
+        f"INSERT INTO price_sqm_history ({','.join(cols)}) VALUES ({placeholders})",
+        row,
+    )
+    conn.commit()
+
+
+def get_price_sqm_history(dev_slug: str | None = None,
+                          drive_file_id: str | None = None,
+                          zone: str | None = None,
+                          location: str | None = None,
+                          unit_type: str | None = None,
+                          limit: int = 1000) -> list[dict]:
+    """Query price/sqm history for charts.
+
+    Filters: dev_slug, drive_file_id, zone, location (substring match on
+    location), unit_type (studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa).
+    Returns rows ordered by captured_at with the requested unit_type column
+    aliased to `value` for easy plotting.
+    """
+    col = UNIT_TYPE_TO_COL.get(unit_type or "")
+    conn = get_conn()
+    sql = "SELECT * FROM price_sqm_history WHERE 1=1"
+    args = []
+    if dev_slug:
+        sql += " AND dev_slug = ?"
+        args.append(dev_slug)
+    if drive_file_id:
+        sql += " AND drive_file_id = ?"
+        args.append(drive_file_id)
+    if zone:
+        sql += " AND zone = ?"
+        args.append(zone)
+    if location:
+        sql += " AND lower(location) LIKE ?"
+        args.append(f"%{location.lower()}%")
+    sql += " ORDER BY captured_at DESC LIMIT ?"
+    args.append(limit)
+    rows = conn.execute(sql, args).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        if col:
+            d["value"] = d.get(col)
+            d["unit_type"] = unit_type
+        out.append(d)
+    return out
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────

@@ -195,9 +195,65 @@ def process_new_files(dev: dict) -> int:
                 )
                 log.info(f"[{slug}] re-extracted {doc_type} ({file_id})")
 
+        # Phase 3: price/sqm — re-extract on a changed price_list and
+        # historise the OLD value BEFORE overwriting, so we can chart the
+        # evolution of price/m2 over time. Only a changed value gets a new
+        # history snapshot (dedupe by value).
+        if doc_type == "price_list" and text_path:
+            _update_price_sqm(dev, file_id, f.get("md5Checksum"), text_path)
+
         time.sleep(config.DOWNLOAD_DELAY)
 
     return new_count
+
+
+def _update_price_sqm(dev: dict, file_id: str, md5: str | None,
+                      text_path: str) -> None:
+    """Re-extract price/sqm for a price_list and historise on change.
+
+    Called from the update loop when a price_list is new or changed. Captures
+    a history snapshot only when the value actually changed vs the last
+    snapshot for this file (dedupe by value), so charts aren't polluted by
+    OCR noise / unchanged re-runs.
+    """
+    from mcp_server import price_sqm
+
+    slug = dev["slug"]
+    result = price_sqm.extract_price_sqm(dev.get("name") or slug, {
+        "doc_type": "price_list",
+        "text_path": text_path,
+    })
+    if not result:
+        return
+
+    currency, warning = price_sqm.resolve_currency(
+        slug, file_id, result.get("currency"), result.get("price_per_sqm") or {},
+    )
+    result["currency"] = currency
+    if warning:
+        log.warning(f"[{slug}] price/sqm currency check: {warning}")
+
+    pps = result.get("price_per_sqm") or {}
+    prev = db.get_price_sqm(slug, file_id)
+
+    # Historise the OLD value before overwriting (only if it changed).
+    if prev is not None:
+        changed = any(
+            (prev.get(col) or None) != (pps.get(col) or None)
+            for col in db.PRICE_SQM_COLUMNS
+        )
+        if changed:
+            price_sqm.capture_history(
+                slug, dev.get("name"), file_id,
+                zone=dev.get("zone"), location=dev.get("location"),
+                currency=prev.get("currency"), notes=prev.get("notes"),
+                source_md5=prev.get("source_md5"),
+                pps={c: prev.get(c) for c in db.PRICE_SQM_COLUMNS},
+            )
+            log.info(f"[{slug}] price/sqm changed — historised previous value")
+
+    price_sqm.store_price_sqm(slug, file_id, result, source_md5=md5)
+    log.info(f"[{slug}] price/sqm updated ({file_id})")
 
 
 def remove_stale_documents(dev: dict) -> int:
@@ -286,6 +342,17 @@ def main():
             run_cycle()
         except Exception as e:
             log.exception(f"Cycle failed: {e}")
+        # Bound the WAL and release this daemon's persistent connection so
+        # writes from OTHER processes (backfill scripts, one-off crawls) can
+        # checkpoint cleanly instead of accumulating in the WAL. Committed
+        # transactions are durable in WAL mode, so closing between cycles is
+        # safe.
+        try:
+            if db.get_conn():
+                db.wal_checkpoint("TRUNCATE")
+        except Exception as e:
+            log.debug(f"WAL checkpoint skipped: {e}")
+        db.close_conn()
         time.sleep(args.cycle_seconds)
 
 

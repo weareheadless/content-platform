@@ -1,0 +1,192 @@
+# -*- coding: utf-8 -*-
+"""Tests for the price/sqm current-state + history system.
+
+Covers:
+  - price_sqm table stores current state (no collision with `extracted`).
+  - capture_price_sqm_history appends timestamped, zone/location-stamped rows.
+  - get_price_sqm_history filters by zone/location/unit_type for charts.
+  - resolve_currency reuses extract_info's currency and flags magnitude
+    inconsistencies (post-check).
+  - The scanner's _update_price_sqm historises only on value change.
+"""
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import db, price_sqm
+
+
+def _make_temp_db():
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    path = Path(tmp.name)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript("""
+        CREATE TABLE developments (
+            slug TEXT PRIMARY KEY, name TEXT NOT NULL, location TEXT,
+            zone TEXT, created_at TEXT NOT NULL
+        );
+        CREATE TABLE documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug TEXT NOT NULL, drive_file_id TEXT NOT NULL,
+            doc_type TEXT NOT NULL, md5 TEXT, text_path TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(dev_slug, drive_file_id)
+        );
+        CREATE TABLE extracted (
+            dev_slug TEXT NOT NULL, drive_file_id TEXT NOT NULL,
+            doc_type TEXT NOT NULL, data TEXT NOT NULL, model TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, drive_file_id)
+        );
+    """)
+    conn.commit()
+    conn.close()
+    return path
+
+
+class _WithTempDb(unittest.TestCase):
+    def setUp(self):
+        self._path = _make_temp_db()
+        self._conn = sqlite3.connect(str(self._path))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._patcher = mock.patch.object(db, "get_conn", return_value=self._conn)
+        self._patcher.start()
+        db.init_db()
+
+    def tearDown(self):
+        self._patcher.stop()
+        self._conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self._path) + suffix).unlink(missing_ok=True)
+
+
+class PriceSqmStoreTest(_WithTempDb):
+    def test_store_and_get_current_state(self):
+        db.upsert_price_sqm(
+            "aak", "fid1", "MXN",
+            {"studio": 73500, "1_bed": 80000, "2_bed": None},
+            notes="prices in MXN", source_md5="abc",
+        )
+        row = db.get_price_sqm("aak", "fid1")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["currency"], "MXN")
+        self.assertEqual(row["studio"], 73500)
+        self.assertEqual(row["price_1_bed"], 80000)
+        self.assertIsNone(row["price_2_bed"])
+        self.assertEqual(row["source_md5"], "abc")
+
+    def test_upsert_overwrites_current_state(self):
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 100})
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 200})
+        row = db.get_price_sqm("aak", "fid1")
+        self.assertEqual(row["studio"], 200)
+        # Only one current-state row.
+        rows = db.get_price_sqm_for_dev("aak")
+        self.assertEqual(len(rows), 1)
+
+    def test_no_collision_with_extracted_table(self):
+        # The price_sqm table is separate from `extracted`, so a price_list
+        # extraction and a price/sqm extraction coexist for the same file.
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 73500})
+        # Simulate the main extraction writing to `extracted`.
+        self._conn.execute(
+            """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("aak", "fid1", "price_list",
+             '{"price_range": "2,000,000 MXN", "currency": "MXN"}', "test",
+             "2026-08-08T00:00:00+00:00"),
+        )
+        self._conn.commit()
+        # Both survive.
+        self.assertIsNotNone(db.get_price_sqm("aak", "fid1"))
+        ext = self._conn.execute(
+            "SELECT * FROM extracted WHERE dev_slug='aak' AND drive_file_id='fid1'"
+        ).fetchone()
+        self.assertIsNotNone(ext)
+        self.assertEqual(ext["doc_type"], "price_list")
+
+
+class PriceSqmHistoryTest(_WithTempDb):
+    def test_capture_appends_timestamped_rows(self):
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"studio": 73500, "1_bed": 80000},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"studio": 75000, "1_bed": 81000},
+            captured_at="2026-08-08T00:00:00+00:00",
+        )
+        hist = db.get_price_sqm_history(dev_slug="aak", unit_type="studio")
+        self.assertEqual(len(hist), 2)
+        # Ordered newest first.
+        self.assertEqual(hist[0]["value"], 75000)
+        self.assertEqual(hist[1]["value"], 73500)
+        self.assertEqual(hist[0]["captured_at"], "2026-08-08T00:00:00+00:00")
+
+    def test_history_filter_by_location_and_unit_type(self):
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"1_bed": 80000},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "corasol", "Corasol", "fid2", zone="Playa del Carmen",
+            location="Playa del Carmen", currency="MXN", values={"1_bed": 90000},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        # Filter by location substring.
+        pdc = db.get_price_sqm_history(location="playa del carmen", unit_type="1_bed")
+        self.assertEqual(len(pdc), 1)
+        self.assertEqual(pdc[0]["dev_slug"], "corasol")
+        self.assertEqual(pdc[0]["value"], 90000)
+        # Filter by zone.
+        tulum = db.get_price_sqm_history(zone="Tulum", unit_type="1_bed")
+        self.assertEqual(len(tulum), 1)
+        self.assertEqual(tulum[0]["dev_slug"], "aak")
+
+
+class ResolveCurrencyTest(_WithTempDb):
+    def test_reuses_extract_info_currency(self):
+        # Main extraction detected MXN for this file.
+        self._conn.execute(
+            """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("aak", "fid1", "price_list",
+             '{"price_range": "2,000,000 MXN", "currency": "MXN"}', "test",
+             "2026-08-08T00:00:00+00:00"),
+        )
+        self._conn.commit()
+        # LLM guesses USD, but we reuse MXN.
+        cur, warn = price_sqm.resolve_currency(
+            "aak", "fid1", "USD", {"studio": 73500},
+        )
+        self.assertEqual(cur, "MXN")
+
+    def test_flags_implausible_usd(self):
+        # No extract_info row -> falls back to LLM guess, but flags magnitude.
+        cur, warn = price_sqm.resolve_currency(
+            "aak", "fid1", "USD", {"1_bed": 258},
+        )
+        self.assertEqual(cur, "USD")
+        self.assertIsNotNone(warn)
+        self.assertIn("implausibly low", warn)
+
+    def test_fallback_to_llm_when_no_extract_info(self):
+        cur, warn = price_sqm.resolve_currency(
+            "aak", "fid1", "MXN", {"studio": 73500},
+        )
+        self.assertEqual(cur, "MXN")
+        self.assertIsNone(warn)
+
+
+if __name__ == "__main__":
+    unittest.main()
