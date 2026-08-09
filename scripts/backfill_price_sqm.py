@@ -33,7 +33,15 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
     """Run price/sqm extraction on a dev's price lists. Returns count."""
     slug = dev["slug"]
     done = 0
-    for doc in db.get_documents(slug):
+    docs = db.get_documents(slug)
+    # Extra docs that may carry unit sizes (m²) when the price list does not.
+    extra_docs = [
+        (d.get("doc_type"), d.get("text_path"))
+        for d in docs
+        if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
+        and d.get("text_path") and Path(d["text_path"]).exists()
+    ]
+    for doc in docs:
         if doc.get("doc_type") != "price_list":
             continue
         text_path = doc.get("text_path")
@@ -46,10 +54,9 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
             if existing:
                 continue
 
-        result = price_sqm.extract_price_sqm(dev.get("name") or slug, {
-            "doc_type": "price_list",
-            "text_path": text_path,
-        })
+        result = price_sqm._extract_price_sqm_with_fallback(
+            dev.get("name") or slug, slug, text_path, extra_docs,
+        )
         if result:
             # Reuse the currency already detected by the main extraction for
             # this same document (authoritative), with a magnitude post-check.

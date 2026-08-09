@@ -219,10 +219,17 @@ def _update_price_sqm(dev: dict, file_id: str, md5: str | None,
     from mcp_server import price_sqm
 
     slug = dev["slug"]
-    result = price_sqm.extract_price_sqm(dev.get("name") or slug, {
-        "doc_type": "price_list",
-        "text_path": text_path,
-    })
+    # Gather extra docs (brochure/technical_specs/availability_map/master_plan)
+    # that may carry unit sizes when the price list does not.
+    extra_docs = [
+        (d.get("doc_type"), d.get("text_path"))
+        for d in db.get_documents(slug)
+        if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
+        and d.get("text_path") and Path(d["text_path"]).exists()
+    ]
+    result = price_sqm._extract_price_sqm_with_fallback(
+        dev.get("name") or slug, slug, text_path, extra_docs,
+    )
     if not result:
         return
 

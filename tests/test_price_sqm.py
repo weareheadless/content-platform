@@ -188,5 +188,145 @@ class ResolveCurrencyTest(_WithTempDb):
         self.assertIsNone(warn)
 
 
+class NormalizeUnitTypeTest(unittest.TestCase):
+    def test_maps_spanish_and_english(self):
+        cases = {
+            "ESTUDIO": "studio",
+            "STUDIO": "studio",
+            "1 REC": "1_bed",
+            "1 RECAMARA": "1_bed",
+            "1 BED": "1_bed",
+            "1 BEDROOM": "1_bed",
+            "1 HAB": "1_bed",
+            "2 REC": "2_bed",
+            "2 RECAMARAS": "2_bed",
+            "3 BED": "3_bed",
+            "4 BEDROOMS": "4_bed",
+            "PENTHOUSE": "penthouse",
+            "PH": "penthouse",
+            "VILLA": "villa",
+            "CASA": "villa",
+            "TIPO A": None,
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(price_sqm._normalize_unit_type(raw), expected,
+                             f"failed for {raw!r}")
+
+    def test_skips_implausible_bedroom_counts(self):
+        # >4 bedrooms with no house/villa marker -> skip.
+        self.assertIsNone(price_sqm._normalize_unit_type("5 BED"))
+        self.assertIsNone(price_sqm._normalize_unit_type("6 RECAMARAS"))
+        # >4 bedrooms that are clearly a house -> villa.
+        self.assertEqual(price_sqm._normalize_unit_type("5 BED VILLA"), "villa")
+        self.assertEqual(price_sqm._normalize_unit_type("6 REC CASA"), "villa")
+
+    def test_empty_and_garbage(self):
+        self.assertIsNone(price_sqm._normalize_unit_type(""))
+        self.assertIsNone(price_sqm._normalize_unit_type(None))
+        self.assertIsNone(price_sqm._normalize_unit_type("!!!"))
+
+
+class CombinePriceSqmTest(unittest.TestCase):
+    def test_computes_price_per_sqm(self):
+        prices = {"studio": 2393518, "1_bed": 3361111, "2_bed": 4787037}
+        sizes = {"studio": 30, "1_bed": 59.8, "2_bed": 88.95}
+        out = price_sqm.combine_price_sqm(prices, sizes, "MXN")
+        self.assertAlmostEqual(out["studio"], 79784, delta=1)
+        self.assertAlmostEqual(out["1_bed"], 56206, delta=1)
+        self.assertAlmostEqual(out["2_bed"], 53816, delta=2)
+
+    def test_missing_or_invalid_types_are_none(self):
+        prices = {"studio": 2393518}
+        sizes = {"studio": 30, "1_bed": 59.8}
+        out = price_sqm.combine_price_sqm(prices, sizes, "MXN")
+        self.assertAlmostEqual(out["studio"], 79784, delta=1)
+        # 1_bed has a size but no price -> None.
+        self.assertIsNone(out["1_bed"])
+        # Non-positive size -> None.
+        out2 = price_sqm.combine_price_sqm({"studio": 100}, {"studio": 0}, "MXN")
+        self.assertIsNone(out2["studio"])
+
+    def test_returns_all_canonical_keys(self):
+        out = price_sqm.combine_price_sqm({}, {}, "MXN")
+        for key in price_sqm.CANONICAL_TYPES:
+            self.assertIn(key, out)
+            self.assertIsNone(out[key])
+
+
+class ExtractPriceSqmImprovedTest(_WithTempDb):
+    def test_falls_back_to_tier2(self):
+        # Tier-1 call returns all-null; Tier-2 calls return sizes + prices.
+        calls = []
+
+        def fake_llm(prompt, max_tokens=500):
+            calls.append(prompt)
+            if len(calls) == 1:
+                # Tier 1: all null.
+                return {
+                    "currency": "MXN",
+                    "price_per_sqm": {k: None for k in price_sqm.CANONICAL_TYPES},
+                    "notes": "no sizes in price list",
+                }
+            if len(calls) == 2:
+                # Tier 2 sizes.
+                return {
+                    "unit_sizes_m2": {"studio": 30, "1_bed": 59.8, "2_bed": 88.95},
+                    "notes": "sizes from brochure",
+                }
+            # Tier 2 prices.
+            return {
+                "prices": {"studio": 2393518, "1_bed": 3361111, "2_bed": 4787037},
+                "currency": "MXN",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text("PRICE LIST " + "x" * 100, encoding="utf-8")
+            br = Path(tmp) / "brochure.txt"
+            br.write_text("BROCHURE " + "y" * 100, encoding="utf-8")
+
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_sqm_improved(
+                    "Test Dev", "test-dev", str(pl),
+                    [("brochure", str(br))],
+                )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["currency"], "MXN")
+        pps = result["price_per_sqm"]
+        self.assertAlmostEqual(pps["studio"], 79784, delta=1)
+        self.assertAlmostEqual(pps["1_bed"], 56206, delta=1)
+        self.assertAlmostEqual(pps["2_bed"], 53816, delta=2)
+        # All values are floats.
+        for v in pps.values():
+            if v is not None:
+                self.assertIsInstance(v, float)
+        # 3 calls: tier1, sizes, prices.
+        self.assertEqual(len(calls), 3)
+
+    def test_tier1_succeeds_without_tier2(self):
+        # Tier 1 returns values -> no Tier 2 calls.
+        calls = []
+
+        def fake_llm(prompt, max_tokens=500):
+            calls.append(prompt)
+            return {
+                "currency": "MXN",
+                "price_per_sqm": {"studio": 79784.0, "1_bed": 56206.0},
+                "notes": "sizes in price list",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text("PRICE LIST " + "x" * 100, encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_sqm_improved(
+                    "Test Dev", "test-dev", str(pl), [],
+                )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["price_per_sqm"]["studio"], 79784.0)
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
