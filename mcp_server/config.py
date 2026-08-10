@@ -88,15 +88,69 @@ DOC_TYPES = [
     "other",
 ]
 
+# ── LLM (cheap text extraction) ────────────────────────────────────────────
+LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+# Output token budget for the text LLM (structured extraction). The code
+# retries with 2x/4x this budget on finish_reason='length', so this is the
+# floor, not a hard cap. 2000 is the proven value for fact-dense summaries.
+LLM_MAX_TOKENS = int(os.getenv("MCP_LLM_MAX_TOKENS", "2000"))
+# Max input chars sent to the text LLM. long/garbled OCR text burns the
+# model's token budget on reasoning (finish_reason='length', empty output),
+# which made extractions get rejected. We keep the doc prefix PLUS windows
+# around amenity keywords instead of the whole document.
+LLM_MAX_INPUT_CHARS = int(os.getenv("MCP_LLM_MAX_INPUT_CHARS", "4000"))
+
+# ── API providers ──────────────────────────────────────────────────────────
+# Two providers: Entrim (default) and OpenRouter (alternative).
+# Each model type (vision, text) can be routed to either provider.
+#
+# Entrim (default):
+ENTRIM_API_KEY = os.getenv("ENTRIM_API_KEY", "")
+ENTRIM_BASE_URL = "https://api.entrim.ai/v1"
+#
+# OpenRouter (fallback):
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Model routing — which provider for each purpose.
+# Set MCP_VISION_PROVIDER="openrouter" or MCP_TEXT_PROVIDER="openrouter" to switch.
+# Default: both use Entrim.
+VISION_PROVIDER = os.getenv("MCP_VISION_PROVIDER", "entrim")
+TEXT_PROVIDER = os.getenv("MCP_TEXT_PROVIDER", "entrim")
+
+# Resolved API key, base URL, and model name for each purpose.
+if VISION_PROVIDER == "entrim":
+    VISION_API_KEY = ENTRIM_API_KEY
+    VISION_BASE_URL = ENTRIM_BASE_URL
+else:
+    VISION_API_KEY = OPENROUTER_API_KEY
+    VISION_BASE_URL = OPENROUTER_BASE_URL
+
+if TEXT_PROVIDER == "entrim":
+    TEXT_API_KEY = ENTRIM_API_KEY
+    TEXT_BASE_URL = ENTRIM_BASE_URL
+    TEXT_MODEL_ACTUAL = "deepseek-ai/DeepSeek-V4-Flash"
+else:
+    TEXT_API_KEY = OPENROUTER_API_KEY
+    TEXT_BASE_URL = OPENROUTER_BASE_URL
+    TEXT_MODEL_ACTUAL = LLM_TEXT_MODEL
+
 # ── OCR / text extraction ──────────────────────────────────────────────────
 # OCR engine: "zerox" (OpenRouter vision model) or "none".
 OCR_ENGINE = os.getenv("MCP_OCR_ENGINE", "zerox")
-# Vision model used by Zerox (OpenRouter). qwen is the existing cheap vision model.
-OCR_VISION_MODEL = os.getenv("MCP_OCR_VISION_MODEL", "qwen/qwen3.7-plus")
+# Vision model used by Zerox OCR (OpenRouter: qwen/qwen3.7-plus; Entrim: Qwen/Qwen3.6-27B).
+OCR_VISION_MODEL = os.getenv("MCP_OCR_VISION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen3.7-plus")
 # DPI for rendering PDF pages before OCR (higher = better tables, more tokens).
 OCR_DPI = int(os.getenv("MCP_OCR_DPI", "300"))
 # Max pages to OCR per document (cost control).
 OCR_MAX_PAGES = int(os.getenv("MCP_OCR_MAX_PAGES", "8"))
+# Max tokens for OCR transcription (normal docs). Price lists get a higher
+# budget (OCR_PRICELIST_MAX_TOKENS) since they contain dense tables that need
+# more tokens to transcribe as markdown tables without truncation.
+OCR_MAX_TOKENS = int(os.getenv("MCP_OCR_MAX_TOKENS", "2048"))
+# Higher token budget for price-list OCR pages (table-heavy, needs room to
+# output full markdown rows without hitting max_tokens).
+OCR_PRICELIST_MAX_TOKENS = int(os.getenv("MCP_OCR_PRICELIST_MAX_TOKENS", "4096"))
 # Max pages to extract text from via PyMuPDF (free path).
 TEXT_MAX_PAGES = int(os.getenv("MCP_TEXT_MAX_PAGES", "20"))
 # Minimum extracted text length (chars) below which OCR kicks in.
@@ -104,6 +158,13 @@ TEXT_MAX_PAGES = int(os.getenv("MCP_TEXT_MAX_PAGES", "20"))
 # but the real content (amenities, descriptions) is in images. Below this
 # threshold we OCR with the vision model (qwen) to capture the image content.
 TEXT_MIN_CHARS = int(os.getenv("MCP_TEXT_MIN_CHARS", "1000"))
+# Hard wall-clock budget for a single ask_vision() crawl (seconds). The vision
+# fallback used to cascade 5 pages x 3 retries x 240s timeouts — up to 60 min
+# per price list. This bounds the whole crawl so a slow provider can never
+# stall a simple "what's the price?" question. 300s (5 min) is a wide ceiling
+# that still lets the model answer without turning a price lookup into a
+# 30-minute run.
+VISION_TIME_BUDGET_SECONDS = float(os.getenv("MCP_VISION_TIME_BUDGET_SECONDS", "300"))
 
 # ── Compression ────────────────────────────────────────────────────────────
 # Compress PDFs with Ghostscript if the compressed size is < this fraction of
@@ -139,12 +200,6 @@ MIN_FILES_RETRY_THRESHOLD = int(os.getenv("MCP_MIN_FILES_RETRY_THRESHOLD", "5"))
 # what's in each folder without listing thousands of files).
 TREE_SAMPLE_FILES = int(os.getenv("MCP_TREE_SAMPLE_FILES", "5"))
 
-# ── LLM (cheap text extraction) ────────────────────────────────────────────
-LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
-LLM_MAX_TOKENS = int(os.getenv("MCP_LLM_MAX_TOKENS", "1200"))
-# OpenRouter key (shared with the REAI pipeline) — used by Zerox OCR.
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-
 # ── Image captioning ───────────────────────────────────────────────────────
 # Caption gallery images with the vision model so the LLM can describe what
 # each photo shows (e.g. "master bedroom", "rooftop pool"). Uses the same
@@ -153,7 +208,7 @@ IMAGE_CAPTION_ENABLED = os.getenv("MCP_IMAGE_CAPTION_ENABLED", "true").lower() =
 # Max gallery images to caption per development (cost control).
 IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
 # Vision model used for captioning (same as OCR).
-IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "qwen/qwen-2.5-vl-72b-instruct")
+IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
 
 # ── Leads ──────────────────────────────────────────────────────────────────
 LEAD_EMAIL_ENABLED = os.getenv("MCP_LEAD_EMAIL_ENABLED", "false").lower() == "true"

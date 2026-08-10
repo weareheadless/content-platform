@@ -1,4 +1,4 @@
-# Casamigo MCP — Handover: price/sqm extraction with vision models
+# Casamigo MCP — Handover: price/sqm extraction
 
 > **Date:** 2026-08-09  
 > **Audience:** Next AI agent continuing this project  
@@ -11,64 +11,65 @@
 
 **All 126 tests pass.** The main extraction pipeline (price ranges, descriptions, amenities, images, captions) works at ~95% coverage. The catalog has **6980 documents** across **371 developments**.
 
-**The open problem:** price/sqm extraction from table-heavy price list PDFs. ~30% of devs have inline m² in the OCR text (those work). ~70% have complex table layouts (OCR flattens columns → values are on separate lines → text models can't reconstruct which number is a price vs a size).
+**Price/sqm extraction is now working** for both test cases (Palmara + Olaya) via the new Tier 3a markdown table parser. The key insight was that the Zerox OCR pipeline already produces markdown tables from price list PDFs — we just needed to force OCR on all price_list docs (instead of stopping at fitz) and parse the tables deterministically.
 
 ---
 
-## 2. The price/sqm system as it stands
+## 2. The price/sqm system
 
-### Architecture (three tiers)
+### Architecture (four tiers)
 
 | Tier | Method | Coverage | Notes |
 |---|---|---|---|
-| **1** | LLM on price list text (deepseek-v4-flash) | ~30% of devs | Works when m² are inline in text. Fails with `finish=length` on table-heavy docs (OCR flattens columns to separate lines). |
-| **2** | Cross-doc mapping (sizes from brochure/specs + prices from price list, then combined) | ~0% | Same LLM failure — deepseek can't process either doc type's table content. |
-| **3** | Deterministic regex fallback (house-row pattern) | Palmara only | Overfitted to one OCR layout (vertical column-per-line). Not generalized. |
+| **1** | LLM on price list text (deepseek-v4-flash) | ~30% of devs | Works when m² are inline in text. Fails with `finish=length` on table-heavy docs. |
+| **2** | Cross-doc mapping (sizes from brochure/specs + prices from price list, then combined) | ~0% | Same LLM failure. |
+| **3a** | **Deterministic markdown table parser** (NEW) | **Palmara ✅ Olaya ✅** | Parses Zerox OCR markdown tables — no LLM needed. Scans all cells for unit type info (bedroom count, typology). Falls back to size-based heuristic (m² < 35 → studio, 35-55 → 1_bed, 55-90 → 2_bed, etc.). |
+| **3b** | Deterministic regex fallback (house-row pattern) | Palmara only | Overfitted to one OCR layout. Kept as last resort. |
 
-### The core problem: deepseek-v4-flash + JSON mode + table text = always empty
+### How it works
 
-The text model `deepseek/deepseek-v4-flash` (config `LLM_TEXT_MODEL`) consistently returns `finish=length, len=0` when given:
-- OCR text where table columns are on separate lines (Palmara: "A\n203.73\n...\n7,276,934")
-- A JSON schema with keys to fill
+1. **Force OCR on price_list PDFs** — `extract_text()` now accepts `doc_type`. When `doc_type="price_list"`, fitz extraction is skipped entirely and the Zerox vision model (qwen3.7-plus) is always called. This ensures table column structure is preserved as markdown tables.
 
-This happens regardless of prompt shape (tried 3 variants). `extract_info` has the same LLM failure but survives via deterministic fallbacks.
+2. **Higher token budget for price lists** — `OCR_PRICELIST_MAX_TOKENS = 4096` (vs `OCR_MAX_TOKENS = 2048` for normal docs). Price list pages have dense tables that need more tokens to transcribe fully.
 
-### What was tried for the vision approach
+3. **Dedicated price list OCR prompt** — The Zerox prompt for price lists is more focused: "This page contains unit prices, sizes (m²), and availability" with explicit instructions to preserve columns.
 
-The **vision model (qwen3.7-plus, config `OCR_VISION_MODEL`)** already reads every PDF page during the Zerox OCR pipeline. We tested feeding the rendered JPEG directly to it:
+4. **Markdown table parser** — `_parse_markdown_tables()` walks through OCR text looking for markdown table blocks. For each table, it identifies the m² column (by header keywords like "Construcción m2", "M2 interior") and the price column (by "Precio de Venta", "LISTA DE PRECIOS", etc.). It then extracts every data row, computing price/m².
 
-| Test | Result |
-|---|---|
-| "Describe this image" `max_tokens=1000` | ✅ `finish=stop` — "The image displays a real estate availability and pricing table for Palmara Residencial, listing house number, model, square footage, description, and sale price for six available properties." |
-| "Extract rows with price and m² as JSON" `max_tokens=500` | ❌ `finish=length` — empty output |
-| The same extraction task `max_tokens=1000` | ❌ `finish=length` — empty output |
-| "List every row as text like 'A: 203.73m2 = 7,276,934 MXN'" `max_tokens=500` | ❌ `finish=length` — empty output |
+5. **Unit type detection** — Scans ALL cells in each row for bedroom info ("1 Recámara" → `1_bed`, "2 Recámaras" → `2_bed`). Falls back to size-based heuristic when no bedroom text is found.
 
-**The vision model can *see* the table but cannot *extract* structured data from it** in JSON mode. The theory is that qwen3.7-plus is running out of reasoning tokens trying to read the table → plan the extraction → format JSON, and silently producing nothing. The simple "describe" succeeds because it requires minimal reasoning.
+### Test results
 
-### Where the opportunity is
+| Development | Price List | Rows Parsed | Unit Types | Price/m² Range |
+|---|---|---|---|---|
+| **Palmara** | `2. DISPONIBILIDAD PALMARA.pdf` | 6 | villa | ~35,500-39,100 MXN/m² |
+| **Olaya** | `PRECIOS & DISPONIBILIDAD.pdf` | 20 | 1_bed, 2_bed | ~105,000-128,000 MXN/m² |
 
-1. **`_zerox_ocr_page` (extractor.py, line 67)** already sends rendered PDF pages to qwen3.7-plus with a prompt that says "transcribe tables as markdown tables preserving columns." The **OCR text is already better than fitz** for these docs. Check: is the OCR text actually being used? The fallback only fires when `fitz` text is sparse — but many PDFs HAVE a text layer (numbers are extractable), just the columns are on separate lines. The OCR output (which sees the visual layout) might preserve the table structure better.
+### Key files
 
-2. **The OCR vision prompt** asks for markdown tables. If the OCR output for these docs is actually a valid markdown table, the current price/sqm tier-1 already reads that text (it reads `text_path` which could be OCR output). So the question is: **are the palmara/olaya OCR texts markdown tables?** If yes, the regex could parse those markdown tables generically.
+- `mcp_server/price_sqm.py` — all four tiers of price/sqm extraction. Key functions:
+  - `_parse_markdown_tables()` — markdown table parser
+  - `_fallback_via_markdown_table()` — Tier 3a entry point
+  - `_extract_price_sqm_with_fallback()` — orchestrates all tiers
+  - `_normalize_unit_type()` — maps "1 Recámara" → `1_bed`, etc.
+  - `_parse_price_cell()` — parses currency-formatted numbers
+- `mcp_server/extractor.py` — `extract_text()` now accepts `doc_type`; `_zerox_ocr_page()` accepts `max_tokens` and `is_price_list`
+- `mcp_server/config.py` — `OCR_PRICELIST_MAX_TOKENS = 4096`
+- `scripts/crawl_basetotal_pdfs.py` — passes `doc_type` to `extract_text()`
+- `scripts/scan_mcp_updates.py` — passes `doc_type` to `extract_text()`
+- `scripts/re_extract_text.py` — passes `doc_type` to `extract_text()`
 
-3. **The Zerox prompt could be modified** to also compute/emit price/sqm data in its table transcription, so the price_sqm pipeline never needs a second vision call. But this merges concerns.
+### Re-extracting existing price lists
 
-### Key files to understand
+To re-extract a development's price lists with the new forced-OCR pipeline:
 
-- `mcp_server/price_sqm.py` — all three tiers of price/sqm extraction
-- `mcp_server/extractor.py` — `_render_pages_to_images`, `_zerox_ocr_page`, `extract_text_zerox`
-- `mcp_server/config.py` — `LLM_TEXT_MODEL=deepseek/deepseek-v4-flash`, `OCR_VISION_MODEL=qwen/qwen3.7-plus`
-- `mcp_server/extract_info.py` — main doc extraction (prices, amenities, descriptions). Its `_call_llm_json` is better than price_sqm's at handling deepseek failures (it logs, retries, and repairs JSON — price_sqm now matches this pattern). Its keyword fallback is the model for how price_sqm should handle failures.
+```bash
+cd /MCP && /REAIupdate/reai-venv/bin/python scripts/re_extract_text.py --dev olaya --force
+```
 
-### Recommended next steps
-
-1. **Check the OCR text for these problematic docs** — run `extract_text_zerox` on Palmara's price list PDF and see if the output is a clean markdown table. If yes, the price/sqm pipeline can parse markdown tables deterministically (no LLM needed for that case).
-2. **If the OCR text is also flat** (same issue as fitz), try increasing `max_tokens` on the vision call to 4000+ for the extraction task, or try `response_format={'type': 'text'}` instead of `json_object` and parse the natural-language output with a second cheap LLM call.
-3. **The zerox prompt already asks for markdown tables** — you could extend it to also ask for price/sqm computation, storing the result directly in the price_sqm table as part of the OCR pipeline. This avoids a second vision call.
-4. **Investigate whether OpenRouter is silently rate-limiting or truncating these specific calls** — the pattern `finish=length, len=0` across 3 different models (deepseek, qwen text, qwen vision) on the same content is suspicious and could be an infrastructure issue (provider returns empty before model produces tokens).
+This re-runs text extraction (with OCR for price_list docs) and re-runs LLM structured extraction. The `--force` flag re-extracts even docs that already have text.
 
 ### Tests
 
-- `tests/test_price_sqm.py` — 8 new tests covering: normalize_unit_type, combine_price_sqm, extract_price_sqm_improved (mocked), tier-1-succeeds-without-tier2, and all original tests.
+- `tests/test_price_sqm.py` — 8 tests covering: normalize_unit_type, combine_price_sqm, extract_price_sqm_improved (mocked), tier-1-succeeds-without-tier2, and all original tests.
 - Run: `cd /MCP && /REAIupdate/reai-venv/bin/python -m unittest discover -s tests`

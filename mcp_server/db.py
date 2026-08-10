@@ -272,6 +272,15 @@ def init_db() -> None:
         conn.execute("ALTER TABLE documents ADD COLUMN caption TEXT")
     if "caption_category" not in doccols:
         conn.execute("ALTER TABLE documents ADD COLUMN caption_category TEXT")
+
+    # Phase 3: general column on price_sqm / price_sqm_history for unit
+    # types without bedroom labels (e.g. unit codes like A-12, B-11).
+    pscols = {r[1] for r in conn.execute("PRAGMA table_info(price_sqm)").fetchall()}
+    if "general" not in pscols:
+        conn.execute("ALTER TABLE price_sqm ADD COLUMN general REAL")
+    pshcols = {r[1] for r in conn.execute("PRAGMA table_info(price_sqm_history)").fetchall()}
+    if "general" not in pshcols:
+        conn.execute("ALTER TABLE price_sqm_history ADD COLUMN general REAL")
     conn.commit()
 
 
@@ -566,7 +575,7 @@ def mark_review_resolved(review_id: int, status: str = "resolved") -> None:
 # Fixed closed set — the schema uses these exact columns.
 PRICE_SQM_COLUMNS = [
     "studio", "price_1_bed", "price_2_bed", "price_3_bed", "price_4_bed",
-    "penthouse", "villa",
+    "penthouse", "villa", "general",
 ]
 
 # Map the canonical unit-type key (as used in the LLM JSON: studio, 1_bed,
@@ -574,7 +583,7 @@ PRICE_SQM_COLUMNS = [
 UNIT_TYPE_TO_COL = {
     "studio": "studio", "1_bed": "price_1_bed", "2_bed": "price_2_bed",
     "3_bed": "price_3_bed", "4_bed": "price_4_bed",
-    "penthouse": "penthouse", "villa": "villa",
+    "penthouse": "penthouse", "villa": "villa", "general": "general",
 }
 
 

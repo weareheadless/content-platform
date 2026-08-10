@@ -53,7 +53,7 @@ def re_extract_dev(dev: dict, force: bool = False, re_extract_llm: bool = False)
         # re-run the LLM extraction with the current prompt/logic.
         if re_extract_llm:
             if doc.get("doc_type") in extract_info.EXTRACT_TYPES and text_path and Path(text_path).exists():
-                doc_dict = {"doc_type": doc.get("doc_type"), "text_path": text_path}
+                doc_dict = {"doc_type": doc.get("doc_type"), "text_path": text_path, "local_path": doc.get("local_path")}
                 result = extract_info.extract_document_info(dev.get("name") or slug, doc_dict)
                 if result:
                     extract_info.store_extraction(
@@ -67,7 +67,7 @@ def re_extract_dev(dev: dict, force: bool = False, re_extract_llm: bool = False)
             continue
 
         # Re-extract text (will OCR if below threshold).
-        text, engine = extractor.extract_text(Path(local_path))
+        text, engine = extractor.extract_text(Path(local_path), doc_type=doc.get("doc_type"))
         if text:
             tp = config.STORAGE_DIR / slug / config.TEXT_DIR_NAME / f"{doc['drive_file_id']}.txt"
             extractor.save_text(text, tp)
@@ -92,7 +92,7 @@ def re_extract_dev(dev: dict, force: bool = False, re_extract_llm: bool = False)
 
             # Re-run LLM extraction for primary docs.
             if doc.get("doc_type") in extract_info.EXTRACT_TYPES:
-                doc_dict = {"doc_type": doc.get("doc_type"), "text_path": str(tp)}
+                doc_dict = {"doc_type": doc.get("doc_type"), "text_path": str(tp), "local_path": doc.get("local_path")}
                 result = extract_info.extract_document_info(dev.get("name") or slug, doc_dict)
                 if result:
                     extract_info.store_extraction(

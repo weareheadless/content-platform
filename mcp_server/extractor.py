@@ -64,33 +64,57 @@ def _render_pages_to_images(pdf_path: Path, max_pages: int, out_dir: Path) -> li
     return sorted(out_dir.glob("page-*.jpg"))
 
 
-def _zerox_ocr_page(image_path: Path, page_num: int, total: int) -> str:
-    """OCR a single page image via the OpenRouter vision model."""
+# ── OCR prompt variants ──────────────────────────────────────────────────
+
+_OCR_PROMPT_GENERIC = (
+    "You are an OCR engine for real-estate documents. Transcribe ALL text "
+    "from this page (English or Spanish) into clean markdown.\n\n"
+    "CRITICAL RULES:\n"
+    "1. If the page contains a TABLE or GRID (price list, availability "
+    "table, spec sheet), transcribe it as a markdown table preserving "
+    "columns and rows EXACTLY. Include ALL cells — prices, unit codes, "
+    "statuses, areas. Do not drop columns.\n"
+    "2. If the page is a FLOOR PLAN / MAP with unit labels scattered "
+    "across a drawing, output a markdown table of the form "
+    "`| Unit | Status |` pairing each unit label with its status. "
+    "Use the legend and the spatial position of labels to pair them.\n"
+    "3. Preserve numbers, prices, and currency symbols exactly.\n"
+    "4. Output ONLY the transcription, no commentary."
+)
+
+_OCR_PROMPT_PRICELIST = (
+    "You are an OCR engine for real-estate PRICE LIST pages. This page "
+    "contains unit prices, sizes (m²), and availability.\n\n"
+    "CRITICAL RULES:\n"
+    "1. Transcribe EVERYTHING as one or more markdown tables that preserve "
+    "columns EXACTLY. This is a PRICE LIST — prices, sizes (m²), unit "
+    "codes, and statuses must all appear in their correct columns.\n"
+    "2. If a column header is missing or combined (e.g. 'Construcción m2' "
+    "in one cell), keep the header label in the markdown header row.\n"
+    "3. Preserve numbers, prices, and currency symbols exactly as shown.\n"
+    "4. If there is a legend, notes, or footnotes below the table, include "
+    "them after the table as plain text.\n"
+    "5. Output ONLY the transcription, no commentary."
+)
+
+
+def _zerox_ocr_page(image_path: Path, page_num: int, total: int,
+                    max_tokens: int = 0, is_price_list: bool = False) -> str:
+    """OCR a single page image via the vision model."""
     from openai import OpenAI
 
     client = OpenAI(
-        api_key=config.OPENROUTER_API_KEY,
-        base_url="https://openrouter.ai/api/v1",
+        api_key=config.VISION_API_KEY,
+        base_url=config.VISION_BASE_URL,
     )
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
 
     prompt = (
-        "You are an OCR engine for real-estate documents. Transcribe ALL text "
-        "from this page (English or Spanish) into clean markdown.\n\n"
-        "CRITICAL RULES:\n"
-        "1. If the page contains a TABLE or GRID (price list, availability "
-        "table, spec sheet), transcribe it as a markdown table preserving "
-        "columns and rows EXACTLY. Include ALL cells — prices, unit codes, "
-        "statuses, areas. Do not drop columns.\n"
-        "2. If the page is a FLOOR PLAN / MAP with unit labels scattered "
-        "across a drawing, output a markdown table of the form "
-        "`| Unit | Status |` pairing each unit label with its status. "
-        "Use the legend and the spatial position of labels to pair them.\n"
-        "3. Preserve numbers, prices, and currency symbols exactly.\n"
-        "4. Output ONLY the transcription, no commentary.\n\n"
-        f"Page {page_num}/{total}."
+        (_OCR_PROMPT_PRICELIST if is_price_list else _OCR_PROMPT_GENERIC)
+        + f"\n\nPage {page_num}/{total}."
     )
+    budget = max_tokens or config.OCR_MAX_TOKENS
     try:
         resp = client.chat.completions.create(
             model=config.OCR_VISION_MODEL,
@@ -101,7 +125,7 @@ def _zerox_ocr_page(image_path: Path, page_num: int, total: int) -> str:
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                 ],
             }],
-            max_tokens=2048,
+            max_tokens=budget,
             temperature=0.0,
             timeout=180,
         )
@@ -111,38 +135,189 @@ def _zerox_ocr_page(image_path: Path, page_num: int, total: int) -> str:
         return ""
 
 
-def extract_text_zerox(pdf_path: Path, max_pages: int | None = None) -> str:
-    """OCR a PDF via Zerox-style OpenRouter vision calls."""
+def extract_text_zerox(pdf_path: Path, max_pages: int | None = None,
+                       doc_type: str | None = None) -> str:
+    """OCR a PDF via Zerox-style OpenRouter vision calls.
+
+    Args:
+        pdf_path: Path to the PDF.
+        max_pages: Max pages to OCR (default: config.OCR_MAX_PAGES).
+        doc_type: Document type. "price_list" docs get a higher token budget
+            and a table-focused prompt.
+    """
     max_pages = max_pages or config.OCR_MAX_PAGES
+    is_price_list = doc_type == "price_list"
+    max_tokens = config.OCR_PRICELIST_MAX_TOKENS if is_price_list else 0
     with tempfile.TemporaryDirectory(prefix="mcp_ocr_") as tmp:
         images = _render_pages_to_images(pdf_path, max_pages, Path(tmp))
         if not images:
             return ""
         parts = []
         for i, img in enumerate(images, start=1):
-            parts.append(_zerox_ocr_page(img, i, len(images)))
+            parts.append(_zerox_ocr_page(img, i, len(images),
+                                         max_tokens=max_tokens,
+                                         is_price_list=is_price_list))
         return "\n\n".join(parts)
+
+
+# ── Direct vision query (no OCR) ──────────────────────────────────────────
+#
+# For price lists, instead of OCR → text → LLM (which fails on tables), we
+# send the rendered PDF page directly to the vision model with a precise
+# question. This is used by extract_info (price_range) and price_sqm.
+
+_VISION_QUESTION_PROMPT = """You are a real-estate data analyst. This is a photo of a PRICE LIST / AVAILABILITY page for a real estate development.
+
+Look at the table and answer the question below. Be precise — read the actual numbers from the image.
+
+Question: {question}
+
+Keep your answer short and direct — just the facts, no commentary."""
+
+
+def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
+               max_pages: int = 3, retries: int = 1,
+               start_page: int = 1, time_budget: float | None = None) -> str | None:
+    """Render PDF pages and ask the vision model a question directly.
+
+    Tries pages from `start_page` to `start_page + max_pages - 1` and
+    returns the first non-trivial answer.
+
+    A hard wall-clock time budget bounds the whole crawl so a slow provider
+    (or a multi-page price list) can never turn a simple "what's the price?"
+    question into a 30-minute run. Defaults are 3 pages, 1 retry, and a 300s
+    (5 min) budget — wide enough to get a real answer, bounded enough to
+    avoid the old 60-minute worst case.
+
+    Args:
+        pdf_path: Path to the PDF.
+        question: The question to ask.
+        max_tokens: Max tokens for the response.
+        max_pages: Max pages to try.
+        retries: Number of retries on empty/truncated response.
+        start_page: First page to try (1-indexed).
+        time_budget: Max wall-clock seconds for the whole call. Defaults to
+            config.VISION_TIME_BUDGET_SECONDS.
+
+    Returns:
+        The model's response text, or None on failure.
+    """
+    from openai import OpenAI
+
+    if not config.VISION_API_KEY:
+        log.warning("VISION_API_KEY not set — skipping vision query")
+        return None
+
+    import time as _time
+    budget = time_budget if time_budget is not None else config.VISION_TIME_BUDGET_SECONDS
+    deadline = _time.monotonic() + budget
+
+    prompt = _VISION_QUESTION_PROMPT.format(question=question)
+    client = OpenAI(
+        api_key=config.VISION_API_KEY,
+        base_url=config.VISION_BASE_URL,
+    )
+
+    for page in range(start_page, start_page + max_pages):
+        if _time.monotonic() > deadline:
+            log.warning(f"ask_vision time budget ({budget}s) exceeded — stopping")
+            break
+        # Render page.
+        with tempfile.TemporaryDirectory(prefix="mcp_vision_") as tmp:
+            out_dir = Path(tmp)
+            prefix = out_dir / "page"
+            cmd = [
+                "pdftoppm", "-jpeg", "-r", str(config.OCR_DPI),
+                "-f", str(page), "-l", str(page),
+                str(pdf_path), str(prefix),
+            ]
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+            except Exception:
+                continue
+
+            images = sorted(out_dir.glob("page-*.jpg"))
+            if not images:
+                continue
+
+            with open(images[0], "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+
+        # Try with increasing token budgets.
+        budget = max_tokens
+        for attempt in range(retries + 1):
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                log.warning(f"ask_vision time budget ({budget}s) exceeded — stopping")
+                break
+            try:
+                resp = client.chat.completions.create(
+                    model=config.OCR_VISION_MODEL,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        ],
+                    }],
+                    max_tokens=budget,
+                    temperature=0.0,
+                    # Bound this single call to the remaining budget so the
+                    # whole crawl can't overshoot the wall-clock limit.
+                    timeout=min(240, max(1, remaining)),
+                )
+                content = resp.choices[0].message.content
+                finish = resp.choices[0].finish_reason
+
+                if content and len(content) > 10:
+                    # Skip responses that say "no prices" or "cannot determine"
+                    low = content.lower()
+                    if any(phrase in low for phrase in
+                           ["no prices", "cannot determine", "not listed",
+                            "no unit prices", "no price list", "cover page",
+                            "title page", "does not contain"]):
+                        log.info(f"Vision query page {page}: cover page (no prices), trying next page")
+                        break
+                    return content
+
+                if finish == "length" or not content:
+                    budget = budget * 2
+                    log.warning(f"Vision query page {page} returned finish={finish}, "
+                                f"retrying with budget {budget}")
+                    continue
+            except Exception as e:
+                log.warning(f"Vision query failed on page {page} (attempt {attempt}): {e}")
+                continue
+
+    return None
 
 
 # ── Orchestration ──────────────────────────────────────────────────────────
 
-def extract_text(pdf_path: Path) -> tuple[str, str | None]:
+def extract_text(pdf_path: Path, doc_type: str | None = None) -> tuple[str, str | None]:
     """Extract text from a PDF. Returns (text, engine_used).
 
     engine_used is None when no extraction happened (e.g. not a PDF).
+
+    For price_list documents, fitz text is discarded in favour of OCR because
+    price lists are table-heavy (columns on separate lines after fitz
+    extraction). The vision model preserves the table structure as markdown
+    tables, which the price/sqm pipeline can then parse deterministically.
     """
     if pdf_path.suffix.lower() != ".pdf":
         return "", None
 
-    # 1. Free text layer.
-    text = extract_text_fitz(pdf_path)
-    if len(text.strip()) >= config.TEXT_MIN_CHARS:
-        return text, "fitz"
+    # 1. Free text layer (skipped for price lists — table column information
+    #    is lost in fitz extraction; OCR preserves it).
+    text = ""
+    if doc_type != "price_list":
+        text = extract_text_fitz(pdf_path)
+        if len(text.strip()) >= config.TEXT_MIN_CHARS:
+            return text, "fitz"
 
-    # 2. OCR fallback.
+    # 2. OCR fallback (always used for price_list PDFs).
     if config.OCR_ENGINE == "zerox":
-        log.info(f"Text layer sparse ({len(text.strip())} chars) — OCR via Zerox: {pdf_path.name}")
-        ocr_text = extract_text_zerox(pdf_path)
+        ocr_text = extract_text_zerox(pdf_path, doc_type=doc_type)
         if len(ocr_text.strip()) >= config.TEXT_MIN_CHARS:
             return ocr_text, "zerox"
         # Merge whatever we got.

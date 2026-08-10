@@ -36,14 +36,8 @@ log = logging.getLogger("scanner")
 
 CYCLE_SLEEP_SECONDS = int(config.__dict__.get("SCAN_CYCLE_SECONDS", 3600))
 
-# Keywords (EN/ES) that suggest a fresh construction-progress or showroom
-# image. Matched case-insensitively against the Drive filename.
-FRESH_CONSTRUCTION_KEYWORDS = [
-    "construction", "construccion", "avance", "progress", "structure",
-    "estructura", "foundation", "cimentacion", "roofing", "techado",
-    "finishes", "acabados", "phase", "fase",
-]
-FRESH_SHOWROOM_KEYWORDS = ["showroom", "model home", "casa muestra", "decorated"]
+# detect_fresh_tag is now classifier.detect_image_tag() — shared logic
+# to avoid duplication between the scanner and the classifier.
 
 
 def should_process(existing_md5: str | None, new_md5: str | None) -> bool:
@@ -60,18 +54,12 @@ def should_process(existing_md5: str | None, new_md5: str | None) -> bool:
 def detect_fresh_tag(filename: str | None) -> str | None:
     """Tag a fresh image filename as 'construction' or 'showroom'.
 
-    Returns None for normal images / non-matching names. Only meaningful for
-    images (the caller decides whether to apply it).
+    Delegates to classifier.detect_image_tag() — the authoritative source.
+    This wrapper exists so the scanner doesn't need to build a full file dict.
     """
     if not filename:
         return None
-    # Normalize separators so "model_home.jpg" matches "model home".
-    low = filename.lower().replace("_", " ").replace("-", " ")
-    if any(kw in low for kw in FRESH_SHOWROOM_KEYWORDS):
-        return "showroom"
-    if any(kw in low for kw in FRESH_CONSTRUCTION_KEYWORDS):
-        return "construction"
-    return None
+    return classifier.detect_image_tag({"name": filename, "path": ""})
 
 
 def recompute_delivery_statuses() -> int:
@@ -113,6 +101,14 @@ def process_new_files(dev: dict) -> int:
         max_per_type=config.MAX_DOCS_PER_TYPE,
     )
 
+    # ── Vision classification budget per folder ──────────────────────────
+    # Track how many images we've classified per folder path. We cap at 5
+    # per folder to save API costs — same-folder images are typically about
+    # the same subject, so classifying a sample is enough. Past the cap,
+    # we fall back to keyword-based tagging.
+    from collections import defaultdict
+    folder_vision_count: dict[str, int] = defaultdict(int)
+
     new_count = 0
     for f in files:
         file_id = f["id"]
@@ -151,17 +147,61 @@ def process_new_files(dev: dict) -> int:
         text_chars = 0
         ocr_engine = None
         if result.suffix.lower() == ".pdf":
-            text, engine = extractor.extract_text(result)
+            text, engine = extractor.extract_text(result, doc_type=f.get("doc_type", "other"))
             if text:
                 text_path = config.STORAGE_DIR / slug / config.TEXT_DIR_NAME / f"{file_id}.txt"
                 extractor.save_text(text, text_path)
                 text_chars = len(text)
                 ocr_engine = engine
 
-        # Phase 2: tag fresh construction/showroom images.
+        # ── Image classification (vision model, not just keywords) ──────
+        # For new images, we use the vision model to determine what they
+        # actually show (construction, showroom, interior, etc.). This is
+        # more reliable than keyword matching on filenames.
+        #
+        # To save costs, we only classify up to 5 images per folder. Within
+        # the same folder, images are typically about the same subject, so
+        # the result is propagated to all images in that folder.
         fresh_tag = None
+        caption = None
+        caption_category = None
         if mime in drive.IMAGE_MIMES:
-            fresh_tag = detect_fresh_tag(f.get("name"))
+            # Determine the folder path for budget tracking.
+            full_path = f.get("path", "")
+            folder_key = str(Path(full_path).parent) if full_path else "/"
+
+            # Try vision classification if we have budget left for this folder.
+            if folder_vision_count[folder_key] < 5 and config.VISION_API_KEY:
+                folder_vision_count[folder_key] += 1
+                from mcp_server import image_caption
+                vision_result = image_caption.classify_image(result)
+                if vision_result:
+                    # Vision result tells us the real category.
+                    if vision_result["is_construction"]:
+                        fresh_tag = "construction"
+                    elif vision_result["is_showroom"]:
+                        fresh_tag = "showroom"
+                    caption = vision_result.get("caption")
+                    caption_category = vision_result.get("category")
+                    log.info(
+                        f"[{slug}] vision classified {f.get('name')}: "
+                        f"{vision_result['category']} "
+                        f"(construction={vision_result['is_construction']})"
+                    )
+                else:
+                    log.warning(
+                        f"[{slug}] vision classify failed for {f.get('name')}; "
+                        "falling back to keyword tag"
+                    )
+                    fresh_tag = detect_fresh_tag(f.get("name"))
+            else:
+                # Fall back to keyword-based tagging (no vision cost).
+                if folder_vision_count[folder_key] >= 5:
+                    log.debug(
+                        f"[{slug}] folder '{folder_key}' hit 5-image cap; "
+                        f"using keyword tag for {f.get('name')}"
+                    )
+                fresh_tag = detect_fresh_tag(f.get("name"))
 
         db.upsert_document({
             "dev_slug": slug,
@@ -178,6 +218,8 @@ def process_new_files(dev: dict) -> int:
             "text_chars": text_chars,
             "ocr_engine": ocr_engine,
             "fresh_tag": fresh_tag,
+            "caption": caption,
+            "caption_category": caption_category,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
         new_count += 1
@@ -187,11 +229,11 @@ def process_new_files(dev: dict) -> int:
         # automatically (e.g. cheap units sell out).
         doc_type = f.get("doc_type", "other")
         if doc_type in extract_info.EXTRACT_TYPES and text_path:
-            doc = {"doc_type": doc_type, "text_path": str(text_path)}
-            result = extract_info.extract_document_info(dev.get("name") or slug, doc)
-            if result:
+            doc = {"doc_type": doc_type, "text_path": str(text_path), "local_path": str(result)}
+            llm_result = extract_info.extract_document_info(dev.get("name") or slug, doc)
+            if llm_result:
                 extract_info.store_extraction(
-                    slug, file_id, doc_type, result, config.LLM_TEXT_MODEL
+                    slug, file_id, doc_type, llm_result, config.LLM_TEXT_MODEL
                 )
                 log.info(f"[{slug}] re-extracted {doc_type} ({file_id})")
 
@@ -229,6 +271,7 @@ def _update_price_sqm(dev: dict, file_id: str, md5: str | None,
     ]
     result = price_sqm._extract_price_sqm_with_fallback(
         dev.get("name") or slug, slug, text_path, extra_docs,
+        pdf_path=None,  # scanner doesn't have the PDF path readily available
     )
     if not result:
         return

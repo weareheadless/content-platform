@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import db, price_sqm
+from mcp_server import config, db, price_sqm
 
 
 def _make_temp_db():
@@ -326,6 +326,50 @@ class ExtractPriceSqmImprovedTest(_WithTempDb):
         self.assertIsNotNone(result)
         self.assertEqual(result["price_per_sqm"]["studio"], 79784.0)
         self.assertEqual(len(calls), 1)
+
+
+class ExtractPriceRangeFromPricesTest(unittest.TestCase):
+    def test_extracts_min_max_from_dollar_prices(self):
+        text = "$11,014,764\nfoo\n$44,472,901\n$15,000,000"
+        r = price_sqm.extract_price_range_from_prices(text)
+        self.assertIsNotNone(r)
+        self.assertEqual(r["price_min"], 11014764.0)
+        self.assertEqual(r["price_max"], 44472901.0)
+        # Currency defaulted to MXN because most Riviera Maya prices are MXN.
+        self.assertEqual(r["currency"], "MXN")
+
+    def test_returns_none_when_no_prices(self):
+        r = price_sqm.extract_price_range_from_prices("no prices here")
+        self.assertIsNone(r)
+
+    def test_ignores_small_numbers(self):
+        # Prices below 10k (fees, taxes) are ignored — only unit prices count.
+        text = "maintenance $350\nunit $12,345,678"
+        r = price_sqm.extract_price_range_from_prices(text)
+        self.assertEqual(r["price_min"], 12345678.0)
+        self.assertEqual(r["price_max"], 12345678.0)
+
+
+class CallLlmJsonEscalationTest(unittest.TestCase):
+    def test_escalates_budget_on_finish_length(self):
+        """_call_llm_json retries 1x->2x->4x on empty content (finish=length)."""
+        calls = []
+
+        class FakeResp:
+            def __init__(self, content, finish):
+                self.choices = [type("C", (), {"message": type("M", (), {"content": content})(), "finish_reason": finish})()]
+
+        def fake_create(**kwargs):
+            calls.append(kwargs["max_tokens"])
+            return FakeResp(None, "length")
+
+        client = mock.MagicMock()
+        client.chat.completions.create.side_effect = fake_create
+        with mock.patch("openai.OpenAI", return_value=client), \
+             mock.patch.object(config, "TEXT_API_KEY", "test-key"):
+            result = price_sqm._call_llm_json("prompt", max_tokens=4000)
+        self.assertIsNone(result)
+        self.assertEqual(calls, [4000, 8000, 16000])
 
 
 if __name__ == "__main__":

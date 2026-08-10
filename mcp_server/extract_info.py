@@ -21,7 +21,7 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from . import config, db, normalize
+from . import config, db, extractor, normalize
 
 log = logging.getLogger(__name__)
 
@@ -67,28 +67,32 @@ Document text:
 
 # ── LLM call ───────────────────────────────────────────────────────────────
 
-def _call_llm_json(prompt: str, max_tokens: int = 800) -> dict | None:
-    """Call the cheap text model with JSON mode via OpenRouter.
+def _call_llm_json(prompt: str, max_tokens: int | None = None) -> dict | None:
+    """Call the cheap text model with JSON mode via the configured provider.
 
     Handles truncation: deepseek-v4-flash sometimes hits max_tokens mid-JSON
     (finish_reason='length') with a partial but valid-prefix response. We
-    retry once with a higher budget, then attempt a JSON repair.
+    retry with 2x/4x budgets, then attempt a JSON repair as a last resort.
     """
     from openai import OpenAI
 
-    if not config.OPENROUTER_API_KEY:
-        log.warning("OPENROUTER_API_KEY not set — skipping LLM extraction")
+    if not config.TEXT_API_KEY:
+        log.warning("TEXT_API_KEY not set — skipping LLM extraction")
         return None
 
     client = OpenAI(
-        api_key=config.OPENROUTER_API_KEY,
-        base_url="https://openrouter.ai/api/v1",
+        api_key=config.TEXT_API_KEY,
+        base_url=config.TEXT_BASE_URL,
     )
 
-    for attempt, budget in enumerate([max_tokens, max_tokens * 2]):
+    # Escalating output budget. Floor is config.LLM_MAX_TOKENS; on
+    # finish_reason='length' we retry with 2x/4x so dense price lists or
+    # garbled OCR text don't get rejected with a truncated JSON.
+    base = max_tokens or config.LLM_MAX_TOKENS
+    for attempt, budget in enumerate([base, base * 2, base * 4]):
         try:
             resp = client.chat.completions.create(
-                model=config.LLM_TEXT_MODEL,
+                model=config.TEXT_MODEL_ACTUAL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=budget,
                 temperature=0.0,
@@ -150,14 +154,7 @@ def _repair_json(content: str) -> dict | None:
 
 # ── Extraction ─────────────────────────────────────────────────────────────
 
-# Max chars of the document prefix to always include (price/description).
-_TEXT_PREFIX_CHARS = 1500
-# Max total chars to send to the LLM (token-budget protection).
-_TEXT_MAX_CHARS = 4000
-# Chars of context to include around each amenity keyword hit.
-_AMENITY_WINDOW = 400
-# Amenity keywords to scan for (EN/ES) so we can pull in the amenity section
-# even when it appears late in the document.
+# Amenity keywords to scan for (EN/ES) for deterministic fallback extraction.
 _AMENITY_KEYWORDS = (
     "amenit", "alberca", "piscina", "gimnasio", "gym", "pool", "jacuzzi",
     "spa", "rooftop", "azotea", "beach club", "club de playa", "temazcal",
@@ -167,10 +164,26 @@ _AMENITY_KEYWORDS = (
 )
 
 
+# Chars of the document prefix to always include (price/description usually
+# appear early in the doc).
+_TEXT_PREFIX_CHARS = 1500
+# Chars of context to include around each amenity keyword hit.
+_AMENITY_WINDOW = 400
+
+
 def _amenity_aware_text(text: str) -> str:
     """Return a bounded slice of `text` that includes the prefix plus windows
-    around amenity keywords, so amenities aren't lost to truncation."""
-    if len(text) <= _TEXT_MAX_CHARS:
+    around amenity keywords, so amenities aren't lost to truncation.
+
+    Long/garbled OCR text burns the model's token budget on reasoning over
+    noise (finish_reason='length', empty output), which made extractions get
+    rejected. We keep the doc prefix (price/description usually appear early)
+    PLUS windows around amenity keywords, which often appear later in the doc
+    (after floor plans / layouts). This captures amenities without feeding the
+    whole (possibly garbled) document to the model.
+    """
+    max_chars = config.LLM_MAX_INPUT_CHARS
+    if len(text) <= max_chars:
         return text
 
     # Always include the prefix (price/description usually appear early).
@@ -195,7 +208,7 @@ def _amenity_aware_text(text: str) -> str:
             start = idx + len(kw)
 
     joined = "\n\n".join(parts)
-    return joined[:_TEXT_MAX_CHARS]
+    return joined[:max_chars]
 
 
 def _keyword_amenities(text: str) -> list[str]:
@@ -284,6 +297,69 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             if result.get("confidence") is not None:
                 result["confidence"] = round(result["confidence"] * 0.9, 2)
 
+    # Price_range fallback chain (when deepseek returns null on table-heavy
+    # price lists):
+    #   1. Markdown table parser: extract min/max from OCR markdown tables.
+    #      Instant, no API cost. Works on Zerox-OCR'd docs.
+    #   2. Vision model: render PDF page, ask "what's cheapest and most
+    #      expensive?" Works on ANY PDF regardless of text layer quality.
+    if not result.get("price_range") and doc_type == "price_list":
+        # Try markdown table parser first (instant, no API cost).
+        if text:
+            try:
+                from .price_sqm import extract_price_range_from_markdown
+                pr_result = extract_price_range_from_markdown(text)
+                if pr_result:
+                    pmin = pr_result.get("price_min")
+                    pmax = pr_result.get("price_max")
+                    currency = pr_result.get("currency") or result.get("currency", "unknown")
+                    if pmin is not None and pmax is not None:
+                        if pmin == pmax:
+                            result["price_range"] = f"from {pmin:,.0f} {currency}"
+                        else:
+                            result["price_range"] = f"{pmin:,.0f} - {pmax:,.0f} {currency}"
+                        result["currency"] = currency
+                        if result.get("confidence") is not None and result["confidence"] < 0.7:
+                            result["confidence"] = 0.7
+            except Exception:
+                pass
+        # Generic `$`-range fallback: scan the whole text for `$`-prefixed
+        # prices (works on ANY price list layout). Cheap, no API cost.
+        if not result.get("price_range"):
+            try:
+                from .price_sqm import extract_price_range_from_prices
+                pr_result = extract_price_range_from_prices(text)
+                if pr_result:
+                    pmin = pr_result.get("price_min")
+                    pmax = pr_result.get("price_max")
+                    currency = pr_result.get("currency") or result.get("currency", "unknown")
+                    if pmin is not None and pmax is not None:
+                        if pmin == pmax:
+                            result["price_range"] = f"from {pmin:,.0f} {currency}"
+                        else:
+                            result["price_range"] = f"{pmin:,.0f} - {pmax:,.0f} {currency}"
+                        result["currency"] = currency
+                        if result.get("confidence") is not None and result["confidence"] < 0.7:
+                            result["confidence"] = 0.7
+            except Exception:
+                pass
+        # Vision model fallback (works on any PDF, but slower).
+        if not result.get("price_range"):
+            local_path = doc.get("local_path")
+            vision_result = _vision_price_range(text, local_path)
+            if vision_result:
+                pmin = vision_result.get("price_min")
+                pmax = vision_result.get("price_max")
+                currency = vision_result.get("currency") or result.get("currency", "unknown")
+                if pmin is not None and pmax is not None:
+                    if pmin == pmax:
+                        result["price_range"] = f"from {pmin:,.0f} {currency}"
+                    else:
+                        result["price_range"] = f"{pmin:,.0f} - {pmax:,.0f} {currency}"
+                    result["currency"] = currency
+                    if result.get("confidence") is not None and result["confidence"] < 0.7:
+                        result["confidence"] = 0.7
+
     return result
 
 
@@ -325,3 +401,72 @@ def get_extractions_for_dev(dev_slug: str) -> list[dict]:
         d["data"] = json.loads(d["data"])
         out.append(d)
     return out
+
+
+def _vision_price_range(text: str, local_path: str | None) -> dict | None:
+    """Fallback: ask the vision model directly for min/max prices.
+
+    When deepseek returns null for price_range (common on table-heavy PDFs),
+    render the first pages and ask qwen directly: "what's the cheapest and
+    most expensive unit price?" Simple question, no JSON extraction needed.
+
+    Asks EACH page individually (up to 5) and computes the GLOBAL min/max
+    across all pages, so multi-page price lists get the full range.
+    """
+    from pathlib import Path
+
+    if not local_path or not Path(local_path).exists():
+        return None
+
+    question = (
+        "Look at this price list page. "
+        "What is the cheapest unit price and the most expensive unit price "
+        "on THIS page? Just tell me the two numbers and currency. "
+        "If there are no prices on this page, say 'no prices'."
+    )
+    all_prices = []
+    detected_currency = None
+
+    for page in range(1, 6):
+        resp = extractor.ask_vision(Path(local_path), question, max_tokens=2000,
+                                     max_pages=1, retries=1, start_page=page)
+        if not resp:
+            continue
+
+        # Skip "no prices" responses.
+        low = resp.lower()
+        if any(p in low for p in ["no prices", "no unit", "cannot", "cover", "title"]):
+            continue
+
+        # Extract numbers from the response.
+        for match in re.finditer(r'\$?\s*([\d,]+(?:\.\d+)?)\s*(?:MXN|USD|dólares|pesos)?', resp):
+            try:
+                val = float(match.group(1).replace(",", ""))
+                if 10000 <= val <= 1e10:
+                    all_prices.append(val)
+            except ValueError:
+                continue
+
+        # Detect currency.
+        if not detected_currency:
+            if "MXN" in resp or "pesos" in resp:
+                detected_currency = "MXN"
+            elif "USD" in resp or "dólares" in resp:
+                detected_currency = "USD"
+
+    if len(all_prices) >= 2:
+        return {
+            "price_min": min(all_prices),
+            "price_max": max(all_prices),
+            "currency": detected_currency or "unknown",
+        }
+    elif len(all_prices) == 1:
+        return {
+            "price_min": all_prices[0],
+            "price_max": all_prices[0],
+            "currency": detected_currency or "unknown",
+        }
+
+    return None
+
+    return None

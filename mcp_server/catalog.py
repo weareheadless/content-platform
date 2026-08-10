@@ -350,15 +350,30 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
                 "modified": d.get("modified_time"),
             })
 
-    # Image gallery (best few).
+    # Image gallery — split marketing images from construction-progress shots.
+    # Construction images keep their timestamps so users can see the
+    # development's evolution over time.
     gallery = []
-    for d in images[:8]:
-        gallery.append({
-            "name": d.get("drive_name"),
-            "url": links.make_document_url(d["local_path"], lead_id),
-            "caption": d.get("caption"),
-            "category": d.get("caption_category"),
-        })
+    construction_updates = []
+    for d in images:
+        fresh_tag = d.get("fresh_tag")
+        if fresh_tag == "construction":
+            construction_updates.append({
+                "name": d.get("drive_name"),
+                "url": links.make_document_url(d["local_path"], lead_id),
+                "caption": d.get("caption"),
+                "category": d.get("caption_category"),
+                "timestamp": d.get("modified_time") or d.get("extracted_at"),
+            })
+        elif len(gallery) < 8:
+            gallery.append({
+                "name": d.get("drive_name"),
+                "url": links.make_document_url(d["local_path"], lead_id),
+                "caption": d.get("caption"),
+                "category": d.get("caption_category"),
+            })
+    # Sort construction updates by timestamp (oldest first = evolution timeline).
+    construction_updates.sort(key=lambda x: x.get("timestamp") or "")
 
     # Videos (presentation/tour videos only — classified as video_tour).
     video_list = []
@@ -396,6 +411,7 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
             "other": other_docs,
         },
         "gallery": gallery,
+        "construction_updates": construction_updates,
         "videos": video_list,
         "basic_info": basic_info,
         "structured": structured,

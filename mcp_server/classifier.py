@@ -78,7 +78,67 @@ PROMO_KEYWORDS = [
     "grand opening", "inauguracion", "open house", "casa abierta",
 ]
 
-# ── Type definitions ───────────────────────────────────────────────────────
+# ── Image selection keywords (borrowed from image_processor.py) ────────────
+# These score images for marketing quality. The system picks the top-scoring
+# images rather than just the first N from the Drive listing.
+
+# Gold mine: images that are ALWAYS the best marketing material.
+GOLD_MINE_KEYWORDS = [
+    "showroom", "model", "prototipo", "amuebleado", "furnished", "piloto",
+    "render", "3d", "vista", "vistas",
+]
+
+# High priority: actual unit/residence photos.
+HIGH_PRIORITY_IMAGE_KEYWORDS = [
+    "residence", "residences", "apartment", "apartments", "condo", "condos",
+    "unit", "units", "departamento", "residencia", "unidad", "unidades",
+    "interior", "bedroom", "recamara", "habitacion", "suite", "master",
+    "living", "sala", "kitchen", "cocina", "comedor", "dining", "bathroom",
+    "bano", "banio",
+]
+
+# Medium priority: amenities, exterior, building shots.
+MEDIUM_PRIORITY_IMAGE_KEYWORDS = [
+    "amenities", "amenidades", "building", "exterior", "facade", "fachada",
+    "views", "vistas", "common areas", "areas comunes", "pool", "alberca",
+    "gym", "gimnasio", "lobby", "lounge", "rooftop", "azotea", "garden",
+    "jardin", "beach", "playa", "terraza", "jacuzzi", "spa", "entrance",
+    "entrada", "drone", "aerial", "paisaje",
+]
+
+# Low priority: generic gallery / detail shots (still useful, but not preferred).
+LOW_PRIORITY_IMAGE_KEYWORDS = [
+    "lifestyle", "gallery", "galeria", "details", "detalles", "decoracion",
+    "decoration",
+]
+
+# Construction progress: images showing build evolution. These are NOT
+# marketing material — they go to a separate construction_updates section
+# with timestamps so users can track the development's progress over time.
+# Scored below marketing images so they don't crowd the main gallery.
+CONSTRUCTION_IMAGE_KEYWORDS = [
+    "construction", "construccion", "obra", "building site",
+    "progress", "avance", "under construction", "structure",
+    "estructura", "foundation", "cimentacion", "roofing", "techado",
+    "finishes", "acabados", "phase", "fase",
+]
+
+# Excluded: images that are NEVER marketing material (events, logos, etc.).
+EXCLUDED_IMAGE_KEYWORDS = [
+    "event", "party", "ceremony", "inauguration", "fiesta", "evento",
+    "groundbreaking", "ribbon cutting", "opening", "social", "reunion",
+    "artist", "logo", "logotipo",
+    "signature", "firma", "screenshot", "captura",
+]
+
+# Image score weights.
+IMAGE_SCORE_GOLD_MINE = 50
+IMAGE_SCORE_HIGH = 30
+IMAGE_SCORE_MEDIUM = 15
+IMAGE_SCORE_CONSTRUCTION = 10  # Included but below marketing images.
+IMAGE_SCORE_LOW = 5
+IMAGE_SCORE_EXCLUDED = -999  # Never select excluded images.
+IMAGE_SCORE_DEFAULT = 1
 
 DOC_TYPE_RULES = [
     ("brochure", BROCHURE_KEYWORDS),
@@ -127,10 +187,15 @@ SKIP_KEYWORDS = [
 
 
 def _norm(text: str) -> str:
-    """Lowercase + strip accents for robust matching."""
+    """Lowercase + strip accents for robust matching.
+
+    Also normalizes word separators (_, -) to spaces so multi-word keywords
+    like "model home" match filenames like "model_home.jpg".
+    """
     if not text:
         return ""
     text = text.lower()
+    text = text.replace("_", " ").replace("-", " ")
     # Strip common accents (á->a, é->e, ...)
     text = re.sub(r"[áàäâ]", "a", text)
     text = re.sub(r"[éèëê]", "e", text)
@@ -214,6 +279,91 @@ DOWNLOAD_PRIORITY = [
 ]
 
 
+def score_image(file: dict) -> int:
+    """Score an image file for marketing quality based on filename + path.
+
+    Returns a score where higher = better marketing material. Excluded images
+    (events, logos, screenshots) get a very negative score and are filtered
+    out entirely.
+
+    Construction-progress images get a moderate score (10) — they're included
+    but ranked below marketing images. They go to a separate
+    ``construction_updates`` section in the payload with timestamps so users
+    can track the development's evolution.
+
+    Scoring tiers (borrowed from image_processor.py's priority system):
+      - Gold mine (50): showroom, model, furnished, render, 3d
+      - High (30): residence, unit, interior, bedroom, kitchen, bathroom
+      - Medium (15): amenities, pool, gym, facade, exterior, drone
+      - Construction (10): obra, avance, progress, structure
+      - Low (5): lifestyle, gallery, details, decoration
+      - Default (1): anything else
+      - Excluded (-999): events, logos, screenshots
+    """
+    name_norm = _norm(file.get("name", ""))
+    path_norm = _norm(file.get("path", ""))
+
+    # Check exclusion first — these are NEVER marketing material.
+    for kw in EXCLUDED_IMAGE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            return IMAGE_SCORE_EXCLUDED
+
+    score = IMAGE_SCORE_DEFAULT
+
+    # Gold mine keywords (highest priority).
+    for kw in GOLD_MINE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            score = max(score, IMAGE_SCORE_GOLD_MINE)
+
+    # High priority keywords.
+    for kw in HIGH_PRIORITY_IMAGE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            score = max(score, IMAGE_SCORE_HIGH)
+
+    # Medium priority keywords.
+    for kw in MEDIUM_PRIORITY_IMAGE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            score = max(score, IMAGE_SCORE_MEDIUM)
+
+    # Construction progress keywords (below marketing, but still included).
+    for kw in CONSTRUCTION_IMAGE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            score = max(score, IMAGE_SCORE_CONSTRUCTION)
+
+    # Low priority keywords.
+    for kw in LOW_PRIORITY_IMAGE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            score = max(score, IMAGE_SCORE_LOW)
+
+    return score
+
+
+def detect_image_tag(file: dict) -> str | None:
+    """Detect if an image is a construction-progress or showroom shot.
+
+    Returns ``"construction"``, ``"showroom"``, or ``None``.
+    Used by the scanner to tag images with a ``fresh_tag``, and by the
+    catalog builder to split construction images into a separate timeline.
+
+    Showroom keywords match first (they're more specific), then construction.
+    """
+    name_norm = _norm(file.get("name", ""))
+    path_norm = _norm(file.get("path", ""))
+
+    # Showroom/model/furnished — these are marketing gold, not construction.
+    showroom_kw = ["showroom", "model home", "casa muestra", "decorated",
+                   "amuebleado", "furnished", "piloto"]
+    for kw in showroom_kw:
+        if kw in name_norm or kw in path_norm:
+            return "showroom"
+
+    for kw in CONSTRUCTION_IMAGE_KEYWORDS:
+        if kw in name_norm or kw in path_norm:
+            return "construction"
+
+    return None
+
+
 def select_files_for_download(files: list[dict], max_files: int,
                               max_images: int, max_other: int,
                               max_per_type: int = 2) -> list[dict]:
@@ -224,6 +374,11 @@ def select_files_for_download(files: list[dict], max_files: int,
     then a few "other" docs. Enforces a hard cap on total files and a cap on
     how many of each doc type are taken (so we don't grab every brochure
     variant).
+
+    Image selection uses keyword-based scoring (not just first N) to pick the
+    best marketing images: showroom/furnished renders first, then unit
+    interiors, then amenities/exteriors. Excluded images (events, construction,
+    logos) are filtered out entirely.
 
     Args:
         files: Classified file dicts (each has doc_type + mimeType).
@@ -266,9 +421,13 @@ def select_files_for_download(files: list[dict], max_files: int,
             if budget <= 0:
                 break
 
-    # 2. Bounded gallery of images.
+    # 2. Bounded gallery of images — scored and ranked for marketing quality.
     if budget > 0 and images:
-        for f in images[:max_images]:
+        # Score each image, filter out excluded, sort by score descending.
+        scored = [(score_image(f), f) for f in images]
+        scored = [(s, f) for s, f in scored if s > IMAGE_SCORE_EXCLUDED]
+        scored.sort(key=lambda x: -x[0])  # highest score first
+        for score, f in scored[:max_images]:
             if budget <= 0:
                 break
             selected.append(f)

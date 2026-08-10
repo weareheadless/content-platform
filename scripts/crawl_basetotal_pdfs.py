@@ -191,7 +191,7 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         text_chars = 0
         ocr_engine = None
         if result.suffix.lower() == ".pdf":
-            text, engine = extractor.extract_text(result)
+            text, engine = extractor.extract_text(result, doc_type=doc_type)
             if text:
                 text_path = dev_storage_dir(slug) / config.TEXT_DIR_NAME / f"{file_id}.txt"
                 extractor.save_text(text, text_path)
@@ -240,6 +240,7 @@ def _run_extraction(slug: str, dev_name: str) -> int:
         result = extract_info.extract_document_info(dev_name or slug, {
             "doc_type": doc.get("doc_type"),
             "text_path": text_path,
+            "local_path": doc.get("local_path"),
         })
         if result:
             extract_info.store_extraction(
@@ -250,13 +251,26 @@ def _run_extraction(slug: str, dev_name: str) -> int:
             log.info(f"[{slug}] extracted {doc.get('doc_type')} ({doc.get('drive_name')})")
 
         # Sampled price/sqm per unit type (price lists only) — a representative
-        # market signal, NOT a full per-unit extraction.
+        # market signal, NOT a full per-unit extraction. Uses the 3-tier
+        # fallback (markdown table parser, cross-doc mapping, regex).
         if doc.get("doc_type") == "price_list":
-            psqm = price_sqm.extract_price_sqm(dev_name or slug, {
-                "doc_type": doc.get("doc_type"),
-                "text_path": text_path,
-            })
+            extra_docs = [
+                (d.get("doc_type"), d.get("text_path"))
+                for d in db.get_documents(slug)
+                if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
+                and d.get("text_path") and Path(d["text_path"]).exists()
+            ]
+            psqm = price_sqm._extract_price_sqm_with_fallback(
+                dev_name or slug, slug, text_path, extra_docs,
+                pdf_path=doc.get("local_path"),
+            )
             if psqm:
+                # Resolve currency from extract_info for consistency.
+                currency, _ = price_sqm.resolve_currency(
+                    slug, doc["drive_file_id"], psqm.get("currency"),
+                    psqm.get("price_per_sqm") or {},
+                )
+                psqm["currency"] = currency
                 price_sqm.store_price_sqm(slug, doc["drive_file_id"], psqm)
                 log.info(f"[{slug}] price/sqm for {doc.get('drive_name')}: {psqm.get('price_per_sqm')}")
     return count
@@ -418,7 +432,7 @@ def process_development(dev: dict) -> dict:
         text_chars = 0
         ocr_engine = None
         if result.suffix.lower() == ".pdf":
-            text, engine = extractor.extract_text(result)
+            text, engine = extractor.extract_text(result, doc_type=doc_type)
             if text:
                 text_path = dev_storage_dir(slug) / config.TEXT_DIR_NAME / f"{file_id}.txt"
                 extractor.save_text(text, text_path)

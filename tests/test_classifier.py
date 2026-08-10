@@ -5,8 +5,99 @@ import unittest
 from mcp_server import classifier
 
 
-def _file(name, mime, doc_type):
-    return {"name": name, "mimeType": mime, "doc_type": doc_type, "id": name}
+def _file(name, mime, doc_type, path=""):
+    return {"name": name, "mimeType": mime, "doc_type": doc_type, "id": name, "path": path}
+
+
+class ScoreImageTest(unittest.TestCase):
+    """Tests for score_image() — marketing-quality image scoring."""
+
+    def test_gold_mine_showroom(self):
+        f = _file("showroom_unit_1.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_GOLD_MINE)
+
+    def test_gold_mine_render(self):
+        f = _file("render_3d_vista.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_GOLD_MINE)
+
+    def test_gold_mine_furnished(self):
+        f = _file("furnished_model_unit.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_GOLD_MINE)
+
+    def test_high_priority_interior(self):
+        f = _file("bedroom_master.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_HIGH)
+
+    def test_high_priority_kitchen(self):
+        f = _file("cocina_abierta.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_HIGH)
+
+    def test_high_priority_bathroom(self):
+        f = _file("bano_principal.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_HIGH)
+
+    def test_medium_priority_pool(self):
+        f = _file("pool_alberca.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_MEDIUM)
+
+    def test_medium_priority_facade(self):
+        f = _file("fachada_exterior.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_MEDIUM)
+
+    def test_medium_priority_drone(self):
+        f = _file("drone_aerial_view.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_MEDIUM)
+
+    def test_low_priority_lifestyle(self):
+        f = _file("lifestyle_gallery_01.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_LOW)
+
+    def test_construction_score(self):
+        """Construction progress images are included (not excluded)."""
+        f = _file("construction_progress_01.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_CONSTRUCTION)
+
+    def test_construction_path_based(self):
+        f = _file("photo.jpg", "image/jpeg", "other", path="Avance de Obra/2026")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_CONSTRUCTION)
+
+    def test_construction_below_marketing(self):
+        """Construction (10) should sort below marketing images (15+)."""
+        self.assertLess(classifier.IMAGE_SCORE_CONSTRUCTION, classifier.IMAGE_SCORE_MEDIUM)
+
+    def test_event_still_excluded(self):
+        f = _file("inauguration_party.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
+
+    def test_logo_excluded(self):
+        f = _file("logo_empresa.png", "image/png", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
+
+    def test_screenshot_excluded(self):
+        f = _file("screenshot_web.png", "image/png", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
+
+    def test_default_score(self):
+        f = _file("IMG_12345.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_DEFAULT)
+
+    def test_path_based_scoring(self):
+        # Score should also check the folder path.
+        f = _file("photo.jpg", "image/jpeg", "other", path="showroom/finished_unit")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_GOLD_MINE)
+
+    def test_path_based_exclusion(self):
+        f = _file("photo.jpg", "image/jpeg", "other", path="eventos/inauguracion")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
+
+    def test_gold_mine_beats_high(self):
+        # When both gold mine and high keywords match, gold mine wins.
+        f = _file("showroom_bedroom.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_GOLD_MINE)
+
+    def test_high_beats_medium(self):
+        f = _file("bedroom_pool_view.jpg", "image/jpeg", "other")
+        self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_HIGH)
 
 
 class SelectFilesForDownloadTest(unittest.TestCase):
@@ -70,6 +161,46 @@ class SelectFilesForDownloadTest(unittest.TestCase):
         brochures = [f for f in sel if f["doc_type"] == "brochure"]
         self.assertEqual(len(brochures), 1)
 
+    def test_image_scoring_picks_best_first(self):
+        """Gold mine images should be selected before default-scored images."""
+        files = [
+            _file("IMG_001.jpg", "image/jpeg", "other"),
+            _file("showroom_model.jpg", "image/jpeg", "other"),
+            _file("IMG_002.jpg", "image/jpeg", "other"),
+            _file("pool_amenities.jpg", "image/jpeg", "other"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=3, max_other=3)
+        images = [f for f in sel if f["mimeType"].startswith("image/")]
+        # showroom should be first (gold mine), then pool (medium), then defaults.
+        self.assertEqual(images[0]["name"], "showroom_model.jpg")
+        self.assertEqual(images[1]["name"], "pool_amenities.jpg")
+
+    def test_construction_images_included_not_excluded(self):
+        """Construction progress images are included (not excluded anymore)."""
+        files = [
+            _file("showroom_unit.jpg", "image/jpeg", "other"),
+            _file("construction_progress.jpg", "image/jpeg", "other"),
+            _file("avance_obra.jpg", "image/jpeg", "other"),
+            _file("logo_empresa.png", "image/png", "other"),
+            _file("inauguration_fiesta.jpg", "image/jpeg", "other"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        images = [f for f in sel if f["mimeType"].startswith("image/")]
+        # showroom + 2 construction = 3 images; logos/events excluded
+        self.assertEqual(len(images), 3)
+        self.assertEqual(images[0]["name"], "showroom_unit.jpg")
+
+    def test_image_scoring_with_path(self):
+        """Folder path should also influence image scoring."""
+        files = [
+            _file("photo.jpg", "image/jpeg", "other", path="Renders/3D"),
+            _file("photo2.jpg", "image/jpeg", "other", path="Eventos/Inauguracion"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        images = [f for f in sel if f["mimeType"].startswith("image/")]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["name"], "photo.jpg")
+
 
 class ClassifyFileTest(unittest.TestCase):
     def test_skips_sensitive_docs(self):
@@ -84,6 +215,43 @@ class ClassifyFileTest(unittest.TestCase):
 
     def test_classifies_brochure(self):
         self.assertEqual(classifier.classify_file("Brochure.pdf", "", "application/pdf"), "brochure")
+
+
+class DetectImageTagTest(unittest.TestCase):
+    """Tests for detect_image_tag() — construction/showroom detection."""
+
+    def test_construction_by_filename(self):
+        f = {"name": "avance_obra_2026.jpg", "path": ""}
+        self.assertEqual(classifier.detect_image_tag(f), "construction")
+
+    def test_construction_phase(self):
+        f = {"name": "phase_2_progress.jpg", "path": ""}
+        self.assertEqual(classifier.detect_image_tag(f), "construction")
+
+    def test_construction_by_path(self):
+        f = {"name": "photo_001.jpg", "path": "Construction Progress/2026"}
+        self.assertEqual(classifier.detect_image_tag(f), "construction")
+
+    def test_showroom_by_filename(self):
+        f = {"name": "showroom_model_unit.jpg", "path": ""}
+        self.assertEqual(classifier.detect_image_tag(f), "showroom")
+
+    def test_showroom_furnished(self):
+        f = {"name": "amuebleado_piloto.jpg", "path": ""}
+        self.assertEqual(classifier.detect_image_tag(f), "showroom")
+
+    def test_showroom_by_path(self):
+        f = {"name": "photo.jpg", "path": "Casa Muestra/Decorada"}
+        self.assertEqual(classifier.detect_image_tag(f), "showroom")
+
+    def test_marketing_image_returns_none(self):
+        f = {"name": "pool_amenities.jpg", "path": ""}
+        self.assertIsNone(classifier.detect_image_tag(f))
+
+    def test_render_returns_none(self):
+        """Renders are marketing, not construction."""
+        f = {"name": "render_3d_vista.jpg", "path": ""}
+        self.assertIsNone(classifier.detect_image_tag(f))
 
 
 if __name__ == "__main__":

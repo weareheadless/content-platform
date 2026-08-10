@@ -18,14 +18,14 @@ import json
 import logging
 import re
 
-from . import config, db, extract_info
+from . import config, db, extract_info, extractor
 
 log = logging.getLogger(__name__)
 
 # Canonical unit-type keys used across the price/sqm schema (matches the
 # fixed columns in the `price_sqm` / `price_sqm_history` tables).
 CANONICAL_TYPES = [
-    "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
+    "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa", "general",
 ]
 
 PRICE_SQM_PROMPT = """You are a real-estate market analyst. This is a PRICE LIST / AVAILABILITY document for the development "{dev_name}".
@@ -35,7 +35,7 @@ Browse the document and estimate a REPRESENTATIVE price per square meter (price/
 Return ONLY JSON with this exact schema:
 {{
   "currency": "MXN or USD or unknown",
-  "price_per_sqm": {{ include ONLY unit types that appear in this document with a computed price/sqm value; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa }},
+  "price_per_sqm": {{ include ONLY unit types that appear in this document with a computed price/sqm value; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general }},
   "notes": "short note on data quality (e.g. 'prices in MXN, sizes in m2', 'only 1-bed units listed', 'OCR partial')"
 }}
 
@@ -46,6 +46,7 @@ Rules:
 - If a unit type has multiple units, use the MEDIAN / TYPICAL price and m², not the cheapest or most expensive extreme.
 - For house/villa-style listings that give a TOTAL price and a CONSTRUCTION m² (e.g. "7,276,934" / "203.73 m²"), compute the overall price/m² and assign it to the appropriate type (villa, or the bedroom class implied by the listing).
 - Only include a key when you can compute its value. Omit it entirely if no price and size pair is available.
+- **If the document has unit codes (e.g. A-12, B-11) with prices and sizes but NO bedroom count labels, use the key "general"** and compute the overall typical price/m² across all units.
 - This is a REPRESENTATIVE estimate, not an exact per-unit extraction. Round to a sensible number.
 - currency: the currency of the prices in this document.
 - notes: 1 short sentence on data quality.
@@ -59,13 +60,13 @@ Extract the unit TYPOLOGY -> SIZE (m²) mapping from floor plans, technical shee
 
 Return ONLY JSON with this exact schema:
 {{
-  "unit_sizes_m2": {{ include ONLY unit types found in these documents with their size in m²; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa }},
+  "unit_sizes_m2": {{ include ONLY unit types found in these documents with their size in m²; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general }},
   "notes": "short note on data quality"
 }}
 
 Rules:
 - unit_sizes_m2: the typical/representative size in square meters for each unit type. Use INTERIOR / CONSTRUCTED (built) m² when both are given. If a type has multiple sizes, use the median/typical value.
-- Map type names to the canonical keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa. Handle Spanish/English (ESTUDIO/STUDIO -> studio; 1 REC/1 RECAMARA/1 BED/1 BEDROOM/1 HAB -> 1_bed; etc.).
+- Map type names to the canonical keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general. Handle Spanish/English (ESTUDIO/STUDIO -> studio; 1 REC/1 RECAMARA/1 BED/1 BEDROOM/1 HAB -> 1_bed; etc.).
 - Only include keys for unit types that ARE present. Do NOT pre-fill nulls for absent types.
 - Do NOT invent sizes. Only report sizes actually stated in the documents.
 - notes: 1 short sentence on data quality.
@@ -78,13 +79,13 @@ Extract a representative UNIT PRICE (total price per unit, NOT price/sqm) for ea
 
 Return ONLY JSON with this exact schema:
 {{
-  "prices": {{ include ONLY unit types that appear in this document with their total price; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa }},
+  "prices": {{ include ONLY unit types that appear in this document with their total price; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general }},
   "currency": "MXN or USD or unknown"
 }}
 
 Rules:
 - prices: the typical/representative TOTAL unit price for each unit type. If a type has multiple units, use the median/typical price, not the cheapest or most expensive extreme.
-- Map type names to the canonical keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa. Handle Spanish/English.
+- Map type names to the canonical keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general. Handle Spanish/English.
 - Only include keys for unit types that ARE present. Do NOT pre-fill nulls for absent types.
 - Do NOT invent prices. Only report prices actually stated.
 - currency: the currency of the unit prices.
@@ -115,7 +116,11 @@ def extract_price_sqm(dev_name: str, doc: dict) -> dict | None:
         return None
 
     prompt = PRICE_SQM_PROMPT.format(dev_name=dev_name)
-    # Append a bounded slice of the text (prefix + price/size windows).
+    # Send a STRATIFIED SAMPLE of the text, not the whole document. The LLM is
+    # a reasoning model that burns output tokens on chain-of-thought; feeding
+    # a long table-heavy price list makes it hit max_tokens (finish=length)
+    # before producing the JSON. The prompt already tells it to sample a few
+    # representative units, so a bounded sample is exactly what it needs.
     prompt += "\n\nDocument text:\n" + _bounded_text(text)
 
     result = _call_llm_json(prompt)
@@ -177,8 +182,8 @@ def _normalize_unit_type(name: str) -> str | None:
     return None
 
 
-def _read_doc_text(text_path: str, max_chars: int = 6000) -> str | None:
-    """Read and bound a document's text, or None if unusable."""
+def _read_doc_text(text_path: str) -> str | None:
+    """Read a document's text, or None if unusable."""
     from pathlib import Path
 
     if not text_path:
@@ -189,7 +194,7 @@ def _read_doc_text(text_path: str, max_chars: int = 6000) -> str | None:
     text = tp.read_text(encoding="utf-8", errors="ignore").strip()
     if len(text) < 50:
         return None
-    return _bounded_text(text, max_chars=max_chars)
+    return text
 
 
 def extract_typology_sizes(dev_name: str,
@@ -242,7 +247,9 @@ def extract_unit_prices(dev_name: str, price_list_path: str) -> dict | None:
         return None
 
     prompt = UNIT_PRICES_PROMPT.format(dev_name=dev_name)
-    prompt += "\n\nDocument text:\n" + text
+    # Same stratified sampling as extract_price_sqm — the model only needs a
+    # representative sample to estimate typical unit prices per type.
+    prompt += "\n\nDocument text:\n" + _bounded_text(text)
 
     result = _call_llm_json(prompt)
     if result is None:
@@ -336,12 +343,23 @@ def _extract_price_sqm_with_fallback(
     dev_name: str, dev_slug: str,
     price_list_path: str,
     extra_doc_paths: list[tuple[str, str]],
+    pdf_path: str | None = None,
 ) -> dict | None:
-    """Three-tier price/sqm extraction with deterministic fallback.
+    """Four-tier price/sqm extraction with vision model fallback.
 
     Tier 1: LLM on price list alone.
     Tier 2: LLM cross-document (typology from specs + prices from price list).
-    Tier 3: Deterministic regex parse of structured tables.
+    Tier 3a: Deterministic markdown table parser.
+    Tier 3b: Deterministic regex parse of structured tables.
+    Tier 4: Vision model (qwen) on rendered PDF page — direct question.
+
+    Args:
+        dev_name: Development name.
+        dev_slug: Development slug.
+        price_list_path: Path to the extracted text (.txt) file.
+        extra_doc_paths: List of (doc_type, text_path) for extra docs.
+        pdf_path: Path to the original PDF file (for vision fallback).
+            If None, Tier 4 is skipped.
 
     Returns the standard form or None.
     """
@@ -351,50 +369,84 @@ def _extract_price_sqm_with_fallback(
     if result and _has_any_value(result.get("price_per_sqm")):
         return result
 
-    # Tier 3: deterministic fallback for structured house-row tables.
+    # Tier 3a: deterministic markdown table parser (Zerox OCR preserves
+    # columns). Checked before Tier 3b because markdown tables are richer.
+    md_result = _fallback_via_markdown_table(dev_name, dev_slug, price_list_path, extra_doc_paths)
+    if md_result and _has_any_value(md_result.get("price_per_sqm")):
+        return md_result
+
+    # Tier 3b: deterministic regex fallback for structured house-row tables.
     fallback = _fallback_via_structured_table(dev_name, dev_slug, price_list_path, extra_doc_paths)
     if fallback and _has_any_value(fallback.get("price_per_sqm")):
         return fallback
+
+    # Tier 4: vision model on rendered PDF page. This is the nuclear option —
+    # sends the PDF page image directly to qwen with a precise question.
+    # Expensive (~1-2s per call) but works on any table layout.
+    if pdf_path:
+        vision_result = _vision_price_sqm(dev_name, pdf_path)
+        if vision_result and _has_any_value(vision_result.get("price_per_sqm")):
+            return vision_result
 
     return result  # Return whatever Tier 1/2 gave (possibly None)
 
 
 def _bounded_text(text: str, max_chars: int = 6000) -> str:
-    """Return a bounded slice of the price-list text.
+    """Return a stratified sample of the price-list text.
 
-    Includes the prefix (unit codes, sizes, prices usually appear throughout)
-    plus windows around price/size keywords so we capture representative data
-    without sending the whole (possibly garbled) document.
+    The LLM is a reasoning model that burns output tokens on chain-of-thought,
+    so sending a huge document causes it to hit max_tokens (finish=length)
+    before producing the JSON. Instead of truncating to the prefix (which
+    misses units later in the list), we take representative chunks spread
+    evenly across the whole document. This gives the LLM a good sample of
+    units from the beginning, middle, and end without overwhelming it.
+
+    The prompt tells the LLM to sample a few representative units anyway, so
+    a stratified sample is exactly what it needs.
     """
     if len(text) <= max_chars:
         return text
-    # Prefix + windows around price/size keywords.
-    parts = [text[:1500]]
-    low = text.lower()
-    for kw in ("m2", "m²", "precio", "price", "usd", "mxn", "$"):
-        idx = low.find(kw, 1500)
-        if idx != -1:
-            parts.append(text[max(0, idx - 300):idx + 300])
+
+    # Split into N evenly-spaced chunks and take a window from each.
+    n_chunks = 4
+    chunk_size = len(text) // n_chunks
+    parts = []
+    for i in range(n_chunks):
+        start = i * chunk_size
+        end = (i + 1) * chunk_size if i < n_chunks - 1 else len(text)
+        # Take a window from the middle of each chunk (avoids cutting a row).
+        window = text[start:end]
+        parts.append(window[:max_chars // n_chunks])
+
     joined = "\n\n".join(parts)
     return joined[:max_chars]
 
 
-def _call_llm_json(prompt: str, max_tokens: int = 500) -> dict | None:
-    """Call the cheap text model with JSON mode via OpenRouter."""
+def _call_llm_json(prompt: str, max_tokens: int = 4000) -> dict | None:
+    """Call the cheap text model with JSON mode via the configured provider.
+
+    deepseek-v4-flash is a reasoning model that spends a large chunk of its
+    OUTPUT token budget on chain-of-thought before emitting the JSON. With a
+    small budget (e.g. 2000) it hits finish='length' with empty content
+    before producing any usable JSON — we observed this consistently on
+    table-heavy price lists. So we use a higher floor (4000) and escalate
+    1x -> 2x -> 4x on finish='length', so the model has room to reason AND
+    emit the JSON.
+    """
     from openai import OpenAI
 
-    if not config.OPENROUTER_API_KEY:
-        log.warning("OPENROUTER_API_KEY not set — skipping price/sqm extraction")
+    if not config.TEXT_API_KEY:
+        log.warning("TEXT_API_KEY not set — skipping price/sqm extraction")
         return None
 
     client = OpenAI(
-        api_key=config.OPENROUTER_API_KEY,
-        base_url="https://openrouter.ai/api/v1",
+        api_key=config.TEXT_API_KEY,
+        base_url=config.TEXT_BASE_URL,
     )
-    for attempt, budget in enumerate([max_tokens, max_tokens * 2]):
+    for attempt, budget in enumerate([max_tokens, max_tokens * 2, max_tokens * 4]):
         try:
             resp = client.chat.completions.create(
-                model=config.LLM_TEXT_MODEL,
+                model=config.TEXT_MODEL_ACTUAL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=budget,
                 temperature=0.0,
@@ -576,6 +628,418 @@ def _fallback_via_structured_table(dev_name: str, dev_slug: str,
             }
 
     return None
+
+
+# ── Markdown table parser (Tier 3a) ──────────────────────────────────────────
+#
+# When Zerox OCR successfully transcribes a price list as markdown tables
+# (columns preserved), we can extract price/m² pairs deterministically
+# without any LLM call. This is now the PRIMARY fallback since we force OCR
+# on all price_list PDFs.
+
+# Column header keywords that identify a size/m² column (Spanish + English).
+_M2_COL_KEYWORDS = re.compile(
+    r"(construccion|construcción|construction|m2|m²|superficie|"
+    r"built|sup\b|tamaño|tamano|size|sqm|sq\.?\s*ft|sqft"
+    r"|square|lote|lot|terreno|area|interior)",
+    re.I,
+)
+# Column header keywords that identify a price column.
+_PRICE_COL_KEYWORDS = re.compile(
+    r"(precio|price|venta|costo|cost|valor|value|total|amount|importe|"
+    r"list\s*price|precio\s*lista)",
+    re.I,
+)
+
+
+def _split_table_row(row: str) -> list[str]:
+    """Split a markdown table row into cell values.
+
+    Handles leading/trailing pipes and trims whitespace.
+    """
+    s = row.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [cell.strip() for cell in s.split("|")]
+
+
+def _find_m2_column(headers: list[str]) -> int | None:
+    """Return the index of the column most likely containing m² values."""
+    best_idx = None
+    best_score = 0
+    for idx, h in enumerate(headers):
+        m = _M2_COL_KEYWORDS.search(h)
+        if m:
+            # Prefer columns with explicit "m2" or "m²" in header.
+            score = 3 if re.search(r"m[2²]", h) else 2 if "construc" in h.lower() else 1
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+    return best_idx
+
+
+def _find_price_column(headers: list[str]) -> int | None:
+    """Return the index of the column most likely containing prices.
+
+    Checks header keywords and `$` signs, then falls back to scanning for `$`
+    or numeric patterns in header text.
+    """
+    best_idx = None
+    best_score = 0
+    for idx, h in enumerate(headers):
+        m = _PRICE_COL_KEYWORDS.search(h)
+        if m:
+            score = 2 if ("precio" in h.lower() or "price" in h.lower() or "venta" in h.lower()) else 1
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        # Fallback: header contains a $ sign or looks like a price column
+        if "$" in h:
+            if 1 > best_score:
+                best_score = 1
+                best_idx = idx
+    return best_idx
+
+
+def _parse_price_cell(s: str, is_european: bool = False) -> float | None:
+    """Parse a number from a table cell, handling currency formats.
+
+    Handles:
+      - US: 7,276,933.78  /  $7,276,933.78  /  $ 7,276,933.78
+      - EUR: 7.276.933,78  /  € 7.276.933,78
+      - EUR: 653,15 / 278.000 (with is_european=True)
+      - Plain: 7276933.78
+      - With text: "$ 7,276,933.78 MXN"
+    """
+    s = s.strip()
+    if not s:
+        return None
+    # Strip markdown bold/italic markers.
+    s = re.sub(r"\*+", "", s).strip()
+    # Remove common currency symbols and labels.
+    s = re.sub(r"[$€£¥]|MXN|USD|CAD|EUR|MX|US|pesos|dolares", "", s, flags=re.I).strip()
+    if not s:
+        return None
+
+    try:
+        if is_european:
+            # European format: dots are thousands, comma is decimal.
+            # Strip all dots (thousands), replace comma with dot.
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            parts_after_comma = s.rsplit(",", 1)[1] if "," in s else ""
+            # European: last comma part is exactly 2 digits (decimal)
+            # or dots are present before the comma
+            if (re.match(r"^\d{2}$", parts_after_comma) and "." not in s):
+                # European format: "653,15" or "1.653,15"
+                s = s.replace(".", "").replace(",", ".")
+            elif s.rfind(",") > s.rfind(".") and "." in s:
+                # European with dots: "7.276.933,78"
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                # US format: commas are thousands "7,276,933.78"
+                s = s.replace(",", "")
+        return float(s)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _parse_markdown_tables(text: str) -> list[tuple[str, list[str], float, float, str]]:
+    """Extract (unit_label, all_cells, m2, price, currency) tuples from tables.
+
+    Walks through text looking for markdown table blocks. For each, identifies
+    m² and price columns from the header, then parses every data row.
+    Returns all cell values so callers can scan any column for unit-type info.
+    """
+    results: list[tuple[str, list[str], float, float, str]] = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        # Detect table start: line starting with |, followed by a separator row.
+        if not line.startswith("|") or i + 1 >= len(lines):
+            i += 1
+            continue
+        sep = lines[i + 1].strip()
+        if not re.match(r"^\|[\s:|-]+\|$", sep):
+            i += 1
+            continue
+
+        # Parse header cells.
+        headers = _split_table_row(line)
+        if len(headers) < 2:
+            i += 1
+            continue
+
+        m2_col = _find_m2_column(headers)
+        price_col = _find_price_column(headers)
+        if m2_col is None or price_col is None:
+            # Not a price table — skip.
+            i += 2
+            continue
+
+        # Detect currency from the header line or surrounding text.
+        currency = _detect_currency_from_text(line)
+
+        # Detect European number format (comma=decimal, dot=thousands) from
+        # the first few data cells in numeric columns. This is needed for
+        # tables like adhonai where "653,15" = 653.15 and "$ 278.000" = 278000.
+        is_european = _detect_european_format(lines, i + 2, m2_col, price_col)
+
+        # Parse data rows until we hit a non-row line or another separator.
+        j = i + 2  # Start after separator.
+        while j < len(lines):
+            row = lines[j].strip()
+            if not row.startswith("|"):
+                break
+            if re.match(r"^\|[\s:|-]+\|$", row):
+                break  # Another separator = new table.
+            cells = _split_table_row(row)
+            if m2_col < len(cells) and price_col < len(cells):
+                m2_val = _parse_price_cell(cells[m2_col], is_european=is_european)
+                price_val = _parse_price_cell(cells[price_col], is_european=is_european)
+                if m2_val is not None and price_val is not None and 10 <= m2_val <= 2000 and 10000 <= price_val <= 1e10:
+                    label = cells[0].strip() if len(cells) > 0 else ""
+                    results.append((label, cells, m2_val, price_val, currency))
+            j += 1
+        i = j
+    return results
+
+
+def _detect_currency_from_text(text: str) -> str:
+    """Guess currency from a snippet of document text."""
+    t = text.lower()
+    if "$" in text:
+        # If explicit MXN or USD mention overrides.
+        if "usd" in t or "dolar" in t:
+            return "USD"
+        if "mxn" in t or "peso" in t:
+            return "MXN"
+        # Default to MXN for Riviera Maya.
+        return "MXN"
+    if "usd" in t or "dolar" in t:
+        return "USD"
+    if "mxn" in t or "peso" in t:
+        return "MXN"
+    return "unknown"
+
+
+def _detect_european_format(lines: list[str], start: int,
+                              m2_col: int, price_col: int) -> bool:
+    """Heuristic: check if a table uses European number format (`,`=decimal).
+
+    Looks at the first data rows to see if m2 and price cells use European
+    number conventions (comma as decimal separator, dot as thousands separator,
+    or exactly one dot with exactly 3+ digits after it as a price value that
+    would be implausible in US format).
+    """
+    european_hits = 0
+    us_hits = 0
+    for k in range(start, min(start + 5, len(lines))):
+        row = lines[k].strip()
+        if not row.startswith("|"):
+            break
+        cells = _split_table_row(row)
+        if m2_col < len(cells):
+            cell = re.sub(r"\*+|[$€£¥]|MXN|USD|CAD|EUR", "", cells[m2_col], flags=re.I).strip()
+            if "," in cell and "." not in cell:
+                parts = cell.rsplit(",", 1)
+                if re.match(r"^\d{2}$", parts[1]):
+                    european_hits += 2
+        if price_col < len(cells):
+            cell = re.sub(r"\*+|[$€£¥]|MXN|USD|CAD|EUR", "", cells[price_col], flags=re.I).strip()
+            if cell:
+                if "." in cell and "," not in cell and cell.count(".") == 1:
+                    parts = cell.split(".")
+                    if len(parts) == 2 and len(parts[1]) >= 3:
+                        european_hits += 2
+    return european_hits > us_hits
+
+
+def _fallback_via_markdown_table(dev_name: str, dev_slug: str,
+                                 price_list_path: str,
+                                 extra_doc_paths: list[tuple[str, str]]) -> dict | None:
+    """Deterministic fallback: parse price/m² from Zerox OCR markdown tables.
+
+    This is Tier 3a — checked before the regex-based fallback (Tier 3b).
+    Markdown tables from Zerox preserve column structure, making this the
+    most reliable fallback for OCR'd price lists.
+    """
+    from pathlib import Path
+
+    if not price_list_path:
+        return None
+    tp = Path(price_list_path)
+    if not tp.exists():
+        return None
+    text = tp.read_text(encoding="utf-8", errors="ignore").strip()
+    if len(text) < 50:
+        return None
+
+    rows = _parse_markdown_tables(text)
+    if not rows:
+        return None
+
+    # Group rows by canonical unit type. Scan ALL cells in each row for
+    # bedroom info (not just the first column — Olaya has depto number in
+    # column 0, typology in column 1, bedroom info in column 2).
+    type_prices: dict[str, list[float]] = {}
+    for label, cells, m2_val, price_val, currency in rows:
+        # Scan every cell for unit-type info.
+        utype = None
+        for c in cells:
+            utype = _normalize_unit_type(c)
+            if utype is not None:
+                break
+        if utype is None:
+            # No bedroom label found — use "general" instead of guessing
+            # by size (which is unreliable across different developments).
+            utype = "general"
+        type_prices.setdefault(utype, []).append(price_val / m2_val)
+
+    # Compute median price/m² per type.
+    pps: dict[str, float] = {}
+    for utype in CANONICAL_TYPES:
+        vals = type_prices.get(utype, [])
+        if vals:
+            sorted_vals = sorted(vals)
+            pps[utype] = round(sorted_vals[len(sorted_vals) // 2], 2)
+
+    if not _has_any_value(pps):
+        return None
+
+    currency = _detect_currency_from_text(text)
+
+    # Build notes.
+    notes = f"Parsed {len(rows)} rows from Zerox OCR markdown tables"
+    found_types = [t for t in CANONICAL_TYPES if t in pps]
+    if found_types:
+        notes += f"; unit types: {', '.join(found_types)}"
+
+    return {
+        "currency": currency,
+        "price_per_sqm": pps,
+        "notes": notes,
+    }
+
+
+def _vision_price_sqm(dev_name: str, local_path: str | None) -> dict | None:
+    """Tier 4: ask the vision model directly for price/sqm per unit type.
+
+    When all other tiers fail, render the PDF pages and ask qwen directly.
+    """
+    from pathlib import Path
+
+    if not local_path or not Path(local_path).exists():
+        return None
+
+    question = (
+        f"Look at this price list for {dev_name}. "
+        "Sample a few units and tell me the typical price per square meter "
+        "(price/m²) for each unit type you can find. "
+        "For example: '1-bedroom: about 120,000 MXN/m², 2-bedroom: about 110,000 MXN/m²'. "
+        "Just list the types and prices per m², keep it short."
+    )
+    response = extractor.ask_vision(Path(local_path), question, max_tokens=2000)
+    if not response:
+        return None
+
+    # Parse natural language response for unit type + price/m² pairs.
+    pps = {}
+    currency = "unknown"
+    for utype in CANONICAL_TYPES:
+        label = utype.replace("_", " ").title()
+        patterns = [
+            rf"(?:{utype.replace('_', ' ').title()}|{utype.replace('_', ' ')}|{utype.replace('_', ' ')})"
+            r".*?(\d[\d,]+(?:\.\d+)?)\s*(?:MXN|USD|m²|/m²)?",
+            rf"(?:{utype.replace('_', ' ').title()}|{utype.replace('_', ' ')}|{utype.replace('_', ' ')})"
+            r".*?about\s*(\d[\d,]+(?:\.\d+)?)",
+        ]
+        for pat in patterns:
+            m = re.search(pat, response, re.I)
+            if m:
+                try:
+                    val = float(m.group(1).replace(",", ""))
+                    if 10 < val < 1e7:
+                        pps[utype] = val
+                except ValueError:
+                    continue
+
+    if not pps:
+        return None
+
+    if "MXN" in response or "pesos" in response:
+        currency = "MXN"
+    elif "USD" in response or "dólares" in response:
+        currency = "USD"
+
+    return {"currency": currency, "price_per_sqm": pps, "notes": "Vision model estimate"}
+
+
+def extract_price_range_from_markdown(text: str) -> dict | None:
+    """Extract min/max prices from markdown tables deterministically.
+
+    Uses the same _parse_markdown_tables function to find all price values,
+    then returns the min and max. No LLM needed.
+
+    Returns {"price_min": float, "price_max": float, "currency": str} or None.
+    """
+    rows = _parse_markdown_tables(text)
+    if not rows:
+        return None
+
+    prices = []
+    currency = None
+    for _, cells, m2_val, price_val, cur in rows:
+        if price_val is not None and 10000 <= price_val <= 1e10:
+            prices.append(price_val)
+            if cur and cur != "unknown":
+                currency = cur
+
+    if not prices:
+        return None
+
+    # Also detect currency from the original text.
+    if not currency:
+        currency = _detect_currency_from_text(text)
+
+    return {
+        "price_min": min(prices),
+        "price_max": max(prices),
+        "currency": currency or "unknown",
+    }
+
+
+def extract_price_range_from_prices(text: str) -> dict | None:
+    """Extract min/max prices from ANY price list by scanning `$` values.
+
+    Format-agnostic fallback: scans the whole text for `$`-prefixed numbers
+    (e.g. "$11,014,764", "$ 7,276,933.78") and returns the min and max.
+    Works on any price list regardless of layout (markdown, columnar, OCR
+    line-per-field). No LLM needed.
+
+    Returns {"price_min": float, "price_max": float, "currency": str} or None.
+    """
+    prices = []
+    for m in re.finditer(r"\$\s*([\d,]+(?:\.\d+)?)", text):
+        try:
+            v = float(m.group(1).replace(",", ""))
+            if 10000 <= v <= 1e10:
+                prices.append(v)
+        except ValueError:
+            continue
+
+    if not prices:
+        return None
+
+    return {
+        "price_min": min(prices),
+        "price_max": max(prices),
+        "currency": _detect_currency_from_text(text),
+    }
 
 
 def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,

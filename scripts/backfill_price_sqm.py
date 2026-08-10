@@ -56,6 +56,7 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
 
         result = price_sqm._extract_price_sqm_with_fallback(
             dev.get("name") or slug, slug, text_path, extra_docs,
+            pdf_path=doc.get("local_path"),
         )
         if result:
             # Reuse the currency already detected by the main extraction for

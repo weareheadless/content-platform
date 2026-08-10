@@ -37,6 +37,34 @@ CAPTION_PROMPT = (
     "- Keep it concise."
 )
 
+# Classification prompt: tells us what the image actually IS (not just a
+# caption). Used by the scanner to tag new images with fresh_tag and
+# category, so we know whether it's construction progress, a showroom,
+# or a marketing shot.
+CLASSIFY_IMAGE_PROMPT = (
+    "You are a real-estate image classifier. Look at this image and classify it.\n\n"
+    "Return ONLY JSON with this exact schema:\n"
+    "{{\n"
+    "  \"category\": \"construction | showroom | interior | exterior | amenity | floor_plan | render | document | other\",\n"
+    "  \"caption\": \"a short 5-10 word factual description\",\n"
+    "  \"is_construction\": false,\n"
+    "  \"is_showroom\": false\n"
+    "}}\n\n"
+    "Categories:\n"
+    "- construction: construction progress, obra, building site, concrete, scaffolding, incomplete structures\n"
+    "- showroom: decorated model unit, furnished showroom, staged interior\n"
+    "- interior: finished interior room (bedroom, living, kitchen, bathroom)\n"
+    "- exterior: building facade, exterior view, landscape\n"
+    "- amenity: pool, gym, spa, rooftop, garden, lobby, jacuzzi\n"
+    "- floor_plan: blueprint, layout plan, architectural drawing\n"
+    "- render: 3D computer render, artist impression\n"
+    "- document: document, text, logo, screenshot\n"
+    "- other: anything else\n\n"
+    "Set is_construction=true if the image shows ongoing construction (scaffolding, concrete, incomplete structures).\n"
+    "Set is_showroom=true if the image shows a staged/decorated model unit.\n"
+    "Keep caption short and factual. Return ONLY valid JSON."
+)
+
 
 def caption_image(image_path: Path) -> dict | None:
     """Caption a single image via the vision model.
@@ -47,8 +75,8 @@ def caption_image(image_path: Path) -> dict | None:
     Returns:
         {"category": str, "caption": str} or None on failure.
     """
-    if not config.OPENROUTER_API_KEY:
-        log.warning("OPENROUTER_API_KEY not set — skipping image captioning")
+    if not config.VISION_API_KEY:
+        log.warning("VISION_API_KEY not set — skipping image captioning")
         return None
     if not image_path.exists():
         return None
@@ -56,8 +84,8 @@ def caption_image(image_path: Path) -> dict | None:
     from openai import OpenAI
 
     client = OpenAI(
-        api_key=config.OPENROUTER_API_KEY,
-        base_url="https://openrouter.ai/api/v1",
+        api_key=config.VISION_API_KEY,
+        base_url=config.VISION_BASE_URL,
     )
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
@@ -88,6 +116,72 @@ def caption_image(image_path: Path) -> dict | None:
         }
     except Exception as e:
         log.warning(f"Image captioning failed for {image_path.name}: {e}")
+        return None
+
+
+def classify_image(image_path: Path) -> dict | None:
+    """Classify an image via the vision model — tells us what it actually is.
+
+    Returns the image's category (construction, showroom, interior, etc.),
+    a short caption, and boolean flags for construction/showroom.
+
+    This is used by the scanner to verify new images, rather than relying
+    on keyword matching alone. Cost: ~1 vision call per image.
+
+    Args:
+        image_path: Path to the (webp/jpg) image file.
+
+    Returns:
+        {
+            "category": "construction | showroom | interior | exterior | ...",
+            "caption": "short factual description",
+            "is_construction": bool,
+            "is_showroom": bool,
+        } or None on failure.
+    """
+    if not config.VISION_API_KEY:
+        log.warning("VISION_API_KEY not set — skipping image classification")
+        return None
+    if not image_path.exists():
+        return None
+
+    from openai import OpenAI
+
+    client = OpenAI(
+        api_key=config.VISION_API_KEY,
+        base_url=config.VISION_BASE_URL,
+    )
+    with open(image_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+
+    try:
+        resp = client.chat.completions.create(
+            model=config.IMAGE_CAPTION_MODEL,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": CLASSIFY_IMAGE_PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            }],
+            max_tokens=200,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            timeout=120,
+        )
+        content = resp.choices[0].message.content
+        if not content:
+            return None
+        import json
+        data = json.loads(content)
+        return {
+            "category": (data.get("category") or "other").strip(),
+            "caption": (data.get("caption") or "").strip(),
+            "is_construction": bool(data.get("is_construction", False)),
+            "is_showroom": bool(data.get("is_showroom", False)),
+        }
+    except Exception as e:
+        log.warning(f"Image classification failed for {image_path.name}: {e}")
         return None
 
 

@@ -76,23 +76,23 @@ Rules:
 - Keep it concise."""
 
 
-def _call_llm_json(prompt: str, max_tokens: int = 800) -> dict | None:
+def _call_llm_json(prompt: str, max_tokens: int = 2000) -> dict | None:
     """Call the cheap text model with JSON mode via OpenRouter."""
     from openai import OpenAI
 
-    if not config.OPENROUTER_API_KEY:
-        log.warning("OPENROUTER_API_KEY not set — skipping structure classification")
+    if not config.TEXT_API_KEY:
+        log.warning("TEXT_API_KEY not set — skipping structure classification")
         return None
 
     client = OpenAI(
-        api_key=config.OPENROUTER_API_KEY,
-        base_url="https://openrouter.ai/api/v1",
+        api_key=config.TEXT_API_KEY,
+        base_url=config.TEXT_BASE_URL,
     )
 
     for attempt, budget in enumerate([max_tokens, max_tokens * 2]):
         try:
             resp = client.chat.completions.create(
-                model=config.LLM_TEXT_MODEL,
+                model=config.TEXT_MODEL_ACTUAL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=budget,
                 temperature=0.0,
