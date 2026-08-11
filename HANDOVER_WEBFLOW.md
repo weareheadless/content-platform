@@ -105,7 +105,11 @@ The accepted test: a dev's **live Webflow listing page** (which renders MCP data
 
 ### 2.3 Known issues to resolve (in priority order)
 
-1. **CRITICAL — vision price fallback removed.** A rewrite of `mcp_server/price_sqm.py` deleted `_extract_price_data_via_vision` and the vision branch of `_extract_price_sqm_with_fallback` (docstring: *"the vision fallback is gone"*). But `sync.py:_do_price_data` still calls `price_sqm._extract_price_data_via_vision(...)` on the **one-time vision override** path (line ~323) → **AttributeError at runtime** (image-only marked docs). Tests pass only because they `mock.patch` that name. Decide: re-add the vision price path (the old implementation is recoverable from `git show HEAD~N:mcp_server/price_sqm.py` or the earlier session summary in `/memories/repo/mcp-unify-sync.md`), **or** remove the override branch from `sync.py`. The vision-full-doc path (`extract_info._vision_full_extraction`) is intact.
+1. ~~CRITICAL — vision price fallback removed~~ **RESOLVED (2026-08-11).** The text-only rewrite of `price_sqm.py` was restored with the full vision price-data fallback:
+   - `_extract_price_sqm_with_fallback` again falls back to `_extract_price_data_via_vision(dev_name, pdf_path)` when the price list has no usable text but a PDF exists.
+   - `_extract_price_data_via_vision` is back in `price_sqm.py` (3 rendered pages, `IMAGE_CAPTION_MAX_TOKENS` floor with 2x/4x escalation, JSON repair via `extract_info._repair_json`).
+   - `sync.py`'s one-time vision override now resolves correctly (no more runtime `AttributeError`).
+   - Verified: 215 tests passing, including `tests/test_price_sqm.py::VisionPriceDataFallbackTest`.
 2. **Vision caption budget.** `IMAGE_CAPTION_MAX_TOKENS` default = 8000 (raised from 2000 — at 2000/4000 the Entrim vision model returns `finish=length` with EMPTY content). `image_caption._vision_json` escalates 2x; some images still need 16000. Keep the escalation.
 3. **Captions still fail for some images** (malformed/truncated JSON). Retryable; `caption_development_images` runs each sync. Audit: how many images remain uncaptioned catalog-wide, and whether the 8000 floor should be raised or repair logic added.
 4. **Honest gaps are fine** — flattened table price lists the LLM can't parse (e.g. `akasha-pdc`, `alux-33`, `babel-esp`) retry each run (~1 s, cheap) by design; payment-plan/maintenance docs legitimately have no price/sqm.

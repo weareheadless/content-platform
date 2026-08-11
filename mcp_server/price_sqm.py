@@ -134,6 +134,8 @@ def extract_price_data(dev_name: str, price_list_path: str,
     This IS the whole price extraction — no tiers, no vision, no parsers.
     Returns {"price_range", "currency", "price_per_sqm", "notes"} or None.
     """
+    from pathlib import Path
+
     if not price_list_path or not Path(price_list_path).exists():
         return None
     text = Path(price_list_path).read_text(encoding="utf-8", errors="ignore").strip()
@@ -230,8 +232,7 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     if not config.VISION_API_KEY:
         log.warning("VISION_API_KEY not set — skipping vision price fallback")
         return None
-    from pathlib import Path as _Path
-    pdf = _Path(pdf_path)
+    pdf = Path(pdf_path)
     if not pdf.exists():
         return None
 
@@ -245,7 +246,7 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     parts: list[dict] = [{"type": "text", "text": prompt}]
     for p in pages:
         try:
-            b64 = base64.b64encode(_Path(p).read_bytes()).decode()
+            b64 = base64.b64encode(Path(p).read_bytes()).decode()
         except Exception:
             continue
         parts.append({"type": "image_url",
