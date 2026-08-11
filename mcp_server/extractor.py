@@ -45,6 +45,66 @@ def extract_text_fitz(pdf_path: Path, max_pages: int | None = None) -> str:
     return "\n".join(chunks)
 
 
+# ── Streaming chat helper ──────────────────────────────────────────────────
+
+def chat_completion(messages: list, model: str, max_tokens: int = 2000,
+                    temperature: float = 0.0,
+                    response_format: dict | None = None,
+                    timeout: int = 180,
+                    api_key: str | None = None,
+                    base_url: str | None = None,
+                    extra_body: dict | None = None,
+                    ) -> tuple[str | None, str | None]:
+    """Call the provider with STREAMING, returning (content, finish_reason).
+
+    Why streaming: reasoning models (e.g. deepseek-v4-flash) with large token
+    budgets can generate for minutes. On a non-streaming call the API gateway
+    hits its read timeout and returns 504 to us — even though the provider's
+    upstream already completed the request (their logs show 200). With
+    stream=True the connection stays active as tokens arrive, so the gateway
+    never sees an idle connection and the full response reaches us.
+
+    extra_body: extra provider-specific body params, e.g.
+        {"thinking": {"type": "disabled"}} to turn off chain-of-thought on
+        reasoning models (huge speed + token saving).
+
+    Returns (None, None) on any failure so callers can retry/escalate.
+    """
+    from openai import OpenAI
+
+    if not api_key:
+        log.warning("No API key — skipping chat completion")
+        return None, None
+
+    client = OpenAI(api_key=api_key, base_url=base_url)
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            response_format=response_format,
+            stream=True,
+            timeout=timeout,
+            extra_body=extra_body or {},
+        )
+        parts: list[str] = []
+        finish = None
+        for chunk in resp:
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            delta = choices[0].delta
+            if delta and getattr(delta, "content", None):
+                parts.append(delta.content)
+            if choices[0].finish_reason:
+                finish = choices[0].finish_reason
+        return "".join(parts), finish
+    except Exception as e:
+        log.warning(f"chat completion failed: {e}")
+        return None, None
+
+
 # ── Zerox OCR (OpenRouter vision model) ────────────────────────────────────
 
 def _render_pages_to_images(pdf_path: Path, max_pages: int, out_dir: Path) -> list[Path]:
@@ -53,6 +113,33 @@ def _render_pages_to_images(pdf_path: Path, max_pages: int, out_dir: Path) -> li
     prefix = out_dir / "page"
     cmd = [
         "pdftoppm", "-jpeg", "-r", str(config.OCR_DPI),
+        "-f", "1", "-l", str(max_pages),
+        str(pdf_path), str(prefix),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+    except Exception as e:
+        log.warning(f"pdftoppm failed for {pdf_path.name}: {e}")
+        return []
+    return sorted(out_dir.glob("page-*.jpg"))
+
+
+def render_pdf_pages(pdf_path: Path, max_pages: int, dpi: int = 150) -> list[Path]:
+    """Render PDF pages to JPEGs for direct vision queries.
+
+    Used by the "OCR not possible → LLM reads the PDF directly" fallbacks
+    (extract_info full-doc vision, price_sqm vision). A lower DPI than OCR
+    keeps the multi-page input cheap while staying readable to the model.
+
+    Returns a temp dir + sorted page images. Caller must keep the dir alive
+    for the duration of the vision call (it is deleted on GC).
+    """
+    import tempfile as _tempfile
+
+    out_dir = Path(_tempfile.mkdtemp(prefix="mcp_vision_"))
+    prefix = out_dir / "page"
+    cmd = [
+        "pdftoppm", "-jpeg", "-r", str(dpi),
         "-f", "1", "-l", str(max_pages),
         str(pdf_path), str(prefix),
     ]
@@ -101,12 +188,6 @@ _OCR_PROMPT_PRICELIST = (
 def _zerox_ocr_page(image_path: Path, page_num: int, total: int,
                     max_tokens: int = 0, is_price_list: bool = False) -> str:
     """OCR a single page image via the vision model."""
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=config.VISION_API_KEY,
-        base_url=config.VISION_BASE_URL,
-    )
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
 
@@ -115,24 +196,24 @@ def _zerox_ocr_page(image_path: Path, page_num: int, total: int,
         + f"\n\nPage {page_num}/{total}."
     )
     budget = max_tokens or config.OCR_MAX_TOKENS
-    try:
-        resp = client.chat.completions.create(
-            model=config.OCR_VISION_MODEL,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ],
-            }],
-            max_tokens=budget,
-            temperature=0.0,
-            timeout=180,
-        )
-        return resp.choices[0].message.content or ""
-    except Exception as e:
-        log.warning(f"Zerox OCR failed on page {page_num}: {e}")
+    content, _ = chat_completion(
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+            ],
+        }],
+        model=config.OCR_VISION_MODEL,
+        max_tokens=budget,
+        timeout=180,
+        api_key=config.VISION_API_KEY,
+        base_url=config.VISION_BASE_URL,
+    )
+    if content is None:
+        log.warning(f"Zerox OCR failed on page {page_num}")
         return ""
+    return content
 
 
 def extract_text_zerox(pdf_path: Path, max_pages: int | None = None,
@@ -202,8 +283,6 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
     Returns:
         The model's response text, or None on failure.
     """
-    from openai import OpenAI
-
     if not config.VISION_API_KEY:
         log.warning("VISION_API_KEY not set — skipping vision query")
         return None
@@ -213,10 +292,6 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
     deadline = _time.monotonic() + budget
 
     prompt = _VISION_QUESTION_PROMPT.format(question=question)
-    client = OpenAI(
-        api_key=config.VISION_API_KEY,
-        base_url=config.VISION_BASE_URL,
-    )
 
     for page in range(start_page, start_page + max_pages):
         if _time.monotonic() > deadline:
@@ -251,8 +326,7 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
                 log.warning(f"ask_vision time budget ({budget}s) exceeded — stopping")
                 break
             try:
-                resp = client.chat.completions.create(
-                    model=config.OCR_VISION_MODEL,
+                content, finish = chat_completion(
                     messages=[{
                         "role": "user",
                         "content": [
@@ -260,14 +334,14 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
                             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                         ],
                     }],
+                    model=config.OCR_VISION_MODEL,
                     max_tokens=budget,
-                    temperature=0.0,
                     # Bound this single call to the remaining budget so the
                     # whole crawl can't overshoot the wall-clock limit.
                     timeout=min(240, max(1, remaining)),
+                    api_key=config.VISION_API_KEY,
+                    base_url=config.VISION_BASE_URL,
                 )
-                content = resp.choices[0].message.content
-                finish = resp.choices[0].finish_reason
 
                 if content and len(content) > 10:
                     # Skip responses that say "no prices" or "cannot determine"

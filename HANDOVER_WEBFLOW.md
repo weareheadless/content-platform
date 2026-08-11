@@ -1,0 +1,155 @@
+# HANDOVER — Webflow integration + data extraction audit
+
+**Status:** Handover to a new coding AI (2026-08-11)
+**Branch:** `main` (identity: Ben <ben@jamin.io>)
+**Tests:** `cd /MCP && /REAIupdate/reai-venv/bin/python -m unittest discover -s tests` → **215 passing** (pytest NOT installed in the venv).
+
+You are now in charge of two sequential steps:
+1. **Finalize + audit + implement the Webflow integration** (listing pages + CMS sync).
+2. **Audit + validate the data extraction**, using the live Webflow page as the test baseline.
+
+Read this whole file first, then `HANDOVER_UNIFY_SYNC.md` (the unified sync core spec), then the code.
+
+---
+
+## 0. TL;DR — where things stand
+
+| Piece | Status |
+|---|---|
+| Unified sync core (`mcp_server/sync.py`) | ✅ Implemented, all triggers wired (scanner / smart_re_extract / extract_price_data) |
+| Delivery extraction | ✅ In the full-doc prompt + written back to `developments` |
+| Vision-direct paths ("if OCR not possible, LLM must do it") | ⚠️ **PARTLY REGRESSED** — see Known Issue #1 |
+| Dynamic listing pages (`web/landing.py`) | ✅ Built + PM2 `mcp_landing` running (127.0.0.1:8766) |
+| nginx `/listing/` proxy | ⛔ Snippet ready (`deploy/nginx-listing.conf`) but **NOT applied** (needs sudo) |
+| Webflow CMS sync (`mcp_server/webflow.py`) | ✅ Built + wired into the scanner, but **NOT enabled** — `MCP_WEBFLOW_ENABLED` missing in `.env` |
+| Webflow collection | ⛔ Must be created (fields below) |
+| Backfill | ⛔ `python scripts/sync_webflow.py --all` not yet run |
+
+---
+
+## 1. Your Step 1 — Finalize the Webflow integration
+
+### 1.1 Enable + verify config
+`/MCP/.env` already has (confirmed): `WEBFLOW_API_KEY`, `WEBFLOW_COLLECTION_ID`, `WEBFLOW_SITE_ID`.
+**Missing:** `MCP_WEBFLOW_ENABLED=true`. Without it `webflow.configured()` returns False and everything no-ops (by design).
+Add it, then check from `/MCP`:
+```bash
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python -c "from mcp_server import webflow; print(webflow.configured())"
+```
+Expected `True`.
+
+### 1.2 Create the Webflow CMS collection "Developments"
+Fields (name → used as API key; `webflow.py` maps by lowercased name, falls back to the slugified name):
+```
+Name, MCP Slug, Location, Zone, Property Type, Delivery, Delivery Status,
+Marketer, Price Range, Price Sqm, Unit Types, Amenities, Description,
+Listing URL, Last Verified
+```
+`Name` + `slug` are native; the rest plain text. `MCP Slug` is the identity field (`webflow.py` matches items by `fieldData["mcp-slug"]`, fallback `slug`).
+
+### 1.3 Backfill + live hooks
+```bash
+python scripts/sync_webflow.py --dry-run   # report only — check counts
+python scripts/sync_webflow.py --all       # create/update every dev WITH documents
+pm2 restart mcp_scanner                    # per-change upserts now fire during each cycle
+```
+Notes:
+- Only **text** fields sync. Gallery images are **signed, expiring URLs** → keep them in the iframe, never as CMS images.
+- The scanner upserts a dev's item whenever its data changed (`run_cycle`, after `sync.sync_development`).
+- `webflow.py` caches the item index + collection fields for 300 s.
+
+### 1.4 nginx (needs sudo — you cannot run it as admin)
+Paste the `location /listing/ { … }` block from `deploy/nginx-listing.conf` inside the `server { server_name static.casamigo.net; … }` block in `/etc/nginx/sites-available/chat.casamigo.net`, then:
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+It maps `https://static.casamigo.net/listing/{slug}` → `127.0.0.1:8766/dev/{slug}`, clears `X-Frame-Options: SAMEORIGIN`, and sets `frame-ancestors` for Webflow. **Verify with:**
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8766/dev/purple-savage   # 200
+curl -sI https://static.casamigo.net/listing/purple-savage                          # after nginx
+```
+
+### 1.5 Webflow page template (embed)
+Collection page template: hidden native text element bound to `MCP Slug` (`id="mcp-slug"`, `display:none`) + an Embed with:
+```html
+<div id="listing"></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  var s = (document.getElementById('mcp-slug') || {}).textContent || '';
+  var h = document.getElementById('listing');
+  if (s && h) h.innerHTML = '<iframe src="https://static.casamigo.net/listing/' +
+    encodeURIComponent(s.trim()) + '" width="100%" style="min-height:900px;border:0" loading="lazy"></iframe>';
+});
+</script>
+```
+
+---
+
+## 2. Your Step 2 — Audit + validate data extraction (baseline = Webflow page)
+
+The accepted test: a dev's **live Webflow listing page** (which renders MCP data via the iframe) is the baseline. Spot-check against the official Drive PDFs.
+
+### 2.1 Where the served data comes from
+- `catalog.build_payload(dev)` → `web/landing.py` renders it. It reads:
+  - `extracted` table → `structured` (price_range, currency, unit_types, amenities, region, description, confidence) via `catalog._build_structured` (prefers the **most recently modified priced price_list**).
+  - `price_sqm` table → the per-unit price/m² table (`price_per_sqm`).
+  - `developments.delivery` (+ derived `delivery_status`).
+  - `documents.caption` / `caption_category` → gallery captions.
+
+### 2.2 Reference results from real runs (this session)
+- 20-dev real run: +36 price_range, +32 price_sqm, +40 amenities, +71 descriptions, +108 captions resolved.
+- `purple-savage`: price_range `2,350,000 – 5,320,000 MXN`, price/sqm studio ~65k / 1B ~70k / 2B ~74k / PH ~87k MXN/m²; 4 captions; description ✅.
+- `bakaba`: price_range `3,690,020 – 13,968,000 MXN`, price/sqm 1B 58k / 2B 75k / 3B 54k; all 8 captions; Payment-Plans doc resolved via one-time vision override (`vision_tried=True`).
+- Image-only docs verified via vision-direct: `calakmul` brochure, `grand-aston-alquimia` price list (price_range + `delivery nov-2026`).
+- Audits: **60 image-only docs** (brochure/price_list/availability with a PDF, no text) — none marked, now reachable by vision; **35 docs** marked `no_price_range`/`NO_PRICE_SIZE` with a PDF — get one-time vision override then skip.
+
+### 2.3 Known issues to resolve (in priority order)
+
+1. **CRITICAL — vision price fallback removed.** A rewrite of `mcp_server/price_sqm.py` deleted `_extract_price_data_via_vision` and the vision branch of `_extract_price_sqm_with_fallback` (docstring: *"the vision fallback is gone"*). But `sync.py:_do_price_data` still calls `price_sqm._extract_price_data_via_vision(...)` on the **one-time vision override** path (line ~323) → **AttributeError at runtime** (image-only marked docs). Tests pass only because they `mock.patch` that name. Decide: re-add the vision price path (the old implementation is recoverable from `git show HEAD~N:mcp_server/price_sqm.py` or the earlier session summary in `/memories/repo/mcp-unify-sync.md`), **or** remove the override branch from `sync.py`. The vision-full-doc path (`extract_info._vision_full_extraction`) is intact.
+2. **Vision caption budget.** `IMAGE_CAPTION_MAX_TOKENS` default = 8000 (raised from 2000 — at 2000/4000 the Entrim vision model returns `finish=length` with EMPTY content). `image_caption._vision_json` escalates 2x; some images still need 16000. Keep the escalation.
+3. **Captions still fail for some images** (malformed/truncated JSON). Retryable; `caption_development_images` runs each sync. Audit: how many images remain uncaptioned catalog-wide, and whether the 8000 floor should be raised or repair logic added.
+4. **Honest gaps are fine** — flattened table price lists the LLM can't parse (e.g. `akasha-pdc`, `alux-33`, `babel-esp`) retry each run (~1 s, cheap) by design; payment-plan/maintenance docs legitimately have no price/sqm.
+
+---
+
+## 3. How to run everything
+
+```bash
+# Tests
+/REAIupdate/reai-venv/bin/python -m unittest discover -s tests          # 215 OK
+
+# Dry-run / real gap-fill on one dev (real LLM+vision API calls — costs money)
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/smart_re_extract.py --dev purple-savage --dry-run
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/smart_re_extract.py --dev purple-savage
+
+# Landing app (already under PM2 as mcp_landing)
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python web/landing.py          # 127.0.0.1:8766
+
+# Webflow backfill
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/sync_webflow.py --dry-run
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/sync_webflow.py --all
+```
+
+---
+
+## 4. Architecture (files map)
+
+- **`mcp_server/sync.py`** — unified core: `needs_*` gap checks, `_do_price_data`, `_do_llm_extraction`, `_apply_delivery`, `_mark_vision_tried`, `sync_development(dev)`, `sync_catalog()`. One-time vision override for marker-blocked docs with a PDF.
+- **`mcp_server/price_sqm.py`** — text-only price extraction (2 questions). ⚠️ vision fallback removed (see Known Issue #1).
+- **`mcp_server/extract_info.py`** — full-doc text LLM + `_vision_full_extraction` (vision reads rendered pages when text < 50 chars) + price_range fallbacks.
+- **`mcp_server/image_caption.py`** — caption/classify via `_vision_json` (8000 + 2x escalation).
+- **`mcp_server/webflow.py`** — Webflow CMS upsert (create/patch by `mcp-slug`), field mapping, caches.
+- **`web/landing.py` + `web/templates/*`** — FastAPI listing pages (GET-only), iframe-embeddable.
+- **`scripts/`** — thin triggers: `scan_mcp_updates.py` (event), `smart_re_extract.py` (gap), `extract_price_data.py` (bulk), `sync_webflow.py` (backfill).
+- **`deploy/nginx-listing.conf`** — NOT applied (sudo).
+- **`ecosystem.config.js`** — PM2: `mcp_server`, `mcp_scanner`, `mcp_landing` (all online).
+
+## 5. Gotchas (hard-won, do not regress)
+
+- `_do_llm_extraction`'s `store_extraction` overwrites the whole `extracted` row → it MUST preserve `no_price_range` and `vision_tried` flags (tests: `test_preserves_no_price_range_marker`, `test_preserves_vision_tried_flag`).
+- `NO_PRICE_SIZE_DATA` marker only when the source genuinely lacks price/size markers — a transient LLM failure on a data-bearing doc is a retryable failure, never a permanent skip.
+- Weak vision rows (notes contain "vision", no "reextracted") are re-extracted.
+- Currency always via `price_sqm.resolve_currency`; history captured only when values change.
+- `.env` is git-ignored — never commit secrets. Webflow keys live there.
+- Python `Path` must be imported at module level in each module (a previous bug hid it via `__import__`).
+- Venv: `/REAIupdate/reai-venv` (Python 3.10). FastAPI/uvicorn/Jinja2 available; pytest NOT installed.

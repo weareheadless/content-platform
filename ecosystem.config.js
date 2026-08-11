@@ -21,6 +21,18 @@ module.exports = {
         PYTHONPATH: "/MCP",
         GOOGLE_APPLICATION_CREDENTIALS: "/REAIupdate/service-account.json"
       }
+    },
+    {
+      name: "mcp_landing",
+      cwd: "/MCP",
+      script: "/REAIupdate/reai-venv/bin/python",
+      args: "web/landing.py",
+      env: {
+        PYTHONPATH: "/MCP",
+        GOOGLE_APPLICATION_CREDENTIALS: "/REAIupdate/service-account.json",
+        MCP_LANDING_HOST: "127.0.0.1",
+        MCP_LANDING_PORT: "8766"
+      }
     }
   ]
 };

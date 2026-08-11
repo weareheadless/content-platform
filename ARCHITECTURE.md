@@ -114,6 +114,40 @@ Adapted from `/REAIupdate/pipeline/news_processor.py`. The MCP scanner is a
 
 ---
 
+## 4.5 Unified sync core (`mcp_server/sync.py`)
+
+All "is this development complete, and if not, fill it" logic lives in **one
+module** (`mcp_server/sync.py`) so the update paths can't drift. Every trigger
+script is a thin CLI over it:
+
+| Script | Role |
+|---|---|
+| `scripts/scan_mcp_updates.py` | **Event-driven** — a Drive change triggers a full `sync.sync_development(dev)` after ingest. |
+| `scripts/smart_re_extract.py` | **Gap-driven** — `sync.sync_catalog([--dev] [--dry-run])` fills missing fields. |
+| `scripts/extract_price_data.py` | **Bulk** — `sync.sync_development(dev, force_price=True)` re-extracts prices even when present. |
+| `scripts/backfill_price_sqm.py`, `scripts/crawl_basetotal_pdfs.py` | Historical one-offs over the shared `price_sqm` price path (inherit fixes automatically). |
+
+`sync_development(dev)` checks every field and fills only gaps:
+
+1. **Prices** — one 2-question LLM call per price list → `extracted.price_range`
+   + `price_sqm` (+ `price_sqm_history` snapshot **only when values changed**).
+2. **Full doc** — one LLM call per brochure/price list → amenities, description,
+   unit_types, and **delivery** (new).
+3. **Delivery** — written back to `developments.delivery` (raw) +
+   `delivery_date` / `delivery_status` via `normalize.parse_delivery`.
+   Conservative: never clobbers an existing real delivery value (year or
+   immediacy/pre-sale keyword); empty/junk values are filled from docs.
+4. **Captions** — `caption_development_images`, capped at `IMAGE_CAPTION_MAX`.
+
+Hard rules enforced in the core (do NOT regress):
+- `NO_PRICE_SIZE_DATA` is only set when the source genuinely lacks price/size
+  data — a transient LLM failure on a data-bearing doc is a **retryable
+  failure**, never a permanent skip.
+- Weak vision estimates are re-extracted; existing good values are never
+  clobbered; currency always via `resolve_currency`; history only on change.
+
+---
+
 ## 5. Normalization (central spec)
 
 All field normalization lives in **one documented module** — see `NORMALIZATION.md`.

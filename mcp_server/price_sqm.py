@@ -14,9 +14,11 @@ market stats, without the cost/fragility of parsing every unit.
 Results are stored in the dedicated `price_sqm` table (current state) plus
 `price_sqm_history` (append-only snapshots for charts / quant analysis).
 """
+import base64
 import json
 import logging
 import re
+from pathlib import Path
 
 from . import config, db, extract_info, extractor
 
@@ -28,259 +30,10 @@ CANONICAL_TYPES = [
     "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa", "general",
 ]
 
-PRICE_SQM_PROMPT = """You are a real-estate market analyst. This is a PRICE LIST / AVAILABILITY document for the development "{dev_name}".
-
-Browse the document and estimate a REPRESENTATIVE price per square meter (price/sqm) for each unit type you can identify. Do NOT extract every unit — just give a typical/representative value per unit type.
-
-Return ONLY JSON with this exact schema:
-{{
-  "currency": "MXN or USD or unknown",
-  "price_per_sqm": {{ include ONLY unit types that appear in this document with a computed price/sqm value; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general }},
-  "notes": "short note on data quality (e.g. 'prices in MXN, sizes in m2', 'only 1-bed units listed', 'OCR partial')"
-}}
-
-Rules:
-- price_per_sqm: the typical price per square meter (in the document's currency) for each unit type present. Only include keys for unit types that ARE present and have a computed value — do NOT pre-fill nulls.
-- COMPUTE price/sqm when the document gives BOTH a unit price AND a size: price_per_sqm = unit_price / unit_size_m2. Do NOT return null just because you must divide — compute it.
-- Sizes may appear as columns like "M2 INT", "m²", "m2", "SUP", "SUPERFICIE", "AREA", or inside the unit description. Use the INTERIOR / CONSTRUCTED (built) m² when both interior and total are given.
-- If a unit type has multiple units, use the MEDIAN / TYPICAL price and m², not the cheapest or most expensive extreme.
-- For house/villa-style listings that give a TOTAL price and a CONSTRUCTION m² (e.g. "7,276,934" / "203.73 m²"), compute the overall price/m² and assign it to the appropriate type (villa, or the bedroom class implied by the listing).
-- Only include a key when you can compute its value. Omit it entirely if no price and size pair is available.
-- **If the document has unit codes (e.g. A-12, B-11) with prices and sizes but NO bedroom count labels, use the key "general"** and compute the overall typical price/m² across all units.
-- This is a REPRESENTATIVE estimate, not an exact per-unit extraction. Round to a sensible number.
-- currency: the currency of the prices in this document.
-- notes: 1 short sentence on data quality.
-- Do NOT invent data. If you can't determine a value, omit the key entirely.
-- Keep it concise."""
-
-
-TYPOLOGY_SIZES_PROMPT = """You are a real-estate data analyst. Below are documents (brochure, technical specs, availability map, master plan) for the development "{dev_name}".
-
-Extract the unit TYPOLOGY -> SIZE (m²) mapping from floor plans, technical sheets, and brochures. For example "1 REC = 59.8 m²", "studio 30 m² interior", "2-bed 88.95 m² constructed".
-
-Return ONLY JSON with this exact schema:
-{{
-  "unit_sizes_m2": {{ include ONLY unit types found in these documents with their size in m²; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general }},
-  "notes": "short note on data quality"
-}}
-
-Rules:
-- unit_sizes_m2: the typical/representative size in square meters for each unit type. Use INTERIOR / CONSTRUCTED (built) m² when both are given. If a type has multiple sizes, use the median/typical value.
-- Map type names to the canonical keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general. Handle Spanish/English (ESTUDIO/STUDIO -> studio; 1 REC/1 RECAMARA/1 BED/1 BEDROOM/1 HAB -> 1_bed; etc.).
-- Only include keys for unit types that ARE present. Do NOT pre-fill nulls for absent types.
-- Do NOT invent sizes. Only report sizes actually stated in the documents.
-- notes: 1 short sentence on data quality.
-- Keep it concise."""
-
-
-UNIT_PRICES_PROMPT = """You are a real-estate data analyst. This is a PRICE LIST / AVAILABILITY document for the development "{dev_name}".
-
-Extract a representative UNIT PRICE (total price per unit, NOT price/sqm) for each unit type you can identify.
-
-Return ONLY JSON with this exact schema:
-{{
-  "prices": {{ include ONLY unit types that appear in this document with their total price; keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general }},
-  "currency": "MXN or USD or unknown"
-}}
-
-Rules:
-- prices: the typical/representative TOTAL unit price for each unit type. If a type has multiple units, use the median/typical price, not the cheapest or most expensive extreme.
-- Map type names to the canonical keys: studio, 1_bed, 2_bed, 3_bed, 4_bed, penthouse, villa, general. Handle Spanish/English.
-- Only include keys for unit types that ARE present. Do NOT pre-fill nulls for absent types.
-- Do NOT invent prices. Only report prices actually stated.
-- currency: the currency of the unit prices.
-- Keep it concise."""
-
-
-def extract_price_sqm(dev_name: str, doc: dict) -> dict | None:
-    """Extract representative price/sqm per unit type from a price list.
-
-    Args:
-        dev_name: The development name.
-        doc: A document dict with doc_type + text_path.
-
-    Returns:
-        {"currency": str, "price_per_sqm": {...}, "notes": str} or None.
-    """
-    from pathlib import Path
-
-    text_path = doc.get("text_path")
-    if not text_path:
-        return None
-    tp = Path(text_path)
-    if not tp.exists():
-        return None
-
-    text = tp.read_text(encoding="utf-8", errors="ignore").strip()
-    if len(text) < 50:
-        return None
-
-    prompt = PRICE_SQM_PROMPT.format(dev_name=dev_name)
-    # Send a STRATIFIED SAMPLE of the text, not the whole document. The LLM is
-    # a reasoning model that burns output tokens on chain-of-thought; feeding
-    # a long table-heavy price list makes it hit max_tokens (finish=length)
-    # before producing the JSON. The prompt already tells it to sample a few
-    # representative units, so a bounded sample is exactly what it needs.
-    prompt += "\n\nDocument text:\n" + _bounded_text(text)
-
-    result = _call_llm_json(prompt)
-    if result is None:
-        return None
-
-    result.setdefault("currency", "unknown")
-    result.setdefault("price_per_sqm", {})
-    result.setdefault("notes", "")
-    return result
-
-
-# ── Tier 2: cross-document typology -> price/sqm mapping ──────────────────
-
 # Doc types that may carry unit sizes (m²) even when the price list does not.
 EXTRA_SIZE_DOC_TYPES = {
     "brochure", "technical_specs", "availability_map", "master_plan",
 }
-
-
-def _normalize_unit_type(name: str) -> str | None:
-    """Map an arbitrary unit-type name to a canonical key.
-
-    Handles Spanish/English (ESTUDIO/STUDIO -> studio; 1 REC/1 RECAMARA/
-    1 BED/1 BEDROOM/1 HAB -> 1_bed; etc.). Returns None for names that don't
-    map to a canonical type, or for implausible bedroom counts (>4 bed, unless
-    it's clearly a house/villa).
-    """
-    if not name:
-        return None
-    s = re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
-    if not s:
-        return None
-
-    # Studio / estudio.
-    if re.search(r"\b(estudio|studio)\b", s):
-        return "studio"
-
-    # Penthouse.
-    if re.search(r"\b(penthouse|pent|ph|attico|attic)\b", s):
-        return "penthouse"
-
-    # Villa / house.
-    if re.search(r"\b(villa|house|casa|residencia|residence)\b", s):
-        return "villa"
-
-    # Bedroom count: "1 rec", "2 recamaras", "3 bed", "1 hab", "tipo a 2 rec".
-    m = re.search(r"\b([1-9])\s*(?:rec|recamara|recamaras|bed|bedroom|bedrooms|hab|habitacion|habitaciones|dormitorio|dormitorios|br)\b", s)
-    if m:
-        n = int(m.group(1))
-        if n <= 4:
-            return f"{n}_bed"
-        # >4 bedrooms: treat as villa if it's a house, else skip.
-        if re.search(r"\b(villa|house|casa|residencia|residence)\b", s):
-            return "villa"
-        return None
-
-    # Generic "tipo a" / "type a" with no bedroom count — not mappable.
-    return None
-
-
-def _read_doc_text(text_path: str) -> str | None:
-    """Read a document's text, or None if unusable."""
-    from pathlib import Path
-
-    if not text_path:
-        return None
-    tp = Path(text_path)
-    if not tp.exists():
-        return None
-    text = tp.read_text(encoding="utf-8", errors="ignore").strip()
-    if len(text) < 50:
-        return None
-    return text
-
-
-def extract_typology_sizes(dev_name: str,
-                          doc_paths: list[tuple[str, str]]) -> dict | None:
-    """Extract typology -> size (m²) mappings from non-price-list documents.
-
-    Args:
-        dev_name: The development name.
-        doc_paths: List of (doc_type, text_path) tuples from brochure /
-            technical_specs / availability_map / master_plan.
-
-    Returns:
-        {"unit_sizes_m2": {...}, "notes": str} or None.
-    """
-    if not doc_paths:
-        return None
-
-    sections = []
-    for doc_type, text_path in doc_paths:
-        text = _read_doc_text(text_path)
-        if text is None:
-            continue
-        sections.append(f"--- {doc_type} ---\n{text}")
-    if not sections:
-        return None
-
-    prompt = TYPOLOGY_SIZES_PROMPT.format(dev_name=dev_name)
-    prompt += "\n\nDocuments:\n" + "\n\n".join(sections)
-
-    result = _call_llm_json(prompt)
-    if result is None:
-        return None
-    result.setdefault("unit_sizes_m2", {})
-    result.setdefault("notes", "")
-    return result
-
-
-def extract_unit_prices(dev_name: str, price_list_path: str) -> dict | None:
-    """Extract a representative TOTAL unit price per unit type from a price list.
-
-    Args:
-        dev_name: The development name.
-        price_list_path: Path to the price list text.
-
-    Returns:
-        {"prices": {...}, "currency": str} or None.
-    """
-    text = _read_doc_text(price_list_path)
-    if text is None:
-        return None
-
-    prompt = UNIT_PRICES_PROMPT.format(dev_name=dev_name)
-    # Same stratified sampling as extract_price_sqm — the model only needs a
-    # representative sample to estimate typical unit prices per type.
-    prompt += "\n\nDocument text:\n" + _bounded_text(text)
-
-    result = _call_llm_json(prompt)
-    if result is None:
-        return None
-    result.setdefault("prices", {})
-    result.setdefault("currency", "unknown")
-    return result
-
-
-def combine_price_sqm(prices: dict, sizes_m2: dict, currency: str) -> dict:
-    """Compute price/sqm = price / size for overlapping unit types.
-
-    Pure logic, no LLM. Returns a dict in the canonical price_per_sqm schema
-    (studio, 1_bed, ..., villa) with float values (or None where a type is
-    missing from either input or has a non-positive size).
-    """
-    out = {}
-    for key in CANONICAL_TYPES:
-        price = prices.get(key)
-        size = sizes_m2.get(key)
-        try:
-            price = float(price)
-            size = float(size)
-        except (TypeError, ValueError):
-            out[key] = None
-            continue
-        if price is None or size is None or price <= 0 or size <= 0:
-            out[key] = None
-            continue
-        out[key] = round(price / size, 2)
-    return out
 
 
 def _has_any_value(pps: dict) -> bool:
@@ -291,52 +44,120 @@ def _has_any_value(pps: dict) -> bool:
     return False
 
 
-def extract_price_sqm_improved(dev_name: str, dev_slug: str,
-                               price_list_path: str,
-                               extra_doc_paths: list[tuple[str, str]]) -> dict | None:
-    """Two-tier price/sqm extraction.
+def _text_has_price_markers(text: str) -> bool:
+    """True if the text plausibly contains prices ($ or a currency word)."""
+    return bool(re.search(
+        r"\$|MX\$|\b(USD|MXN|MX|pesos|dólares|dolares|dollars|euros|EUR|CAD)\b",
+        text or "", re.IGNORECASE))
 
-    Tier 1: run the improved prompt on the price list alone (it now computes
-    price/sqm when the price list contains m² sizes).
 
-    If Tier 1 yields NO values AND extra docs are available, run Tier 2:
-    extract typology sizes from the extra docs, extract unit prices from the
-    price list, and combine them into price/sqm.
+def _text_has_size_markers(text: str) -> bool:
+    """True if the text plausibly contains sizes (m2 / m² / sq.ft / metros)."""
+    return bool(re.search(
+        r"\b\d[\d.,]*\s*(m2|m²|mt2|sq\.?\s?ft|metros|mts)\b",
+        text or "", re.IGNORECASE))
 
-    Returns the standard form {"currency", "price_per_sqm", "notes"} with
-    float values, or None if nothing could be extracted.
+
+# Marker appended to notes when values are rejected (no price+size data).
+NO_PRICE_SIZE_MARKER = "NO_PRICE_SIZE_DATA"
+
+
+def _reject_invented_psqm(result: dict, text: str,
+                          extra_doc_texts: list[str] | None = None) -> dict:
+    """Drop price/sqm values the model invented (no price or size data anywhere).
+
+    price/sqm = unit price / unit size — it is only computable when the sources
+    the model actually saw contain BOTH. The LLM occasionally estimates "from
+    typical market rates" when there is no price/size data; that fabricated
+    data must never be stored. The doc is marked NO_PRICE_SIZE_DATA so callers
+    can skip it on later runs.
+
+    text: price list text. extra_doc_texts: texts of the extra docs passed to
+    Tier 2 (brochure/technical_specs/availability_map) — sizes may legitimately
+    come from those.
     """
-    # Tier 1: price list alone (improved prompt).
-    tier1 = extract_price_sqm(dev_name, {
-        "doc_type": "price_list",
-        "text_path": price_list_path,
-    })
-    if tier1 and _has_any_value(tier1.get("price_per_sqm")):
-        return tier1
+    pps = result.get("price_per_sqm") or {}
+    if not _has_any_value(pps):
+        return result
+    all_text = [text or ""] + list(extra_doc_texts or [])
+    has_prices = any(_text_has_price_markers(x) for x in all_text)
+    has_sizes = any(_text_has_size_markers(x) for x in all_text)
+    if has_prices and has_sizes:
+        return result
+    missing = "prices" if not has_prices else "sizes"
+    log.warning(
+        f"rejecting price/sqm: no {missing} data in price list or extra docs "
+        f"(prices={has_prices}, sizes={has_sizes}) — values would be invented"
+    )
+    result["price_per_sqm"] = {}
+    result["notes"] = f"{NO_PRICE_SIZE_MARKER}: no {'prices' if not has_prices else 'sizes'} in doc"
+    return result
 
-    # Tier 2: cross-document mapping.
-    if not extra_doc_paths:
-        return tier1  # Nothing more we can do.
 
-    sizes = extract_typology_sizes(dev_name, extra_doc_paths)
-    prices = extract_unit_prices(dev_name, price_list_path)
-    if not sizes or not prices:
-        return tier1
+PRICE_DATA_PROMPT = """You are a real-estate analyst. Below is a price list for "{dev_name}".
 
-    sizes_map = sizes.get("unit_sizes_m2") or {}
-    prices_map = prices.get("prices") or {}
-    combined = combine_price_sqm(prices_map, sizes_map, prices.get("currency"))
+Answer exactly TWO questions from this document:
 
-    if not _has_any_value(combined):
-        return tier1
+1) PRICE RANGE — the minimum and maximum unit price.
+   Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
+   If the document has NO unit prices, use null.
 
-    currency = prices.get("currency") or (tier1 or {}).get("currency") or "unknown"
-    notes = (sizes.get("notes") or "") + " | " + (tier1 or {}).get("notes", "") if tier1 else (sizes.get("notes") or "")
-    return {
-        "currency": currency,
-        "price_per_sqm": combined,
-        "notes": notes.strip(" |"),
-    }
+2) PRICE PER SQUARE METER — for each unit type present, the typical price/m².
+   Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
+   4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
+   but no bedroom labels. Only include types that actually appear with BOTH a price
+   and a size. If there are no sizes, return an empty object.
+
+Return ONLY JSON:
+{{
+  "price_range": "..." or null,
+  "currency": "MXN or USD or unknown",
+  "price_per_sqm": {{ only types present with computed values }},
+  "notes": "one short sentence on data quality"
+}}
+
+Rules:
+- NEVER invent values. If price or size data is missing, say so in notes and leave
+  the field empty/null.
+- Do NOT count deposits, reservation fees, or payment-plan amounts as prices.
+- Use the median/typical unit, not the cheapest or most expensive extreme.
+
+DOCUMENT TEXT:
+{text}"""
+
+
+def extract_price_data(dev_name: str, price_list_path: str,
+                       extra_doc_paths: list[tuple[str, str]] | None = None) -> dict | None:
+    """Send a price list to the LLM and ask TWO questions in one call:
+    (1) price range, (2) price per square meter per unit type.
+
+    This IS the whole price extraction — no tiers, no vision, no parsers.
+    Returns {"price_range", "currency", "price_per_sqm", "notes"} or None.
+    """
+    if not price_list_path or not Path(price_list_path).exists():
+        return None
+    text = Path(price_list_path).read_text(encoding="utf-8", errors="ignore").strip()
+    if len(text) < 50:
+        return None
+
+    extra_texts: list[str] = []
+    for _dt, xp in (extra_doc_paths or []):
+        if xp and Path(xp).exists():
+            try:
+                extra_texts.append(Path(xp).read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                pass
+
+    prompt = PRICE_DATA_PROMPT.format(
+        dev_name=dev_name,
+        text=_bounded_text(text + "\n\n" + "\n\n".join(extra_texts)),
+    )
+    result = _call_llm_json(prompt)
+    if result and _has_any_value(result.get("price_per_sqm")):
+        # Safety net: only keep values computable from real price+size data
+        # (the prompt already refuses to invent; this catches the edge case).
+        result = _reject_invented_psqm(result, text, extra_texts)
+    return result
 
 
 def _extract_price_sqm_with_fallback(
@@ -345,50 +166,121 @@ def _extract_price_sqm_with_fallback(
     extra_doc_paths: list[tuple[str, str]],
     pdf_path: str | None = None,
 ) -> dict | None:
-    """Four-tier price/sqm extraction with vision model fallback.
+    """Extract price data from a price list with ONE LLM call (2 questions).
 
-    Tier 1: LLM on price list alone.
-    Tier 2: LLM cross-document (typology from specs + prices from price list).
-    Tier 3a: Deterministic markdown table parser.
-    Tier 3b: Deterministic regex parse of structured tables.
-    Tier 4: Vision model (qwen) on rendered PDF page — direct question.
+    Returns {"price_range", "currency", "price_per_sqm", "notes"} or None.
 
-    Args:
-        dev_name: Development name.
-        dev_slug: Development slug.
-        price_list_path: Path to the extracted text (.txt) file.
-        extra_doc_paths: List of (doc_type, text_path) for extra docs.
-        pdf_path: Path to the original PDF file (for vision fallback).
-            If None, Tier 4 is skipped.
-
-    Returns the standard form or None.
+    pdf_path enables the vision fallback: when the price list has NO usable
+    text (image-only scan, OCR failed), the vision model reads the rendered
+    PDF pages directly and answers the same two questions.
     """
-    # Tier 1: improved prompt on price list (now omits pre-filled null keys,
-    # avoiding the deepseek finish=length bug on table-heavy docs).
-    result = extract_price_sqm_improved(dev_name, dev_slug, price_list_path, extra_doc_paths)
-    if result and _has_any_value(result.get("price_per_sqm")):
+    result = extract_price_data(dev_name, price_list_path, extra_doc_paths)
+    if result:
         return result
+    if pdf_path and Path(pdf_path).exists():
+        log.info(f"[{dev_slug}] no usable price-list text — vision fallback on PDF")
+        return _extract_price_data_via_vision(dev_name, pdf_path)
+    return None
 
-    # Tier 3a: deterministic markdown table parser (Zerox OCR preserves
-    # columns). Checked before Tier 3b because markdown tables are richer.
-    md_result = _fallback_via_markdown_table(dev_name, dev_slug, price_list_path, extra_doc_paths)
-    if md_result and _has_any_value(md_result.get("price_per_sqm")):
-        return md_result
 
-    # Tier 3b: deterministic regex fallback for structured house-row tables.
-    fallback = _fallback_via_structured_table(dev_name, dev_slug, price_list_path, extra_doc_paths)
-    if fallback and _has_any_value(fallback.get("price_per_sqm")):
-        return fallback
+# ── Vision price-data fallback (image-only price lists) ────────────────────
+#
+# Same two questions as PRICE_DATA_PROMPT, but asked of the vision model on
+# rendered PDF pages. Used only when the text layer is empty/unusable — the
+# "if OCR is not possible, the LLM must do it" path for prices.
 
-    # Tier 4: vision model on rendered PDF page. This is the nuclear option —
-    # sends the PDF page image directly to qwen with a precise question.
-    # Expensive (~1-2s per call) but works on any table layout.
-    if pdf_path:
-        vision_result = _vision_price_sqm(dev_name, pdf_path)
-        if vision_result and _has_any_value(vision_result.get("price_per_sqm")):
-            return vision_result
+_VISION_PRICE_DATA_PROMPT = """You are a real-estate analyst. Below are rendered pages of a PRICE LIST for "{dev_name}".
 
-    return result  # Return whatever Tier 1/2 gave (possibly None)
+Answer exactly TWO questions from the pages:
+
+1) PRICE RANGE — the minimum and maximum unit price.
+   Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
+   If the pages have NO unit prices, use null.
+
+2) PRICE PER SQUARE METER — for each unit type present, the typical price/m².
+   Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
+   4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
+   but no bedroom labels. Only include types that actually appear with BOTH a price
+   and a size. If there are no sizes, return an empty object.
+
+Return ONLY JSON:
+{{
+  "price_range": "..." or null,
+  "currency": "MXN or USD or unknown",
+  "price_per_sqm": {{ only types present with computed values }},
+  "notes": "one short sentence on data quality"
+}}
+
+Rules:
+- NEVER invent values. If price or size data is missing, say so in notes and leave
+  the field empty/null.
+- Do NOT count deposits, reservation fees, or payment-plan amounts as prices.
+- Use the median/typical unit, not the cheapest or most expensive extreme.
+"""
+
+
+def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
+    """Price extraction via the vision model directly on rendered pages.
+
+    Fallback for image-only price lists (no usable text layer): render up to
+    a few pages and ask the vision model the same two questions
+    (price_range + price_per_sqm). Returns the same schema as
+    extract_price_data, or None.
+    """
+    if not config.VISION_API_KEY:
+        log.warning("VISION_API_KEY not set — skipping vision price fallback")
+        return None
+    from pathlib import Path as _Path
+    pdf = _Path(pdf_path)
+    if not pdf.exists():
+        return None
+
+    # 3 pages max: dense table input makes the reasoning model burn its
+    # budget; fewer pages keep it inside the token floor.
+    pages = extractor.render_pdf_pages(pdf, max_pages=3, dpi=150)
+    if not pages:
+        return None
+
+    prompt = _VISION_PRICE_DATA_PROMPT.format(dev_name=dev_name)
+    parts: list[dict] = [{"type": "text", "text": prompt}]
+    for p in pages:
+        try:
+            b64 = base64.b64encode(_Path(p).read_bytes()).decode()
+        except Exception:
+            continue
+        parts.append({"type": "image_url",
+                      "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    if len(parts) <= 1:
+        return None
+
+    # Reasoning model: give it room, escalate 2x/4x on empty+length, and
+    # repair truncated JSON as a last resort.
+    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
+                   config.IMAGE_CAPTION_MAX_TOKENS * 2,
+                   config.IMAGE_CAPTION_MAX_TOKENS * 4):
+        content, finish = extractor.chat_completion(
+            messages=[{"role": "user", "content": parts}],
+            model=config.IMAGE_CAPTION_MODEL,
+            max_tokens=budget,
+            response_format={"type": "json_object"},
+            timeout=240,
+            api_key=config.VISION_API_KEY,
+            base_url=config.VISION_BASE_URL,
+        )
+        if not content:
+            if finish == "length":
+                log.warning(f"vision price-data empty (finish=length), retrying with budget {budget * 2}")
+                continue
+            return None
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            repaired = extract_info._repair_json(content)
+            if repaired is not None:
+                return repaired
+            log.warning("vision price-data returned malformed JSON — retrying")
+            continue
+    return None
 
 
 def _bounded_text(text: str, max_chars: int = 6000) -> str:
@@ -433,28 +325,22 @@ def _call_llm_json(prompt: str, max_tokens: int = 4000) -> dict | None:
     1x -> 2x -> 4x on finish='length', so the model has room to reason AND
     emit the JSON.
     """
-    from openai import OpenAI
-
     if not config.TEXT_API_KEY:
         log.warning("TEXT_API_KEY not set — skipping price/sqm extraction")
         return None
 
-    client = OpenAI(
-        api_key=config.TEXT_API_KEY,
-        base_url=config.TEXT_BASE_URL,
-    )
     for attempt, budget in enumerate([max_tokens, max_tokens * 2, max_tokens * 4]):
         try:
-            resp = client.chat.completions.create(
-                model=config.TEXT_MODEL_ACTUAL,
+            content, finish = extractor.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
+                model=config.TEXT_MODEL_ACTUAL,
                 max_tokens=budget,
-                temperature=0.0,
                 response_format={"type": "json_object"},
-                timeout=120,
+                timeout=180,
+                api_key=config.TEXT_API_KEY,
+                base_url=config.TEXT_BASE_URL,
+                extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
             )
-            content = resp.choices[0].message.content
-            finish = resp.choices[0].finish_reason
             if not content:
                 # deepseek-v4-flash sometimes hits its token budget mid-reasoning
                 # and returns empty content with finish='length'. Retry with a
@@ -474,159 +360,6 @@ def _call_llm_json(prompt: str, max_tokens: int = 4000) -> dict | None:
         except Exception as e:
             log.warning(f"price/sqm extraction failed: {e}")
             continue
-    return None
-
-
-# ── Deterministic fallback: structured table parser ───────────────────────
-#
-# For price lists that have a clear row-per-house structure with construction
-# m² and a price column (e.g. Palmara's "CASA A 203.73m² 7,276,934"), we can
-# compute price/m² deterministically without the LLM. This handles the cases
-# where deepseek-v4-flash fails (finish=length empty) on table-heavy docs.
-
-_STRUCTURED_TABLE_RE = re.compile(
-    # Multi-line pattern: house rows where size and price are on separate lines
-    # after a model code. Typical OCR: "A\n203.73\n...\n7,276,934"
-    # We match: a model label (A/B/C or TIPO 1/2) followed soon by a m² value
-    # and later by a price value, with newlines between them.
-    r"(?:^|\n)\s*"
-    r"(?P<model>[A-Z])\s*\n"                              # model label: A, B, C...
-    r"(?:\d+\s*\n)?"                                       # optional lot number
-    r"(?P<m2>[\d]{2,3}(?:[.,]\d+)?)\s*"                   # construction m2
-    r"(?:\n\d+(?:[.,]\d+)?\s*)?"                           # optional lot m2
-    r"(?:\n.*?)?"                                          # optional description
-    r"\n\s*\$?\s*(?P<price>[\d,]+(?:[.,]\d+)?)\b"         # price
-)
-
-# Also try to find prices after a "Precio de Venta" / "Price" header and
-# construction m² after a "Construcción" / "Construccion" header on the
-# same line, even when the regex above fails due to OCR line breaks.
-_HEADER_PRICE_RE = re.compile(
-    r"(?:precio\s*(?:de\s*)?venta|price|list\s*price|precio\s*lista)"
-    r"\s*[:$]?\s*([\d,]+(?:[.,]\d+)?)",
-    re.I,
-)
-_HEADER_M2_RE = re.compile(
-    r"(?:construccion|construcción|construction|m2\s*const|built|built\s*area)"
-    r"\s*(?:m[2²])?[\s:]*([\d]+(?:[.,]\d+)?)",
-    re.I,
-)
-
-
-def _parse_structured_table(text: str) -> tuple[list[float], str | None]:
-    """Try to extract price/m² pairs from a structured table of house rows.
-
-    Looks for patterns like:
-      Casa A  203.73 m²  ...  7,276,934
-      Casa B  203.73 m²  ...  7,649,245
-
-    Returns (list of computed price/m² values, detected currency) or
-    ([], None) if no structured data found.
-    """
-    prices_per_m2 = []
-
-    # Method 1: regex on each line, looking for nearby price + m².
-    for m in _STRUCTURED_TABLE_RE.finditer(text):
-        raw_m2 = m.group("m2").replace(",", ".")
-        raw_price = m.group("price").replace(",", "")
-        try:
-            m2_val = float(raw_m2)
-            price_val = float(raw_price)
-            if 10 <= m2_val <= 2000 and 10000 <= price_val <= 1e10:
-                prices_per_m2.append(price_val / m2_val)
-        except ValueError:
-            continue
-
-    # Method 2: if no direct row match, look for header-aligned columns.
-    if not prices_per_m2:
-        price_match = _HEADER_PRICE_RE.search(text)
-        m2_match = _HEADER_M2_RE.search(text)
-        if price_match and m2_match:
-            try:
-                p = float(price_match.group(1).replace(",", ""))
-                s = float(m2_match.group(1).replace(",", ""))
-                if 10 <= s <= 2000 and 10000 <= p <= 1e10:
-                    prices_per_m2.append(p / s)
-            except ValueError:
-                pass
-
-    if not prices_per_m2:
-        return [], None
-
-    # Detect currency from price magnitude.
-    # Most Riviera Maya listings are in MXN. A computed price/m² between
-    # 15k and 60k is almost certainly MXN. Below 1k is USD. In between is
-    # ambiguous — default to MXN since it's vastly more common.
-    median_p = sorted(prices_per_m2)[len(prices_per_m2) // 2]
-    if median_p > 15000:
-        currency = "MXN"
-    elif median_p > 500:
-        currency = "USD"
-    else:
-        currency = "unknown"
-
-    return prices_per_m2, currency
-
-
-def _fallback_via_structured_table(dev_name: str, dev_slug: str,
-                                   price_list_path: str,
-                                   extra_doc_paths: list[tuple[str, str]]) -> dict | None:
-    """Deterministic fallback: parse price/m² from structured house rows.
-
-    Tries the regex parser on the price list. If that yields values, computes
-    a flat price/m² (for house-style rows, all units tend to be similar) and
-    maps to the appropriate type (villa or the bedroom class implied).
-
-    Also extracts typology from extra docs if available (Tier 2 style) and
-    tries to combine with the parsed prices.
-
-    Returns in the standard form or None.
-    """
-    from pathlib import Path
-
-    # Step 1: try regex on price list.
-    text = None
-    if price_list_path:
-        tp = Path(price_list_path)
-        if tp.exists():
-            text = tp.read_text(encoding="utf-8", errors="ignore").strip()
-
-    if text and len(text) >= 50:
-        prices_per_m2, currency = _parse_structured_table(text)
-        if prices_per_m2:
-            avg = round(sum(prices_per_m2) / len(prices_per_m2), 2)
-            pps = {k: avg for k in ("studio", "1_bed", "2_bed",
-                                      "3_bed", "4_bed", "penthouse", "villa")}
-
-            # If extra docs give typology, try to refine per-type.
-            sizes_result = None
-            if extra_doc_paths:
-                sizes_result = extract_typology_sizes(dev_name, extra_doc_paths)
-
-            if sizes_result and sizes_result.get("unit_sizes_m2"):
-                # We have typology sizes, need prices per type — try LLM for
-                # prices only (simpler schema works).
-                price_result = None
-                if text:
-                    price_result = extract_unit_prices(dev_name, price_list_path)
-                if price_result and price_result.get("prices"):
-                    sizes = sizes_result["unit_sizes_m2"]
-                    combined = combine_price_sqm(price_result["prices"], sizes,
-                                                  price_result.get("currency") or currency)
-                    if _has_any_value(combined):
-                        return {
-                            "currency": price_result.get("currency") or currency,
-                            "price_per_sqm": combined,
-                            "notes": f"Deterministic parse + LLM sizes/prices; {sizes_result.get('notes', '')}",
-                        }
-
-            # Fall back to flat average for everything.
-            return {
-                "currency": currency or "unknown",
-                "price_per_sqm": pps,
-                "notes": f"Deterministic parse of {len(prices_per_m2)} rows; flat estimate across types",
-            }
-
     return None
 
 
@@ -859,126 +592,6 @@ def _detect_european_format(lines: list[str], start: int,
     return european_hits > us_hits
 
 
-def _fallback_via_markdown_table(dev_name: str, dev_slug: str,
-                                 price_list_path: str,
-                                 extra_doc_paths: list[tuple[str, str]]) -> dict | None:
-    """Deterministic fallback: parse price/m² from Zerox OCR markdown tables.
-
-    This is Tier 3a — checked before the regex-based fallback (Tier 3b).
-    Markdown tables from Zerox preserve column structure, making this the
-    most reliable fallback for OCR'd price lists.
-    """
-    from pathlib import Path
-
-    if not price_list_path:
-        return None
-    tp = Path(price_list_path)
-    if not tp.exists():
-        return None
-    text = tp.read_text(encoding="utf-8", errors="ignore").strip()
-    if len(text) < 50:
-        return None
-
-    rows = _parse_markdown_tables(text)
-    if not rows:
-        return None
-
-    # Group rows by canonical unit type. Scan ALL cells in each row for
-    # bedroom info (not just the first column — Olaya has depto number in
-    # column 0, typology in column 1, bedroom info in column 2).
-    type_prices: dict[str, list[float]] = {}
-    for label, cells, m2_val, price_val, currency in rows:
-        # Scan every cell for unit-type info.
-        utype = None
-        for c in cells:
-            utype = _normalize_unit_type(c)
-            if utype is not None:
-                break
-        if utype is None:
-            # No bedroom label found — use "general" instead of guessing
-            # by size (which is unreliable across different developments).
-            utype = "general"
-        type_prices.setdefault(utype, []).append(price_val / m2_val)
-
-    # Compute median price/m² per type.
-    pps: dict[str, float] = {}
-    for utype in CANONICAL_TYPES:
-        vals = type_prices.get(utype, [])
-        if vals:
-            sorted_vals = sorted(vals)
-            pps[utype] = round(sorted_vals[len(sorted_vals) // 2], 2)
-
-    if not _has_any_value(pps):
-        return None
-
-    currency = _detect_currency_from_text(text)
-
-    # Build notes.
-    notes = f"Parsed {len(rows)} rows from Zerox OCR markdown tables"
-    found_types = [t for t in CANONICAL_TYPES if t in pps]
-    if found_types:
-        notes += f"; unit types: {', '.join(found_types)}"
-
-    return {
-        "currency": currency,
-        "price_per_sqm": pps,
-        "notes": notes,
-    }
-
-
-def _vision_price_sqm(dev_name: str, local_path: str | None) -> dict | None:
-    """Tier 4: ask the vision model directly for price/sqm per unit type.
-
-    When all other tiers fail, render the PDF pages and ask qwen directly.
-    """
-    from pathlib import Path
-
-    if not local_path or not Path(local_path).exists():
-        return None
-
-    question = (
-        f"Look at this price list for {dev_name}. "
-        "Sample a few units and tell me the typical price per square meter "
-        "(price/m²) for each unit type you can find. "
-        "For example: '1-bedroom: about 120,000 MXN/m², 2-bedroom: about 110,000 MXN/m²'. "
-        "Just list the types and prices per m², keep it short."
-    )
-    response = extractor.ask_vision(Path(local_path), question, max_tokens=2000)
-    if not response:
-        return None
-
-    # Parse natural language response for unit type + price/m² pairs.
-    pps = {}
-    currency = "unknown"
-    for utype in CANONICAL_TYPES:
-        label = utype.replace("_", " ").title()
-        patterns = [
-            rf"(?:{utype.replace('_', ' ').title()}|{utype.replace('_', ' ')}|{utype.replace('_', ' ')})"
-            r".*?(\d[\d,]+(?:\.\d+)?)\s*(?:MXN|USD|m²|/m²)?",
-            rf"(?:{utype.replace('_', ' ').title()}|{utype.replace('_', ' ')}|{utype.replace('_', ' ')})"
-            r".*?about\s*(\d[\d,]+(?:\.\d+)?)",
-        ]
-        for pat in patterns:
-            m = re.search(pat, response, re.I)
-            if m:
-                try:
-                    val = float(m.group(1).replace(",", ""))
-                    if 10 < val < 1e7:
-                        pps[utype] = val
-                except ValueError:
-                    continue
-
-    if not pps:
-        return None
-
-    if "MXN" in response or "pesos" in response:
-        currency = "MXN"
-    elif "USD" in response or "dólares" in response:
-        currency = "USD"
-
-    return {"currency": currency, "price_per_sqm": pps, "notes": "Vision model estimate"}
-
-
 def extract_price_range_from_markdown(text: str) -> dict | None:
     """Extract min/max prices from markdown tables deterministically.
 
@@ -1040,6 +653,19 @@ def extract_price_range_from_prices(text: str) -> dict | None:
         "price_max": max(prices),
         "currency": _detect_currency_from_text(text),
     }
+
+
+def is_weak_price_sqm(row: dict | None) -> bool:
+    """True if a stored price_sqm row is a weak vision estimate worth re-extracting.
+
+    Weak = the row came from the vision fallback (notes contain 'vision') and
+    has not already been re-extracted once (bounded via the REEXTRACTED marker,
+    so we never loop on docs the LLM can't improve).
+    """
+    if not row:
+        return False
+    notes = (row.get("notes") or "").lower()
+    return "vision" in notes and "reextracted" not in notes
 
 
 def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,

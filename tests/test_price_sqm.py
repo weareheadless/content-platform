@@ -188,144 +188,64 @@ class ResolveCurrencyTest(_WithTempDb):
         self.assertIsNone(warn)
 
 
-class NormalizeUnitTypeTest(unittest.TestCase):
-    def test_maps_spanish_and_english(self):
-        cases = {
-            "ESTUDIO": "studio",
-            "STUDIO": "studio",
-            "1 REC": "1_bed",
-            "1 RECAMARA": "1_bed",
-            "1 BED": "1_bed",
-            "1 BEDROOM": "1_bed",
-            "1 HAB": "1_bed",
-            "2 REC": "2_bed",
-            "2 RECAMARAS": "2_bed",
-            "3 BED": "3_bed",
-            "4 BEDROOMS": "4_bed",
-            "PENTHOUSE": "penthouse",
-            "PH": "penthouse",
-            "VILLA": "villa",
-            "CASA": "villa",
-            "TIPO A": None,
-        }
-        for raw, expected in cases.items():
-            self.assertEqual(price_sqm._normalize_unit_type(raw), expected,
-                             f"failed for {raw!r}")
+class ExtractPriceDataTest(_WithTempDb):
+    """The simple pipeline: one LLM call answers both questions."""
 
-    def test_skips_implausible_bedroom_counts(self):
-        # >4 bedrooms with no house/villa marker -> skip.
-        self.assertIsNone(price_sqm._normalize_unit_type("5 BED"))
-        self.assertIsNone(price_sqm._normalize_unit_type("6 RECAMARAS"))
-        # >4 bedrooms that are clearly a house -> villa.
-        self.assertEqual(price_sqm._normalize_unit_type("5 BED VILLA"), "villa")
-        self.assertEqual(price_sqm._normalize_unit_type("6 REC CASA"), "villa")
-
-    def test_empty_and_garbage(self):
-        self.assertIsNone(price_sqm._normalize_unit_type(""))
-        self.assertIsNone(price_sqm._normalize_unit_type(None))
-        self.assertIsNone(price_sqm._normalize_unit_type("!!!"))
-
-
-class CombinePriceSqmTest(unittest.TestCase):
-    def test_computes_price_per_sqm(self):
-        prices = {"studio": 2393518, "1_bed": 3361111, "2_bed": 4787037}
-        sizes = {"studio": 30, "1_bed": 59.8, "2_bed": 88.95}
-        out = price_sqm.combine_price_sqm(prices, sizes, "MXN")
-        self.assertAlmostEqual(out["studio"], 79784, delta=1)
-        self.assertAlmostEqual(out["1_bed"], 56206, delta=1)
-        self.assertAlmostEqual(out["2_bed"], 53816, delta=2)
-
-    def test_missing_or_invalid_types_are_none(self):
-        prices = {"studio": 2393518}
-        sizes = {"studio": 30, "1_bed": 59.8}
-        out = price_sqm.combine_price_sqm(prices, sizes, "MXN")
-        self.assertAlmostEqual(out["studio"], 79784, delta=1)
-        # 1_bed has a size but no price -> None.
-        self.assertIsNone(out["1_bed"])
-        # Non-positive size -> None.
-        out2 = price_sqm.combine_price_sqm({"studio": 100}, {"studio": 0}, "MXN")
-        self.assertIsNone(out2["studio"])
-
-    def test_returns_all_canonical_keys(self):
-        out = price_sqm.combine_price_sqm({}, {}, "MXN")
-        for key in price_sqm.CANONICAL_TYPES:
-            self.assertIn(key, out)
-            self.assertIsNone(out[key])
-
-
-class ExtractPriceSqmImprovedTest(_WithTempDb):
-    def test_falls_back_to_tier2(self):
-        # Tier-1 call returns all-null; Tier-2 calls return sizes + prices.
+    def test_single_call_returns_both_price_range_and_sqm(self):
+        """One call returns price_range + price/sqm; guard keeps real values."""
         calls = []
 
-        def fake_llm(prompt, max_tokens=500):
+        def fake_llm(prompt, max_tokens=4000):
             calls.append(prompt)
-            if len(calls) == 1:
-                # Tier 1: all null.
-                return {
-                    "currency": "MXN",
-                    "price_per_sqm": {k: None for k in price_sqm.CANONICAL_TYPES},
-                    "notes": "no sizes in price list",
-                }
-            if len(calls) == 2:
-                # Tier 2 sizes.
-                return {
-                    "unit_sizes_m2": {"studio": 30, "1_bed": 59.8, "2_bed": 88.95},
-                    "notes": "sizes from brochure",
-                }
-            # Tier 2 prices.
             return {
-                "prices": {"studio": 2393518, "1_bed": 3361111, "2_bed": 4787037},
+                "price_range": "2,000,000 - 3,000,000 MXN",
                 "currency": "MXN",
+                "price_per_sqm": {"general": 29411.76},
+                "notes": "computed from price/size",
             }
 
         with tempfile.TemporaryDirectory() as tmp:
             pl = Path(tmp) / "price_list.txt"
-            pl.write_text("PRICE LIST " + "x" * 100, encoding="utf-8")
-            br = Path(tmp) / "brochure.txt"
-            br.write_text("BROCHURE " + "y" * 100, encoding="utf-8")
-
+            pl.write_text(
+                "PRICE LIST TULUM availability\n"
+                "D1 68 m2 2,000,000 MXN DISPONIBLE\n"
+                "D2 90 m2 3,000,000 MXN DISPONIBLE\n"
+                "prices in MXN", encoding="utf-8")
             with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
-                result = price_sqm.extract_price_sqm_improved(
-                    "Test Dev", "test-dev", str(pl),
-                    [("brochure", str(br))],
-                )
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
 
-        self.assertIsNotNone(result)
-        self.assertEqual(result["currency"], "MXN")
-        pps = result["price_per_sqm"]
-        self.assertAlmostEqual(pps["studio"], 79784, delta=1)
-        self.assertAlmostEqual(pps["1_bed"], 56206, delta=1)
-        self.assertAlmostEqual(pps["2_bed"], 53816, delta=2)
-        # All values are floats.
-        for v in pps.values():
-            if v is not None:
-                self.assertIsInstance(v, float)
-        # 3 calls: tier1, sizes, prices.
-        self.assertEqual(len(calls), 3)
-
-    def test_tier1_succeeds_without_tier2(self):
-        # Tier 1 returns values -> no Tier 2 calls.
-        calls = []
-
-        def fake_llm(prompt, max_tokens=500):
-            calls.append(prompt)
-            return {
-                "currency": "MXN",
-                "price_per_sqm": {"studio": 79784.0, "1_bed": 56206.0},
-                "notes": "sizes in price list",
-            }
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pl = Path(tmp) / "price_list.txt"
-            pl.write_text("PRICE LIST " + "x" * 100, encoding="utf-8")
-            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
-                result = price_sqm.extract_price_sqm_improved(
-                    "Test Dev", "test-dev", str(pl), [],
-                )
-        self.assertIsNotNone(result)
-        self.assertEqual(result["price_per_sqm"]["studio"], 79784.0)
+        self.assertEqual(result["price_range"], "2,000,000 - 3,000,000 MXN")
+        self.assertEqual(result["price_per_sqm"], {"general": 29411.76})
         self.assertEqual(len(calls), 1)
+
+    def test_rejects_fabricated_sqm_when_doc_has_no_data(self):
+        """The guard drops price/sqm the model invented (no price+size in doc)."""
+
+        def fake_llm(prompt, max_tokens=4000):
+            return {
+                "price_range": None,
+                "currency": "MXN",
+                "price_per_sqm": {"general": 35000},
+                "notes": "estimated from market rates",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(
+                "payment plan 60% during construction, 30% on delivery, "
+                "reservation with deposit, no unit prices listed", encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        self.assertEqual(result["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, result["notes"])
+
+    def test_returns_none_for_unreadable_doc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text("short", encoding="utf-8")
+            result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+        self.assertIsNone(result)
 
 
 class ExtractPriceRangeFromPricesTest(unittest.TestCase):
@@ -355,13 +275,16 @@ class CallLlmJsonEscalationTest(unittest.TestCase):
         """_call_llm_json retries 1x->2x->4x on empty content (finish=length)."""
         calls = []
 
-        class FakeResp:
-            def __init__(self, content, finish):
-                self.choices = [type("C", (), {"message": type("M", (), {"content": content})(), "finish_reason": finish})()]
+        def fake_stream():
+            # Streaming chunks: empty content, finish='length' on the last chunk.
+            return [
+                mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""), finish_reason=None)]),
+                mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""), finish_reason="length")]),
+            ]
 
         def fake_create(**kwargs):
             calls.append(kwargs["max_tokens"])
-            return FakeResp(None, "length")
+            return fake_stream()
 
         client = mock.MagicMock()
         client.chat.completions.create.side_effect = fake_create
@@ -370,6 +293,149 @@ class CallLlmJsonEscalationTest(unittest.TestCase):
             result = price_sqm._call_llm_json("prompt", max_tokens=4000)
         self.assertIsNone(result)
         self.assertEqual(calls, [4000, 8000, 16000])
+
+
+class VisionPriceDataFallbackTest(unittest.TestCase):
+    """Image-only price lists (no usable text) must go to the vision model —
+    the LLM reads the PDF pages directly (the main architecture, not an
+    afterthought)."""
+
+    def test_no_text_with_pdf_falls_back_to_vision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("short", encoding="utf-8")  # < 50 chars -> no text result
+            pdf = Path(tmp) / "price_list.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            with mock.patch.object(
+                price_sqm, "_extract_price_data_via_vision",
+                return_value={"price_range": "2,000,000 MXN", "currency": "MXN",
+                              "price_per_sqm": {"general": 30000}, "notes": "vision"},
+            ) as m:
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))
+        self.assertEqual(result["price_range"], "2,000,000 MXN")
+        m.assert_called_once()
+
+    def test_no_text_no_pdf_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("short", encoding="utf-8")
+            result = price_sqm._extract_price_sqm_with_fallback(
+                "Test Dev", "dev", str(txt), [], pdf_path=None)
+        self.assertIsNone(result)
+
+    def test_missing_pdf_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("short", encoding="utf-8")
+            result = price_sqm._extract_price_sqm_with_fallback(
+                "Test Dev", "dev", str(txt), [],
+                pdf_path=str(Path(tmp) / "nope.pdf"))
+        self.assertIsNone(result)
+
+    def test_usable_text_skips_vision(self):
+        """A price list WITH usable text goes through the text path only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("PRICE LIST 68 m2 $2,000,000 MXN with lots of data",
+                           encoding="utf-8")
+            pdf = Path(tmp) / "price_list.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            with mock.patch.object(
+                price_sqm, "extract_price_data",
+                return_value={"price_range": "x", "currency": "MXN",
+                              "price_per_sqm": {}, "notes": ""}), \
+                 mock.patch.object(price_sqm, "_extract_price_data_via_vision") as m:
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))
+        self.assertIsNotNone(result)
+        m.assert_not_called()
+
+
+class RejectInventedPriceSqmTest(unittest.TestCase):
+    """The anti-hallucination guard: price/sqm requires price AND size in the doc."""
+
+    def test_marker_detection(self):
+        self.assertTrue(price_sqm._text_has_price_markers("unit $1,200,000 USD"))
+        self.assertTrue(price_sqm._text_has_price_markers("precio en MXN"))
+        self.assertFalse(price_sqm._text_has_price_markers("just words here"))
+        self.assertTrue(price_sqm._text_has_size_markers("120 m2"))
+        self.assertTrue(price_sqm._text_has_size_markers("1,568.73 sq. ft."))
+        self.assertFalse(price_sqm._text_has_size_markers("no sizes here"))
+
+    def test_keeps_values_when_text_has_prices_and_sizes(self):
+        result = {"price_per_sqm": {"1_bed": 50000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result, "unit 120 m2 price $5,000,000 MXN")
+        self.assertEqual(out["price_per_sqm"], {"1_bed": 50000})
+        self.assertNotIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_no_prices(self):
+        # Doc has only payment terms — the model's estimate must be dropped.
+        result = {"price_per_sqm": {"general": 35000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result, "payment plan 60% during construction, 30% on delivery")
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_no_sizes(self):
+        # Prices present but NO sizes -> price/sqm is not computable.
+        result = {"price_per_sqm": {"villa": 10000}, "currency": "USD", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result, "villa $1,850,000 USD — prices only, no sizes listed")
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_text_unreadable(self):
+        result = {"price_per_sqm": {"1_bed": 50000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(result, "")
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_keeps_values_when_sizes_come_from_extra_doc(self):
+        # Tier 2 legitimately combines prices (price list) with sizes from a
+        # brochure/spec — the guard must not reject a valid cross-doc result.
+        result = {"price_per_sqm": {"1_bed": 50000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result,
+            "unit A price $5,000,000 MXN — no sizes in price list",
+            extra_doc_texts=["TYPOLOGIA: 1 REC 120 m2, 2 REC 150 m2"],
+        )
+        self.assertEqual(out["price_per_sqm"], {"1_bed": 50000})
+        self.assertNotIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_no_size_anywhere(self):
+        # No sizes in price list NOR extra docs -> must be rejected.
+        result = {"price_per_sqm": {"general": 35000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result,
+            "RESERVA CON $100,000 MXN, payment plan 60%",
+            extra_doc_texts=["payment terms only, no sizes anywhere"],
+        )
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+
+class WeakPriceSqmTest(unittest.TestCase):
+    """Weak (vision-estimate) rows must be re-extracted automatically — but only once."""
+
+    def test_vision_estimate_is_weak(self):
+        row = {"notes": "Vision model estimate", "studio": 75000}
+        self.assertTrue(price_sqm.is_weak_price_sqm(row))
+
+    def test_llm_result_is_not_weak(self):
+        row = {"notes": "Prices in MXN, sizes in m2", "studio": 75000}
+        self.assertFalse(price_sqm.is_weak_price_sqm(row))
+
+    def test_reextracted_vision_is_not_weak_again(self):
+        # Bounded: after one re-extraction that still ends in a vision guess,
+        # the REEXTRACTED marker stops any further re-attempts.
+        row = {"notes": "Vision model estimate | REEXTRACTED", "studio": 75000}
+        self.assertFalse(price_sqm.is_weak_price_sqm(row))
+
+    def test_empty_row_not_weak(self):
+        self.assertFalse(price_sqm.is_weak_price_sqm(None))
+        self.assertFalse(price_sqm.is_weak_price_sqm({"notes": "", "studio": None}))
 
 
 if __name__ == "__main__":

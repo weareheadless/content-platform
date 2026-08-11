@@ -16,10 +16,12 @@ fresh. The PDF links are the source of truth for exact per-unit prices.
 Results are stored in the `extracted` table (dev_slug, drive_file_id,
 doc_type, data JSON, model).
 """
+import base64
 import json
 import logging
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 from . import config, db, extractor, normalize
 
@@ -47,6 +49,7 @@ Return ONLY JSON with this exact schema:
   "amenities": ["pool", "gym", "rooftop", ...],
   "region": "e.g. 'Aldea Zama', 'Region 10', 'La Veleta', 'Puerto Cancun' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
+  "delivery": "e.g. 'Inmediata', 'Q3 2027', 'dic-2026', 'may-2026', '2027' or null",
   "confidence": <0.0 to 1.0 — how confident you are the extracted facts are complete and accurate>
 }}
 
@@ -58,11 +61,115 @@ Rules:
   Allowed categories: {checklist}
 - region: the specific neighborhood/zone/area within the city where the development is located (e.g. "Aldea Zama", "Region 10", "La Veleta", "Puerto Cancun", "Centro"). If only the city is mentioned, null.
 - description: FACT-DENSE, not marketing fluff. State the development's concrete, verifiable attributes: size (hectares, number of units), location specifics, notable design/construction details, sustainability features, and any distinctive facts. Use numbers and specifics from the text. AVOID empty adjectives like "luxury", "exclusive", "premium", "unique", "beautiful", "tropical paradise", "lifestyle" — if you can't state a concrete fact, say less. Do NOT invent facts not in the text.
+- delivery: the delivery/completion date of the development if stated, as a SHORT raw string ("Inmediata", "Q3 2027", "dic-2026", "may-2026", "2027"). If not stated, return null. Do NOT invent it.
 - confidence: 0.9+ if the text is clean and complete; 0.5-0.8 if partial/OCR-garbled; below 0.5 if mostly unreadable.
 - Do NOT invent data. Keep it SHORT — this is a summary, not a full extraction.
 
 Document text:
 {text}"""
+
+
+# ── Vision full-document extraction (image-only PDFs) ───────────────────────
+#
+# When a PDF has NO usable text layer (image-only scan, OCR failed), the text
+# path would give up. Instead the vision model reads the rendered pages
+# directly and returns the same structured summary. This is the "if OCR is
+# not possible, the LLM must do it" fallback.
+
+_VISION_FULL_EXTRACT_PROMPT = """You are a real-estate data extraction engine. Below are rendered pages of a document for the development "{dev_name}".
+
+Read the pages and return ONLY JSON with this exact schema:
+{{
+  "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or null",
+  "currency": "MXN or USD or unknown",
+  "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or null",
+  "amenities": ["pool", "gym", "rooftop", ...],
+  "region": "e.g. 'Aldea Zama', 'Region 10' or null",
+  "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
+  "delivery": "e.g. 'Inmediata', 'Q3 2027', 'may-2026' or null",
+  "confidence": <0.0 to 1.0>
+}}
+
+Rules:
+- Extract ONLY facts visible in the pages. Do NOT invent data.
+- price_range: the overall range or starting unit price, with its currency. null if none.
+- currency: the currency of the UNIT PRICES. If you cannot tell, "unknown".
+- amenities: scan EVERY page for every feature mentioned and map it to the closest category in this FIXED checklist: {checklist}. Use [] only if none are visible.
+- description: FACT-DENSE, concrete attributes (size, number of units, location, design/construction details, sustainability). No marketing fluff, no invented facts.
+- delivery: the delivery/completion date if stated, as a SHORT raw string ("may-2026", "Q3 2027", "Inmediata"). null if not stated.
+- confidence: 0.9+ if pages are clean; 0.5-0.8 if partial; below 0.5 if mostly unreadable.
+"""
+
+
+def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
+    """Full-doc extraction via the vision model directly on rendered pages.
+
+    Fallback for image-only PDFs whose text layer is empty/unreadable: the
+    vision LLM reads the pages itself and returns the same structured JSON as
+    the text path (price_range, unit_types, amenities, region, description,
+    delivery, confidence). Returns None if no renderable PDF is available.
+    """
+    local_path = doc.get("local_path")
+    if not local_path or not Path(local_path).exists():
+        return None
+
+    pages = extractor.render_pdf_pages(Path(local_path), max_pages=3, dpi=150)
+    if not pages:
+        return None
+
+    prompt = _VISION_FULL_EXTRACT_PROMPT.format(
+        dev_name=dev_name, checklist=_AMENITY_CHECKLIST)
+    parts: list[dict] = [{"type": "text", "text": prompt}]
+    for p in pages:
+        try:
+            b64 = base64.b64encode(Path(p).read_bytes()).decode()
+        except Exception:
+            continue
+        parts.append({"type": "image_url",
+                      "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    if len(parts) <= 1:
+        return None
+
+    # Reasoning model: give it room, escalate 2x on empty+length.
+    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
+                   config.IMAGE_CAPTION_MAX_TOKENS * 2):
+        content, finish = extractor.chat_completion(
+            messages=[{"role": "user", "content": parts}],
+            model=config.IMAGE_CAPTION_MODEL,
+            max_tokens=budget,
+            response_format={"type": "json_object"},
+            timeout=240,
+            api_key=config.VISION_API_KEY,
+            base_url=config.VISION_BASE_URL,
+        )
+        if not content:
+            if finish == "length":
+                log.warning(f"vision full-doc empty (finish=length), retrying with budget {budget * 2}")
+                continue
+            return None
+        try:
+            result = json.loads(content)
+            break
+        except json.JSONDecodeError:
+            repaired = _repair_json(content)
+            if repaired is not None:
+                result = repaired
+                break
+            log.warning("vision full-doc returned malformed JSON — retrying")
+            continue
+    else:
+        return None
+
+    result.setdefault("price_range", None)
+    result.setdefault("currency", "unknown")
+    result.setdefault("unit_types", None)
+    result.setdefault("amenities", [])
+    result.setdefault("region", None)
+    result.setdefault("description", "")
+    result.setdefault("delivery", None)
+    result.setdefault("confidence", None)
+    result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
+    return result
 
 
 # ── LLM call ───────────────────────────────────────────────────────────────
@@ -74,16 +181,9 @@ def _call_llm_json(prompt: str, max_tokens: int | None = None) -> dict | None:
     (finish_reason='length') with a partial but valid-prefix response. We
     retry with 2x/4x budgets, then attempt a JSON repair as a last resort.
     """
-    from openai import OpenAI
-
     if not config.TEXT_API_KEY:
         log.warning("TEXT_API_KEY not set — skipping LLM extraction")
         return None
-
-    client = OpenAI(
-        api_key=config.TEXT_API_KEY,
-        base_url=config.TEXT_BASE_URL,
-    )
 
     # Escalating output budget. Floor is config.LLM_MAX_TOKENS; on
     # finish_reason='length' we retry with 2x/4x so dense price lists or
@@ -91,16 +191,16 @@ def _call_llm_json(prompt: str, max_tokens: int | None = None) -> dict | None:
     base = max_tokens or config.LLM_MAX_TOKENS
     for attempt, budget in enumerate([base, base * 2, base * 4]):
         try:
-            resp = client.chat.completions.create(
-                model=config.TEXT_MODEL_ACTUAL,
+            content, finish = extractor.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
+                model=config.TEXT_MODEL_ACTUAL,
                 max_tokens=budget,
-                temperature=0.0,
                 response_format={"type": "json_object"},
-                timeout=120,
+                timeout=180,
+                api_key=config.TEXT_API_KEY,
+                base_url=config.TEXT_BASE_URL,
+                extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
             )
-            content = resp.choices[0].message.content
-            finish = resp.choices[0].finish_reason
             if not content:
                 log.warning(f"LLM returned empty content (finish={finish})")
                 continue
@@ -235,15 +335,17 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
         return None
 
     text_path = doc.get("text_path")
-    if not text_path:
-        return None
-    tp = __import__("pathlib").Path(text_path)
-    if not tp.exists():
-        return None
+    text = ""
+    if text_path:
+        tp = Path(text_path)
+        if tp.exists():
+            text = tp.read_text(encoding="utf-8", errors="ignore").strip()
 
-    text = tp.read_text(encoding="utf-8", errors="ignore").strip()
     if len(text) < 50:
-        return None
+        # Image-only PDF / OCR produced nothing. Don't give up — the vision
+        # model reads the rendered pages directly and returns the same
+        # structured summary (description, amenities, delivery, price_range...).
+        return _vision_full_extraction(dev_name, doc)
 
     # Cap input text: deepseek-v4-flash burns its token budget on reasoning
     # over long garbled OCR text (finish_reason='length', empty output).
@@ -269,6 +371,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             "amenities": kw_amenities,
             "region": None,
             "description": "",
+            "delivery": None,
             "confidence": 0.1,
         }
 
@@ -279,6 +382,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("amenities", [])
     result.setdefault("region", None)
     result.setdefault("description", "")
+    result.setdefault("delivery", None)
     result.setdefault("confidence", None)
 
     # Canonicalize amenities to the fixed vocabulary (see NORMALIZATION.md).
@@ -304,6 +408,13 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     #   2. Vision model: render PDF page, ask "what's cheapest and most
     #      expensive?" Works on ANY PDF regardless of text layer quality.
     if not result.get("price_range") and doc_type == "price_list":
+        from .price_sqm import _text_has_size_markers
+        # Only treat the doc as a real price list when it also lists sizes
+        # (m² / sq.ft). Payment-term/cover docs (e.g. "RESERVA CON $100,000
+        # MXN") have prices but no sizes — scanning them yields a misleading
+        # single-value price_range.
+        looks_like_price_list = bool(text) and _text_has_size_markers(text)
+
         # Try markdown table parser first (instant, no API cost).
         if text:
             try:
@@ -325,7 +436,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
                 pass
         # Generic `$`-range fallback: scan the whole text for `$`-prefixed
         # prices (works on ANY price list layout). Cheap, no API cost.
-        if not result.get("price_range"):
+        if not result.get("price_range") and looks_like_price_list:
             try:
                 from .price_sqm import extract_price_range_from_prices
                 pr_result = extract_price_range_from_prices(text)
@@ -343,8 +454,11 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
                             result["confidence"] = 0.7
             except Exception:
                 pass
-        # Vision model fallback (works on any PDF, but slower).
-        if not result.get("price_range"):
+        # Vision model fallback (works on any PDF, but slower). Runs for
+        # text-bearing price lists AND image-only ones (no text layer) — the
+        # vision model reads the pages directly, so OCR failure is not a dead
+        # end for the price range.
+        if not result.get("price_range") and (looks_like_price_list or not text):
             local_path = doc.get("local_path")
             vision_result = _vision_price_range(text, local_path)
             if vision_result:

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ dev.name }} — Casamigo</title>
+<style>
+  :root { --ink:#1a2233; --muted:#64748b; --brand:#0e7490; --line:#e5e7eb; --chip:#f1f5f9; --amber:#f59e0b; --amberbg:#fffbeb; --amberline:#fde68a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; color:var(--ink); background:#ffffff; line-height:1.5; }
+  .wrap { max-width:880px; margin:0 auto; padding:24px 20px 48px; }
+  h1 { font-size:1.6rem; margin:0 0 6px; }
+  .meta { color:var(--muted); font-size:.9rem; margin-bottom:18px; }
+  .meta span { display:inline-block; margin-right:14px; }
+  .card { border:1px solid var(--line); border-radius:14px; padding:18px; margin:16px 0; }
+  .card h2 { font-size:1.02rem; margin:0 0 12px; }
+  ul.hl { list-style:none; margin:0; padding:0; }
+  ul.hl li { margin:7px 0; }
+  table { border-collapse:collapse; width:100%; font-size:.9rem; margin-top:8px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; width:50%; }
+  .chips span { display:inline-block; background:var(--chip); border-radius:999px; padding:3px 10px; font-size:.78rem; margin:2px 4px 2px 0; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:12px; }
+  .shot img { width:100%; height:170px; object-fit:cover; border-radius:10px; display:block; }
+  .shot .cap { font-size:.78rem; color:var(--muted); padding:6px 2px 0; }
+  a.doc { display:inline-block; margin:4px 6px 4px 0; padding:7px 12px; border:1px solid var(--line); border-radius:8px; text-decoration:none; color:var(--brand); font-size:.85rem; }
+  a.doc:hover { background:#f0f9ff; }
+  .note { font-size:.85rem; color:var(--muted); background:var(--amberbg); border:1px solid var(--amberline); border-radius:10px; padding:10px 12px; margin-top:12px; }
+  .construction { border-left:3px solid var(--amber); padding-left:12px; margin:6px 0; font-size:.9rem; }
+  .construction a { color:var(--brand); }
+  .foot { color:var(--muted); font-size:.78rem; margin-top:22px; }
+  .empty { color:var(--muted); font-size:.9rem; padding:20px; text-align:center; border:1px dashed var(--line); border-radius:10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🏠 {{ dev.name }}</h1>
+  <div class="meta">
+    {% if dev.location %}<span>📍 {{ dev.location }}</span>{% endif %}
+    {% if dev.zone %}<span>🗺️ {{ dev.zone }}</span>{% endif %}
+    {% if dev.property_type %}<span>🏢 {{ dev.property_type }}</span>{% endif %}
+    {% if dev.delivery %}<span>📅 {{ dev.delivery }}{% if dev.delivery_status %} · {{ delivery_icon }} {{ dev.delivery_status.replace('_', ' ') }}{% endif %}</span>{% endif %}
+    {% if dev.marketer %}<span>🤝 {{ dev.marketer }}</span>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2>✨ Highlights</h2>
+    <ul class="hl">
+      {% if structured.price_range %}
+      <li>💰 <b>Price range:</b> {{ structured.price_range }}{% if structured.currency and structured.currency != 'unknown' %} ({{ structured.currency }}){% endif %}</li>
+      {% endif %}
+      {% if structured.unit_types %}<li>🛏️ <b>Unit types:</b> {{ structured.unit_types }}</li>{% endif %}
+      {% if structured.region %}<li>🗺️ <b>Region:</b> {{ structured.region }}</li>{% endif %}
+      {% if price_per_sqm_rows %}
+      <li>📐 <b>Price per m² ({{ price_per_sqm_currency }})</b>
+        <table>
+          <thead><tr><th>Unit</th><th>Price/m²</th></tr></thead>
+          <tbody>
+          {% for r in price_per_sqm_rows %}<tr><td>{{ r.label }}</td><td>~{{ r.value_fmt }}</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </li>
+      {% endif %}
+      {% if structured.amenities %}
+      <li>🏊 <b>Amenities:</b> <span class="chips">{% for a in structured.amenities %}<span>{{ a }}</span>{% endfor %}</span></li>
+      {% endif %}
+      {% if structured.description %}<li>📝 {{ structured.description }}</li>{% endif %}
+    </ul>
+    {% if confidence_pct is not none and confidence_pct < 70 %}
+    <p class="note">⚠️ Data quality: partial ({{ confidence_pct }}%) — the official documents below are the source of truth for exact prices and availability.</p>
+    {% endif %}
+  </div>
+
+  {% if gallery %}
+  <div class="card">
+    <h2>🖼️ Gallery</h2>
+    <div class="grid">
+      {% for g in gallery[:8] %}
+      <div class="shot">
+        <img src="{{ g.url }}" alt="{{ g.caption or g.name }}" loading="lazy">
+        {% if g.caption %}<div class="cap">{{ g.caption }}</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% else %}
+  <div class="card"><div class="empty">No gallery images digitized yet.</div></div>
+  {% endif %}
+
+  {% if construction %}
+  <div class="card">
+    <h2>🏗️ Construction Progress</h2>
+    {% for c in construction %}
+    <div class="construction"><b>{{ (c.timestamp or '')[:10] }}</b> — {{ c.caption or c.name }} <a href="{{ c.url }}" target="_blank">view</a></div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if primary or secondary %}
+  <div class="card">
+    <h2>📄 Official Documents</h2>
+    {% for d in primary %}<a class="doc" href="{{ d.url }}" target="_blank">{{ d.label }}{% if d.name %} — {{ d.name }}{% endif %}</a>{% endfor %}
+    {% for d in secondary %}<a class="doc" href="{{ d.url }}" target="_blank">{{ d.label }}{% if d.name %} — {{ d.name }}{% endif %}</a>{% endfor %}
+    {% if other %}<p class="foot">Plus {{ other|length }} more document(s) on request.</p>{% endif %}
+  </div>
+  {% endif %}
+
+  <div class="foot">{{ stats.total_documents }} documents · {{ stats.total_images }} images{% if dev.last_verified %} · last verified {{ dev.last_verified }}{% endif %}</div>
+</div>
+</body>
+</html>

@@ -10,6 +10,7 @@ Guards against the "files rejected" regression:
   config.LLM_MAX_TOKENS and escalate on truncation.
 """
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -45,6 +46,24 @@ class AmenityAwareTextTest(unittest.TestCase):
 
 
 class CallLlmJsonBudgetTest(unittest.TestCase):
+    @staticmethod
+    def _fake_stream(content: str, finish: str = "stop"):
+        """Build a mock SSE stream (chunks) like the provider sends.
+
+        _call_llm_json now uses the streaming helper, so the mocked response
+        must be an iterable of chunks with `choices[0].delta.content` and a
+        final chunk carrying `finish_reason`.
+        """
+        mid = max(1, len(content) // 2)
+        return [
+            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=content[:mid]),
+                                         finish_reason=None)]),
+            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=content[mid:]),
+                                         finish_reason=None)]),
+            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""),
+                                         finish_reason=finish)]),
+        ]
+
     def test_uses_config_budget_and_escalates_on_length(self):
         """On finish_reason='length' the budget must double, up to 4x."""
         attempts = {"budgets": []}
@@ -53,18 +72,8 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
             attempts["budgets"].append(kwargs["max_tokens"])
             # First two attempts truncate; third succeeds.
             if len(attempts["budgets"]) < 3:
-                return mock.Mock(
-                    choices=[mock.Mock(
-                        message=mock.Mock(content='{"price_range": "x'),
-                        finish_reason="length",
-                    )]
-                )
-            return mock.Mock(
-                choices=[mock.Mock(
-                    message=mock.Mock(content='{"price_range": "from 2M MXN"}'),
-                    finish_reason="stop",
-                )]
-            )
+                return self._fake_stream('{"price_range": "x', finish="length")
+            return self._fake_stream('{"price_range": "from 2M MXN"}', finish="stop")
 
         with mock.patch.object(config, "LLM_MAX_TOKENS", 1500), \
              mock.patch("openai.OpenAI") as m_openai:
@@ -78,18 +87,76 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         """Repeated truncation must not return a repaired-but-garbage dict."""
         with mock.patch.object(config, "LLM_MAX_TOKENS", 1000), \
              mock.patch("openai.OpenAI") as m_openai:
-            m_openai.return_value.chat.completions.create.return_value = mock.Mock(
-                choices=[mock.Mock(
-                    message=mock.Mock(content='{"price_range": "x'),
-                    finish_reason="length",
-                )]
-            )
+            m_openai.return_value.chat.completions.create.return_value = \
+                self._fake_stream('{"price_range": "x', finish="length")
             result = extract_info._call_llm_json("prompt")
         self.assertIsNone(result)
 
     def test_skips_when_no_key(self):
         with mock.patch.object(config, "TEXT_API_KEY", ""):
             self.assertIsNone(extract_info._call_llm_json("prompt"))
+
+
+class VisionFullDocFallbackTest(unittest.TestCase):
+    """Image-only PDFs (no usable text) must go to the vision model — the
+    "if OCR is not possible, the LLM must do it" path."""
+
+    _VISION_RESULT = {
+        "price_range": None, "currency": "unknown", "unit_types": None,
+        "amenities": ["pool"], "region": None,
+        "description": "vision fallback worked", "delivery": "may-2026",
+        "confidence": 0.8,
+    }
+
+    def test_short_text_routes_to_vision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = {
+                "doc_type": "brochure",
+                "text_path": str(Path(tmp) / "short.txt"),
+                "local_path": str(Path(tmp) / "brochure.pdf"),
+            }
+            Path(tmp, "short.txt").write_text("tiny", encoding="utf-8")
+            with mock.patch.object(extract_info, "_vision_full_extraction",
+                                   return_value=self._VISION_RESULT) as m:
+                result = extract_info.extract_document_info("Test Dev", doc)
+        self.assertEqual(result["description"], "vision fallback worked")
+        m.assert_called_once_with("Test Dev", doc)
+
+    def test_missing_text_file_routes_to_vision(self):
+        doc = {
+            "doc_type": "price_list",
+            "text_path": str(Path("/nonexistent") / "missing.txt"),
+            "local_path": "/tmp/some.pdf",
+        }
+        with mock.patch.object(extract_info, "_vision_full_extraction",
+                               return_value=self._VISION_RESULT) as m:
+            extract_info.extract_document_info("Test Dev", doc)
+        m.assert_called_once()
+
+    def test_no_text_no_local_pdf_returns_none(self):
+        doc = {"doc_type": "brochure", "local_path": None}
+        with mock.patch.object(extract_info, "_vision_full_extraction",
+                               return_value=None) as m:
+            result = extract_info.extract_document_info("Test Dev", doc)
+        self.assertIsNone(result)
+        m.assert_called_once()
+
+    def test_usable_text_stays_on_text_path(self):
+        """A doc WITH real text must NOT go through the vision fallback."""
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = {
+                "doc_type": "brochure",
+                "text_path": str(Path(tmp) / "good.txt"),
+                "local_path": str(Path(tmp) / "b.pdf"),
+            }
+            Path(tmp, "good.txt").write_text(
+                "A brochure with lots of text about amenities and prices.",
+                encoding="utf-8")
+            with mock.patch.object(extract_info, "_vision_full_extraction") as m:
+                with mock.patch.object(extract_info, "_call_llm_json",
+                                       return_value=None):
+                    extract_info.extract_document_info("Test Dev", doc)
+        m.assert_not_called()
 
 
 if __name__ == "__main__":

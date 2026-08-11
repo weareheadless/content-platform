@@ -385,6 +385,21 @@ def update_development_delivery(slug: str, delivery_date: str | None,
     conn.commit()
 
 
+def set_development_delivery_raw(slug: str, raw: str) -> None:
+    """Persist the RAW delivery string on the developments row.
+
+    The derived delivery_date/delivery_status are computed via
+    normalize.parse_delivery by the caller (sync._apply_delivery) or
+    recomputed each scan cycle by the scanner. Idempotent.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE developments SET delivery = ?, updated_at = ? WHERE slug = ?",
+        (raw, _now(), slug),
+    )
+    conn.commit()
+
+
 # ── Documents ──────────────────────────────────────────────────────────────
 
 def upsert_document(doc: dict) -> None:
@@ -672,7 +687,7 @@ def get_price_sqm_history(dev_slug: str | None = None,
     """Query price/sqm history for charts.
 
     Filters: dev_slug, drive_file_id, zone, location (substring match on
-    location), unit_type (studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa).
+    location), unit_type (studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa|general).
     Returns rows ordered by captured_at with the requested unit_type column
     aliased to `value` for easy plotting.
     """

@@ -19,7 +19,7 @@ The regex classifier remains the fallback if the LLM call fails.
 import json
 import logging
 
-from . import config
+from . import config, extractor
 
 log = logging.getLogger(__name__)
 
@@ -77,36 +77,30 @@ Rules:
 
 
 def _call_llm_json(prompt: str, max_tokens: int = 2000) -> dict | None:
-    """Call the cheap text model with JSON mode via OpenRouter."""
-    from openai import OpenAI
-
+    """Call the cheap text model with JSON mode via the configured provider."""
     if not config.TEXT_API_KEY:
         log.warning("TEXT_API_KEY not set — skipping structure classification")
         return None
 
-    client = OpenAI(
-        api_key=config.TEXT_API_KEY,
-        base_url=config.TEXT_BASE_URL,
-    )
-
     for attempt, budget in enumerate([max_tokens, max_tokens * 2]):
         try:
-            resp = client.chat.completions.create(
-                model=config.TEXT_MODEL_ACTUAL,
+            content, finish = extractor.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
+                model=config.TEXT_MODEL_ACTUAL,
                 max_tokens=budget,
-                temperature=0.0,
                 response_format={"type": "json_object"},
-                timeout=120,
+                timeout=180,
+                api_key=config.TEXT_API_KEY,
+                base_url=config.TEXT_BASE_URL,
+                extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
             )
-            content = resp.choices[0].message.content
             if not content:
-                log.warning(f"LLM returned empty content (finish={resp.choices[0].finish_reason})")
+                log.warning(f"LLM returned empty content (finish={finish})")
                 continue
             try:
                 return json.loads(content)
             except json.JSONDecodeError:
-                log.warning(f"JSON parse failed (finish={resp.choices[0].finish_reason}), "
+                log.warning(f"JSON parse failed (finish={finish}), "
                             f"retrying with budget {budget * 2}")
                 continue
         except Exception as e:

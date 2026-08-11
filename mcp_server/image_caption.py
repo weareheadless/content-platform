@@ -11,10 +11,11 @@ Captions are stored in the `documents.caption` column and surfaced in the
 gallery payload so the LLM can describe images to the user.
 """
 import base64
+import json
 import logging
 from pathlib import Path
 
-from . import config, db
+from . import config, db, extractor
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +67,47 @@ CLASSIFY_IMAGE_PROMPT = (
 )
 
 
+def _vision_json(messages: list) -> dict | None:
+    """Call the vision model for a small JSON answer, with budget escalation.
+
+    The Entrim vision model (Qwen3.6-27B) is a reasoning model that burns its
+    output budget on chain-of-thought — with a small max_tokens it hits
+    finish='length' with EMPTY content (the JSON never appears). We use a high
+    floor (IMAGE_CAPTION_MAX_TOKENS, 8000 by default) and escalate 2x on
+    empty+length, so captions never silently fail just because the model
+    reasoned too long (and larger/denser images get margin).
+    """
+    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
+                   config.IMAGE_CAPTION_MAX_TOKENS * 2):
+        try:
+            content, finish = extractor.chat_completion(
+                messages=messages,
+                model=config.IMAGE_CAPTION_MODEL,
+                max_tokens=budget,
+                response_format={"type": "json_object"},
+                timeout=180,
+                api_key=config.VISION_API_KEY,
+                base_url=config.VISION_BASE_URL,
+            )
+            if not content:
+                if finish == "length":
+                    # Reasoning overflow — retry with a bigger budget.
+                    log.warning(
+                        f"caption vision returned empty (finish=length), "
+                        f"retrying with budget {budget * 2}"
+                    )
+                    continue
+                return None
+            return json.loads(content)
+        except json.JSONDecodeError:
+            log.warning("caption vision returned malformed JSON — retrying")
+            continue
+        except Exception as e:
+            log.warning(f"caption vision call failed: {e}")
+            return None
+    return None
+
+
 def caption_image(image_path: Path) -> dict | None:
     """Caption a single image via the vision model.
 
@@ -81,35 +123,21 @@ def caption_image(image_path: Path) -> dict | None:
     if not image_path.exists():
         return None
 
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=config.VISION_API_KEY,
-        base_url=config.VISION_BASE_URL,
-    )
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
 
     try:
-        resp = client.chat.completions.create(
-            model=config.IMAGE_CAPTION_MODEL,
-            messages=[{
+        data = _vision_json([
+            {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": CAPTION_PROMPT},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                 ],
-            }],
-            max_tokens=200,
-            temperature=0.0,
-            response_format={"type": "json_object"},
-            timeout=120,
-        )
-        content = resp.choices[0].message.content
-        if not content:
+            },
+        ])
+        if not data:
             return None
-        import json
-        data = json.loads(content)
         return {
             "category": (data.get("category") or "other").strip(),
             "caption": (data.get("caption") or "").strip(),
@@ -145,35 +173,21 @@ def classify_image(image_path: Path) -> dict | None:
     if not image_path.exists():
         return None
 
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=config.VISION_API_KEY,
-        base_url=config.VISION_BASE_URL,
-    )
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
 
     try:
-        resp = client.chat.completions.create(
-            model=config.IMAGE_CAPTION_MODEL,
-            messages=[{
+        data = _vision_json([
+            {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": CLASSIFY_IMAGE_PROMPT},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                 ],
-            }],
-            max_tokens=200,
-            temperature=0.0,
-            response_format={"type": "json_object"},
-            timeout=120,
-        )
-        content = resp.choices[0].message.content
-        if not content:
+            },
+        ])
+        if not data:
             return None
-        import json
-        data = json.loads(content)
         return {
             "category": (data.get("category") or "other").strip(),
             "caption": (data.get("caption") or "").strip(),

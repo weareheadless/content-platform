@@ -99,6 +99,14 @@ LLM_MAX_TOKENS = int(os.getenv("MCP_LLM_MAX_TOKENS", "2000"))
 # which made extractions get rejected. We keep the doc prefix PLUS windows
 # around amenity keywords instead of the whole document.
 LLM_MAX_INPUT_CHARS = int(os.getenv("MCP_LLM_MAX_INPUT_CHARS", "4000"))
+# Disable chain-of-thought (thinking) for the text model. DeepSeek-V4-Flash
+# is a reasoning model that spends its entire output budget on
+# reasoning_content BEFORE emitting the JSON answer. On long/table-heavy
+# price lists this caused finish='length' with empty content, slow responses
+# that hit the API gateway's timeout (504), and wasted reasoning tokens. With
+# thinking=disabled the model returns the JSON directly (~25x faster, ~0
+# reasoning tokens = big cost saving).
+TEXT_DISABLE_THINKING = os.getenv("MCP_TEXT_DISABLE_THINKING", "true").lower() == "true"
 
 # ── API providers ──────────────────────────────────────────────────────────
 # Two providers: Entrim (default) and OpenRouter (alternative).
@@ -207,6 +215,15 @@ TREE_SAMPLE_FILES = int(os.getenv("MCP_TREE_SAMPLE_FILES", "5"))
 IMAGE_CAPTION_ENABLED = os.getenv("MCP_IMAGE_CAPTION_ENABLED", "true").lower() == "true"
 # Max gallery images to caption per development (cost control).
 IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
+# Output token budget for caption/classify calls. The Entrim vision model
+# (Qwen3.6-27B) is a reasoning model that burns its output budget on
+# chain-of-thought BEFORE emitting the JSON — with a small budget (200-2000)
+# it hits finish='length' with EMPTY content (this is why captions were
+# silently broken before). 8000 gives it room to reason AND return the JSON,
+# and leaves margin for larger/denser image prompts (reasoning tokens scale
+# with input size). caption_image/classify_image escalate 2x on
+# finish='length' as a safety net.
+IMAGE_CAPTION_MAX_TOKENS = int(os.getenv("MCP_IMAGE_CAPTION_MAX_TOKENS", "8000"))
 # Vision model used for captioning (same as OCR).
 IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
 
@@ -216,6 +233,16 @@ LEAD_EMAIL_RECIPIENTS = os.getenv("MCP_LEAD_EMAIL_RECIPIENTS", "")  # comma-sepa
 LEAD_EMAIL_DEDUP_DAYS = int(os.getenv("MCP_LEAD_EMAIL_DEDUP_DAYS", "7"))
 # Reject dummy emails (case-insensitive substring match).
 DUMMY_EMAIL_PATTERNS = ["test@", "example.com", "your@email", "user@", "foo@", "bar@", "@test"]
+
+# ── Webflow CMS sync ───────────────────────────────────────────────────────
+# Keeps the "Developments" CMS collection in sync with the catalog as part of
+# the ingestion pipeline (the scanner upserts per change; scripts/sync_webflow.py
+# is the full backfill). Only TEXT fields are synced — gallery images stay in
+# the dynamic iframe (they're signed, expiring URLs). No-op unless enabled.
+WEBFLOW_ENABLED = os.getenv("MCP_WEBFLOW_ENABLED", "false").lower() == "true"
+WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY", "")
+WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID", "")
+WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID", "")
 
 # ── SQLite / DB ─────────────────────────────────────────────────────────────
 # Connection timeout & busy-wait for cross-process writes (WAL). Prevents

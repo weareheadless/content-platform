@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, compressor, extractor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
-from mcp_server import extract_info, normalize  # noqa: E402
+from mcp_server import extract_info, normalize, sync, webflow  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -226,84 +226,46 @@ def process_new_files(dev: dict) -> int:
 
         # Phase 2: re-run structured extraction when a primary doc
         # (price_list / brochure) is new or changed, so price ranges update
-        # automatically (e.g. cheap units sell out).
+        # automatically (e.g. cheap units sell out). Any delivery stated in
+        # the doc is also written back to the developments row via the shared
+        # sync core (fills devs whose seed delivery was empty). Runs even for
+        # image-only PDFs — extract_document_info falls back to the vision
+        # model when there's no usable text.
         doc_type = f.get("doc_type", "other")
-        if doc_type in extract_info.EXTRACT_TYPES and text_path:
-            doc = {"doc_type": doc_type, "text_path": str(text_path), "local_path": str(result)}
+        if doc_type in extract_info.EXTRACT_TYPES:
+            doc = {
+                "doc_type": doc_type,
+                "text_path": str(text_path) if text_path else None,
+                "local_path": str(result),
+            }
             llm_result = extract_info.extract_document_info(dev.get("name") or slug, doc)
             if llm_result:
                 extract_info.store_extraction(
                     slug, file_id, doc_type, llm_result, config.LLM_TEXT_MODEL
                 )
+                sync._apply_delivery(dev, llm_result)
                 log.info(f"[{slug}] re-extracted {doc_type} ({file_id})")
 
-        # Phase 3: price/sqm — re-extract on a changed price_list and
-        # historise the OLD value BEFORE overwriting, so we can chart the
-        # evolution of price/m2 over time. Only a changed value gets a new
-        # history snapshot (dedupe by value).
-        if doc_type == "price_list" and text_path:
-            _update_price_sqm(dev, file_id, f.get("md5Checksum"), text_path)
+        # Phase 3: price/sqm — re-extract on a changed price_list using the
+        # shared sync core (same marker/currency/history logic as the smart
+        # scan, so the event path can't drift from the gap path). Image-only
+        # price lists fall back to the vision model via the PDF path.
+        if doc_type == "price_list":
+            sync._do_price_data(
+                dev,
+                {
+                    "drive_file_id": file_id,
+                    "doc_type": "price_list",
+                    "text_path": str(text_path) if text_path else None,
+                    "local_path": str(result),
+                    "md5": f.get("md5Checksum"),
+                },
+                force_sqm=True,
+            )
 
         time.sleep(config.DOWNLOAD_DELAY)
 
     return new_count
-
-
-def _update_price_sqm(dev: dict, file_id: str, md5: str | None,
-                      text_path: str) -> None:
-    """Re-extract price/sqm for a price_list and historise on change.
-
-    Called from the update loop when a price_list is new or changed. Captures
-    a history snapshot only when the value actually changed vs the last
-    snapshot for this file (dedupe by value), so charts aren't polluted by
-    OCR noise / unchanged re-runs.
-    """
-    from mcp_server import price_sqm
-
-    slug = dev["slug"]
-    # Gather extra docs (brochure/technical_specs/availability_map/master_plan)
-    # that may carry unit sizes when the price list does not.
-    extra_docs = [
-        (d.get("doc_type"), d.get("text_path"))
-        for d in db.get_documents(slug)
-        if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
-        and d.get("text_path") and Path(d["text_path"]).exists()
-    ]
-    result = price_sqm._extract_price_sqm_with_fallback(
-        dev.get("name") or slug, slug, text_path, extra_docs,
-        pdf_path=None,  # scanner doesn't have the PDF path readily available
-    )
-    if not result:
-        return
-
-    currency, warning = price_sqm.resolve_currency(
-        slug, file_id, result.get("currency"), result.get("price_per_sqm") or {},
-    )
-    result["currency"] = currency
-    if warning:
-        log.warning(f"[{slug}] price/sqm currency check: {warning}")
-
-    pps = result.get("price_per_sqm") or {}
-    prev = db.get_price_sqm(slug, file_id)
-
-    # Historise the OLD value before overwriting (only if it changed).
-    if prev is not None:
-        changed = any(
-            (prev.get(col) or None) != (pps.get(col) or None)
-            for col in db.PRICE_SQM_COLUMNS
-        )
-        if changed:
-            price_sqm.capture_history(
-                slug, dev.get("name"), file_id,
-                zone=dev.get("zone"), location=dev.get("location"),
-                currency=prev.get("currency"), notes=prev.get("notes"),
-                source_md5=prev.get("source_md5"),
-                pps={c: prev.get(c) for c in db.PRICE_SQM_COLUMNS},
-            )
-            log.info(f"[{slug}] price/sqm changed — historised previous value")
-
-    price_sqm.store_price_sqm(slug, file_id, result, source_md5=md5)
-    log.info(f"[{slug}] price/sqm updated ({file_id})")
 
 
 def remove_stale_documents(dev: dict) -> int:
@@ -359,6 +321,26 @@ def run_cycle() -> dict:
             scanned += 1
             if n or r:
                 log.info(f"[{dev['slug']}] {n} new/changed, {r} stale removed")
+            # A Drive change now triggers a FULL sync through the unified core:
+            # fills delivery (extracted from docs), captions, and any other gaps
+            # the event-driven ingest pass left open (same logic as the smart
+            # scan, so the two paths can't drift).
+            if n:
+                try:
+                    synced = sync.sync_development(dev)
+                    if any(synced.values()):
+                        log.info(f"[{dev['slug']}] sync: {synced}")
+                except Exception as e:
+                    log.exception(f"[{dev['slug']}] sync failed: {e}")
+                # Webflow CMS item — created/updated as part of ingestion so the
+                # "Developments" collection never drifts from the catalog.
+                if webflow.configured():
+                    try:
+                        wf = webflow.upsert_development_item(dev)
+                        if wf != "skipped":
+                            log.info(f"[{dev['slug']}] webflow: {wf}")
+                    except Exception as e:
+                        log.exception(f"[{dev['slug']}] webflow sync failed: {e}")
         except Exception as e:
             log.exception(f"[{dev['slug']}] scan failed: {e}")
 

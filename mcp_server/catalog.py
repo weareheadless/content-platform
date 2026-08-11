@@ -294,6 +294,17 @@ def _doc_label(doc: dict) -> str:
     return DOC_TYPE_LABELS.get(doc.get("doc_type"), doc.get("doc_type", "Document"))
 
 
+# Human labels for the price_sqm unit-type columns (DB column -> display).
+_PRICE_SQM_LABELS = {
+    "studio": "Studio", "price_1_bed": "1 Bed", "price_2_bed": "2 Beds",
+    "price_3_bed": "3 Beds", "price_4_bed": "4 Beds", "penthouse": "Penthouse",
+    "villa": "Villa", "general": "General",
+}
+
+# Delivery status -> emoji for the card.
+_DELIVERY_ICONS = {"ready": "✅", "under_construction": "🚧", "pre_sale": "📋"}
+
+
 def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     """Assemble the full payload for a development."""
     slug = dev["slug"]
@@ -391,12 +402,26 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     # Structured extraction results (clean JSON from the cheap LLM).
     structured = _build_structured(slug, documents)
 
+    # Representative price/sqm per unit type (from the dedicated price_sqm
+    # table — merged across the dev's price lists, most recent wins).
+    price_per_sqm: dict = {}
+    psqm_currency = None
+    try:
+        for r in db.get_price_sqm_for_dev(slug):
+            psqm_currency = psqm_currency or r.get("currency")
+            for col in db.PRICE_SQM_COLUMNS:
+                if r.get(col) is not None:
+                    price_per_sqm[col] = r[col]
+    except Exception:
+        pass
+
     return {
         "development": {
             "name": dev.get("name"),
             "location": dev.get("location"),
             "property_type": dev.get("property_type"),
             "delivery": dev.get("delivery"),
+            "delivery_status": dev.get("delivery_status"),
             "zone": dev.get("zone"),
             "marketer": dev.get("marketer"),
             "status": dev.get("status"),
@@ -405,6 +430,7 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
             "price_range": dev.get("price_range"),
             "unit_configs": dev.get("unit_configs"),
         },
+        "price_per_sqm": {"values": price_per_sqm, "currency": psqm_currency},
         "documents": {
             "primary": primary_docs,
             "secondary": secondary_docs,
@@ -609,38 +635,62 @@ def format_markdown(payload: dict) -> str:
     structured = payload.get("structured") or {}
 
     lines = []
-    lines.append(f"## {dev.get('name') or 'Development'}")
+    lines.append(f"## 🏠 {dev.get('name') or 'Development'}")
+
+    meta = []
     if dev.get("location"):
-        lines.append(f"**Location:** {dev['location']}")
-    if dev.get("property_type"):
-        lines.append(f"**Type:** {dev['property_type']}")
-    if dev.get("delivery"):
-        lines.append(f"**Delivery:** {dev['delivery']}")
+        meta.append(f"📍 {dev['location']}")
     if dev.get("zone"):
-        lines.append(f"**Zone:** {dev['zone']}")
+        meta.append(f"🗺️ {dev['zone']}")
+    if dev.get("property_type"):
+        meta.append(f"🏢 {dev['property_type']}")
+    if dev.get("delivery"):
+        ds = dev.get("delivery_status")
+        icon = _DELIVERY_ICONS.get(ds, "")
+        label = (ds or "").replace("_", " ")
+        meta.append(f"📅 {dev['delivery']}{f' · {icon} {label}' if label else ''}")
     if dev.get("marketer"):
-        lines.append(f"**Marketer:** {dev['marketer']}")
+        meta.append(f"🤝 {dev['marketer']}")
+    if meta:
+        lines.append(" | ".join(meta))
     if dev.get("status"):
         lines.append(f"**Status:** {dev['status']}")
     if dev.get("last_verified"):
-        lines.append(f"**Last Verified:** {dev['last_verified']}")
+        lines.append(f"*Last verified: {dev['last_verified']}*")
     if dev.get("summary"):
         lines.append(f"\n{dev['summary']}")
 
     # ── Structured data (lightweight summary) ──
     structured = payload.get("structured") or {}
     if structured.get("price_range") or structured.get("unit_types") or structured.get("description"):
-        lines.append("\n### Overview")
+        lines.append("\n### ✨ Highlights")
         if structured.get("price_range"):
             cur = structured.get("currency")
-            lines.append(f"- **Price range:** {structured['price_range']}"
+            lines.append(f"- 💰 **Price range:** {structured['price_range']}"
                          f"{f' ({cur})' if cur and cur != 'unknown' else ''}")
         if structured.get("unit_types"):
-            lines.append(f"- **Unit types:** {structured['unit_types']}")
+            lines.append(f"- 🛏️ **Unit types:** {structured['unit_types']}")
+
+        # Price/sqm per unit type (the value-per-m² table).
+        psqm = payload.get("price_per_sqm") or {}
+        vals = psqm.get("values") or {}
+        psqm_rows = [(col, vals[col]) for col in db.PRICE_SQM_COLUMNS if vals.get(col)]
+        if psqm_rows:
+            cur = psqm.get("currency") or structured.get("currency") or "MXN"
+            if len(psqm_rows) >= 2:
+                lines.append("\n**📐 Price per m²**")
+                lines.append(f"| Unit | {cur}/m² |")
+                lines.append("|---|---|")
+                for col, v in psqm_rows:
+                    lines.append(f"| {_PRICE_SQM_LABELS.get(col, col)} | ~{v:,.0f} |")
+            else:
+                col, v = psqm_rows[0]
+                lines.append(f"- 📐 **Price/m² ({cur}):** ~{v:,.0f} "
+                             f"({_PRICE_SQM_LABELS.get(col, col)})")
         if structured.get("amenities"):
-            lines.append(f"- **Amenities:** {', '.join(structured['amenities'])}")
+            lines.append(f"- 🏊 **Amenities:** {', '.join(structured['amenities'])}")
         if structured.get("description"):
-            lines.append(f"- {structured['description']}")
+            lines.append(f"- 📝 {structured['description']}")
 
         # Honest quality signal.
         conf = structured.get("confidence")
@@ -651,19 +701,27 @@ def format_markdown(payload: dict) -> str:
                 f"prices and availability.*"
             )
 
+    # ── Construction progress timeline ──
+    if payload.get("construction_updates"):
+        lines.append("\n### 🏗️ Construction Progress")
+        for c in payload["construction_updates"]:
+            stamp = (c.get("timestamp") or "")[:10]
+            cap = c.get("caption") or c.get("name") or "photo"
+            lines.append(f"- **{stamp}** — {cap} — [view]({c['url']})")
+
     # ── Documents ──
     if docs["primary"]:
-        lines.append("\n### Official Documents")
+        lines.append("\n### 📄 Official Documents")
         for d in docs["primary"]:
             lines.append(f"- **{d['label']}:** [{d['name'] or 'Download PDF'}]({d['url']})")
 
     if docs["secondary"]:
-        lines.append("\n### Additional Documents")
+        lines.append("\n### 📁 Additional Documents")
         for d in docs["secondary"]:
             lines.append(f"- **{d['label']}:** [{d['name'] or 'Download PDF'}]({d['url']})")
 
     if docs["other"]:
-        lines.append("\n### More Documents Available")
+        lines.append("\n### 📂 More Documents Available")
         lines.append(
             f"We also have **{len(docs['other'])} more documents** for {dev.get('name')} "
             f"(e.g. {docs['other'][0]['name']}). Leave your email and a Casamigo agent "
@@ -671,7 +729,7 @@ def format_markdown(payload: dict) -> str:
         )
 
     if payload.get("gallery"):
-        lines.append("\n### Gallery")
+        lines.append("\n### 🖼️ Gallery")
         for g in payload["gallery"][:4]:
             alt = g.get("caption") or g.get("name") or "photo"
             lines.append(f"![{alt}]({g['url']})")
@@ -679,7 +737,7 @@ def format_markdown(payload: dict) -> str:
                 lines.append(f"*{g['caption']}*")
 
     if payload.get("videos"):
-        lines.append("\n### Video Tour")
+        lines.append("\n### 🎬 Video Tour")
         for v in payload["videos"]:
             lines.append(f"- **{v['name']}:** [Watch video]({v['url']})")
 
