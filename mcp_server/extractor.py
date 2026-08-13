@@ -151,6 +151,78 @@ def render_pdf_pages(pdf_path: Path, max_pages: int, dpi: int = 150) -> list[Pat
     return sorted(out_dir.glob("page-*.jpg"))
 
 
+def render_pdf_contact_sheets(pdf_path: Path, max_pages: int, dpi: int = 110,
+                              pages_per_sheet: int = 4) -> list[Path]:
+    """Render many PDF pages into a few contact-sheet (grid) images.
+
+    Sending 20-40 individual full-page images to the vision model is expensive
+    and can exceed its image-input limit. Instead we tile the pages onto a
+    small number of grid images (e.g. 4 pages per sheet), so the whole
+    brochure fits in a handful of inputs while every page is still readable for
+    content (discovery of features/amenities/design).
+
+    Used for the full-document vision extractor, where the goal is to scan the
+    ENTIRE deck (not just the first 3 pages) to catch details like reception,
+    landscaping, and construction/design specifics that appear on later pages.
+
+    Returns a temp dir + sorted contact-sheet JPEGs.
+    """
+    import tempfile as _tempfile
+    from PIL import Image as _PILImage
+
+    sheets_dir = Path(_tempfile.mkdtemp(prefix="mcp_vision_sheets_"))
+    page_dir = Path(_tempfile.mkdtemp(prefix="mcp_vision_pages_"))
+    cmd = [
+        "pdftoppm", "-jpeg", "-r", str(dpi),
+        "-f", "1", "-l", str(max_pages),
+        str(pdf_path), str(page_dir / "page"),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+    except Exception as e:
+        log.warning(f"pdftoppm failed (contact sheet) for {pdf_path.name}: {e}")
+        return []
+    pages = sorted(page_dir.glob("page-*.jpg"))
+    if not pages:
+        return []
+
+    # Tile pages onto grids. `pages_per_sheet` trades legibility vs. input
+    # count (default 2x2 = 4 pages/sheet). Pick a near-square grid: 2 -> 2x1,
+    # 4 -> 2x2, 6 -> 3x2, 9 -> 3x3.
+    import math as _math
+    cols = max(1, int(_math.ceil(_math.sqrt(pages_per_sheet))))
+    rows = max(1, int(_math.ceil(pages_per_sheet / cols)))
+    per_sheet = cols * rows
+    # Need stable cell size: use the first page's aspect ratio so every sheet
+    # has uniform cells. Reserve a small gutter for visual separation.
+    first = _PILImage.open(pages[0])
+    cell_w, cell_h = first.size
+    first.close()
+    gutter = max(2, cell_w // 40)
+    sheet_w = cell_w * cols + gutter * (cols + 1)
+    sheet_h = cell_h * rows + gutter * (rows + 1)
+
+    sheet_paths: list[Path] = []
+    for start in range(0, len(pages), per_sheet):
+        batch = pages[start:start + per_sheet]
+        sheet = _PILImage.new("RGB", (sheet_w, sheet_h), (255, 255, 255))
+        for idx, pg in enumerate(batch):
+            im = _PILImage.open(pg)
+            im.thumbnail((cell_w, cell_h))  # maintain aspect, never upscale
+            c = idx % cols
+            r = idx // cols
+            x = gutter + c * (cell_w + gutter)
+            y = gutter + r * (cell_h + gutter)
+            sheet.paste(im, (int(x), int(y)))
+            im.close()
+        out = sheets_dir / f"sheet-{start // per_sheet + 1:02d}.jpg"
+        sheet.save(out, "JPEG", quality=85)
+        sheet.close()
+        sheet_paths.append(out)
+
+    return sheet_paths
+
+
 # ── OCR prompt variants ──────────────────────────────────────────────────
 
 _OCR_PROMPT_GENERIC = (

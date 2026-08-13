@@ -29,8 +29,10 @@ log = logging.getLogger(__name__)
 
 # Doc types worth extraction (the key docs). Availability maps are included
 # because they often contain per-unit prices (unit + price), even though they
-# are classified as availability_map rather than price_list.
-EXTRACT_TYPES = {"brochure", "price_list", "availability_map"}
+# are classified as availability_map rather than price_list. Financing plans /
+# 'esquema de pago' are extracted too — their payment terms become the
+# financing_plan field (and may also appear inside brochures/price lists).
+EXTRACT_TYPES = {"brochure", "price_list", "availability_map", "financing_plan"}
 
 # ── Prompt ─────────────────────────────────────────────────────────────────
 
@@ -50,6 +52,7 @@ Return ONLY JSON with this exact schema:
   "region": "e.g. 'Aldea Zama', 'Region 10', 'La Veleta', 'Puerto Cancun' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
   "delivery": "e.g. 'Inmediata', 'Q3 2027', 'dic-2026', 'may-2026', '2027' or null",
+  "financing_plan": "e.g. '20% down, 36 monthly payments, balance on delivery' or null",
   "confidence": <0.0 to 1.0 — how confident you are the extracted facts are complete and accurate>
 }}
 
@@ -62,6 +65,7 @@ Rules:
 - region: the specific neighborhood/zone/area within the city where the development is located (e.g. "Aldea Zama", "Region 10", "La Veleta", "Puerto Cancun", "Centro"). If only the city is mentioned, null.
 - description: FACT-DENSE, not marketing fluff. State the development's concrete, verifiable attributes: size (hectares, number of units), location specifics, notable design/construction details, sustainability features, and any distinctive facts. Use numbers and specifics from the text. AVOID empty adjectives like "luxury", "exclusive", "premium", "unique", "beautiful", "tropical paradise", "lifestyle" — if you can't state a concrete fact, say less. Do NOT invent facts not in the text.
 - delivery: the delivery/completion date of the development if stated, as a SHORT raw string ("Inmediata", "Q3 2027", "dic-2026", "may-2026", "2027"). If not stated, return null. Do NOT invent it.
+- financing_plan: a SHORT summary of any payment/financing plan stated in the document — down payment %, number and frequency of installments, and any terms (e.g. 'balance on delivery', 'pre-construction payments', 'esquema de pago'). It may appear in a dedicated financing plan / 'esquema de pago' section, inside a brochure, or in a price list. If none is stated, return null. Do NOT invent it.
 - confidence: 0.9+ if the text is clean and complete; 0.5-0.8 if partial/OCR-garbled; below 0.5 if mostly unreadable.
 - Do NOT invent data. Keep it SHORT — this is a summary, not a full extraction.
 
@@ -87,6 +91,7 @@ Read the pages and return ONLY JSON with this exact schema:
   "region": "e.g. 'Aldea Zama', 'Region 10' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
   "delivery": "e.g. 'Inmediata', 'Q3 2027', 'may-2026' or null",
+  "financing_plan": "e.g. '20% down, 36 monthly payments, balance on delivery' or null",
   "confidence": <0.0 to 1.0>
 }}
 
@@ -97,8 +102,29 @@ Rules:
 - amenities: scan EVERY page for every feature mentioned and map it to the closest category in this FIXED checklist: {checklist}. Use [] only if none are visible.
 - description: FACT-DENSE, concrete attributes (size, number of units, location, design/construction details, sustainability). No marketing fluff, no invented facts.
 - delivery: the delivery/completion date if stated, as a SHORT raw string ("may-2026", "Q3 2027", "Inmediata"). null if not stated.
+- financing_plan: a SHORT summary of any payment/financing plan visible in the pages (down payment %, installments, terms like 'balance on delivery' / 'esquema de pago'). null if none is visible.
 - confidence: 0.9+ if pages are clean; 0.5-0.8 if partial; below 0.5 if mostly unreadable.
 """
+
+# Prompt for the LATER batches of a multi-page brochure (the first batch already
+# had the full instructions). Keeps later calls short/cheap; asked to return the
+# SAME schema so results can be merged without type churn.
+_VISION_EXTRA_PAGES_PROMPT = """You are continuing to read a document for the development \"{dev_name}\" — these are ADDITIONAL pages.
+
+Return ONLY JSON with this exact schema (same as before):
+{{
+  "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or null",
+  "currency": "MXN or USD or unknown",
+  "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or null",
+  "amenities": ["pool", "gym", "rooftop", ...],
+  "region": "e.g. 'Aldea Zama', 'Region 10' or null",
+  "description": "a FACT-DENSE 1-2 sentence summary",
+  "delivery": "e.g. 'Inmediata', 'Q3 2027', 'may-2026' or null",
+  "financing_plan": "a SHORT summary of any payment/financing plan, or null",
+  "confidence": <0.0 to 1.0>
+}}
+
+Report ONLY facts visible in THESE additional pages that were NOT already captured earlier. Report the price_range/unit_types/description/etc as null if this batch adds nothing for that field. Amenities must come only from this FIXED checklist: {checklist}. Do NOT invent data."""
 
 
 def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
@@ -108,29 +134,140 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
     vision LLM reads the pages itself and returns the same structured JSON as
     the text path (price_range, unit_types, amenities, region, description,
     delivery, confidence). Returns None if no renderable PDF is available.
+
+    The ENTIRE brochure is rendered as contact sheets (grids of pages), NOT
+    just the first 3 pages — many project decks are 20-40 pages and the real
+    details (reception, landscaping, design) sit later. Tiling keeps the image
+    input small while still letting the model scan every page.
     """
     local_path = doc.get("local_path")
     if not local_path or not Path(local_path).exists():
         return None
 
-    pages = extractor.render_pdf_pages(Path(local_path), max_pages=3, dpi=150)
+    # If the "document" is actually an image (a brochure/price list shared as
+    # a .jpg/.png/.webp), there's nothing to render as a PDF — send the image
+    # directly to the vision model. Trying to pdftoppm an image fails loudly
+    # and wastes a call.
+    if Path(local_path).suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        return _vision_single_image_extraction(dev_name, Path(local_path))
+
+    pages = extractor.render_pdf_contact_sheets(
+        Path(local_path),
+        max_pages=config.VISION_FULLDOC_MAX_PAGES,
+        dpi=config.VISION_FULLDOC_DPI,
+    )
+    if not pages:
+        # Fail back to the old first-few-pages full-page render just in case
+        # montaging is unavailable (Pillow missing, etc.).
+        pages = extractor.render_pdf_pages(
+            Path(local_path), max_pages=3, dpi=150)
     if not pages:
         return None
 
     prompt = _VISION_FULL_EXTRACT_PROMPT.format(
         dev_name=dev_name, checklist=_AMENITY_CHECKLIST)
-    parts: list[dict] = [{"type": "text", "text": prompt}]
-    for p in pages:
-        try:
-            b64 = base64.b64encode(Path(p).read_bytes()).decode()
-        except Exception:
+    extra_prompt = _VISION_EXTRA_PAGES_PROMPT.format(
+        dev_name=dev_name, checklist=_AMENITY_CHECKLIST)
+
+    # Batch the images (the vision provider caps at N images/prompt). First
+    # batch carries the full instructions; later batches a short "additional
+    # pages" note. Merge the per-batch results below.
+    sheets_per = max(1, config.VISION_FULLDOC_IMAGES_PER_CALL)
+    batches: list[list[Path]] = [
+        pages[i:i + sheets_per] for i in range(0, len(pages), sheets_per)
+    ]
+
+    merged: dict = {}
+    for bidx, batch in enumerate(batches):
+        text = prompt if bidx == 0 else extra_prompt
+        parts: list[dict] = [{"type": "text", "text": text}]
+        added = 0
+        for p in batch:
+            try:
+                b64 = base64.b64encode(Path(p).read_bytes()).decode()
+            except Exception:
+                continue
+            parts.append({"type": "image_url",
+                          "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+            added += 1
+        if added == 0:
             continue
-        parts.append({"type": "image_url",
-                      "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-    if len(parts) <= 1:
+
+        # Reasoning model: give it room, escalate 2x on empty+length.
+        result = None
+        for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
+                       config.IMAGE_CAPTION_MAX_TOKENS * 2):
+            content, finish = extractor.chat_completion(
+                messages=[{"role": "user", "content": parts}],
+                model=config.IMAGE_CAPTION_MODEL,
+                max_tokens=budget,
+                response_format={"type": "json_object"},
+                timeout=240,
+                api_key=config.VISION_API_KEY,
+                base_url=config.VISION_BASE_URL,
+            )
+            if not content:
+                if finish == "length":
+                    log.warning(f"vision full-doc batch {bidx} empty (finish=length), retrying with budget {budget * 2}")
+                    continue
+                break
+            try:
+                result = json.loads(content)
+                break
+            except json.JSONDecodeError:
+                repaired = _repair_json(content)
+                if repaired is not None:
+                    result = repaired
+                    break
+                log.warning(f"vision full-doc batch {bidx} malformed JSON — retrying")
+                continue
+        if result is None:
+            log.warning(f"vision full-doc batch {bidx} returned no result — skipping")
+            continue
+
+        merged = _merge_vision_batch(merged, result)
+
+    if not merged:
         return None
 
-    # Reasoning model: give it room, escalate 2x on empty+length.
+    result = merged
+    result.setdefault("price_range", None)
+    result.setdefault("currency", "unknown")
+    result.setdefault("unit_types", None)
+    result.setdefault("amenities", [])
+    result.setdefault("region", None)
+    result.setdefault("description", "")
+    result.setdefault("delivery", None)
+    result.setdefault("financing_plan", None)
+    result.setdefault("confidence", None)
+    result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
+    return result
+
+
+def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | None:
+    """Full-doc extraction from a SINGLE image (brochure/price list as .jpg/.png/.webp).
+
+    Some developments share their brochure or price list as a single image
+    rather than a PDF. There's nothing to render with pdftoppm — send the image
+    directly to the vision model and return the same structured JSON as the
+    PDF path.
+    """
+    if not image_path.exists():
+        return None
+    try:
+        b64 = base64.b64encode(image_path.read_bytes()).decode()
+    except Exception:
+        return None
+
+    prompt = _VISION_FULL_EXTRACT_PROMPT.format(
+        dev_name=dev_name, checklist=_AMENITY_CHECKLIST)
+    parts: list[dict] = [
+        {"type": "text", "text": prompt},
+        {"type": "image_url",
+         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+    ]
+
+    result = None
     for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
                    config.IMAGE_CAPTION_MAX_TOKENS * 2):
         content, finish = extractor.chat_completion(
@@ -144,7 +281,7 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
         )
         if not content:
             if finish == "length":
-                log.warning(f"vision full-doc empty (finish=length), retrying with budget {budget * 2}")
+                log.warning("vision single-image empty (finish=length), retrying with budget %s", budget * 2)
                 continue
             return None
         try:
@@ -155,9 +292,9 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
             if repaired is not None:
                 result = repaired
                 break
-            log.warning("vision full-doc returned malformed JSON — retrying")
+            log.warning("vision single-image malformed JSON — retrying")
             continue
-    else:
+    if result is None:
         return None
 
     result.setdefault("price_range", None)
@@ -167,9 +304,47 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("region", None)
     result.setdefault("description", "")
     result.setdefault("delivery", None)
+    result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
     return result
+
+
+def _merge_vision_batch(acc: dict, batch: dict) -> dict:
+    """Merge one vision batch into the accumulated result.
+
+    Batches report only what THEY see. We: union amenities, prefer a non-empty
+    price range/unit_types/region/delivery/description first seen (later batches
+    may not mention them), take the max confidence.
+    """
+    if not acc:
+        out = {k: v for k, v in batch.items()}
+        return out
+    out = {k: v for k, v in acc.items()}
+    # Union amenities.
+    a = set(acc.get("amenities") or [])
+    a.update(batch.get("amenities") or [])
+    out["amenities"] = sorted(a)
+    # Prefer existing non-empty text fields; else take the batch's.
+    for field in ("price_range", "unit_types", "region", "delivery",
+                  "description", "financing_plan", "currency"):
+        cur = acc.get(field)
+        if cur not in (None, "", "unknown") and (
+            field != "currency" or cur != "unknown"
+        ):
+            continue
+        cand = batch.get(field)
+        if cand not in (None, "", "unknown"):
+            out[field] = cand
+    # Max confidence.
+    try:
+        out["confidence"] = max(
+            float(acc.get("confidence") or 0.0),
+            float(batch.get("confidence") or 0.0),
+        )
+    except (TypeError, ValueError):
+        out["confidence"] = acc.get("confidence") or batch.get("confidence")
+    return out
 
 
 # ── LLM call ───────────────────────────────────────────────────────────────
@@ -264,11 +439,27 @@ _AMENITY_KEYWORDS = (
 )
 
 
+# Financing/payment keywords to scan for (EN/ES) — payment terms often live in
+# a mid-document 'esquema de pago' / financing section, so include windows
+# around them too (otherwise financing info would be cut off by the prefix cap).
+_FINANCING_KEYWORDS = (
+    "financ", "financiamiento", "payment plan", "esquema de pago",
+    "plan de pago", "enganche", "down payment", "mensualidades",
+    "mensualidad", "monthly payment", "installment", "abonos", "reserva",
+    "reservation", "pre-construction", "preconstruction", "contado",
+    "crédito", "credito",
+)
+
+
 # Chars of the document prefix to always include (price/description usually
 # appear early in the doc).
 _TEXT_PREFIX_CHARS = 1500
 # Chars of context to include around each amenity keyword hit.
 _AMENITY_WINDOW = 400
+
+
+# Extra windows around financing/payment keywords (same window size).
+_FINANCING_WINDOW = 400
 
 
 def _amenity_aware_text(text: str) -> str:
@@ -291,7 +482,7 @@ def _amenity_aware_text(text: str) -> str:
     low = text.lower()
     seen: set[int] = set()
 
-    for kw in _AMENITY_KEYWORDS:
+    for kw in _AMENITY_KEYWORDS + _FINANCING_KEYWORDS:
         start = 0
         while True:
             idx = low.find(kw, start)
@@ -328,6 +519,38 @@ def _keyword_amenities(text: str) -> list[str]:
     return normalize.normalize_amenities(found)
 
 
+def _looks_like_real_text(text: str) -> bool:
+    """Heuristic: does the OCR/text contain real prose or just page noise?
+
+    Many design-heavy brochures extract almost nothing meaningful — just
+    repeated page headers ("CAMINO A TULUM · 3") and stray digits. That text
+    is "present" but worthless, and feeding it to the text LLM produces a
+    vague description. We detect this and route to the VISION path instead
+    (the real details are in the rendered pages/images).
+    """
+    if not text:
+        return False
+    # Count words (sequences of 2+ letters) that aren't repeated page markers.
+    tokens = re.findall(r"[A-Za-zÀ-ú]{2,}", text)
+    if not tokens:
+        return False
+    from collections import Counter
+    counts = Counter(t.lower() for t in tokens)
+    total = len(tokens)
+    unique = len(counts)
+    if total < 8 or unique < 6:
+        return False
+    # Guard against design-heavy brochures whose text layer is just a repeated
+    # page header + city name (e.g. "CAMINO A TULUM · 3" on every page). If the
+    # two most frequent words account for >50% of all tokens, the text carries
+    # no extractable detail — treat it as noise and fall back to vision.
+    # (Real prose, even short, has a high diversity; repeated headers do not.)
+    top2 = sum(v for _, v in counts.most_common(2))
+    if top2 / total > 0.5:
+        return False
+    return True
+
+
 def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     """Extract a short structured summary from one document's text."""
     doc_type = doc.get("doc_type")
@@ -341,10 +564,12 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
         if tp.exists():
             text = tp.read_text(encoding="utf-8", errors="ignore").strip()
 
-    if len(text) < 50:
-        # Image-only PDF / OCR produced nothing. Don't give up — the vision
-        # model reads the rendered pages directly and returns the same
-        # structured summary (description, amenities, delivery, price_range...).
+    if len(text) < 50 or not _looks_like_real_text(text):
+        # Image-only PDF, OCR produced nothing, OR the text is only page-marker
+        # noise (design-heavy brochure). Don't give up — the vision model reads
+        # the rendered pages directly and returns the same structured summary
+        # (description, amenities, delivery, price_range...), which captures
+        # the details that live in the images.
         return _vision_full_extraction(dev_name, doc)
 
     # Cap input text: deepseek-v4-flash burns its token budget on reasoning
@@ -372,6 +597,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             "region": None,
             "description": "",
             "delivery": None,
+            "financing_plan": None,
             "confidence": 0.1,
         }
 
@@ -383,6 +609,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("region", None)
     result.setdefault("description", "")
     result.setdefault("delivery", None)
+    result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
 
     # Canonicalize amenities to the fixed vocabulary (see NORMALIZATION.md).

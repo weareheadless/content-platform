@@ -27,6 +27,7 @@ from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, compressor, extractor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import extract_info, normalize, sync, webflow  # noqa: E402
+from mcp_server import structure_classifier  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -80,6 +81,106 @@ def recompute_delivery_statuses() -> int:
     return updated
 
 
+def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict]) -> None:
+    """Process a detected sub-development (a separate property inside a
+    developer/aggregate folder).
+
+    Uses the shared structure-classifier logic to decide whether the
+    sub-development should become its own development (skips parent content
+    folders, incomplete folders, known devs, and existing devs), then creates
+    it and crawls its files. Same single source of truth as the crawl.
+    """
+    name = sub.get("name") or ""
+    path = sub.get("path") or ""
+    slug = structure_classifier.create_sub_development(parent_slug, sub)
+    if slug is None:
+        return
+    # Crawl the sub-development's files (those under its folder path).
+    sub_files = [f for f in all_files if (f.get("path") or "").startswith(path)]
+    _crawl_sub_files(slug, sub_files)
+
+
+def _crawl_sub_files(slug: str, files: list[dict]) -> int:
+    """Download + record files for a newly-created sub-development.
+
+    Mirrors the parent's ingest loop (classify -> select -> download ->
+    compress -> extract text -> record) but for the sub-development's own
+    file set. Returns the number of files recorded.
+    """
+    files = classifier.classify_documents(files)
+    files = [f for f in files if f.get("doc_type") != "skip"]
+    files = classifier.select_files_for_download(
+        files,
+        max_files=config.MAX_FILES_PER_DEV,
+        max_images=config.MAX_IMAGES_PER_DEV,
+        max_other=config.MAX_OTHER_DOCS_PER_DEV,
+        max_per_type=config.MAX_DOCS_PER_TYPE,
+    )
+    count = 0
+    for f in files:
+        file_id = f["id"]
+        if db.get_document_by_drive_id(slug, file_id):
+            continue
+        mime = f.get("mimeType", "")
+        if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
+            subdir, ext = config.DOCS_DIR_NAME, ".pdf"
+        elif mime in drive.IMAGE_MIMES:
+            subdir, ext = config.IMAGES_DIR_NAME, Path(f.get("name", "img.jpg")).suffix.lower() or ".jpg"
+        elif mime in drive.VIDEO_MIMES:
+            subdir, ext = config.VIDEOS_DIR_NAME, Path(f.get("name", "video.mp4")).suffix.lower() or ".mp4"
+        else:
+            continue
+        local_dir = config.STORAGE_DIR / slug / subdir / f.get("doc_type", "other")
+        local_path = local_dir / f"{file_id}{ext}"
+        try:
+            result = drive.download_file(f, local_path)
+            if result is None:
+                log.warning(f"[{slug}] download failed for {file_id}")
+                continue
+            if result.suffix.lower() == ".pdf":
+                compressor.compress_pdf(result, result)
+            elif mime in drive.IMAGE_MIMES:
+                webp_path = result.with_suffix(".webp")
+                compressed = image_compressor.compress_image(result, webp_path)
+                if compressed is not None:
+                    if compressed != result and result.exists():
+                        result.unlink()
+                    result = compressed
+            text_path = None
+            text_chars = 0
+            ocr_engine = None
+            if result.suffix.lower() == ".pdf":
+                text, engine = extractor.extract_text(result, doc_type=f.get("doc_type", "other"))
+                if text:
+                    text_path = config.STORAGE_DIR / slug / config.TEXT_DIR_NAME / f"{file_id}.txt"
+                    extractor.save_text(text, text_path)
+                    text_chars = len(text)
+                    ocr_engine = engine
+            db.upsert_document({
+                "dev_slug": slug,
+                "drive_file_id": file_id,
+                "drive_name": f.get("name"),
+                "drive_path": f.get("path"),
+                "doc_type": f.get("doc_type", "other"),
+                "mime_type": mime,
+                "size_bytes": result.stat().st_size,
+                "md5": f.get("md5Checksum"),
+                "modified_time": f.get("modifiedTime"),
+                "local_path": str(result),
+                "text_path": str(text_path) if text_path else None,
+                "text_chars": text_chars,
+                "ocr_engine": ocr_engine,
+                "fresh_tag": None,
+                "caption": None,
+                "caption_category": None,
+                "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            count += 1
+        except Exception as e:
+            log.warning(f"[{slug}] failed to ingest {f.get('name')}: {e}")
+    return count
+
+
 def process_new_files(dev: dict) -> int:
     """Process new/changed files for one development. Returns count."""
     slug = dev["slug"]
@@ -88,6 +189,24 @@ def process_new_files(dev: dict) -> int:
         return 0
 
     files = drive.list_folder_files(folder_id)
+
+    # ── Sub-development detection ─────────────────────────────────────────
+    # A developer/aggregate folder can contain MULTIPLE complete developments
+    # (e.g. agualuna's folder holds Selva Alegría, Nativo, Hideaways, Bahia).
+    # Detect them and process each as its OWN development, so the parent only
+    # keeps its root-level files. Without this, all projects get lumped under
+    # the parent slug and its page shows the wrong brochures/price lists.
+    plan = structure_classifier.resolve_sub_developments(files, slug)
+    if plan.get("sub_developments"):
+        log.info(f"[{slug}] Detected {len(plan['sub_developments'])} sub-developments: "
+                 f"{[s.get('name') for s in plan['sub_developments']]}")
+        for sub in plan["sub_developments"]:
+            _process_sub_development(slug, sub, files)
+        files = plan.get("root_files") or []
+        if not files:
+            log.info(f"[{slug}] No root-level files for parent; only sub-developments processed")
+            return 0
+
     files = classifier.classify_documents(files)
     files = [f for f in files if f.get("doc_type") != "skip"]
 
@@ -165,6 +284,7 @@ def process_new_files(dev: dict) -> int:
         fresh_tag = None
         caption = None
         caption_category = None
+        is_real_estate = 1
         if mime in drive.IMAGE_MIMES:
             # Determine the folder path for budget tracking.
             full_path = f.get("path", "")
@@ -183,10 +303,12 @@ def process_new_files(dev: dict) -> int:
                         fresh_tag = "showroom"
                     caption = vision_result.get("caption")
                     caption_category = vision_result.get("category")
+                    is_real_estate = vision_result.get("is_real_estate", True)
                     log.info(
                         f"[{slug}] vision classified {f.get('name')}: "
                         f"{vision_result['category']} "
-                        f"(construction={vision_result['is_construction']})"
+                        f"(construction={vision_result['is_construction']}, "
+                        f"real_estate={is_real_estate})"
                     )
                 else:
                     log.warning(
@@ -220,6 +342,7 @@ def process_new_files(dev: dict) -> int:
             "fresh_tag": fresh_tag,
             "caption": caption,
             "caption_category": caption_category,
+            "is_real_estate": is_real_estate if mime in drive.IMAGE_MIMES else 1,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
         new_count += 1
@@ -311,6 +434,8 @@ def run_cycle() -> dict:
     total_new = 0
     total_removed = 0
     scanned = 0
+    webflow_created = 0
+    webflow_updated = 0
     for dev in devs:
         try:
             n = process_new_files(dev)
@@ -332,15 +457,32 @@ def run_cycle() -> dict:
                         log.info(f"[{dev['slug']}] sync: {synced}")
                 except Exception as e:
                     log.exception(f"[{dev['slug']}] sync failed: {e}")
-                # Webflow CMS item — created/updated as part of ingestion so the
-                # "Developments" collection never drifts from the catalog.
-                if webflow.configured():
-                    try:
-                        wf = webflow.upsert_development_item(dev)
-                        if wf != "skipped":
-                            log.info(f"[{dev['slug']}] webflow: {wf}")
-                    except Exception as e:
-                        log.exception(f"[{dev['slug']}] webflow sync failed: {e}")
+            # Webflow CMS item — reconcile every dev as the loop reaches it.
+            # The scanner is naturally rate-limited per dev (Drive listing,
+            # OCR, extraction API calls), so each dev's Webflow item is
+            # created/updated inline with the same cadence — no artificial cap
+            # or batch needed. upsert_development_item creates a new item
+            # (with the city-suffixed slug) when mcp-slug is absent, or
+            # updates the existing one.
+            #
+            # Only push devs that actually have documents (were crawled). A
+            # dev with no documents has no data to show — creating an empty
+            # Webflow item pollutes the CMS with blank listings (and, if
+            # localization isn't enabled, non-localized items that can't be
+            # fixed later).
+            if webflow.configured() and db.get_documents(dev["slug"]):
+                try:
+                    wf = webflow.upsert_development_item(dev)
+                    if wf == "created":
+                        webflow_created += 1
+                        log.info(f"[{dev['slug']}] webflow: created")
+                    elif wf == "updated":
+                        webflow_updated += 1
+                        log.info(f"[{dev['slug']}] webflow: updated")
+                    elif wf == "skipped":
+                        log.info(f"[{dev['slug']}] webflow: skipped")
+                except Exception as e:
+                    log.exception(f"[{dev['slug']}] webflow sync failed: {e}")
         except Exception as e:
             log.exception(f"[{dev['slug']}] scan failed: {e}")
 
@@ -348,10 +490,12 @@ def run_cycle() -> dict:
     delivery_updated = recompute_delivery_statuses()
 
     log.info(f"Cycle done: scanned {scanned} devs, {total_new} new files, "
-             f"{total_removed} stale removed, "
+             f"{total_removed} stale removed, {webflow_created} webflow created, "
+             f"{webflow_updated} webflow updated, "
              f"{delivery_updated} delivery statuses recomputed, "
              f"{db.count_documents()} total documents")
     return {"scanned": scanned, "new_files": total_new, "stale_removed": total_removed,
+            "webflow_created": webflow_created, "webflow_updated": webflow_updated,
             "delivery_updated": delivery_updated, "seed": seed_summary}
 
 

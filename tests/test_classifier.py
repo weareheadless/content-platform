@@ -201,6 +201,56 @@ class SelectFilesForDownloadTest(unittest.TestCase):
         self.assertEqual(len(images), 1)
         self.assertEqual(images[0]["name"], "photo.jpg")
 
+    def test_spreadsheet_price_list_selected(self):
+        """A Google Sheets price list (exportable to PDF) must be selected as a
+        document, not dropped — it carries the development's prices."""
+        files = [
+            _file("Precios Akasha", "application/vnd.google-apps.spreadsheet", "price_list"),
+            _file("brochure.pdf", "application/pdf", "brochure"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        types = [f["doc_type"] for f in sel]
+        self.assertIn("price_list", types)
+        self.assertIn("brochure", types)
+        # The spreadsheet is treated as a document (not an image/video).
+        self.assertEqual(sel[0]["doc_type"], "brochure")
+        self.assertEqual(sel[1]["doc_type"], "price_list")
+
+    def test_presentation_selected_as_document(self):
+        """A Google Slides presentation (exportable to PDF) is a document."""
+        files = [
+            _file("Presentacion", "application/vnd.google-apps.presentation", "brochure"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        self.assertEqual(len(sel), 1)
+        self.assertEqual(sel[0]["doc_type"], "brochure")
+
+    def test_price_list_image_selected_as_document(self):
+        """A price list shared as a PNG image must be selected as a document
+        (prioritized), not buried in the gallery image pool."""
+        files = [
+            _file("Lista de precios 2024.png", "image/png", "price_list"),
+            _file("brochure.pdf", "application/pdf", "brochure"),
+            _file("photo1.jpg", "image/jpeg", "other"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        types = [f["doc_type"] for f in sel]
+        # price_list + brochure come first (documents), then the gallery image.
+        self.assertEqual(types[0], "brochure")
+        self.assertEqual(types[1], "price_list")
+        self.assertIn("other", types)
+
+    def test_brochure_image_selected_as_document(self):
+        """A brochure shared as an image is a document, not a gallery image."""
+        files = [
+            _file("brochure.png", "image/png", "brochure"),
+            _file("photo.jpg", "image/jpeg", "other"),
+        ]
+        sel = classifier.select_files_for_download(files, max_files=20, max_images=12, max_other=3)
+        types = [f["doc_type"] for f in sel]
+        self.assertEqual(types[0], "brochure")
+        self.assertIn("other", types)
+
 
 class ClassifyFileTest(unittest.TestCase):
     def test_skips_sensitive_docs(self):
@@ -215,6 +265,30 @@ class ClassifyFileTest(unittest.TestCase):
 
     def test_classifies_brochure(self):
         self.assertEqual(classifier.classify_file("Brochure.pdf", "", "application/pdf"), "brochure")
+
+    def test_image_price_list_classified(self):
+        """An image price list (e.g. 'lista de precios.png' in a 'lista de
+        precios' folder) must be classified as price_list, not 'other'."""
+        self.assertEqual(
+            classifier.classify_file("lista de precios.png", "lista de precios", "image/png"),
+            "price_list")
+        self.assertEqual(
+            classifier.classify_file("Lista de Precios.jpg", "PRECIOS", "image/jpeg"),
+            "price_list")
+
+    def test_image_brochure_classified(self):
+        self.assertEqual(
+            classifier.classify_file("brochure.png", "BROCHURE", "image/png"),
+            "brochure")
+
+    def test_generic_image_still_other(self):
+        """Generic photos (renders, unit shots) remain 'other' (gallery)."""
+        self.assertEqual(
+            classifier.classify_file("render 3d.jpg", "RENDERS", "image/jpeg"),
+            "other")
+        self.assertEqual(
+            classifier.classify_file("NC-AC-28.jpg", "Fotos areas comunes", "image/jpeg"),
+            "other")
 
 
 class DetectImageTagTest(unittest.TestCase):

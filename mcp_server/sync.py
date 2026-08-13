@@ -33,6 +33,7 @@ import time
 from pathlib import Path
 
 from . import config, db, extract_info, image_caption, normalize, price_sqm
+from . import webflow
 
 log = logging.getLogger(__name__)
 
@@ -103,8 +104,19 @@ def needs_price_range(slug: str, doc: dict) -> bool:
 def needs_price_sqm(slug: str, doc: dict) -> bool:
     """True if a price_list doc is missing price/sqm values."""
     if _vision_tried_for(slug, doc):
-        # Vision already had its one direct shot — don't re-run it every cycle.
-        return False
+        # Vision already had its one direct shot. If it recovered a price
+        # range, the doc HAS price data — the price/sqm just wasn't computed
+        # (e.g. an earlier bug in the vision path). Re-attempt so the doc gets
+        # its price/sqm. Only skip when vision found NOTHING (no range, no
+        # sqm) — that's a genuinely data-less doc and re-running is wasteful.
+        ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+        has_range = bool(
+            ext and ext.get("data")
+            and (ext["data"].get("price_range") or "").strip()
+            and str(ext["data"].get("price_range")) not in ("null", "None")
+        )
+        if not has_range:
+            return False
     sqm = db.get_price_sqm(slug, doc["drive_file_id"])
     if sqm:
         for col in db.PRICE_SQM_COLUMNS:
@@ -139,6 +151,26 @@ def needs_description(slug: str, doc: dict) -> bool:
     if ext and ext.get("data"):
         desc = ext["data"].get("description")
         if desc and len(desc) > 20:
+            return False
+    return True
+
+
+def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
+    """True if a doc is missing a financing/payment plan.
+
+    Financing plans ('esquema de pago') can live in a dedicated financing_plan
+    doc, a brochure, or a price list. We extract from ALL of those, so a dev is
+    considered missing financing only when NO contributing doc has one — that
+    way a plan found in a brochure fills a dev whose financing_plan PDF was
+    unreadable, and we never re-attempt a plan that truly doesn't exist on
+    every run.
+    """
+    docs = db.get_documents(slug)
+    for d in docs:
+        if d.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
+            continue
+        ext = extract_info.get_extraction(slug, d.get("drive_file_id"))
+        if ext and ext.get("data") and (ext["data"].get("financing_plan") or "").strip():
             return False
     return True
 
@@ -328,8 +360,14 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
             dev.get("name") or slug, slug, text_path or "", extra_docs,
             pdf_path=local_path,
         )
-        # The fallback only goes to vision when the text file is missing.
-        used_vision = not has_text
+        # The fallback goes to vision when the text file is missing OR when
+        # the text path yielded no price data but a PDF exists (image-only
+        # floormaps/scans). Detect that via the VISION_USED marker so the
+        # attempt is bounded to one shot (mark vision_tried).
+        used_vision = not has_text or (
+            result is not None
+            and price_sqm.VISION_USED_MARKER in (result.get("notes") or "")
+        )
     if not result:
         if used_vision:
             _mark_vision_tried(slug, doc)
@@ -430,7 +468,8 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
 # ── Orchestration ──────────────────────────────────────────────────────────
 
 def sync_development(dev: dict, dry_run: bool = False,
-                     force_price: bool = False) -> dict:
+                     force_price: bool = False,
+                     force_full: bool = False) -> dict:
     """Check EVERY field for one development and fill what's missing.
 
     Steps:
@@ -440,6 +479,11 @@ def sync_development(dev: dict, dry_run: bool = False,
       3. delivery: from the full-doc result -> developments.delivery +
          parse_delivery date/status.
       4. captions: caption_development_images (capped at IMAGE_CAPTION_MAX).
+
+    Args:
+        force_price: force re-extract price data even when present.
+        force_full: force re-extract the full doc (amenities/description/
+            unit_types/delivery) even when present.
 
     Returns stats {price_range, price_sqm, amenities, description, delivery,
     captions}.
@@ -452,13 +496,15 @@ def sync_development(dev: dict, dry_run: bool = False,
         dev = fresh
 
     stats = {"price_range": 0, "price_sqm": 0, "amenities": 0,
-             "description": 0, "delivery": 0, "captions": 0}
+             "description": 0, "delivery": 0, "financing_plan": 0, "captions": 0}
     docs = db.get_documents(slug)
     if not docs:
         return stats
 
     want_delivery = needs_delivery(dev)
+    want_financing = needs_financing_plan(dev["slug"])
     delivery_tried = False
+    financing_tried = False
 
     for doc in docs:
         doc_type = doc.get("doc_type", "")
@@ -483,9 +529,12 @@ def sync_development(dev: dict, dry_run: bool = False,
                     stats["price_sqm"] += 1
 
         # ── Full-doc extraction (amenities/description/unit_types/delivery) ──
-        if doc_type in ("brochure", "price_list") and (
-            needs_amenities(slug, doc) or needs_description(slug, doc)
+        # financing is included too: a financing_plan doc, a brochure, or a
+        # price_list can each carry the payment plan.
+        if doc_type in ("brochure", "price_list", "financing_plan") and (
+            force_full or needs_amenities(slug, doc) or needs_description(slug, doc)
             or (want_delivery and not delivery_tried)
+            or (want_financing and not financing_tried)
         ):
             if dry_run:
                 if needs_amenities(slug, doc):
@@ -498,6 +547,10 @@ def sync_development(dev: dict, dry_run: bool = False,
                     log.info(f"[{slug}] WOULD extract delivery: {doc.get('drive_name')}")
                     stats["delivery"] += 1
                     delivery_tried = True
+                if want_financing and not financing_tried:
+                    log.info(f"[{slug}] WOULD extract financing plan: {doc.get('drive_name')}")
+                    stats["financing_plan"] += 1
+                    financing_tried = True
             else:
                 result = _do_llm_extraction(dev, doc)
                 if not needs_amenities(slug, doc):
@@ -508,6 +561,10 @@ def sync_development(dev: dict, dry_run: bool = False,
                     delivery_tried = True
                     if _apply_delivery(dev, result):
                         stats["delivery"] += 1
+                if want_financing and not financing_tried:
+                    financing_tried = True
+                    if not needs_financing_plan(dev["slug"], {}):
+                        stats["financing_plan"] += 1
 
         time.sleep(DELAY)
 
@@ -531,17 +588,21 @@ def sync_development(dev: dict, dry_run: bool = False,
 
 
 def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
-                 force_price: bool = False) -> dict:
+                 force_price: bool = False, limit: int | None = None,
+                 force_full: bool = False) -> dict:
     """Run sync_development over all devs (or one). Returns aggregate stats.
 
     Args:
         dev_slug: Single dev slug, or None for all.
         dry_run: Just log what would be done.
         force_price: Re-extract price data even when already present.
+        limit: Max devs to process (None = all). Useful for test batches.
+        force_full: Re-extract full doc (amenities/description/unit_types/
+            delivery) even when already present.
     """
     db.init_db()
     totals = {"price_range": 0, "price_sqm": 0, "amenities": 0,
-              "description": 0, "delivery": 0, "captions": 0}
+              "description": 0, "delivery": 0, "financing_plan": 0, "captions": 0}
 
     if dev_slug:
         dev = db.get_development(dev_slug)
@@ -551,12 +612,38 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
             return totals
     else:
         targets = db.list_developments(limit=100000)
+        if limit:
+            targets = targets[:limit]
+        log.info(f"sync_catalog: processing {len(targets)} devs"
+                 f"{f' (limit={limit})' if limit else ''}")
 
     for dev in targets:
         try:
-            s = sync_development(dev, dry_run=dry_run, force_price=force_price)
+            s = sync_development(dev, dry_run=dry_run, force_price=force_price,
+                                 force_full=force_full)
             for k in totals:
                 totals[k] += s[k]
+            # Reconcile the Webflow CMS item so the same data-fill engine also
+            # keeps Webflow in sync (creates a new item with the city-suffixed
+            # slug when mcp-slug is absent, or updates the existing one). This
+            # is the shared "update" path — the scanner's own run_cycle does
+            # the same upsert per dev for ingestion, so both stay consistent.
+            #
+            # IMPORTANT: only push devs that were actually crawled/processed
+            # (have documents). A dev with NO documents has no data to show —
+            # creating an empty Webflow item for it pollutes the CMS with
+            # hundreds of blank listings (and, if localization isn't enabled,
+            # non-localized items that can't be fixed later). We check the
+            # document count directly (not the stats) so a dev whose data is
+            # already filled still gets its Webflow item reconciled.
+            if not dry_run and db.get_documents(dev["slug"]):
+                try:
+                    if webflow.configured():
+                        wf_status = webflow.upsert_development_item(dev)
+                        if wf_status != "skipped":
+                            log.info(f"[{dev.get('slug')}] webflow: {wf_status}")
+                except Exception as e:
+                    log.exception(f"[{dev.get('slug')}] webflow sync failed: {e}")
         except Exception as e:
             log.exception(f"[{dev.get('slug')}] sync failed: {e}")
 

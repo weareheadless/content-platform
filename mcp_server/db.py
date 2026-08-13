@@ -272,6 +272,12 @@ def init_db() -> None:
         conn.execute("ALTER TABLE documents ADD COLUMN caption TEXT")
     if "caption_category" not in doccols:
         conn.execute("ALTER TABLE documents ADD COLUMN caption_category TEXT")
+    # Real-estate flag: whether a vision-classified image is actually a
+    # property photo (vs. a person, logo, event, document). Non-real-estate
+    # images are excluded from the gallery and trigger a fallback to find
+    # better ones.
+    if "is_real_estate" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN is_real_estate INTEGER DEFAULT 1")
 
     # Phase 3: general column on price_sqm / price_sqm_history for unit
     # types without bedroom labels (e.g. unit codes like A-12, B-11).
@@ -347,24 +353,42 @@ def list_crawl_targets(limit: int = 20) -> list[dict]:
 
     Returns developments that:
       - have a Drive folder, AND
-      - have NO documents yet, AND
-      - have NOT been attempted yet (not in crawl_state).
+      - have NOT been completed yet (not in crawl_state as 'done').
 
-    Excluding devs already in `crawl_state` is what stops empty folders
+    A dev is a target if it is either:
+      - brand new (not in crawl_state at all), OR
+      - was interrupted / failed (in crawl_state with status 'scanning' or
+        'failed') — so a crawl stopped mid-way resumes where it left off,
+        even if it already has partial documents (the per-file md5-skip
+        logic finishes the rest).
+
+    Excluding devs marked 'done' in `crawl_state` is what stops empty folders
     (a-nah-hunab, acanto, adora, ...) from reappearing in every batch — they
     were attempted, found empty, and marked done, so they must not be
-    re-selected. Only genuinely new devs are returned.
+    re-selected. Only genuinely new or incomplete devs are returned.
     """
-    rows = get_conn().execute(
-        """SELECT d.* FROM developments d
-           WHERE d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
-             AND d.slug NOT IN (SELECT DISTINCT dev_slug FROM documents)
-             AND d.slug NOT IN (SELECT DISTINCT dev_slug FROM crawl_state)
-           ORDER BY d.slug LIMIT ?""",
-        (limit,),
-    ).fetchall()
+    # limit=0 means "all" (no cap). SQL `LIMIT 0` would return nothing, so
+    # omit the LIMIT clause entirely when 0.
+    if limit and limit > 0:
+        rows = get_conn().execute(
+            """SELECT d.* FROM developments d
+               WHERE d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
+                 AND d.slug NOT IN (
+                     SELECT dev_slug FROM crawl_state WHERE status = 'done'
+                 )
+               ORDER BY d.slug LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    else:
+        rows = get_conn().execute(
+            """SELECT d.* FROM developments d
+               WHERE d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
+                 AND d.slug NOT IN (
+                     SELECT dev_slug FROM crawl_state WHERE status = 'done'
+                 )
+               ORDER BY d.slug""",
+        ).fetchall()
     return [dict(r) for r in rows]
-
 
 def count_developments() -> int:
     return get_conn().execute("SELECT COUNT(*) FROM developments").fetchone()[0]
@@ -409,8 +433,9 @@ def upsert_document(doc: dict) -> None:
         """INSERT INTO documents
            (dev_slug, drive_file_id, drive_name, drive_path, doc_type, mime_type,
             size_bytes, md5, modified_time, local_path, public_url, text_path,
-            text_chars, ocr_engine, extracted_at, fresh_tag, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            text_chars, ocr_engine, extracted_at, fresh_tag, caption,
+            caption_category, is_real_estate, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
              drive_name=excluded.drive_name, drive_path=excluded.drive_path,
              doc_type=excluded.doc_type, mime_type=excluded.mime_type,
@@ -418,14 +443,17 @@ def upsert_document(doc: dict) -> None:
              modified_time=excluded.modified_time, local_path=excluded.local_path,
              public_url=excluded.public_url, text_path=excluded.text_path,
              text_chars=excluded.text_chars, ocr_engine=excluded.ocr_engine,
-             extracted_at=excluded.extracted_at, fresh_tag=excluded.fresh_tag""",
+             extracted_at=excluded.extracted_at, fresh_tag=excluded.fresh_tag,
+             caption=excluded.caption, caption_category=excluded.caption_category,
+             is_real_estate=excluded.is_real_estate""",
         (
             doc["dev_slug"], doc["drive_file_id"], doc.get("drive_name"),
             doc.get("drive_path"), doc["doc_type"], doc.get("mime_type"),
             doc.get("size_bytes"), doc.get("md5"), doc.get("modified_time"),
             doc.get("local_path"), doc.get("public_url"), doc.get("text_path"),
             doc.get("text_chars"), doc.get("ocr_engine"), doc.get("extracted_at"),
-            doc.get("fresh_tag"), now,
+            doc.get("fresh_tag"), doc.get("caption"), doc.get("caption_category"),
+            doc.get("is_real_estate", 1), now,
         ),
     )
     conn.commit()
@@ -454,6 +482,21 @@ def update_document_caption(dev_slug: str, drive_file_id: str,
     conn.execute(
         "UPDATE documents SET caption = ?, caption_category = ? WHERE dev_slug = ? AND drive_file_id = ?",
         (caption, category, dev_slug, drive_file_id),
+    )
+    conn.commit()
+
+
+def update_document_real_estate(dev_slug: str, drive_file_id: str,
+                                is_real_estate: bool) -> None:
+    """Mark whether a vision-classified image is actually a property photo.
+
+    Non-real-estate images (person, logo, event, document) are excluded from
+    the gallery and trigger a fallback to find better ones.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE documents SET is_real_estate = ? WHERE dev_slug = ? AND drive_file_id = ?",
+        (1 if is_real_estate else 0, dev_slug, drive_file_id),
     )
     conn.commit()
 

@@ -29,6 +29,9 @@ log = logging.getLogger("sync_webflow")
 def main():
     parser = argparse.ArgumentParser(description="Webflow CMS backfill")
     parser.add_argument("--dry-run", action="store_true", help="Report only — no API writes")
+    # --all is the default behaviour (every dev with documents); kept as an
+    # explicit flag for symmetry with the other backfill scripts.
+    parser.add_argument("--all", action="store_true", help="Process every dev with documents")
     args = parser.parse_args()
 
     config.ensure_dirs()

@@ -134,11 +134,16 @@ def list_folder_files(folder_id: str) -> list[dict]:
                     if mime == FOLDER_MIME:
                         folders_to_scan.append((f["id"], f"{current_path}/{f['name']}"))
                     elif mime in RELEVANT_MIMES or mime in EXPORTABLE_MIMES:
-                        size = int(f.get("size") or 0)
-                        if size < config.MIN_FILE_SIZE_BYTES:
-                            continue
-                        if size > config.MAX_FILE_SIZE_BYTES:
-                            continue
+                        # Google Workspace files (Docs/Sheets/Slides) report a
+                        # nominal size of 1024 bytes regardless of actual
+                        # content, so the size filter would wrongly drop them.
+                        # Skip the size check for exportable Workspace files.
+                        if mime not in EXPORTABLE_MIMES:
+                            size = int(f.get("size") or 0)
+                            if size < config.MIN_FILE_SIZE_BYTES:
+                                continue
+                            if size > config.MAX_FILE_SIZE_BYTES:
+                                continue
                         f["path"] = f"{current_path}/{f['name']}".strip("/")
                         found.append(f)
                 page_token = resp.get("nextPageToken")

@@ -36,6 +36,12 @@ _env = Environment(
     autoescape=select_autoescape(["html"]),
 )
 
+# These listing pages are DATA CARDS meant to be embedded as iframes inside the
+# Webflow property pages (casamigo.net/property/{slug}). They are NOT standalone
+# SEO pages — indexing them would create duplicate content with the Webflow
+# listing and split ranking signals. So every response is noindex'd.
+_NOINDEX_HEADERS = {"X-Robots-Tag": "noindex, nofollow"}
+
 _DELIVERY_ICONS = catalog._DELIVERY_ICONS
 _PRICE_SQM_LABELS = catalog._PRICE_SQM_LABELS
 
@@ -81,7 +87,10 @@ def index() -> str:
     config.ensure_dirs()
     db.init_db()
     devs = db.list_developments(limit=500)
-    return _env.get_template("index.html").render(devs=devs)
+    return HTMLResponse(
+        _env.get_template("index.html").render(devs=devs),
+        headers=_NOINDEX_HEADERS,
+    )
 
 
 @app.get("/dev/{slug}", response_class=HTMLResponse)
@@ -92,7 +101,10 @@ def listing(slug: str) -> str:
     if dev is None:
         raise HTTPException(status_code=404, detail=f"Development '{slug}' not found")
     ctx = _listing_context(dev)
-    return _env.get_template("landing.html").render(**ctx)
+    return HTMLResponse(
+        _env.get_template("landing.html").render(**ctx),
+        headers=_NOINDEX_HEADERS,
+    )
 
 
 if __name__ == "__main__":

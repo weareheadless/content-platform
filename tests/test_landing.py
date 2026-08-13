@@ -27,6 +27,7 @@ def _sample_payload() -> dict:
         "structured": {
             "price_range": "2,350,000 - 5,320,000 MXN", "currency": "MXN",
             "unit_types": "Studio, 1 & 2 Bed", "amenities": ["pool", "gym"],
+            "financing_plan": "20% down + 36 monthly payments",
             "description": "56-unit development", "confidence": 0.6,
         },
         "price_per_sqm": {"values": {"studio": 65000.0, "price_1_bed": 70000.0},
@@ -54,12 +55,17 @@ class LandingPageTest(unittest.TestCase):
         self.assertIn("Purple Savage", html)
         self.assertIn("under construction", html)
         self.assertIn("2,350,000 - 5,320,000 MXN", html)
-        self.assertIn("Price per m²", html)
+        self.assertIn("Price / m²", html)
         self.assertIn("65,000", html)
         self.assertIn("pool", html)
         self.assertIn("modern building", html)
         self.assertIn("Junio.pdf", html)
-        self.assertIn("Data quality: partial (60%)", html)
+        # financing plan surfaces in the Overview box
+        self.assertIn("Financing", html)
+        self.assertIn("20% down + 36 monthly payments", html)
+        # quality note text is split by markup tags — assert on the pieces
+        self.assertIn("Data quality:", html)
+        self.assertIn("partial (60%)", html)
 
     def test_no_quality_note_when_confident(self):
         p = _sample_payload()
@@ -67,7 +73,7 @@ class LandingPageTest(unittest.TestCase):
         with mock.patch.object(landing.catalog, "build_payload", return_value=p):
             ctx = landing._listing_context({"slug": "x"})
         html = landing._env.get_template("landing.html").render(**ctx)
-        self.assertNotIn("Data quality: partial", html)
+        self.assertNotIn("Data quality:", html)
 
     def test_unknown_dev_returns_404(self):
         from fastapi import HTTPException

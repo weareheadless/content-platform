@@ -18,12 +18,15 @@ Read this whole file first, then `HANDOVER_UNIFY_SYNC.md` (the unified sync core
 |---|---|
 | Unified sync core (`mcp_server/sync.py`) | ✅ Implemented, all triggers wired (scanner / smart_re_extract / extract_price_data) |
 | Delivery extraction | ✅ In the full-doc prompt + written back to `developments` |
-| Vision-direct paths ("if OCR not possible, LLM must do it") | ⚠️ **PARTLY REGRESSED** — see Known Issue #1 |
+| Vision-direct paths ("if OCR not possible, LLM must do it") | ✅ RESOLVED — one-time vision override + full vision fallbacks (see Known Issue #1) |
 | Dynamic listing pages (`web/landing.py`) | ✅ Built + PM2 `mcp_landing` running (127.0.0.1:8766) |
-| nginx `/listing/` proxy | ⛔ Snippet ready (`deploy/nginx-listing.conf`) but **NOT applied** (needs sudo) |
-| Webflow CMS sync (`mcp_server/webflow.py`) | ✅ Built + wired into the scanner, but **NOT enabled** — `MCP_WEBFLOW_ENABLED` missing in `.env` |
-| Webflow collection | ⛔ Must be created (fields below) |
-| Backfill | ⛔ `python scripts/sync_webflow.py --all` not yet run |
+| nginx `/MCP/` proxy | ⛔ Snippet ready (`deploy/nginx-listing.conf`) but **NOT applied** (needs sudo) |
+| Webflow CMS sync (`mcp_server/webflow.py`) | ✅ **ENABLED** (`MCP_WEBFLOW_ENABLED=true`), scanner restarted, per-change upserts live |
+| Webflow collection "MCPs" | ✅ Exists (`WEBFLOW_COLLECTION_ID=6a7b4fdbd3d64f02ccc09963`), all 15 text fields + `listing-reference` added via API |
+| Backfill | ✅ **192 created/updated** — ⚠️ **Webflow plan caps CMS at 192 items**; 253 devs `skipped` until CMS hosting is upgraded |
+| Listing link | ✅ `listing-reference` → Property Listings (`686dd005...`) item id; resolved by slug/name; omitted when no listing exists. `listing-url` fabricated field removed |
+
+**⚠️ Known constraint (2026-08-11):** Webflow's current plan allows only **192 CMS items** in the "MCPs" collection. 448 devs have documents — 192 are synced, 253 are plan-capped (POST → 409 "CMS Database allowed", handled as graceful `skipped`). To sync all 448, add Webflow **CMS hosting**. No code change can fix this.
 
 ---
 
@@ -59,14 +62,14 @@ Notes:
 - `webflow.py` caches the item index + collection fields for 300 s.
 
 ### 1.4 nginx (needs sudo — you cannot run it as admin)
-Paste the `location /listing/ { … }` block from `deploy/nginx-listing.conf` inside the `server { server_name static.casamigo.net; … }` block in `/etc/nginx/sites-available/chat.casamigo.net`, then:
+Paste the `location /MCP/ { … }` block from `deploy/nginx-listing.conf` inside the `server { server_name static.casamigo.net; … }` block in `/etc/nginx/sites-available/chat.casamigo.net`, then:
 ```bash
 sudo nginx -t && sudo systemctl reload nginx
 ```
-It maps `https://static.casamigo.net/listing/{slug}` → `127.0.0.1:8766/dev/{slug}`, clears `X-Frame-Options: SAMEORIGIN`, and sets `frame-ancestors` for Webflow. **Verify with:**
+It maps `https://static.casamigo.net/MCP/{slug}` → `127.0.0.1:8766/dev/{slug}`, clears `X-Frame-Options: SAMEORIGIN`, and sets `frame-ancestors` for Webflow. (Uppercase `/MCP/` namespaces the MCP pages so they can't be confused with the site's real listing pages — and it's a separate location from the lowercase `/mcp/` signed-link block, since nginx matches case-sensitively.) **Verify with:**
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8766/dev/purple-savage   # 200
-curl -sI https://static.casamigo.net/listing/purple-savage                          # after nginx
+curl -sI https://static.casamigo.net/MCP/purple-savage                          # after nginx
 ```
 
 ### 1.5 Webflow page template (embed)
@@ -77,7 +80,7 @@ Collection page template: hidden native text element bound to `MCP Slug` (`id="m
 document.addEventListener('DOMContentLoaded', function () {
   var s = (document.getElementById('mcp-slug') || {}).textContent || '';
   var h = document.getElementById('listing');
-  if (s && h) h.innerHTML = '<iframe src="https://static.casamigo.net/listing/' +
+  if (s && h) h.innerHTML = '<iframe src="https://static.casamigo.net/MCP/' +
     encodeURIComponent(s.trim()) + '" width="100%" style="min-height:900px;border:0" loading="lazy"></iframe>';
 });
 </script>

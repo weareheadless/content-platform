@@ -61,6 +61,12 @@ def _text_has_size_markers(text: str) -> bool:
 # Marker appended to notes when values are rejected (no price+size data).
 NO_PRICE_SIZE_MARKER = "NO_PRICE_SIZE_DATA"
 
+# Marker set on a result that came from the vision fallback (image-only PDF
+# read directly by the vision model). Lets callers bound the attempt to one
+# shot (mark vision_tried) so marker-blocked scanned PDFs aren't re-sent to
+# the vision model on every run.
+VISION_USED_MARKER = "VISION_USED"
+
 
 def _reject_invented_psqm(result: dict, text: str,
                           extra_doc_texts: list[str] | None = None) -> dict:
@@ -178,11 +184,35 @@ def _extract_price_sqm_with_fallback(
     """
     result = extract_price_data(dev_name, price_list_path, extra_doc_paths)
     if result:
+        # The text path returned a result. If it found NO price data at all
+        # (empty range AND empty price/sqm) but a PDF exists, the doc may be
+        # an image-only floormap/scan whose prices are drawn as graphics — the
+        # text layer (and even OCR) captured nothing, but the vision model can
+        # read the rendered pages directly. Fall through to vision so these
+        # docs get a real shot on the FIRST run instead of being marked
+        # NO_PRICE_SIZE_DATA and skipped forever.
+        has_any = bool(
+            (result.get("price_range") or "").strip()
+            and str(result.get("price_range")) not in ("null", "None")
+        ) or _has_any_value(result.get("price_per_sqm"))
+        if not has_any and pdf_path and Path(pdf_path).exists():
+            log.info(
+                f"[{dev_slug}] price-list text yielded no price data — "
+                f"vision fallback on PDF"
+            )
+            return _tag_vision(_extract_price_data_via_vision(dev_name, pdf_path))
         return result
     if pdf_path and Path(pdf_path).exists():
         log.info(f"[{dev_slug}] no usable price-list text — vision fallback on PDF")
-        return _extract_price_data_via_vision(dev_name, pdf_path)
+        return _tag_vision(_extract_price_data_via_vision(dev_name, pdf_path))
     return None
+
+
+def _tag_vision(result: dict | None) -> dict | None:
+    """Tag a vision-fallback result so callers can bound it to one shot."""
+    if result:
+        result["notes"] = (result.get("notes") or "") + f" | {VISION_USED_MARKER}"
+    return result
 
 
 # ── Vision price-data fallback (image-only price lists) ────────────────────
@@ -228,6 +258,9 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     a few pages and ask the vision model the same two questions
     (price_range + price_per_sqm). Returns the same schema as
     extract_price_data, or None.
+
+    If the "PDF" is actually an image (a price list shared as .png/.jpg/.webp),
+    there's nothing to render — send the image directly to the vision model.
     """
     if not config.VISION_API_KEY:
         log.warning("VISION_API_KEY not set — skipping vision price fallback")
@@ -235,6 +268,10 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     pdf = Path(pdf_path)
     if not pdf.exists():
         return None
+
+    # A price list shared as a single image: send it directly (no pdftoppm).
+    if pdf.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        return _extract_price_data_from_image(dev_name, pdf)
 
     # 3 pages max: dense table input makes the reasoning model burn its
     # budget; fewer pages keep it inside the token floor.
@@ -280,6 +317,55 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
             if repaired is not None:
                 return repaired
             log.warning("vision price-data returned malformed JSON — retrying")
+            continue
+    return None
+
+
+def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | None:
+    """Price extraction from a SINGLE image (price list as .png/.jpg/.webp).
+
+    Some developments share their price list as a single image rather than a
+    PDF. There's nothing to render with pdftoppm — send the image directly to
+    the vision model and ask the same two questions (price_range + price/sqm).
+    """
+    if not image_path.exists():
+        return None
+    try:
+        b64 = base64.b64encode(image_path.read_bytes()).decode()
+    except Exception:
+        return None
+
+    prompt = _VISION_PRICE_DATA_PROMPT.format(dev_name=dev_name)
+    parts: list[dict] = [
+        {"type": "text", "text": prompt},
+        {"type": "image_url",
+         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+    ]
+
+    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
+                   config.IMAGE_CAPTION_MAX_TOKENS * 2,
+                   config.IMAGE_CAPTION_MAX_TOKENS * 4):
+        content, finish = extractor.chat_completion(
+            messages=[{"role": "user", "content": parts}],
+            model=config.IMAGE_CAPTION_MODEL,
+            max_tokens=budget,
+            response_format={"type": "json_object"},
+            timeout=240,
+            api_key=config.VISION_API_KEY,
+            base_url=config.VISION_BASE_URL,
+        )
+        if not content:
+            if finish == "length":
+                log.warning(f"vision price-data image empty (finish=length), retrying with budget {budget * 2}")
+                continue
+            return None
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            repaired = extract_info._repair_json(content)
+            if repaired is not None:
+                return repaired
+            log.warning("vision price-data image returned malformed JSON — retrying")
             continue
     return None
 

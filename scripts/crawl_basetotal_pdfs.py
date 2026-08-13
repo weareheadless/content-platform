@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-Crawl BaseTotal Drive folders — Stage 1 of the MCP catalog.
+Crawl BaseTotal Drive folders — INGEST-ONLY stage of the MCP catalog.
 
 For each development with an accessible Drive folder:
   1. List all files recursively (PDFs + images).
-  2. Classify each file (brochure / price_list / ... / other).
+  2. Design the structure (LLM sub-development detection) + classify each
+     file (brochure / price_list / ... / other).
   3. Download to storage/{dev_slug}/docs|images/{file_id}.{ext}.
   4. Extract text (fitz, then Zerox OCR fallback) for PDFs.
   5. Compress PDFs (Ghostscript, keep-original guard).
   6. Record everything in the SQLite catalog.
+
+The crawl does NOT run LLM extraction (price/amenities/description/captions).
+That is the job of the scanner (re-extract on new/changed files) and
+smart_re_extract (gap-only sweep). Keeping extraction out of the crawl
+prevents it from blindly overwriting good values on every run.
 
 Incremental: files already in the catalog with the same md5 are skipped.
 
@@ -28,9 +34,6 @@ from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, extractor, compressor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import structure_classifier  # noqa: E402
-from mcp_server import extract_info  # noqa: E402
-from mcp_server import image_caption  # noqa: E402
-from mcp_server import price_sqm  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -51,87 +54,19 @@ def dev_storage_dir(slug: str) -> Path:
     return config.STORAGE_DIR / slug
 
 
-def _names_match(name: str, slug: str) -> bool:
-    """Heuristic: does a sub-development name refer to the parent dev?
-
-    Compares the normalized name against the parent slug. A doc-type folder
-    like 'BROCHURE BAIKAL' or 'PRECIOS Y DISPONIBILIDAD BAIKAL' contains the
-    parent's name ('baikal') and should be treated as the parent's content
-    folder, not a separate sub-development.
-    """
-    if not name or not slug:
-        return False
-    n = name.lower().replace("-", " ").replace("_", " ").strip()
-    s = slug.lower().replace("-", " ").replace("_", " ").strip()
-    # Match if the slug's words appear in the name (e.g. 'baikal' in
-    # 'brochure baikal'), or the name is essentially the slug.
-    slug_words = [w for w in s.split() if len(w) > 2]
-    if not slug_words:
-        return False
-    return all(w in n for w in slug_words)
-
-
 def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict]) -> None:
     """Process a detected sub-development.
 
-    - If it matches a known development (has its own folder), skip it.
-    - If it's new, create a development entry and crawl its files.
-    - If it's flagged for review, hold it (don't crawl).
+    Uses the shared structure-classifier logic to decide whether the
+    sub-development should become its own development (skips parent content
+    folders, incomplete folders, known devs, and existing devs), then creates
+    it and crawls its files. Same single source of truth as the scanner.
     """
     name = sub.get("name") or ""
     path = sub.get("path") or ""
-    matches_known = sub.get("matches_known")
-    is_complete = sub.get("is_complete", False)
-
-    # Defensive guard: a sub-development whose name matches the parent dev is
-    # almost certainly a doc-type organization folder (e.g. 'BROCHURE BAIKAL'
-    # inside the 'Baikal' dev), NOT a separate property. Treating it as a
-    # sub-development would strip the parent of its key documents. Skip it so
-    # the parent keeps its own content folders.
-    if name and parent_slug and _names_match(name, parent_slug):
-        log.info(f"[{parent_slug}] Sub-folder '{name}' matches parent name — treating as parent's content folder, skipping")
+    slug = structure_classifier.create_sub_development(parent_slug, sub)
+    if slug is None:
         return
-
-    if not is_complete:
-        log.info(f"[{parent_slug}] Sub-folder '{name}' not a complete development — skipping")
-        return
-
-    # If it matches a known development, skip (its own folder is the source).
-    if matches_known:
-        log.info(f"[{parent_slug}] Sub-development '{name}' matches known '{matches_known}' — skipping (already has its own folder)")
-        return
-
-    # Check if a development with this name already exists.
-    existing = db.get_development_by_name(name)
-    if existing:
-        log.info(f"[{parent_slug}] Sub-development '{name}' already exists as '{existing['slug']}' — skipping")
-        return
-
-    # Create a new development entry.
-    slug = db.slugify(name)
-    if db.get_development(slug):
-        log.info(f"[{parent_slug}] Sub-development '{name}' slug '{slug}' already exists — skipping")
-        return
-
-    log.info(f"[{parent_slug}] Creating new development '{name}' (slug={slug}) from sub-folder '{path}'")
-    db.upsert_development({
-        "slug": slug,
-        "name": name,
-        "location": None,
-        "property_type": None,
-        "delivery": None,
-        "zone": None,
-        "marketer": None,
-        "drive_url": None,
-        "drive_folder_id": None,
-        "summary": f"Sub-development of {parent_slug} (folder: {path})",
-        "price_range": None,
-        "unit_configs": None,
-        "status": None,
-        "last_verified": None,
-        "source": "sub_development",
-    })
-
     # Crawl the sub-development's files (those under its folder path).
     sub_files = [f for f in all_files if (f.get("path") or "").startswith(path)]
     _crawl_files(slug, sub_files)
@@ -217,63 +152,7 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         downloaded += 1
         time.sleep(config.DOWNLOAD_DELAY)
 
-    # Run LLM structured extraction inline for sub-developments too.
-    _run_extraction(slug, slug)
     return downloaded
-
-
-def _run_extraction(slug: str, dev_name: str) -> int:
-    """Run LLM structured extraction on a development's primary docs.
-
-    Extracts price range, currency, unit types, amenities, region, and a
-    fact-dense description from the brochure/price_list docs that were just
-    crawled. This is the accuracy signal — it runs inline so we don't need a
-    separate re-extract pass. Returns the number of extractions stored.
-    """
-    count = 0
-    for doc in db.get_documents(slug):
-        if doc.get("doc_type") not in extract_info.EXTRACT_TYPES:
-            continue
-        text_path = doc.get("text_path")
-        if not text_path or not Path(text_path).exists():
-            continue
-        result = extract_info.extract_document_info(dev_name or slug, {
-            "doc_type": doc.get("doc_type"),
-            "text_path": text_path,
-            "local_path": doc.get("local_path"),
-        })
-        if result:
-            extract_info.store_extraction(
-                slug, doc["drive_file_id"], doc.get("doc_type"),
-                result, config.LLM_TEXT_MODEL,
-            )
-            count += 1
-            log.info(f"[{slug}] extracted {doc.get('doc_type')} ({doc.get('drive_name')})")
-
-        # Sampled price/sqm per unit type (price lists only) — a representative
-        # market signal, NOT a full per-unit extraction. Uses the 3-tier
-        # fallback (markdown table parser, cross-doc mapping, regex).
-        if doc.get("doc_type") == "price_list":
-            extra_docs = [
-                (d.get("doc_type"), d.get("text_path"))
-                for d in db.get_documents(slug)
-                if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
-                and d.get("text_path") and Path(d["text_path"]).exists()
-            ]
-            psqm = price_sqm._extract_price_sqm_with_fallback(
-                dev_name or slug, slug, text_path, extra_docs,
-                pdf_path=doc.get("local_path"),
-            )
-            if psqm:
-                # Resolve currency from extract_info for consistency.
-                currency, _ = price_sqm.resolve_currency(
-                    slug, doc["drive_file_id"], psqm.get("currency"),
-                    psqm.get("price_per_sqm") or {},
-                )
-                psqm["currency"] = currency
-                price_sqm.store_price_sqm(slug, doc["drive_file_id"], psqm)
-                log.info(f"[{slug}] price/sqm for {doc.get('drive_name')}: {psqm.get('price_per_sqm')}")
-    return count
 
 
 def process_development(dev: dict) -> dict:
@@ -467,19 +346,13 @@ def process_development(dev: dict) -> dict:
     )
     log.info(f"[{slug}] Done: {downloaded} new files downloaded")
 
-    # Run LLM structured extraction inline (price, currency, amenities,
-    # location, description) so accuracy is available immediately after the
-    # crawl — no separate re-extract pass needed.
-    extracted = _run_extraction(slug, dev.get("name") or slug)
-    log.info(f"[{slug}] LLM extraction: {extracted} primary docs extracted")
-
-    # Caption gallery images with the vision model (descriptive metadata).
-    captioned = image_caption.caption_development_images(slug)
-    if captioned:
-        log.info(f"[{slug}] Captioned {captioned} gallery images")
-
-    return {"slug": slug, "status": "done", "files": len(files), "downloaded": downloaded,
-            "extracted": extracted, "captioned": captioned}
+    # The crawl is INGEST-ONLY: it syncs the catalog, designs the structure,
+    # classifies, downloads, and records files. It does NOT run LLM extraction
+    # (price/amenities/description/captions) — that is the job of the scanner
+    # (re-extract on new/changed files) and smart_re_extract (gap-only sweep).
+    # Keeping extraction out of the crawl prevents it from blindly overwriting
+    # good values on every run.
+    return {"slug": slug, "status": "done", "files": len(files), "downloaded": downloaded}
 
 
 def main():
@@ -521,7 +394,10 @@ def main():
         # Batch selection: only genuinely new devs (with a Drive folder, no
         # documents, and not yet attempted). This stops empty folders from
         # reappearing in every batch.
-        targets = db.list_crawl_targets(limit=args.limit or 20)
+        # NOTE: limit=0 means "all" (no cap). `0 or 20` would wrongly turn 0
+        # into 20, so pass the raw limit and let list_crawl_targets treat 0
+        # as unlimited.
+        targets = db.list_crawl_targets(limit=args.limit)
         if not targets:
             log.info("No new developments to crawl (all with folders already attempted or have docs)")
             return

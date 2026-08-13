@@ -44,6 +44,45 @@ class AmenityAwareTextTest(unittest.TestCase):
         out = extract_info._amenity_aware_text(long)
         self.assertIn("from 2,000,000 MXN", out)
 
+    def test_late_financing_keyword_is_captured(self):
+        # 'esquema de pago' / financing section FAR beyond the prefix — must be
+        # pulled in via the financing keyword windows, not cut off by the cap.
+        long = "A" * 3000 + " ESQUEMA DE PAGO: 20% enganche, 36 mensualidades, saldo en entrega" + "B" * 5000
+        out = extract_info._amenity_aware_text(long)
+        self.assertLessEqual(len(out), config.LLM_MAX_INPUT_CHARS)
+        self.assertIn("enganche", out.lower())
+        self.assertIn("mensualidades", out.lower())
+
+
+class LooksLikeRealTextTest(unittest.TestCase):
+    """Heuristic that routes design-heavy/noise brochures to the vision path."""
+
+    def test_rejects_short_or_no_text(self):
+        self.assertFalse(extract_info._looks_like_real_text(""))
+        self.assertFalse(extract_info._looks_like_real_text("CAMINO A TULUM 3"))
+
+    def test_rejects_repeated_page_header_noise(self):
+        # design-heavy brochure whose text layer is just a repeated header
+        noise = "CAMINO A TULUM · 1\nCAMINO A TULUM · 2\n" * 8 + \
+                "ALDEA ZAMÁ ZONA HOTELERA CENTRO AV. COBÁ PLAYA PESCADORES"
+        self.assertFalse(extract_info._looks_like_real_text(noise))
+
+    def test_accepts_real_prose(self):
+        prose = ("Peregrina is a 45-unit residential development in Tulum with "
+                 "1 and 2 bedroom suites, a pool, gym and rooftop terrace, 400m "
+                 "from the beach. Units from 43 to 141 sqm. Delivery 2027.")
+        self.assertTrue(extract_info._looks_like_real_text(prose))
+
+    def test_accepts_mixed_brochure_text(self):
+        mixed = ("WELCOME TO TULUM. Peregrina offers 1 and 2 bed condos, a "
+                 "rooftop pool, gym and spa, 5 minutes from Aldea Zama and the "
+                 "beach club. 42 units total, modern architecture.")
+        self.assertTrue(extract_info._looks_like_real_text(mixed))
+
+    def test_financing_plan_is_extracted_type(self):
+        # financing_plan docs ('esquema de pago') must trigger extraction.
+        self.assertIn("financing_plan", extract_info.EXTRACT_TYPES)
+
 
 class CallLlmJsonBudgetTest(unittest.TestCase):
     @staticmethod
@@ -157,6 +196,78 @@ class VisionFullDocFallbackTest(unittest.TestCase):
                                        return_value=None):
                     extract_info.extract_document_info("Test Dev", doc)
         m.assert_not_called()
+
+    def test_image_brochure_uses_single_image_vision(self):
+        """A brochure stored as an image (.webp) must NOT be sent to pdftoppm —
+        it goes straight to the vision model as a single image."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "brochure.webp"
+            img.write_bytes(b"fake-image-bytes")
+            doc = {
+                "doc_type": "brochure",
+                "text_path": None,
+                "local_path": str(img),
+            }
+            with mock.patch.object(extract_info, "_vision_single_image_extraction",
+                                   return_value=self._VISION_RESULT) as m:
+                result = extract_info._vision_full_extraction("Test Dev", doc)
+        self.assertEqual(result["description"], "vision fallback worked")
+        m.assert_called_once_with("Test Dev", img)
+
+    def test_image_brochure_does_not_call_pdftoppm(self):
+        """An image brochure must never reach the PDF renderer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "brochure.png"
+            img.write_bytes(b"fake-image-bytes")
+            doc = {
+                "doc_type": "brochure",
+                "text_path": None,
+                "local_path": str(img),
+            }
+            with mock.patch.object(extract_info, "_vision_single_image_extraction",
+                                   return_value=None) as m, \
+                 mock.patch.object(extract_info.extractor,
+                                   "render_pdf_contact_sheets") as rcs:
+                result = extract_info._vision_full_extraction("Test Dev", doc)
+        self.assertIsNone(result)
+        m.assert_called_once()
+        rcs.assert_not_called()
+
+
+class MergeVisionBatchTest(unittest.TestCase):
+    """Merging multi-batch vision full-doc results.
+
+    The vision provider caps at 4 images/prompt, so a long brochure is split
+    into several vision calls. Each returns only what IT sees; _merge_vision_batch
+    must union amenities, prefer the first non-empty field, and take max
+    confidence.
+    """
+
+    def test_first_batch_is_base(self):
+        batch = {"amenities": ["pool"], "description": "d", "confidence": 0.7}
+        out = extract_info._merge_vision_batch({}, batch)
+        self.assertEqual(out, batch)
+
+    def test_unions_amenities_and_max_confidence(self):
+        acc = {"amenities": ["pool"], "description": "d1", "confidence": 0.7}
+        batch = {"amenities": ["gym", "pool"], "description": None,
+                 "confidence": 0.9}
+        out = extract_info._merge_vision_batch(acc, batch)
+        self.assertEqual(sorted(out["amenities"]), ["gym", "pool"])
+        self.assertEqual(out["description"], "d1")  # keep first non-empty
+        self.assertEqual(out["confidence"], 0.9)
+
+    def test_takes_later_non_empty_description(self):
+        acc = {"amenities": [], "description": None, "confidence": 0.5}
+        batch = {"amenities": [], "description": "found later", "confidence": 0.6}
+        out = extract_info._merge_vision_batch(acc, batch)
+        self.assertEqual(out["description"], "found later")
+        self.assertEqual(out["confidence"], 0.6)
+
+    def test_currency_unknown_does_not_win_over_real(self):
+        acc = {"currency": "MXN", "amenities": []}
+        out = extract_info._merge_vision_batch(acc, {"currency": "unknown"})
+        self.assertEqual(out["currency"], "MXN")
 
 
 if __name__ == "__main__":

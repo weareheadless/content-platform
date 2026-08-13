@@ -227,6 +227,22 @@ IMAGE_CAPTION_MAX_TOKENS = int(os.getenv("MCP_IMAGE_CAPTION_MAX_TOKENS", "8000")
 # Vision model used for captioning (same as OCR).
 IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
 
+# Max PDF pages the full-document vision extractor renders for the model.
+# Many project brochures are long decks (20-30+ pages) where the real content
+# (reception, landscaping, design details) sits on later pages. Previously
+# fixed at 3, so the model only ever saw the cover + first pages and returned
+# sparse descriptions. Rendering the whole deck (at a lower DPI to keep the
+# input cheap) lets the vision model capture the full project.
+VISION_FULLDOC_MAX_PAGES = int(os.getenv("MCP_VISION_FULLDOC_MAX_PAGES", "40"))
+# DPI used for the full-doc vision render. Lower than OCR/standard because we
+# send many pages at once; the model reads for content, not fine tables.
+VISION_FULLDOC_DPI = int(os.getenv("MCP_VISION_FULLDOC_DPI", "110"))
+# Max contact-sheet images to send in a single vision call. The vision provider
+# caps at 4 images per prompt, so longer brochures are batched: first batch with
+# the full prompt, later batches with an "additional pages" prompt, results are
+# merged (amenities union, best non-empty fields, highest confidence).
+VISION_FULLDOC_IMAGES_PER_CALL = int(os.getenv("MCP_VISION_FULLDOC_IMAGES_PER_CALL", "4"))
+
 # ── Leads ──────────────────────────────────────────────────────────────────
 LEAD_EMAIL_ENABLED = os.getenv("MCP_LEAD_EMAIL_ENABLED", "false").lower() == "true"
 LEAD_EMAIL_RECIPIENTS = os.getenv("MCP_LEAD_EMAIL_RECIPIENTS", "")  # comma-separated
@@ -242,7 +258,13 @@ DUMMY_EMAIL_PATTERNS = ["test@", "example.com", "your@email", "user@", "foo@", "
 WEBFLOW_ENABLED = os.getenv("MCP_WEBFLOW_ENABLED", "false").lower() == "true"
 WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY", "")
 WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID", "")
-WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID", "")
+# The "Developments" CMS collection id. `WEBFLOW_MCP_ID` is the legacy name for
+# the same value — keep reading it as a fallback.
+WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID") or os.getenv("WEBFLOW_MCP_ID", "")
+# The "Property Listings" collection — MCP developments link to an EXISTING
+# listing here via the `listing-reference` field (never a fabricated URL).
+WEBFLOW_PROPERTY_COLLECTION_ID = os.getenv(
+    "WEBFLOW_PROPERTY_COLLECTION_ID", "686dd0050aa32faae154834b")
 
 # ── SQLite / DB ─────────────────────────────────────────────────────────────
 # Connection timeout & busy-wait for cross-process writes (WAL). Prevents

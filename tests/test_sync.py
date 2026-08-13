@@ -424,6 +424,8 @@ class SyncDevelopmentTest(_WithTempDb):
         self.assertIsNone(extract_info.get_extraction(slug, "fid1"))
 
     def test_no_delivery_needed_skips_full_doc(self):
+        # When delivery, amenities, description AND financing_plan are all
+        # present, the full-doc extraction is skipped entirely.
         slug = "test-dev"
         self._insert_dev(delivery="may-2026")
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,10 +433,10 @@ class SyncDevelopmentTest(_WithTempDb):
             tp.write_text("A brochure with lots of text.", encoding="utf-8")
             self._insert_doc(slug, "fid1", "brochure", text_path=str(tp))
             dev = db.get_development(slug)
-            # Amenities/description already filled -> full-doc not needed at all.
             extract_info.store_extraction(
                 slug, "fid1", "brochure",
-                {"amenities": ["pool"], "description": "A long enough description"},
+                {"amenities": ["pool"], "description": "A long enough description",
+                 "financing_plan": "20% down, 36 monthly payments"},
                 "test")
             with mock.patch.object(sync, "_do_llm_extraction") as m, \
                  mock.patch.object(sync.image_caption, "caption_development_images",
@@ -442,6 +444,59 @@ class SyncDevelopmentTest(_WithTempDb):
                 stats = sync.sync_development(dev)
         self.assertEqual(stats["delivery"], 0)
         m.assert_not_called()
+
+    def test_missing_financing_triggers_full_doc(self):
+        # Delivery/amenities/description are all filled, but financing_plan is
+        # missing -> the full-doc pass still runs (can't know if the doc has a
+        # payment plan until it's re-read).
+        slug = "test-dev"
+        self._insert_dev(delivery="may-2026")
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "brochure.txt"
+            tp.write_text("A brochure with lots of text.", encoding="utf-8")
+            self._insert_doc(slug, "fid1", "brochure", text_path=str(tp))
+            dev = db.get_development(slug)
+            extract_info.store_extraction(
+                slug, "fid1", "brochure",
+                {"amenities": ["pool"], "description": "A long enough description"},
+                "test")  # note: NO financing_plan
+            def _fake_extraction(dev_arg, doc):
+                # Actually store the extraction so post-run needs_* checks see
+                # amenities/description as filled (financing stays missing).
+                extract_info.store_extraction(
+                    slug, "fid1", "brochure",
+                    {"amenities": ["pool"], "description": "A long enough "
+                     "description", "financing_plan": None,
+                     "price_range": None, "currency": "unknown", "delivery": None},
+                    "test")
+                return {"amenities": ["pool"], "description": "A long enough "
+                        "description", "financing_plan": None,
+                        "price_range": None, "currency": "unknown", "delivery": None}
+            with mock.patch.object(sync, "_do_llm_extraction", side_effect=_fake_extraction), \
+                 mock.patch.object(sync.image_caption, "caption_development_images",
+                                   return_value=0):
+                stats = sync.sync_development(dev)
+        self.assertEqual(stats["financing_plan"], 0)  # LLM returned no plan
+        self.assertEqual(stats["delivery"], 0)
+        self.assertEqual(stats["amenities"], 1)
+        self.assertEqual(stats["description"], 1)
+
+    def test_needs_financing_plan_respects_existing_value(self):
+        slug = "test-dev"
+        self._insert_dev(delivery=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "brochure.txt"
+            tp.write_text("A brochure.", encoding="utf-8")
+            self._insert_doc(slug, "fid1", "brochure", text_path=str(tp))
+            # No financing stored yet -> needs True.
+            self.assertTrue(sync.needs_financing_plan(slug))
+            # Store one -> needs False (won't re-attempt).
+            extract_info.store_extraction(
+                slug, "fid1", "brochure",
+                {"amenities": ["pool"], "description": "A long enough description",
+                 "financing_plan": "20% down, 36 monthly payments"},
+                "test")
+            self.assertFalse(sync.needs_financing_plan(slug))
 
 
 class VisionOverrideTest(_WithTempDb):
@@ -525,6 +580,154 @@ class VisionOverrideTest(_WithTempDb):
         with mock.patch.object(price_sqm, "_extract_price_data_via_vision") as m2:
             sync._do_price_data(dev, doc)
         m2.assert_not_called()
+
+    def test_vision_recovered_range_but_no_sqm_retries_sqm(self):
+        """If vision recovered a price_range but price/sqm was never computed
+        (e.g. an earlier bug in the vision path), needs_price_sqm must still be
+        True so the doc gets its price/sqm — vision_tried alone must not block
+        it when the doc demonstrably HAS price data."""
+        slug = "test-dev"
+        self._insert_dev()
+        doc = self._add_pdf_doc(slug, "fid1")
+        dev = db.get_development(slug)
+        # Vision recovered a range but no price/sqm (the Amanecer case).
+        extract_info.store_extraction(
+            slug, "fid1", "price_list",
+            {"price_range": "2,000,000 - 3,100,000 MXN", "currency": "MXN",
+             "vision_tried": True}, "test")
+        self.assertFalse(sync.needs_price_range(slug, doc))
+        # price/sqm is still missing -> should be re-attempted.
+        self.assertTrue(sync.needs_price_sqm(slug, doc))
+
+        with mock.patch.object(
+            price_sqm, "_extract_price_data_via_vision",
+            return_value={"price_range": "2,000,000 - 3,100,000 MXN",
+                          "currency": "MXN",
+                          "price_per_sqm": {"1_bed": 30769, "2_bed": 32979},
+                          "notes": "from vision"}):
+            sync._do_price_data(dev, doc)
+        sqm = db.get_price_sqm(slug, "fid1")
+        self.assertEqual(sqm["price_1_bed"], 30769)
+        self.assertEqual(sqm["price_2_bed"], 32979)
+
+
+class ListCrawlTargetsResumeTest(_WithTempDb):
+    """list_crawl_targets must resume interrupted/failed crawls, not just
+    brand-new devs. A dev stopped mid-crawl (status 'scanning'/'failed') or
+    with partial documents must be re-selected so the next run finishes it."""
+
+    def _insert_dev_with_folder(self, slug="dev-a"):
+        self._conn.execute(
+            """INSERT INTO developments (slug, name, drive_folder_id, created_at, updated_at)
+               VALUES (?,?,?,?,?)""",
+            (slug, "Dev " + slug, "folder-" + slug,
+             "2026-08-01T00:00:00+00:00", "2026-08-01T00:00:00+00:00"))
+        self._conn.commit()
+
+    def test_brand_new_dev_is_target(self):
+        self._insert_dev_with_folder("dev-a")
+        targets = db.list_crawl_targets(limit=10)
+        slugs = {t["slug"] for t in targets}
+        self.assertIn("dev-a", slugs)
+
+    def test_done_dev_is_excluded(self):
+        self._insert_dev_with_folder("dev-a")
+        db.set_crawl_state("dev-a", "done")
+        targets = db.list_crawl_targets(limit=10)
+        slugs = {t["slug"] for t in targets}
+        self.assertNotIn("dev-a", slugs)
+
+    def test_interrupted_scanning_dev_is_resumed(self):
+        """A dev stopped mid-crawl (status 'scanning') is re-selected."""
+        self._insert_dev_with_folder("dev-a")
+        db.set_crawl_state("dev-a", "scanning")
+        targets = db.list_crawl_targets(limit=10)
+        slugs = {t["slug"] for t in targets}
+        self.assertIn("dev-a", slugs)
+
+    def test_failed_dev_is_resumed(self):
+        self._insert_dev_with_folder("dev-a")
+        db.set_crawl_state("dev-a", "failed", error="boom")
+        targets = db.list_crawl_targets(limit=10)
+        slugs = {t["slug"] for t in targets}
+        self.assertIn("dev-a", slugs)
+
+    def test_dev_with_partial_documents_is_resumed(self):
+        """A dev that has SOME documents (stopped mid-download) is re-selected
+        so the md5-skip logic can finish the rest."""
+        self._insert_dev_with_folder("dev-a")
+        self._conn.execute(
+            """INSERT INTO documents (dev_slug, drive_file_id, doc_type, created_at)
+               VALUES (?,?,?,?)""",
+            ("dev-a", "fid1", "brochure", "2026-08-01T00:00:00+00:00"))
+        self._conn.commit()
+        targets = db.list_crawl_targets(limit=10)
+        slugs = {t["slug"] for t in targets}
+        self.assertIn("dev-a", slugs)
+
+    def test_dev_without_drive_folder_excluded(self):
+        self._conn.execute(
+            """INSERT INTO developments (slug, name, created_at, updated_at)
+               VALUES (?,?,?,?)""",
+            ("no-folder", "No Folder", "2026-08-01T00:00:00+00:00",
+             "2026-08-01T00:00:00+00:00"))
+        self._conn.commit()
+        targets = db.list_crawl_targets(limit=10)
+        slugs = {t["slug"] for t in targets}
+        self.assertNotIn("no-folder", slugs)
+
+    def test_limit_zero_returns_all(self):
+        """limit=0 means 'all' (no cap) — must NOT be treated as 0 rows or
+        silently capped at the default 20."""
+        for i in range(25):
+            self._insert_dev_with_folder(f"dev-{i:02d}")
+        all_targets = db.list_crawl_targets(limit=0)
+        self.assertEqual(len(all_targets), 25)
+
+    def test_limit_caps_results(self):
+        for i in range(25):
+            self._insert_dev_with_folder(f"dev-{i:02d}")
+        capped = db.list_crawl_targets(limit=5)
+        self.assertEqual(len(capped), 5)
+
+
+class SyncCatalogWebflowGuardTest(_WithTempDb):
+    """sync_catalog must NOT push devs with no documents to Webflow.
+
+    A dev that was never crawled (no documents) has no data to show — creating
+    an empty Webflow item pollutes the CMS with blank listings (and, if
+    localization isn't enabled, non-localized items that can't be fixed later).
+    """
+
+    def test_skips_webflow_for_dev_without_documents(self):
+        self._insert_dev("no-docs")
+        with mock.patch.object(sync, "sync_development",
+                               return_value={"price_range": 0, "price_sqm": 0,
+                                             "amenities": 0, "description": 0,
+                                             "delivery": 0, "financing_plan": 0,
+                                             "captions": 0}), \
+             mock.patch.object(sync, "db") as mdb, \
+             mock.patch.object(sync, "webflow") as mwf:
+            mdb.get_documents.return_value = []
+            mwf.configured.return_value = True
+            sync.sync_catalog(dev_slug="no-docs")
+        mwf.upsert_development_item.assert_not_called()
+
+    def test_pushes_webflow_for_dev_with_documents(self):
+        self._insert_dev("has-docs")
+        self._insert_doc("has-docs", "fid1", "brochure")
+        with mock.patch.object(sync, "sync_development",
+                               return_value={"price_range": 0, "price_sqm": 0,
+                                             "amenities": 0, "description": 0,
+                                             "delivery": 0, "financing_plan": 0,
+                                             "captions": 0}), \
+             mock.patch.object(sync, "db") as mdb, \
+             mock.patch.object(sync, "webflow") as mwf:
+            mdb.get_documents.return_value = [{"id": 1}]
+            mwf.configured.return_value = True
+            mwf.upsert_development_item.return_value = "updated"
+            sync.sync_catalog(dev_slug="has-docs")
+        mwf.upsert_development_item.assert_called_once()
 
 
 if __name__ == "__main__":

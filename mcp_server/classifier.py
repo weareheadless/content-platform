@@ -232,9 +232,24 @@ def classify_file(file_name: str, folder_path: str = "", mime_type: str = "") ->
 
     # Images are never video_tour (drone photos, renders, etc.).
     if mime_type.startswith("image/"):
-        # Images that are clearly renders/photos of the project -> other
-        # (they'll be surfaced as gallery images, not documents).
-        return "other"
+        # An image can still BE a key document: price lists, brochures,
+        # availability maps, financing plans are often shared as .png/.jpg
+        # (e.g. "lista de precios.png" in a "lista de precios" folder). Run
+        # the keyword rules so those are captured as documents instead of
+        # being dumped into "other" (where they'd be missed as price lists).
+        # Generic photos (renders, unit shots) fall through to "other" and
+        # are surfaced as gallery images.
+        best_type = "other"
+        best_priority = -1
+        for doc_type, keywords in DOC_TYPE_RULES:
+            for kw in keywords:
+                if kw in name_norm or kw in path_norm:
+                    prio = TYPE_PRIORITY[doc_type]
+                    if prio > best_priority:
+                        best_type = doc_type
+                        best_priority = prio
+                    break  # one keyword per type is enough
+        return best_type
 
     best_type = "other"
     best_priority = -1
@@ -393,10 +408,27 @@ def select_files_for_download(files: list[dict], max_files: int,
     if not files:
         return []
 
-    # Split into documents (PDFs) vs images vs videos.
+    # Split into documents (PDFs + exportable Workspace docs + images that ARE
+    # key documents) vs gallery images vs videos.
+    #
+    # Google Sheets/Slides/Docs are exportable to PDF and can carry price
+    # lists / brochures, so they count as documents.
+    #
+    # Images classified as a KEY document type (price_list, brochure,
+    # availability_map, financing_plan) are also documents — a price list or
+    # brochure is often shared as a single .png/.jpg (e.g. "Lista de precios
+    # 2024.png"). Treating them as gallery images would bury them in the image
+    # pool (and possibly drop them entirely), so they must be prioritized as
+    # documents. Only images classified as "other" are gallery images.
+    KEY_DOC_TYPES = {"price_list", "brochure", "availability_map", "financing_plan"}
     docs = [f for f in files if f.get("mimeType") == "application/pdf"
-            or f.get("mimeType") in ("application/vnd.google-apps.document",)]
-    images = [f for f in files if f.get("mimeType", "").startswith("image/")]
+            or f.get("mimeType") in ("application/vnd.google-apps.document",
+                                     "application/vnd.google-apps.spreadsheet",
+                                     "application/vnd.google-apps.presentation")
+            or (f.get("mimeType", "").startswith("image/")
+                and f.get("doc_type") in KEY_DOC_TYPES)]
+    images = [f for f in files if f.get("mimeType", "").startswith("image/")
+              and f.get("doc_type") not in KEY_DOC_TYPES]
     videos = [f for f in files if f.get("mimeType", "").startswith("video/")]
 
     selected: list[dict] = []

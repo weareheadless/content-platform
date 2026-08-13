@@ -304,6 +304,26 @@ _PRICE_SQM_LABELS = {
 # Delivery status -> emoji for the card.
 _DELIVERY_ICONS = {"ready": "✅", "under_construction": "🚧", "pre_sale": "📋"}
 
+# Google Drive backfills files with no real modifiedTime with a near-epoch
+# default (1980-01-01, or 1970-01-01) — a meaningless fake date. Treated as
+# "no timestamp" so the construction timeline falls back to when we ingested
+# the image instead of showing 1980.
+_DRIVE_EPOCH = ("1980", "1970")
+
+
+def _construction_timestamp(doc: dict) -> str:
+    """Best-available timestamp for a construction-progress photo.
+
+    Prefers the Drive modified_time, but ignores Google's epoch fallback
+    (1980/1970) — which has no real meaning — and falls back to when the file
+    entered the catalog (extracted_at). The scanner re-checks/modifies these
+    each cycle, so a real Drive modifiedTime is picked up when available.
+    """
+    mt = (doc.get("modified_time") or "").strip()
+    if mt and not mt[:4] in _DRIVE_EPOCH:
+        return mt
+    return doc.get("extracted_at") or doc.get("created_at") or ""
+
 
 def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     """Assemble the full payload for a development."""
@@ -311,8 +331,23 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     docs = db.get_documents(slug)
 
     # Split documents vs images vs videos.
-    documents = [d for d in docs if d.get("local_path", "").lower().endswith(".pdf")]
-    images = [d for d in docs if not d.get("local_path", "").lower().endswith(".pdf")
+    #
+    # A file is a DOCUMENT if it has a document doc_type (brochure, price_list,
+    # availability_map, financing_plan, developer_profile, technical_specs,
+    # finishes_list, master_plan, promo) — regardless of whether it's a PDF or
+    # an image. A price list / brochure is often shared as a single
+    # .png/.jpg/.webp; those must appear in the official documents list, not
+    # the gallery. "other" is a document only when it's a PDF (an unclassified
+    # doc); "other" images are gallery photos.
+    DOC_DOC_TYPES = {
+        "brochure", "price_list", "availability_map", "financing_plan",
+        "developer_profile", "technical_specs", "finishes_list", "master_plan",
+        "promo",
+    }
+    documents = [d for d in docs if d.get("doc_type") in DOC_DOC_TYPES
+                 or (d.get("doc_type") == "other"
+                     and d.get("local_path", "").lower().endswith(".pdf"))]
+    images = [d for d in docs if d not in documents
               and not d.get("local_path", "").lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
     videos = [d for d in docs if d.get("local_path", "").lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
 
@@ -367,6 +402,11 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     gallery = []
     construction_updates = []
     for d in images:
+        # Skip images the vision classifier flagged as NOT real estate (a
+        # person speaking, logo, event, document, etc.) — they don't belong
+        # in the property gallery.
+        if d.get("is_real_estate") == 0:
+            continue
         fresh_tag = d.get("fresh_tag")
         if fresh_tag == "construction":
             construction_updates.append({
@@ -374,7 +414,7 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
                 "url": links.make_document_url(d["local_path"], lead_id),
                 "caption": d.get("caption"),
                 "category": d.get("caption_category"),
-                "timestamp": d.get("modified_time") or d.get("extracted_at"),
+                "timestamp": _construction_timestamp(d),
             })
         elif len(gallery) < 8:
             gallery.append({
@@ -561,6 +601,19 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     elif price_list and price_list.get("region"):
         region = price_list["region"]
 
+    # Financing plan: prefer a dedicated financing_plan doc ('esquema de pago'),
+    # then the brochure, then the price list (payment terms often appear in
+    # the brochure even without a dedicated financing-plan document).
+    financing_plan = None
+    for e in extractions:
+        if e["doc_type"] == "financing_plan" and e["data"].get("financing_plan"):
+            financing_plan = e["data"]["financing_plan"]
+            break
+    if not financing_plan and brochure and brochure.get("financing_plan"):
+        financing_plan = brochure["financing_plan"]
+    if not financing_plan and price_list and price_list.get("financing_plan"):
+        financing_plan = price_list["financing_plan"]
+
     # Confidence: worst of the contributing docs (honest signal).
     confidences = [e["data"].get("confidence") for e in extractions
                    if e["data"].get("confidence") is not None]
@@ -573,6 +626,7 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "amenities": amenities,
         "region": region,
         "description": description,
+        "financing_plan": financing_plan,
         "confidence": confidence,
         "sources": [e["doc_type"] for e in extractions],
     }
@@ -689,6 +743,8 @@ def format_markdown(payload: dict) -> str:
                              f"({_PRICE_SQM_LABELS.get(col, col)})")
         if structured.get("amenities"):
             lines.append(f"- 🏊 **Amenities:** {', '.join(structured['amenities'])}")
+        if structured.get("financing_plan"):
+            lines.append(f"- 💳 **Financing plan:** {structured.get('financing_plan')}")
         if structured.get("description"):
             lines.append(f"- 📝 {structured['description']}")
 
