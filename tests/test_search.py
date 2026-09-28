@@ -148,6 +148,47 @@ class SearchByCriteriaTest(unittest.TestCase):
         self.assertEqual(results[0]["name"], "Cheap")
         self.assertEqual(results[-1]["name"], "No Price")
 
+    def test_faceted_search_returns_pagination_and_catalog_facets(self):
+        devs = [
+            _dev("aak", "AAK", location="Tulum", property_type="Condos"),
+            _dev("corasol", "Corasol", location="Tulum", property_type="Villas"),
+            _dev("maya", "Maya", location="Playa del Carmen", property_type="Condos"),
+        ]
+        structured_map = {
+            "aak": {"unit_types": "1 & 2 Bedroom", "amenities": ["swimming pool", "gym"]},
+            "corasol": {"unit_types": "2 Bedroom", "amenities": ["pool"]},
+        }
+        out = self._run(
+            devs, structured_map=structured_map, page=1, page_size=1,
+            sort_by="name", facets=["location", "property_type", "bedrooms", "amenities"],
+        )
+
+        self.assertEqual(out["total"], 3)
+        self.assertEqual(out["page"], 1)
+        self.assertEqual(out["page_size"], 1)
+        self.assertEqual([r["name"] for r in out["results"]], ["AAK"])
+        self.assertEqual(out["facets"]["location"], {"Tulum": 2, "Playa del Carmen": 1})
+        self.assertEqual(out["facets"]["amenities"], {"pool": 2, "gym": 1})
+        self.assertEqual(out["facets"]["bedrooms"], {"2": 2, "1": 1})
+        self.assertEqual(out["unknown_data_count"], 1)
+
+    def test_search_by_criteria_keeps_list_contract_without_new_options(self):
+        results = self._run([_dev("aak", "AAK")])
+        self.assertIsInstance(results, list)
+
+    def test_faceted_search_can_filter_canonical_amenity(self):
+        devs = [_dev("aak", "AAK"), _dev("other", "Other")]
+        structured_map = {
+            "aak": {"amenities": ["infinity pool"]},
+            "other": {"amenities": ["gym"]},
+        }
+        out = self._run(
+            devs, structured_map=structured_map, page_size=10,
+            facet_filters={"amenities": ["pool"]},
+        )
+        self.assertEqual(out["total"], 1)
+        self.assertEqual(out["results"][0]["amenities"], ["pool"])
+
 
 class FormatNoDataMarkdownTest(unittest.TestCase):
     def test_returns_basic_info_not_digitized_and_callback(self):

@@ -28,16 +28,15 @@ for i, t in enumerate(targets):
     if not folder_id:
         empty.append((slug, t["name"], "no folder"))
         continue
-    try:
-        files = drive.list_folder_files(folder_id)
-        if files:
-            with_files.append((slug, t["name"], len(files)))
-            print(f"  [HIT] {t['name']:<30} ({slug}) — {len(files)} files", flush=True)
-        else:
-            empty.append((slug, t["name"], "0 files"))
-    except Exception as e:
-        errors.append((slug, t["name"], str(e)[:80]))
-        print(f"  [ERR] {t['name']:<30} ({slug}) — {str(e)[:60]}", flush=True)
+    snapshot = drive.list_folder_snapshot(folder_id)
+    if snapshot.status != "complete":
+        errors.append((slug, t["name"], snapshot.error or snapshot.status))
+        print(f"  [ERR] {t['name']:<30} ({slug}) — {snapshot.status}", flush=True)
+    elif snapshot.files:
+        with_files.append((slug, t["name"], len(snapshot.files)))
+        print(f"  [HIT] {t['name']:<30} ({slug}) — {len(snapshot.files)} files", flush=True)
+    else:
+        empty.append((slug, t["name"], "0 files"))
     time.sleep(0.3)  # rate-limit politeness
 
 print(f"\n=== SUMMARY ===")

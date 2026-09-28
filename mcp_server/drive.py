@@ -15,6 +15,7 @@ import io
 import logging
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import requests
@@ -38,6 +39,24 @@ EXPORTABLE_MIMES = {
 }
 
 _drive_service = None
+
+
+@dataclass
+class DriveSnapshot:
+    """Result of one recursive Drive folder listing.
+
+    Callers that reconcile stored state must require ``status == "complete"``.
+    Files collected by a partial listing are evidence only and cannot prove
+    that a previously known file was deleted.
+    """
+
+    status: str  # complete | partial | unreachable | failed
+    folder_id: str
+    folder_name: str | None
+    files: list[dict]
+    subfolders: list[dict]
+    error_code: str | None = None
+    error: str | None = None
 
 
 def get_drive_service():
@@ -84,6 +103,17 @@ def get_drive_service():
     raise RuntimeError("No usable Google Drive credentials found.")
 
 
+def check_access() -> tuple[bool, str | None]:
+    """Verify cycle-level Drive credentials without touching a project folder."""
+    try:
+        service = get_drive_service()
+        service.about().get(fields="user(permissionId)").execute()
+        return True, None
+    except Exception as e:
+        log.error(f"Drive access preflight failed: {e}")
+        return False, str(e)
+
+
 def extract_folder_id(drive_url: str) -> str | None:
     """Extract the folder ID from a Google Drive folder URL."""
     if not drive_url:
@@ -100,20 +130,40 @@ def extract_file_id(drive_url: str) -> str | None:
     return m.group(1) if m else None
 
 
-def list_folder_files(folder_id: str) -> list[dict]:
-    """Recursively list all relevant files under a Drive folder.
+def _error_code(exc: Exception) -> str | None:
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    return str(status) if status is not None else exc.__class__.__name__
 
-    Returns a flat list of file dicts with keys:
+
+def list_folder_snapshot(folder_id: str) -> DriveSnapshot:
+    """Recursively list a folder without hiding incomplete results.
+
+    File dicts include keys:
       id, name, mimeType, modifiedTime, md5Checksum, size, parents, path
-    where ``path`` is the human-readable folder path (e.g. "Brochures/2026").
+    plus ``parent_folder_id`` and ``folder_lineage``. A descendant failure
+    returns a partial snapshot with any files collected before the failure.
     """
-    service = get_drive_service()
+    try:
+        service = get_drive_service()
+    except Exception as e:
+        return DriveSnapshot(
+            status="failed",
+            folder_id=folder_id,
+            folder_name=None,
+            files=[],
+            subfolders=[],
+            error_code=_error_code(e),
+            error=str(e),
+        )
+
     found: list[dict] = []
-    folders_to_scan = [(folder_id, "")]
+    subfolders: list[dict] = []
+    folders_to_scan = [(folder_id, "", [folder_id])]
     seen_folders = set()
+    errors: list[tuple[str, Exception]] = []
 
     while folders_to_scan:
-        current_id, current_path = folders_to_scan.pop()
+        current_id, current_path, lineage = folders_to_scan.pop()
         if current_id in seen_folders:
             continue
         seen_folders.add(current_id)
@@ -132,7 +182,17 @@ def list_folder_files(folder_id: str) -> list[dict]:
                 for f in resp.get("files", []):
                     mime = f.get("mimeType", "")
                     if mime == FOLDER_MIME:
-                        folders_to_scan.append((f["id"], f"{current_path}/{f['name']}"))
+                        child_path = f"{current_path}/{f['name']}".strip("/")
+                        child = {
+                            "id": f["id"],
+                            "name": f.get("name"),
+                            "parent_folder_id": current_id,
+                            "path": child_path,
+                        }
+                        subfolders.append(child)
+                        folders_to_scan.append(
+                            (f["id"], child_path, [*lineage, f["id"]])
+                        )
                     elif mime in RELEVANT_MIMES or mime in EXPORTABLE_MIMES:
                         # Google Workspace files (Docs/Sheets/Slides) report a
                         # nominal size of 1024 bytes regardless of actual
@@ -145,6 +205,8 @@ def list_folder_files(folder_id: str) -> list[dict]:
                             if size > config.MAX_FILE_SIZE_BYTES:
                                 continue
                         f["path"] = f"{current_path}/{f['name']}".strip("/")
+                        f["parent_folder_id"] = current_id
+                        f["folder_lineage"] = list(lineage)
                         found.append(f)
                 page_token = resp.get("nextPageToken")
                 if page_token is None:
@@ -152,10 +214,37 @@ def list_folder_files(folder_id: str) -> list[dict]:
                 time.sleep(config.DRIVE_API_DELAY)
         except Exception as e:
             log.warning(f"Failed listing folder {current_id}: {e}")
+            errors.append((current_id, e))
             continue
         time.sleep(config.DRIVE_API_DELAY)
 
-    return found
+    if not errors:
+        status = "complete"
+    elif errors[0][0] != folder_id or found or subfolders:
+        status = "partial"
+    else:
+        code = _error_code(errors[0][1])
+        status = "unreachable" if code in {"403", "404"} else "failed"
+
+    first_error = errors[0][1] if errors else None
+    return DriveSnapshot(
+        status=status,
+        folder_id=folder_id,
+        folder_name=None,
+        files=found,
+        subfolders=subfolders,
+        error_code=_error_code(first_error) if first_error else None,
+        error=str(first_error) if first_error else None,
+    )
+
+
+def list_folder_files(folder_id: str) -> list[dict]:
+    """Compatibility wrapper returning files from a recursive snapshot.
+
+    New reconciliation code must call :func:`list_folder_snapshot` so it can
+    distinguish complete, partial, and failed listings.
+    """
+    return list_folder_snapshot(folder_id).files
 
 
 def download_file(file_meta: dict, local_path: Path) -> Path | None:
@@ -229,3 +318,30 @@ def get_folder_name(folder_id: str) -> str | None:
         return meta.get("name")
     except Exception:
         return None
+
+
+def list_direct_subfolders(folder_id: str) -> list[dict]:
+    """List ONLY the immediate subfolders of a Drive folder (cheap, single
+    page). Unlike list_folder_files (which recurses through every descendant
+    file and times out on huge city/aggregate roots), this lists just the
+    child folders — enough to map a shared parent to its per-development
+    subfolders.
+
+    Returns [{id, name}].
+    """
+    service = get_drive_service()
+    q = f"'{folder_id}' in parents and mimeType='{FOLDER_MIME}' and trashed=false"
+    folders = []
+    try:
+        resp = service.files().list(
+            q=q,
+            fields="files(id, name)",
+            pageSize=500,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+        for f in resp.get("files", []):
+            folders.append({"id": f.get("id"), "name": f.get("name")})
+    except Exception as e:
+        log.error(f"list_direct_subfolders failed for {folder_id}: {e}")
+    return folders

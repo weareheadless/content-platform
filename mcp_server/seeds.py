@@ -1,20 +1,10 @@
 # -*- coding: utf-8 -*-
-"""
-MCP Catalog — seed ingestion.
-
-Reads the BaseTotal snapshot (metadata skeleton) and the dev_data/*.json
-files (richer per-document links) from /REAIupdate as READ-ONLY inputs, and
-merges them into the catalog DB.
-
-Priority: dev_data metadata (more complete) > BaseTotal metadata.
-The crawl is the source of truth for documents; seeds only bootstrap.
-"""
+"""Read-only source observation and catalog bootstrap helpers."""
 import json
 import logging
-import re
 from pathlib import Path
 
-from . import config, db
+from . import config, db, source_service
 from .drive import extract_folder_id
 
 log = logging.getLogger(__name__)
@@ -79,9 +69,10 @@ def load_dev_data_seeds() -> dict:
 
 
 def seed_catalog() -> dict:
-    """Merge BaseTotal + dev_data into the catalog DB.
+    """Observe BaseTotal + dev_data and reconcile through protected policies.
 
-    Returns a summary dict {total, from_basetotal, from_dev_data, with_drive}.
+    The files remain read-only inputs. Existing canonical records are never
+    passed through the legacy metadata-overwriting upsert.
     """
     basetotal = load_basetotal_snapshot()
     dev_data = load_dev_data_seeds()
@@ -91,28 +82,45 @@ def seed_catalog() -> dict:
         merged[slug] = dev
     for slug, dev in dev_data.items():
         if slug in merged:
-            # dev_data overrides metadata where present.
+            # dev_data overrides metadata in the observation only.
             merged[slug].update({k: v for k, v in dev.items() if v})
             merged[slug]["source"] = "basetotal+dev_data"
         else:
             merged[slug] = dev
 
-    with_drive = 0
-    for slug, dev in merged.items():
-        if dev.get("drive_url") or dev.get("drive_folder_id"):
-            with_drive += 1
-        db.upsert_development(dev)
+    with_drive = sum(
+        bool(dev.get("drive_url") or dev.get("drive_folder_id"))
+        for dev in merged.values()
+    )
+    base_result = source_service.reconcile_sources(basetotal, source="basetotal")
+    data_result = source_service.reconcile_sources(dev_data, source="dev_data")
+    folder_diffs = sum(
+        1
+        for result in (*base_result["results"], *data_result["results"])
+        for case in result.get("differences", [])
+        if json.loads(case.get("evidence_json") or "{}").get("field") == "drive_folder_id"
+    )
+    if folder_diffs:
+        log.info("seed: recorded %d protected Drive-folder differences", folder_diffs)
 
     return {
         "total": len(merged),
         "from_basetotal": len(basetotal),
         "from_dev_data": len(dev_data),
         "with_drive": with_drive,
+        "candidates": base_result["candidates"] + data_result["candidates"],
+        "filled": base_result["filled"] + data_result["filled"],
+        "suppressed": base_result["suppressed"] + data_result["suppressed"],
+        "differences": base_result["differences"] + data_result["differences"],
     }
 
 
 def build_seed_index() -> dict:
-    """Build data/seed_index.json — a lightweight lookup for the crawler."""
+    """Build a raw-source lookup artifact for legacy crawler compatibility.
+
+    This file is not canonical state; verified mappings and lifecycle decisions
+    live in SQLite and must be read through the DB/service APIs.
+    """
     basetotal = load_basetotal_snapshot()
     dev_data = load_dev_data_seeds()
     index = {}

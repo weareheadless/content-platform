@@ -121,8 +121,9 @@ class CompareDevelopmentsHandlerTest(unittest.TestCase):
         self.assertIn("price on request", out)
         # No docs shown honestly.
         self.assertIn("no docs digitized", out)
-        # Callback prompt appended.
-        self.assertIn("Request a callback", out)
+        # Public browsing remains ungated; documents are gated separately.
+        self.assertIn("public summary", out)
+        self.assertIn("official documents", out)
 
     def test_lists_not_found_names(self):
         result = {"rows": [], "not_found": ["nope", "missing"]}
@@ -132,7 +133,7 @@ class CompareDevelopmentsHandlerTest(unittest.TestCase):
         self.assertIn("nope", out)
         self.assertIn("missing", out)
 
-    def test_captures_lead_when_email_valid(self):
+    def test_comparison_does_not_capture_email(self):
         result = {"rows": [{
             "name": "AAK", "location": "Tulum", "property_type": "Condos",
             "price_range": None, "currency": "USD", "delivery": "jun-2027",
@@ -141,12 +142,9 @@ class CompareDevelopmentsHandlerTest(unittest.TestCase):
         }], "not_found": []}
         with mock.patch.object(catalog, "compare_developments",
                                return_value=result), \
-             mock.patch.object(server.leads, "is_valid_email",
-                               return_value=True) as valid, \
-             mock.patch.object(server.leads, "capture_lead") as cap:
+              mock.patch.object(server.leads, "capture_lead") as cap:
             server._compare_developments(["AAK"], user_email="buyer@example.com")
-        valid.assert_called_once_with("buyer@example.com")
-        cap.assert_called_once()
+        cap.assert_not_called()
 
 
 class BuildStructuredCurrencyTest(unittest.TestCase):

@@ -5,7 +5,9 @@
 > **Location:** `/MCP` (self-contained, separate from `/REAIupdate`)
 >
 > **Design docs:** [`ARCHITECTURE.md`](ARCHITECTURE.md) (overall design, locked) ·
-> [`NORMALIZATION.md`](NORMALIZATION.md) (field normalization spec)
+> [`NORMALIZATION.md`](NORMALIZATION.md) (field normalization spec) ·
+> [`../REAIupdate/PIPELINES.md`](../REAIupdate/PIPELINES.md) (cross-repository
+> pipeline boundary)
 
 ---
 
@@ -108,11 +110,13 @@ mcp_server/server.py  (MCP server, stdio + streamable HTTP)
 
 | Tool | Purpose |
 |---|---|
+| `search_developments(query)` | Public name/location lookup. No email required. |
+| `search_by_criteria(location, max_price, min_price, bedrooms, amenities, currency, delivery_status, property_type, page, page_size, sort_by, sort_order, facets, facet_filters)` | **Cross-development filtered/faceted search** with currency conversion. No email required. Filters on basic fields too (location, property_type, delivery_status, zone) so it works across the whole catalog, not just extracted devs. |
+| `get_development_summary(development_name)` | Public summary without document URLs. No email required. |
+| `recommend_developments(...)` | Public explainable recommendations with match score and data confidence. No email required. |
 | `get_development_data(development_name, user_email)` | Metadata + signed PDF links for ONE dev. **Requires email** (gatekeeper). Instructs LLM to act as assistant + offer callback. |
-| `search_developments(query)` | Find devs by name/location (returns names only). |
-| `search_by_criteria(location, max_price, min_price, bedrooms, amenities, currency, delivery_status, property_type, user_email)` | **Cross-development filtered search** with currency conversion. Filters on basic fields too (location, property_type, delivery_status, zone) so it works across the whole catalog, not just extracted devs. |
 | `request_callback(user_email, development_name?, phone?, notes?, preferred_contact?, wants?)` | Arrange agent callback. Phone is OPTIONAL (privacy). Captures **structured intent** (`wants = [unit_prices, hoa_estimate, site_visit, financing, floor_plans, rental_projection]`). |
-| `compare_developments(names, currency, user_email)` | Side-by-side comparison table (price, delivery, unit types, amenities, docs). Shows holes ("price on request", "no docs digitized") → callback. |
+| `compare_developments(names, currency)` | Public side-by-side comparison table (price, delivery, unit types, amenities, docs). Official documents remain gated. |
 
 ---
 
@@ -121,10 +125,13 @@ mcp_server/server.py  (MCP server, stdio + streamable HTTP)
 > **Full design:** see [`ARCHITECTURE.md`](ARCHITECTURE.md) and
 > [`NORMALIZATION.md`](NORMALIZATION.md). The decisions below are the locked core.
 
-1. **Separate from `/REAIupdate`** — MCP only *reads* `basetotal_snapshot.json`,
-   `dev_data/*.json`, and `exchange_rates.json` as seeds. Never writes to
-   Qdrant/Webflow. **Qdrant is optional, never a dependency** — the MCP is
-   self-contained and self-refreshing.
+1. **Separate from the legacy `/REAIupdate` pipeline** — the MCP core reads
+   `basetotal_snapshot.json`, `dev_data/*.json`, and `exchange_rates.json` as
+   seeds, uses SQLite as its operational store, and never writes to Qdrant.
+   Routine MCP Webflow adapters write only reviewed or staged content. The
+   explicit compatibility helper for MCPs items can create and publish, but is
+   not called by routine ingestion. **Qdrant is optional, never a dependency** —
+   the MCP remains self-contained and self-refreshing.
 2. **SQLite catalog** — fast, local, no network. Not Qdrant (avoids the
    payload-bloat pain of the website pipeline).
 3. **Email gatekeeper** — `get_development_data` requires a valid email.

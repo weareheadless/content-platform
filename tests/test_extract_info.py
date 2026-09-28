@@ -17,7 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, extract_info  # noqa: E402
+from mcp_server import config, extract_info, extractor  # noqa: E402
 
 
 class AmenityAwareTextTest(unittest.TestCase):
@@ -83,6 +83,48 @@ class LooksLikeRealTextTest(unittest.TestCase):
         # financing_plan docs ('esquema de pago') must trigger extraction.
         self.assertIn("financing_plan", extract_info.EXTRACT_TYPES)
 
+    def test_technical_specs_are_extracted_for_document_features(self):
+        # Architectural plans can explicitly document shared amenities.
+        self.assertIn("technical_specs", extract_info.EXTRACT_TYPES)
+
+
+class SourceFactsTest(unittest.TestCase):
+    def test_extracts_developer_total_and_completed_projects(self):
+        text = (
+            "The 5th project of Namus, one of the market top performers, "
+            "features 33 units.\n"
+            "With a proven track record, Namus has completed projects:\n"
+            "Chukum-Nah\n9 units\n"
+            "Kinich-Nah\n9 units\n"
+            "Casa Kuro\n10 units\n"
+            "Hacienda Wabi\n16 units\n"
+            "ENSAMBLE\n33 units\n"
+            "With over 7 years of experience."
+        )
+
+        facts = extract_info.extract_document_facts(text, "ensamble")
+
+        self.assertEqual(facts["developer_name"], "Namus")
+        self.assertEqual(facts["total_units"], 33)
+        self.assertIn("33 units", facts["total_units_source"])
+        self.assertEqual(
+            facts["completed_projects"],
+            ["Chukum-Nah", "Kinich-Nah", "Casa Kuro", "Hacienda Wabi"],
+        )
+        self.assertEqual(facts["developer_experience_years"], 7)
+
+    def test_does_not_use_first_portfolio_unit_count_as_total(self):
+        text = "Chukum-Nah\n9 units\nENSAMBLE\n33 units\n"
+
+        facts = extract_info.extract_document_facts(text, "ensamble")
+
+        self.assertEqual(facts["total_units"], 33)
+
+    def test_prompt_does_not_hardcode_example_facts(self):
+        self.assertIn('"total_units": null', extract_info.EXTRACT_PROMPT)
+        self.assertIn('"developer_experience_years": null', extract_info.EXTRACT_PROMPT)
+        self.assertNotIn('"total_units": 33', extract_info.EXTRACT_PROMPT)
+
 
 class CallLlmJsonBudgetTest(unittest.TestCase):
     @staticmethod
@@ -134,6 +176,31 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
     def test_skips_when_no_key(self):
         with mock.patch.object(config, "TEXT_API_KEY", ""):
             self.assertIsNone(extract_info._call_llm_json("prompt"))
+
+
+class ProviderCooldownTest(unittest.TestCase):
+    def setUp(self):
+        extractor._PROVIDER_COOLDOWN_UNTIL.clear()
+
+    def tearDown(self):
+        extractor._PROVIDER_COOLDOWN_UNTIL.clear()
+
+    def test_payment_failure_suppresses_repeated_network_calls(self):
+        error = RuntimeError("payment required")
+        error.status_code = 402
+        with mock.patch("openai.OpenAI") as m_openai:
+            client = m_openai.return_value
+            client.chat.completions.create.side_effect = error
+            kwargs = {
+                "messages": [{"role": "user", "content": "prompt"}],
+                "model": "test-model",
+                "api_key": "test-key",
+                "base_url": "https://provider.invalid/v1",
+            }
+            self.assertEqual(extractor.chat_completion(**kwargs), (None, None))
+            self.assertEqual(extractor.chat_completion(**kwargs), (None, None))
+
+        client.chat.completions.create.assert_called_once()
 
 
 class VisionFullDocFallbackTest(unittest.TestCase):

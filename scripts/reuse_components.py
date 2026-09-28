@@ -1,0 +1,521 @@
+# -*- coding: utf-8 -*-
+"""
+Reuse the PROVEN heavy-pipeline components inside the lean MCP pipeline —
+without re-implementing them.
+
+These five components come straight from /REAIupdate (the original pipeline)
+and are wired to MCP-derived data:
+
+  1. Investment thesis + buyer summary     intelligence/generate_investment_brief.py
+  2. Closing cost simulator                seo/seo_listings_sync.create_closing_costs_html
+  3. 5-Year outlook investment calculator  (extracted from ListingGenerator)
+  4. Neighborhood / POI                    pipeline/geospatial_agent.discover_and_write_neighborhood_section
+  5. Related properties                    (Qdrant-free: same city+type via MCP catalog)
+
+Most reused components use the MCP provider configuration: Entrim's DeepSeek
+text route for writing and Entrim's Qwen route for vision. The investment brief
+uses Gemini only for its bounded Google Search pass; its final writing also
+uses the MCP text route.
+"""
+import json
+import logging
+import os
+import re
+import sys
+from pathlib import Path
+
+log = logging.getLogger("reuse_components")
+
+REAI_ROOT = os.getenv("REAI_ROOT", "/REAIupdate")
+if str(REAI_ROOT) not in sys.path:
+    sys.path.insert(0, str(REAI_ROOT))
+
+# ── Route reused text writers through the MCP provider configuration. ──────
+from dotenv import load_dotenv  # noqa: E402
+load_dotenv("/MCP/.env")
+load_dotenv("/REAIupdate/.env", override=True)
+
+import os as _os
+from mcp_server import config as mcp_config  # noqa: E402
+from mcp_server import developer as developer_identity  # noqa: E402
+from mcp_server import extractor as mcp_extractor  # noqa: E402
+
+
+def _mcp_text_completion(prompt: str, max_tokens: int = 1024,
+                         model: str = "", json_mode: bool = False,
+                         **_kwargs) -> str | None:
+    """Use Entrim's configured DeepSeek text route for reused writers."""
+    if not mcp_config.TEXT_API_KEY:
+        log.warning("MCP text API key is not configured")
+        return None
+    content, _finish = mcp_extractor.chat_completion(
+        messages=[{"role": "user", "content": prompt}],
+        model=mcp_config.TEXT_MODEL_ACTUAL,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"} if json_mode else None,
+        timeout=180,
+        api_key=mcp_config.TEXT_API_KEY,
+        base_url=mcp_config.TEXT_BASE_URL,
+        extra_body=(
+            {"thinking": {"type": "disabled"}}
+            if mcp_config.TEXT_DISABLE_THINKING else None
+        ),
+    )
+    return content.strip() if content else None
+
+import intelligence.generate_investment_brief as _gib  # noqa: E402
+_gib.GEMINI_SEARCH_MODEL = mcp_config.GEMINI_SEARCH_MODEL
+
+import pipeline.geospatial_agent as _ga  # noqa: E402
+_ga.call_llm_with_retry = _mcp_text_completion
+
+# ── Import the proven components ────────────────────────────────────────
+from seo import seo_listings_sync  # noqa: E402
+from pipeline.geospatial_agent import discover_and_write_neighborhood_section  # noqa: E402
+
+
+# ── 3. 5-Year Outlook calculator (extracted from ListingGenerator) ──────
+def _calculate_closing_costs_for_price(price_usd: float) -> float:
+    """Same as ListingGenerator._calculate_closing_costs_for_price."""
+    if price_usd <= 0:
+        return 0.0
+    return price_usd * 0.03 + price_usd * 0.015 + 1200.00 + 800.00
+
+
+def _calculate_annual_carrying_costs(price_usd: float, avg_monthly_hoa_usd: float) -> float:
+    """Same as ListingGenerator._calculate_annual_carrying_costs."""
+    if price_usd <= 0:
+        return 0.0
+    return price_usd * 0.0025 + avg_monthly_hoa_usd * 12 + 600.00
+
+
+def create_investment_calculator_html(typologies: list[dict], hoa_data: dict | None) -> str:
+    """5-Year Outlook Investment Calculator — extracted from ListingGenerator.
+
+    Args:
+        typologies: [{"name": str, "starting_price_usd": float}, ...]
+        hoa_data: optional {"estimated_hoa_low_usd": int, "estimated_hoa_high_usd": int}
+
+    Returns HTML (same visual/JS as the original heavy pipeline).
+    """
+    avg_monthly_hoa = 0
+    if hoa_data and isinstance(hoa_data, dict):
+        low = hoa_data.get("estimated_hoa_low_usd", 0)
+        high = hoa_data.get("estimated_hoa_high_usd", 0)
+        if low > 0 and high > 0:
+            avg_monthly_hoa = (low + high) / 2
+
+    calculated = []
+    for typ in typologies:
+        price = typ.get("starting_price_usd")
+        if not price or price <= 0:
+            continue
+        closing = _calculate_closing_costs_for_price(price)
+        carrying = _calculate_annual_carrying_costs(price, avg_monthly_hoa)
+        calculated.append({"name": typ["name"],
+                           "acquisition_cost": round(price + closing),
+                           "carrying_cost": round(carrying)})
+    if not calculated:
+        return ""
+
+    wrapper = "margin-top:2.5em; padding:25px; border-radius:8px; border:1px solid #e2e8f0; background-color:#ffffff;"
+    h3 = "font-size:1.6em; font-weight:600; margin-top:0; margin-bottom:1em; color:#1a202c;"
+    row = "display:flex; flex-wrap:wrap; gap:16px; align-items:flex-end;"
+    label = "display:block; font-weight:600; color:#4a5568; margin-bottom:8px;"
+    inp = "width:100%; padding:10px; border:1px solid #cbd5e0; border-radius:4px; font-size:1em; box-sizing:border-box;"
+    wide = "flex:1; min-width:240px;"
+    narrow = "flex:0 1 120px;"
+    grid = "margin-top:1.5em; display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:15px; text-align:center;"
+    box = "padding:15px; background-color:#f8f9fa; border-radius:6px; border-left:5px solid #cbd5e0;"
+
+    def _opt(i, t):
+        return (f'<option value="{i}" data-acquisition-cost="{t["acquisition_cost"]}" '
+                f'data-carrying-cost="{t["carrying_cost"]}">{t["name"]}</option>')
+
+    options = "".join(_opt(i, t) for i, t in enumerate(calculated))
+    first = calculated[0]
+
+    return f"""
+<div style="{wrapper}" id="investment-calculator-container">
+<h3 style="{h3}">5-Year Outlook Investment Calculator</h3>
+<div style="{row}">
+  <div style="{wide}">
+    <label style="{label}">Typology</label>
+    <select id="calc-typology" style="{inp}">{options}</select>
+  </div>
+  <div style="{narrow}">
+    <label style="{label}">Nightly Rate ($)</label>
+    <input id="calc-rate" type="number" value="250" min="0" style="{inp}">
+  </div>
+  <div style="{narrow}">
+    <label style="{label}">Occupancy %</label>
+    <input id="calc-occ" type="number" value="65" min="0" max="100" style="{inp}">
+  </div>
+  <div style="{narrow}">
+    <label style="{label}">Mgmt Fee %</label>
+    <input id="calc-mgmt" type="number" value="25" min="0" max="100" style="{inp}">
+  </div>
+</div>
+<div style="{grid}" id="calc-results">
+  <div style="{box}"><div style="font-size:0.9em;color:#718096;">Acquisition Cost</div>
+    <div style="font-size:1.3em;font-weight:700;" id="calc-acq">${first['acquisition_cost']:,}</div></div>
+  <div style="{box}"><div style="font-size:0.9em;color:#718096;">Annual Carrying</div>
+    <div style="font-size:1.3em;font-weight:700;" id="calc-carry">${first['carrying_cost']:,}</div></div>
+  <div style="{box}"><div style="font-size:0.9em;color:#718096;">Gross Annual Income</div>
+    <div style="font-size:1.3em;font-weight:700;" id="calc-gross">—</div></div>
+  <div style="{box}"><div style="font-size:0.9em;color:#718096;">Net Operating Income</div>
+    <div style="font-size:1.3em;font-weight:700;" id="calc-noi">—</div></div>
+  <div style="{box}"><div style="font-size:0.9em;color:#718096;">Cap Rate</div>
+    <div style="font-size:1.3em;font-weight:700;" id="calc-cap">—</div></div>
+  <div style="{box}"><div style="font-size:0.9em;color:#718096;">5-Year Projection</div>
+    <div style="font-size:1.3em;font-weight:700;" id="calc-proj">—</div></div>
+</div>
+<p style="font-size:0.9em;color:#718096;font-style:italic;margin-top:1em;">
+Estimates for planning only; final figures depend on the developer and market.</p>
+</div>
+<script>
+(function(){{
+  const sel=document.getElementById('calc-typology');
+  function fmt(n){{ return '$'+Math.round(n).toLocaleString(); }}
+  function upd(){{
+    const opt=sel.options[sel.selectedIndex];
+    const acq=+opt.dataset.acquisitionCost, carry=+opt.dataset.carryingCost;
+    const rate=+document.getElementById('calc-rate').value||0;
+    const occ=(+document.getElementById('calc-occ').value||0)/100;
+    const mgmt=(+document.getElementById('calc-mgmt').value||0)/100;
+    document.getElementById('calc-acq').textContent=fmt(acq);
+    document.getElementById('calc-carry').textContent=fmt(carry);
+    const gross=rate*365*occ;
+    const noi=gross*(1-mgmt);
+    const cap=acq>0?(noi-carry)/acq*100:0;
+    document.getElementById('calc-gross').textContent=fmt(gross);
+    document.getElementById('calc-noi').textContent=fmt(noi);
+    document.getElementById('calc-cap').textContent=cap.toFixed(1)+'%';
+    document.getElementById('calc-proj').textContent=fmt(noi*5);
+  }}
+  ['calc-rate','calc-occ','calc-mgmt'].forEach(id=>document.getElementById(id).addEventListener('input',upd));
+  sel.addEventListener('change',upd); upd();
+}})();
+</script>
+"""
+
+
+# ── 2. Closing costs (module-level function reuse) ──────────────────────
+# ── Shared: MCP price/sqm → representative typology units ───────────────
+# MCP stores price-per-m2 per bedroom type. The heavy-pipeline valuation
+# components expect per-unit prices + sizes, so we synthesize one pricing
+# reference per type. These are not availability records and must never be
+# counted or described as available units.
+_TYPICAL_M2 = {"studio": 40, "price_1_bed": 65, "price_2_bed": 90,
+               "price_3_bed": 120, "price_4_bed": 150, "penthouse": 180,
+               "villa": 200, "general": 80}
+_BEDS = {"studio": 0, "price_1_bed": 1, "price_2_bed": 2, "price_3_bed": 3,
+         "price_4_bed": 4, "penthouse": 3, "villa": 3, "general": 2}
+_PSQM_ORDER = ("general", "villa", "penthouse", "price_4_bed",
+               "price_3_bed", "price_2_bed", "price_1_bed", "studio")
+
+_PSQM_LABELS = {"studio": "Studio", "price_1_bed": "1 Bed", "price_2_bed": "2 Beds",
+                "price_3_bed": "3 Beds", "price_4_bed": "4 Beds",
+                "penthouse": "Penthouse", "villa": "Villa", "general": "General"}
+
+
+def _psqm_label(col: str) -> str:
+    return _PSQM_LABELS.get(col, col)
+
+
+def _pps_to_unit(r: dict, col: str) -> dict | None:
+    """Convert one price/sqm column value into a representative unit (USD)."""
+    from mcp_server import currency as _cur
+    curcode = (r.get("currency") or "MXN").upper()
+    pps_usd = _cur.convert(r[col], curcode, "USD")
+    if not pps_usd:
+        return None
+    size = _TYPICAL_M2[col]
+    return {"pricing_options": [{"price": pps_usd * size}],
+            "currency": "USD", "total_m2": size,
+            "bedrooms": _BEDS[col], "model": _psqm_label(col),
+            "_representative_typology": True,
+            "_pricing_source": "price_per_sqm"}
+
+
+def build_typology_units(psqm_rows: list[dict]) -> list[dict]:
+    """All representative units across every price/sqm column with a value."""
+    from mcp_server import price_sqm
+
+    units = []
+    merged = price_sqm.merge_rows(psqm_rows)
+    for r in ([merged] if merged else []):
+        for col in _PSQM_ORDER:
+            if r.get(col):
+                u = _pps_to_unit(r, col)
+                if u:
+                    units.append(u)
+    return units
+
+
+def verified_amenities(docs: list[dict], amenities: list[str]) -> list[str]:
+    """Pipeline-side hallucination guard: keep only amenities supported by the
+    development's OWN document text (not portfolio/other-property mentions).
+
+    Only development-specific docs count as evidence (brochure, price_list,
+    availability_map, financing_plan). Developer-portfolio profiles describe
+    OTHER projects (e.g. "views of the golf course" in a Zibatá blurb) and are
+    excluded — otherwise their mentions leak in as the dev's amenities.
+
+    Mirrors the MCP extractor's verify_amenities, applied here at render time so
+    stale/un-verified extraction data never poisons the website narratives
+    (brief, HOA, intro).
+    """
+    from mcp_server import extract_info as _ei
+    from pathlib import Path as _P
+    _DEV_DOC_TYPES = {"brochure", "price_list", "availability_map", "financing_plan"}
+    text = ""
+    for d in docs or []:
+        if d.get("doc_type") not in _DEV_DOC_TYPES:
+            continue
+        tp = d.get("text_path")
+        if tp:
+            p = _P(tp)
+            if p.exists():
+                text += "\n" + p.read_text(errors="ignore")
+    if not text:
+        return amenities or []
+    return _ei.verify_amenities(amenities or [], text)
+
+
+def build_typology_prices(psqm_rows: list[dict]) -> list[float]:
+    """Full unit prices (USD) per typology, for closing costs / calculator."""
+    return [u["pricing_options"][0]["price"] for u in build_typology_units(psqm_rows)]
+
+
+# ── 2. Closing costs (module-level function reuse) ──────────────────────
+def closing_costs_html(units: list[dict], exchange_rate: float, city: str) -> str:
+    """Call the original create_closing_costs_html with MCP-derived units.
+
+    Units are full representative typologies (bedrooms + sizes + USD prices).
+    """
+    if not units:
+        return ""
+    # Original expects MXN prices with an exchange rate; pass USD with rate 1.
+    return seo_listings_sync.create_closing_costs_html(units, exchange_rate, city)
+
+
+# ── HOA fee estimation (original prompt + formatter) ────────────────────
+def hoa_estimation_html(dev_name: str, city: str, property_type: str,
+                        price_usd_range_display: str, amenities: list[str],
+                        total_units: int | None) -> str:
+    """Run the ORIGINAL HOA estimation: prompt_estimate_hoa_fees →
+    create_hoa_estimation_html. Returns "" if the LLM output is unusable."""
+    from lib import prompts as _prompts
+    try:
+        prompt = _prompts.prompt_estimate_hoa_fees.format(
+            development_name=dev_name,
+            city_name=city,
+            property_type=property_type,
+            price_usd_range_display=price_usd_range_display or "N/A",
+            # Do not infer total inventory from the number of amenities.
+            total_units=total_units or 40,
+            property_amenities_json=json.dumps(amenities or []),
+        )
+    except Exception as e:
+        log.warning(f"HOA prompt build failed: {e}")
+        return ""
+    raw = _mcp_text_completion(prompt, max_tokens=512, json_mode=True)
+    if not raw:
+        return ""
+    try:
+        hoa_data = json.loads(raw)
+    except Exception:
+        m = re.search(r"(\{[\s\S]*\})", raw)
+        if not m:
+            return ""
+        try:
+            hoa_data = json.loads(m.group(1))
+        except Exception:
+            return ""
+    return seo_listings_sync.create_hoa_estimation_html(hoa_data)
+
+
+# ── 1. Investment analysis — ORIGINAL investment-brief script ───────────
+def investment_analysis(dev_name: str, city: str, property_type: str,
+                        price_usd_range_display: str, price_usd_min: float | None,
+                        unit_types: str, amenities: list[str], description: str,
+                        developer_name: str | None, delivery: str | None,
+                        location_features: list[str] | None = None,
+                        price_usd_max: float | None = None,
+                         psqm_rows: list[dict] | None = None,
+                         zone: str | None = None,
+                         developer_profile_path: str | None = None,
+                         developer_profile_paths: list[str] | None = None,
+                         total_units: int | None = None,
+                         total_units_source: str | None = None,
+                         completed_projects: list[str] | None = None,
+                         developer_experience_years: int | None = None) -> dict:
+    """Run the investment-brief generator with MCP provider routing.
+
+    This calls `intelligence/generate_investment_brief.generate_investment_brief`
+    with MCP-derived data. Gemini is limited to the compact Search pass; text
+    extraction and final writing use the configured Entrim DeepSeek route.
+    """
+    gib = _gib
+    gib.GEMINI_SEARCH_MODEL = mcp_config.GEMINI_SEARCH_MODEL
+
+    # price/sqm bedroom types for valuation. MCP gives price-per-m2 directly,
+    # so the helper creates pricing references with typical sizes. They are not
+    # unit-level availability data.
+    unit_prices = build_typology_units(psqm_rows)
+    if price_usd_min and not unit_prices:
+        unit_prices = [{"pricing_options": [{"price": price_usd_min}],
+                        "currency": "USD", "total_m2": 80, "bedrooms": 2,
+                        "_representative_typology": True,
+                        "_pricing_source": "price_range"}]
+
+    profile_sources = []
+    for source in (developer_profile_paths or []) + ([developer_profile_path]
+                                                       if developer_profile_path else []):
+        if source and source not in profile_sources:
+            profile_sources.append(source)
+
+    payload = {
+        "development_name": dev_name,
+        "city": city,
+        "listing_type": "DEVELOPMENT",
+        "delivery_status_text": delivery or "",
+        "delivery_date": delivery or "",
+        "sold_percentage": None,
+        "price_usd_min": price_usd_min,
+         "price_usd_range_display": price_usd_range_display or "Price on Request",
+         "unit_prices": unit_prices,
+         "total_units": total_units,
+         "total_units_source": total_units_source,
+         "completed_projects": completed_projects or [],
+         "developer_experience_years": developer_experience_years,
+         "project_description": description or "",
+         "location_features": location_features or ([zone] if zone else [city]),
+        "developer_name": developer_name,
+         "developer_profile_url": profile_sources[0] if profile_sources else None,
+         "developer_profile_urls": profile_sources,
+        "visual_intelligence_summary": {},
+        "inventory_analysis_summary": description or "",
+    }
+
+    try:
+        result = gib.generate_investment_brief(payload)
+    except Exception as e:
+        log.warning(f"investment brief failed: {e}")
+        result = None
+
+    verified_developer_name = developer_identity.explicit_developer_name(
+        {"developer": result.get("developer_name") if result else None,
+         "developer_details": result.get("developer_details") if result else None}
+    ) or developer_identity.explicit_developer_name(
+        {"developer": developer_name}
+    )
+
+    if not result:
+        return {"investment_thesis_html": "", "investment_summary_html": "",
+                "rating": None, "rating_score": None,
+                "developer_name": None, "verified_developer_name": verified_developer_name,
+                "delivery_date": None}
+
+    return {
+        "investment_thesis_html": result.get("html") or "",
+        "investment_summary_html": result.get("summary_html") or "",
+        "rating": result.get("rating"),
+        "rating_score": result.get("rating_score"),
+        "developer_name": result.get("developer_name"),
+        "verified_developer_name": verified_developer_name,
+        "delivery_date": result.get("delivery_date"),
+    }
+
+
+# ── 4. Neighborhood / POI (reused as-is) ────────────────────────────────
+def neighborhood_html(development_name: str, coords: tuple[float, float],
+                      city: str, property_type: str, headline: str = "The Location",
+                      api_cache: dict | None = None) -> str:
+    """Run the original neighborhood builder with the MCP text provider."""
+    if not coords:
+        return "<p>Neighborhood information is currently being updated.</p>"
+    strategic = json.dumps({"development": development_name,
+                            "city": city, "property_type": property_type})
+    style = ("Write a concise, factual neighborhood narrative for the Riviera Maya: "
+             "2-3 short paragraphs with a short POI list.")
+    try:
+        return discover_and_write_neighborhood_section(
+            strategic_positioning_statement=strategic,
+            development_name=development_name,
+            property_coords=coords,
+            dynamic_writing_style=style,
+            headline=headline,
+            api_cache=api_cache or {},
+        )
+    except Exception as e:
+        log.warning(f"neighborhood gen failed: {e}")
+        return "<p>Neighborhood information is currently being updated.</p>"
+
+
+# ── 5. Related properties (Qdrant-free via MCP catalog) ─────────────────
+def related_property_ids(dev_slug: str, city: str | None, property_type: str | None,
+                         mcp_devs: list[dict], existing_live: list[dict],
+                         session=None) -> list[str]:
+    """Find up to 5 related live listings: same city (token match on slug/name),
+    ranked by shared property-type and name-overlap. Verifies each against
+    Webflow. No Qdrant involved."""
+    from webflow import webflow_sync as ws
+
+    def _tokens(s: str | None) -> set[str]:
+        return {t for t in re.split(r"[^a-z0-9]+", (s or "").lower()) if t}
+
+    city_tokens = _tokens(city) if city else set()
+    ptype_tokens = _tokens(property_type) if property_type else set()
+
+    def _norm(s: str | None) -> str:
+        return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+    scored = []
+    for it in existing_live:
+        if it.get("isArchived") or it.get("isDraft"):
+            continue
+        fd = it.get("fieldData", {})
+        name = fd.get("name") or ""
+        slug = fd.get("slug") or ""
+        if not name or _norm(name) == _norm(dev_slug) or slug == f"{dev_slug}-" and False:
+            continue
+        # Same city: any city token in the listing's name or slug.
+        hay = _tokens(name) | _tokens(slug)
+        city_hits = len(city_tokens & hay)
+        if city_hits == 0:
+            continue
+        score = city_hits * 2
+        # Property-type overlap on name tokens (e.g. "Condo" appears in name).
+        ptype_hits = len(ptype_tokens & hay)
+        score += ptype_hits
+        # Shared non-city name tokens (brand similarity).
+        dev_toks = _tokens(dev_slug)
+        shared = len(dev_toks & hay) if dev_toks else 0
+        score += shared
+        scored.append((score, it))
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    out = []
+    for score, it in scored[:10]:
+        if len(out) >= 5:
+            break
+        try:
+            if session is None:
+                import requests
+                h = {"Authorization": f"Bearer {os.getenv('WEBFLOW_API_KEY')}",
+                     "api-version": "2.0.0", "accept": "application/json"}
+                r = requests.get(f"https://api.webflow.com/v2/collections/"
+                                 f"{os.getenv('WEBFLOW_COLLECTION_ID')}/items/{it['id']}",
+                                 headers=h, timeout=20)
+                if r.status_code == 200 and not r.json().get("isArchived") \
+                        and not r.json().get("isDraft"):
+                    out.append(it["id"])
+            else:
+                if ws.verify_webflow_item_id(session, os.getenv("WEBFLOW_COLLECTION_ID"),
+                                             it["id"]):
+                    out.append(it["id"])
+        except Exception:
+            continue
+    return out

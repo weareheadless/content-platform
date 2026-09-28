@@ -12,9 +12,10 @@ import logging
 import re
 from pathlib import Path
 
-from . import config, db, links
+from . import classifier, config, db, developer, links
 from . import extract_info
 from . import normalize
+from . import price_sqm
 
 log = logging.getLogger(__name__)
 
@@ -48,14 +49,16 @@ def resolve_development(query: str) -> dict | None:
         return None
 
     # Exact name / slug.
-    dev = db.get_development_by_name(q)
+    dev = db.get_development_by_name(q, include_inactive=False)
     if dev:
         return dev
 
     # Substring match (fuzzy).
     conn = db.get_conn()
     rows = conn.execute(
-        "SELECT * FROM developments WHERE lower(name) LIKE ? OR slug LIKE ? LIMIT 5",
+        """SELECT * FROM developments
+           WHERE lifecycle_state = 'active'
+             AND (lower(name) LIKE ? OR slug LIKE ?) LIMIT 5""",
         (f"%{q.lower()}%", f"%{db.slugify(q)}%"),
     ).fetchall()
     if rows:
@@ -78,7 +81,11 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
                        amenities: list[str] | None = None,
                        currency: str = "USD",
                        delivery_status: str | None = None,
-                       property_type: str | None = None) -> list[dict]:
+                       property_type: str | None = None,
+                       *, page: int | None = None, page_size: int | None = None,
+                       sort_by: str | None = None, sort_order: str | None = None,
+                       facets: bool | list[str] | None = None,
+                       facet_filters: dict | None = None) -> list[dict] | dict:
     """Search developments by criteria across the WHOLE catalog.
 
     Basic-field filters (location, property_type, delivery_status) are always
@@ -94,14 +101,120 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
 
     Returns a list of matching developments with their key info, including
     `delivery_status`, `property_type`, and `has_docs` (whether the dev has
-    any documents digitized).
+    any documents digitized). When any of the keyword-only search controls are
+    supplied, returns the structured response from `search_catalog` instead.
+    The default list return keeps existing MCP and Python callers compatible.
     """
+    structured_requested = any(value is not None for value in (
+        page, page_size, sort_by, sort_order, facets, facet_filters,
+    ))
+    if structured_requested:
+        return search_catalog(
+            location=location, max_price=max_price, min_price=min_price,
+            bedrooms=bedrooms, amenities=amenities, currency=currency,
+            delivery_status=delivery_status, property_type=property_type,
+            page=page or 1, page_size=page_size or 20,
+            sort_by=sort_by or "price", sort_order=sort_order or "asc",
+            facets=True if facets is None else facets,
+            facet_filters=facet_filters,
+        )
+
+    results, _ = _collect_search_results(
+        location=location, max_price=max_price, min_price=min_price,
+        bedrooms=bedrooms, amenities=amenities, currency=currency,
+        delivery_status=delivery_status, property_type=property_type,
+    )
+    # Keep the historical list ordering: raw minimum price, with no price last.
+    results.sort(key=lambda r: _parse_price_range(r.get("price_range"))[0] or float("inf"))
+    return results
+
+
+_DEFAULT_FACETS = (
+    "location", "zone", "property_type", "delivery_status", "currency",
+    "bedrooms", "amenities",
+)
+
+
+def search_catalog(location: str | None = None, max_price: float | None = None,
+                   min_price: float | None = None, bedrooms: int | None = None,
+                   amenities: list[str] | None = None,
+                   currency: str = "USD",
+                   delivery_status: str | None = None,
+                   property_type: str | None = None,
+                   *, page: int = 1, page_size: int = 20,
+                   sort_by: str = "price", sort_order: str = "asc",
+                   facets: bool | list[str] = True,
+                   facet_filters: dict | None = None) -> dict:
+    """Search the catalog and return a faceted, paginated response.
+
+    `total` and facet counts describe all matching developments before
+    pagination. Facets are mappings of known value to count; missing values are
+    omitted rather than presented as real values. Amenity values use the
+    canonical vocabulary from :mod:`normalize` when the extracted value is
+    recognized. `unknown_data_count` counts matching developments with no
+    useful structured fields, so it does not claim that partially missing
+    fields are known.
+
+    `facet_filters` accepts exact, case-insensitive values for basic facets and
+    ORs values within one facet while ANDing separate facets. The existing
+    `amenities` argument remains an AND filter for compatibility.
+    """
+    if isinstance(facets, dict):
+        # Be forgiving for handlers that use `facets` for selected facet values.
+        facet_filters = facets
+        facets = True
+
+    if (sort_order or "asc").lower() not in ("asc", "desc"):
+        raise ValueError("sort_order must be 'asc' or 'desc'")
+    if (sort_by or "price").lower() not in {
+        "price", "price_range", "name", "location", "zone", "property_type",
+        "delivery_status", "bedrooms",
+    }:
+        raise ValueError(f"unsupported sort_by: {sort_by}")
+
+    results, unknown_data_count = _collect_search_results(
+        location=location, max_price=max_price, min_price=min_price,
+        bedrooms=bedrooms, amenities=amenities, currency=currency,
+        delivery_status=delivery_status, property_type=property_type,
+        facet_filters=facet_filters,
+    )
+    results = [_canonicalize_search_result(result) for result in results]
+    _sort_results(results, sort_by, sort_order, currency)
+
+    facet_fields = _DEFAULT_FACETS if facets is True else (facets or [])
+    facet_data = _build_facets(results, facet_fields)
+
+    page = max(1, int(page))
+    page_size = max(1, int(page_size))
+    start = (page - 1) * page_size
+    return {
+        "total": len(results),
+        "page": page,
+        "page_size": page_size,
+        "results": results[start:start + page_size],
+        "facets": facet_data,
+        "unknown_data_count": unknown_data_count,
+    }
+
+
+def _collect_search_results(location: str | None = None,
+                            max_price: float | None = None,
+                            min_price: float | None = None,
+                            bedrooms: int | None = None,
+                            amenities: list[str] | None = None,
+                            currency: str = "USD",
+                            delivery_status: str | None = None,
+                            property_type: str | None = None,
+                            facet_filters: dict | None = None) -> tuple[list[dict], int]:
+    """Apply filters to the whole catalog and return rows plus unknown count."""
     from . import currency as cur
 
-    # Load all developments.
     conn = db.get_conn()
-    devs = conn.execute("SELECT * FROM developments").fetchall()
+    devs = conn.execute(
+        "SELECT * FROM developments WHERE lifecycle_state = 'active'"
+    ).fetchall()
     results = []
+    unknown_data_count = 0
 
     for dev_row in devs:
         dev = dict(dev_row)
@@ -109,67 +222,48 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
         docs = db.get_documents(slug)
         structured = _build_structured(slug, docs)
 
-        # ── Basic-field filters (always applied) ──
-        if location:
-            loc = (dev.get("location") or "").lower()
-            if location.lower() not in loc:
-                continue
+        searchable_location = " ".join(
+            str(dev.get(field) or "") for field in ("location", "zone")
+        ).lower()
+        if location and location.lower() not in searchable_location:
+            continue
+        if property_type and property_type.lower() not in (dev.get("property_type") or "").lower():
+            continue
+        if delivery_status and delivery_status.lower() != (dev.get("delivery_status") or "").lower():
+            continue
 
-        if property_type:
-            pt = (dev.get("property_type") or "").lower()
-            if property_type.lower() not in pt:
-                continue
-
-        if delivery_status:
-            ds = (dev.get("delivery_status") or "").lower()
-            if delivery_status.lower() != ds:
-                continue
-
-        # ── Structured filters (only when the dev has structured data) ──
-        # Bedrooms filter (parse from unit_types like "1 Bedroom", "Studio, 1 & 2 Bed").
         if bedrooms is not None:
-            if not structured:
-                continue  # no structured data — can't match a bedroom filter
-            ut = (structured.get("unit_types") or "").lower()
-            if not _matches_bedrooms(ut, bedrooms):
+            if not structured or not _matches_bedrooms(
+                    (structured.get("unit_types") or "").lower(), bedrooms):
                 continue
 
-        # Amenities filter.
         if amenities:
             if not structured:
-                continue  # no structured data — can't match an amenity filter
-            dev_amenities = [a.lower() for a in (structured.get("amenities") or [])]
-            if not all(any(need.lower() in a for a in dev_amenities) for need in amenities):
+                continue
+            dev_amenities = [str(a).lower() for a in (structured.get("amenities") or [])]
+            if not all(any(str(need).lower() in a for a in dev_amenities)
+                       for need in amenities):
                 continue
 
-        # Price filter (convert to target currency).
         if max_price is not None or min_price is not None:
             if not structured:
-                continue  # no price data — can't filter reliably
-            price_range = structured.get("price_range")
-            parsed = normalize.parse_price_range(price_range)
+                continue
+            parsed = normalize.parse_price_range(structured.get("price_range"))
             pmin, pmax = parsed["min"], parsed["max"]
             if pmin is None:
-                continue  # no price data — can't filter reliably
-            # Currency: the LLM is authoritative (it reads document context —
-            # unit types, whether MXN appears for other reasons). Fall back to
-            # the price string only when the LLM didn't provide a currency.
+                continue
             llm_cur = (structured.get("currency") or "").upper()
-            if llm_cur in ("USD", "MXN", "CAD", "EUR"):
-                src_cur = llm_cur
-            else:
-                src_cur = parsed["currency"]
-            # Convert min/max to target currency.
+            src_cur = llm_cur if llm_cur in ("USD", "MXN", "CAD", "EUR") else parsed["currency"]
             pmin_c = cur.convert(pmin, src_cur, currency)
             pmax_c = cur.convert(pmax, src_cur, currency)
             if pmin_c is None:
                 continue
             if max_price is not None and pmin_c > max_price:
                 continue
-            if min_price is not None and pmax_c < min_price:
+            if min_price is not None and (pmax_c is None or pmax_c < min_price):
                 continue
 
-        results.append({
+        result = {
             "slug": slug,
             "name": dev.get("name"),
             "location": dev.get("location"),
@@ -183,11 +277,112 @@ def search_by_criteria(location: str | None = None, max_price: float | None = No
             "amenities": structured.get("amenities"),
             "confidence": structured.get("confidence"),
             "has_docs": bool(docs),
-        })
+            "_unknown_data": not _has_known_structured_data(structured),
+        }
+        if facet_filters and not _matches_facet_filters(result, facet_filters):
+            continue
+        results.append(result)
 
-    # Sort by price (min) ascending; devs without a price sort last.
-    results.sort(key=lambda r: _parse_price_range(r.get("price_range"))[0] or float("inf"))
-    return results
+    # Unknown data is useful context for the caller, but only for the final
+    # relevant catalog, not for rows excluded by a filter or facet selection.
+    unknown_data_count = sum(1 for result in results if result.pop("_unknown_data"))
+    return results, unknown_data_count
+
+
+def _has_known_structured_data(structured: dict) -> bool:
+    """Return whether extraction contains a useful field, not just metadata."""
+    fields = ("price_range", "unit_types", "amenities", "region", "description",
+              "financing_plan")
+    return any(structured.get(field) not in (None, "", []) for field in fields)
+
+
+def _canonicalize_search_result(result: dict) -> dict:
+    result = dict(result)
+    if result.get("amenities") is not None:
+        raw = result["amenities"]
+        if isinstance(raw, str):
+            raw = [raw]
+        result["amenities"] = normalize.normalize_amenities(raw)
+    return result
+
+
+def _facet_values(result: dict, field: str) -> list[str]:
+    if field == "amenities":
+        return result.get("amenities") or []
+    if field == "bedrooms":
+        return [str(value) for value in _bedroom_values(result.get("unit_types"))]
+    value = result.get(field)
+    if value is None or value == "":
+        return []
+    return [str(value)]
+
+
+def _build_facets(results: list[dict], fields) -> dict:
+    facets = {}
+    for field in fields:
+        counts = {}
+        for result in results:
+            for value in _facet_values(result, field):
+                counts[value] = counts.get(value, 0) + 1
+        facets[field] = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0].lower())))
+    return facets
+
+
+def _matches_facet_filters(result: dict, facet_filters: dict) -> bool:
+    for field, selected in facet_filters.items():
+        selected_values = selected if isinstance(selected, (list, tuple, set)) else [selected]
+        if field == "amenities":
+            canonical = normalize.normalize_amenities(selected_values)
+            selected_values = canonical or selected_values
+        selected_values = {str(value).lower() for value in selected_values}
+        values = {value.lower() for value in _facet_values(
+            _canonicalize_search_result(result), field
+        )}
+        if not values.intersection(selected_values):
+            return False
+    return True
+
+
+def _bedroom_values(unit_types: str | None) -> list[int]:
+    if not unit_types:
+        return []
+    text = str(unit_types).lower()
+    values = [int(value) for value in re.findall(
+        r"\b(\d+)\b(?=[^a-z]*(?:bed|bedroom|bedrooms|recamara|recamaras)\b)",
+        text,
+    )]
+    if values:
+        return sorted(set(values))
+    return []
+
+
+def _sort_results(results: list[dict], sort_by: str, sort_order: str,
+                  currency: str) -> None:
+    """Sort in place while keeping rows with unknown sort data at the end."""
+    from . import currency as cur
+
+    field = (sort_by or "price").lower()
+    descending = (sort_order or "asc").lower() == "desc"
+    known = []
+    unknown = []
+    for result in results:
+        value = None
+        if field in ("price", "price_range"):
+            parsed = normalize.parse_price_range(result.get("price_range"))
+            source = (result.get("currency") or "").upper()
+            if source not in ("USD", "MXN", "CAD", "EUR"):
+                source = parsed["currency"] or "USD"
+            value = cur.convert(parsed["min"], source, currency) if parsed["min"] is not None else None
+        elif field == "bedrooms":
+            values = _bedroom_values(result.get("unit_types"))
+            value = min(values) if values else None
+        else:
+            value = result.get(field)
+            if isinstance(value, str):
+                value = value.lower()
+        (unknown if value is None else known).append((value, result))
+    known.sort(key=lambda item: item[0], reverse=descending)
+    results[:] = [result for _, result in known] + [result for _, result in unknown]
 
 
 def compare_developments(names: list[str], currency: str = "USD") -> dict:
@@ -325,10 +520,88 @@ def _construction_timestamp(doc: dict) -> str:
     return doc.get("extracted_at") or doc.get("created_at") or ""
 
 
-def build_payload(dev: dict, lead_id: int | None = None) -> dict:
-    """Assemble the full payload for a development."""
+def is_marketing_image(doc: dict) -> bool:
+    """Return whether an image is eligible for a public marketing gallery."""
+    return (doc.get("is_real_estate", 1) != 0
+            and doc.get("fresh_tag") != "construction")
+
+
+def effective_document_type(slug: str, doc: dict) -> str:
+    """Return the document type after applying any available extraction evidence."""
+    manual_type = doc.get("doc_type_override")
+    if manual_type:
+        return manual_type
+    doc_type = doc.get("doc_type") or "other"
+    if doc_type != "price_list":
+        return doc_type
+    try:
+        # Correct legacy rows immediately when the filename is an explicit
+        # financing document, even before its extraction has been refreshed.
+        filename_type = classifier.classify_file(
+            doc.get("drive_name") or "",
+            doc.get("drive_path") or "",
+            doc.get("mime_type") or "",
+        )
+        if filename_type in ("price_list", "financing_plan"):
+            return filename_type
+        extraction = extract_info.get_extraction(slug, doc.get("drive_file_id"))
+        data = extraction.get("data") if extraction else None
+        text = ""
+        text_path = doc.get("text_path")
+        if text_path and Path(text_path).exists():
+            text = Path(text_path).read_text(encoding="utf-8", errors="ignore")
+        return classifier.refine_document_type(doc_type, data, text)
+    except Exception:
+        # A legacy/partially initialized catalog must remain readable even when
+        # extraction metadata is unavailable.
+        return doc_type
+
+
+def freshest_document(slug: str, doc_type: str) -> dict | None:
+    """Newest stored document of `doc_type` for a development (or None).
+
+    Orders by best-available timestamp — real Drive modified_time, falling
+    back to ingestion time via _construction_timestamp — so a freshly
+    uploaded price list wins over an older one regardless of filename.
+    Only docs with a local file qualify (no local_path -> nothing to serve).
+    """
+    docs = []
+    for doc in db.get_documents(slug):
+        if not doc.get("local_path"):
+            continue
+        effective_type = effective_document_type(slug, doc)
+        if effective_type == doc_type:
+            docs.append({**doc, "doc_type": effective_type})
+    if not docs:
+        return None
+    return max(docs, key=_construction_timestamp)
+
+
+def build_payload(dev: dict, lead_id: int | None = None, *,
+                  include_published: bool = True) -> dict:
+    """Assemble the full payload for a development.
+
+    Public, non-lead reads use the last approved MCP publication when one
+    exists. Draft generation passes ``include_published=False`` so preview
+    composition never accidentally reads its own published snapshot.
+    """
+    if include_published and lead_id is None:
+        try:
+            published = db.get_latest_publication_revision(dev["slug"], "mcp")
+            if published and isinstance(published.get("payload"), dict):
+                return {
+                    key: value for key, value in published["payload"].items()
+                    if key != "_source_manifest"
+                }
+        except Exception:
+            # The publication tables are additive; a legacy process may call
+            # the catalog before the migration has run.
+            pass
     slug = dev["slug"]
-    docs = db.get_documents(slug)
+    docs = [
+        {**doc, "doc_type": effective_document_type(slug, doc)}
+        for doc in db.get_documents(slug)
+    ]
 
     # Split documents vs images vs videos.
     #
@@ -339,12 +612,11 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     # .png/.jpg/.webp; those must appear in the official documents list, not
     # the gallery. "other" is a document only when it's a PDF (an unclassified
     # doc); "other" images are gallery photos.
-    DOC_DOC_TYPES = {
-        "brochure", "price_list", "availability_map", "financing_plan",
-        "developer_profile", "technical_specs", "finishes_list", "master_plan",
-        "promo",
-    }
+    DOC_DOC_TYPES = DOC_TYPES - {"video_tour"}
     documents = [d for d in docs if d.get("doc_type") in DOC_DOC_TYPES
+                 or (d.get("doc_type") == "video_tour"
+                     and not d.get("local_path", "").lower().endswith(
+                         (".mp4", ".mov", ".webm", ".avi", ".mpeg")))
                  or (d.get("doc_type") == "other"
                      and d.get("local_path", "").lower().endswith(".pdf"))]
     images = [d for d in docs if d not in documents
@@ -416,7 +688,7 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
                 "category": d.get("caption_category"),
                 "timestamp": _construction_timestamp(d),
             })
-        elif len(gallery) < 8:
+        elif is_marketing_image(d) and len(gallery) < 8:
             gallery.append({
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
@@ -443,17 +715,25 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
     structured = _build_structured(slug, documents)
 
     # Representative price/sqm per unit type (from the dedicated price_sqm
-    # table — merged across the dev's price lists, most recent wins).
+    # table — merged by source-document recency, newest source wins).
     price_per_sqm: dict = {}
     psqm_currency = None
+    size_range = {"min": None, "max": None}
     try:
-        for r in db.get_price_sqm_for_dev(slug):
-            psqm_currency = psqm_currency or r.get("currency")
-            for col in db.PRICE_SQM_COLUMNS:
-                if r.get(col) is not None:
-                    price_per_sqm[col] = r[col]
+        psqm_rows = db.get_price_sqm_for_dev(slug)
+        size_range = price_sqm.latest_size_range(psqm_rows)
+        merged_psqm = price_sqm.merge_rows(psqm_rows)
+        psqm_currency = merged_psqm.get("currency")
+        for col in db.PRICE_SQM_COLUMNS:
+            if merged_psqm.get(col) is not None:
+                price_per_sqm[col] = merged_psqm[col]
     except Exception:
         pass
+
+    public_developer = (
+        developer.explicit_developer_name(dev)
+        or structured.get("developer_name")
+    )
 
     return {
         "development": {
@@ -463,7 +743,7 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
             "delivery": dev.get("delivery"),
             "delivery_status": dev.get("delivery_status"),
             "zone": dev.get("zone"),
-            "marketer": dev.get("marketer"),
+            "developer": public_developer,
             "status": dev.get("status"),
             "last_verified": dev.get("last_verified"),
             "summary": dev.get("summary"),
@@ -471,6 +751,8 @@ def build_payload(dev: dict, lead_id: int | None = None) -> dict:
             "unit_configs": dev.get("unit_configs"),
         },
         "price_per_sqm": {"values": price_per_sqm, "currency": psqm_currency},
+        "size_m2_min": size_range["min"],
+        "size_m2_max": size_range["max"],
         "documents": {
             "primary": primary_docs,
             "secondary": secondary_docs,
@@ -498,13 +780,41 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "currency": str | None,
         "unit_types": str | None,      # e.g. "1 Bedroom"
         "description": str | None,     # document summary
+        "developer_name": str | None,  # explicit source-document identity
+        "total_units": int | None,     # development-wide total, not availability
+        "total_units_source": str | None,
+        "completed_projects": [str],  # explicit developer track-record names
+        "developer_experience_years": int | None,
         "confidence": float | None,    # 0-1 data quality signal
         "sources": [str],              # which docs contributed
       }
     """
+    # Callers such as search, compare, validation, and server handlers pass
+    # raw database rows rather than build_payload's normalized copy. Apply the
+    # same effective type here so a legacy payment sheet cannot contribute as a
+    # price list through one of those paths.
+    documents = [
+        {**doc, "doc_type": effective_document_type(slug, doc)}
+        if doc.get("doc_type") == "price_list" else doc
+        for doc in documents
+    ]
+
     extractions = extract_info.get_extractions_for_dev(slug)
     if not extractions:
-        return {}
+        # Deterministic facts can still be recovered from local source text;
+        # keep the structured result useful even when LLM extraction failed.
+        extractions = []
+
+    # Drop extractions from documents the relevance audit flagged as NOT
+    # belonging to this development (other-project/junk). Their data must never
+    # feed the listing's price/description/amenities.
+    mismatch_ids = {d.get("drive_file_id") for d in documents
+                    if d.get("relevance") == "mismatch"}
+    if mismatch_ids:
+        extractions = [e for e in extractions
+                       if e.get("drive_file_id") not in mismatch_ids]
+        if not extractions:
+            return {}
 
     # Map drive_file_id -> modified_time so we can prefer the most recently
     # updated price list (a dev may have several: 'pricelist june' replaced by
@@ -521,7 +831,20 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # recently modified (so a new 'july' price list wins over an old 'june'
     # one). Availability maps are also a valid price source (they often list
     # per-unit prices), so fall back to them.
-    price_list_exts = [e for e in extractions if e["doc_type"] == "price_list"]
+    doc_type_by_id = {
+        doc.get("drive_file_id"): doc.get("doc_type")
+        for doc in documents
+        if doc.get("drive_file_id")
+    }
+
+    def _extraction_type(extraction: dict) -> str:
+        """Use the source document's refined type when extraction is legacy."""
+        drive_file_id = extraction.get("drive_file_id")
+        return doc_type_by_id.get(drive_file_id) or classifier.refine_document_type(
+            extraction.get("doc_type") or "other", extraction.get("data") or {}
+        )
+
+    price_list_exts = [e for e in extractions if _extraction_type(e) == "price_list"]
     priced_exts = [e for e in price_list_exts if e["data"].get("price_range")]
     if priced_exts:
         # Prefer the most recently modified priced price list.
@@ -529,15 +852,88 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         price_list = best_ext["data"]
     else:
         price_list = price_list_exts[0]["data"] if price_list_exts else None
-    avail_maps = [e["data"] for e in extractions if e["doc_type"] == "availability_map"]
+    avail_maps = [e["data"] for e in extractions
+                  if _extraction_type(e) == "availability_map"]
     avail_map = next((a for a in avail_maps if a.get("price_range")), None) \
         or (avail_maps[0] if avail_maps else None)
-    brochures = [e["data"] for e in extractions if e["doc_type"] == "brochure"]
+    brochures = [e["data"] for e in extractions
+                 if _extraction_type(e) == "brochure"]
     # Prefer the brochure that actually has amenities (a dev may have several
     # brochures — e.g. an Issuu link page with no content plus the real
     # amenities brochure). Fall back to the first brochure.
     brochure = next((b for b in brochures if b.get("amenities")), None) \
         or (brochures[0] if brochures else None)
+    secondary_amenity_sources = [
+        e["data"] for e in extractions
+        if _extraction_type(e) in {"technical_specs", "master_plan"}
+    ]
+
+    # Some older extractions predate the explicit identity/unit fields. Recover
+    # those facts from the same local source text so existing developments do
+    # not lose facts that are already present in their brochure.
+    fact_text_parts = []
+    for document in documents:
+        if (document.get("doc_type") not in DOC_TYPES
+                or document.get("relevance") == "mismatch"):
+            continue
+        text_path = document.get("text_path")
+        if text_path and Path(text_path).exists():
+            try:
+                fact_text_parts.append(
+                    Path(text_path).read_text(encoding="utf-8", errors="ignore")
+                )
+            except OSError:
+                pass
+    fact_text_parts.extend(
+        str(e["data"].get("description") or "")
+        for e in extractions
+        if isinstance(e.get("data"), dict) and e["data"].get("description")
+    )
+    document_facts = extract_info.extract_document_facts(
+        "\n".join(fact_text_parts), slug.replace("-", " "),
+    )
+
+    def _first_fact(field: str):
+        for extraction in extractions:
+            data = extraction.get("data") or {}
+            value = data.get(field) if isinstance(data, dict) else None
+            if value not in (None, "", "unknown", []):
+                return value
+        return document_facts.get(field)
+
+    developer_name = _first_fact("developer_name")
+    total_units = _first_fact("total_units")
+    try:
+        total_units = int(total_units) if total_units is not None else None
+        if total_units is not None and total_units <= 0:
+            total_units = None
+    except (TypeError, ValueError):
+        total_units = None
+    total_units_source = _first_fact("total_units_source")
+    experience_years = _first_fact("developer_experience_years")
+    try:
+        experience_years = int(experience_years) if experience_years is not None else None
+        if experience_years is not None and experience_years < 0:
+            experience_years = None
+    except (TypeError, ValueError):
+        experience_years = None
+
+    completed_projects = []
+    current_name = re.sub(r"[^a-z0-9]+", "", slug.casefold())
+    for extraction in extractions:
+        data = extraction.get("data") or {}
+        projects = data.get("completed_projects") if isinstance(data, dict) else None
+        if not isinstance(projects, list):
+            continue
+        for project in projects:
+            value = " ".join(str(project or "").split()).strip(" ,.;:-")
+            value_norm = re.sub(r"[^a-z0-9]+", "", value.casefold())
+            if value and value_norm != current_name and value not in completed_projects:
+                completed_projects.append(value)
+    for project in document_facts.get("completed_projects", []):
+        if project not in completed_projects:
+            completed_projects.append(project)
+    completed_projects = completed_projects[:8]
 
     price_range = None
     currency = None
@@ -581,12 +977,16 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     elif price_list and price_list.get("unit_types"):
         unit_types = price_list["unit_types"]
 
-    # Amenities (from brochure, fall back to price_list).
-    amenities = []
-    if brochure and brochure.get("amenities"):
-        amenities = brochure["amenities"]
-    elif price_list and price_list.get("amenities"):
-        amenities = price_list["amenities"]
+    # Amenities prefer primary listing documents, then fall back to explicit
+    # shared features documented in technical specs or a master plan.
+    amenity_sources = [
+        source for source in (brochure, price_list, *secondary_amenity_sources)
+        if source
+    ]
+    amenities = next(
+        (source["amenities"] for source in amenity_sources if source.get("amenities")),
+        [],
+    )
 
     description = None
     if brochure and brochure.get("description"):
@@ -606,7 +1006,8 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # the brochure even without a dedicated financing-plan document).
     financing_plan = None
     for e in extractions:
-        if e["doc_type"] == "financing_plan" and e["data"].get("financing_plan"):
+        if (_extraction_type(e) == "financing_plan"
+                and e["data"].get("financing_plan")):
             financing_plan = e["data"]["financing_plan"]
             break
     if not financing_plan and brochure and brochure.get("financing_plan"):
@@ -623,12 +1024,17 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "price_range": price_range,
         "currency": currency,
         "unit_types": unit_types,
+        "developer_name": developer_name,
+        "total_units": total_units,
+        "total_units_source": total_units_source,
+        "completed_projects": completed_projects,
+        "developer_experience_years": experience_years,
         "amenities": amenities,
         "region": region,
         "description": description,
         "financing_plan": financing_plan,
         "confidence": confidence,
-        "sources": [e["doc_type"] for e in extractions],
+        "sources": [_extraction_type(e) for e in extractions],
     }
 
 
@@ -703,8 +1109,8 @@ def format_markdown(payload: dict) -> str:
         icon = _DELIVERY_ICONS.get(ds, "")
         label = (ds or "").replace("_", " ")
         meta.append(f"📅 {dev['delivery']}{f' · {icon} {label}' if label else ''}")
-    if dev.get("marketer"):
-        meta.append(f"🤝 {dev['marketer']}")
+    if dev.get("developer"):
+        meta.append(f"🏗️ Developer: {dev['developer']}")
     if meta:
         lines.append(" | ".join(meta))
     if dev.get("status"):
@@ -716,7 +1122,8 @@ def format_markdown(payload: dict) -> str:
 
     # ── Structured data (lightweight summary) ──
     structured = payload.get("structured") or {}
-    if structured.get("price_range") or structured.get("unit_types") or structured.get("description"):
+    if (structured.get("price_range") or structured.get("unit_types")
+            or structured.get("total_units") or structured.get("description")):
         lines.append("\n### ✨ Highlights")
         if structured.get("price_range"):
             cur = structured.get("currency")
@@ -724,6 +1131,17 @@ def format_markdown(payload: dict) -> str:
                          f"{f' ({cur})' if cur and cur != 'unknown' else ''}")
         if structured.get("unit_types"):
             lines.append(f"- 🛏️ **Unit types:** {structured['unit_types']}")
+        if structured.get("total_units"):
+            source = structured.get("total_units_source")
+            source_text = f' (source: "{source}")' if source else ""
+            lines.append(
+                f"- 🧮 **Total units:** {structured['total_units']}{source_text}"
+            )
+        if structured.get("developer_name") and not dev.get("developer"):
+            lines.append(f"- 🏗️ **Source-identified developer:** {structured['developer_name']}")
+        if structured.get("completed_projects"):
+            projects = ", ".join(structured["completed_projects"][:8])
+            lines.append(f"- 📚 **Developer projects reported in source materials:** {projects}")
 
         # Price/sqm per unit type (the value-per-m² table).
         psqm = payload.get("price_per_sqm") or {}
@@ -754,7 +1172,7 @@ def format_markdown(payload: dict) -> str:
             lines.append(
                 f"\n> ⚠️ *Data quality: partial (confidence {conf:.0%}). "
                 f"The official PDFs below are the source of truth for exact "
-                f"prices and availability.*"
+                f"prices and project facts.*"
             )
 
     # ── Construction progress timeline ──
@@ -831,8 +1249,8 @@ def format_no_data_markdown(dev: dict) -> str:
         lines.append(f"**Delivery:** {dev['delivery_status']}")
     if dev.get("zone"):
         lines.append(f"**Zone:** {dev['zone']}")
-    if dev.get("marketer"):
-        lines.append(f"**Marketer:** {dev['marketer']}")
+    if dev.get("developer"):
+        lines.append(f"**Developer:** {dev['developer']}")
     if dev.get("summary"):
         lines.append(f"\n{dev['summary']}")
 

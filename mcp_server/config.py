@@ -126,6 +126,11 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 VISION_PROVIDER = os.getenv("MCP_VISION_PROVIDER", "entrim")
 TEXT_PROVIDER = os.getenv("MCP_TEXT_PROVIDER", "entrim")
 
+# Google Gemini is reserved for the small, grounded web-search pass used by
+# the investment brief. Final writing and document extraction stay on the
+# configured Entrim text model below.
+GEMINI_SEARCH_MODEL = os.getenv("MCP_GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
+
 # Resolved API key, base URL, and model name for each purpose.
 if VISION_PROVIDER == "entrim":
     VISION_API_KEY = ENTRIM_API_KEY
@@ -251,10 +256,10 @@ LEAD_EMAIL_DEDUP_DAYS = int(os.getenv("MCP_LEAD_EMAIL_DEDUP_DAYS", "7"))
 DUMMY_EMAIL_PATTERNS = ["test@", "example.com", "your@email", "user@", "foo@", "bar@", "@test"]
 
 # ── Webflow CMS sync ───────────────────────────────────────────────────────
-# Keeps the "Developments" CMS collection in sync with the catalog as part of
-# the ingestion pipeline (the scanner upserts per change; scripts/sync_webflow.py
-# is the full backfill). Only TEXT fields are synced — gallery images stay in
-# the dynamic iframe (they're signed, expiring URLs). No-op unless enabled.
+# Routine ingestion patches only reviewed links in the "Developments" CMS
+# collection. New Webflow items and publication require explicit reviewed jobs.
+# Only TEXT fields are synced — gallery images stay in the dynamic iframe
+# (they're signed, expiring URLs). No-op unless enabled.
 WEBFLOW_ENABLED = os.getenv("MCP_WEBFLOW_ENABLED", "false").lower() == "true"
 WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY", "")
 WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID", "")

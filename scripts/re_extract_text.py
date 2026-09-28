@@ -111,6 +111,8 @@ def main():
     parser.add_argument("--force", action="store_true", help="Re-extract even if text is sufficient")
     parser.add_argument("--re-extract-llm", action="store_true",
                         help="Re-run LLM extraction on all primary docs (no text re-OCR)")
+    parser.add_argument("--start", type=str, default=None,
+                        help="With --all, resume the run starting from this development slug (inclusive)")
     args = parser.parse_args()
 
     config.ensure_dirs()
@@ -122,6 +124,12 @@ def main():
     else:
         targets = db.list_developments(limit=100000)
         targets = [d for d in targets if db.get_documents(d["slug"])]
+        if args.start:
+            start = db.get_development(args.start) or db.get_development_by_name(args.start)
+            if not start:
+                parser.error(f"Unknown development: {args.start}")
+            started = False
+            targets = [d for d in targets if (started := started or d["slug"] == start["slug"])]
 
     total_re = 0
     total_llm = 0

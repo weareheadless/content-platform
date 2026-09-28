@@ -8,7 +8,7 @@ orchestration scripts (scanner, smart re-extract, extract_price_data) are
 thin triggers over it, so they can't drift from each other.
 
 Fields covered per development:
-  - price_range / price_sqm  — one 2-question LLM call per price list
+  - price_range / price_sqm / unit surface — one 3-question LLM call per price list
   - amenities / description / unit_types / delivery — one full-doc LLM call
   - image captions           — vision, capped at IMAGE_CAPTION_MAX per dev
   - delivery                 — extracted from docs and written back to the
@@ -32,8 +32,8 @@ import re
 import time
 from pathlib import Path
 
-from . import config, db, extract_info, image_caption, normalize, price_sqm
-from . import webflow
+from . import catalog, config, db, extract_info, image_caption, normalize, price_sqm
+from . import webflow_service
 
 log = logging.getLogger(__name__)
 
@@ -102,7 +102,7 @@ def needs_price_range(slug: str, doc: dict) -> bool:
 
 
 def needs_price_sqm(slug: str, doc: dict) -> bool:
-    """True if a price_list doc is missing price/sqm values."""
+    """True if a price_list doc is missing price/sqm or surface values."""
     if _vision_tried_for(slug, doc):
         # Vision already had its one direct shot. If it recovered a price
         # range, the doc HAS price data — the price/sqm just wasn't computed
@@ -119,11 +119,17 @@ def needs_price_sqm(slug: str, doc: dict) -> bool:
             return False
     sqm = db.get_price_sqm(slug, doc["drive_file_id"])
     if sqm:
+        has_price = False
         for col in db.PRICE_SQM_COLUMNS:
             if sqm.get(col) is not None:
-                # Has a value — but re-extract weak vision estimates (rough
-                # last-resort answers) so the doc gets proper values instead.
-                return price_sqm.is_weak_price_sqm(sqm)
+                has_price = True
+                break
+        has_surface = (sqm.get("size_m2_min") is not None
+                       or sqm.get("size_m2_max") is not None)
+        if has_price:
+            # Has a value — but re-extract weak vision estimates (rough
+            # last-resort answers) or missing surface ranges.
+            return price_sqm.is_weak_price_sqm(sqm) or not has_surface
         # A row marked NO_PRICE_SIZE_DATA was already determined to have no
         # prices/sizes — don't re-attempt it on every run (cost control),
         # UNLESS a scanned PDF could still be readable to the vision model
@@ -136,9 +142,13 @@ def needs_price_sqm(slug: str, doc: dict) -> bool:
 
 
 def needs_amenities(slug: str, doc: dict) -> bool:
-    """True if a doc is missing amenities (brochure/price_list only)."""
+    """True if an extractable doc is missing amenities."""
     ext = extract_info.get_extraction(slug, doc["drive_file_id"])
     if ext and ext.get("data"):
+        if ext["data"].get("no_amenities"):
+            # The doc was already read in full and contained no amenities —
+            # don't re-send it to the LLM on every smart re-extract run.
+            return False
         am = ext["data"].get("amenities")
         if am and len(am) > 0:
             return False
@@ -155,24 +165,59 @@ def needs_description(slug: str, doc: dict) -> bool:
     return True
 
 
+def _doc_readable(doc: dict) -> bool:
+    """True if a doc has a local source the extractor can read."""
+    tp = doc.get("text_path")
+    if tp and Path(tp).exists():
+        return True
+    lp = doc.get("local_path")
+    return bool(lp) and Path(lp).exists()
+
+
+def _financing_contributor(slug: str, doc: dict) -> bool:
+    """True if this doc can still contribute a financing/payment plan.
+
+    A brochure / price_list / financing_plan doc contributes when it is
+    readable, hasn't already yielded a plan, and hasn't already been read and
+    found no plan (the no_financing_plan marker).
+    """
+    if doc.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
+        return False
+    if not _doc_readable(doc):
+        return False
+    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+    data = dict(ext["data"]) if ext and ext.get("data") else {}
+    if (data.get("financing_plan") or "").strip():
+        return False
+    if data.get("no_financing_plan"):
+        return False
+    return True
+
+
 def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
-    """True if a doc is missing a financing/payment plan.
+    """True if a dev is still missing a financing plan worth trying to find.
 
     Financing plans ('esquema de pago') can live in a dedicated financing_plan
     doc, a brochure, or a price list. We extract from ALL of those, so a dev is
     considered missing financing only when NO contributing doc has one — that
     way a plan found in a brochure fills a dev whose financing_plan PDF was
-    unreadable, and we never re-attempt a plan that truly doesn't exist on
-    every run.
+    unreadable, and we never re-attempt a plan that truly doesn't exist.
+
+    Once every readable contributing doc has been tried and found no plan (the
+    no_financing_plan marker), this returns False so smart re-extract stops
+    re-sending API requests for devs that genuinely have no payment plan.
     """
     docs = db.get_documents(slug)
     for d in docs:
         if d.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
             continue
         ext = extract_info.get_extraction(slug, d.get("drive_file_id"))
-        if ext and ext.get("data") and (ext["data"].get("financing_plan") or "").strip():
-            return False
-    return True
+        data = dict(ext["data"]) if ext and ext.get("data") else {}
+        if (data.get("financing_plan") or "").strip():
+            return False  # a plan exists somewhere → filled
+        if not data.get("no_financing_plan") and _doc_readable(d):
+            return True  # at least one contributing doc is still untried
+    return False
 
 
 def needs_image_caption(doc: dict) -> bool:
@@ -252,32 +297,53 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
     by every price path (scanner, smart scan, bulk) so all historise
     identically.
     """
-    pps = {k: v for k, v in (result.get("price_per_sqm") or {}).items()
+    normalized = dict(result)
+    price_sqm.normalize_size_range(normalized)
+    pps = {k: v for k, v in (normalized.get("price_per_sqm") or {}).items()
            if v and v > 0}
-    if not pps:
+    size_min = normalized.get("size_m2_min")
+    size_max = normalized.get("size_m2_max")
+    if not pps and size_min is None and size_max is None:
         return False
     slug = dev["slug"]
     drive_file_id = doc["drive_file_id"]
     prev = db.get_price_sqm(slug, drive_file_id)
+
+    effective_pps = dict(pps)
+    effective_size_min = size_min
+    effective_size_max = size_max
+    if prev:
+        for key, col in db.UNIT_TYPE_TO_COL.items():
+            if effective_pps.get(key) is None and prev.get(col) is not None:
+                effective_pps[key] = prev[col]
+        if effective_size_min is None:
+            effective_size_min = prev.get("size_m2_min")
+        if effective_size_max is None:
+            effective_size_max = prev.get("size_m2_max")
 
     def _snapshot(currency: str | None) -> None:
         price_sqm.capture_history(
             slug, dev.get("name"), drive_file_id,
             zone=dev.get("zone"), location=dev.get("location"),
             currency=currency,
-            pps=result.get("price_per_sqm") or {},
-            notes=result.get("notes"), source_md5=doc.get("md5"),
+            pps=effective_pps,
+            notes=normalized.get("notes"), source_md5=doc.get("md5"),
+            size_m2_min=effective_size_min, size_m2_max=effective_size_max,
         )
 
     if prev is None:
-        _snapshot(result.get("currency"))
+        _snapshot(normalized.get("currency"))
         return True
     changed = any(
-        (prev.get(col) or None) != (pps.get(key) or None)
+        (prev.get(col) or None) != (effective_pps.get(key) or None)
         for key, col in db.UNIT_TYPE_TO_COL.items()
     )
+    changed = changed or (
+        (prev.get("size_m2_min") or None) != (effective_size_min or None)
+        or (prev.get("size_m2_max") or None) != (effective_size_max or None)
+    )
     if changed:
-        _snapshot(result.get("currency"))
+        _snapshot(normalized.get("currency") or prev.get("currency"))
     return changed
 
 
@@ -309,12 +375,12 @@ def _apply_delivery(dev: dict, result: dict) -> bool:
 
 def _do_price_data(dev: dict, doc: dict, force: bool = False,
                    force_sqm: bool = False) -> dict | None:
-    """Fill missing price data with ONE LLM call (2 questions).
+    """Fill missing price data with ONE LLM call (3 questions).
 
-    The LLM answers price range AND price/sqm in a single call. Each is stored
-    only if it was actually missing (or forced), so existing good values are
-    never overwritten. Docs with no extractable data are marked so they aren't
-    re-attempted on every run.
+    The LLM answers price range, price/sqm, and unit surface range in a single
+    call. Each is stored only if it was actually missing (or forced), so
+    existing good values are never overwritten. Docs with no extractable data
+    are marked so they aren't re-attempted on every run.
 
     force: re-extract BOTH fields even when data exists (bulk --force).
     force_sqm: re-extract price/sqm even when a value exists (scanner event
@@ -372,6 +438,7 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
         if used_vision:
             _mark_vision_tried(slug, doc)
         return None
+    price_sqm.normalize_size_range(result)
 
     # 1. Price range — only if missing (or forced).
     if needs_range:
@@ -383,7 +450,7 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
             _mark_no_price_range(slug, doc)
             log.info(f"[{slug}] no price_range found — marked for skip")
 
-    # 2. Price/sqm — only if missing/weak (or forced).
+    # 2. Price/sqm and unit surface — only if missing/weak (or forced).
     if needs_sqm:
         pps = {k: v for k, v in (result.get("price_per_sqm") or {}).items()
                if v and v > 0}
@@ -395,7 +462,6 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
             if warning:
                 log.warning(f"[{slug}] {warning}")
             result["currency"] = currency
-            _capture_history_if_changed(dev, doc, result)
         else:
             # Only mark as permanently-no-data when the source genuinely lacks
             # price OR size data. If the doc HAS both but the LLM returned
@@ -403,10 +469,22 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
             # re-attempted next run instead of being skipped forever.
             src_text = (Path(text_path).read_text(encoding="utf-8", errors="ignore")
                         if text_path and Path(text_path).exists() else "")
-            has_p = price_sqm._text_has_price_markers(src_text)
-            has_s = price_sqm._text_has_size_markers(src_text)
+            extra_texts = []
+            for _doc_type, extra_path in extra_docs:
+                try:
+                    extra_texts.append(Path(extra_path).read_text(
+                        encoding="utf-8", errors="ignore"))
+                except Exception:
+                    pass
+            source_texts = [src_text, *extra_texts]
+            has_p = any(price_sqm._text_has_price_markers(value)
+                        for value in source_texts)
+            has_s = any(price_sqm._text_has_size_markers(value)
+                        for value in source_texts)
             if not (has_p and has_s):
                 result["notes"] = (result.get("notes") or "") + f" | {price_sqm.NO_PRICE_SIZE_MARKER}"
+        if pps or result.get("size_m2_min") is not None or result.get("size_m2_max") is not None:
+            _capture_history_if_changed(dev, doc, result)
         price_sqm.store_price_sqm(
             slug, doc["drive_file_id"], result,
             source_md5=doc.get("md5"),
@@ -421,7 +499,7 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
     """Run full LLM extraction for amenities/description/unit_types/delivery.
 
     Preserves the price path's decisions on this doc:
-      - existing price_range/currency (the 2-question call is authoritative);
+      - existing price_range/currency (the price extraction call is authoritative);
       - the no_price_range marker — without it, a doc the price path already
         determined has no extractable range gets re-attempted EVERY run.
     """
@@ -440,6 +518,14 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
         dev.get("name") or slug, doc_dict,
     )
     if result:
+        # Negative markers — the full-doc pass just READ this doc, so if the
+        # model found no financing plan and no amenities, record it. Without
+        # these, gap detection re-sends the same doc to the LLM on every smart
+        # re-extract run (unbounded API spend on unchanged files).
+        if not (result.get("financing_plan") or "").strip():
+            result["no_financing_plan"] = True
+        if not result.get("amenities"):
+            result["no_amenities"] = True
         existing = extract_info.get_extraction(slug, doc["drive_file_id"])
         if existing and existing.get("data"):
             edata = existing["data"]
@@ -473,7 +559,7 @@ def sync_development(dev: dict, dry_run: bool = False,
     """Check EVERY field for one development and fill what's missing.
 
     Steps:
-      1. prices: one 2-question call per price list -> extracted + price_sqm
+      1. prices: one 3-question call per price list -> extracted + price_sqm
          (+ history on change).
       2. full doc: amenities/description/unit_types (+ delivery) -> extracted.
       3. delivery: from the full-doc result -> developments.delivery +
@@ -501,6 +587,21 @@ def sync_development(dev: dict, dry_run: bool = False,
     if not docs:
         return stats
 
+    # Skip docs the relevance audit flagged as NOT belonging to this dev
+    # (other-project material / junk). They must never feed price, amenities,
+    # description, or delivery extraction. Developer docs (relevance
+    # 'developer') ARE kept — they feed developer credibility, not listing data.
+    docs = [d for d in docs if d.get("relevance") != "mismatch"]
+
+    # Some older crawls stored payment-only sheets as price_list because their
+    # folder was named "Lista de precios". Apply the content-aware refinement
+    # before deciding which extraction path to run.
+    for doc in docs:
+        refined_type = catalog.effective_document_type(slug, doc)
+        if refined_type != doc.get("doc_type"):
+            db.update_document_type(slug, doc["drive_file_id"], refined_type)
+            doc["doc_type"] = refined_type
+
     want_delivery = needs_delivery(dev)
     want_financing = needs_financing_plan(dev["slug"])
     delivery_tried = False
@@ -511,7 +612,7 @@ def sync_development(dev: dict, dry_run: bool = False,
         text_path = doc.get("text_path")
 
         # ── Price data (range + /sqm) — ONE LLM call fills both gaps ──
-        if doc_type == "price_list" and (
+        if doc_type in ("price_list", "availability_map") and (
             force_price or needs_price_range(slug, doc) or needs_price_sqm(slug, doc)
         ):
             if dry_run:
@@ -531,10 +632,11 @@ def sync_development(dev: dict, dry_run: bool = False,
         # ── Full-doc extraction (amenities/description/unit_types/delivery) ──
         # financing is included too: a financing_plan doc, a brochure, or a
         # price_list can each carry the payment plan.
-        if doc_type in ("brochure", "price_list", "financing_plan") and (
+        if doc_type in extract_info.EXTRACT_TYPES and (
             force_full or needs_amenities(slug, doc) or needs_description(slug, doc)
             or (want_delivery and not delivery_tried)
-            or (want_financing and not financing_tried)
+            or (want_financing and not financing_tried
+                and _financing_contributor(slug, doc))
         ):
             if dry_run:
                 if needs_amenities(slug, doc):
@@ -547,7 +649,7 @@ def sync_development(dev: dict, dry_run: bool = False,
                     log.info(f"[{slug}] WOULD extract delivery: {doc.get('drive_name')}")
                     stats["delivery"] += 1
                     delivery_tried = True
-                if want_financing and not financing_tried:
+                if want_financing and not financing_tried and _financing_contributor(slug, doc):
                     log.info(f"[{slug}] WOULD extract financing plan: {doc.get('drive_name')}")
                     stats["financing_plan"] += 1
                     financing_tried = True
@@ -589,7 +691,7 @@ def sync_development(dev: dict, dry_run: bool = False,
 
 def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
                  force_price: bool = False, limit: int | None = None,
-                 force_full: bool = False) -> dict:
+                 force_full: bool = False, start: str | None = None) -> dict:
     """Run sync_development over all devs (or one). Returns aggregate stats.
 
     Args:
@@ -599,6 +701,8 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
         limit: Max devs to process (None = all). Useful for test batches.
         force_full: Re-extract full doc (amenities/description/unit_types/
             delivery) even when already present.
+        start: With dev_slug=None, resume the run starting from this dev slug
+            (inclusive) instead of the top of the list.
     """
     db.init_db()
     totals = {"price_range": 0, "price_sqm": 0, "amenities": 0,
@@ -612,6 +716,13 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
             return totals
     else:
         targets = db.list_developments(limit=100000)
+        if start:
+            start_dev = db.get_development(start) or db.get_development_by_name(start)
+            if not start_dev:
+                log.error(f"Development '{start}' not found — nothing to process")
+                return totals
+            started = False
+            targets = [d for d in targets if (started := started or d["slug"] == start_dev["slug"])]
         if limit:
             targets = targets[:limit]
         log.info(f"sync_catalog: processing {len(targets)} devs"
@@ -623,25 +734,21 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
                                  force_full=force_full)
             for k in totals:
                 totals[k] += s[k]
-            # Reconcile the Webflow CMS item so the same data-fill engine also
-            # keeps Webflow in sync (creates a new item with the city-suffixed
-            # slug when mcp-slug is absent, or updates the existing one). This
-            # is the shared "update" path — the scanner's own run_cycle does
-            # the same upsert per dev for ingestion, so both stay consistent.
+            # Reconcile only an explicitly linked Webflow item. New items and
+            # publication require a separate reviewed workflow.
             #
-            # IMPORTANT: only push devs that were actually crawled/processed
+            # IMPORTANT: only reconcile devs that were actually crawled/processed
             # (have documents). A dev with NO documents has no data to show —
             # creating an empty Webflow item for it pollutes the CMS with
             # hundreds of blank listings (and, if localization isn't enabled,
             # non-localized items that can't be fixed later). We check the
             # document count directly (not the stats) so a dev whose data is
-            # already filled still gets its Webflow item reconciled.
+            # already filled still gets its linked Webflow item reconciled.
             if not dry_run and db.get_documents(dev["slug"]):
                 try:
-                    if webflow.configured():
-                        wf_status = webflow.upsert_development_item(dev)
-                        if wf_status != "skipped":
-                            log.info(f"[{dev.get('slug')}] webflow: {wf_status}")
+                    wf = webflow_service.patch_linked_content(dev["slug"])
+                    if wf.get("status") not in {"unlinked", "unchanged", "disabled"}:
+                        log.info(f"[{dev.get('slug')}] webflow: {wf.get('status')}")
                 except Exception as e:
                     log.exception(f"[{dev.get('slug')}] webflow sync failed: {e}")
         except Exception as e:

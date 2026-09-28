@@ -6,6 +6,9 @@
 > documented for easy review.
 >
 > **Design source:** [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`NORMALIZATION.md`](NORMALIZATION.md)
+> **Pipeline boundary:** This phase plan covers the new `/MCP` SQLite pipeline;
+> the legacy Qdrant path and Webflow publication rules are in
+> `/REAIupdate/PIPELINES.md`.
 
 ---
 
@@ -87,8 +90,9 @@
 
 **Deliverables:**
 - `catalog.compare_developments(names)` → table data.
-- `server.py` tool `compare_developments(names, email)`.
-- Shows holes ("price on request") → callback prompt.
+- `server.py` tool `compare_developments(names, currency)`.
+- Public comparison shows holes ("price on request") and points to the
+  email-gated document flow for exact availability.
 
 **Acceptance criteria:**
 - Renders price, delivery, unit types, amenities, docs.

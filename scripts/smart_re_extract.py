@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--all", action="store_true", help="Process all devs")
     parser.add_argument("--limit", type=int, default=None,
                         help="Max devs to process (with --all); for test batches, e.g. --limit 20")
+    parser.add_argument("--start", type=str, default=None,
+                        help="With --all, start from this development slug (inclusive) instead of the top of the list")
     parser.add_argument("--dry-run", action="store_true", help="Just log what would be done")
     parser.add_argument("--force", action="store_true",
                         help="Force re-extract the full doc (amenities/description/unit_types/delivery) even when already present")
@@ -47,7 +49,7 @@ def main():
     if args.dev is None and args.limit:
         dev_slug = None  # --limit only meaningful with --all
     stats = sync.sync_catalog(dev_slug=dev_slug, dry_run=args.dry_run, limit=args.limit,
-                              force_full=args.force)
+                              force_full=args.force, start=args.start)
     log.info(f"Done: {stats}")
 
 

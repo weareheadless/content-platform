@@ -4,6 +4,10 @@
 > **Companion to:** `PROJECT_STATUS.md` (current state) · `NORMALIZATION.md` (field specs)
 > **Guiding principle:** A **self-contained, self-refreshing, coverage-first** catalog.
 > Trade granularity for coverage. Use every data gap as a qualified callback.
+>
+> **Pipeline boundary:** The workspace also contains a separate legacy Qdrant
+> pipeline under `/REAIupdate`. See [`../REAIupdate/PIPELINES.md`](../REAIupdate/PIPELINES.md)
+> for the side-by-side map.
 
 ---
 
@@ -17,8 +21,9 @@ Three non-negotiable principles:
 
 1. **Self-contained.** The MCP gathers, classifies, extracts, and refreshes its own
    data. It never *requires* Qdrant, Webflow, or the heavy pipeline to function.
-   `/REAIupdate` is only a **read-only seed source** (BaseTotal snapshot,
-   `dev_data/*.json`, `exchange_rates.json`).
+   `/REAIupdate` is a **read-only seed source for the MCP core** (BaseTotal
+   snapshot, `dev_data/*.json`, `exchange_rates.json`); MCP Webflow adapters
+   may write Webflow content but never write Qdrant.
 2. **Coverage over depth.** We want info on **all** developments, even if less
    accurate. Granularity (unit-level prices, geocoding, HOA) is *not* the MCP's job —
    that's the heavy pipeline's. The MCP's job is breadth + freshness.
@@ -29,6 +34,24 @@ Three non-negotiable principles:
 > **Qdrant is optional, never a dependency.** If enriched data exists for a
 > development, it may be surfaced — but the MCP must work identically without it.
 > Enrichment is a *separate, optional* product, not a coupling.
+
+### 1.1 Pipeline boundary
+
+There are two top-level pipelines in the workspace:
+
+- **Legacy `/REAIupdate` pipeline:** Qdrant-backed ingestion, enrichment, SEO,
+  and `/REAIupdate/webflow/webflow_sync.py`. Its Webflow synchronizer includes
+  publication and must not be used for new SQLite MCP data.
+- **New `/MCP` pipeline:** Drive-to-SQLite catalog ingestion and extraction,
+  exposed through MCP tools and optional Webflow adapters. Its routine linked
+  sync patches reviewed items only; its full Property Listings workflow stages
+  changes and keeps publication explicit. The compatibility helper
+  `mcp_server/webflow.py::upsert_development_item` can create/publish MCPs
+  items, but is not used by routine ingestion.
+
+The rest of this document describes the new `/MCP` pipeline. The two systems can
+target the same Webflow site, so `WEBFLOW` in a command name is not enough to
+identify which pipeline will run.
 
 ---
 
@@ -64,7 +87,7 @@ doc-type organization. The regex classifier remains the fallback.
 | Tier | Source | Depth | Freshness | Role |
 |---|---|---|---|---|
 | **Basic** | Drive folders + brochure/price-list extraction | General info, price range, amenities, unit types, delivery, location | Incremental (md5 + modifiedTime) | Default. Powers search/compare for all devs. |
-| **Enriched** (optional) | Heavy `/REAIupdate` pipeline (Qdrant) | Unit-level prices, geocoding, HOA estimates, rental projection | Heavy, slow, costly | Surfaced *if present*; never required. |
+| **Enriched** (optional) | Legacy heavy `/REAIupdate` pipeline (Qdrant) | Unit-level prices, geocoding, HOA estimates, rental projection | Heavy, slow, costly | Surfaced *if present*; never required. |
 
 The MCP tracks a per-development **`data_tier`** (`basic` / `enriched`) and a
 **freshness date**, so the LLM can be honest about what it's looking at and when it
@@ -82,8 +105,9 @@ was last updated.
           delivery, location_raw, description]  ──▶ SQLite catalog
       │
       ▼
-[MCP tools: search (basic + extracted fields),
-            get_development_data, compare_developments, request_callback]
+[MCP tools: public search/browse/recommend/compare,
+             get_development_summary, gated get_development_data,
+             request_callback]
       │
       ▼
 [LLM: owns general knowledge (zones, beach vs centro);
@@ -129,7 +153,7 @@ script is a thin CLI over it:
 
 `sync_development(dev)` checks every field and fills only gaps:
 
-1. **Prices** — one 2-question LLM call per price list → `extracted.price_range`
+1. **Prices** — one 3-question LLM call per price list → `extracted.price_range` and unit surface range
    + `price_sqm` (+ `price_sqm_history` snapshot **only when values changed**).
 2. **Full doc** — one LLM call per brochure/price list → amenities, description,
    unit_types, and **delivery** (new).
@@ -183,10 +207,12 @@ High-level rules:
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `search_developments(query)` | Find devs by name/location | Returns names only. |
-| `search_by_criteria(...)` | Filter by location, price, bedrooms, amenities, delivery | **Filters on basic fields too** (location, property_type, delivery, zone) so it works across the whole catalog, not just extracted devs. |
+| `search_developments(query)` | Public name/location lookup | No email required. |
+| `search_by_criteria(...)` | Public filtered/faceted browsing | Supports pagination, sorting, and facet counts. No email required. |
+| `get_development_summary(name)` | Public single-development summary | No email and no document URLs. |
+| `recommend_developments(...)` | Public explainable recommendations | Deterministic fit score plus reasons, tradeoffs, and missing data. |
 | `get_development_data(name, email)` | Metadata + signed PDF links | Email gatekeeper. Surfaces freshness + data_tier. |
-| `compare_developments(names, email)` | Side-by-side table | Renders price, delivery, unit types, amenities, docs. Shows holes ("price on request") → callback. |
+| `compare_developments(names, currency)` | Public side-by-side table | No email required; official documents remain gated. |
 | `request_callback(email, ...)` | Arrange broker callback | **Structured intent** (see §8). |
 
 ---
@@ -223,7 +249,8 @@ The LLM must never overstate what it knows:
 ## 10. What the MCP deliberately does NOT do
 
 - **Unit-level price extraction** — heavy, costly, unreliable for non-standard docs.
-  That's Qdrant's job.
+  The legacy Qdrant pipeline owns that enrichment; the new MCP catalog does not
+  require it.
 - **Geocoding** — needs human-in-the-loop; defer to Qdrant. Brochure `location_raw`
   + LLM knowledge covers it.
 - **HOA extraction** — presales rarely state it. Expose the **estimate method** from

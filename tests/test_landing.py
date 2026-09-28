@@ -22,7 +22,7 @@ def _sample_payload() -> dict:
             "name": "Purple Savage", "location": "Playa del Carmen",
             "property_type": "Condo", "delivery": "nov-2027",
             "delivery_status": "under_construction", "zone": "Centro",
-            "marketer": "CIELO MAYA", "last_verified": None,
+            "developer": "IN-CAP", "marketer": "THE AGENCY", "last_verified": None,
         },
         "structured": {
             "price_range": "2,350,000 - 5,320,000 MXN", "currency": "MXN",
@@ -53,6 +53,8 @@ class LandingPageTest(unittest.TestCase):
             ctx = landing._listing_context(dev)
         html = landing._env.get_template("landing.html").render(**ctx)
         self.assertIn("Purple Savage", html)
+        self.assertIn("IN-CAP", html)
+        self.assertNotIn("THE AGENCY", html)
         self.assertIn("under construction", html)
         self.assertIn("2,350,000 - 5,320,000 MXN", html)
         self.assertIn("Price / m²", html)

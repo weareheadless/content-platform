@@ -37,6 +37,23 @@ FINANCING_KEYWORDS = [
     "planes de pago", "mortgage", "hipoteca", "credito", "credit", "financing plan",
     "plan de financiamiento", "amortization", "amortizacion", "down payment",
     "enganche", "monthly payment", "pago mensual", "financing options",
+    "payment schedule", "payment terms", "esquema de pagos", "contra entrega",
+    "esquemas de pago", "metodos de pago", "politicas de pago",
+    "programa de financiamiento", "planes de financiamiento",
+]
+
+# Some payment-plan filenames are stored inside a folder named "Price Lists".
+# These phrases are stronger than the folder classification, but deliberately
+# do not include the generic "discount" keyword because ordinary promotions are
+# still valid promo documents.
+FINANCING_FILENAME_KEYWORDS = [
+    "financing program", "financing plan", "payment plan", "payment schedule",
+    "payment terms", "plan de financiamiento", "plan de pago", "planes de pago",
+    "esquema de pago", "esquema de pagos", "programa de financiamiento",
+    "planes de financiamiento", "esquemas", "metodos de pago", "metodosdepago",
+    "politicas de pago", "politicasdepago", "formas de pago", "formasdepago",
+    "down payment", "enganche", "contra entrega", "descuentos autorizados",
+    "discount schedule", "tabla de descuentos",
 ]
 
 DEVELOPER_PROFILE_KEYWORDS = [
@@ -239,30 +256,77 @@ def classify_file(file_name: str, folder_path: str = "", mime_type: str = "") ->
         # being dumped into "other" (where they'd be missed as price lists).
         # Generic photos (renders, unit shots) fall through to "other" and
         # are surfaced as gallery images.
-        best_type = "other"
-        best_priority = -1
-        for doc_type, keywords in DOC_TYPE_RULES:
-            for kw in keywords:
-                if kw in name_norm or kw in path_norm:
-                    prio = TYPE_PRIORITY[doc_type]
-                    if prio > best_priority:
-                        best_type = doc_type
-                        best_priority = prio
-                    break  # one keyword per type is enough
-        return best_type
+        return _classify_name_or_path(name_norm, path_norm)
 
+    return _classify_name_or_path(name_norm, path_norm)
+
+
+def _classify_text(text: str) -> str:
+    """Classify one text source using the normal priority table."""
     best_type = "other"
     best_priority = -1
     for doc_type, keywords in DOC_TYPE_RULES:
-        for kw in keywords:
-            if kw in name_norm or kw in path_norm:
-                prio = TYPE_PRIORITY[doc_type]
-                if prio > best_priority:
-                    best_type = doc_type
-                    best_priority = prio
-                break  # one keyword per type is enough
-
+        if any(kw in text for kw in keywords):
+            priority = TYPE_PRIORITY[doc_type]
+            if priority > best_priority:
+                best_type = doc_type
+                best_priority = priority
     return best_type
+
+
+def _classify_name_or_path(name_norm: str, path_norm: str) -> str:
+    """Prefer a filename signal over a parent folder's organizational name."""
+    # A payment-plan filename must not be promoted to price_list merely because
+    # it lives under a folder called "Lista de precios". Keep explicit price-list
+    # filenames as price_list when they also mention financing, since those are
+    # commonly combined unit-price/payment documents.
+    has_price_name = any(kw in name_norm for kw in PRICE_LIST_KEYWORDS)
+    if (not has_price_name
+            and any(kw in name_norm for kw in FINANCING_FILENAME_KEYWORDS)):
+        return "financing_plan"
+
+    name_type = _classify_text(name_norm)
+    if name_type != "other":
+        return name_type
+    return _classify_text(path_norm)
+
+
+_PRICE_EVIDENCE_RE = re.compile(
+    r"\$|\b(?:USD|MXN|CAD|EUR|pesos?|d[oó]lares?|dollars?|euros?)\b",
+    re.IGNORECASE,
+)
+_FINANCING_EVIDENCE_RE = re.compile(
+    r"financ|payment\s+plan|payment\s+schedule|payment\s+terms|"
+    r"esquema\s+de\s+pago|plan(?:es)?\s+de\s+pago|enganche|"
+    r"down\s+payment|contra\s+entrega|descuento|discount",
+    re.IGNORECASE,
+)
+
+
+def refine_document_type(doc_type: str, data: dict | None = None,
+                         text: str = "") -> str:
+    """Refine an ambiguous price-list classification after document extraction.
+
+    Payment-plan sheets are often placed in a price-list folder and may have a
+    generic filename. If extraction found payment terms but no unit-price range,
+    and the source text has no price/currency evidence, the document is a
+    financing plan rather than the price list buyers should download.
+    """
+    if doc_type != "price_list" or not isinstance(data, dict):
+        return doc_type
+
+    plan = data.get("financing_plan")
+    price_range = data.get("price_range")
+    if not plan or price_range not in (None, "", "null", "None"):
+        return doc_type
+
+    source_text = text or ""
+    if source_text:
+        if _PRICE_EVIDENCE_RE.search(source_text):
+            return doc_type
+        if not _FINANCING_EVIDENCE_RE.search(source_text):
+            return doc_type
+    return "financing_plan"
 
 
 def classify_documents(files: list[dict]) -> list[dict]:

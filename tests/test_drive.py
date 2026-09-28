@@ -63,6 +63,54 @@ class ListFolderFilesTest(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["id"], "doc1")
 
+    def test_descendant_failure_returns_partial_snapshot(self):
+        folder = {
+            "id": "child", "name": "Child", "mimeType": drive.FOLDER_MIME,
+            "parents": ["root"],
+        }
+        root_file = {
+            "id": "root-pdf", "name": "Brochure.pdf",
+            "mimeType": "application/pdf", "size": "1000000",
+            "parents": ["root"],
+        }
+        service = mock.MagicMock()
+        service.files().list().execute.side_effect = [
+            {"files": [folder, root_file]},
+            RuntimeError("child listing failed"),
+        ]
+
+        with mock.patch.object(drive, "get_drive_service", return_value=service):
+            snapshot = drive.list_folder_snapshot("root")
+
+        self.assertEqual(snapshot.status, "partial")
+        self.assertEqual([f["id"] for f in snapshot.files], ["root-pdf"])
+        self.assertEqual(snapshot.files[0]["parent_folder_id"], "root")
+        self.assertEqual(snapshot.files[0]["folder_lineage"], ["root"])
+        self.assertEqual(snapshot.subfolders[0]["id"], "child")
+
+    def test_root_failure_is_not_reported_as_empty(self):
+        service = mock.MagicMock()
+        service.files().list().execute.side_effect = RuntimeError("API unavailable")
+
+        with mock.patch.object(drive, "get_drive_service", return_value=service):
+            snapshot = drive.list_folder_snapshot("root")
+
+        self.assertEqual(snapshot.status, "failed")
+        self.assertEqual(snapshot.files, [])
+        self.assertIn("API unavailable", snapshot.error)
+
+
+class DriveAccessTest(unittest.TestCase):
+    def test_preflight_reports_global_failure(self):
+        service = mock.MagicMock()
+        service.about().get().execute.side_effect = RuntimeError("token expired")
+
+        with mock.patch.object(drive, "get_drive_service", return_value=service):
+            ok, error = drive.check_access()
+
+        self.assertFalse(ok)
+        self.assertIn("token expired", error)
+
 
 if __name__ == "__main__":
     unittest.main()

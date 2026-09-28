@@ -9,6 +9,8 @@ struggles with it). Instead we extract only:
   - price range (min/max, currency)
   - unit types (e.g. "1-3 Bedrooms", "Studio, 1 & 2 Bed")
   - a short description of the document/development
+  - explicit developer identity and development-wide unit count
+  - explicitly listed completed developer projects
 
 Small output = never truncates, always succeeds, cheap to re-run, stays
 fresh. The PDF links are the source of truth for exact per-unit prices.
@@ -23,7 +25,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, db, extractor, normalize
+from . import classifier, config, db, extractor, normalize
 
 log = logging.getLogger(__name__)
 
@@ -32,7 +34,13 @@ log = logging.getLogger(__name__)
 # are classified as availability_map rather than price_list. Financing plans /
 # 'esquema de pago' are extracted too — their payment terms become the
 # financing_plan field (and may also appear inside brochures/price lists).
-EXTRACT_TYPES = {"brochure", "price_list", "availability_map", "financing_plan"}
+# Architectural technical specs can contain explicit shared amenities (for
+# example, a floor plan labelled pool, gym, or elevator), so they feed the
+# full-document path but never the price-list path.
+EXTRACT_TYPES = {
+    "brochure", "price_list", "availability_map", "financing_plan",
+    "technical_specs",
+}
 
 # ── Prompt ─────────────────────────────────────────────────────────────────
 
@@ -48,6 +56,11 @@ Return ONLY JSON with this exact schema:
   "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or 'from 429,000 USD' or null",
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or '4-Bed Villas' or null",
+  "developer_name": "exact developer name explicitly stated in the document, or null",
+  "total_units": null,
+  "total_units_source": "short exact quote supporting total_units, or null",
+  "completed_projects": ["specific completed project names explicitly listed, or []"],
+  "developer_experience_years": null,
   "amenities": ["pool", "gym", "rooftop", ...],
   "region": "e.g. 'Aldea Zama', 'Region 10', 'La Veleta', 'Puerto Cancun' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
@@ -60,6 +73,11 @@ Rules:
 - price_range: the overall range or starting price mentioned. If only one price, use "from X". If none, null.
 - currency: CRITICAL — the currency of the UNIT PRICES in price_range. Use your full document context to determine it. A document may mention MXN for OTHER reasons (HOA/maintenance fees, payment plans, taxes, deposits) while the actual unit prices are in USD (or vice versa). The currency field must reflect the currency of the unit prices themselves, NOT any currency mentioned elsewhere. Consider the unit types and price scale to disambiguate (e.g. a studio/1-bedroom priced at ~$2M is almost certainly MXN, not USD; a villa priced at ~$400k is almost certainly USD). If you cannot determine the unit-price currency, use "unknown".
 - unit_types: the unit configurations mentioned (bedrooms, types). If none, null.
+- developer_name: use only an explicitly named developer/developer group. Do not use a marketer, broker, architect, or property manager name. If the document does not identify the developer, return null.
+- total_units: the total number of units in THIS development, only when the document states it explicitly. Do not count available rows, sold rows, bedrooms, or typology columns. If not stated, return null.
+- total_units_source: quote the short phrase that supports total_units. Return null when total_units is null.
+- completed_projects: list only specific completed projects explicitly presented as part of this developer's track record. Do not include the current development or projects merely mentioned in a generic portfolio.
+- developer_experience_years: return an explicitly stated experience value when present; otherwise null. Do not calculate it from an undated claim.
 - amenities: CRITICAL — this is a FIXED CHECKLIST of allowed categories. Scan the ENTIRE text for EVERY feature mentioned (community amenities AND unit/villa features like plunge pool, outdoor kitchen, private garden, terrace, rooftop bar, fire pit, sunbathing area). Map each to the closest category below and include it. Do NOT skip amenities even if they appear as a list or in a section labeled "Amenities". Do NOT invent categories outside this list. Only use [] if NO features are mentioned at all.
   Allowed categories: {checklist}
 - region: the specific neighborhood/zone/area within the city where the development is located (e.g. "Aldea Zama", "Region 10", "La Veleta", "Puerto Cancun", "Centro"). If only the city is mentioned, null.
@@ -87,6 +105,11 @@ Read the pages and return ONLY JSON with this exact schema:
   "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or null",
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or null",
+  "developer_name": "exact developer name explicitly stated, or null",
+   "total_units": null,
+  "total_units_source": "short exact quote supporting total_units, or null",
+  "completed_projects": ["specific completed project names explicitly listed, or []"],
+   "developer_experience_years": null,
   "amenities": ["pool", "gym", "rooftop", ...],
   "region": "e.g. 'Aldea Zama', 'Region 10' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
@@ -99,6 +122,11 @@ Rules:
 - Extract ONLY facts visible in the pages. Do NOT invent data.
 - price_range: the overall range or starting unit price, with its currency. null if none.
 - currency: the currency of the UNIT PRICES. If you cannot tell, "unknown".
+- developer_name: only an explicitly named developer/developer group, not a marketer, broker, architect, or manager.
+- total_units: only the explicitly stated total for THIS development; never count available rows or typology columns. Use null when absent.
+- total_units_source: a short exact visible quote for total_units, or null.
+- completed_projects: only specific completed projects explicitly listed as the developer's track record; exclude the current development.
+- developer_experience_years: only an explicit experience value; otherwise null.
 - amenities: scan EVERY page for every feature mentioned and map it to the closest category in this FIXED checklist: {checklist}. Use [] only if none are visible.
 - description: FACT-DENSE, concrete attributes (size, number of units, location, design/construction details, sustainability). No marketing fluff, no invented facts.
 - delivery: the delivery/completion date if stated, as a SHORT raw string ("may-2026", "Q3 2027", "Inmediata"). null if not stated.
@@ -116,6 +144,11 @@ Return ONLY JSON with this exact schema (same as before):
   "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or null",
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or null",
+  "developer_name": "exact developer name explicitly stated, or null",
+   "total_units": null,
+  "total_units_source": "short exact quote supporting total_units, or null",
+  "completed_projects": ["specific completed project names explicitly listed, or []"],
+   "developer_experience_years": null,
   "amenities": ["pool", "gym", "rooftop", ...],
   "region": "e.g. 'Aldea Zama', 'Region 10' or null",
   "description": "a FACT-DENSE 1-2 sentence summary",
@@ -124,7 +157,7 @@ Return ONLY JSON with this exact schema (same as before):
   "confidence": <0.0 to 1.0>
 }}
 
-Report ONLY facts visible in THESE additional pages that were NOT already captured earlier. Report the price_range/unit_types/description/etc as null if this batch adds nothing for that field. Amenities must come only from this FIXED checklist: {checklist}. Do NOT invent data."""
+Report ONLY facts visible in THESE additional pages that were NOT already captured earlier. Report the price_range/unit_types/description/etc as null if this batch adds nothing for that field. For developer_name, total_units, total_units_source, completed_projects, and developer_experience_years, report null/[] when this batch adds nothing. Amenities must come only from this FIXED checklist: {checklist}. Do NOT invent data."""
 
 
 def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
@@ -234,6 +267,11 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("price_range", None)
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
+    result.setdefault("developer_name", None)
+    result.setdefault("total_units", None)
+    result.setdefault("total_units_source", None)
+    result.setdefault("completed_projects", [])
+    result.setdefault("developer_experience_years", None)
     result.setdefault("amenities", [])
     result.setdefault("region", None)
     result.setdefault("description", "")
@@ -300,6 +338,11 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
     result.setdefault("price_range", None)
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
+    result.setdefault("developer_name", None)
+    result.setdefault("total_units", None)
+    result.setdefault("total_units_source", None)
+    result.setdefault("completed_projects", [])
+    result.setdefault("developer_experience_years", None)
     result.setdefault("amenities", [])
     result.setdefault("region", None)
     result.setdefault("description", "")
@@ -327,7 +370,8 @@ def _merge_vision_batch(acc: dict, batch: dict) -> dict:
     out["amenities"] = sorted(a)
     # Prefer existing non-empty text fields; else take the batch's.
     for field in ("price_range", "unit_types", "region", "delivery",
-                  "description", "financing_plan", "currency"):
+                  "description", "financing_plan", "currency", "developer_name",
+                  "total_units", "total_units_source", "developer_experience_years"):
         cur = acc.get(field)
         if cur not in (None, "", "unknown") and (
             field != "currency" or cur != "unknown"
@@ -336,6 +380,11 @@ def _merge_vision_batch(acc: dict, batch: dict) -> dict:
         cand = batch.get(field)
         if cand not in (None, "", "unknown"):
             out[field] = cand
+    projects = []
+    for project in (acc.get("completed_projects") or []) + (batch.get("completed_projects") or []):
+        if project and project not in projects:
+            projects.append(project)
+    out["completed_projects"] = projects
     # Max confidence.
     try:
         out["confidence"] = max(
@@ -519,6 +568,166 @@ def _keyword_amenities(text: str) -> list[str]:
     return normalize.normalize_amenities(found)
 
 
+# Contexts where an amenity word is NOT evidence of the development itself
+# having it — e.g. a corporate portfolio naming OTHER properties ("Grand
+# Aston Larimar City Golf Hotel & Residences | Punta Cana"), or "views of the
+# golf course" describing a DIFFERENT project. The word exists in the text but
+# is not the dev's amenity.
+_OTHER_PROPERTY_PATTERN = re.compile(
+    r"\b(?:\w+\s+){0,3}?(?:golf|tennis|paddle|beach\s*club|spa|pool)"
+    r"(?:\s+\w+){0,3}?\s*(?:hotel|resort|residences|villas|&?\s*residences)\b",
+    re.IGNORECASE,
+)
+
+
+def _verify_amenity_in_text(canonical: str, text: str) -> bool:
+    """True if `canonical` is genuinely supported by the development's text.
+
+    A synonym must appear in the text AND not only inside an other-property
+    (hotel/portfolio) name. This catches two hallucination patterns:
+      1. Amenity with zero text mentions (LLM invented it).
+      2. Amenity that only appears as part of ANOTHER project's name
+         (e.g. "Grand Aston Caicú Coral Golf Hotel" in an Archipelago
+         portfolio brochure).
+    """
+    low = text.lower()
+    syns = normalize.AMENITY_SYNONYMS.get(canonical) or [canonical]
+    for syn in syns:
+        idx = low.find(syn)
+        if idx == -1:
+            continue
+        # Check the surrounding window for an other-property marker.
+        window = low[max(0, idx - 80): idx + len(syn) + 80]
+        if _OTHER_PROPERTY_PATTERN.search(window):
+            continue
+        return True
+    return False
+
+
+def verify_amenities(amenities: list[str], text: str) -> list[str]:
+    """Drop amenities not supported by the document text.
+
+    Keeps an amenity only if one of its synonyms appears in the text in a
+    self-referential context (not inside another property's hotel/portfolio
+    name). Conservative: never adds, only removes clear hallucinations.
+    """
+    if not amenities:
+        return []
+    verified = [a for a in amenities if _verify_amenity_in_text(a, text)]
+    return normalize.normalize_amenities(verified)
+
+
+_DEVELOPER_PROJECT_RE = re.compile(
+    r"\b(?:the\s+)?(?:\d+(?:st|nd|rd|th)|\d+\s*[ºo])\s+"
+    r"(?:project(?:s|o)?|proyecto(?:s)?)\s+(?:of|by|de)\s+"
+    r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9&.'-]*(?:\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9&.'-]*)*)",
+    re.IGNORECASE,
+)
+_DEVELOPER_LABEL_RE = re.compile(
+    r"\b(?:developer|desarrollador)(?:\s+name)?\s*[:\-]\s*"
+    r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9&.'-]*(?:\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9&.'-]*)*)",
+    re.IGNORECASE,
+)
+_TOTAL_UNITS_CONTEXT_RE = re.compile(
+    r"\b(?:features?|featuring|comprises?|includes?|offers?|has|counts?|"
+    r"cuenta\s+con|consta\s+de)\s+(\d{1,4})\s+(?:units?|unidades?)\b",
+    re.IGNORECASE,
+)
+_TOTAL_UNITS_TOTAL_RE = re.compile(
+    r"\btotal\s+(?:of\s+)?(\d{1,4})\s+(?:units?|unidades?)\b",
+    re.IGNORECASE,
+)
+_UNIT_COUNT_LINE_RE = re.compile(
+    r"^\s*(\d{1,4})\s+(?:units?|unidades?)\s*$", re.IGNORECASE,
+)
+_EXPERIENCE_RE = re.compile(
+    r"\b(?:over|more than|más de)\s+(\d+)\s+(?:years?|años)\b",
+    re.IGNORECASE,
+)
+
+
+def _fact_name(value: object) -> str:
+    """Normalize a short source fact without turning prose into a name."""
+    value = re.split(
+        r"\s+(?:is|was|one|a|the|referente|referencia)\b",
+        str(value or ""), maxsplit=1, flags=re.IGNORECASE,
+    )[0]
+    return " ".join(value.strip(" ,.;:-").split())
+
+
+def extract_document_facts(text: str, development_name: str = "") -> dict:
+    """Extract high-value identity facts deterministically from source text.
+
+    These facts complement the compact LLM extraction. In particular, a
+    price/sqm projection contains one synthetic row per typology and must never
+    be mistaken for the development's total inventory.
+    """
+    if not text:
+        return {}
+
+    facts: dict = {}
+    developer_name = None
+    for pattern in (_DEVELOPER_PROJECT_RE, _DEVELOPER_LABEL_RE):
+        match = pattern.search(text)
+        if match:
+            candidate = _fact_name(match.group(1))
+            if candidate:
+                developer_name = candidate
+                break
+    if developer_name:
+        facts["developer_name"] = developer_name
+
+    unit_match = _TOTAL_UNITS_CONTEXT_RE.search(text) or _TOTAL_UNITS_TOTAL_RE.search(text)
+    if not unit_match:
+        # Brochures often put the development name on one line and its unit
+        # count on the next. Do not use an arbitrary standalone "9 units"
+        # line, since portfolio pages commonly list prior projects that way.
+        current_name = re.sub(r"[^a-z0-9]+", "", str(development_name).casefold())
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        for index, line in enumerate(lines[1:], start=1):
+            count = _UNIT_COUNT_LINE_RE.fullmatch(line)
+            previous = re.sub(r"[^a-z0-9]+", "", lines[index - 1].casefold())
+            if count and current_name and current_name in previous:
+                unit_match = count
+                break
+    if unit_match:
+        total_units = int(unit_match.group(1))
+        if total_units > 0:
+            facts["total_units"] = total_units
+            facts["total_units_source"] = " ".join(unit_match.group(0).split())
+
+    experience = _EXPERIENCE_RE.search(text)
+    if experience:
+        facts["developer_experience_years"] = int(experience.group(1))
+
+    completed_projects = []
+    has_track_record_context = bool(re.search(
+        r"(?:proven\s+track\s+record|completed\s+projects?|"
+        r"proyectos?\s+(?:completados|terminados)|trayectoria)",
+        text, re.IGNORECASE,
+    ))
+    if has_track_record_context:
+        current_name = re.sub(r"[^a-z0-9]+", "", str(development_name).casefold())
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        for index, line in enumerate(lines[1:], start=1):
+            if not _UNIT_COUNT_LINE_RE.fullmatch(line):
+                continue
+            candidate = lines[index - 1].strip(" -*•:")
+            candidate_norm = re.sub(r"[^a-z0-9]+", "", candidate.casefold())
+            if not candidate or candidate_norm == current_name:
+                continue
+            if len(candidate) > 80 or re.search(r"[|$]", candidate):
+                continue
+            if candidate.casefold() in {"units", "unidades", "available", "available units"}:
+                continue
+            if candidate not in completed_projects:
+                completed_projects.append(candidate)
+    if completed_projects:
+        facts["completed_projects"] = completed_projects[:8]
+
+    return facts
+
+
 def _looks_like_real_text(text: str) -> bool:
     """Heuristic: does the OCR/text contain real prose or just page noise?
 
@@ -589,10 +798,16 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
         # return a minimal record with keyword-derived amenities so the dev
         # isn't completely empty — better to have partial data than none.
         kw_amenities = _keyword_amenities(text)
+        source_facts = extract_document_facts(text, dev_name)
         return {
             "price_range": None,
             "currency": "unknown",
             "unit_types": None,
+            "developer_name": source_facts.get("developer_name"),
+            "total_units": source_facts.get("total_units"),
+            "total_units_source": source_facts.get("total_units_source"),
+            "completed_projects": source_facts.get("completed_projects", []),
+            "developer_experience_years": source_facts.get("developer_experience_years"),
             "amenities": kw_amenities,
             "region": None,
             "description": "",
@@ -605,6 +820,11 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("price_range", None)
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
+    result.setdefault("developer_name", None)
+    result.setdefault("total_units", None)
+    result.setdefault("total_units_source", None)
+    result.setdefault("completed_projects", [])
+    result.setdefault("developer_experience_years", None)
     result.setdefault("amenities", [])
     result.setdefault("region", None)
     result.setdefault("description", "")
@@ -612,8 +832,27 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
 
+    # Preserve explicit facts even when the compact model omitted one of them.
+    # These are extracted from the same source text, not inferred from model
+    # output or from the number of price/sqm columns.
+    source_facts = extract_document_facts(text, dev_name)
+    for field in ("developer_name", "total_units", "total_units_source",
+                  "developer_experience_years"):
+        if result.get(field) in (None, "", "unknown") and source_facts.get(field) is not None:
+            result[field] = source_facts[field]
+    projects = []
+    for project in (result.get("completed_projects") or []) + source_facts.get("completed_projects", []):
+        if project and project not in projects:
+            projects.append(project)
+    result["completed_projects"] = projects
+
     # Canonicalize amenities to the fixed vocabulary (see NORMALIZATION.md).
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
+
+    # Hallucination guard: drop amenities not supported by the document text
+    # (e.g. "golf" that only appears inside ANOTHER property's hotel name in a
+    # corporate portfolio brochure). Never adds, only removes clear noise.
+    result["amenities"] = verify_amenities(result["amenities"], text)
 
     # Deterministic fallback: deepseek-v4-flash is sometimes inconsistent and
     # returns [] for amenities even when they're clearly in the text. If the
@@ -707,13 +946,40 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
 def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
                      data: dict, model: str) -> None:
     """Store extraction result in the `extracted` table."""
+    # A payment-plan sheet can be placed under a "Price List" folder and arrive
+    # here as price_list. Refine the persisted document type once its contents
+    # are available so all downstream consumers agree on the source role.
+    document = db.get_document_by_drive_id(dev_slug, drive_file_id)
+    if document:
+        if document.get("doc_type_override"):
+            doc_type = document["doc_type_override"]
+        else:
+            text = ""
+            text_path = document.get("text_path")
+            if text_path and Path(text_path).exists():
+                text = Path(text_path).read_text(encoding="utf-8", errors="ignore")
+            filename_type = classifier.classify_file(
+                document.get("drive_name") or "",
+                document.get("drive_path") or "",
+                document.get("mime_type") or "",
+            )
+            refined_type = (
+                filename_type
+                if doc_type == "price_list" and filename_type in ("price_list", "financing_plan")
+                else classifier.refine_document_type(doc_type, data, text)
+            )
+            if refined_type != doc_type:
+                db.update_document_type(dev_slug, drive_file_id, refined_type)
+                doc_type = refined_type
+
     conn = db.get_conn()
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
            VALUES (?,?,?,?,?,?)
            ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
-             data=excluded.data, model=excluded.model, created_at=excluded.created_at""",
+             doc_type=excluded.doc_type, data=excluded.data, model=excluded.model,
+             created_at=excluded.created_at""",
         (dev_slug, drive_file_id, doc_type, json.dumps(data, ensure_ascii=False), model, now),
     )
     conn.commit()

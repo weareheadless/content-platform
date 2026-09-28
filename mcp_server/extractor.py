@@ -5,24 +5,67 @@ MCP Catalog — text extraction.
 Strategy (cheap-first):
   1. PyMuPDF text-layer extraction (free) — most brochures have a text layer.
   2. If extracted text is too sparse (< TEXT_MIN_CHARS), OCR the first
-     OCR_MAX_PAGES pages via Zerox (OpenRouter vision model, qwen by default).
+      OCR_MAX_PAGES pages through the configured vision provider (Entrim/Qwen
+      by default).
 
-Zerox is implemented as a direct OpenRouter call (no extra SDK): render pages
-to images with poppler (pdftoppm), send them to the vision model, and parse
-the markdown output. This keeps the whole system on the existing OpenRouter
-key — no new vendor.
+OCR is implemented as a provider-neutral OpenAI-compatible call: render pages
+to images with poppler (pdftoppm), send them to the configured vision model,
+and parse the markdown output. OpenRouter is used only when explicitly
+selected as the MCP vision provider.
 """
 import base64
 import io
 import logging
+import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from . import config
 
 log = logging.getLogger(__name__)
+
+_PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _provider_status(exc: Exception) -> int | None:
+    """Extract an HTTP status from OpenAI-compatible provider exceptions."""
+    for owner in (exc, getattr(exc, "response", None), getattr(exc, "resp", None)):
+        if owner is None:
+            continue
+        for attr in ("status_code", "status"):
+            value = getattr(owner, attr, None)
+            try:
+                if value is not None:
+                    return int(value)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _provider_key(base_url: str | None) -> str:
+    return (base_url or "default").rstrip("/")
+
+
+def _set_provider_cooldown(base_url: str | None, status: int | None) -> None:
+    if status == 402:
+        seconds = float(os.getenv("MCP_LLM_PAYMENT_COOLDOWN_SECONDS", "3600"))
+    elif status in {401, 403}:
+        seconds = float(os.getenv("MCP_LLM_AUTH_COOLDOWN_SECONDS", "300"))
+    else:
+        return
+    _PROVIDER_COOLDOWN_UNTIL[_provider_key(base_url)] = time.monotonic() + seconds
+
+
+def _provider_on_cooldown(base_url: str | None) -> bool:
+    key = _provider_key(base_url)
+    until = _PROVIDER_COOLDOWN_UNTIL.get(key, 0.0)
+    if until <= time.monotonic():
+        _PROVIDER_COOLDOWN_UNTIL.pop(key, None)
+        return False
+    return True
 
 
 # ── PyMuPDF text layer ─────────────────────────────────────────────────────
@@ -76,6 +119,11 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
         log.warning("No API key — skipping chat completion")
         return None, None
 
+    if _provider_on_cooldown(base_url):
+        log.debug("chat completion skipped while provider cooldown is active: %s",
+                  _provider_key(base_url))
+        return None, None
+
     client = OpenAI(api_key=api_key, base_url=base_url)
     try:
         resp = client.chat.completions.create(
@@ -101,11 +149,16 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
                 finish = choices[0].finish_reason
         return "".join(parts), finish
     except Exception as e:
+        status = _provider_status(e)
+        _set_provider_cooldown(base_url, status)
+        if status == 402:
+            log.error("chat completion disabled for this provider after HTTP 402 "
+                      "until credits are restored")
         log.warning(f"chat completion failed: {e}")
         return None, None
 
 
-# ── Zerox OCR (OpenRouter vision model) ────────────────────────────────────
+# ── OCR (configured Qwen vision model) ─────────────────────────────────────
 
 def _render_pages_to_images(pdf_path: Path, max_pages: int, out_dir: Path) -> list[Path]:
     """Render PDF pages to JPEGs with poppler (pdftoppm)."""

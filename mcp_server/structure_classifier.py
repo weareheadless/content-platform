@@ -227,9 +227,20 @@ def _detect_sub_developments_deterministic(files: list[dict],
                     best = (kn, slug)
         if best:
             matches_known = best[1]
+        # The first descendant in the lineage is the actual top-level child
+        # root. A single folder ID is required before a candidate can be
+        # created; missing lineage remains a review-only detection.
+        top_folder_ids = {
+            (f.get("folder_lineage") or [f.get("parent_folder_id")])[1]
+            if len(f.get("folder_lineage") or []) > 1
+            else f.get("parent_folder_id")
+            for f in top_files
+            if f.get("folder_lineage") or f.get("parent_folder_id")
+        }
         subs.append({
             "name": top,
             "path": top,
+            "folder_id": next(iter(top_folder_ids)) if len(top_folder_ids) == 1 else None,
             "has_brochure": has_brochure,
             "has_price_list": has_price,
             "has_gallery": True,
@@ -269,6 +280,27 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
 
     result = classify_structure(tree, known)
 
+    def _attach_folder_ids(items: list[dict]) -> list[dict]:
+        """Carry the actual child root ID through the LLM structure result."""
+        enriched = []
+        for item in items:
+            path = (item.get("path") or "").strip("/")
+            candidates = set()
+            for file_meta in files:
+                file_path = (file_meta.get("path") or "").strip("/")
+                if not path or not (file_path == path or file_path.startswith(path + "/")):
+                    continue
+                lineage = file_meta.get("folder_lineage") or []
+                if len(lineage) > 1:
+                    candidates.add(lineage[1])
+                elif file_meta.get("parent_folder_id"):
+                    candidates.add(file_meta["parent_folder_id"])
+            copy = dict(item)
+            if len(candidates) == 1:
+                copy["folder_id"] = next(iter(candidates))
+            enriched.append(copy)
+        return enriched
+
     # Root files belong to the parent.
     root_files = [f for f in files if "/" not in (f.get("path") or "").strip("/")]
 
@@ -286,7 +318,7 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
     # "sub-developments" (the city folders '1. TULUM', '2. PLAYA DEL CARMEN',
     # '3. CANCÚN') on top of the 15 real developments the LLM found.
     if result is not None:
-        sub_developments = result.get("sub_developments") or []
+        sub_developments = _attach_folder_ids(result.get("sub_developments") or [])
         flagged = result.get("flag_for_review") or []
         main_documents = result.get("main_documents") or []
         # Flag any sub-development that needs review (duplicate hierarchy).
@@ -360,6 +392,8 @@ def should_create_sub_development(parent_slug: str, sub: dict) -> tuple[bool, st
         return False, "not a complete development"
     if matches_known:
         return False, f"matches known '{matches_known}' — already has its own folder"
+    if not sub.get("folder_id"):
+        return False, "missing actual child folder ID — leaving as review-only detection"
     existing = db.get_development_by_name(name)
     if existing:
         return False, f"already exists as '{existing['slug']}'"
@@ -385,7 +419,8 @@ def create_sub_development(parent_slug: str, sub: dict) -> str | None:
         return None
     slug = db.slugify(name)
     log.info(f"[{parent_slug}] Creating new development '{name}' (slug={slug}) from sub-folder '{path}'")
-    db.upsert_development({
+    folder_id = sub["folder_id"]
+    inserted = db.insert_development({
         "slug": slug,
         "name": name,
         "location": None,
@@ -393,13 +428,20 @@ def create_sub_development(parent_slug: str, sub: dict) -> str | None:
         "delivery": None,
         "zone": None,
         "marketer": None,
-        "drive_url": None,
-        "drive_folder_id": None,
+        "drive_url": f"https://drive.google.com/drive/folders/{folder_id}",
+        "drive_folder_id": folder_id,
         "summary": f"Sub-development of {parent_slug} (folder: {path})",
         "price_range": None,
         "unit_configs": None,
         "status": None,
         "last_verified": None,
         "source": "sub_development",
-    })
+    }, lifecycle_state="candidate", seed_policy="protected",
+       canonical_source="sub_development")
+    if not inserted:
+        return None
+    db.add_drive_mapping(
+        slug, folder_id, f"https://drive.google.com/drive/folders/{folder_id}",
+        mapping_state="proposed", folder_kind="unknown", source="sub_development",
+    )
     return slug

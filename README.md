@@ -1,14 +1,21 @@
 # Casamigo MCP Catalog
 
+> **Pipeline boundary:** The workspace contains two separate data pipelines.
+> Read [`../REAIupdate/PIPELINES.md`](../REAIupdate/PIPELINES.md) before running
+> any Webflow sync. This repository documents the new `/MCP` pipeline; the
+> legacy Qdrant pipeline lives under `/REAIupdate`.
+
 A self-contained backend that crawls all BaseTotal Google Drive folders,
 classifies and downloads the documents (brochures, price lists, availability
 maps, ...), extracts text cheaply (PyMuPDF + Zerox OCR fallback), compresses
 PDFs, and exposes everything through an MCP server.
 
 **Key design decisions:**
-- **Separate from `/REAIupdate`** — the website pipeline. The MCP system only
-  *reads* `basetotal_snapshot.json` and `dev_data/*.json` as seeds; it never
-  writes to Qdrant/Webflow.
+- **Separate from the legacy `/REAIupdate` pipeline** — the MCP core uses
+  SQLite and never writes to Qdrant. It reads `basetotal_snapshot.json` and
+  `dev_data/*.json` as seed inputs. Its routine Webflow adapters write only
+  reviewed/staged content; the explicit compatibility helper for MCPs items can
+  create and publish, but it never calls the legacy Qdrant synchronizer.
 - **SQLite catalog** (`data/mcp_catalog.db`) — fast, local, no network.
 - **Email gatekeeper** — `get_development_data` requires a user email. Every
   call captures a lead; email notification is config-gated.
@@ -18,6 +25,24 @@ PDFs, and exposes everything through an MCP server.
   converted to WebP; originals are kept only when compression isn't worth it.
 - **Incremental scanner** — a news_processor-style daemon keeps the catalog
   fresh (new/changed Drive files flow in continuously).
+
+## Pipeline Boundary
+
+The legacy `/REAIupdate` pipeline and the new `/MCP` pipeline coexist but do not
+share an operational database. The legacy path reads and enriches Qdrant
+records. The new path reads the SQLite catalog at `/MCP/data/mcp_catalog.db`.
+Their Webflow adapters can target overlapping collections, so commands must be
+chosen by data source, not by the word `Webflow` in the command name.
+
+- Legacy Qdrant sync: `/REAIupdate/webflow/webflow_sync.py`; it includes an
+  explicit publishing sequence and is not invoked by the MCP worker.
+- New MCP sync: `/MCP/mcp_server/webflow_service.py` and `/MCP/scripts/`; the
+  routine linked-content sync does not create or publish, and the full Property
+  Listings workflow stages changes unless publication is explicitly confirmed.
+- Compatibility-only MCPs helper: `/MCP/mcp_server/webflow.py::upsert_development_item`;
+  it can create and publish MCPs collection items and is not used by routine
+  ingestion.
+- Full map: [`../REAIupdate/PIPELINES.md`](../REAIupdate/PIPELINES.md).
 
 ## Storage
 
@@ -58,7 +83,7 @@ Config: `MCP_IMAGE_MAX_DIM`, `MCP_IMAGE_WEBP_QUALITY`, `MCP_IMAGE_COMPRESS_RATIO
 ├── data/               # SQLite DBs + seed index
 ├── storage/            # downloaded docs/images/text (per development)
 ├── logs/
-├── ecosystem.config.js # PM2 (mcp_server, mcp_scanner)
+├── ecosystem.config.js # PM2 (MCP server, scanner, landing, admin)
 └── requirements.txt
 ```
 
@@ -76,6 +101,33 @@ PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py
 
 # 4. Run the MCP server (stdio)
 /MCP/bin/launch_mcp.sh
+```
+
+## Local location review
+
+The localhost-only admin UI lists developments missing coordinates and lets a
+human search Google, confirm a result on a Google Maps preview, and save the
+latitude, longitude, and address in the MCP catalog. The existing Google key
+stays server-side. Explicit Property Listings actions in the Admin UI queue the
+complete create or update pipeline for selected Webflow items, but never publish
+the site or modify the MCP collection.
+
+```bash
+cd /MCP
+/REAIupdate/reai-venv/bin/python scripts/mcpctl.py locations import-webflow
+/REAIupdate/reai-venv/bin/python scripts/mcpctl.py locations import-webflow --apply
+pm2 start ecosystem.config.js --only mcp_admin,mcp_jobs
+```
+
+Open `http://127.0.0.1:8767/dashboard` to review the queue. Ready rows expose
+single-item full-pipeline actions, and the bulk toolbar can queue selected
+Property Listings. The worker creates or completes each item as a staged draft;
+publication remains a separate confirmed operation. The CLI remains available
+for a single explicit routine sync:
+
+```bash
+# New /MCP linked-content sync; no publication by default
+/REAIupdate/reai-venv/bin/python scripts/mcpctl.py webflow sync --dev <slug>
 ```
 
 ## Validation mode
@@ -113,8 +165,12 @@ Add a new MCP server with command `/MCP/bin/launch_mcp.sh`.
 
 | Tool | Purpose |
 |---|---|
+| `search_developments(query)` | Public name/location lookup. No email required. |
+| `search_by_criteria(...)` | Public filtered and faceted catalog browsing. No email required. |
+| `get_development_summary(development_name)` | Public summary of one development. No email required and no document links. |
+| `recommend_developments(...)` | Public, explainable recommendations from buyer preferences. No email required. |
+| `compare_developments(names, currency)` | Public side-by-side comparison. No email required; official documents remain gated. |
 | `get_development_data(development_name, user_email)` | Metadata + signed PDF links. **Requires email** (gatekeeper). Instructs the LLM to act as a helpful assistant and offer a callback. |
-| `search_developments(query)` | Find developments by name/location. |
 | `request_callback(user_email, development_name?, phone?, notes?)` | Arranges for a Casamigo agent to contact the user (extra info, missing docs, quotes, site visits, financing). |
 
 ## Callback flow

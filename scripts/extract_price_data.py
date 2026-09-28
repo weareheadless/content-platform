@@ -3,7 +3,8 @@
 Unified price-data extraction for ALL developments.
 
 Thin trigger over the unified sync core (mcp_server.sync). For every dev's
-price lists, sync's 2-question call fills price range + price/sqm (each only
+price lists, sync's 3-question call fills price range + price/sqm + unit surface
+(each only
 when missing, or --force). All marker/currency/history logic lives in the
 core — this script is just the CLI over sync.sync_development.
 
@@ -28,7 +29,9 @@ log = logging.getLogger("extract_price_data")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract price range + price/sqm for all devs")
+    parser = argparse.ArgumentParser(
+        description="Extract price range, price/sqm, and unit surface for all devs",
+    )
     parser.add_argument("--dev", type=str, default=None, help="Process a single dev slug")
     parser.add_argument("--all", action="store_true", help="Process all devs with price lists")
     parser.add_argument("--force", action="store_true", help="Re-extract even if already done")

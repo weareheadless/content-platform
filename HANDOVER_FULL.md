@@ -4,6 +4,10 @@
 > **Audience:** Next AI agent continuing this project  
 > **Location:** `/MCP`  
 > **Read first:** `HANDOVER.md`, `ARCHITECTURE.md`, `NORMALIZATION.md`
+>
+> **Historical snapshot:** For the current `/MCP` versus legacy Qdrant boundary,
+> read `/REAIupdate/PIPELINES.md` first. This file is extraction history, not a
+> Webflow publication guide.
 
 ---
 
@@ -11,7 +15,9 @@
 
 The MCP (Model Context Protocol) server is a catalog of ~371 real estate developments in the Riviera Maya, with **8,456 documents** across **2 providers** (OpenRouter + Entrim). It crawls Google Drive folders, classifies documents, extracts text (OCR via vision model), extracts structured data (price ranges, amenities, descriptions), computes price/sqm, captions images, and serves everything via an MCP API.
 
-**All 126 tests pass.** Run with: `cd /MCP && /REAIupdate/reai-venv/bin/python -m unittest discover -s tests`
+**Historical test snapshot:** 126 tests passed. Current verification uses
+`cd /MCP && /REAIupdate/reai-venv/bin/python -m unittest discover -s tests`;
+the current suite has 393 passing tests.
 
 ---
 

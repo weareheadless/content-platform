@@ -105,7 +105,7 @@
       <div class="pills">
         {% if dev.location %}<span class="pill">{{ dev.location }}</span>{% endif %}
         {% if dev.delivery %}<span class="pill">Delivery <b>{{ dev.delivery }}</b>{% if dev.delivery_status %}<span class="acc">{{ dev.delivery_status.replace('_', ' ') }}</span>{% endif %}</span>{% endif %}
-        {% if dev.marketer %}<span class="pill">By {{ dev.marketer }}</span>{% endif %}
+        {% if dev.developer %}<span class="pill">Developer {{ dev.developer }}</span>{% endif %}
       </div>
     </div>
     {% if gallery %}

@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Webflow CMS sync — keeps the "Developments" collection in sync with the MCP
-catalog AS PART OF the ingestion pipeline.
+"""Webflow CMS helpers for explicit creation and linked-item synchronization.
 
-Every scanner cycle upserts a Webflow CMS item for each development whose data
-changed (create when the MCP slug is new, patch the text fields when data
-changes). `scripts/sync_webflow.py --all` is the one-time/scheduled backfill
-that creates every missing item.
+Routine ingestion must not call the create/update helper here. The catalog
+service only patches reviewed durable links; new items and publication use an
+explicit reviewed workflow.
 
 Only TEXT fields are synced (the SEO/marketing shell). Gallery images stay in
 the dynamic iframe — they are served via signed, expiring URLs, so they must
@@ -16,7 +14,7 @@ are set.
 
 Expected Webflow collection fields (name — used for the API key lookup):
   Name, MCP Slug, Location, Zone, Property Type, Delivery, Delivery Status,
-  Marketer, Price Range, Price Sqm, Unit Types, Amenities, Description,
+  Price Range, Price Sqm, Unit Types, Amenities, Description,
   Listing URL, Last Verified
 """
 import logging
@@ -24,7 +22,7 @@ import time
 
 import requests
 
-from . import catalog, config, db
+from . import catalog, config, db, price_sqm
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +32,7 @@ INDEX_TTL_SECONDS = 300
 # ── Deterministic EN -> ES (Mexico) lookup tables ───────────────────────────
 # No LLM calls. Used to populate the secondary (ES) Webflow locale for the
 # enumerable fields. Price/currency are NOT translated (the site's currency
-# selector handles display), and proper nouns (name/location/zone/marketer)
+# selector handles display), and proper nouns (name/location/zone)
 # stay identical (Webflow inherits them from the primary locale).
 
 _ES_PROPERTY_TYPES = {
@@ -422,10 +420,11 @@ def _price_sqm_text(dev: dict) -> str:
     """Inline price/sqm per unit type, e.g. 'Studio ~65,000 | 1 Bed ~70,000'."""
     seen: dict[str, float] = {}
     try:
-        for r in db.get_price_sqm_for_dev(dev["slug"]):
-            for col in db.PRICE_SQM_COLUMNS:
-                if r.get(col) is not None:
-                    seen[col] = r[col]
+        merged = price_sqm.merge_rows(db.get_price_sqm_for_dev(dev["slug"]))
+        seen = {
+            col: merged[col] for col in db.PRICE_SQM_COLUMNS
+            if merged.get(col) is not None
+        }
     except Exception:
         pass
     parts = []
@@ -445,6 +444,15 @@ def _as_text(value) -> str:
     if isinstance(value, list):
         return ", ".join(str(v) for v in value)
     return str(value or "")
+
+
+def _nonempty_fields(fields: dict) -> dict:
+    """Drop absent values so updates cannot erase historical CMS content."""
+    return {
+        key: value
+        for key, value in fields.items()
+        if value is not None and value != "" and value != [] and value != {}
+    }
 
 
 def public_slug(dev: dict) -> str:
@@ -492,7 +500,6 @@ def _item_fields(dev: dict) -> dict:
         "property-type": dev.get("property_type") or "",
         "delivery": dev.get("delivery") or "",
         "delivery-status": dev.get("delivery_status") or "",
-        "marketer": dev.get("marketer") or "",
         "price-range": structured.get("price_range") or "",
         "price-sqm": _price_sqm_text(dev),
         "unit-types": _as_text(structured.get("unit_types")),
@@ -574,11 +581,13 @@ def _sync_es_locale(item_id: str, es_fields: dict, localized_create: bool = Fals
 
 
 def upsert_development_item(dev: dict, dry_run: bool = False) -> str:
-    """Create or update the Webflow CMS item for a development.
+    """Explicit legacy helper to create or update a Webflow CMS item.
 
     Also pushes Spanish (ES) text to the secondary locale (deterministic
     lookup translations, no LLM calls) and publishes both locales. Returns
     'created' | 'updated' | 'skipped' (skipped when not configured).
+
+    Do not call this from ingestion or periodic synchronization.
     """
     global _items_cache_ts
     if not configured():
@@ -601,10 +610,11 @@ def upsert_development_item(dev: dict, dry_run: bool = False) -> str:
     try:
         localized_create = False
         if existing:
+            update_fields = _nonempty_fields(fields)
             resp = _with_retry(
                 requests.patch,
                 f"{API_BASE}/collections/{config.WEBFLOW_COLLECTION_ID}/items/{existing}",
-                headers=_headers(), json={"fieldData": fields}, timeout=30)
+                headers=_headers(), json={"fieldData": update_fields}, timeout=30)
             resp.raise_for_status()
             item_id = existing
         else:
@@ -664,20 +674,11 @@ def upsert_development_item(dev: dict, dry_run: bool = False) -> str:
 
 
 def sync_catalog(dry_run: bool = False) -> dict:
-    """Backfill: create/update Webflow items for every dev with documents.
+    """Backfill only already-linked Webflow items.
 
-    Returns counts {created, updated, skipped}. With dry_run=True it only
-    reports what would happen (no API writes).
+    New items are intentionally not created here. With dry_run=True it reports
+    linked changes without writing.
     """
-    if not configured():
-        return {"created": 0, "updated": 0, "skipped": 0}
-    stats = {"created": 0, "updated": 0, "skipped": 0}
-    for dev in db.list_developments(limit=100000):
-        docs = db.get_documents(dev["slug"])
-        if not docs:
-            continue  # nothing to show yet — will be created when ingested
-        try:
-            stats[upsert_development_item(dev, dry_run=dry_run)] += 1
-        except Exception as e:
-            log.warning(f"webflow: {dev['slug']} failed: {e}")
-    return stats
+    from . import webflow_service
+
+    return webflow_service.sync_linked_catalog(dry_run=dry_run)

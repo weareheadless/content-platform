@@ -266,6 +266,45 @@ class ClassifyFileTest(unittest.TestCase):
     def test_classifies_brochure(self):
         self.assertEqual(classifier.classify_file("Brochure.pdf", "", "application/pdf"), "brochure")
 
+    def test_payment_filename_overrides_price_list_folder(self):
+        self.assertEqual(
+            classifier.classify_file(
+                "DESCUENTOS AUTORIZADOS BOJO -AGOSTO 2026.pdf",
+                "2. Lista de precios",
+                "application/pdf",
+            ),
+            "financing_plan",
+        )
+
+    def test_payment_filename_variants_are_financing(self):
+        for name in ("MGLR_Esquemas_240620.pdf", "MetodosdePago2.pdf"):
+            self.assertEqual(
+                classifier.classify_file(name, "2. Lista de precios", "application/pdf"),
+                "financing_plan",
+            )
+
+    def test_refines_payment_only_price_list(self):
+        self.assertEqual(
+            classifier.refine_document_type(
+                "price_list",
+                {"financing_plan": "30% during construction", "price_range": None},
+                "ESQUEMA DE PAGOS: 30% enganche, 70% contra entrega",
+            ),
+            "financing_plan",
+        )
+
+    def test_keeps_price_list_with_unit_price_evidence(self):
+        data = {
+            "financing_plan": "30% during construction",
+            "price_range": "3,711,602 - 8,751,329 MXN",
+        }
+        self.assertEqual(
+            classifier.refine_document_type(
+                "price_list", data, "Prices from $3,711,602 MXN; 30% enganche",
+            ),
+            "price_list",
+        )
+
     def test_image_price_list_classified(self):
         """An image price list (e.g. 'lista de precios.png' in a 'lista de
         precios' folder) must be classified as price_list, not 'other'."""

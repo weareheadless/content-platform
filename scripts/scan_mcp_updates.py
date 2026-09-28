@@ -4,8 +4,8 @@ Incremental scanner — keeps the MCP catalog fresh.
 
 Runs as a daemon (PM2). Each cycle:
   1. Re-seeds the catalog from BaseTotal + dev_data (picks up new devs).
-  2. For every development with a Drive folder, lists files and processes
-     only NEW or CHANGED ones (md5 comparison against the catalog).
+      2. For every development with a Drive folder, lists files and processes
+      only NEW or CHANGED ones (MD5, or Drive modifiedTime for Workspace files).
   3. New/changed files flow through the same pipeline as the initial crawl:
      classify -> download -> compress -> extract text -> record.
 
@@ -16,6 +16,7 @@ Usage:
   python scripts/scan_mcp_updates.py [--once] [--cycle-seconds N]
 """
 import argparse
+import json
 import logging
 import sys
 import time
@@ -26,8 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, compressor, extractor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
-from mcp_server import extract_info, normalize, sync, webflow  # noqa: E402
+from mcp_server import extract_info, normalize, sync  # noqa: E402
+from mcp_server import scan_service, webflow_service  # noqa: E402
 from mcp_server import structure_classifier  # noqa: E402
+from mcp_server import change_detection  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -41,15 +44,67 @@ CYCLE_SLEEP_SECONDS = int(config.__dict__.get("SCAN_CYCLE_SECONDS", 3600))
 # to avoid duplication between the scanner and the classifier.
 
 
-def should_process(existing_md5: str | None, new_md5: str | None) -> bool:
+def should_process(existing_md5: str | None, new_md5: str | None,
+                   existing_modified_time: str | None = None,
+                   new_modified_time: str | None = None) -> bool:
     """Decide whether a file needs reprocessing.
 
-    A file is processed when it is new (no existing md5) or its content
-    changed (md5 differs). Unchanged files are skipped.
+    Compatibility wrapper for older callers/tests. The scanner itself passes
+    complete Drive/catalog rows to ``change_detection.file_needs_processing``
+    so an existing null-MD5 row can fall back to modified time.
     """
-    if existing_md5 is None:
+    if existing_md5 is None and existing_modified_time is None:
         return True
-    return existing_md5 != new_md5
+    # Preserve the historical two-argument helper contract. The production
+    # path uses complete rows below, so it still gets the modified-time
+    # fallback instead of this ambiguous legacy case.
+    if (existing_md5 is not None and new_md5 is None
+            and existing_modified_time is None and new_modified_time is None):
+        return True
+    return change_detection.file_needs_processing(
+        {"md5": existing_md5, "modified_time": existing_modified_time},
+        {"md5Checksum": new_md5, "modifiedTime": new_modified_time},
+    )
+
+
+def _structure_plan(slug: str, files: list[dict]) -> dict:
+    """Resolve folder structure once per unchanged Drive tree.
+
+    Structure classification is an LLM call. It used to run for every
+    development on every hourly scan, even when no file or folder changed.
+    Cache the compact plan alongside the fingerprint so unchanged aggregate
+    folders do not spend tokens repeatedly.
+    """
+    fingerprint = change_detection.structure_fingerprint(files)
+    state = db.get_drive_scan_state(slug) or {}
+    if state.get("last_structure_hash") == fingerprint:
+        raw_plan = state.get("last_structure_plan")
+        try:
+            cached = json.loads(raw_plan) if raw_plan else None
+        except (TypeError, ValueError):
+            cached = None
+        if isinstance(cached, dict) and isinstance(cached.get("sub_developments"), list):
+            log.debug("[%s] folder structure unchanged; skipped LLM classification", slug)
+            return {
+                "sub_developments": cached["sub_developments"],
+                "root_files": [
+                    f for f in files
+                    if "/" not in (f.get("path") or "").strip("/")
+                ],
+                "flagged": [],
+                "main_documents": [],
+                "fallback": cached.get("fallback", False),
+            }
+
+    log.info("[%s] resolving changed/new folder structure", slug)
+    plan = structure_classifier.resolve_sub_developments(files, slug)
+    db.update_drive_structure_state(
+        slug,
+        fingerprint,
+        {"sub_developments": plan.get("sub_developments") or [],
+         "fallback": bool(plan.get("fallback"))},
+    )
+    return plan
 
 
 def detect_fresh_tag(filename: str | None) -> str | None:
@@ -72,6 +127,8 @@ def recompute_delivery_statuses() -> int:
     """
     updated = 0
     for dev in db.list_developments(limit=100000):
+        if (dev.get("lifecycle_state") or "active") != "active":
+            continue
         raw = dev.get("delivery")
         if not raw:
             continue
@@ -95,9 +152,14 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
     slug = structure_classifier.create_sub_development(parent_slug, sub)
     if slug is None:
         return
-    # Crawl the sub-development's files (those under its folder path).
-    sub_files = [f for f in all_files if (f.get("path") or "").startswith(path)]
-    _crawl_sub_files(slug, sub_files)
+    # Candidate creation is deliberately separated from ingestion. The worker
+    # owns initial-ingest jobs so a scanner pass cannot publish or make a new
+    # development public as a side effect of structure discovery.
+    try:
+        db.enqueue_job("initial_ingest", slug, requested_by="scanner",
+                       progress={"parent_slug": parent_slug, "folder_path": path})
+    except Exception:
+        log.exception(f"[{parent_slug}] could not queue initial ingest for {slug}")
 
 
 def _crawl_sub_files(slug: str, files: list[dict]) -> int:
@@ -181,14 +243,18 @@ def _crawl_sub_files(slug: str, files: list[dict]) -> int:
     return count
 
 
-def process_new_files(dev: dict) -> int:
+def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) -> int:
     """Process new/changed files for one development. Returns count."""
     slug = dev["slug"]
     folder_id = dev.get("drive_folder_id")
     if not folder_id:
         return 0
 
-    files = drive.list_folder_files(folder_id)
+    snapshot = snapshot or drive.list_folder_snapshot(folder_id)
+    if snapshot.status != "complete":
+        log.warning(f"[{slug}] skipping incomplete Drive snapshot ({snapshot.status})")
+        return 0
+    files = snapshot.files
 
     # ── Sub-development detection ─────────────────────────────────────────
     # A developer/aggregate folder can contain MULTIPLE complete developments
@@ -196,7 +262,7 @@ def process_new_files(dev: dict) -> int:
     # Detect them and process each as its OWN development, so the parent only
     # keeps its root-level files. Without this, all projects get lumped under
     # the parent slug and its page shows the wrong brochures/price lists.
-    plan = structure_classifier.resolve_sub_developments(files, slug)
+    plan = _structure_plan(slug, files)
     if plan.get("sub_developments"):
         log.info(f"[{slug}] Detected {len(plan['sub_developments'])} sub-developments: "
                  f"{[s.get('name') for s in plan['sub_developments']]}")
@@ -232,8 +298,10 @@ def process_new_files(dev: dict) -> int:
     for f in files:
         file_id = f["id"]
         existing = db.get_document_by_drive_id(slug, file_id)
-        if not should_process(existing.get("md5") if existing else None, f.get("md5Checksum")):
+        if not change_detection.file_needs_processing(existing, f):
             continue  # unchanged
+        if existing and existing.get("doc_type_override"):
+            f["doc_type"] = existing["doc_type_override"]
 
         mime = f.get("mimeType", "")
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
@@ -367,6 +435,11 @@ def process_new_files(dev: dict) -> int:
                     slug, file_id, doc_type, llm_result, config.LLM_TEXT_MODEL
                 )
                 sync._apply_delivery(dev, llm_result)
+                # store_extraction may refine a payment-only price list into a
+                # financing_plan after seeing its contents. Do not run the
+                # price/sqm path on that document below.
+                stored = db.get_document_by_drive_id(slug, file_id)
+                doc_type = (stored or {}).get("doc_type", doc_type)
                 log.info(f"[{slug}] re-extracted {doc_type} ({file_id})")
 
         # Phase 3: price/sqm — re-extract on a changed price_list using the
@@ -391,7 +464,9 @@ def process_new_files(dev: dict) -> int:
     return new_count
 
 
-def remove_stale_documents(dev: dict) -> int:
+def remove_stale_documents(
+    dev: dict, snapshot: drive.DriveSnapshot | None = None
+) -> int:
     """Remove catalog documents whose Drive file no longer exists.
 
     When a developer deletes a file from Drive (e.g. removes an old price
@@ -403,13 +478,16 @@ def remove_stale_documents(dev: dict) -> int:
     if not folder_id:
         return 0
 
-    # Current files in Drive (by id).
-    try:
-        files = drive.list_folder_files(folder_id)
-    except Exception as e:
-        log.warning(f"[{slug}] stale-scan listing failed: {e}")
+    snapshot = snapshot or drive.list_folder_snapshot(folder_id)
+    if snapshot.status != "complete":
+        log.warning(
+            f"[{slug}] stale reconciliation skipped for {snapshot.status} snapshot"
+        )
         return 0
-    drive_ids = {f["id"] for f in files}
+    if not snapshot.files:
+        log.warning(f"[{slug}] stale reconciliation skipped for empty snapshot")
+        return 0
+    drive_ids = {f["id"] for f in snapshot.files}
 
     # Catalog documents for this dev.
     removed = 0
@@ -424,12 +502,33 @@ def remove_stale_documents(dev: dict) -> int:
 
 def run_cycle() -> dict:
     """One scan cycle. Returns summary."""
-    # 1. Re-seed (picks up new developments from BaseTotal/dev_data).
+    # 1. Verify global Drive access before any source reconciliation or scan.
+    drive_ok, drive_error = drive.check_access()
+    if not drive_ok:
+        try:
+            db.open_review_case(
+                "pipeline_failure", "high", "Global Drive preflight failed",
+                evidence={"error": drive_error}, dedupe_key="drive_preflight",
+            )
+        except Exception:
+            log.exception("Could not persist global Drive preflight failure")
+        log.error("Cycle stopped before project scans: global Drive preflight failed")
+        return {
+            "scanned": 0,
+            "new_files": 0,
+            "stale_removed": 0,
+            "webflow_created": 0,
+            "webflow_updated": 0,
+            "delivery_updated": 0,
+            "seed": {},
+            "drive_error": drive_error,
+        }
+
+    # 2. Re-seed only after global Drive access is confirmed.
     seed_summary = seeds.seed_catalog()
 
-    # 2. Scan all devs with drive folders.
-    devs = db.list_developments(limit=100000)
-    devs = [d for d in devs if d.get("drive_folder_id")]
+    # 3. Scan active developments with a usable current/legacy mapping.
+    devs = scan_service.periodic_targets()
 
     total_new = 0
     total_removed = 0
@@ -438,10 +537,30 @@ def run_cycle() -> dict:
     webflow_updated = 0
     for dev in devs:
         try:
-            n = process_new_files(dev)
+            mapping = scan_service.mapping_for_scan(dev)
+            folder_id = (mapping or {}).get("folder_id") or dev.get("drive_folder_id")
+            if not folder_id:
+                continue
+            scan_dev = dict(dev, drive_folder_id=folder_id)
+            if mapping and mapping.get("folder_url"):
+                scan_dev["drive_url"] = mapping["folder_url"]
+            snapshot = drive.list_folder_snapshot(folder_id)
+            persisted_dev = db.get_development(dev["slug"])
+            scan_state = None
+            if persisted_dev is not None:
+                scan_state = scan_service.record_snapshot(dev, snapshot)
+                if snapshot.status != "complete" or not snapshot.files:
+                    if scan_state["source_health"] in {"unreachable", "empty"}:
+                        try:
+                            webflow_service.patch_source_health(dev["slug"])
+                        except Exception as e:
+                            log.warning(f"[{dev['slug']}] source-health sync failed: {e}")
+                    scanned += 1
+                    continue
+            n = process_new_files(scan_dev, snapshot)
             total_new += n
             # Remove docs whose Drive file no longer exists (stale price lists).
-            r = remove_stale_documents(dev)
+            r = remove_stale_documents(scan_dev, snapshot)
             total_removed += r
             scanned += 1
             if n or r:
@@ -457,30 +576,14 @@ def run_cycle() -> dict:
                         log.info(f"[{dev['slug']}] sync: {synced}")
                 except Exception as e:
                     log.exception(f"[{dev['slug']}] sync failed: {e}")
-            # Webflow CMS item — reconcile every dev as the loop reaches it.
-            # The scanner is naturally rate-limited per dev (Drive listing,
-            # OCR, extraction API calls), so each dev's Webflow item is
-            # created/updated inline with the same cadence — no artificial cap
-            # or batch needed. upsert_development_item creates a new item
-            # (with the city-suffixed slug) when mcp-slug is absent, or
-            # updates the existing one.
-            #
-            # Only push devs that actually have documents (were crawled). A
-            # dev with no documents has no data to show — creating an empty
-            # Webflow item pollutes the CMS with blank listings (and, if
-            # localization isn't enabled, non-localized items that can't be
-            # fixed later).
-            if webflow.configured() and db.get_documents(dev["slug"]):
+            if persisted_dev is not None and scan_state is not None:
+                scan_service.mark_ingestion_complete(dev["slug"])
+                # Only an explicitly linked MCP item may receive routine
+                # content updates; new Webflow items require a publish job.
                 try:
-                    wf = webflow.upsert_development_item(dev)
-                    if wf == "created":
-                        webflow_created += 1
-                        log.info(f"[{dev['slug']}] webflow: created")
-                    elif wf == "updated":
+                    wf = webflow_service.patch_linked_content(dev["slug"])
+                    if wf.get("status") == "updated":
                         webflow_updated += 1
-                        log.info(f"[{dev['slug']}] webflow: updated")
-                    elif wf == "skipped":
-                        log.info(f"[{dev['slug']}] webflow: skipped")
                 except Exception as e:
                     log.exception(f"[{dev['slug']}] webflow sync failed: {e}")
         except Exception as e:

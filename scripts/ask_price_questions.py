@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 The whole extraction in one function: send a price list to the LLM and ask
-TWO questions — (1) price range, (2) price per square meter per unit type.
+THREE questions — (1) price range, (2) price per square meter per unit type,
+(3) minimum and maximum unit surface in square meters.
 
 Usage:
   python3 scripts/ask_price_questions.py [SLUG ...]     (default: zonna aak aflora agualuna)
@@ -39,7 +40,7 @@ def ask_one(dev: dict) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Ask the LLM 2 questions per price list")
+    parser = argparse.ArgumentParser(description="Ask the LLM 3 questions per price list")
     parser.add_argument("slugs", nargs="*", default=["zonna", "aak", "aflora", "agualuna"])
     args = parser.parse_args()
 

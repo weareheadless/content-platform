@@ -16,6 +16,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import image_caption  # noqa: E402
 from mcp_server import classifier, drive, image_compressor  # noqa: E402
+from mcp_server.drive import DriveSnapshot  # noqa: E402
+
+
+def _snapshot(files):
+    return DriveSnapshot(
+        status="complete", folder_id="folder-1", folder_name="Test Dev",
+        files=files, subfolders=[],
+    )
 
 
 class IsRealEstateImageTest(unittest.TestCase):
@@ -154,8 +162,8 @@ class FindBetterImagesTest(unittest.TestCase):
                                return_value=self._dev(slug)), \
              mock.patch.object(image_caption.db, "get_documents",
                                return_value=existing_docs), \
-             mock.patch.object(drive, "list_folder_files",
-                               return_value=files), \
+             mock.patch.object(drive, "list_folder_snapshot",
+                                return_value=_snapshot(files)), \
              mock.patch.object(classifier, "classify_file",
                                return_value="other"), \
              mock.patch.object(classifier, "score_image",
@@ -190,8 +198,8 @@ class FindBetterImagesTest(unittest.TestCase):
         with mock.patch.object(image_caption.db, "get_development",
                                return_value=self._dev(slug)), \
              mock.patch.object(image_caption.db, "get_documents", return_value=[]), \
-             mock.patch.object(drive, "list_folder_files",
-                               return_value=files), \
+             mock.patch.object(drive, "list_folder_snapshot",
+                                return_value=_snapshot(files)), \
              mock.patch.object(classifier, "classify_file",
                                return_value="other"), \
              mock.patch.object(classifier, "score_image",

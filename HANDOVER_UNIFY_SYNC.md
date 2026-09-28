@@ -1,8 +1,12 @@
 # HANDOVER — Unify the update paths into one sync core
 
-**Status:** Implemented (2026-08-10) — `mcp_server/sync.py` created; delivery added to the full-doc prompt; `smart_re_extract.py`, `scan_mcp_updates.py`, `extract_price_data.py` are thin triggers. `tests/test_sync.py` (18 tests) added; full suite 193 passing via `python -m unittest discover -s tests`.
+**Status:** Implemented (2026-08-10) — `mcp_server/sync.py` created; delivery added to the full-doc prompt; `smart_re_extract.py`, `scan_mcp_updates.py`, `extract_price_data.py` are thin triggers. `tests/test_sync.py` (18 tests) added. The historical suite had 193 passing tests; current verification uses `python -m unittest discover -s tests` (393 passing).
 **Date:** 2026-08-10
 **Goal:** Collapse the fragmented update paths (scanner / smart re-extract / extract_price_data / backfill) into **one shared extraction core** so they can't drift, and add **delivery** to that core. A fresh AI should be able to implement this spec top-to-bottom.
+
+> **Pipeline boundary:** This document describes the new `/MCP` extraction
+> pipeline. Its Webflow adapters and the separate legacy Qdrant pipeline are
+> mapped in `/REAIupdate/PIPELINES.md`.
 
 ---
 
@@ -25,7 +29,7 @@ The fix: **one core (`mcp_server/sync.py`) that owns "what's missing" + "how to 
 
 | Module | Function | Purpose |
 |---|---|---|
-| `mcp_server/price_sqm.py` | `extract_price_data(dev_name, price_list_path, extra_doc_paths)` | **THE** price extraction: ONE LLM call, `PRICE_DATA_PROMPT`, asks 2 questions (price_range + price_per_sqm). Returns `{price_range, currency, price_per_sqm, notes}` or None. |
+| `mcp_server/price_sqm.py` | `extract_price_data(dev_name, price_list_path, extra_doc_paths)` | **THE** price extraction: ONE LLM call, `PRICE_DATA_PROMPT`, asks 3 questions (price_range + price_per_sqm + unit surface range). Returns `{price_range, currency, price_per_sqm, size_m2_min, size_m2_max, notes}` or None. |
 | `mcp_server/price_sqm.py` | `_extract_price_sqm_with_fallback(...)` | Thin wrapper over `extract_price_data` (kept as the shared entry point for back-compat). |
 | `mcp_server/price_sqm.py` | `_call_llm_json(prompt, max_tokens=4000)` | Text LLM call — streaming + `thinking` disabled (see §6). |
 | `mcp_server/price_sqm.py` | `_reject_invented_psqm(result, text, extra_texts)` | Anti-hallucination guard: price/sqm values only kept if price+size markers exist in price list OR extra docs. Sets `NO_PRICE_SIZE_MARKER` in notes. |
@@ -73,7 +77,7 @@ def needs_delivery(dev) -> bool               # NEW: raw delivery missing OR par
 def sync_development(dev, dry_run=False) -> dict:
     """Check EVERY field for one development and fill what's missing.
     Returns stats {price_range, price_sqm, amenities, description, delivery, captions}."""
-    # 1. prices: one 2-question call → extracted + price_sqm (+ history on change)
+    # 1. prices: one 3-question call → extracted + price_sqm (+ history on change)
     # 2. full doc: amenities/description/unit_types (+ delivery) → extracted
     # 3. delivery: from the full-doc result → developments.delivery + parse_delivery date/status
     # 4. captions: caption_development_images (capped 8/dev)
@@ -178,7 +182,10 @@ When moving `_do_price_data` into `sync.py`, preserve these behaviors **exactly*
 - **Vision model** (`Qwen/Qwen3.6-27B`): `thinking: disabled` does **NOT** work on it. Caption/classify calls need **`IMAGE_CAPTION_MAX_TOKENS=2000`** (config) — with 200 they hit `finish=length` with empty content (this is why captions were silently broken before). `caption_image` and `classify_image` in `image_caption.py` already use it — don't regress to 200.
 - **Vision provider is expensive** — captions capped at `IMAGE_CAPTION_MAX=8` per dev.
 - Shared chat helper: `mcp_server/extractor.py::chat_completion(messages, model, max_tokens, response_format, timeout, api_key, base_url, extra_body)` — returns `(content, finish_reason)` or `(None, None)`. Streaming fixes gateway 504s.
-- Tests currently skip `test_compare.py` and `test_search.py` because the `mcp` SDK isn't installed in the dev env (import `mcp.server.mcpserver` fails). Run: `python3 -m pytest tests/ -q --ignore=tests/test_compare.py --ignore=tests/test_search.py` (153 passing as of 2026-08-10).
+- The old validation command skipped `test_compare.py` and `test_search.py` because
+  the MCP SDK was unavailable in that environment. Current validation uses the
+  configured venv and `python -m unittest discover -s tests`; do not use the old
+  pytest command as the source of current test status.
 
 ---
 
@@ -204,7 +211,7 @@ When moving `_do_price_data` into `sync.py`, preserve these behaviors **exactly*
 - [ ] A dev with a transient LLM failure on a data-bearing price list is **re-attempted** next run (not permanently marked).
 - [ ] The scanner's price/sqm path uses the same marker/currency/history logic as the smart scan (no divergence).
 - [ ] `smart_re_extract --all --dry-run` and the 20-dev real run produce the same price/caption/description fill results as before the refactor (plus new delivery fills).
-- [ ] Full suite passes: `python3 -m pytest tests/ -q --ignore=tests/test_compare.py --ignore=tests/test_search.py`.
+- [x] Full suite passes: `/REAIupdate/reai-venv/bin/python -m unittest discover -s tests` (393 passing in the current verification).
 - [ ] `get_development_data` / `compare_developments` MCP output shows delivery for a dev whose docs state it (e.g. one previously missing it).
 
 ---

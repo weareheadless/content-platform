@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Webflow CMS backfill — keeps the "Developments" collection in sync with the
-catalog. The scanner upserts per change during its cycle; this script is the
-one-time / scheduled catch-up (creates every missing item, updates the rest).
+Webflow CMS backfill for already-reviewed MCP links.
+
+This script never creates a missing item or publishes a Property Listing.
 
 Only TEXT fields are synced; gallery images stay in the dynamic iframe.
 
 Usage:
   python scripts/sync_webflow.py --dry-run   # report only, no API writes
-  python scripts/sync_webflow.py --all       # create/update every dev with docs
+  python scripts/sync_webflow.py --all       # update linked devs with docs
 """
 import argparse
 import logging

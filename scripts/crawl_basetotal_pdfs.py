@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import config, db  # noqa: E402
 from mcp_server import drive, classifier, extractor, compressor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
-from mcp_server import structure_classifier  # noqa: E402
+from mcp_server import structure_classifier, job_service  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -60,16 +60,20 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
     Uses the shared structure-classifier logic to decide whether the
     sub-development should become its own development (skips parent content
     folders, incomplete folders, known devs, and existing devs), then creates
-    it and crawls its files. Same single source of truth as the scanner.
+    it and queues its initial ingest. The worker owns ingestion so structure
+    discovery cannot become an untracked crawl.
     """
-    name = sub.get("name") or ""
     path = sub.get("path") or ""
     slug = structure_classifier.create_sub_development(parent_slug, sub)
     if slug is None:
         return
-    # Crawl the sub-development's files (those under its folder path).
-    sub_files = [f for f in all_files if (f.get("path") or "").startswith(path)]
-    _crawl_files(slug, sub_files)
+    try:
+        job_service.enqueue(
+            "initial_ingest", slug, requested_by="crawl",
+            progress={"parent_slug": parent_slug, "folder_path": path},
+        )
+    except Exception:
+        log.exception(f"[{parent_slug}] could not queue initial ingest for {slug}")
 
 
 def _crawl_files(slug: str, files: list[dict]) -> int:
@@ -93,6 +97,8 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         existing = db.get_document_by_drive_id(slug, file_id)
         if existing and existing.get("md5") == f.get("md5Checksum"):
             continue
+        if existing and existing.get("doc_type_override"):
+            doc_type = existing["doc_type_override"]
 
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
             subdir, ext = config.DOCS_DIR_NAME, ".pdf"
@@ -155,7 +161,7 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
     return downloaded
 
 
-def process_development(dev: dict) -> dict:
+def process_development(dev: dict, snapshot: drive.DriveSnapshot | None = None) -> dict:
     """Crawl a single development. Returns a summary dict."""
     slug = dev["slug"]
     folder_id = dev.get("drive_folder_id")
@@ -164,20 +170,16 @@ def process_development(dev: dict) -> dict:
 
     db.set_crawl_state(slug, "scanning")
     log.info(f"[{slug}] Listing Drive folder {folder_id} ...")
+    snapshot = snapshot or drive.list_folder_snapshot(folder_id)
+    if snapshot.status != "complete":
+        error = snapshot.error or f"Drive snapshot status: {snapshot.status}"
+        db.set_crawl_state(slug, "failed", error=error[:500])
+        log.warning(f"[{slug}] Crawl stopped before ingest: {error}")
+        return {"slug": slug, "status": snapshot.status, "files": 0,
+                "downloaded": 0, "error": error[:200]}
 
-    files = drive.list_folder_files(folder_id)
+    files = snapshot.files
     log.info(f"[{slug}] Found {len(files)} relevant files")
-
-    # Transient Drive listing failures can return a suspiciously small subset
-    # (e.g. Alux 33 returned only 2 registration forms on first pass, but a
-    # re-list found 19 real docs). If we found very few files, re-list once to
-    # confirm before treating the folder as (nearly) empty.
-    if 0 < len(files) < config.MIN_FILES_RETRY_THRESHOLD:
-        log.warning(f"[{slug}] Only {len(files)} files found — re-listing to rule out a transient failure")
-        retry_files = drive.list_folder_files(folder_id)
-        if len(retry_files) > len(files):
-            log.info(f"[{slug}] Re-list found {len(retry_files)} files (was {len(files)}) — using re-listed set")
-            files = retry_files
 
     # Detect sub-developments (properties, not developers). If the folder
     # contains complete sub-developments, we process them separately and only
@@ -249,6 +251,13 @@ def process_development(dev: dict) -> dict:
         # classification improvements.
         existing = db.get_document_by_drive_id(slug, file_id)
         if existing and existing.get("md5") == f.get("md5Checksum"):
+            # Preserve a content-aware financing classification when the
+            # filename/path fallback still calls the unchanged file a price_list.
+            if existing.get("doc_type_override"):
+                doc_type = existing["doc_type_override"]
+            elif (existing.get("doc_type") == "financing_plan"
+                    and doc_type == "price_list"):
+                doc_type = existing["doc_type"]
             if existing.get("doc_type") != doc_type:
                 db.upsert_document({
                     "dev_slug": slug,
@@ -267,6 +276,9 @@ def process_development(dev: dict) -> dict:
                     "extracted_at": existing.get("extracted_at"),
                 })
             continue
+
+        if existing and existing.get("doc_type_override"):
+            doc_type = existing["doc_type_override"]
 
         # Determine storage subdir + extension.
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:

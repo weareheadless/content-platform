@@ -1,8 +1,16 @@
 # HANDOVER — Webflow integration + data extraction audit
 
+> **Pipeline boundary:** This handover covers the `/MCP` Webflow adapters. It is
+> not the legacy Qdrant-to-Webflow synchronizer at
+> `/REAIupdate/webflow/webflow_sync.py`. See [`../REAIupdate/PIPELINES.md`](../REAIupdate/PIPELINES.md)
+> before running any Webflow command.
+>
+> This is a historical audit snapshot. The current command and publication
+> contract is maintained in `/REAIupdate/PIPELINES.md` and `scripts/README.md`.
+
 **Status:** Handover to a new coding AI (2026-08-11)
 **Branch:** `main` (identity: Ben <ben@jamin.io>)
-**Tests:** `cd /MCP && /REAIupdate/reai-venv/bin/python -m unittest discover -s tests` → **215 passing** (pytest NOT installed in the venv).
+**Historical tests:** `cd /MCP && /REAIupdate/reai-venv/bin/python -m unittest discover -s tests` → **215 passing**. The current verified suite is **393 passing**; pytest is not installed in the venv.
 
 You are now in charge of two sequential steps:
 1. **Finalize + audit + implement the Webflow integration** (listing pages + CMS sync).
@@ -21,7 +29,9 @@ Read this whole file first, then `HANDOVER_UNIFY_SYNC.md` (the unified sync core
 | Vision-direct paths ("if OCR not possible, LLM must do it") | ✅ RESOLVED — one-time vision override + full vision fallbacks (see Known Issue #1) |
 | Dynamic listing pages (`web/landing.py`) | ✅ Built + PM2 `mcp_landing` running (127.0.0.1:8766) |
 | nginx `/MCP/` proxy | ⛔ Snippet ready (`deploy/nginx-listing.conf`) but **NOT applied** (needs sudo) |
-| Webflow CMS sync (`mcp_server/webflow.py`) | ✅ **ENABLED** (`MCP_WEBFLOW_ENABLED=true`), scanner restarted, per-change upserts live |
+| MCPs collection sync (`mcp_server/webflow.py` / `webflow_service.py`) | ✅ **ENABLED** (`MCP_WEBFLOW_ENABLED=true`); routine linked sync patches reviewed items only |
+| Explicit MCPs compatibility helper (`upsert_development_item`) | ⚠️ Creates/updates and publishes MCPs items; not called by routine ingestion |
+| Property Listings pipeline (`webflow_service.py` + `scripts/*listing*`) | ✅ Staged create/update path; publication is a separate explicit operation |
 | Webflow collection "MCPs" | ✅ Exists (`WEBFLOW_COLLECTION_ID=6a7b4fdbd3d64f02ccc09963`), all 15 text fields + `listing-reference` added via API |
 | Backfill | ✅ **192 created/updated** — ⚠️ **Webflow plan caps CMS at 192 items**; 253 devs `skipped` until CMS hosting is upgraded |
 | Listing link | ✅ `listing-reference` → Property Listings (`686dd005...`) item id; resolved by slug/name; omitted when no listing exists. `listing-url` fabricated field removed |
@@ -34,8 +44,8 @@ Read this whole file first, then `HANDOVER_UNIFY_SYNC.md` (the unified sync core
 
 ### 1.1 Enable + verify config
 `/MCP/.env` already has (confirmed): `WEBFLOW_API_KEY`, `WEBFLOW_COLLECTION_ID`, `WEBFLOW_SITE_ID`.
-**Missing:** `MCP_WEBFLOW_ENABLED=true`. Without it `webflow.configured()` returns False and everything no-ops (by design).
-Add it, then check from `/MCP`:
+The original audit found `MCP_WEBFLOW_ENABLED=true` missing. The current status
+above records it as enabled. Verify from `/MCP` before running a sync:
 ```bash
 PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python -c "from mcp_server import webflow; print(webflow.configured())"
 ```
@@ -52,13 +62,16 @@ Listing URL, Last Verified
 
 ### 1.3 Backfill + live hooks
 ```bash
+# New /MCP MCPs-collection linked-content sync
 python scripts/sync_webflow.py --dry-run   # report only — check counts
-python scripts/sync_webflow.py --all       # create/update every dev WITH documents
-pm2 restart mcp_scanner                    # per-change upserts now fire during each cycle
+python scripts/sync_webflow.py --all       # update already-reviewed MCP links
+pm2 restart mcp_scanner                    # restart the incremental MCP scanner
 ```
 Notes:
 - Only **text** fields sync. Gallery images are **signed, expiring URLs** → keep them in the iframe, never as CMS images.
-- The scanner upserts a dev's item whenever its data changed (`run_cycle`, after `sync.sync_development`).
+- Routine linked sync patches an existing reviewed item when its data changes;
+  `upsert_development_item` is an explicit compatibility helper, not a scanner
+  or periodic-ingestion path.
 - `webflow.py` caches the item index + collection fields for 300 s.
 
 ### 1.4 nginx (needs sudo — you cannot run it as admin)
@@ -112,7 +125,7 @@ The accepted test: a dev's **live Webflow listing page** (which renders MCP data
    - `_extract_price_sqm_with_fallback` again falls back to `_extract_price_data_via_vision(dev_name, pdf_path)` when the price list has no usable text but a PDF exists.
    - `_extract_price_data_via_vision` is back in `price_sqm.py` (3 rendered pages, `IMAGE_CAPTION_MAX_TOKENS` floor with 2x/4x escalation, JSON repair via `extract_info._repair_json`).
    - `sync.py`'s one-time vision override now resolves correctly (no more runtime `AttributeError`).
-   - Verified: 215 tests passing, including `tests/test_price_sqm.py::VisionPriceDataFallbackTest`.
+   - Verified in the historical audit: 215 tests passing, including `tests/test_price_sqm.py::VisionPriceDataFallbackTest`.
 2. **Vision caption budget.** `IMAGE_CAPTION_MAX_TOKENS` default = 8000 (raised from 2000 — at 2000/4000 the Entrim vision model returns `finish=length` with EMPTY content). `image_caption._vision_json` escalates 2x; some images still need 16000. Keep the escalation.
 3. **Captions still fail for some images** (malformed/truncated JSON). Retryable; `caption_development_images` runs each sync. Audit: how many images remain uncaptioned catalog-wide, and whether the 8000 floor should be raised or repair logic added.
 4. **Honest gaps are fine** — flattened table price lists the LLM can't parse (e.g. `akasha-pdc`, `alux-33`, `babel-esp`) retry each run (~1 s, cheap) by design; payment-plan/maintenance docs legitimately have no price/sqm.
@@ -123,7 +136,7 @@ The accepted test: a dev's **live Webflow listing page** (which renders MCP data
 
 ```bash
 # Tests
-/REAIupdate/reai-venv/bin/python -m unittest discover -s tests          # 215 OK
+/REAIupdate/reai-venv/bin/python -m unittest discover -s tests          # historical: 215 OK; current suite: 393 OK
 
 # Dry-run / real gap-fill on one dev (real LLM+vision API calls — costs money)
 PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/smart_re_extract.py --dev purple-savage --dry-run
@@ -142,14 +155,19 @@ PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/sync_webflow.py --all
 ## 4. Architecture (files map)
 
 - **`mcp_server/sync.py`** — unified core: `needs_*` gap checks, `_do_price_data`, `_do_llm_extraction`, `_apply_delivery`, `_mark_vision_tried`, `sync_development(dev)`, `sync_catalog()`. One-time vision override for marker-blocked docs with a PDF.
-- **`mcp_server/price_sqm.py`** — text-only price extraction (2 questions). ⚠️ vision fallback removed (see Known Issue #1).
+- **`mcp_server/price_sqm.py`** — text and vision-backed price extraction (2 questions), including the restored vision fallback.
 - **`mcp_server/extract_info.py`** — full-doc text LLM + `_vision_full_extraction` (vision reads rendered pages when text < 50 chars) + price_range fallbacks.
 - **`mcp_server/image_caption.py`** — caption/classify via `_vision_json` (8000 + 2x escalation).
-- **`mcp_server/webflow.py`** — Webflow CMS upsert (create/patch by `mcp-slug`), field mapping, caches.
+- **`mcp_server/webflow.py`** — MCPs collection field mapping and linked-content adapter.
+- **`mcp_server/webflow_service.py`** — reviewed-link sync plus the staged Property Listings workflow boundary.
 - **`web/landing.py` + `web/templates/*`** — FastAPI listing pages (GET-only), iframe-embeddable.
-- **`scripts/`** — thin triggers: `scan_mcp_updates.py` (event), `smart_re_extract.py` (gap), `extract_price_data.py` (bulk), `sync_webflow.py` (backfill).
+- **`scripts/`** — thin triggers: `scan_mcp_updates.py` (event), `smart_re_extract.py` (gap), `extract_price_data.py` (bulk), `sync_webflow.py` (MCPs linked backfill), and the staged Property Listings scripts.
 - **`deploy/nginx-listing.conf`** — NOT applied (sudo).
 - **`ecosystem.config.js`** — PM2: `mcp_server`, `mcp_scanner`, `mcp_landing` (all online).
+
+The legacy Qdrant sync remains outside this repository's worker path:
+`/REAIupdate/webflow/webflow_sync.py` reads `seo_optimized_listings` and has
+its own publication sequence. Do not substitute it for the `/MCP` scripts.
 
 ## 5. Gotchas (hard-won, do not regress)
 

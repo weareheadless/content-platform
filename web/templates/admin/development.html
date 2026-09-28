@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{ dev.name }} - MCP Admin</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  {% set property_listing_match = property_listing_match|default({}, true) %}
+  <main class="shell narrow">
+    <a class="back" href="{{ return_to }}">&larr; Back to sync queue</a>
+   <a class="back" href="/operations">Operations desk</a>
+  <header class="detail-head">
+    <p class="eyebrow">Development</p>
+    <h1>{{ dev.name }}</h1>
+    <p class="sub">{{ dev.slug }}{% if dev.location %} &middot; {{ dev.location }}{% endif %}</p>
+    <div class="tag-row"><span class="badge lifecycle-{{ dev.lifecycle_state or 'active' }}">{{ dev.lifecycle_state or 'active' }}</span><span class="badge status-{{ scan_state.source_health or 'never_scanned' }}">{{ scan_state.source_health or 'never scanned' }}</span><span class="badge status-{{ dev.data_state or 'absent' }}">data: {{ dev.data_state or 'absent' }}</span></div>
+  </header>
+
+  {% if error %}<p class="notice error">{{ error }}</p>{% endif %}
+  {% if saved %}<p class="notice success">Location saved to MCP.</p>{% endif %}
+  {% if notice %}<p class="notice success">{{ notice }}</p>{% endif %}
+
+   <section id="location" class="card">
+    <div class="section-head">
+      <div><p class="eyebrow">Human review</p><h2>Map location</h2></div>
+      {% if location_url %}<a class="button secondary" href="{{ location_url }}" target="_blank" rel="noopener">Open in Google Maps</a>{% endif %}
+    </div>
+    <p class="hint">Search Google for a candidate, paste a Google Maps URL, or inspect the preview. Select the correct result before saving.</p>
+    <div class="map-tools">
+      <form id="google-search-form" class="tool-form">
+        <label>Search Google Maps
+          <div class="tool-row"><input id="google-search" type="search" value="{{ dev.name }}{% if dev.location %}, {{ dev.location }}{% endif %}" placeholder="Project name, address, or neighborhood"><button class="button" type="submit">Search</button></div>
+        </label>
+      </form>
+      <form id="map-url-form" class="tool-form">
+        <label>Paste a Google Maps URL
+          <div class="tool-row"><input id="map-url" type="url" placeholder="https://www.google.com/maps/@20.21,-87.46,17z"><button class="button secondary" type="submit">Use URL</button></div>
+        </label>
+      </form>
+      <div id="search-results" class="search-results" aria-live="polite"></div>
+      <p id="map-status" class="map-status" aria-live="polite">Google search results are suggestions. Confirm the marker before saving.</p>
+      <iframe id="google-map-preview" title="Google Maps location preview"{% if map_embed_url %} src="{{ map_embed_url }}"{% else %} hidden{% endif %} loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>
+    </div>
+    <form method="post" action="/dev/{{ dev.slug }}/location" class="location-form">
+       <input type="hidden" name="return_to" value="{{ detail_return_to }}">
+      <label>Latitude<input name="latitude" required inputmode="decimal" value="{{ dev.gmaps_lat or '' }}" placeholder="20.2119"></label>
+      <label>Longitude<input name="longitude" required inputmode="decimal" value="{{ dev.gmaps_lng or '' }}" placeholder="-87.4631"></label>
+      <label class="wide">Confirmed address <span class="optional">optional</span><input name="address" maxlength="500" value="{{ dev.gmaps_formatted_address or '' }}" placeholder="Human-confirmed address or map label"></label>
+      <button class="button" type="submit">Save location to MCP</button>
+    </form>
+    {% if dev.gmaps_updated_at %}<p class="saved-at">Last saved: {{ dev.gmaps_updated_at }}</p>{% endif %}
+  </section>
+
+   <section id="drive" class="card">
+    <p class="eyebrow">Catalog record</p>
+    <dl class="facts">
+      <dt>Zone / Region</dt><dd>{{ dev.zone or "-" }}</dd>
+      <dt>Delivery</dt><dd>{{ dev.delivery or "-" }}</dd>
+      <dt>Property type</dt><dd>{{ dev.property_type or "-" }}</dd>
+      <dt>Marketer</dt><dd>{{ dev.marketer or "-" }}</dd>
+      <dt>Price range</dt><dd>{{ structured.price_range or dev.price_range or "-" }}</dd>
+      <dt>Amenities</dt><dd>{{ (structured.amenities or [])|join(', ') or "-" }}</dd>
+      <dt>Documents</dt><dd>{{ docs|length }}</dd>
+      <dt>Readiness</dt><dd>{{ "Ready" if readiness.valid else readiness.reason }}</dd>
+      <dt>Drive folder</dt><dd>{% if dev.drive_url %}<a href="{{ dev.drive_url }}" target="_blank" rel="noopener">Open source folder</a>{% else %}-{% endif %}</dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <div class="section-head"><div><p class="eyebrow">Drive identity</p><h2>Mappings</h2></div></div>
+    <p class="hint">Propose an existing folder, verify its contents, then promote it. No Drive changes are made.</p>
+    <form method="post" action="/dev/{{ dev.slug }}/mapping" class="admin-form compact-form">
+       <input type="hidden" name="return_to" value="{{ detail_return_to }}">
+      <label>Existing Drive folder URL or ID<input name="drive_url" required value="{{ dev.drive_url or '' }}" placeholder="https://drive.google.com/drive/folders/..." autocomplete="off"></label>
+      <button class="button" type="submit">Propose mapping</button>
+    </form>
+    <div class="mapping-list">
+      {% for mapping in mappings %}
+       <div class="mapping-row"><span><b>Revision {{ mapping.revision }}</b><small>{{ mapping.folder_name or mapping.folder_id }} / {{ mapping.folder_kind }}</small></span><span class="badge status-{{ mapping.mapping_state }}">{{ mapping.mapping_state }}</span><span class="mapping-actions">{% if mapping.mapping_state == 'proposed' %}<form method="post" action="/mapping/{{ mapping.id }}/verify"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Verify</button></form>{% elif mapping.mapping_state == 'verified' and not mapping.is_current %}<form method="post" action="/mapping/{{ mapping.id }}/promote"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button" type="submit">Promote</button></form>{% elif mapping.is_current %}<small>Current</small>{% endif %}</span></div>
+      {% else %}<p class="muted">No mapping history.</p>{% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head"><div><p class="eyebrow">Operator actions</p><h2>Queue controlled work</h2></div></div>
+    <div class="action-grid">
+       <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="verify_mapping"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Verify mapping job</button></form>
+       <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="initial_ingest"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Queue initial ingest</button></form>
+       <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="extract"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Queue extraction</button></form>
+       <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="validate_ready"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Validate readiness</button></form>
+       <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="sync_webflow_status"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Sync linked Webflow</button></form>
+    </div>
+  </section>
+
+   {% if dev.lifecycle_state == 'archived' %}
+   <section id="lifecycle" class="card action-card">
+    <p class="eyebrow">Lifecycle</p><h2>Restore as candidate</h2>
+    <form method="post" action="/dev/{{ dev.slug }}/restore" class="admin-form compact-form"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><input name="confirmation" required placeholder="confirm:{{ dev.slug }}"><button class="button secondary" type="submit">Restore record</button></form>
+  </section>
+  {% else %}
+   <section id="lifecycle" class="card action-card">
+    <p class="eyebrow">Lifecycle</p><h2>Archive record</h2>
+    <p class="hint">Archiving retains catalog evidence, retires the current mapping, and suppresses the source.</p>
+     <form method="post" action="/dev/{{ dev.slug }}/archive" class="admin-form compact-form"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><label>Reason<input name="reason" required placeholder="duplicate, aggregate_container, source_retired..."></label><label>Confirmation<input name="confirmation" required placeholder="archive:{{ dev.slug }}"></label><button class="button danger" type="submit">Archive development</button></form>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <div class="section-head"><div><p class="eyebrow">Review queue</p><h2>{{ review_cases|length }} cases</h2></div></div>
+    {% for case in review_cases %}<div class="case-row"><span class="severity severity-{{ case.severity }}">{{ case.severity }}</span><span><b>{{ case.summary }}</b><small>{{ case.case_type }}</small></span><time>{{ case.updated_at }}</time></div>{% else %}<p class="muted">No open cases for this development.</p>{% endfor %}
+  </section>
+
+  <section class="card">
+    <div class="section-head"><div><p class="eyebrow">Source documents</p><h2>{{ docs|length }} documents</h2></div></div>
+    <ul class="docs">
+      {% for doc in docs %}<li><span>{{ doc.drive_name or doc.drive_file_id }}</span><small>{{ doc.doc_type }}</small></li>{% else %}<li class="muted">No documents in MCP.</li>{% endfor %}
+    </ul>
+  </section>
+
+   <section id="webflow" class="card">
+     <div class="section-head"><div><p class="eyebrow">Webflow connection</p><h2>{{ property_links|length }} Property Listings / {{ mcp_links|length }} MCP links</h2></div>{% if property_sync_configured %}{% if property_pipeline_job and property_pipeline_job.status in ['queued', 'running'] %}<button class="button" type="button" disabled>Pipeline {{ property_pipeline_job.status|capitalize }} <span aria-hidden="true">&hellip;</span></button>{% else %}<form method="post" action="/dev/{{ dev.slug }}/sync"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button" type="submit">{% if property_links %}Run full listing pipeline{% else %}Create complete listing{% endif %}</button></form>{% endif %}{% endif %}</div>
+      {% if property_sync_configured %}<p class="hint">This explicit action queues the full create-and-complete Property Listings pipeline. It writes a staged draft with rich content, references, assets, financial analysis, and related fields; it does not publish the site or change the MCP collection.</p>{% else %}<p class="hint">Property Listings sync is not configured. Existing links below remain read-only.</p>{% endif %}
+      {% if property_pipeline_job %}<p class="action-meta">Latest full pipeline job #{{ property_pipeline_job.id }}: {{ property_pipeline_job.status }}{% if property_pipeline_job.stage %} / {{ property_pipeline_job.stage }}{% endif %}</p>{% endif %}
+      {% if property_listing_match.status == 'error' %}<p class="notice error">{{ property_listing_match.reason }}</p>{% endif %}
+      {% if property_listing_match.current %}
+      <p class="eyebrow section-label">Current Property Listing</p>
+      <div class="mapping-row"><span><b>{{ property_listing_match.current.name }}</b><small>{{ property_listing_match.current.location or "Location unavailable" }}{% if property_listing_match.current.slug %} / {{ property_listing_match.current.slug }}{% endif %}</small></span><span class="badge status-{{ property_listing_match.current.link_state }}">{{ property_listing_match.current.link_state }}</span><small>{{ property_listing_match.current.item_id }}</small></div>
+      {% elif property_listing_match.status == 'ok' %}
+      <p class="muted">No Property Listing link yet. Review an existing candidate below before running the create pipeline.</p>
+      {% endif %}
+      {% if property_listing_match.status == 'ok' and property_listing_match.candidates %}
+      <p class="eyebrow section-label">Potential duplicate matches</p>
+       <p class="hint">These are existing Webflow items ranked from normalized names and known locations. Map a match, or keep it separate if this development deserves its own listing.</p>
+      <div class="candidate-list">
+        {% for candidate in property_listing_match.candidates %}
+        <div class="candidate-row">
+          <div class="candidate-main">
+            <b>{{ candidate.name }}</b>
+            <small>{{ candidate.location or "Location needs confirmation" }}{% if candidate.slug %} / {{ candidate.slug }}{% endif %}</small>
+            <small>{{ candidate.match_reason }}</small>
+            {% if candidate.linked_to_dev_slug %}<small class="candidate-warning">Currently linked to {{ candidate.linked_to_dev_name }} ({{ candidate.linked_to_dev_slug }})</small>{% endif %}
+          </div>
+          <div class="candidate-side">
+            <span class="badge candidate-{{ candidate.confidence }}">{{ candidate.confidence }} / {{ (candidate.score * 100)|round|int }}%</span>
+            {% if candidate.is_current %}
+            <span class="muted">Current link</span>
+            {% else %}
+             <form method="post" action="/dev/{{ dev.slug }}/property-listing/remap" class="candidate-form" onsubmit="return confirm('Use this existing Property Listing for this development?');">
+               <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
+               <input type="hidden" name="return_to" value="{{ detail_return_to }}">
+              {% if candidate.linked_to_dev_slug %}
+              <input type="hidden" name="confirmation" value="replace:{{ dev.slug }}:{{ candidate.item_id }}">
+              <input type="hidden" name="replace_existing" value="1">
+              <button class="button danger" type="submit">Replace existing link</button>
+              {% else %}
+              <input type="hidden" name="confirmation" value="remap:{{ dev.slug }}:{{ candidate.item_id }}">
+              <button class="button secondary" type="submit">Map to this item</button>
+              {% endif %}
+            </form>
+             <form method="post" action="/dev/{{ dev.slug }}/property-listing/decision" class="candidate-form secondary-candidate-form" onsubmit="return confirm('Keep this candidate separate and allow a new Property Listing to be created?');">
+               <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
+               <input type="hidden" name="return_to" value="{{ detail_return_to }}">
+              <input type="hidden" name="decision" value="distinct">
+              <input type="hidden" name="confirmation" value="distinct:{{ dev.slug }}:{{ candidate.item_id }}">
+              <button class="button secondary" type="submit">Keep separate</button>
+            </form>
+            {% endif %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% elif property_listing_match.status == 'ok' %}
+      <p class="muted">No conservative duplicate candidates found.</p>
+      {% endif %}
+      {% if property_listing_match.status == 'ok' and property_listing_match.excluded_candidates %}
+      <p class="eyebrow section-label">Marked as separate</p>
+      <div class="candidate-list excluded-list">
+        {% for candidate in property_listing_match.excluded_candidates %}
+        <div class="candidate-row excluded-candidate">
+          <div class="candidate-main">
+            <b>{{ candidate.name }}</b>
+            <small>{{ candidate.location or "Location needs confirmation" }}{% if candidate.slug %} / {{ candidate.slug }}{% endif %}</small>
+            <small>{{ candidate.decision_reason or "Marked as a separate listing" }}</small>
+          </div>
+           <form method="post" action="/dev/{{ dev.slug }}/property-listing/decision" class="candidate-form" onsubmit="return confirm('Restore this candidate for duplicate review?');">
+             <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
+             <input type="hidden" name="return_to" value="{{ detail_return_to }}">
+            <input type="hidden" name="decision" value="restore">
+            <input type="hidden" name="confirmation" value="restore:{{ dev.slug }}:{{ candidate.item_id }}">
+            <button class="button secondary" type="submit">Review again</button>
+          </form>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% for link in property_links %}{% if not property_listing_match.current %}<div class="mapping-row"><span><b>Property Listing</b><small>{{ link.collection_id }} / {{ link.item_id }}</small></span><span class="badge status-{{ link.link_state }}">{{ link.link_state }}</span><small>{{ link.last_sync_status or "not synced" }}</small></div>{% endif %}{% endfor %}
+     {% if mcp_links %}<p class="eyebrow section-label">MCP links</p>{% for link in mcp_links %}<div class="mapping-row"><span><b>MCP development</b><small>{{ link.collection_id }} / {{ link.item_id }}</small></span><span class="badge status-{{ link.link_state }}">{{ link.link_state }}</span><small>{{ link.last_sync_status or "not synced" }}</small></div>{% endfor %}{% endif %}
+     <p class="eyebrow section-label">Manual MCP link</p>
+      <form method="post" action="/dev/{{ dev.slug }}/webflow-link" class="admin-form compact-form">
+        <input type="hidden" name="return_to" value="{{ detail_return_to }}">
+       <input type="hidden" name="collection_kind" value="mcp_developments">
+       <div class="inline-fields"><label>Collection ID<input name="collection_id" required placeholder="Webflow collection ID"></label><label>Item ID<input name="item_id" required placeholder="Webflow item ID"></label></div>
+       <button class="button secondary" type="submit">Link existing item</button>
+     </form>
+   </section>
+</main>
+</body>
+</html>

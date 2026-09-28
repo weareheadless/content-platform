@@ -3,7 +3,7 @@
 MCP Catalog — image captioning.
 
 Generates a short descriptive caption for each gallery image using the
-OpenRouter vision model (same model as Zerox OCR). This gives the LLM real
+configured Qwen vision model (the same model as OCR). This gives the LLM real
 metadata about what each photo shows (e.g. "master bedroom", "rooftop pool",
 "building exterior") instead of just a filename.
 
@@ -353,11 +353,13 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
     if not config.VISION_API_KEY:
         return 0
 
-    try:
-        files = drive.list_folder_files(dev["drive_folder_id"])
-    except Exception as e:
-        log.warning(f"[{slug}] fallback: Drive listing failed: {e}")
+    snapshot = drive.list_folder_snapshot(dev["drive_folder_id"])
+    if snapshot.status != "complete":
+        log.warning(
+            f"[{slug}] fallback: Drive snapshot is {snapshot.status}; skipping"
+        )
         return 0
+    files = snapshot.files
 
     # Images already in the catalog (by drive_file_id) + which folders they
     # came from. A folder that produced non-real-estate images is the WRONG

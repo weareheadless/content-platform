@@ -12,13 +12,15 @@ by unit type per development) that is approximate but useful for global
 market stats, without the cost/fragility of parsing every unit.
 
 Results are stored in the dedicated `price_sqm` table (current state) plus
-`price_sqm_history` (append-only snapshots for charts / quant analysis).
+`price_sqm_history` (append-only snapshots for charts / quant analysis). The
+same extraction retains the observed unit surface range in square meters.
 """
 import base64
 import json
 import logging
 import re
 from pathlib import Path
+from statistics import median
 
 from . import config, db, extract_info, extractor
 
@@ -54,8 +56,127 @@ def _text_has_price_markers(text: str) -> bool:
 def _text_has_size_markers(text: str) -> bool:
     """True if the text plausibly contains sizes (m2 / m² / sq.ft / metros)."""
     return bool(re.search(
-        r"\b\d[\d.,]*\s*(m2|m²|mt2|sq\.?\s?ft|metros|mts)\b",
+        r"\b\d[\d.,]*\s*(m2|m²|mt2|mts2|sqm|sq2|sq\.?\s*m|sq\.?\s?ft|sqft|ft[2²]|"
+        r"square\s*(?:feet|foot|meters|metres)|metros|mts)\b",
         text or "", re.IGNORECASE))
+
+
+def _text_has_size_context(text: str) -> bool:
+    """True if size units and plausible numeric values coexist in the text.
+
+    OCR tables often put the unit only in the column header (for example
+    ``Total sqft``), leaving the numeric cells unit-less. That is enough to
+    justify an LLM fallback, but not enough to substantiate an LLM-derived
+    price/sqm value in the stricter guard above.
+    """
+    if _text_has_size_markers(text):
+        return True
+    has_unit = bool(_SURFACE_UNIT_KEYWORDS.search(text or ""))
+    has_number = bool(re.search(r"\b\d{2,5}(?:[.,]\d{1,3})?\b", text or ""))
+    return has_unit and has_number
+
+
+def _coerce_size(value) -> float | None:
+    """Return a plausible square-meter value from an LLM or table result."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not 0 < number <= 10_000:
+        return None
+    return round(number, 2)
+
+
+def normalize_size_range(data: dict) -> dict:
+    """Normalize the optional unit surface range in an extraction result."""
+    if not isinstance(data, dict):
+        return data
+    minimum = _coerce_size(data.get("size_m2_min"))
+    maximum = _coerce_size(data.get("size_m2_max"))
+    if minimum is None and maximum is None:
+        data.pop("size_m2_min", None)
+        data.pop("size_m2_max", None)
+        return data
+    if minimum is None:
+        minimum = maximum
+    if maximum is None:
+        maximum = minimum
+    if minimum > maximum:
+        minimum, maximum = maximum, minimum
+    data["size_m2_min"] = minimum
+    data["size_m2_max"] = maximum
+    return data
+
+
+def _ordered_rows(rows: list[dict] | None) -> list[dict]:
+    """Return usable price/sqm rows from oldest source to newest source.
+
+    ``price_sqm.updated_at`` records when extraction ran, not when the source
+    price list was published or modified. Prefer the document timestamp that
+    ``db.get_price_sqm_for_dev`` attaches, and keep the extraction timestamp as
+    a tie-breaker for legacy rows without source metadata.
+    """
+    usable = [
+        row for row in (rows or [])
+        if isinstance(row, dict)
+        and str(row.get("source_relevance") or "").lower() != "mismatch"
+    ]
+
+    def recency(row: dict, index: int) -> tuple[int, str, str, int]:
+        source_time = str(
+            row.get("source_modified_time") or row.get("modified_time") or ""
+        )
+        updated_time = str(row.get("updated_at") or "")
+        # Known source dates are safer than legacy rows whose only timestamp is
+        # the extraction run time.
+        return (1 if source_time else 0, source_time or updated_time,
+                updated_time, index)
+
+    return [
+        row for _index, row in sorted(
+            enumerate(usable), key=lambda pair: recency(pair[1], pair[0]),
+        )
+    ]
+
+
+def merge_rows(rows: list[dict] | None) -> dict:
+    """Merge one development's rows using the newest source value per type."""
+    merged: dict = {}
+    ordered = _ordered_rows(rows)
+    for row in ordered:
+        for column in db.PRICE_SQM_COLUMNS:
+            if row.get(column) is not None:
+                merged[column] = row[column]
+        if row.get("currency"):
+            merged["currency"] = row["currency"]
+    size_range = latest_size_range(ordered)
+    if size_range["min"] is not None:
+        merged["size_m2_min"] = size_range["min"]
+        merged["size_m2_max"] = size_range["max"]
+    return merged
+
+
+def latest_size_range(rows: list[dict] | None) -> dict:
+    """Return the newest non-empty unit surface range from price/sqm rows."""
+    minimum = maximum = None
+    for row in _ordered_rows(rows):
+        row_min = _coerce_size(row.get("size_m2_min"))
+        row_max = _coerce_size(row.get("size_m2_max"))
+        if row_min is not None:
+            minimum = row_min
+        if row_max is not None:
+            maximum = row_max
+    if minimum is None and maximum is None:
+        return {"min": None, "max": None}
+    if minimum is None:
+        minimum = maximum
+    if maximum is None:
+        maximum = minimum
+    if minimum > maximum:
+        minimum, maximum = maximum, minimum
+    return {"min": minimum, "max": maximum}
 
 
 # Marker appended to notes when values are rejected (no price+size data).
@@ -87,7 +208,7 @@ def _reject_invented_psqm(result: dict, text: str,
         return result
     all_text = [text or ""] + list(extra_doc_texts or [])
     has_prices = any(_text_has_price_markers(x) for x in all_text)
-    has_sizes = any(_text_has_size_markers(x) for x in all_text)
+    has_sizes = any(_has_non_land_size_context(x) for x in all_text)
     if has_prices and has_sizes:
         return result
     missing = "prices" if not has_prices else "sizes"
@@ -102,23 +223,34 @@ def _reject_invented_psqm(result: dict, text: str,
 
 PRICE_DATA_PROMPT = """You are a real-estate analyst. Below is a price list for "{dev_name}".
 
-Answer exactly TWO questions from this document:
+Answer exactly THREE questions from this document:
 
 1) PRICE RANGE — the minimum and maximum unit price.
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the document has NO unit prices, use null.
 
 2) PRICE PER SQUARE METER — for each unit type present, the typical price/m².
-   Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
-   4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
-   but no bedroom labels. Only include types that actually appear with BOTH a price
-   and a size. If there are no sizes, return an empty object.
+    Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
+    4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
+    but no bedroom labels. Only include types that actually appear with BOTH a price
+    and a size. If there are no sizes, return an empty object.
+
+3) UNIT SURFACE RANGE — the minimum and maximum surface area of an individual
+    unit, in square meters. Prefer the total unit area when the document provides
+    it. Include sold/reserved units when their area is visible. Do not use the
+    development's land area or shared amenities (pool, garden, terrace, etc.).
+    If the document uses square feet/sq ft, convert using 1 sq ft = 0.092903 m²
+    before returning the values.
+    If only one unit surface is visible, use that value for both min and max. If
+   no unit surfaces are visible, use null for both.
 
 Return ONLY JSON:
 {{
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
   "price_per_sqm": {{ only types present with computed values }},
+  "size_m2_min": number or null,
+  "size_m2_max": number or null,
   "notes": "one short sentence on data quality"
 }}
 
@@ -132,13 +264,37 @@ DOCUMENT TEXT:
 {text}"""
 
 
+SIZE_RANGE_PROMPT = """You are a real-estate analyst. Below is property inventory text for "{dev_name}".
+
+Extract only the minimum and maximum surface area of an individual unit, in square meters.
+Prefer total unit area or built/construction area. Include available, sold, and reserved units
+when their area is visible. Exclude land/lote/terreno area, pools, gardens, terraces, balconies,
+parking, and other shared or auxiliary areas. If only one unit area is visible, use it for both
+values. If the source uses square feet/sq ft, convert using 1 sq ft = 0.092903 m².
+If no individual unit area is visible, use null for both values.
+
+Return ONLY JSON:
+{{
+  "size_m2_min": number or null,
+  "size_m2_max": number or null
+}}
+
+NEVER infer or estimate a value that is not present in the text.
+
+DOCUMENT TEXT:
+{text}"""
+
+
 def extract_price_data(dev_name: str, price_list_path: str,
                        extra_doc_paths: list[tuple[str, str]] | None = None) -> dict | None:
-    """Send a price list to the LLM and ask TWO questions in one call:
-    (1) price range, (2) price per square meter per unit type.
+    """Send a price list to the LLM and ask THREE questions in one call:
+    (1) price range, (2) price per square meter per unit type, and
+    (3) the minimum/maximum unit surface range.
 
-    This IS the whole price extraction — no tiers, no vision, no parsers.
-    Returns {"price_range", "currency", "price_per_sqm", "notes"} or None.
+    This is the text extraction path; image-only documents use the vision
+    fallback and markdown tables receive a deterministic surface-range pass.
+    Returns {"price_range", "currency", "price_per_sqm", "size_m2_min",
+    "size_m2_max", "notes"} or None.
     """
     from pathlib import Path
 
@@ -161,10 +317,68 @@ def extract_price_data(dev_name: str, price_list_path: str,
         text=_bounded_text(text + "\n\n" + "\n\n".join(extra_texts)),
     )
     result = _call_llm_json(prompt)
+    # A labelled markdown price table is stronger evidence than a sampled LLM
+    # estimate.  Merge its exact row-level medians after the model call so a
+    # model mistake (for example 3368 instead of 3131.87 MXN/m² for Polo 5ta
+    # 1-bed units) cannot survive into the stored current/history rows.  This
+    # also provides a useful result when the text API is unavailable.
+    deterministic_psqm = extract_price_sqm_from_markdown(text)
+    if deterministic_psqm:
+        if not isinstance(result, dict):
+            result = {}
+        result["price_per_sqm"] = {
+            **(result.get("price_per_sqm") or {}),
+            **deterministic_psqm,
+        }
+        table_range = extract_price_range_from_markdown(text)
+        if table_range:
+            currency = table_range.get("currency") or _detect_currency_from_text(text)
+            minimum = table_range["price_min"]
+            maximum = table_range["price_max"]
+            result["currency"] = currency
+            result["price_range"] = (
+                f"from {minimum:,.0f} {currency}"
+                if minimum == maximum
+                else f"{minimum:,.0f} - {maximum:,.0f} {currency}"
+            )
+        marker = "deterministic markdown price/sqm"
+        notes = (result.get("notes") or "").strip()
+        result["notes"] = f"{notes} | {marker}".strip(" |")
     if result and _has_any_value(result.get("price_per_sqm")):
         # Safety net: only keep values computable from real price+size data
         # (the prompt already refuses to invent; this catches the edge case).
         result = _reject_invented_psqm(result, text, extra_texts)
+    if result:
+        # A markdown price table is an exact source for the range. Prefer it
+        # over an LLM estimate, while retaining the LLM path for other layouts.
+        size_sources = [text]
+        if not _text_has_size_context(text):
+            size_sources.extend(
+                source for source in extra_texts
+                if _has_non_land_size_context(source)
+            )
+        size_ranges = [extract_size_range_from_markdown(candidate)
+                       for candidate in size_sources]
+        size_ranges = [value for value in size_ranges if value]
+        if not size_ranges:
+            explicit_ranges = [
+                extract_size_range_from_explicit_text(
+                    candidate, require_total=index > 0,
+                )
+                for index, candidate in enumerate(size_sources)
+            ]
+            size_ranges = [value for value in explicit_ranges if value]
+        if size_ranges:
+            result.update({
+                "size_m2_min": min(value["size_m2_min"] for value in size_ranges),
+                "size_m2_max": max(value["size_m2_max"] for value in size_ranges),
+            })
+        elif not any(_has_non_land_size_context(value)
+                     for value in [text, *extra_texts]):
+            # Do not persist a size range the text path cannot substantiate.
+            result.pop("size_m2_min", None)
+            result.pop("size_m2_max", None)
+        normalize_size_range(result)
     return result
 
 
@@ -174,13 +388,14 @@ def _extract_price_sqm_with_fallback(
     extra_doc_paths: list[tuple[str, str]],
     pdf_path: str | None = None,
 ) -> dict | None:
-    """Extract price data from a price list with ONE LLM call (2 questions).
+    """Extract price data from a price list with ONE LLM call (3 questions).
 
-    Returns {"price_range", "currency", "price_per_sqm", "notes"} or None.
+    Returns {"price_range", "currency", "price_per_sqm", "size_m2_min",
+    "size_m2_max", "notes"} or None.
 
     pdf_path enables the vision fallback: when the price list has NO usable
     text (image-only scan, OCR failed), the vision model reads the rendered
-    PDF pages directly and answers the same two questions.
+    PDF pages directly and answers the same three questions.
     """
     result = extract_price_data(dev_name, price_list_path, extra_doc_paths)
     if result:
@@ -211,19 +426,20 @@ def _extract_price_sqm_with_fallback(
 def _tag_vision(result: dict | None) -> dict | None:
     """Tag a vision-fallback result so callers can bound it to one shot."""
     if result:
+        normalize_size_range(result)
         result["notes"] = (result.get("notes") or "") + f" | {VISION_USED_MARKER}"
     return result
 
 
 # ── Vision price-data fallback (image-only price lists) ────────────────────
 #
-# Same two questions as PRICE_DATA_PROMPT, but asked of the vision model on
+# Same three questions as PRICE_DATA_PROMPT, but asked of the vision model on
 # rendered PDF pages. Used only when the text layer is empty/unusable — the
-# "if OCR is not possible, the LLM must do it" path for prices.
+# "if OCR is not possible, the LLM must do it" path for prices and sizes.
 
 _VISION_PRICE_DATA_PROMPT = """You are a real-estate analyst. Below are rendered pages of a PRICE LIST for "{dev_name}".
 
-Answer exactly TWO questions from the pages:
+Answer exactly THREE questions from the pages:
 
 1) PRICE RANGE — the minimum and maximum unit price.
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
@@ -232,14 +448,22 @@ Answer exactly TWO questions from the pages:
 2) PRICE PER SQUARE METER — for each unit type present, the typical price/m².
    Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
    4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
-   but no bedroom labels. Only include types that actually appear with BOTH a price
-   and a size. If there are no sizes, return an empty object.
+    but no bedroom labels. Only include types that actually appear with BOTH a price
+    and a size. If there are no sizes, return an empty object.
+
+3) UNIT SURFACE RANGE — the minimum and maximum surface area of an individual
+    unit, in square meters. Prefer total unit area when available; exclude land
+    area and shared amenities. If the pages use square feet/sq ft, convert using
+    1 sq ft = 0.092903 m² before returning the values. If only one unit surface
+    is visible, use it for both min and max. If none is visible, use null for both.
 
 Return ONLY JSON:
 {{
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
   "price_per_sqm": {{ only types present with computed values }},
+  "size_m2_min": number or null,
+  "size_m2_max": number or null,
   "notes": "one short sentence on data quality"
 }}
 
@@ -255,8 +479,8 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     """Price extraction via the vision model directly on rendered pages.
 
     Fallback for image-only price lists (no usable text layer): render up to
-    a few pages and ask the vision model the same two questions
-    (price_range + price_per_sqm). Returns the same schema as
+    a few pages and ask the vision model the same three questions
+    (price_range + price_per_sqm + unit surface range). Returns the same schema as
     extract_price_data, or None.
 
     If the "PDF" is actually an image (a price list shared as .png/.jpg/.webp),
@@ -326,7 +550,8 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
 
     Some developments share their price list as a single image rather than a
     PDF. There's nothing to render with pdftoppm — send the image directly to
-    the vision model and ask the same two questions (price_range + price/sqm).
+    the vision model and ask the same three questions (price_range + price/sqm +
+    unit surface range).
     """
     if not image_path.exists():
         return None
@@ -459,16 +684,73 @@ def _call_llm_json(prompt: str, max_tokens: int = 4000) -> dict | None:
 
 # Column header keywords that identify a size/m² column (Spanish + English).
 _M2_COL_KEYWORDS = re.compile(
-    r"(construccion|construcción|construction|m2|m²|superficie|"
-    r"built|sup\b|tamaño|tamano|size|sqm|sq\.?\s*ft|sqft"
+    r"(construccion|construcción|construction|m2|m²|mt2|mts2|superficie|"
+    r"built|sup\b|tamaño|tamano|size|sqm|sq2|sq\.?\s*ft|sqft|ft[2²]|"
+    r"sq\.?\s*m|square\s*(?:feet|foot|meters|metres)|metros|mts"
     r"|square|lote|lot|terreno|area|interior)",
+    re.I,
+)
+_SURFACE_UNIT_KEYWORDS = re.compile(
+    r"(?:m2|m²|mt2|mts2|sqm|sq2|sq\.?\s*m|sq\.?\s*ft|sqft|ft[2²]|"
+    r"square\s*(?:feet|foot|meters|metres)|metros|mts)",
+    re.I,
+)
+_SURFACE_SQFT_KEYWORDS = re.compile(
+    r"(?:sq\.?\s*ft|sqft|ft[2²]|square\s*(?:feet|foot)|pies?\s*cuadrados?)",
     re.I,
 )
 # Column header keywords that identify a price column.
 _PRICE_COL_KEYWORDS = re.compile(
-    r"(precio|price|venta|costo|cost|valor|value|total|amount|importe|"
+    r"(precio|price|venta|costo|cost|valor|value|amount|importe|"
+    r"list\s*price|precio\s*lista|pesos|d[oó]lares|dollars|euros|"
+    r"usd|mxn|cad|eur|mn|[$€£¥])",
+    re.I,
+)
+_PRICE_WORD_KEYWORDS = re.compile(
+    r"(precio|price|venta|costo|cost|valor|value|amount|importe|"
     r"list\s*price|precio\s*lista)",
     re.I,
+)
+_PRICE_CURRENCY_KEYWORDS = re.compile(
+    r"(?:pesos|d[oó]lares|dollars|euros|usd|mxn|cad|eur|mn|[$€£¥])",
+    re.I,
+)
+_AGGREGATE_ROW_MARKERS = re.compile(
+    r"\b(?:total(?:es)?|sub[- ]?total(?:es)?|grand\s+total|"
+    r"summary|resumen|promedio|average|avg)\b",
+    re.I,
+)
+_SURFACE_NUMBER = re.compile(r"(?<![A-Za-z])\d[\d.,]*")
+_SIZE_WITH_UNIT = re.compile(
+    r"\d[\d.,]*\s*(?:m2|m²|mt2|mts2|sqm|sq2|sq\.?\s*m|sq\.?\s*ft|sqft|ft[2²]|"
+    r"square\s*(?:feet|foot|meters|metres)|metros|mts)",
+    re.I,
+)
+_EXPLICIT_TOTAL_LABEL = re.compile(
+    r"\b(?:total(?:es|s)?|total\s+area|superficie\s+total|"
+    r"construction|construccion|construcción|built)\b",
+    re.I,
+)
+_EXPLICIT_UNIT_LABEL = re.compile(
+    r"\b(?:unit|apartment|condo|suite|studio|villa|penthouse|"
+    r"interior|inside|surface|superficie|area|área|modelo|model|unidad|"
+    r"departamento|rec[aá]mara|bedroom)\b",
+    re.I,
+)
+_EXPLICIT_EXCLUDED_LABEL = re.compile(
+    r"\b(?:land|lote|lot|terreno|ground|terrace|terraza|balc[oó]n|"
+    r"balcony|pool|piscina|garden|jard[ií]n|parking|estacionamiento|"
+    r"amenit(?:y|ies)|common|shared|roof\s+garden|exterior|outdoor|"
+    r"rooftop|roof|airport|aeropuerto|pista|runway|highway|carretera|"
+    r"distance|distancia|minutes|minutos|kilomet(?:er|ro)s?)\b",
+    re.I,
+)
+_EXPLICIT_AUX_ABBREVIATION = re.compile(
+    r"(?<![A-Za-z])(?:t|terr|ext)\.(?![A-Za-z])", re.I,
+)
+_EXPLICIT_TRAVEL_LABEL = re.compile(
+    r"\b(?:airport|aeropuerto|pista|runway|highway|carretera|"
+    r"distance|distancia|minutes|minutos|kilomet(?:er|ro)s?)\b", re.I,
 )
 
 
@@ -509,18 +791,99 @@ def _find_price_column(headers: list[str]) -> int | None:
     best_idx = None
     best_score = 0
     for idx, h in enumerate(headers):
-        m = _PRICE_COL_KEYWORDS.search(h)
-        if m:
-            score = 2 if ("precio" in h.lower() or "price" in h.lower() or "venta" in h.lower()) else 1
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-        # Fallback: header contains a $ sign or looks like a price column
-        if "$" in h:
-            if 1 > best_score:
-                best_score = 1
-                best_idx = idx
+        lower = h.lower()
+        has_price_word = bool(_PRICE_WORD_KEYWORDS.search(lower))
+        has_currency = bool(_PRICE_CURRENCY_KEYWORDS.search(lower))
+        has_total = bool(re.search(r"\btotal(?:es)?\b", lower))
+        has_per_area = bool(re.search(
+            r"(?:/|per|por)\s*m[²2]?|\bm[²2]\b", lower,
+        ))
+        if not _PRICE_COL_KEYWORDS.search(h) and not (has_total and has_currency):
+            continue
+        if has_price_word:
+            score = 5
+        elif has_total and has_currency:
+            score = 4
+        elif has_currency:
+            score = 3
+        else:
+            score = 1
+        # Prefer a total unit price over a price-per-area column when both are
+        # present. This also prevents "M2 TOTAL" from being mistaken for price.
+        if has_per_area:
+            score -= 2
+        elif has_total:
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_idx = idx
     return best_idx
+
+
+def _find_price_column_from_rows(headers: list[str], lines: list[str],
+                                  start: int) -> int | None:
+    """Find a price column from row values when the header is unlabeled."""
+    scores = [0] * len(headers)
+    for line in lines[start:]:
+        row = line.strip()
+        if not row.startswith("|") or re.match(r"^\|[\s:|-]+\|$", row):
+            break
+        cells = _split_table_row(row)
+        for idx, cell in enumerate(cells[:len(headers)]):
+            if re.search(
+                    r"[$€£¥]|\b(?:mxn|usd|cad|eur|mn|pesos|d[oó]lares|"
+                    r"dollars|euros)\b", cell, re.I):
+                scores[idx] += 3
+            elif _parse_price_cell(cell) is not None:
+                scores[idx] += 1
+    if not scores:
+        return None
+    best_idx = max(range(len(scores)), key=scores.__getitem__)
+    return best_idx if scores[best_idx] >= 3 else None
+
+
+def _markdown_table_header(lines: list[str], index: int) -> tuple[list[str], int, int, int] | None:
+    """Find a price-table header and its first data row.
+
+    Some OCR exporters preserve a grouped heading row before the real header:
+
+    ``| ONE BEDROOM | ... |``
+    ``| :--- | ... |``
+    ``| # Depto | ... | Precio lista |``
+
+    The old parser treated the grouped heading as the header and skipped the
+    real table.  Accept both the ordinary ``header -> separator -> data``
+    shape and this grouped ``heading -> separator -> header -> data`` shape.
+    """
+    if index >= len(lines) or not lines[index].strip().startswith("|"):
+        return None
+
+    candidates: list[tuple[int, int]] = [(index, index + 2)]
+    if (index + 2 < len(lines)
+            and re.match(r"^\|[\s:|-]+\|$", lines[index + 1].strip())):
+        candidates.append((index + 2, index + 3))
+
+    for header_index, data_start in candidates:
+        if header_index >= len(lines):
+            continue
+        header_line = lines[header_index].strip()
+        if not header_line.startswith("|"):
+            continue
+        if header_index + 1 >= len(lines):
+            continue
+        if header_index != index + 2 and not re.match(
+                r"^\|[\s:|-]+\|$", lines[header_index + 1].strip()):
+            continue
+        headers = _split_table_row(header_line)
+        if len(headers) < 2:
+            continue
+        m2_col = _find_surface_column(headers)
+        price_col = _find_price_column(headers)
+        if price_col is None:
+            price_col = _find_price_column_from_rows(headers, lines, data_start)
+        if m2_col is not None and price_col is not None:
+            return headers, m2_col, price_col, data_start
+    return None
 
 
 def _parse_price_cell(s: str, is_european: bool = False) -> float | None:
@@ -567,6 +930,249 @@ def _parse_price_cell(s: str, is_european: bool = False) -> float | None:
     return None
 
 
+def _find_surface_column(headers: list[str]) -> int | None:
+    """Return the column most likely to contain total unit surface."""
+    price_col = _find_price_column(headers)
+    best_idx = None
+    best_score = 0
+    for idx, header in enumerate(headers):
+        if idx == price_col:
+            continue
+        if not _M2_COL_KEYWORDS.search(header):
+            continue
+        lower = header.lower()
+        has_explicit_unit = bool(_SURFACE_UNIT_KEYWORDS.search(lower))
+        has_strong_surface_semantics = bool(re.search(
+            r"\b(construccion|construcción|construction|built|superficie)\b",
+            lower,
+        ))
+        if not (has_explicit_unit or has_strong_surface_semantics):
+            continue
+        if re.search(r"\b(land|lote|lot|terreno|ground)\b", lower):
+            continue
+        if re.search(
+                r"\b(terrace|terraza|balc[oó]n|pool|piscina|garden|jard[ií]n|"
+                r"parking|estacionamiento|amenit(?:y|ies)|common|shared)\b",
+                lower,
+        ):
+            continue
+        if re.search(r"\b(total(?:es)?|constru|superficie|built)\b", lower):
+            score = 4
+        elif re.search(r"m[2²]|sqm|sq\.?\s*ft|sqft", lower):
+            score = 3
+        else:
+            score = 2
+        if re.search(r"\b(interior)\b", lower):
+            score -= 1
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def _parse_surface_cell(cell: str, header: str,
+                        is_european: bool = False) -> float | None:
+    """Parse an m² or square-foot value and normalize it to m²."""
+    raw_cell = cell or ""
+    number_matches = list(_SURFACE_NUMBER.finditer(raw_cell))
+    if not number_matches:
+        return None
+
+    # When OCR includes both a count and a parenthesized area, or both m² and
+    # ft², use the number immediately before the first m² unit. Otherwise use
+    # the number immediately before the first explicit unit, or the only/last
+    # numeric token in a unit-less cell.
+    chosen = None
+    unit_matches = list(_SURFACE_UNIT_KEYWORDS.finditer(raw_cell))
+    for unit_match in unit_matches:
+        if _SURFACE_SQFT_KEYWORDS.search(unit_match.group()):
+            if any(not _SURFACE_SQFT_KEYWORDS.search(m.group())
+                   for m in unit_matches[unit_matches.index(unit_match) + 1:]):
+                continue
+        prior = [m for m in number_matches if m.start() < unit_match.start()]
+        if prior:
+            chosen = prior[-1].group()
+            break
+    if chosen is None:
+        chosen = number_matches[-1].group()
+
+    token = chosen
+    try:
+        if "," in token and "." in token:
+            if token.rfind(",") > token.rfind("."):
+                # European decimal comma: 1.234,56
+                token = token.replace(".", "").replace(",", ".")
+            else:
+                # US thousands comma: 1,234.56
+                token = token.replace(",", "")
+        elif "," in token:
+            parts = token.split(",")
+            if len(parts) == 2 and len(parts[1]) in (1, 2):
+                # Common Spanish/French area decimal: 141,3 / 82,10.
+                token = token.replace(",", ".")
+            else:
+                token = token.replace(",", "")
+        elif "." in token and token.count(".") > 1:
+            token = token.replace(".", "")
+        value = float(token)
+    except (TypeError, ValueError):
+        return None
+    if value is None:
+        return None
+    if _SURFACE_SQFT_KEYWORDS.search(f"{header} {cell}"):
+        value *= 0.092903
+    return value
+
+
+def _is_aggregate_table_row(cells: list[str]) -> bool:
+    """Return True for section totals and summary rows, not individual units."""
+    return any(_AGGREGATE_ROW_MARKERS.search(cell or "") for cell in cells)
+
+
+def extract_size_range_from_explicit_text(
+        text: str, *, require_total: bool = False) -> dict | None:
+    """Extract explicitly labelled inline unit sizes without using the LLM.
+
+    This covers OCR layouts where measurements are written as cells or prose
+    rather than a price table. Total/construction values win over interior,
+    terrace, or auxiliary values; land and amenity measurements are ignored.
+    """
+    total_values = []
+    unit_values = []
+    lines = (text or "").splitlines()
+    for line_index, line in enumerate(lines):
+        cells = line.split("|") if "|" in line else [line]
+        for cell in cells:
+            matches = list(_SIZE_WITH_UNIT.finditer(cell))
+            if not matches:
+                continue
+            for index, match in enumerate(matches):
+                previous_end = matches[index - 1].end() if index else 0
+                next_start = matches[index + 1].start() if index + 1 < len(matches) else len(cell)
+                label_before = cell[previous_end:match.start()]
+                label_after = cell[match.end():next_start]
+                # Text after a measurement often labels the NEXT measurement
+                # on the same OCR line (e.g. "interior 37 m2, terrace 5 m2,
+                # total 42 m2"). Only the final value may use a trailing label.
+                descriptor = f"{label_before} "
+                if index + 1 == len(matches):
+                    descriptor += label_after
+                nearby_lines = []
+                if len(matches) == 1 and line_index:
+                    previous_line = lines[line_index - 1].strip()
+                    if (previous_line.endswith(":")
+                            or _EXPLICIT_TOTAL_LABEL.search(previous_line)):
+                        nearby_lines.insert(0, lines[line_index - 1])
+                if len(matches) == 1:
+                    nearby_lines.extend(lines[line_index + 1:line_index + 2])
+                nearby = " ".join(nearby_lines)
+                has_direct_label = bool(
+                    _EXPLICIT_TOTAL_LABEL.search(descriptor)
+                    or _EXPLICIT_UNIT_LABEL.search(descriptor)
+                    or _EXPLICIT_EXCLUDED_LABEL.search(descriptor)
+                    or _EXPLICIT_AUX_ABBREVIATION.search(descriptor)
+                )
+                # Nearby labels help classify OCR layouts where a label is on
+                # the line immediately before the measurement. Keep this
+                # context for land/auxiliary/global-area guards in both modes;
+                # only total promotion below remains strict-mode-only.
+                semantic_descriptor = f"{descriptor} {nearby}"
+                is_total = bool(_EXPLICIT_TOTAL_LABEL.search(label_before))
+                if index + 1 == len(matches):
+                    is_total = is_total or bool(_EXPLICIT_TOTAL_LABEL.search(label_after))
+                if require_total and not has_direct_label:
+                    is_total = is_total or bool(_EXPLICIT_TOTAL_LABEL.search(nearby))
+                is_land = bool(re.search(
+                    r"\b(?:land|lote|lot|terreno|ground)\b",
+                    semantic_descriptor, re.I,
+                ))
+                is_excluded = bool(
+                    _EXPLICIT_EXCLUDED_LABEL.search(semantic_descriptor)
+                    or _EXPLICIT_AUX_ABBREVIATION.search(semantic_descriptor)
+                )
+                compact_semantic = re.sub(
+                    r"[^a-z]+", "", semantic_descriptor.lower(),
+                )
+                is_global_area = bool(re.search(
+                    r"\b(?:of|for)\s+(?:the\s+)?(?:construction|development|project)\b|"
+                    r"\b(?:how\s+many|what)\s+(?:m2|m²|sqm|square\s+meters?)\b",
+                    semantic_descriptor, re.I,
+                )) or (
+                    not _EXPLICIT_UNIT_LABEL.search(descriptor)
+                    and any(
+                        label in compact_semantic
+                        for label in (
+                            "landarea", "constructionarea", "totalcommonareas",
+                            "superficiedeconstruction", "superficiedeconstruccion",
+                            "superficiedeconstruccin", "surfaceofconstruction",
+                        )
+                    )
+                )
+                if is_land or is_global_area or (is_excluded and not is_total):
+                    continue
+                if _EXPLICIT_TRAVEL_LABEL.search(
+                        " ".join(lines[max(0, line_index - 3):line_index + 1])):
+                    continue
+                value = _parse_surface_cell(match.group(), cell)
+                value = _coerce_size(value)
+                if value is None:
+                    continue
+                if is_total:
+                    total_values.append(value)
+                elif (_EXPLICIT_UNIT_LABEL.search(descriptor)
+                      or len(matches) == 1):
+                    unit_values.append(value)
+    values = total_values or ([] if require_total else unit_values)
+    if not values:
+        return None
+    return {
+        "size_m2_min": round(min(values), 2),
+        "size_m2_max": round(max(values), 2),
+    }
+
+
+def _has_non_land_size_context(text: str) -> bool:
+    """Return True when size evidence can plausibly describe an individual unit."""
+    if not _text_has_size_context(text):
+        return False
+    lines = (text or "").splitlines()
+    for line_index, line in enumerate(lines):
+        if not _SIZE_WITH_UNIT.search(line):
+            continue
+        context = " ".join(lines[max(0, line_index - 3):line_index + 1])
+        if _EXPLICIT_TRAVEL_LABEL.search(context):
+            continue
+        if re.search(r"\b(?:land|lote|lot|terreno|ground)\b", context, re.I):
+            continue
+        compact_context = re.sub(r"[^a-z]+", "", context.lower())
+        if any(label in compact_context for label in (
+                "landarea", "constructionarea", "totalcommonareas",
+                "superficiedeconstruction", "superficiedeconstruccion",
+                "superficiedeconstruccin", "surfaceofconstruction")):
+            continue
+        if _EXPLICIT_UNIT_LABEL.search(line) or _EXPLICIT_TOTAL_LABEL.search(line):
+            return True
+        if not _EXPLICIT_EXCLUDED_LABEL.search(line):
+            return True
+    # OCR tables can place the unit only in a header and numbers in later
+    # cells. Individual-unit labels in the same source are enough to justify
+    # an LLM fallback; a land-only source is not.
+    compact_text = re.sub(r"[^a-z]+", "", (text or "").lower())
+    if any(label in compact_text for label in (
+            "landarea", "constructionarea", "totalcommonareas",
+            "superficiedeconstruction", "superficiedeconstruccion",
+            "superficiedeconstruccin", "surfaceofconstruction")):
+        return False
+    return bool(re.search(
+        r"\b(?:unit|apartment|condo|suite|studio|villa|penthouse|"
+        r"interior|construction|built|bedroom|modelo|model|unidad|"
+        r"departamento|rec[aá]mara)\b",
+        text or "", re.I,
+    )) and not bool(re.search(
+        r"\b(?:land|lote|lot|terreno|ground)\b", text or "", re.I,
+    ))
+
+
 def _parse_markdown_tables(text: str) -> list[tuple[str, list[str], float, float, str]]:
     """Extract (unit_label, all_cells, m2, price, currency) tuples from tables.
 
@@ -578,39 +1184,22 @@ def _parse_markdown_tables(text: str) -> list[tuple[str, list[str], float, float
     lines = text.split("\n")
     i = 0
     while i < len(lines):
-        line = lines[i].strip()
-        # Detect table start: line starting with |, followed by a separator row.
-        if not line.startswith("|") or i + 1 >= len(lines):
+        table = _markdown_table_header(lines, i)
+        if table is None:
             i += 1
             continue
-        sep = lines[i + 1].strip()
-        if not re.match(r"^\|[\s:|-]+\|$", sep):
-            i += 1
-            continue
-
-        # Parse header cells.
-        headers = _split_table_row(line)
-        if len(headers) < 2:
-            i += 1
-            continue
-
-        m2_col = _find_m2_column(headers)
-        price_col = _find_price_column(headers)
-        if m2_col is None or price_col is None:
-            # Not a price table — skip.
-            i += 2
-            continue
+        headers, m2_col, price_col, data_start = table
 
         # Detect currency from the header line or surrounding text.
-        currency = _detect_currency_from_text(line)
+        currency = _detect_currency_from_text(" | ".join(headers))
 
         # Detect European number format (comma=decimal, dot=thousands) from
         # the first few data cells in numeric columns. This is needed for
         # tables like adhonai where "653,15" = 653.15 and "$ 278.000" = 278000.
-        is_european = _detect_european_format(lines, i + 2, m2_col, price_col)
+        is_european = _detect_european_format(lines, data_start, m2_col, price_col)
 
         # Parse data rows until we hit a non-row line or another separator.
-        j = i + 2  # Start after separator.
+        j = data_start
         while j < len(lines):
             row = lines[j].strip()
             if not row.startswith("|"):
@@ -618,8 +1207,16 @@ def _parse_markdown_tables(text: str) -> list[tuple[str, list[str], float, float
             if re.match(r"^\|[\s:|-]+\|$", row):
                 break  # Another separator = new table.
             cells = _split_table_row(row)
+            if len(cells) != len(headers):
+                j += 1
+                continue
+            if _is_aggregate_table_row(cells):
+                j += 1
+                continue
             if m2_col < len(cells) and price_col < len(cells):
-                m2_val = _parse_price_cell(cells[m2_col], is_european=is_european)
+                m2_val = _parse_surface_cell(
+                    cells[m2_col], headers[m2_col], is_european=is_european,
+                )
                 price_val = _parse_price_cell(cells[price_col], is_european=is_european)
                 if m2_val is not None and price_val is not None and 10 <= m2_val <= 2000 and 10000 <= price_val <= 1e10:
                     label = cells[0].strip() if len(cells) > 0 else ""
@@ -627,6 +1224,168 @@ def _parse_markdown_tables(text: str) -> list[tuple[str, list[str], float, float
             j += 1
         i = j
     return results
+
+
+_UNIT_TYPE_PATTERNS = (
+    ("studio", re.compile(r"\b(?:studio|estudio)\b", re.I)),
+    ("4_bed", re.compile(
+        r"\b(?:4|four)\s*(?:bed(?:room)?s?|bdrs?|br|rec[aá]maras?)\b", re.I)),
+    ("3_bed", re.compile(
+        r"\b(?:3|three)\s*(?:bed(?:room)?s?|bdrs?|br|rec[aá]maras?)\b", re.I)),
+    ("2_bed", re.compile(
+        r"\b(?:2|two)\s*(?:bed(?:room)?s?|bdrs?|br|rec[aá]maras?)\b", re.I)),
+    ("1_bed", re.compile(
+        r"\b(?:1|one)\s*(?:bed(?:room)?s?|bdrs?|br|rec[aá]maras?)\b", re.I)),
+    ("penthouse", re.compile(r"\bpenthouse\b", re.I)),
+    ("villa", re.compile(r"\bvillas?\b", re.I)),
+)
+
+
+def _unit_type_from_markdown_cells(cells: list[str]) -> str | None:
+    """Infer a canonical unit type from a markdown-table row."""
+    text = " ".join(cells)
+    for unit_type, pattern in _UNIT_TYPE_PATTERNS:
+        if pattern.search(text):
+            return unit_type
+    return None
+
+
+def extract_price_sqm_from_markdown(text: str) -> dict[str, float] | None:
+    """Compute representative price/m² values from labelled table rows.
+
+    When OCR preserves a unit-type label, a table gives us stronger evidence
+    than an LLM estimate: each row has an explicit unit price and total area.
+    Median values are returned per canonical unit type.  Unlabelled rows are
+    ignored rather than guessed as ``general``.
+    """
+    values: dict[str, list[float]] = {}
+    for _label, cells, m2_value, price_value, _currency in _parse_markdown_tables(text):
+        unit_type = _unit_type_from_markdown_cells(cells)
+        if unit_type is None or m2_value <= 0 or price_value <= 0:
+            continue
+        values.setdefault(unit_type, []).append(price_value / m2_value)
+    if not values:
+        return None
+    return {
+        unit_type: round(median(observations), 2)
+        for unit_type, observations in values.items()
+    }
+
+
+def extract_size_range_from_markdown(text: str) -> dict | None:
+    """Extract the min/max total unit surface from markdown price tables.
+
+    Unlike ``_parse_markdown_tables``, this keeps rows whose price is sold or
+    reserved, because their visible surface is still valid for the development
+    range. A price column is required to avoid treating unrelated m² tables as
+    unit inventory.
+    """
+    sizes = []
+    lines = (text or "").split("\n")
+    i = 0
+    while i < len(lines):
+        table = _markdown_table_header(lines, i)
+        if table is None:
+            i += 1
+            continue
+        headers, surface_col, price_col, data_start = table
+        is_european = _detect_european_format(
+            lines, data_start, surface_col, price_col,
+        )
+        j = data_start
+        while j < len(lines):
+            row = lines[j].strip()
+            if not row.startswith("|") or re.match(r"^\|[\s:|-]+\|$", row):
+                break
+            cells = _split_table_row(row)
+            if len(cells) != len(headers):
+                j += 1
+                continue
+            if _is_aggregate_table_row(cells):
+                j += 1
+                continue
+            if surface_col < len(cells):
+                value = _parse_surface_cell(
+                    cells[surface_col], headers[surface_col], is_european,
+                )
+                if value is not None and 10 <= value <= 10_000:
+                    sizes.append(value)
+            j += 1
+        i = j
+    if not sizes:
+        return None
+    return {
+        "size_m2_min": round(min(sizes), 2),
+        "size_m2_max": round(max(sizes), 2),
+    }
+
+
+def extract_size_range_only(dev_name: str, text: str,
+                            extra_texts: list[str] | None = None) -> dict | None:
+    """Extract only unit surface range without asking for price fields.
+
+    Markdown tables are handled without an API call. For other text layouts,
+    one small JSON request is made only when the source contains a size marker.
+    Image-only PDFs are intentionally left to the normal vision path so this
+    backfill remains cheap and predictable.
+    """
+    primary = text or ""
+
+    # Resolve the primary price list on its own before considering any extra
+    # document. This prevents a brochure's amenity or lot area from widening a
+    # range that is already present in the price list.
+    primary_range = extract_size_range_from_markdown(primary)
+    if primary_range:
+        return primary_range
+    primary_range = extract_size_range_from_explicit_text(primary)
+    if primary_range:
+        return primary_range
+
+    # Ask the LLM only about the primary price list. Combining a price list with
+    # all brochures, maps, and payment plans lets unrelated areas leak into the
+    # answer. Extra documents may contribute only deterministic, explicitly
+    # labelled totals or exact price/surface tables.
+    if _has_non_land_size_context(primary):
+        llm_sources = [primary]
+    else:
+        extra_ranges: list[tuple[int, dict]] = []
+        for source in extra_texts or []:
+            if not _has_non_land_size_context(source):
+                continue
+            table_range = extract_size_range_from_markdown(source)
+            source_range = table_range
+            if not source_range:
+                source_range = extract_size_range_from_explicit_text(
+                    source, require_total=True,
+                )
+            if source_range:
+                # Exact price/surface tables are strongest; explicit total
+                # measurements are also safe, while unstructured LLM guesses
+                # from extras are intentionally not accepted.
+                score = 3 if table_range else 4
+                extra_ranges.append((score, source_range))
+        if extra_ranges:
+            _, best_range = max(extra_ranges, key=lambda item: item[0])
+            return best_range
+        llm_sources = []
+
+    for source in llm_sources:
+        result = _call_llm_json(
+            SIZE_RANGE_PROMPT.format(
+                dev_name=dev_name,
+                text=_bounded_text(source),
+            ),
+            max_tokens=1000,
+        )
+        if not isinstance(result, dict):
+            continue
+        normalize_size_range(result)
+        if result.get("size_m2_min") is not None:
+            return {
+                "size_m2_min": result["size_m2_min"],
+                "size_m2_max": result["size_m2_max"],
+            }
+    return None
 
 
 def _detect_currency_from_text(text: str) -> str:
@@ -762,6 +1521,7 @@ def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,
     This is the "latest" row the MCP serves. History (for charts) is captured
     separately via capture_price_sqm_history when the value changes.
     """
+    normalize_size_range(data)
     pps = data.get("price_per_sqm") or {}
     db.upsert_price_sqm(
         dev_slug, drive_file_id,
@@ -769,6 +1529,8 @@ def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,
         values=pps,
         notes=data.get("notes"),
         source_md5=source_md5,
+        size_m2_min=data.get("size_m2_min"),
+        size_m2_max=data.get("size_m2_max"),
     )
 
 
@@ -827,7 +1589,9 @@ def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
                     zone: str | None, location: str | None, currency: str | None,
                     pps: dict, notes: str | None = None,
                     source_md5: str | None = None,
-                    captured_at: str | None = None) -> None:
+                    captured_at: str | None = None,
+                    size_m2_min: float | None = None,
+                    size_m2_max: float | None = None) -> None:
     """Append a price/sqm snapshot to history (for charts / quant analysis).
 
     Callers decide whether a snapshot is warranted (e.g. only when the value
@@ -838,4 +1602,5 @@ def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
     db.capture_price_sqm_history(
         dev_slug, dev_name, drive_file_id, zone, location, currency,
         pps, notes=notes, source_md5=source_md5, captured_at=captured_at,
+        size_m2_min=size_m2_min, size_m2_max=size_m2_max,
     )

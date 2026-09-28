@@ -1,0 +1,353 @@
+# -*- coding: utf-8 -*-
+"""Route and asset smoke tests for the operations dashboard."""
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from web import admin  # noqa: E402
+
+
+class OperationsWebTest(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(admin.app)
+
+    def test_operations_page_is_canonical_and_exposes_quick_actions(self):
+        with mock.patch.object(admin, "_ops_init"):
+            response = self.client.get("/operations")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Keep the catalog moving.", response.text)
+        self.assertIn("Pipeline inventory", response.text)
+        self.assertIn(">Action</th>", response.text)
+        self.assertIn(">Quick actions</h2>", response.text)
+        self.assertIn("Actions today", response.text)
+        self.assertIn('id="ops-quick-dialog"', response.text)
+        self.assertIn("/operations.js", response.text)
+
+    def test_legacy_dashboard_redirects_to_operations(self):
+        response = self.client.get(
+            "/dashboard", params={"q": "Demo", "view": "ready"},
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["location"], "/operations?q=Demo&mcp_state=ready")
+
+    def test_root_redirects_to_operations(self):
+        response = self.client.get("/", follow_redirects=False)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["location"], "/operations?missing_field=location")
+
+    def test_operations_detail_page_renders_for_existing_development(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.db, "get_development", return_value={"slug": "alpha"}):
+            response = self.client.get("/operations/alpha")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Development / review surface", response.text)
+        self.assertIn("Publish this listing", response.text)
+        self.assertIn("Full republish", response.text)
+        self.assertIn("MCP draft", response.text)
+        self.assertIn("Document categories", response.text)
+        self.assertIn("Force extraction", response.text)
+        self.assertIn("does not enqueue a job", response.text)
+        self.assertIn("/operations-detail.js", response.text)
+
+    def test_operations_detail_preserves_filtered_inventory_return_path(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.db, "get_development", return_value={"slug": "alpha"}):
+            response = self.client.get(
+                "/operations/alpha",
+                params={"return_to": "/operations?webflow_state=ready&page=2"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            'href="/operations?webflow_state=ready&amp;page=2"', response.text,
+        )
+        self.assertIn(
+            'data-return-to="/operations?webflow_state=ready&amp;page=2"', response.text,
+        )
+
+    def test_operations_summary_uses_versioned_envelope(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "summary",
+                 return_value={"counts": {"active_jobs": 2}},
+             ):
+            response = self.client.get("/api/ops/summary")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["schema_version"], "ops.v1")
+        self.assertEqual(payload["counts"]["active_jobs"], 2)
+
+    def test_scanner_daily_summary_endpoint_returns_projection(self):
+        report = {
+            "schema_version": "scanner.daily.v1",
+            "period": {"date": "2026-09-21"},
+            "status": "attention",
+            "actions": [],
+        }
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.scanner_report, "daily_summary", return_value=report) as summary:
+            response = self.client.get("/api/ops/scanner/daily", params={"date": "2026-09-21"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["schema_version"], "scanner.daily.v1")
+        summary.assert_called_once_with(report_date="2026-09-21")
+
+    def test_webflow_match_endpoint_exposes_review_state(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "webflow_match_data",
+                 return_value={"status": "ok", "match_state": "ambiguous", "candidates": [{"item_id": "one"}]},
+             ):
+            response = self.client.get("/api/ops/developments/alpha/webflow-match")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["match_state"], "ambiguous")
+
+    def test_document_review_endpoint_exposes_category_options(self):
+        review = {
+            "documents": [{"drive_file_id": "payment-plan", "doc_type": "price_list"}],
+            "category_options": [{"value": "financing_plan", "label": "Financing plan"}],
+            "counts": {"documents": 1, "manual_overrides": 0},
+        }
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.operations_service, "document_review", return_value=review):
+            response = self.client.get("/api/ops/developments/alpha/documents")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["documents"][0]["doc_type"], "price_list")
+        self.assertEqual(response.json()["category_options"][0]["value"], "financing_plan")
+
+    def test_document_category_endpoint_forwards_reviewed_changes(self):
+        result = {
+            "documents": [], "category_options": [], "counts": {},
+            "updated": [{"drive_file_id": "payment-plan", "doc_type": "financing_plan"}],
+            "draft": {"id": 22},
+        }
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "set_document_categories", return_value=result,
+             ) as save:
+            response = self.client.patch(
+                "/api/ops/developments/alpha/documents",
+                json={
+                    "changes": [{"drive_file_id": "payment-plan", "doc_type": "financing_plan"}],
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["draft"]["id"], 22)
+        save.assert_called_once_with(
+            "alpha", [{"drive_file_id": "payment-plan", "doc_type": "financing_plan"}],
+            actor="local-admin",
+        )
+
+    def test_document_extraction_endpoint_queues_forced_run(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                  admin.operations_service, "queue_extraction",
+                  return_value={"status": "queued", "job": {"id": 31}},
+             ) as queue:
+            response = self.client.post(
+                "/api/ops/developments/alpha/documents/extract",
+                json={},
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["job"]["id"], 31)
+        queue.assert_called_once_with("alpha", actor="local-admin")
+
+    def test_mcp_generate_endpoint_forwards_current_revision(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                  admin.operations_service, "generate_mcp_draft",
+                  return_value={"id": 22, "revision": 3},
+             ) as generate:
+            response = self.client.post(
+                "/api/ops/developments/alpha/drafts/mcp/generate",
+                json={"revision": 2},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["draft"]["revision"], 3)
+        generate.assert_called_once_with(
+            "alpha", actor="local-admin", expected_revision=2,
+        )
+
+    def test_webflow_match_link_is_an_explicit_review_action(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "link_webflow_candidate",
+                 return_value={"status": "remapped", "item_id": "property-one"},
+             ) as link:
+            response = self.client.post(
+                "/api/ops/developments/alpha/webflow-match/link",
+                json={"item_id": "property-one", "replace_existing": True},
+            )
+        self.assertEqual(response.status_code, 200)
+        link.assert_called_once_with(
+            "alpha", "property-one", replace=True, actor="local-admin",
+        )
+
+    def test_webflow_stage_endpoint_queues_staged_listing_pipeline(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "stage_webflow_listing",
+                 return_value={"job": {"id": 17}},
+             ) as stage:
+            response = self.client.post(
+                "/api/ops/developments/alpha/webflow-stage",
+                json={},
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["job"]["id"], 17)
+        stage.assert_called_once_with("alpha", actor="local-admin")
+
+    def test_publish_listing_endpoint_requires_and_forwards_confirmation(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "publish_listing",
+                 return_value={"status": "queued", "job": {"id": 19}},
+             ) as publish:
+            response = self.client.post(
+                "/api/ops/developments/alpha/publish-listing",
+                json={"confirmation": "publish-listing:alpha"},
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["job"]["id"], 19)
+        publish.assert_called_once_with(
+            "alpha", confirmation="publish-listing:alpha", actor="local-admin",
+        )
+
+    def test_full_republish_endpoint_forwards_explicit_mode(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "publish_listing",
+                 return_value={"status": "queued", "job": {"id": 20}},
+             ) as publish:
+            response = self.client.post(
+                "/api/ops/developments/alpha/publish-listing",
+                json={
+                    "confirmation": "full-republish:alpha",
+                    "full_republish": True,
+                },
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["job"]["id"], 20)
+        publish.assert_called_once_with(
+            "alpha", confirmation="full-republish:alpha", actor="local-admin",
+            full_republish=True,
+        )
+
+    def test_publish_listing_endpoint_exposes_readiness_blockers(self):
+        blocked = admin.operations_service.PublicationBlocked(
+            "alpha", [{"code": "location_required", "message": "Location required"}],
+        )
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "publish_listing", side_effect=blocked,
+             ):
+            response = self.client.post(
+                "/api/ops/developments/alpha/publish-listing",
+                json={"confirmation": "publish-listing:alpha"},
+            )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"]["code"], "publication_blocked")
+        self.assertEqual(response.json()["detail"]["blockers"][0]["code"], "location_required")
+
+    def test_location_endpoint_reads_confirmed_point(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "get_location",
+                 return_value={"latitude": 20.21, "longitude": -87.46},
+             ):
+            response = self.client.get("/api/ops/developments/alpha/location")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["location"]["latitude"], 20.21)
+
+    def test_location_endpoint_saves_confirmed_point(self):
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "save_location",
+                 return_value={"location": {"latitude": 20.21}},
+             ) as save:
+            response = self.client.patch(
+                "/api/ops/developments/alpha/location",
+                json={"latitude": 20.21, "longitude": -87.46, "address": "Tulum"},
+            )
+        self.assertEqual(response.status_code, 200)
+        save.assert_called_once_with(
+            "alpha", 20.21, -87.46, "Tulum", actor="local-admin",
+        )
+
+    def test_browser_assets_are_served_as_javascript(self):
+        for path in ("/operations.js", "/operations-detail.js"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("javascript", response.headers["content-type"])
+
+    def test_operations_publish_controls_submit_direct_composite_action(self):
+        response = self.client.get("/operations.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("/publish-listing`,", response.text)
+        self.assertIn("confirmation: `publish-listing:${slug}`", response.text)
+        self.assertNotIn("Publish ${row.name || slug}?", response.text)
+        self.assertIn("URLSearchParams", response.text)
+        self.assertIn("history.replaceState", response.text)
+        self.assertIn("return_to", response.text)
+
+    def test_detail_document_controls_submit_extraction_action(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("/documents/extract", response.text)
+        self.assertIn("Force extraction", response.text)
+
+    def test_detail_mcp_refresh_control_shows_synchronous_feedback(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Refreshing...", response.text)
+        self.assertIn("No extraction job was created.", response.text)
+        self.assertIn("loadTimeline()", response.text)
+
+    def test_detail_publish_control_submits_direct_composite_action(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("confirmation: `publish-listing:${slug}`", response.text)
+        self.assertNotIn("Publish this reviewed listing to MCP and Webflow?", response.text)
+
+    def test_detail_webflow_control_uses_composite_workflow_until_link_exists(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("canPublishWebflowThroughListingWorkflow", response.text)
+        self.assertIn('button.textContent = listingWorkflow ? "Publish listing" : "Publish Webflow"', response.text)
+        self.assertIn("if (canPublishWebflowThroughListingWorkflow())", response.text)
+        self.assertIn("await publishListing();", response.text)
+        self.assertIn('(target === "webflow" && dirtyTargets.has("mcp"))', response.text)
+        self.assertIn("updatePublishButtons();", response.text)
+
+    def test_detail_publication_panel_renders_backend_blocker_details(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("publication-action-issues", response.text)
+        self.assertIn("renderPublicationIssues", response.text)
+        self.assertIn("action.issues", response.text)
+
+    def test_detail_full_republish_control_requires_explicit_mode(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("confirmation: `full-republish:${slug}`", response.text)
+        self.assertIn("full_republish: true", response.text)
+
+    def test_detail_document_controls_submit_manual_category_changes(self):
+        response = self.client.get("/operations-detail.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("/documents`,", response.text)
+        self.assertIn('method: "PATCH"', response.text)
+        self.assertIn("renderDocumentError", response.text)
+        self.assertIn("Retry loading documents", response.text)
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.db, "get_development", return_value={"slug": "alpha"}):
+            detail = self.client.get("/operations/alpha")
+        self.assertIn("Save category changes", detail.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

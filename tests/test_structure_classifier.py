@@ -168,15 +168,21 @@ class SharedSubDevelopmentTest(unittest.TestCase):
 
     def test_creates_new_development(self):
         sub = {"name": "Villas Kaybe", "path": "1. TULUM/6. VILLAS KAYBE",
-               "is_complete": True, "matches_known": None}
+               "folder_id": "folder-villas-kaybe", "is_complete": True, "matches_known": None}
         with mock.patch.object(db, "get_development_by_name", return_value=None), \
              mock.patch.object(db, "get_development", return_value=None), \
              mock.patch.object(db, "slugify", side_effect=lambda n: n.lower().replace(" ", "-")), \
-             mock.patch.object(db, "upsert_development") as upsert:
+             mock.patch.object(db, "insert_development", return_value=True) as insert, \
+             mock.patch.object(db, "add_drive_mapping") as mapping:
             slug = structure_classifier.create_sub_development("amaru", sub)
         self.assertEqual(slug, "villas-kaybe")
-        upsert.assert_called_once()
-        self.assertEqual(upsert.call_args[0][0]["source"], "sub_development")
+        insert.assert_called_once()
+        self.assertEqual(insert.call_args[0][0]["source"], "sub_development")
+        mapping.assert_called_once_with(
+            "villas-kaybe", "folder-villas-kaybe",
+            "https://drive.google.com/drive/folders/folder-villas-kaybe",
+            mapping_state="proposed", folder_kind="unknown", source="sub_development",
+        )
 
 
 if __name__ == "__main__":

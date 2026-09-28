@@ -2,11 +2,12 @@
 """Tests for the Phase 2 incremental scanner logic (scripts.scan_mcp_updates).
 
 Covers the pure, Drive-independent pieces:
-  - should_process: md5-based skip/process decision
+  - should_process: MD5/modified-time skip/process decision
   - detect_fresh_tag: construction/showroom image tagging
   - recompute_delivery_statuses: derives delivery_date/status from raw value
 """
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +33,44 @@ class ShouldProcessTest(unittest.TestCase):
     def test_existing_but_new_md5_none(self):
         # Existing row but no new md5 -> treat as changed (reprocess).
         self.assertTrue(scanner.should_process("abc123", None))
+
+    def test_existing_null_md5_uses_modified_time(self):
+        self.assertFalse(scanner.should_process(
+            None, None, "2026-09-21T10:00:00Z", "2026-09-21T10:00:00Z"))
+        self.assertTrue(scanner.should_process(
+            None, None, "2026-09-21T10:00:00Z", "2026-09-21T11:00:00Z"))
+
+    def test_existing_without_fingerprint_is_not_retried_forever(self):
+        self.assertFalse(scanner.change_detection.file_needs_processing(
+            {"md5": None, "modified_time": None},
+            {"md5Checksum": None, "modifiedTime": None},
+        ))
+
+    def test_structure_fingerprint_ignores_content_only_metadata(self):
+        before = [{"id": "1", "name": "brochure.pdf", "path": "Docs/brochure.pdf",
+                   "mimeType": "application/pdf", "modifiedTime": "old"}]
+        after = [{"id": "1", "name": "brochure.pdf", "path": "Docs/brochure.pdf",
+                  "mimeType": "application/pdf", "modifiedTime": "new"}]
+        self.assertEqual(
+            scanner.change_detection.structure_fingerprint(before),
+            scanner.change_detection.structure_fingerprint(after),
+        )
+
+    def test_unchanged_structure_uses_cached_plan_without_llm(self):
+        files = [{"name": "brochure.pdf", "path": "Docs/brochure.pdf",
+                  "mimeType": "application/pdf"}]
+        fingerprint = scanner.change_detection.structure_fingerprint(files)
+        cached = {"sub_developments": [], "fallback": True}
+        with mock.patch.object(
+            scanner.db, "get_drive_scan_state",
+            return_value={"last_structure_hash": fingerprint,
+                          "last_structure_plan": json.dumps(cached)},
+        ), mock.patch.object(scanner.structure_classifier,
+                             "resolve_sub_developments") as m_resolve:
+            plan = scanner._structure_plan("parent", files)
+
+        self.assertEqual(plan["sub_developments"], [])
+        m_resolve.assert_not_called()
 
 
 class DetectFreshTagTest(unittest.TestCase):
@@ -115,6 +154,124 @@ class RecomputeDeliveryStatusesTest(unittest.TestCase):
             updated = scanner.recompute_delivery_statuses()
         self.assertEqual(updated, 0)
         m_update.assert_not_called()
+
+
+class StaleDocumentSafetyTest(unittest.TestCase):
+    def setUp(self):
+        self.dev = {"slug": "safe-dev", "drive_folder_id": "root"}
+        self.documents = [
+            {"drive_file_id": "known", "drive_name": "Known.pdf"},
+            {"drive_file_id": "missing", "drive_name": "Missing.pdf"},
+        ]
+
+    def snapshot(self, status="complete", files=None):
+        return scanner.drive.DriveSnapshot(
+            status=status,
+            folder_id="root",
+            folder_name=None,
+            files=[] if files is None else files,
+            subfolders=[],
+        )
+
+    def test_partial_snapshot_cannot_remove_documents(self):
+        snapshot = self.snapshot("partial", [{"id": "known"}])
+        with mock.patch.object(scanner.db, "get_documents") as m_get, \
+             mock.patch.object(scanner.db, "remove_document") as m_remove:
+            removed = scanner.remove_stale_documents(self.dev, snapshot)
+
+        self.assertEqual(removed, 0)
+        m_get.assert_not_called()
+        m_remove.assert_not_called()
+
+    def test_failed_snapshot_cannot_remove_documents(self):
+        snapshot = self.snapshot("failed")
+        with mock.patch.object(scanner.db, "get_documents") as m_get, \
+             mock.patch.object(scanner.db, "remove_document") as m_remove:
+            removed = scanner.remove_stale_documents(self.dev, snapshot)
+
+        self.assertEqual(removed, 0)
+        m_get.assert_not_called()
+        m_remove.assert_not_called()
+
+    def test_complete_empty_snapshot_cannot_remove_documents(self):
+        snapshot = self.snapshot("complete")
+        with mock.patch.object(scanner.db, "get_documents") as m_get, \
+             mock.patch.object(scanner.db, "remove_document") as m_remove:
+            removed = scanner.remove_stale_documents(self.dev, snapshot)
+
+        self.assertEqual(removed, 0)
+        m_get.assert_not_called()
+        m_remove.assert_not_called()
+
+    def test_complete_snapshot_removes_only_confirmed_stale_document(self):
+        snapshot = self.snapshot("complete", [{"id": "known"}])
+        with mock.patch.object(scanner.db, "get_documents", return_value=self.documents), \
+             mock.patch.object(scanner.db, "remove_document") as m_remove:
+            removed = scanner.remove_stale_documents(self.dev, snapshot)
+
+        self.assertEqual(removed, 1)
+        m_remove.assert_called_once_with("safe-dev", "missing")
+
+
+class ScannerSnapshotReuseTest(unittest.TestCase):
+    def test_cycle_uses_one_snapshot_for_ingest_and_reconciliation(self):
+        dev = {"slug": "one-pass", "drive_folder_id": "root"}
+        snapshot = scanner.drive.DriveSnapshot(
+            status="complete",
+            folder_id="root",
+            folder_name=None,
+            files=[{"id": "current"}],
+            subfolders=[],
+        )
+        with mock.patch.object(scanner.seeds, "seed_catalog", return_value={}), \
+             mock.patch.object(scanner.drive, "check_access", return_value=(True, None)), \
+             mock.patch.object(scanner.db, "list_developments", return_value=[dev]), \
+             mock.patch.object(scanner.drive, "list_folder_snapshot", return_value=snapshot) as m_list, \
+             mock.patch.object(scanner, "process_new_files", return_value=0) as m_process, \
+             mock.patch.object(scanner, "remove_stale_documents", return_value=0) as m_remove, \
+             mock.patch.object(scanner, "recompute_delivery_statuses", return_value=0), \
+             mock.patch.object(scanner.webflow_service, "patch_linked_content") as m_patch, \
+             mock.patch.object(scanner.db, "count_documents", return_value=0):
+            scanner.run_cycle()
+
+        m_list.assert_called_once_with("root")
+        m_process.assert_called_once_with(dev, snapshot)
+        m_remove.assert_called_once_with(dev, snapshot)
+
+    def test_global_drive_failure_stops_before_project_scans(self):
+        with mock.patch.object(scanner.seeds, "seed_catalog", return_value={"total": 1}), \
+             mock.patch.object(scanner.drive, "check_access", return_value=(False, "expired")), \
+             mock.patch.object(scanner.db, "list_developments") as m_devs, \
+             mock.patch.object(scanner.drive, "list_folder_snapshot") as m_list:
+            result = scanner.run_cycle()
+
+        self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["drive_error"], "expired")
+        m_devs.assert_not_called()
+        m_list.assert_not_called()
+
+    def test_incomplete_snapshot_does_not_patch_webflow(self):
+        dev = {"slug": "frozen", "drive_folder_id": "root"}
+        snapshot = scanner.drive.DriveSnapshot(
+            status="partial",
+            folder_id="root",
+            folder_name=None,
+            files=[{"id": "observed"}],
+            subfolders=[],
+        )
+        with mock.patch.object(scanner.seeds, "seed_catalog", return_value={}), \
+             mock.patch.object(scanner.drive, "check_access", return_value=(True, None)), \
+             mock.patch.object(scanner.db, "list_developments", return_value=[dev]), \
+             mock.patch.object(scanner.drive, "list_folder_snapshot", return_value=snapshot), \
+             mock.patch.object(scanner, "process_new_files", return_value=0), \
+             mock.patch.object(scanner, "remove_stale_documents", return_value=0), \
+             mock.patch.object(scanner, "recompute_delivery_statuses", return_value=0), \
+             mock.patch.object(scanner.webflow_service, "patch_linked_content") as m_patch, \
+             mock.patch.object(scanner.db, "get_documents", return_value=[{"id": 1}]), \
+             mock.patch.object(scanner.db, "count_documents", return_value=1):
+            scanner.run_cycle()
+
+        m_patch.assert_not_called()
 
 
 if __name__ == "__main__":

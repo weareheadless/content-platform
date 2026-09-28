@@ -5,7 +5,7 @@ Verifies:
   - unconfigured -> everything is a no-op (skipped)
   - upsert creates when the mcp-slug is new, updates when it exists
   - the field payload carries the right text fields (incl. listing-url)
-  - sync_catalog dry-run reports created/updated without writing
+    - sync_catalog delegates to the durable-link-only service
 """
 import sys
 import unittest
@@ -144,7 +144,8 @@ class UpsertWebflowTest(unittest.TestCase):
         with mock.patch.object(webflow.requests, "get",
                                side_effect=_fake_get(fields=fields, prop_items=prop_items)), \
              mock.patch.object(webflow.requests, "post", return_value=_bulk_create_resp()) as m_post, \
-             mock.patch.object(webflow.requests, "patch") as m_patch:
+             mock.patch.object(webflow.requests, "patch") as m_patch, \
+             mock.patch.object(webflow.catalog, "build_payload", return_value=_fake_payload()):
             status = webflow.upsert_development_item(dev)
 
         self.assertEqual(status, "created")
@@ -247,18 +248,43 @@ class UpsertWebflowTest(unittest.TestCase):
         self.assertEqual(
             m_patch.call_args.args[0].endswith("/items/item_42"), True)
 
-    def test_sync_catalog_dry_run_reports_without_writing(self):
-        dev = _fake_dev()
-        with mock.patch.object(webflow, "configured", return_value=True), \
-             mock.patch.object(webflow, "db") as m_db, \
-             mock.patch.object(webflow.requests, "get", side_effect=_fake_get()), \
-             mock.patch.object(webflow.requests, "post") as m_post:
-            m_db.list_developments.return_value = [dev]
-            m_db.get_documents.return_value = [{"id": 1}]  # has docs
+    def test_update_omits_empty_mcp_fields_to_preserve_historical_content(self):
+        dev = {"slug": "legacy", "name": "Legacy", "location": None}
+        items = [{"id": "item_legacy", "fieldData": {"mcp-slug": "legacy"}}]
+        payload = {
+            "structured": {
+                "price_range": None,
+                "unit_types": [],
+                "amenities": [],
+                "financing_plan": None,
+                "description": None,
+            }
+        }
+        with mock.patch.object(webflow.requests, "get",
+                               side_effect=_fake_get(mcp_items=items)), \
+             mock.patch.object(webflow.requests, "patch") as m_patch, \
+             mock.patch.object(webflow.catalog, "build_payload", return_value=payload):
+            status = webflow.upsert_development_item(dev)
+
+        self.assertEqual(status, "updated")
+        fields = m_patch.call_args.kwargs["json"]["fieldData"]
+        self.assertEqual(fields["name"], "Legacy")
+        self.assertEqual(fields["mcp-slug"], "legacy")
+        self.assertNotIn("location", fields)
+        self.assertNotIn("price-range", fields)
+        self.assertNotIn("unit-types", fields)
+        self.assertNotIn("amenities", fields)
+        self.assertNotIn("financing-plan", fields)
+        self.assertNotIn("description", fields)
+
+    def test_sync_catalog_delegates_to_linked_only_service(self):
+        expected = {"created": 0, "updated": 0, "skipped": 1}
+        with mock.patch("mcp_server.webflow_service.sync_linked_catalog",
+                        return_value=expected) as sync_linked:
             stats = webflow.sync_catalog(dry_run=True)
 
-        self.assertEqual(stats["created"], 1)
-        m_post.assert_not_called()
+        self.assertEqual(stats, expected)
+        sync_linked.assert_called_once_with(dry_run=True)
 
 
 class SpanishLocaleTest(unittest.TestCase):

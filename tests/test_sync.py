@@ -84,6 +84,35 @@ class NeedsDeliveryTest(unittest.TestCase):
         self.assertFalse(sync.needs_delivery({"delivery": "2027-06-01"}))
 
 
+class StoreExtractionClassificationTest(_WithTempDb):
+    def test_payment_only_price_list_is_persisted_as_financing_plan(self):
+        slug = "test-dev"
+        self._insert_dev(slug)
+        with tempfile.TemporaryDirectory() as tmp:
+            text_path = Path(tmp) / "discounts.txt"
+            text_path.write_text(
+                "ESQUEMA DE PAGOS\n30% enganche\n70% contra entrega",
+                encoding="utf-8",
+            )
+            self._insert_doc(slug, "payment", "price_list", text_path=str(text_path))
+            extract_info.store_extraction(
+                slug,
+                "payment",
+                "price_list",
+                {"price_range": None, "financing_plan": "30/70"},
+                "test",
+            )
+
+        self.assertEqual(
+            db.get_document_by_drive_id(slug, "payment")["doc_type"],
+            "financing_plan",
+        )
+        self.assertEqual(
+            extract_info.get_extraction(slug, "payment")["doc_type"],
+            "financing_plan",
+        )
+
+
 class ApplyDeliveryTest(_WithTempDb):
     def test_sets_raw_and_derived_fields(self):
         self._insert_dev(delivery=None)
@@ -193,7 +222,10 @@ class DoPriceDataTest(_WithTempDb):
             extract_info.store_extraction(
                 slug, "fid1", "price_list",
                 {"price_range": "2,000,000 MXN", "currency": "MXN"}, "test")
-            db.upsert_price_sqm(slug, "fid1", "MXN", {"studio": 73500})
+            db.upsert_price_sqm(
+                slug, "fid1", "MXN", {"studio": 73500},
+                size_m2_min=68, size_m2_max=68,
+            )
             with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback") as m:
                 result = sync._do_price_data(dev, doc)
             self.assertIsNone(result)
@@ -386,6 +418,42 @@ class DoLlmExtractionTest(_WithTempDb):
 
 
 class SyncDevelopmentTest(_WithTempDb):
+    def test_availability_map_is_processed_by_forced_extraction(self):
+        slug = "test-dev"
+        self._insert_dev(delivery=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "availability.txt"
+            tp.write_text("Availability with unit sizes and USD prices.", encoding="utf-8")
+            self._insert_doc(slug, "fid1", "availability_map", text_path=str(tp))
+            dev = db.get_development(slug)
+            with mock.patch.object(sync, "_do_price_data", return_value={}) as price, \
+                 mock.patch.object(
+                     sync, "_do_llm_extraction",
+                     return_value={"amenities": [], "description": "", "delivery": None},
+                 ) as full, \
+                 mock.patch.object(sync.image_caption, "caption_development_images", return_value=0):
+                sync.sync_development(dev, force_price=True, force_full=True)
+        price.assert_called_once()
+        full.assert_called_once()
+
+    def test_technical_specs_are_processed_by_forced_full_extraction(self):
+        slug = "test-dev"
+        self._insert_dev(delivery=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "technical-specs.txt"
+            tp.write_text("Architectural plan with pool and gym.", encoding="utf-8")
+            self._insert_doc(slug, "fid1", "technical_specs", text_path=str(tp))
+            dev = db.get_development(slug)
+            with mock.patch.object(
+                sync, "_do_llm_extraction",
+                return_value={"amenities": ["pool"], "description": "", "delivery": None},
+            ) as full, mock.patch.object(
+                sync.image_caption, "caption_development_images", return_value=0,
+            ):
+                sync.sync_development(dev, force_full=True)
+
+        full.assert_called_once()
+
     def test_fills_delivery_from_full_doc_result(self):
         slug = "test-dev"
         self._insert_dev(delivery=None)
@@ -692,7 +760,7 @@ class ListCrawlTargetsResumeTest(_WithTempDb):
 
 
 class SyncCatalogWebflowGuardTest(_WithTempDb):
-    """sync_catalog must NOT push devs with no documents to Webflow.
+    """sync_catalog must NOT create or patch Webflow without documents.
 
     A dev that was never crawled (no documents) has no data to show — creating
     an empty Webflow item pollutes the CMS with blank listings (and, if
@@ -707,11 +775,10 @@ class SyncCatalogWebflowGuardTest(_WithTempDb):
                                              "delivery": 0, "financing_plan": 0,
                                              "captions": 0}), \
              mock.patch.object(sync, "db") as mdb, \
-             mock.patch.object(sync, "webflow") as mwf:
-            mdb.get_documents.return_value = []
-            mwf.configured.return_value = True
-            sync.sync_catalog(dev_slug="no-docs")
-        mwf.upsert_development_item.assert_not_called()
+             mock.patch.object(sync, "webflow_service") as mservice:
+             mdb.get_documents.return_value = []
+             sync.sync_catalog(dev_slug="no-docs")
+        mservice.patch_linked_content.assert_not_called()
 
     def test_pushes_webflow_for_dev_with_documents(self):
         self._insert_dev("has-docs")
@@ -722,12 +789,11 @@ class SyncCatalogWebflowGuardTest(_WithTempDb):
                                              "delivery": 0, "financing_plan": 0,
                                              "captions": 0}), \
              mock.patch.object(sync, "db") as mdb, \
-             mock.patch.object(sync, "webflow") as mwf:
-            mdb.get_documents.return_value = [{"id": 1}]
-            mwf.configured.return_value = True
-            mwf.upsert_development_item.return_value = "updated"
-            sync.sync_catalog(dev_slug="has-docs")
-        mwf.upsert_development_item.assert_called_once()
+             mock.patch.object(sync, "webflow_service") as mservice:
+             mdb.get_documents.return_value = [{"id": 1}]
+             mservice.patch_linked_content.return_value = {"status": "updated"}
+             sync.sync_catalog(dev_slug="has-docs")
+        mservice.patch_linked_content.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """
 Casamigo MCP Server.
 
-Exposes a single high-value tool: get_development_data.
+Exposes catalog discovery tools and the gated get_development_data tool.
 
 The tool REQUIRES a user email (the gatekeeper). On invocation:
   1. Validates the email (format + dummy patterns).
@@ -31,6 +31,7 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp_server import config, db  # noqa: E402
 from mcp_server import catalog, leads  # noqa: E402
 from mcp_server import currency as cur  # noqa: E402
+from mcp_server import recommendations  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -95,6 +96,62 @@ def _get_development_data(development_name: str, user_email: str) -> str:
     return catalog.format_markdown(payload)
 
 
+def _get_development_summary(development_name: str) -> str:
+    """Return a concise public summary without requiring or storing an email.
+
+    This deliberately reads only catalog metadata and structured extraction.
+    The full payload is not built here, so document URLs cannot leak into the
+    public discovery response.
+    """
+    dev = catalog.resolve_development(development_name)
+    if dev is None:
+        return (
+            f"I couldn't find a development matching '{development_name}' in our catalog. "
+            "Please try another name (e.g. 'Corasol', 'AAK', 'Tree60')."
+        )
+
+    docs = db.get_documents(dev["slug"])
+    structured = catalog._build_structured(dev["slug"], docs) or {}
+    price_range = structured.get("price_range") or dev.get("price_range")
+    unit_types = (structured.get("unit_types") or dev.get("unit_types")
+                  or dev.get("unit_configs"))
+    amenities = structured.get("amenities") or dev.get("amenities")
+    if isinstance(amenities, str):
+        amenities = [amenities]
+
+    freshness = (dev.get("last_verified") or structured.get("last_verified")
+                 or structured.get("freshness"))
+    if not freshness:
+        modified = [d.get("modified_time") for d in docs if d.get("modified_time")]
+        freshness = max(modified) if modified else None
+
+    lines = [f"## {dev.get('name') or 'Development'}"]
+    fields = [
+        ("Location", dev.get("location")),
+        ("Type", dev.get("property_type")),
+    ]
+    delivery = dev.get("delivery") or dev.get("delivery_status")
+    if delivery and dev.get("delivery_status") and dev.get("delivery"):
+        delivery = f"{delivery} ({dev['delivery_status']})"
+    fields.append(("Delivery", delivery))
+    fields.extend([
+        ("Price range", price_range),
+        ("Unit types", unit_types),
+        ("Amenities", ", ".join(str(a) for a in amenities) if amenities else None),
+        ("Freshness", freshness),
+    ])
+    for label, value in fields:
+        if value not in (None, "", []):
+            lines.append(f"- **{label}:** {value}")
+
+    confidence = structured.get("confidence", dev.get("confidence"))
+    if confidence is not None:
+        if isinstance(confidence, (int, float)):
+            confidence = f"{confidence:.0%}"
+        lines.append(f"- **Confidence:** {confidence}")
+    return "\n".join(lines)
+
+
 def _search_developments(query: str) -> str:
     """Searches the Casamigo catalog for developments matching a query.
 
@@ -114,7 +171,8 @@ def _search_developments(query: str) -> str:
     conn = db.get_conn()
     rows = conn.execute(
         """SELECT name, location, property_type FROM developments
-           WHERE lower(name) LIKE ? OR lower(location) LIKE ?
+           WHERE lifecycle_state = 'active'
+             AND (lower(name) LIKE ? OR lower(location) LIKE ?)
            ORDER BY name LIMIT 15""",
         (f"%{q.lower()}%", f"%{q.lower()}%"),
     ).fetchall()
@@ -127,7 +185,10 @@ def _search_developments(query: str) -> str:
         loc = r["location"] or "—"
         typ = r["property_type"] or ""
         lines.append(f"- **{r['name']}** ({loc}){f' — {typ}' if typ else ''}")
-    lines.append("\nAsk me for full data on any of these (I'll need your email).")
+    lines.append(
+        "\nAsk me for a public summary of any of these without an email. "
+        "For official documents, I'll need your email."
+    )
     return "\n".join(lines)
 
 
@@ -207,7 +268,11 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
                         currency: str = "USD",
                         delivery_status: str | None = None,
                         property_type: str | None = None,
-                        user_email: str | None = None) -> str:
+                        user_email: str | None = None,
+                        page: int | None = None, page_size: int | None = None,
+                        sort_by: str | None = None, sort_order: str | None = None,
+                        facets: bool | list[str] | None = None,
+                        facet_filters: dict | None = None) -> str:
     """Searches developments by criteria (location, price, bedrooms, amenities,
     delivery status, property type).
 
@@ -228,22 +293,44 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
         delivery_status: Delivery status filter ("ready", "under_construction",
             "pre_sale").
         property_type: Property type filter (e.g. "Condos", "Villas").
-        user_email: The user's email (optional but recommended — lets us follow up).
+        user_email: Retained for compatibility; it is not required or stored.
+        page: Page number for faceted results.
+        page_size: Number of results per page for faceted results.
+        sort_by: Result field to sort by when using faceted results.
+        sort_order: ``asc`` or ``desc`` when using faceted results.
+        facets: False or a list of facet fields, or True for catalog defaults.
+        facet_filters: Exact facet values to filter by.
 
     Returns:
         A markdown list of matching developments with prices in the requested currency.
     """
-    # Optional lead capture if email provided.
-    if user_email and leads.is_valid_email(user_email):
-        leads.capture_lead(user_email, None, None, f"search: {location or ''} {bedrooms or ''}bd {max_price or ''}")
+    search_options = {
+        "page": page,
+        "page_size": page_size,
+        "sort_by": sort_by,
+        "sort_order": sort_order,
+        "facets": facets,
+        "facet_filters": facet_filters,
+    }
+    if any(value is not None for value in search_options.values()):
+        results = catalog.search_by_criteria(
+            location=location, max_price=max_price, min_price=min_price,
+            bedrooms=bedrooms, amenities=amenities, currency=currency,
+            delivery_status=delivery_status, property_type=property_type,
+            **search_options,
+        )
+    else:
+        results = catalog.search_by_criteria(
+            location=location, max_price=max_price, min_price=min_price,
+            bedrooms=bedrooms, amenities=amenities, currency=currency,
+            delivery_status=delivery_status, property_type=property_type,
+        )
 
-    results = catalog.search_by_criteria(
-        location=location, max_price=max_price, min_price=min_price,
-        bedrooms=bedrooms, amenities=amenities, currency=currency,
-        delivery_status=delivery_status, property_type=property_type,
-    )
+    search_meta = results if isinstance(results, dict) else None
+    result_rows = (search_meta or {}).get("results", results)
+    total = (search_meta or {}).get("total", len(result_rows))
 
-    if not results:
+    if not result_rows:
         return (
             f"No developments found matching your criteria"
             f"{f' in {location}' if location else ''}"
@@ -255,8 +342,14 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
             f"can help find the right property."
         )
 
-    lines = [f"Found **{len(results)}** matching development(s):", ""]
-    for r in results[:15]:
+    lines = [f"Found **{total}** matching development(s):", ""]
+    if search_meta:
+        lines.append(
+            f"Page {search_meta.get('page', page or 1)} of results "
+            f"({search_meta.get('page_size', page_size or 20)} per page)."
+        )
+        lines.append("")
+    for r in result_rows[:15]:
         # Convert price to user's currency for display.
         price_display = r.get("price_range") or "price on request"
         if r.get("price_range"):
@@ -284,7 +377,96 @@ def _search_by_criteria(location: str | None = None, max_price: float | None = N
         if r.get("confidence") is not None and r["confidence"] < 0.7:
             lines.append(f"  - ⚠️ data quality: {r['confidence']:.0%}")
 
-    lines.append("\nAsk me for full details on any of these (I'll need your email).")
+    if search_meta and search_meta.get("facets"):
+        lines.append("\n### Facets")
+        for name, values in search_meta["facets"].items():
+            rendered = ", ".join(f"{value} ({count})" for value, count in values.items())
+            if rendered:
+                lines.append(f"- **{name.replace('_', ' ').title()}:** {rendered}")
+    if search_meta and search_meta.get("unknown_data_count") is not None:
+        lines.append(
+            f"\n- **Unknown data:** {search_meta['unknown_data_count']} "
+            "matching development(s) have limited structured data."
+        )
+
+    lines.append(
+        "\nAsk me for a public summary of any of these without an email. "
+        "For official documents, I'll need your email."
+    )
+    return "\n".join(lines)
+
+
+def _recommend_developments(
+        locations: str | list[str] | None = None,
+        min_price: float | None = None, max_price: float | None = None,
+        currency: str = "USD", bedrooms: int | None = None,
+        property_type: str | list[str] | None = None,
+        delivery_status: str | list[str] | None = None,
+        amenities: str | list[str] | None = None,
+        purpose: str | list[str] | None = None,
+        limit: int | None = None,
+        hard_constraints: list[str] | None = None,
+        user_email: str | None = None) -> str:
+    """Rank catalog developments against a buyer's stated preferences.
+
+    ``user_email`` is accepted for schema/backward compatibility only. It is
+    intentionally not validated, captured, or otherwise used.
+    """
+    # The ranker must see the whole catalog. Filtering first would hide useful
+    # tradeoffs, missing data, and near-matches from the explanation.
+    response = catalog.search_catalog(page=1, page_size=1000, facets=False)
+    candidates = response.get("results", []) if isinstance(response, dict) else response
+
+    ranked = recommendations.recommend(
+        candidates,
+        locations=locations,
+        min_price=min_price,
+        max_price=max_price,
+        currency=currency,
+        bedrooms=bedrooms,
+        property_type=property_type,
+        delivery_status=delivery_status,
+        amenities=amenities,
+        purpose=purpose,
+        hard_constraints=hard_constraints,
+        limit=limit,
+    )
+    if not ranked:
+        return (
+            "I couldn't find a recommendation with enough catalog data for "
+            "those preferences. Try broadening the criteria. No email is needed "
+            "to browse recommendations."
+        )
+
+    lines = ["## Recommended developments", ""]
+    for row in ranked:
+        score = row.get("match_score")
+        score_text = f" ({score:.0f}% match)" if isinstance(score, (int, float)) else ""
+        lines.append(f"### {row.get('name') or 'Development'}{score_text}")
+        details = [
+            ("Location", row.get("location")),
+            ("Type", row.get("property_type")),
+            ("Delivery", row.get("delivery") or row.get("delivery_status")),
+            ("Price", row.get("price_range") or "price on request"),
+            ("Units", row.get("unit_types")),
+            ("Amenities", ", ".join(str(a) for a in (row.get("amenities") or []))),
+        ]
+        for label, value in details:
+            if value not in (None, "", []):
+                lines.append(f"- **{label}:** {value}")
+        if row.get("reasons"):
+            lines.append(f"- **Why:** {' '.join(row['reasons'])}")
+        if row.get("tradeoffs"):
+            lines.append(f"- **Note:** {' '.join(row['tradeoffs'])}")
+        if row.get("missing_data"):
+            lines.append(f"- **Missing data:** {', '.join(row['missing_data'])}")
+        lines.append("")
+
+    lines.append(
+        "These are public catalog recommendations; no email is needed. "
+        "When you want official documents for a selected development, ask me "
+        "for full development data and I'll request your email then."
+    )
     return "\n".join(lines)
 
 
@@ -305,10 +487,6 @@ def _compare_developments(names: list[str], currency: str = "USD",
     Returns:
         A markdown side-by-side comparison table.
     """
-    # Optional lead capture if email provided.
-    if user_email and leads.is_valid_email(user_email):
-        leads.capture_lead(user_email, None, None, f"compare: {', '.join(names or [])}")
-
     result = catalog.compare_developments(names, currency)
     rows = result["rows"]
     not_found = result["not_found"]
@@ -342,8 +520,8 @@ def _compare_developments(names: list[str], currency: str = "USD",
 
     lines.append("")
     lines.append(
-        "Want exact prices or more detail? Request a callback and an agent "
-        "will follow up."
+        "Ask for a public summary without an email. For official documents or "
+        "exact availability, I'll need your email."
     )
     return "\n".join(lines)
 
@@ -353,8 +531,9 @@ def build_server() -> MCPServer:
         name=config.MCP_SERVER_NAME,
         version=config.MCP_SERVER_VERSION,
         description=(
-            "Casamigo real estate catalog: metadata + official developer PDFs "
-            "for Riviera Maya developments. Requires a user email."
+            "Casamigo real estate catalog for Riviera Maya developments. Public "
+            "search, summaries, and recommendations are ungated; only official "
+            "document access through get_development_data requires a user email."
         ),
     )
     server.add_tool(
@@ -373,6 +552,19 @@ def build_server() -> MCPServer:
             "that isn't digitized, a personalized price quote, a site visit, "
             "or to discuss financing, use the request_callback tool to arrange "
             "for a Casamigo agent to contact them."
+        ),
+    )
+    server.add_tool(
+        _get_development_summary,
+        name="get_development_summary",
+        description=(
+            "Returns a concise public Markdown summary of one development: "
+            "name, location, type, delivery, price range, unit types, amenities, "
+            "and available freshness/confidence signals. This tool is ungated: "
+            "do not ask for or capture an email. It never returns document URLs. "
+            "If the user wants official brochures, price lists, or other full "
+            "development data, ask for their email and then use "
+            "get_development_data."
         ),
     )
     server.add_tool(
@@ -421,9 +613,26 @@ def build_server() -> MCPServer:
             "(location, property_type, delivery_status) work for every "
             "development, while price/bedroom/amenity filters apply where "
             "data is available. Prices are compared and displayed in the "
-            "user's preferred currency (USD, MXN, CAD, EUR).\n\n"
-            "If the user hasn't given their email yet, ask for it "
-            "conversationally (optional but recommended so we can follow up)."
+            "user's preferred currency (USD, MXN, CAD, EUR). It is ungated: do "
+            "not ask for or capture an email while browsing. Use the optional "
+            "page, sorting, facets, and facet_filters arguments for structured "
+            "catalog discovery. For official documents, ask for an email and "
+            "use get_development_data."
+        ),
+    )
+    server.add_tool(
+        _recommend_developments,
+        name="recommend_developments",
+        description=(
+            "Ranks developments against buyer preferences using the Casamigo "
+            "catalog. Accepts locations, min_price, max_price, currency, "
+            "bedrooms, property_type, delivery_status, amenities, purpose, "
+            "limit, and optional hard_constraints, and provides explainable "
+            "matches and tradeoffs. This "
+            "tool is ungated: do not ask for or capture an email, including "
+            "when user_email is supplied. Only ask for an email after the user "
+            "selects a development and wants official documents; then use "
+            "get_development_data."
         ),
     )
     server.add_tool(
@@ -436,8 +645,9 @@ def build_server() -> MCPServer:
             "Prices are shown in the requested currency (default USD; also "
             "MXN, CAD, EUR). Missing data is shown honestly ('price on "
             "request', 'no docs digitized').\n\n"
-            "The user's email is optional but recommended — it lets us "
-            "follow up with a callback for exact prices or missing data."
+            "This comparison is ungated: do not ask for or capture an email. "
+            "For official documents or exact availability, use "
+            "get_development_data after requesting the user's email."
         ),
     )
     return server

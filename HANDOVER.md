@@ -4,6 +4,8 @@
 > **Audience:** Next AI agent continuing this project
 > **Location:** `/MCP`
 > **Read first:** `PROJECT_STATUS.md`, `ARCHITECTURE.md`, `NORMALIZATION.md`, `PHASES.md`
+> **Pipeline boundary:** Read [`../REAIupdate/PIPELINES.md`](../REAIupdate/PIPELINES.md)
+> before touching Webflow; the legacy Qdrant sync is a separate pipeline.
 
 ---
 
@@ -405,8 +407,12 @@ All code changes from this session are committed:
 
 ## 8. Key design decisions (do not regress)
 
-1. **Separate from `/REAIupdate`** — MCP only *reads* seeds (BaseTotal snapshot,
-   `dev_data/*.json`, `exchange_rates.json`). Never writes to Qdrant/Webflow.
+1. **Separate from the legacy `/REAIupdate` pipeline** — the MCP core reads
+   seeds (BaseTotal snapshot, `dev_data/*.json`, `exchange_rates.json`) into
+   SQLite and never writes to Qdrant. Routine Webflow adapters write only
+   reviewed or staged content. The explicit compatibility helper for MCPs
+   items can create and publish, but it does not invoke the legacy Qdrant
+   synchronizer.
 2. **SQLite catalog** — fast, local, no network.
 3. **Email gatekeeper** — `get_development_data` requires a valid email.
 4. **Signed expiring links** — nginx `secure_link`, 24h TTL.
