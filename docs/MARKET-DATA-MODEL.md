@@ -201,18 +201,32 @@ charts/APIs can discover metrics without hardcoding.
 
 ## 4. Migration plan
 
-1. Add the new tables + `unit_types` seed (idempotent migration in MCP `db.py`).
-2. Backfill `price_observations` from `price_sqm_history` + `price_sqm`
-   (unpivot wide columns; `captured_at` = `updated_at`/history time;
-   `source_drive_file_id` already present).
-3. Switch `process_market_data` writes to `market_snapshots` +
+**Status 2026-10-06:** steps 1–2 done.
+
+1. ✅ New tables + `unit_types`/`metric_definitions` seeds + `current_prices` /
+   `current_market_stats` / `current_market_snapshots` views (idempotent
+   migration in MCP `db.py`).
+2. ✅ `price_observations` backfilled from `price_sqm_history` (primary) plus
+   current-only `price_sqm` rows: **2,476 observations**, 0 duplicates, 0
+   invalid. `observed_at` comes from the source document's `modified_time`.
+   Tooling: `mcp_server/market_data.py` + `scripts/backfill_price_observations.py`
+   (`--dry-run`, idempotent; tests in `tests/test_market_data.py`).
+3. ⏳ Switch `process_market_data` writes to `market_snapshots` +
    `development_market_stats` (long) and its reads to `price_observations`.
-4. Point the ticker's `city_metrics` at `market_snapshots` (drop the Qdrant
+4. ⏳ Point the ticker's `city_metrics` at `market_snapshots` (drop the Qdrant
    fallback once the first SQL run lands).
-5. Add compatibility views for any consumer that still expects the old shapes.
-6. Retire `admin_app` `/api/listings/*` + `/api/orchestrator/run` (migrate to
+5. ⏳ Compatibility views for consumers that still expect the old shapes.
+6. ⏳ Retire `admin_app` `/api/listings/*` + `/api/orchestrator/run` (migrate to
    MCP admin or disable), then stop `news_processor` once `/api/news/*` moves
    to `wire_items`.
+
+Known data-quality notes from the backfill (cleanup candidates):
+
+- Two rows carry `currency = 'USD, MXN'` (multi-currency source). Charts should
+  treat unparsable currencies as 'unknown' until cleaned.
+- Some developments populate `general` and a typology column with the same
+  value (extractor fallback). The long format surfaces this, which is exactly
+  what makes such issues visible and fixable.
 
 ## 5. Chart-readiness checklist
 

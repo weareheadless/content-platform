@@ -703,11 +703,162 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_market_trends_city
             ON market_trends(city_name, timestamp DESC);
         CREATE TABLE IF NOT EXISTS development_market_stats (
-            dev_slug     TEXT PRIMARY KEY,
-            payload_json TEXT NOT NULL,
-            updated_at   TEXT NOT NULL
+            dev_slug        TEXT NOT NULL,
+            captured_at     TEXT NOT NULL,
+            price_pps       REAL,
+            benchmark_pps   REAL,
+            benchmark_scope TEXT,
+            delta_pct       REAL,
+            category        TEXT,
+            created_at      TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, captured_at)
         );
+
+        -- SOTA market data (2026-10-06). Long-format facts, historised by
+        -- construction, chart-friendly: every row carries captured_at.
+        CREATE TABLE IF NOT EXISTS unit_types (
+            code     TEXT PRIMARY KEY,
+            label    TEXT NOT NULL,
+            bedrooms INTEGER,
+            kind     TEXT NOT NULL DEFAULT 'residential'
+        );
+        CREATE TABLE IF NOT EXISTS price_observations (
+            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug             TEXT NOT NULL REFERENCES developments(slug),
+            unit_type            TEXT NOT NULL,
+            currency             TEXT NOT NULL,
+            price_per_m2         REAL,
+            price_total          REAL,
+            size_m2_min          REAL,
+            size_m2_max          REAL,
+            observed_at          TEXT,
+            captured_at          TEXT NOT NULL,
+            source_drive_file_id TEXT,
+            confidence           TEXT,
+            created_at           TEXT NOT NULL,
+            UNIQUE(dev_slug, unit_type, source_drive_file_id, captured_at)
+        );
+        CREATE INDEX IF NOT EXISTS idx_price_obs_dev_type
+            ON price_observations(dev_slug, unit_type, captured_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_price_obs_captured
+            ON price_observations(captured_at);
+        CREATE TABLE IF NOT EXISTS market_snapshots (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope        TEXT NOT NULL,
+            scope_key    TEXT NOT NULL,
+            unit_type    TEXT NOT NULL,
+            currency     TEXT NOT NULL,
+            captured_at  TEXT NOT NULL,
+            median_pps   REAL,
+            mean_pps     REAL,
+            min_pps      REAL,
+            max_pps      REAL,
+            observations INTEGER NOT NULL DEFAULT 0,
+            source       TEXT NOT NULL DEFAULT 'computed',
+            created_at   TEXT NOT NULL,
+            UNIQUE(scope, scope_key, unit_type, currency, captured_at)
+        );
+        CREATE INDEX IF NOT EXISTS idx_market_snapshots_lookup
+            ON market_snapshots(scope, scope_key, unit_type, captured_at DESC);
+        CREATE TABLE IF NOT EXISTS metric_definitions (
+            metric_key  TEXT PRIMARY KEY,
+            label       TEXT NOT NULL,
+            unit        TEXT,
+            description TEXT
+        );
+        CREATE TABLE IF NOT EXISTS market_signals (
+            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_type          TEXT NOT NULL,
+            entity_key           TEXT NOT NULL,
+            metric_key           TEXT NOT NULL,
+            value_num            REAL,
+            value_text           TEXT,
+            currency             TEXT,
+            observed_at          TEXT,
+            captured_at          TEXT NOT NULL,
+            source_drive_file_id TEXT,
+            meta_json            TEXT,
+            created_at           TEXT NOT NULL,
+            UNIQUE(entity_type, entity_key, metric_key, captured_at)
+        );
+        CREATE INDEX IF NOT EXISTS idx_market_signals_entity
+            ON market_signals(entity_type, entity_key, metric_key, captured_at DESC);
         """
+    )
+    conn.commit()
+
+    # ── Market data migration (2026-10-06) ───────────────────────────────
+    # development_market_stats was briefly created with a Qdrant-style payload
+    # blob (never written). Replace it with the long, historised shape.
+    dm_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(development_market_stats)").fetchall()}
+    if dm_cols and "payload_json" in dm_cols:
+        conn.execute("DROP TABLE development_market_stats")
+        conn.execute(
+            """CREATE TABLE development_market_stats (
+                dev_slug        TEXT NOT NULL,
+                captured_at     TEXT NOT NULL,
+                price_pps       REAL,
+                benchmark_pps   REAL,
+                benchmark_scope TEXT,
+                delta_pct       REAL,
+                category        TEXT,
+                created_at      TEXT NOT NULL,
+                PRIMARY KEY (dev_slug, captured_at)
+            )"""
+        )
+    conn.executemany(
+        "INSERT OR IGNORE INTO unit_types(code, label, bedrooms, kind) VALUES(?,?,?,?)",
+        [
+            ("studio", "Studio", 0, "residential"),
+            ("1_bed", "1 Bedroom", 1, "residential"),
+            ("2_bed", "2 Bedrooms", 2, "residential"),
+            ("3_bed", "3 Bedrooms", 3, "residential"),
+            ("4_plus", "4+ Bedrooms", 4, "residential"),
+            ("penthouse", "Penthouse", None, "residential"),
+            ("villa", "Villa", None, "residential"),
+            ("general", "General", None, "residential"),
+            ("land", "Land / Lot", None, "land"),
+            ("commercial", "Commercial", None, "commercial"),
+        ],
+    )
+    conn.executemany(
+        """INSERT OR IGNORE INTO metric_definitions
+           (metric_key, label, unit, description) VALUES(?,?,?,?)""",
+        [
+            ("units_available", "Units available", "units",
+             "Available unit count from an availability list"),
+            ("absorption_pct", "Absorption", "%",
+             "Share of released units sold/reserved"),
+            ("promo_discount_pct", "Promo discount", "%",
+             "Advertised discount vs list price"),
+        ],
+    )
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS current_prices AS
+           SELECT * FROM (
+               SELECT p.*, ROW_NUMBER() OVER (
+                   PARTITION BY dev_slug, unit_type, currency
+                   ORDER BY captured_at DESC, id DESC) AS rn
+               FROM price_observations p
+           ) WHERE rn = 1"""
+    )
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS current_market_stats AS
+           SELECT * FROM (
+               SELECT s.*, ROW_NUMBER() OVER (
+                   PARTITION BY dev_slug ORDER BY captured_at DESC) AS rn
+               FROM development_market_stats s
+           ) WHERE rn = 1"""
+    )
+    conn.execute(
+        """CREATE VIEW IF NOT EXISTS current_market_snapshots AS
+           SELECT * FROM (
+               SELECT s.*, ROW_NUMBER() OVER (
+                   PARTITION BY scope, scope_key, unit_type, currency
+                   ORDER BY captured_at DESC, id DESC) AS rn
+               FROM market_snapshots s
+           ) WHERE rn = 1"""
     )
     conn.commit()
 
@@ -3356,25 +3507,142 @@ def latest_market_trend(city_name: str, *, within_seconds: int | None = None,
 
 
 def set_development_market_stats(dev_slug: str, payload: dict) -> None:
-    with transaction() as conn:
-        conn.execute(
-            """INSERT INTO development_market_stats(dev_slug, payload_json, updated_at)
-               VALUES(?,?,?)
-               ON CONFLICT(dev_slug) DO UPDATE SET
-                 payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
-            (dev_slug, json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
-        )
+    """Deprecated blob setter: writes the long-format row instead."""
+    record_development_market_stats(
+        dev_slug,
+        payload.get("captured_at") or _now(),
+        price_pps=payload.get("price_pps") or payload.get("calculated_pps"),
+        benchmark_pps=payload.get("benchmark_pps"),
+        benchmark_scope=payload.get("benchmark_scope") or payload.get("benchmark_used"),
+        delta_pct=payload.get("delta_pct"),
+        category=payload.get("category") or payload.get("primary_category"),
+    )
 
 
 def get_development_market_stats(dev_slug: str) -> dict | None:
+    """Back-compat alias for the latest long-format market stats row."""
+    return latest_development_market_stats(dev_slug)
+
+
+# ── SOTA market data helpers ───────────────────────────────────────────────
+
+def insert_price_observation(item: dict) -> bool:
+    required = ("dev_slug", "unit_type", "currency", "captured_at")
+    missing = [key for key in required if not item.get(key)]
+    if missing:
+        raise ValueError(f"price observation missing fields: {', '.join(missing)}")
+    with transaction() as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO price_observations
+               (dev_slug, unit_type, currency, price_per_m2, price_total,
+                size_m2_min, size_m2_max, observed_at, captured_at,
+                source_drive_file_id, confidence, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                item["dev_slug"], item["unit_type"], item["currency"],
+                item.get("price_per_m2"), item.get("price_total"),
+                item.get("size_m2_min"), item.get("size_m2_max"),
+                item.get("observed_at"), item["captured_at"],
+                item.get("source_drive_file_id"), item.get("confidence"),
+                item.get("created_at") or _now(),
+            ),
+        )
+    return cur.rowcount > 0
+
+
+def price_observations_for(dev_slug: str, unit_type: str | None = None,
+                           limit: int = 500) -> list[dict]:
+    clauses = ["dev_slug=?"]
+    values: list[object] = [dev_slug]
+    if unit_type:
+        clauses.append("unit_type=?")
+        values.append(unit_type)
+    rows = get_conn().execute(
+        f"""SELECT * FROM price_observations WHERE {' AND '.join(clauses)}
+            ORDER BY captured_at DESC, id DESC LIMIT ?""",
+        (*values, max(1, min(int(limit), 2000))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def insert_market_snapshot(item: dict) -> bool:
+    required = ("scope", "scope_key", "unit_type", "currency", "captured_at")
+    missing = [key for key in required if not item.get(key)]
+    if missing:
+        raise ValueError(f"market snapshot missing fields: {', '.join(missing)}")
+    with transaction() as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO market_snapshots
+               (scope, scope_key, unit_type, currency, captured_at,
+                median_pps, mean_pps, min_pps, max_pps, observations,
+                source, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                item["scope"], item["scope_key"], item["unit_type"],
+                item["currency"], item["captured_at"], item.get("median_pps"),
+                item.get("mean_pps"), item.get("min_pps"), item.get("max_pps"),
+                int(item.get("observations") or 0),
+                item.get("source") or "computed",
+                item.get("created_at") or _now(),
+            ),
+        )
+    return cur.rowcount > 0
+
+
+def record_development_market_stats(dev_slug: str, captured_at: str, *,
+                                    price_pps: float | None = None,
+                                    benchmark_pps: float | None = None,
+                                    benchmark_scope: str | None = None,
+                                    delta_pct: float | None = None,
+                                    category: str | None = None) -> None:
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO development_market_stats
+               (dev_slug, captured_at, price_pps, benchmark_pps,
+                benchmark_scope, delta_pct, category, created_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug, captured_at) DO UPDATE SET
+                 price_pps=COALESCE(excluded.price_pps, development_market_stats.price_pps),
+                 benchmark_pps=COALESCE(excluded.benchmark_pps, development_market_stats.benchmark_pps),
+                 benchmark_scope=COALESCE(excluded.benchmark_scope, development_market_stats.benchmark_scope),
+                 delta_pct=COALESCE(excluded.delta_pct, development_market_stats.delta_pct),
+                 category=COALESCE(excluded.category, development_market_stats.category)""",
+            (dev_slug, captured_at, price_pps, benchmark_pps,
+             benchmark_scope, delta_pct, category, _now()),
+        )
+
+
+def latest_development_market_stats(dev_slug: str) -> dict | None:
     row = get_conn().execute(
-        "SELECT * FROM development_market_stats WHERE dev_slug=?", (dev_slug,)
+        """SELECT * FROM development_market_stats WHERE dev_slug=?
+           ORDER BY captured_at DESC LIMIT 1""",
+        (dev_slug,),
     ).fetchone()
-    if not row:
-        return None
-    result = dict(row)
-    result["payload"] = _decode_json(result.pop("payload_json", None))
-    return result
+    return dict(row) if row else None
+
+
+def record_market_signal(item: dict) -> bool:
+    required = ("entity_type", "entity_key", "metric_key", "captured_at")
+    missing = [key for key in required if not item.get(key)]
+    if missing:
+        raise ValueError(f"market signal missing fields: {', '.join(missing)}")
+    with transaction() as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO market_signals
+               (entity_type, entity_key, metric_key, value_num, value_text,
+                currency, observed_at, captured_at, source_drive_file_id,
+                meta_json, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                item["entity_type"], item["entity_key"], item["metric_key"],
+                item.get("value_num"), item.get("value_text"),
+                item.get("currency"), item.get("observed_at"),
+                item["captured_at"], item.get("source_drive_file_id"),
+                json.dumps(item["meta"], sort_keys=True) if item.get("meta") else None,
+                item.get("created_at") or _now(),
+            ),
+        )
+    return cur.rowcount > 0
 
 
 def db_development_exists(dev_slug: str) -> bool:
