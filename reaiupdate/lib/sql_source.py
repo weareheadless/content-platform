@@ -385,6 +385,18 @@ def city_brief_payloads() -> list[dict]:
     return out
 
 
+def city_coverage() -> dict[str, int]:
+    """Number of developments with current price data per city (accent-insensitive)."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT d.location AS city, COUNT(DISTINCT p.dev_slug) AS n
+               FROM price_sqm p JOIN developments d ON d.slug = p.dev_slug
+               WHERE d.location IS NOT NULL AND d.location != ''
+               GROUP BY d.location"""
+        ).fetchall()
+    return {city_key(row["city"]): int(row["n"]) for row in rows}
+
+
 def catalog_dev_names() -> set[str]:
     """Normalized names of every non-archived catalog development."""
     with connect() as conn:
