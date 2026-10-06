@@ -1,0 +1,936 @@
+# -*- coding: utf-8 -*-
+"""Tests for the price/sqm current-state + history system.
+
+Covers:
+  - price_sqm table stores current state (no collision with `extracted`).
+  - capture_price_sqm_history appends timestamped, zone/location-stamped rows.
+  - get_price_sqm_history filters by zone/location/unit_type for charts.
+  - resolve_currency reuses extract_info's currency and flags magnitude
+    inconsistencies (post-check).
+  - The scanner's _update_price_sqm historises only on value change.
+"""
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import config, db, price_sqm, price_trends
+
+
+def _make_temp_db():
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    path = Path(tmp.name)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript("""
+        CREATE TABLE developments (
+            slug TEXT PRIMARY KEY, name TEXT NOT NULL, location TEXT,
+            zone TEXT, created_at TEXT NOT NULL
+        );
+        CREATE TABLE documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug TEXT NOT NULL, drive_file_id TEXT NOT NULL,
+            doc_type TEXT NOT NULL, md5 TEXT, text_path TEXT,
+            modified_time TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(dev_slug, drive_file_id)
+        );
+        CREATE TABLE extracted (
+            dev_slug TEXT NOT NULL, drive_file_id TEXT NOT NULL,
+            doc_type TEXT NOT NULL, data TEXT NOT NULL, model TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, drive_file_id)
+        );
+    """)
+    conn.commit()
+    conn.close()
+    return path
+
+
+class _WithTempDb(unittest.TestCase):
+    def setUp(self):
+        self._path = _make_temp_db()
+        self._conn = sqlite3.connect(str(self._path))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._patcher = mock.patch.object(db, "get_conn", return_value=self._conn)
+        self._patcher.start()
+        db.init_db()
+
+    def tearDown(self):
+        self._patcher.stop()
+        self._conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self._path) + suffix).unlink(missing_ok=True)
+
+
+class PriceSqmStoreTest(_WithTempDb):
+    def test_store_and_get_current_state(self):
+        db.upsert_price_sqm(
+            "aak", "fid1", "MXN",
+            {"studio": 73500, "1_bed": 80000, "2_bed": None},
+            notes="prices in MXN", source_md5="abc",
+        )
+        row = db.get_price_sqm("aak", "fid1")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["currency"], "MXN")
+        self.assertEqual(row["studio"], 73500)
+        self.assertEqual(row["price_1_bed"], 80000)
+        self.assertIsNone(row["price_2_bed"])
+        self.assertEqual(row["source_md5"], "abc")
+
+    def test_upsert_overwrites_current_state(self):
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 100})
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 200})
+        row = db.get_price_sqm("aak", "fid1")
+        self.assertEqual(row["studio"], 200)
+        # Only one current-state row.
+        rows = db.get_price_sqm_for_dev("aak")
+        self.assertEqual(len(rows), 1)
+
+    def test_no_collision_with_extracted_table(self):
+        # The price_sqm table is separate from `extracted`, so a price_list
+        # extraction and a price/sqm extraction coexist for the same file.
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 73500})
+        # Simulate the main extraction writing to `extracted`.
+        self._conn.execute(
+            """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("aak", "fid1", "price_list",
+             '{"price_range": "2,000,000 MXN", "currency": "MXN"}', "test",
+             "2026-08-08T00:00:00+00:00"),
+        )
+        self._conn.commit()
+        # Both survive.
+        self.assertIsNotNone(db.get_price_sqm("aak", "fid1"))
+        ext = self._conn.execute(
+            "SELECT * FROM extracted WHERE dev_slug='aak' AND drive_file_id='fid1'"
+        ).fetchone()
+        self.assertIsNotNone(ext)
+        self.assertEqual(ext["doc_type"], "price_list")
+
+    def test_surface_range_is_stored_and_preserved_when_omitted(self):
+        db.upsert_price_sqm(
+            "aak", "fid1", "MXN", {"studio": 73500},
+            size_m2_min=68, size_m2_max=92,
+        )
+        db.upsert_price_sqm("aak", "fid1", "MXN", {"studio": 74000})
+        row = db.get_price_sqm("aak", "fid1")
+        self.assertEqual(row["size_m2_min"], 68)
+        self.assertEqual(row["size_m2_max"], 92)
+
+    def test_merge_rows_prefers_newer_source_over_later_backfill(self):
+        rows = [
+            {"drive_file_id": "old", "source_modified_time": "2024-04-17T00:00:00Z",
+             "updated_at": "2026-08-31T12:14:49.728Z", "currency": "MXN",
+             "price_1_bed": 4810, "price_2_bed": 5000},
+            {"drive_file_id": "new", "source_modified_time": "2025-12-07T00:00:00Z",
+             "updated_at": "2026-08-31T12:14:49.720Z", "currency": "MXN",
+             "price_1_bed": 51400, "price_2_bed": 48000},
+        ]
+
+        merged = price_sqm.merge_rows(rows)
+
+        self.assertEqual(merged["price_1_bed"], 51400)
+        self.assertEqual(merged["price_2_bed"], 48000)
+
+    def test_merge_rows_ignores_mismatched_source_documents(self):
+        merged = price_sqm.merge_rows([
+            {"source_relevance": "mismatch", "price_1_bed": 1000},
+            {"source_relevance": "listing", "price_1_bed": 50000},
+        ])
+
+        self.assertEqual(merged["price_1_bed"], 50000)
+
+
+class PriceSqmHistoryTest(_WithTempDb):
+    def test_capture_appends_timestamped_rows(self):
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"studio": 73500, "1_bed": 80000},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"studio": 75000, "1_bed": 81000},
+            captured_at="2026-08-08T00:00:00+00:00",
+        )
+        hist = db.get_price_sqm_history(dev_slug="aak", unit_type="studio")
+        self.assertEqual(len(hist), 2)
+        # Ordered newest first.
+        self.assertEqual(hist[0]["value"], 75000)
+        self.assertEqual(hist[1]["value"], 73500)
+        self.assertEqual(hist[0]["captured_at"], "2026-08-08T00:00:00+00:00")
+
+    def test_history_filter_by_location_and_unit_type(self):
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"1_bed": 80000},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "corasol", "Corasol", "fid2", zone="Playa del Carmen",
+            location="Playa del Carmen", currency="MXN", values={"1_bed": 90000},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        # Filter by location substring.
+        pdc = db.get_price_sqm_history(location="playa del carmen", unit_type="1_bed")
+        self.assertEqual(len(pdc), 1)
+        self.assertEqual(pdc[0]["dev_slug"], "corasol")
+        self.assertEqual(pdc[0]["value"], 90000)
+        # Filter by zone.
+        tulum = db.get_price_sqm_history(zone="Tulum", unit_type="1_bed")
+        self.assertEqual(len(tulum), 1)
+        self.assertEqual(tulum[0]["dev_slug"], "aak")
+
+    def test_history_retains_surface_range(self):
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Tulum", location="Aldea Zama",
+            currency="MXN", values={"studio": 73500},
+            size_m2_min=68, size_m2_max=92,
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        row = db.get_price_sqm_history(dev_slug="aak")[0]
+        self.assertEqual(row["size_m2_min"], 68)
+        self.assertEqual(row["size_m2_max"], 92)
+
+    def test_weekly_deltas_pair_each_development_once(self):
+        # A development can have multiple source files.  The trend should use
+        # one baseline/current pair per development, not weight it by files.
+        db.capture_price_sqm_history(
+            "aak", "AAK", "old", zone="Aldea Zama", location="Tulum",
+            currency="MXN", values={"1_bed": 100},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "aak", "AAK", "new", zone="Aldea Zama", location="Tulum",
+            currency="MXN", values={"1_bed": 110},
+            captured_at="2026-08-08T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "corasol", "Corasol", "fid2", zone="Corasol", location="Playa del Carmen",
+            currency="MXN", values={"1_bed": 200},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "corasol", "Corasol", "fid2", zone="Corasol", location="Playa del Carmen",
+            currency="MXN", values={"1_bed": 220},
+            captured_at="2026-08-08T00:00:00+00:00",
+        )
+        # A current-only development cannot produce a delta and is excluded.
+        db.capture_price_sqm_history(
+            "new-dev", "New", "fid3", zone="Centro", location="Tulum",
+            currency="MXN", values={"1_bed": 300},
+            captured_at="2026-08-07T00:00:00+00:00",
+        )
+
+        result = price_trends.weekly_price_deltas(
+            days=7, as_of="2026-08-08T12:00:00+00:00",
+            group_by="location", unit_type="1_bed", currency="MXN",
+        )
+        self.assertEqual(result["coverage"]["paired_development_units"], 2)
+        by_location = {item["location"]: item for item in result["groups"]}
+        self.assertEqual(set(by_location), {"Tulum", "Playa del Carmen"})
+        self.assertEqual(by_location["Tulum"]["observations"], 1)
+        self.assertEqual(by_location["Tulum"]["delta"], 10.0)
+        self.assertEqual(by_location["Tulum"]["delta_pct"], 10.0)
+        self.assertEqual(by_location["Playa del Carmen"]["direction"], "up")
+
+    def test_weekly_deltas_exclude_unknown_currency_and_stale_values(self):
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Aldea Zama", location="Tulum",
+            currency="unknown", values={"studio": 100},
+            captured_at="2026-08-01T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "aak", "AAK", "fid1", zone="Aldea Zama", location="Tulum",
+            currency="unknown", values={"studio": 110},
+            captured_at="2026-08-08T00:00:00+00:00",
+        )
+        db.capture_price_sqm_history(
+            "old", "Old", "fid2", zone="Aldea Zama", location="Tulum",
+            currency="MXN", values={"studio": 100},
+            captured_at="2026-07-01T00:00:00+00:00",
+        )
+        result = price_trends.weekly_price_deltas(
+            days=7, as_of="2026-08-08T12:00:00+00:00",
+            group_by="zone", unit_type="studio",
+        )
+        self.assertEqual(result["groups"], [])
+        self.assertGreater(result["coverage"]["excluded_unusable_currency_rows"], 0)
+
+    def test_weekly_deltas_validates_filters(self):
+        with self.assertRaises(ValueError):
+            price_trends.weekly_price_deltas(unit_type="four_bed")
+        with self.assertRaises(ValueError):
+            price_trends.weekly_price_deltas(group_by="city")
+        with self.assertRaises(ValueError):
+            price_trends.weekly_price_deltas(currency="GBP")
+
+
+class ResolveCurrencyTest(_WithTempDb):
+    def test_reuses_extract_info_currency(self):
+        # Main extraction detected MXN for this file.
+        self._conn.execute(
+            """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("aak", "fid1", "price_list",
+             '{"price_range": "2,000,000 MXN", "currency": "MXN"}', "test",
+             "2026-08-08T00:00:00+00:00"),
+        )
+        self._conn.commit()
+        # LLM guesses USD, but we reuse MXN.
+        cur, warn = price_sqm.resolve_currency(
+            "aak", "fid1", "USD", {"studio": 73500},
+        )
+        self.assertEqual(cur, "MXN")
+
+    def test_flags_implausible_usd(self):
+        # No extract_info row -> falls back to LLM guess, but flags magnitude.
+        cur, warn = price_sqm.resolve_currency(
+            "aak", "fid1", "USD", {"1_bed": 258},
+        )
+        self.assertEqual(cur, "USD")
+        self.assertIsNotNone(warn)
+        self.assertIn("implausibly low", warn)
+
+    def test_fallback_to_llm_when_no_extract_info(self):
+        cur, warn = price_sqm.resolve_currency(
+            "aak", "fid1", "MXN", {"studio": 73500},
+        )
+        self.assertEqual(cur, "MXN")
+        self.assertIsNone(warn)
+
+
+class ExtractPriceDataTest(_WithTempDb):
+    """The simple pipeline: one LLM call answers all price questions."""
+
+    POLO_STYLE_TABLE = (
+        "| ONE BEDROOM | | | TWO BEDROOM | | | THREE BEDROOM | | |\n"
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+        "| **# Depto** | **Nivel** | **Tipologia** | **M2 Interior** | "
+        "**M2 Terraza** | **M2 Total** | **30% de descuento** | "
+        "**20% de descuento** | **Precio lista** |\n"
+        "| 101 | PB | 1 bdr | 59 | n-a | 59 | $122,500 | $140,000 | $175,000 |\n"
+        "| 102 | PB | 2 bdr | 80 | n-a | 80 | $168,000 | $192,000 | $240,000 |\n"
+        "| 201 | 1 | 2 bdr | 85 | 10 | 95 | $199,500 | $228,000 | $285,000 |\n"
+        "| 202 | 1 | 1 bdr | 81 | 10 | 91 | $191,100 | $218,400 | $273,000 |\n"
+        "| 302 | 2 | 1 bdr | 81 | 10 | 91 | $200,000 | $228,000 | $285,000 |\n"
+        "| 402 | 3 | 1 bdr | 81 | 10 | 91 | $201,600 | $230,400 | $288,000 |\n"
+        "| 502 | 4 | 1 bdr | 81 | 10 | 91 | $203,700 | $232,800 | $291,000 |\n"
+        "| 601 | 5 | 3 bdr | 145 | 10 | 155 | $358,000 | $410,000 | $512,000 |\n"
+    )
+
+    def test_grouped_markdown_table_is_parsed_for_price_sqm(self):
+        rows = price_sqm._parse_markdown_tables(self.POLO_STYLE_TABLE)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(
+            price_sqm.extract_price_sqm_from_markdown(self.POLO_STYLE_TABLE),
+            {"1_bed": 3131.87, "2_bed": 3000.0, "3_bed": 3303.23},
+        )
+        self.assertEqual(
+            price_sqm.extract_size_range_from_markdown(self.POLO_STYLE_TABLE),
+            {"size_m2_min": 59.0, "size_m2_max": 155.0},
+        )
+
+    def test_deterministic_table_values_override_llm_estimates(self):
+        def fake_llm(prompt, max_tokens=4000):
+            return {
+                "price_range": "x",
+                "currency": "USD",
+                "price_per_sqm": {"1_bed": 3368, "2_bed": 9999},
+                "notes": "model estimate",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(self.POLO_STYLE_TABLE, encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Polo 5ta", str(pl), [])
+
+        self.assertEqual(result["currency"], "MXN")
+        self.assertEqual(result["price_range"], "175,000 - 512,000 MXN")
+        self.assertEqual(result["price_per_sqm"]["1_bed"], 3131.87)
+        self.assertEqual(result["price_per_sqm"]["2_bed"], 3000.0)
+        self.assertEqual(result["price_per_sqm"]["3_bed"], 3303.23)
+        self.assertIn("deterministic markdown price/sqm", result["notes"])
+
+    def test_deterministic_table_path_works_without_text_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(self.POLO_STYLE_TABLE, encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", return_value=None):
+                result = price_sqm.extract_price_data("Polo 5ta", str(pl), [])
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["price_per_sqm"], {
+            "1_bed": 3131.87, "2_bed": 3000.0, "3_bed": 3303.23,
+        })
+
+    def test_single_call_returns_both_price_range_and_sqm(self):
+        """One call returns price_range + price/sqm; guard keeps real values."""
+        calls = []
+
+        def fake_llm(prompt, max_tokens=4000):
+            calls.append(prompt)
+            return {
+                "price_range": "2,000,000 - 3,000,000 MXN",
+                "currency": "MXN",
+                "price_per_sqm": {"general": 29411.76},
+                "notes": "computed from price/size",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(
+                "PRICE LIST TULUM availability\n"
+                "D1 68 m2 2,000,000 MXN DISPONIBLE\n"
+                "D2 90 m2 3,000,000 MXN DISPONIBLE\n"
+                "prices in MXN", encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        self.assertEqual(result["price_range"], "2,000,000 - 3,000,000 MXN")
+        self.assertEqual(result["price_per_sqm"], {"general": 29411.76})
+        self.assertEqual(len(calls), 1)
+
+    def test_rejects_fabricated_sqm_when_doc_has_no_data(self):
+        """The guard drops price/sqm the model invented (no price+size in doc)."""
+
+        def fake_llm(prompt, max_tokens=4000):
+            return {
+                "price_range": None,
+                "currency": "MXN",
+                "price_per_sqm": {"general": 35000},
+                "notes": "estimated from market rates",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(
+                "payment plan 60% during construction, 30% on delivery, "
+                "reservation with deposit, no unit prices listed", encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        self.assertEqual(result["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, result["notes"])
+
+    def test_drops_unsubstantiated_surface_range(self):
+        def fake_llm(prompt, max_tokens=4000):
+            return {
+                "price_range": "2,000,000 MXN",
+                "currency": "MXN",
+                "price_per_sqm": {},
+                "size_m2_min": 68,
+                "size_m2_max": 92,
+                "notes": "estimated",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(
+                "Prices available on request; contact sales for current inventory details.",
+                encoding="utf-8",
+            )
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        self.assertNotIn("size_m2_min", result)
+        self.assertNotIn("size_m2_max", result)
+
+    def test_returns_none_for_unreadable_doc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text("short", encoding="utf-8")
+            result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+        self.assertIsNone(result)
+
+    def test_markdown_table_supplies_exact_surface_range(self):
+        def fake_llm(prompt, max_tokens=4000):
+            return {
+                "price_range": "2,000,000 - 3,000,000 MXN",
+                "currency": "MXN",
+                "price_per_sqm": {"general": 30000},
+                "notes": "computed from price/size",
+            }
+
+        table = (
+            "PRICE LIST\n"
+            "| Unit | Total Construction m2 | Terrace m2 | Lot m2 | Price |\n"
+            "|---|---:|---:|---:|---:|\n"
+            "| A | 68 | 12 | 500 | $2,000,000 |\n"
+            "| B | 92 | 18 | 600 | $3,000,000 |\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(table, encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        self.assertEqual(result["size_m2_min"], 68)
+        self.assertEqual(result["size_m2_max"], 92)
+
+    def test_markdown_table_does_not_use_amenity_area_as_unit_surface(self):
+        text = (
+            "| Unit | Pool m2 | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 500 | $2,000,000 |\n"
+        )
+        self.assertIsNone(price_sqm.extract_size_range_from_markdown(text))
+
+    def test_markdown_square_feet_is_converted_to_square_meters(self):
+        text = (
+            "| Unit | Area (square feet) | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 1000 | $2,000,000 |\n"
+            "| B | 2000 | $3,000,000 |\n"
+        )
+        result = price_sqm.extract_size_range_from_markdown(text)
+        self.assertEqual(result["size_m2_min"], 92.9)
+        self.assertEqual(result["size_m2_max"], 185.81)
+
+    def test_price_sqm_table_parser_converts_square_feet_before_dividing(self):
+        text = (
+            "| Unit | Area (sq ft) | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 1000 | $200,000 |\n"
+        )
+        rows = price_sqm._parse_markdown_tables(text)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0][2], 92.903, places=2)
+
+    def test_markdown_decimal_comma_and_mts2_are_parsed_as_area_values(self):
+        text = (
+            "| Unit | Total, Mts2 | Price-MXN |\n"
+            "|---|---:|---:|\n"
+            "| A | 50,50 | $2,000,000 |\n"
+            "| B | 82,10 | $3,000,000 |\n"
+        )
+        result = price_sqm.extract_size_range_from_markdown(text)
+        self.assertEqual(result["size_m2_min"], 50.5)
+        self.assertEqual(result["size_m2_max"], 82.1)
+
+    def test_unlabelled_price_header_uses_currency_values_in_rows(self):
+        text = (
+            "| Unit | M2 TOTAL | Type | 30 - 70 |\n"
+            "|---|---:|---|---:|\n"
+            "| A101 | 87 | Nido Jardin | $5,700,000.00 |\n"
+            "| A103 | 139.15 | Templo | $7,500,000.00 |\n"
+        )
+        result = price_sqm.extract_size_range_from_markdown(text)
+        self.assertEqual(result, {"size_m2_min": 87.0, "size_m2_max": 139.15})
+
+    def test_explicit_land_area_is_not_treated_as_unit_surface(self):
+        self.assertIsNone(
+            price_sqm.extract_size_range_from_explicit_text(
+                "Lot 21: 958 m2 land area.",
+            )
+        )
+
+    def test_explicit_total_ignores_inline_interior_and_exterior_values(self):
+        self.assertEqual(
+            price_sqm.extract_size_range_from_explicit_text(
+                "Interior: 37.81 m2 Terraza: 4.77 m2 Total: 42.58 m2",
+                require_total=True,
+            ),
+            {"size_m2_min": 42.58, "size_m2_max": 42.58},
+        )
+
+    def test_explicit_total_handles_auxiliary_abbreviations_on_one_line(self):
+        self.assertEqual(
+            price_sqm.extract_size_range_from_explicit_text(
+                "INT. 31.31 m2 TERR. 6.07 m2 TOTAL 37.38 m2",
+                require_total=True,
+            ),
+            {"size_m2_min": 37.38, "size_m2_max": 37.38},
+        )
+
+    def test_global_construction_area_is_not_a_unit_total(self):
+        self.assertIsNone(
+            price_sqm.extract_size_range_from_explicit_text(
+                "How many m2 of construction?\n5000 m2 of construction",
+                require_total=True,
+            )
+        )
+
+    def test_ocr_spaced_global_construction_area_is_not_a_unit_total(self):
+        text = "SUPERFICIE D E CONSTRUCCIÓN:\n4,749 m²"
+        self.assertFalse(price_sqm._has_non_land_size_context(text))
+        self.assertIsNone(
+            price_sqm.extract_size_range_from_explicit_text(
+                text,
+                require_total=True,
+            )
+        )
+
+    def test_mismatched_table_columns_are_not_assumed_to_align(self):
+        text = (
+            "| Unit | Total Area M2 | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 90 m2 | extra | $2,000,000 |\n"
+        )
+        self.assertIsNone(price_sqm.extract_size_range_from_markdown(text))
+
+    def test_generic_area_header_falls_back_instead_of_assuming_m2(self):
+        text = (
+            "| Unit | Area | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 68 | $2,000,000 |\n"
+        )
+        self.assertIsNone(price_sqm.extract_size_range_from_markdown(text))
+
+
+class ExtractPriceRangeFromPricesTest(unittest.TestCase):
+    def test_extracts_min_max_from_dollar_prices(self):
+        text = "$11,014,764\nfoo\n$44,472,901\n$15,000,000"
+        r = price_sqm.extract_price_range_from_prices(text)
+        self.assertIsNotNone(r)
+        self.assertEqual(r["price_min"], 11014764.0)
+        self.assertEqual(r["price_max"], 44472901.0)
+        # Currency defaulted to MXN because most Riviera Maya prices are MXN.
+        self.assertEqual(r["currency"], "MXN")
+
+    def test_returns_none_when_no_prices(self):
+        r = price_sqm.extract_price_range_from_prices("no prices here")
+        self.assertIsNone(r)
+
+    def test_ignores_small_numbers(self):
+        # Prices below 10k (fees, taxes) are ignored — only unit prices count.
+        text = "maintenance $350\nunit $12,345,678"
+        r = price_sqm.extract_price_range_from_prices(text)
+        self.assertEqual(r["price_min"], 12345678.0)
+        self.assertEqual(r["price_max"], 12345678.0)
+
+
+class ExtractSizeRangeOnlyTest(unittest.TestCase):
+    def test_table_path_does_not_call_llm(self):
+        text = (
+            "| Unit | Construction m2 | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 68 | $2,000,000 |\n"
+            "| B | 92 | $3,000,000 |\n"
+        )
+        with mock.patch.object(price_sqm, "_call_llm_json") as call:
+            result = price_sqm.extract_size_range_only("Test Dev", text)
+        self.assertEqual(result, {"size_m2_min": 68, "size_m2_max": 92})
+        call.assert_not_called()
+
+    def test_inline_path_uses_small_surface_only_prompt(self):
+        with mock.patch.object(
+            price_sqm, "_call_llm_json",
+            return_value={"size_m2_min": 68, "size_m2_max": 92}) as call:
+            result = price_sqm.extract_size_range_only(
+                "Test Dev", "68 m2 / 92 m2.",
+            )
+        self.assertEqual(result, {"size_m2_min": 68, "size_m2_max": 92})
+        call.assert_called_once()
+        self.assertEqual(call.call_args.kwargs["max_tokens"], 1000)
+        self.assertIn("surface area", call.call_args.args[0])
+        self.assertIn("0.092903", call.call_args.args[0])
+        self.assertNotIn("price_per_sqm", call.call_args.args[0])
+
+    def test_malformed_sqft_table_uses_llm_fallback_from_header_context(self):
+        text = (
+            "| 3 BEDROOMS | Apartment | Terrace sqft | Total sqft | Price sqft/USD | Status |\n"
+            "|---|---|---:|---:|---:|---|\n"
+            "| | 101 | 1382 | 138.1 | 1522 | $420,000 USD | SOLD |\n"
+        )
+        with mock.patch.object(
+                price_sqm, "_call_llm_json",
+                return_value={"size_m2_min": 141.4, "size_m2_max": 150.9}) as call:
+            result = price_sqm.extract_size_range_only("Itza Selva", text)
+        self.assertEqual(result, {"size_m2_min": 141.4, "size_m2_max": 150.9})
+        call.assert_called_once()
+
+    def test_size_evidence_in_price_list_does_not_mix_extra_documents(self):
+        primary = (
+            "Model A: 4596.19 ft² interiors, 1506.95 ft² terraces, "
+            "6426.05 ft² total.\n"
+            "Model B: 3584.38 ft² interiors, 1539.24 ft² terraces, "
+            "5457.30 ft² Totals."
+        )
+        unrelated = "Lot 21: 958 m2 land area."
+        with mock.patch.object(
+                price_sqm, "_call_llm_json",
+                return_value={"size_m2_min": 333.0, "size_m2_max": 1002.9}) as call:
+            result = price_sqm.extract_size_range_only(
+                "Palm Villas", primary, [unrelated],
+            )
+        self.assertEqual(result, {"size_m2_min": 507.0, "size_m2_max": 597.0})
+        call.assert_not_called()
+
+    def test_primary_table_wins_over_extra_table(self):
+        primary = (
+            "| Unit | Construction m2 | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 68 | $2,000,000 |\n"
+            "| B | 92 | $3,000,000 |\n"
+        )
+        extra = (
+            "| Unit | Construction m2 | Price |\n"
+            "|---|---:|---:|\n"
+            "| Lot | 1500 | $10,000,000 |\n"
+        )
+        self.assertEqual(
+            price_sqm.extract_size_range_only("Primary", primary, [extra]),
+            {"size_m2_min": 68, "size_m2_max": 92},
+        )
+
+    def test_header_only_size_context_keeps_real_price_sqm(self):
+        result = {"price_per_sqm": {"general": 30000}, "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result,
+            "| Unit | M2 TOTAL | Precio |\n"
+            "|---|---:|---:|\n"
+            "| A | 68 | $2,000,000 |",
+        )
+        self.assertEqual(out["price_per_sqm"], {"general": 30000})
+
+    def test_land_only_extra_document_is_not_used_for_size_fallback(self):
+        with mock.patch.object(price_sqm, "_call_llm_json") as call:
+            result = price_sqm.extract_size_range_only(
+                "Lot Development", "Prices available on request.",
+                ["Lot 21: 958 m2 land area."],
+            )
+        self.assertIsNone(result)
+        call.assert_not_called()
+
+    def test_extra_unit_document_can_supply_size_when_primary_has_none(self):
+        with mock.patch.object(
+                price_sqm, "_call_llm_json",
+                return_value={"size_m2_min": 120, "size_m2_max": 150}) as call:
+            result = price_sqm.extract_size_range_only(
+                "Extra Specs", "Prices available on request.",
+                ["Model A total 120 m2\nModel B total 150 m2"],
+            )
+        self.assertEqual(result, {"size_m2_min": 120, "size_m2_max": 150})
+        call.assert_not_called()
+
+    def test_unstructured_extra_document_is_not_sent_to_llm(self):
+        with mock.patch.object(price_sqm, "_call_llm_json") as call:
+            result = price_sqm.extract_size_range_only(
+                "Unstructured Extra", "Prices available on request.",
+                ["TYPOLOGIA: 1 REC 120 m2, 2 REC 150 m2"],
+            )
+        self.assertIsNone(result)
+        call.assert_not_called()
+
+
+class CallLlmJsonEscalationTest(unittest.TestCase):
+    def test_escalates_budget_on_finish_length(self):
+        """_call_llm_json retries 1x->2x->4x on empty content (finish=length)."""
+        calls = []
+
+        def fake_stream():
+            # Streaming chunks: empty content, finish='length' on the last chunk.
+            return [
+                mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""), finish_reason=None)]),
+                mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""), finish_reason="length")]),
+            ]
+
+        def fake_create(**kwargs):
+            calls.append(kwargs["max_tokens"])
+            return fake_stream()
+
+        client = mock.MagicMock()
+        client.chat.completions.create.side_effect = fake_create
+        with mock.patch("openai.OpenAI", return_value=client), \
+             mock.patch.object(config, "TEXT_API_KEY", "test-key"):
+            result = price_sqm._call_llm_json("prompt", max_tokens=4000)
+        self.assertIsNone(result)
+        self.assertEqual(calls, [4000, 8000, 16000])
+
+
+class VisionPriceDataFallbackTest(unittest.TestCase):
+    """Image-only price lists (no usable text) must go to the vision model —
+    the LLM reads the PDF pages directly (the main architecture, not an
+    afterthought)."""
+
+    def test_no_text_with_pdf_falls_back_to_vision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("short", encoding="utf-8")  # < 50 chars -> no text result
+            pdf = Path(tmp) / "price_list.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            with mock.patch.object(
+                price_sqm, "_extract_price_data_via_vision",
+                return_value={"price_range": "2,000,000 MXN", "currency": "MXN",
+                              "price_per_sqm": {"general": 30000}, "notes": "vision"},
+            ) as m:
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))
+        self.assertEqual(result["price_range"], "2,000,000 MXN")
+        m.assert_called_once()
+
+    def test_no_text_no_pdf_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("short", encoding="utf-8")
+            result = price_sqm._extract_price_sqm_with_fallback(
+                "Test Dev", "dev", str(txt), [], pdf_path=None)
+        self.assertIsNone(result)
+
+    def test_missing_pdf_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("short", encoding="utf-8")
+            result = price_sqm._extract_price_sqm_with_fallback(
+                "Test Dev", "dev", str(txt), [],
+                pdf_path=str(Path(tmp) / "nope.pdf"))
+        self.assertIsNone(result)
+
+    def test_usable_text_skips_vision(self):
+        """A price list WITH usable text goes through the text path only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("PRICE LIST 68 m2 $2,000,000 MXN with lots of data",
+                           encoding="utf-8")
+            pdf = Path(tmp) / "price_list.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            with mock.patch.object(
+                price_sqm, "extract_price_data",
+                return_value={"price_range": "x", "currency": "MXN",
+                              "price_per_sqm": {}, "notes": ""}), \
+                 mock.patch.object(price_sqm, "_extract_price_data_via_vision") as m:
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))
+        self.assertIsNotNone(result)
+        m.assert_not_called()
+
+    def test_empty_text_result_with_pdf_falls_back_to_vision(self):
+        """A text path that returns NO price data (image-only floormap) must
+        still fall through to vision when a PDF exists — the prices are drawn
+        as graphics, not text, so the vision model reads the pages directly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("Disponibilidad\nMaster Plan\nFase 1 Entrega otoño 2027",
+                           encoding="utf-8")
+            pdf = Path(tmp) / "price_list.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            with mock.patch.object(
+                price_sqm, "extract_price_data",
+                return_value={"price_range": None, "currency": "unknown",
+                              "price_per_sqm": {}, "notes": "no prices"}), \
+                 mock.patch.object(
+                     price_sqm, "_extract_price_data_via_vision",
+                     return_value={"price_range": "2,000,000 - 3,000,000 MXN",
+                                   "currency": "MXN",
+                                   "price_per_sqm": {"general": 30000},
+                                   "notes": "vision"}):
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))
+        self.assertEqual(result["price_range"], "2,000,000 - 3,000,000 MXN")
+        self.assertEqual(result["price_per_sqm"], {"general": 30000})
+        # Vision result is tagged so callers can bound it to one shot.
+        self.assertIn(price_sqm.VISION_USED_MARKER, result["notes"])
+
+    def test_empty_text_result_no_pdf_returns_text_result(self):
+        """No PDF -> no vision fallback; the (empty) text result is returned."""
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("Disponibilidad\nMaster Plan", encoding="utf-8")
+            with mock.patch.object(
+                price_sqm, "extract_price_data",
+                return_value={"price_range": None, "currency": "unknown",
+                              "price_per_sqm": {}, "notes": "no prices"}), \
+                 mock.patch.object(price_sqm, "_extract_price_data_via_vision") as m:
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Test Dev", "dev", str(txt), [], pdf_path=None)
+        self.assertIsNotNone(result)
+        self.assertIsNone(result["price_range"])
+        m.assert_not_called()
+
+
+class RejectInventedPriceSqmTest(unittest.TestCase):
+    """The anti-hallucination guard: price/sqm requires price AND size in the doc."""
+
+    def test_marker_detection(self):
+        self.assertTrue(price_sqm._text_has_price_markers("unit $1,200,000 USD"))
+        self.assertTrue(price_sqm._text_has_price_markers("precio en MXN"))
+        self.assertFalse(price_sqm._text_has_price_markers("just words here"))
+        self.assertTrue(price_sqm._text_has_size_markers("120 m2"))
+        self.assertTrue(price_sqm._text_has_size_markers("1,568.73 sq. ft."))
+        self.assertFalse(price_sqm._text_has_size_markers("no sizes here"))
+
+    def test_keeps_values_when_text_has_prices_and_sizes(self):
+        result = {"price_per_sqm": {"1_bed": 50000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result, "unit 120 m2 price $5,000,000 MXN")
+        self.assertEqual(out["price_per_sqm"], {"1_bed": 50000})
+        self.assertNotIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_no_prices(self):
+        # Doc has only payment terms — the model's estimate must be dropped.
+        result = {"price_per_sqm": {"general": 35000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result, "payment plan 60% during construction, 30% on delivery")
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_no_sizes(self):
+        # Prices present but NO sizes -> price/sqm is not computable.
+        result = {"price_per_sqm": {"villa": 10000}, "currency": "USD", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result, "villa $1,850,000 USD — prices only, no sizes listed")
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_text_unreadable(self):
+        result = {"price_per_sqm": {"1_bed": 50000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(result, "")
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_keeps_values_when_sizes_come_from_extra_doc(self):
+        # Tier 2 legitimately combines prices (price list) with sizes from a
+        # brochure/spec — the guard must not reject a valid cross-doc result.
+        result = {"price_per_sqm": {"1_bed": 50000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result,
+            "unit A price $5,000,000 MXN — no sizes in price list",
+            extra_doc_texts=["TYPOLOGIA: 1 REC 120 m2, 2 REC 150 m2"],
+        )
+        self.assertEqual(out["price_per_sqm"], {"1_bed": 50000})
+        self.assertNotIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+    def test_rejects_when_no_size_anywhere(self):
+        # No sizes in price list NOR extra docs -> must be rejected.
+        result = {"price_per_sqm": {"general": 35000}, "currency": "MXN", "notes": ""}
+        out = price_sqm._reject_invented_psqm(
+            result,
+            "RESERVA CON $100,000 MXN, payment plan 60%",
+            extra_doc_texts=["payment terms only, no sizes anywhere"],
+        )
+        self.assertEqual(out["price_per_sqm"], {})
+        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, out["notes"])
+
+
+class WeakPriceSqmTest(unittest.TestCase):
+    """Weak (vision-estimate) rows must be re-extracted automatically — but only once."""
+
+    def test_vision_estimate_is_weak(self):
+        row = {"notes": "Vision model estimate", "studio": 75000}
+        self.assertTrue(price_sqm.is_weak_price_sqm(row))
+
+    def test_llm_result_is_not_weak(self):
+        row = {"notes": "Prices in MXN, sizes in m2", "studio": 75000}
+        self.assertFalse(price_sqm.is_weak_price_sqm(row))
+
+    def test_reextracted_vision_is_not_weak_again(self):
+        # Bounded: after one re-extraction that still ends in a vision guess,
+        # the REEXTRACTED marker stops any further re-attempts.
+        row = {"notes": "Vision model estimate | REEXTRACTED", "studio": 75000}
+        self.assertFalse(price_sqm.is_weak_price_sqm(row))
+
+    def test_empty_row_not_weak(self):
+        self.assertFalse(price_sqm.is_weak_price_sqm(None))
+        self.assertFalse(price_sqm.is_weak_price_sqm({"notes": "", "studio": None}))
+
+
+if __name__ == "__main__":
+    unittest.main()

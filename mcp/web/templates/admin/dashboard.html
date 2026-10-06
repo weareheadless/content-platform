@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Sync queue - MCP Admin</title>
+  <link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+<main class="shell queue-shell">
+  <header class="queue-head">
+    <div>
+      <p class="eyebrow">Casamigo MCP / operator queue</p>
+      <h1>What can ship?</h1>
+      <p class="sub">Every row tells you what is complete, what is blocking it, and the next button to press.</p>
+    </div>
+    <div class="ready-callout">
+      <strong>{{ ready_count }}</strong>
+       <span>ready for full pipeline</span>
+    </div>
+  </header>
+
+  {% if error %}<p class="notice error">{{ error }}</p>{% endif %}
+  {% if notice %}<p class="notice success">{{ notice }}</p>{% endif %}
+
+  <section class="score-strip" aria-label="Readiness summary">
+     <a class="score-card score-ready{% if view == 'ready' %} selected{% endif %}" href="{{ ready_url }}">
+      <span>Ready now</span><strong>{{ ready_count }}</strong><small>all checks pass</small>
+    </a>
+     <a class="score-card{% if view == 'blocked' %} selected{% endif %}" href="{{ blocked_url }}">
+      <span>Needs action</span><strong>{{ blocked_count }}</strong><small>each row has a next step</small>
+    </a>
+    <div class="score-card">
+      <span>Data complete</span><strong>{{ data_complete_count }}</strong><small>source and extracted fields</small>
+    </div>
+    <div class="score-card">
+      <span>Location complete</span><strong>{{ location_complete_count }}</strong><small>confirmed coordinates</small>
+    </div>
+  </section>
+
+  <form class="queue-toolbar" method="get" action="/dashboard">
+    <label class="search-box"><span class="sr-only">Search records</span><input type="search" name="q" value="{{ q }}" placeholder="Search developments..."></label>
+    <input type="hidden" name="view" value="{{ view }}">
+    <button class="button secondary" type="submit">Search</button>
+    <nav class="queue-filters" aria-label="Queue filter">
+       <a class="filter-link{% if view == 'all' %} active{% endif %}" href="{{ all_url }}">All</a>
+       <a class="filter-link{% if view == 'ready' %} active{% endif %}" href="{{ ready_url }}">Ready</a>
+       <a class="filter-link{% if view == 'blocked' %} active{% endif %}" href="{{ blocked_url }}">Blocked</a>
+    </nav>
+    <a class="quiet" href="/">Location list</a>
+    <a class="quiet" href="/operations">Operations desk</a>
+  </form>
+
+  <div class="bulk-toolbar">
+    <form id="property-bulk-form" method="post" action="/dashboard/property-listings/sync">
+       <input type="hidden" name="return_to" value="{{ return_to }}">
+       <label class="bulk-select"><input id="select-all-ready" type="checkbox" aria-label="Select all rows eligible for the full pipeline"> Select rows for full pipeline</label>
+      <span id="selected-count" class="bulk-count">0 selected</span>
+       <button id="bulk-sync-button" class="button sync-button" type="submit" disabled>Run full pipeline</button>
+    </form>
+  </div>
+
+  <section class="queue-list" aria-label="Development sync queue">
+    <div class="queue-columns" aria-hidden="true">
+      <span>Development</span><span>Data</span><span>Location</span><span>Webflow</span><span>Action</span>
+    </div>
+     {% for row in rows %}
+    <article class="sync-row{% if row.ready %} is-ready{% else %} is-blocked{% endif %}">
+      {% set property_review = row.property_listing_match|default({}, true) %}
+      {% set publication_action = row.publication_action|default({}, true) %}
+      <div class="record-cell">
+        <input class="row-select" type="checkbox" name="dev_slug" value="{{ row.slug }}" form="property-bulk-form" data-property-select{% if not row.ready or row.pipeline_active or publication_action.state %} disabled{% endif %} aria-label="Select {{ row.name }}">
+         <a class="record-link" href="{{ row.detail_href }}">
+          <span class="record-name">{{ row.name }}</span>
+          <span class="record-meta">{{ row.location }} / {{ row.document_count }} docs / {{ row.lifecycle_state }}</span>
+        </a>
+      </div>
+
+      <div class="status-cell">
+        <span class="status-mark{% if row.data_complete %} good{% endif %}" aria-hidden="true">{% if row.data_complete %}&#10003;{% else %}!{% endif %}</span>
+        <span class="status-copy"><strong>Data</strong><b>{{ row.data_label }}</b><small>{{ row.data_detail }}</small></span>
+      </div>
+
+      <div class="status-cell">
+        <span class="status-mark{% if row.location_complete %} good{% endif %}" aria-hidden="true">{% if row.location_complete %}&#10003;{% else %}!{% endif %}</span>
+        <span class="status-copy"><strong>Location</strong><b>{{ row.location_label }}</b><small>{{ row.location_detail }}</small></span>
+      </div>
+
+      <div class="status-cell status-sync">
+         <span class="status-mark{% if row.ready and not row.pipeline_active %} good{% endif %}" aria-hidden="true">{% if row.ready %}&#10003;{% else %}!{% endif %}</span>
+          <span class="status-copy"><strong>Webflow</strong><b>{% if property_review.candidates %}Potential duplicate{% elif row.pipeline_active %}Pipeline {{ row.pipeline_status|capitalize }}{% elif publication_action.state %}{{ publication_action.label }}{% elif row.ready %}Ready{% elif row.webflow_linked %}Blocked{% else %}Needs link{% endif %}</b><small>{% if property_review.candidates %}{{ property_review.candidates|length }} existing candidate{{ '' if property_review.candidates|length == 1 else 's' }} to review. {% elif property_review.status == 'error' %}Duplicate review unavailable. {% endif %}{{ row.sync_detail }}{% if row.pipeline_stage %} ({{ row.pipeline_stage }}){% endif %}</small></span>
+      </div>
+
+      <div class="action-cell">
+        {% if row.ready %}
+         {% if row.pipeline_active %}
+          <button class="button sync-button" type="button" disabled>{{ row.pipeline_status|capitalize }} <span aria-hidden="true">&hellip;</span></button>
+           {% elif property_review.candidates|length == 1 %}
+           {% set primary_candidate = property_review.candidates[0] %}
+            <form method="post" action="/dev/{{ row.slug }}/property-listing/remap" onsubmit="return confirm('Use this existing Property Listing for this development?');">
+              <input type="hidden" name="item_id" value="{{ primary_candidate.item_id }}">
+              <input type="hidden" name="return_to" value="{{ return_to }}">
+             {% if primary_candidate.linked_to_dev_slug %}
+             <input type="hidden" name="confirmation" value="replace:{{ row.slug }}:{{ primary_candidate.item_id }}">
+             <input type="hidden" name="replace_existing" value="1">
+             {% else %}
+             <input type="hidden" name="confirmation" value="remap:{{ row.slug }}:{{ primary_candidate.item_id }}">
+             {% endif %}
+             <button class="button{% if primary_candidate.linked_to_dev_slug %} danger{% else %} secondary{% endif %}" type="submit">Map candidate below</button>
+           </form>
+           <small class="action-meta">Maps the top candidate, then returns the next pipeline action.</small>
+           {% elif property_review.candidates %}
+           <a class="button secondary" href="#duplicates-{{ row.slug }}">Review candidates below</a>
+           <small class="action-meta">Choose an existing item before running the pipeline.</small>
+           {% elif publication_action.state in ['ready', 'failed', 'review_required', 'publishing', 'published'] %}
+            {% if publication_action.state in ['ready', 'failed'] %}
+            <form method="post" action="/dashboard/property-listings/publish">
+              <input type="hidden" name="dev_slug" value="{{ row.slug }}">
+              <input type="hidden" name="return_to" value="{{ return_to }}">
+              <button class="button{% if publication_action.state == 'failed' %} danger{% else %} sync-button{% endif %}" type="submit">{{ publication_action.label }} <span aria-hidden="true">&#8594;</span></button>
+            </form>
+            <small class="action-meta">Uses the Operations desk's reviewed publication job.</small>
+            {% elif publication_action.state == 'review_required' %}
+            <a class="button sync-button" href="{{ row.operations_href }}">{{ publication_action.label }} <span aria-hidden="true">&#8594;</span></a>
+            <small class="action-meta">Continue in the Operations desk's reviewed publication flow.</small>
+            {% else %}
+            <button class="button sync-button" type="button" disabled>{{ publication_action.label }}</button>
+            <small class="action-meta">The Operations desk will update this state automatically.</small>
+            {% endif %}
+           {% else %}
+           <form method="post" action="/dev/{{ row.slug }}/sync">
+            <input type="hidden" name="return_to" value="{{ return_to }}">
+            <button class="button sync-button" type="submit">{{ row.sync_label }} <span aria-hidden="true">&#8594;</span></button>
+         </form>
+         {% endif %}
+        {% if row.last_sync_status %}<small class="action-meta">{{ row.last_sync_status|replace('_', ' ') }}</small>{% endif %}
+        {% else %}
+        <span class="next-label">Next step</span>
+        <strong class="next-action">{{ row.next_action }}</strong>
+        {% endif %}
+      </div>
+
+      {% if not row.ready %}
+      <div class="fix-strip">
+        <span class="fix-title">Make ready</span>
+        <div class="fix-actions">
+          {% for fix in row.fixes %}
+             {% if fix.kind == 'link' %}
+             <a class="button secondary small-button" href="{{ fix.href }}">{{ fix.label }}</a>
+             {% elif fix.kind == 'form' %}
+             <form method="post" action="{{ fix.action }}"><input type="hidden" name="return_to" value="{{ return_to }}"><button class="button secondary small-button" type="submit">{{ fix.label }}</button></form>
+            {% elif fix.kind == 'job' %}
+            <form method="post" action="{{ fix.action }}">
+              <input type="hidden" name="job_type" value="{{ fix.job_type }}">
+               <input type="hidden" name="return_to" value="{{ return_to }}">
+              <button class="button secondary small-button" type="submit">{{ fix.label }}</button>
+            </form>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+      {% if property_review.status == 'ok' and property_review.candidates %}
+      <div id="duplicates-{{ row.slug }}" class="duplicate-strip">
+        <div class="duplicate-heading">
+          <span class="fix-title">Potential duplicate</span>
+          <small>Map an existing listing, or keep it separate. Nothing is created or published by these review actions.</small>
+        </div>
+        <div class="duplicate-list">
+          {% for candidate in property_review.candidates %}
+          <div class="duplicate-candidate">
+            <div class="duplicate-main">
+              <b>{{ candidate.name }}</b>
+              <small>{{ candidate.location or "Location needs confirmation" }}{% if candidate.slug %} / {{ candidate.slug }}{% endif %}</small>
+              <small>{{ candidate.match_reason }}</small>
+              {% if candidate.linked_to_dev_slug %}<small class="candidate-warning">Currently linked to {{ candidate.linked_to_dev_name }} ({{ candidate.linked_to_dev_slug }})</small>{% endif %}
+            </div>
+            <span class="badge candidate-{{ candidate.confidence }}">{{ candidate.confidence }} / {{ (candidate.score * 100)|round|int }}%</span>
+            {% if candidate.is_current %}
+            <span class="muted">Current link</span>
+            {% else %}
+            <form method="post" action="/dev/{{ row.slug }}/property-listing/remap" class="dashboard-remap-form" onsubmit="return confirm('Use this existing Property Listing for this development?');">
+              <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
+               <input type="hidden" name="return_to" value="{{ return_to }}">
+              {% if candidate.linked_to_dev_slug %}
+              <input type="hidden" name="confirmation" value="replace:{{ row.slug }}:{{ candidate.item_id }}">
+              <input type="hidden" name="replace_existing" value="1">
+              <button class="button danger" type="submit">Replace existing link</button>
+              {% else %}
+              <input type="hidden" name="confirmation" value="remap:{{ row.slug }}:{{ candidate.item_id }}">
+              <button class="button secondary" type="submit">Map to this item</button>
+              {% endif %}
+            </form>
+            <form method="post" action="/dev/{{ row.slug }}/property-listing/decision" class="dashboard-remap-form secondary-candidate-form" onsubmit="return confirm('Keep this candidate separate and allow a new Property Listing to be created?');">
+              <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
+              <input type="hidden" name="decision" value="distinct">
+              <input type="hidden" name="confirmation" value="distinct:{{ row.slug }}:{{ candidate.item_id }}">
+               <input type="hidden" name="return_to" value="{{ return_to }}">
+              <button class="button secondary" type="submit">Keep separate</button>
+            </form>
+            {% endif %}
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+      {% if property_review.status == 'ok' and property_review.excluded_candidates %}
+      <div class="duplicate-strip excluded-strip">
+        <div class="duplicate-heading">
+          <span class="fix-title">Marked as separate</span>
+          <small>The pipeline is allowed to create a new listing for this record.</small>
+        </div>
+        <div class="duplicate-list">
+          {% for candidate in property_review.excluded_candidates %}
+          <div class="duplicate-candidate excluded-candidate">
+            <div class="duplicate-main">
+              <b>{{ candidate.name }}</b>
+              <small>{{ candidate.location or "Location needs confirmation" }}{% if candidate.slug %} / {{ candidate.slug }}{% endif %}</small>
+              <small>{{ candidate.decision_reason or "Marked as a separate listing" }}</small>
+            </div>
+            <form method="post" action="/dev/{{ row.slug }}/property-listing/decision" class="dashboard-remap-form" onsubmit="return confirm('Restore this candidate for duplicate review?');">
+              <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
+              <input type="hidden" name="decision" value="restore">
+              <input type="hidden" name="confirmation" value="restore:{{ row.slug }}:{{ candidate.item_id }}">
+               <input type="hidden" name="return_to" value="{{ return_to }}">
+              <button class="button secondary" type="submit">Review again</button>
+            </form>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+    </article>
+    {% else %}
+    <div class="empty">No records match this view.</div>
+    {% endfor %}
+  </section>
+
+</main>
+<script>
+(() => {
+  const form = document.querySelector("#property-bulk-form");
+  const selectAll = document.querySelector("#select-all-ready");
+  const count = document.querySelector("#selected-count");
+  const button = document.querySelector("#bulk-sync-button");
+  const boxes = [...document.querySelectorAll("[data-property-select]")];
+  if (!form || !selectAll || !count || !button) return;
+
+  function updateSelection() {
+    const available = boxes.filter((box) => !box.disabled);
+    const selected = available.filter((box) => box.checked);
+    selectAll.disabled = available.length === 0;
+    selectAll.checked = available.length > 0 && selected.length === available.length;
+    selectAll.indeterminate = selected.length > 0 && selected.length < available.length;
+    count.textContent = `${selected.length} selected`;
+    button.disabled = selected.length === 0;
+  }
+
+  selectAll.addEventListener("change", () => {
+    boxes.filter((box) => !box.disabled).forEach((box) => { box.checked = selectAll.checked; });
+    updateSelection();
+  });
+  boxes.forEach((box) => box.addEventListener("change", updateSelection));
+  form.addEventListener("submit", (event) => {
+    if (!boxes.some((box) => !box.disabled && box.checked)) event.preventDefault();
+  });
+  updateSelection();
+})();
+
+</script>
+</body>
+</html>

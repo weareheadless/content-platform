@@ -1,0 +1,35 @@
+{
+  "city": "Cancún",
+  "executive_summary": "The investment thesis for Cancún is defined by a critical conflict within Mexico's official national tourism data. While the nation is experiencing a significant surge in cruise passenger arrivals (+8.9% YoY through July 2025), foundational metrics for real estate demand—international air arrivals (-1.5% YoY) and hotel occupancy (-1.5% YoY)—are in decline. This suggests that while overall visitor numbers may appear healthy, the profile is shifting towards lower-spend, shorter-stay tourists. For an air-travel-dependent market like Cancún, this national headwind signals significant market pressure, especially when combined with recessionary fears among U.S. consumers, the primary foreign buyer pool. Without specific local data to contradict this national trend, a cautious approach is warranted.",
+  "final_recommendation": "Proceed with Caution",
+  "macro_economic_context": {
+    "us_drivers": "The U.S. market, Cancún's primary demand source, presents a conflicting picture. While consumers' assessment of the present situation has improved, their future expectations have fallen to a level that historically signals a recession. This forward-looking pessimism, combined with expectations of higher interest rates, could significantly reduce the pool of American buyers and tourists, despite the near-term purchasing power benefit of a stronger USD.",
+    "mexico_drivers": "Mexico's economy shows resilience with strong Q3 2025 GDP growth of 1.1%. However, persistent inflation (4.63%) has forced the central bank to maintain a high interest rate of 11.25%, which elevates mortgage costs and constrains domestic demand for real estate. A significant fiscal risk remains from the state-owned oil company, Pemex, which could impact sovereign stability and investor confidence."
+  },
+  "local_market_analysis": {
+    "growth_drivers": [
+      "A structural shift in tourism type is evident, with robust national growth in cruise passenger arrivals (+8.9% YoY as of July 2025 per DATATUR). This benefits port-adjacent economies and retail, though its impact on residential real estate is less direct than air travel.",
+      "Mexico's resilient domestic economy, evidenced by 1.1% quarterly GDP growth, provides a baseline of national stability that can support long-term asset values, even amid tourism sector headwinds."
+    ],
+    "market_dynamics": "A significant data conflict at the national level defines the current market. Official DATATUR data shows a robust increase in cruise passenger arrivals (+8.9% YoY), while simultaneously reporting a persistent decline in international air passenger arrivals (-1.5% YoY) and hotel occupancy (-1.5% YoY). Our synthesized view is that Mexico's tourism profile is shifting from higher-value, longer-stay air travelers to lower-spend, shorter-duration cruise passengers. For Cancún, a market historically built on air travel, this national trend poses a significant headwind, as it directly impacts demand for accommodation and real estate investment. Without specific, conflicting local data for Cancún, we must assume the city is being impacted by this broader national decline in its core tourist segment.",
+    "on_the_ground_factors": "The provided intelligence briefing contains no qualitative information on local factors such as public safety, infrastructure development, or community sentiment.",
+    "neighborhood_hotspots": [
+      {
+        "neighborhood_name": "Centro",
+        "analysis": "No specific intelligence on neighborhood-level performance or dynamics was provided in the briefing."
+      }
+    ]
+  },
+  "risk_assessment": {
+    "macro_risks": [
+      "A recession in the U.S., foreshadowed by the consumer Expectations Index falling below the recessionary threshold, would significantly curtail demand from the primary foreign buyer and tourist market for Cancún."
+    ],
+    "regional_and_environmental_risks": [
+      "As a coastal city in the Caribbean, Cancún is perennially exposed to the risk of hurricanes and other severe weather events, which can cause significant damage to property and disrupt the tourism economy."
+    ],
+    "local_risks": [
+      "The primary local risk is an over-reliance on the international air travel segment for economic growth. This risk is validated by official DATATUR data, which confirms a sustained national decline in international air arrivals (-1.5% YoY through July 2025). This trend directly threatens the foundational driver of the local real estate and hospitality markets."
+    ]
+  },
+  "investor_profile": "The ideal investor for this market is a patient, well-capitalized entity with a long-term horizon. They should focus on value-add opportunities or potentially distressed assets that can weather short-to-medium term downturns caused by weakening air tourism and U.S. consumer sentiment. This investor must be comfortable with the clear divergence between booming cruise traffic and declining air arrivals, indicating a fundamental shift in the market's demand drivers."
+}

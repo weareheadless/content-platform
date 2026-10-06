@@ -1,0 +1,2297 @@
+/*
+ * Shared CasaMigo editorial reading layer.
+ *
+ * The Blog Posts CMS body still contains legacy inline styles; the selectors
+ * below provide a stable visual contract without requiring a destructive
+ * rewrite of published article prose. The same visual language is also used
+ * by Collections detail pages and the Weekly Brief landing page.
+ */
+
+/* BEGIN BLOG ARTICLE READING LAYER */
+:root {
+  --ba-ink: #211d1a;
+  --ba-ink-soft: #625950;
+  --ba-paper: #f5f0e8;
+  --ba-paper-deep: #e9e0d3;
+  --ba-card: #fffdf8;
+  --ba-line: rgba(33, 29, 26, 0.14);
+  --ba-sage: #799487;
+  --ba-sage-deep: #2f5147;
+  --ba-clay: #bd7159;
+  --ba-gold: #c89b56;
+  --ba-serif: "Fraunces", "Iowan Old Style", Georgia, serif;
+  --ba-sans: "Manrope", "Avenir Next", ui-sans-serif, sans-serif;
+  --ba-mono: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
+  --ba-ease: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+body:has(.newsheader-blog) {
+  background: var(--ba-paper);
+  color: var(--ba-ink);
+  font-family: var(--ba-sans);
+}
+
+body:has(.newsheader-blog) .article,
+body:has(.newsheader-blog) .article * {
+  box-sizing: border-box;
+}
+
+body:has(.newsheader-blog) .newsheader-blog {
+  align-items: stretch !important;
+  background: var(--ba-ink) !important;
+  display: grid !important;
+  grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr) !important;
+  height: auto !important;
+  min-height: clamp(24rem, 44vw, 42rem) !important;
+  overflow: hidden !important;
+  position: relative;
+}
+
+body:has(.newsheader-blog) .newsheader-blog::before {
+  color: var(--ba-gold);
+  content: "MARKET INTELLIGENCE";
+  font-family: var(--ba-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  left: clamp(1.25rem, 5vw, 5rem);
+  letter-spacing: 0.18em;
+  position: absolute;
+  text-transform: uppercase;
+  top: clamp(1.5rem, 4vw, 3.5rem);
+  z-index: 2;
+}
+
+body:has(.newsheader-blog) .newsheader-blog .image-42 {
+  height: 100% !important;
+  min-height: clamp(24rem, 44vw, 42rem) !important;
+  object-fit: cover !important;
+  opacity: 0.9;
+  order: 2;
+  width: 100% !important;
+}
+
+body:has(.newsheader-blog) .newsheader-blog .div-block-69 {
+  align-items: flex-start !important;
+  align-self: stretch !important;
+  background:
+    radial-gradient(circle at 8% 16%, rgba(121, 148, 135, 0.34), transparent 18rem),
+    var(--ba-ink) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: flex-end !important;
+  order: 1;
+  padding: clamp(4rem, 8vw, 8rem) clamp(1.25rem, 5vw, 5rem) clamp(2.5rem, 6vw, 6rem) !important;
+  position: relative;
+  z-index: 1;
+}
+
+body:has(.newsheader-blog) .newsheader-blog .heading-10 {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(2.5rem, 5.5vw, 6.5rem) !important;
+  font-weight: 450 !important;
+  letter-spacing: -0.065em !important;
+  line-height: 0.94 !important;
+  margin: 0 !important;
+  max-width: 10ch;
+  padding: 0 !important;
+}
+
+body:has(.newsheader-blog) .newsheader-blog .heading-12 {
+  border-left: 0.2rem solid var(--ba-clay);
+  color: rgba(245, 240, 232, 0.72) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.68rem !important;
+  font-weight: 500 !important;
+  letter-spacing: 0.08em;
+  margin: 2rem 0 0 !important;
+  padding: 0.35rem 0 0.35rem 0.8rem !important;
+  text-transform: uppercase;
+}
+
+body:has(.newsheader-blog) .div-block-93 {
+  align-items: start !important;
+  background:
+    radial-gradient(circle at 88% 4%, rgba(121, 148, 135, 0.16), transparent 28rem),
+    var(--ba-paper) !important;
+  display: block !important;
+  margin: 0 auto !important;
+  max-width: 90rem !important;
+  padding: clamp(3rem, 7vw, 7rem) clamp(1.25rem, 5vw, 5rem) !important;
+  width: 100% !important;
+}
+
+body:has(.newsheader-blog) .div-block-92 {
+  margin: 0 !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.newsheader-blog) .article {
+  color: var(--ba-ink) !important;
+  font-family: var(--ba-sans) !important;
+  font-size: clamp(1rem, 1.15vw, 1.08rem) !important;
+  line-height: 1.78 !important;
+  margin: 0 !important;
+  max-width: none !important;
+  overflow: visible !important;
+  width: 100% !important;
+}
+
+body:has(.newsheader-blog) .article > div:first-child,
+body:has(.newsheader-blog) .article .casa-blog-summary {
+  background: var(--ba-ink) !important;
+  border: 0 !important;
+  border-radius: 1.75rem !important;
+  box-shadow: 0 1.25rem 3rem rgba(33, 29, 26, 0.16) !important;
+  color: var(--ba-paper) !important;
+  margin: 0 0 clamp(2.5rem, 5vw, 5rem) !important;
+  padding: clamp(1.5rem, 4vw, 3rem) !important;
+}
+
+body:has(.newsheader-blog) .article > div:first-child h4,
+body:has(.newsheader-blog) .article .casa-blog-summary h4 {
+  color: var(--ba-gold) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.65rem !important;
+  letter-spacing: 0.16em !important;
+  margin: 0 0 1rem !important;
+}
+
+body:has(.newsheader-blog) .article > div:first-child p,
+body:has(.newsheader-blog) .article .casa-blog-summary p {
+  color: rgba(245, 240, 232, 0.78) !important;
+  font-size: clamp(1.05rem, 1.7vw, 1.35rem) !important;
+  line-height: 1.6 !important;
+  margin: 0 0 1.5rem !important;
+}
+
+body:has(.newsheader-blog) .article > div:nth-of-type(2),
+body:has(.newsheader-blog) .article .casa-blog-layout {
+  align-items: start !important;
+  display: grid !important;
+  gap: clamp(2rem, 5vw, 5rem) !important;
+  grid-template-columns: minmax(0, 1fr) minmax(17rem, 25rem) !important;
+}
+
+body:has(.newsheader-blog) .article .casa-blog-main,
+body:has(.newsheader-blog) .article .casa-blog-rail {
+  min-width: 0 !important;
+}
+
+body:has(.newsheader-blog) .article h2,
+body:has(.newsheader-blog) .article .casa-blog-section-heading {
+  border-bottom: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(2rem, 3.4vw, 3.7rem) !important;
+  font-weight: 450 !important;
+  letter-spacing: -0.05em !important;
+  line-height: 1 !important;
+  margin: clamp(2.5rem, 6vw, 5rem) 0 1.25rem !important;
+  padding: 0 0 1rem !important;
+}
+
+body:has(.newsheader-blog) .article h2:first-child {
+  margin-top: 0 !important;
+}
+
+body:has(.newsheader-blog) .article p {
+  color: var(--ba-ink-soft) !important;
+  font-size: 1em !important;
+  line-height: 1.78 !important;
+  margin: 0 0 1.35rem !important;
+}
+
+body:has(.newsheader-blog) .article a {
+  color: var(--ba-sage-deep) !important;
+  text-decoration-color: rgba(47, 81, 71, 0.42) !important;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  transition: color 500ms var(--ba-ease), text-decoration-color 500ms var(--ba-ease);
+}
+
+body:has(.newsheader-blog) .article a:hover {
+  color: var(--ba-clay) !important;
+  text-decoration-color: var(--ba-clay) !important;
+}
+
+body:has(.newsheader-blog) .article div[style*="background-color: #fff6f0"],
+body:has(.newsheader-blog) .article .casa-blog-translation {
+  background: var(--ba-card) !important;
+  border: 0 !important;
+  border-left: 0.3rem solid var(--ba-clay) !important;
+  border-radius: 0 1.25rem 1.25rem 0 !important;
+  box-shadow: inset 0 0 0 1px var(--ba-line) !important;
+  margin: 1.5rem 0 clamp(2.5rem, 5vw, 5rem) !important;
+  padding: clamp(1.25rem, 3vw, 2rem) !important;
+}
+
+body:has(.newsheader-blog) .article div[style*="background-color: #fff6f0"] h4,
+body:has(.newsheader-blog) .article .casa-blog-translation h4 {
+  color: var(--ba-clay) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.62rem !important;
+  letter-spacing: 0.14em !important;
+  margin: 0 0 0.65rem !important;
+}
+
+body:has(.newsheader-blog) .article div[style*="background-color: #fff6f0"] p,
+body:has(.newsheader-blog) .article .casa-blog-translation p {
+  color: var(--ba-ink-soft) !important;
+  font-size: 0.95rem !important;
+  margin: 0 !important;
+}
+
+body:has(.newsheader-blog) .article #market-briefs + div,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.5rem !important;
+  box-shadow: none !important;
+  margin: 0 0 clamp(2.5rem, 5vw, 5rem) !important;
+  padding: clamp(1rem, 2.5vw, 1.75rem) !important;
+}
+
+body:has(.newsheader-blog) .article #market-briefs + div ul,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs ul {
+  display: grid;
+  gap: 0.75rem;
+  list-style: none;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body:has(.newsheader-blog) .article #market-briefs + div li,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs li {
+  border-left: 0.2rem solid var(--ba-sage);
+  color: var(--ba-ink-soft);
+  margin: 0 !important;
+  padding: 0.7rem 0.9rem;
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"],
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.5rem !important;
+  box-shadow: 0 1rem 2.5rem rgba(33, 29, 26, 0.1) !important;
+  margin: 0 0 1rem !important;
+  overflow: hidden;
+  transition: transform 700ms var(--ba-ease), box-shadow 700ms var(--ba-ease);
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"]:hover,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card:hover {
+  box-shadow: 0 1.25rem 3rem rgba(33, 29, 26, 0.16) !important;
+  transform: translateY(-0.3rem);
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"] > div:first-child,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card > div:first-child {
+  aspect-ratio: 4 / 3;
+  background: var(--ba-paper-deep) !important;
+  height: auto !important;
+  min-height: 0 !important;
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"] img,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-image {
+  aspect-ratio: 4 / 3;
+  height: 100% !important;
+  object-fit: cover !important;
+  width: 100% !important;
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"] > div:last-child,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card > div:last-child {
+  padding: 1.25rem !important;
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"] h5,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card h5 {
+  color: var(--ba-ink) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: 1.45rem !important;
+  font-weight: 500 !important;
+  letter-spacing: -0.035em;
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"] a,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card a {
+  background: var(--ba-ink) !important;
+  border-radius: 999px !important;
+  color: var(--ba-paper) !important;
+  display: block;
+  font-family: var(--ba-mono);
+  font-size: 0.65rem;
+  letter-spacing: 0.05em;
+  padding: 0.85rem 1rem !important;
+  text-align: center;
+  text-decoration: none !important;
+  text-transform: uppercase;
+  transition: background-color 500ms var(--ba-ease), transform 500ms var(--ba-ease);
+}
+
+body:has(.newsheader-blog) .article div[style*="box-shadow: 0 4px 12px"] a:hover,
+body:has(.newsheader-blog) .article .casa-blog-acquisition-card a:hover {
+  background: var(--ba-clay) !important;
+  transform: translateY(-0.1rem);
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel {
+  background: var(--ba-sage-deep);
+  border-radius: 1.5rem;
+  color: var(--ba-paper);
+  margin: 0 0 clamp(2.5rem, 5vw, 5rem);
+  overflow: hidden;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  position: relative;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel::after {
+  border: 1px solid rgba(245, 240, 232, 0.16);
+  border-radius: 50%;
+  content: "";
+  height: 18rem;
+  pointer-events: none;
+  position: absolute;
+  right: -7rem;
+  top: -9rem;
+  width: 18rem;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel__header {
+  align-items: end;
+  display: flex;
+  gap: 1rem;
+  justify-content: space-between;
+  margin-bottom: 1.5rem;
+  position: relative;
+  z-index: 1;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel__eyebrow,
+body:has(.newsheader-blog) .casa-blog-live-panel__updated,
+body:has(.newsheader-blog) .casa-blog-live-item__meta,
+body:has(.newsheader-blog) .casa-blog-live-panel__source {
+  color: rgba(245, 240, 232, 0.62) !important;
+  font-family: var(--ba-mono);
+  font-size: 0.6rem !important;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel__eyebrow {
+  color: var(--ba-gold) !important;
+  margin: 0 0 0.45rem !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel h2 {
+  border: 0 !important;
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(1.7rem, 3vw, 2.8rem) !important;
+  line-height: 1 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel__updated {
+  margin: 0 !important;
+  text-align: right;
+  white-space: nowrap;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  position: relative;
+  z-index: 1;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-item {
+  background: rgba(245, 240, 232, 0.08);
+  border: 1px solid rgba(245, 240, 232, 0.16);
+  border-radius: 1rem;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 1rem;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.6rem;
+  margin-bottom: 0.75rem;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-item h3 {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif);
+  font-size: 1.25rem;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  margin: 0 0 0.6rem;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-item p {
+  color: rgba(245, 240, 232, 0.72) !important;
+  font-size: 0.78rem !important;
+  line-height: 1.55 !important;
+  margin: 0 0 1rem !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-item__link {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  margin-top: auto;
+  text-decoration: none !important;
+  text-transform: uppercase;
+}
+
+body:has(.newsheader-blog) .casa-blog-live-panel__source,
+body:has(.newsheader-blog) .casa-blog-live-empty {
+  margin: 1rem 0 0 !important;
+  position: relative;
+  z-index: 1;
+}
+
+body:has(.newsheader-blog) .uui-padding-contactform {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line);
+  border-radius: 1.5rem;
+  margin: 0 !important;
+  padding: 1.25rem !important;
+  position: sticky;
+  top: 5rem;
+}
+
+body:has(.newsheader-blog) .fin-term {
+  border-bottom-color: var(--ba-clay) !important;
+}
+
+/* Collections detail pages ------------------------------------------------ */
+body:has(.section-properties-hero) {
+  background: var(--ba-paper);
+  color: var(--ba-ink);
+  font-family: var(--ba-sans);
+}
+
+body:has(.section-properties-hero) .section-properties-hero {
+  background:
+    radial-gradient(circle at 78% 18%, rgba(121, 148, 135, 0.34), transparent 24rem),
+    var(--ba-ink) !important;
+  min-height: clamp(10rem, 20vw, 18rem) !important;
+  overflow: hidden;
+  position: relative;
+}
+
+body:has(.section-properties-hero) .section-properties-hero .background-primary,
+body:has(.section-properties-hero) .section-properties-hero .div-block-53 {
+  background: transparent !important;
+  height: 100%;
+}
+
+body:has(.section-properties-hero) .div-block-103 {
+  background:
+    radial-gradient(circle at 12% 5%, rgba(121, 148, 135, 0.18), transparent 22rem),
+    var(--ba-ink) !important;
+  color: var(--ba-paper) !important;
+  margin: 0 !important;
+  padding: clamp(2.5rem, 6vw, 5rem) max(1.25rem, 5vw) clamp(3rem, 7vw, 6rem) !important;
+}
+
+body:has(.section-properties-hero) .div-block-103 .h1blog {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(2.5rem, 6vw, 6rem) !important;
+  font-weight: 450 !important;
+  letter-spacing: -0.065em !important;
+  line-height: 0.96 !important;
+  margin: 0 auto !important;
+  max-width: 90rem;
+}
+
+body:has(.section-properties-hero) .intro-landing {
+  color: rgba(245, 240, 232, 0.74) !important;
+  font-size: clamp(1rem, 1.5vw, 1.25rem) !important;
+  line-height: 1.7 !important;
+  margin: 1.5rem auto 0 !important;
+  max-width: 72rem;
+}
+
+body:has(.section-properties-hero) .main-wrapper {
+  background: var(--ba-paper) !important;
+  margin: 0 auto !important;
+  max-width: 100rem !important;
+  padding: clamp(2.5rem, 6vw, 6rem) max(1.25rem, 5vw) !important;
+  width: 100% !important;
+}
+
+body:has(.section-properties-hero) .fs-wrapper,
+body:has(.section-properties-hero) .fs-main_layout,
+body:has(.section-properties-hero) .filter_layout,
+body:has(.section-properties-hero) .filter_content {
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-properties-hero) .collection-list-11.w-dyn-items {
+  display: grid !important;
+  gap: clamp(1rem, 2vw, 1.75rem) !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0 !important;
+  width: 100% !important;
+}
+
+body:has(.section-properties-hero) .cms_list-item.w-col {
+  float: none !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  width: auto !important;
+}
+
+body:has(.section-properties-hero) .property-card {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.5rem !important;
+  box-shadow: 0 1rem 2.5rem rgba(33, 29, 26, 0.08) !important;
+  height: 100%;
+  overflow: hidden;
+  transition: box-shadow 500ms var(--ba-ease), transform 500ms var(--ba-ease);
+}
+
+body:has(.section-properties-hero) .property-card:hover {
+  box-shadow: 0 1.5rem 3rem rgba(33, 29, 26, 0.15) !important;
+  transform: translateY(-0.25rem);
+}
+
+body:has(.section-properties-hero) .property-image {
+  aspect-ratio: 4 / 3;
+  height: auto !important;
+  min-height: 0 !important;
+}
+
+body:has(.section-properties-hero) .property-image img {
+  height: 100% !important;
+  object-fit: cover !important;
+  width: 100% !important;
+}
+
+/* Weekly Brief landing page ---------------------------------------------- */
+body:has(.section-8) {
+  background: var(--ba-paper);
+  color: var(--ba-ink);
+  font-family: var(--ba-sans);
+}
+
+body:has(.section-8) .section-8 {
+  background: var(--ba-paper) !important;
+  padding: clamp(2rem, 5vw, 5rem) max(1rem, 4vw) !important;
+}
+
+body:has(.section-8) .div-block-96,
+body:has(.section-8) .div-block-95,
+body:has(.section-8) .section-8 > .casa-blog-live-panel,
+body:has(.section-8) .div-block-97 {
+  margin-left: auto !important;
+  margin-right: auto !important;
+  max-width: 90rem !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .div-block-96 {
+  background:
+    radial-gradient(circle at 85% 10%, rgba(121, 148, 135, 0.24), transparent 20rem),
+    var(--ba-ink) !important;
+  border-radius: 1.75rem;
+  color: var(--ba-paper) !important;
+  margin-bottom: clamp(1.25rem, 3vw, 2.5rem) !important;
+  padding: clamp(2rem, 5vw, 4rem) !important;
+}
+
+body:has(.section-8) .section-7 {
+  background: transparent !important;
+  color: var(--ba-paper) !important;
+  padding: 0 !important;
+}
+
+body:has(.section-8) .section-7 .h1blog,
+body:has(.section-8) .section-7 .dateblog {
+  color: inherit !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  max-width: none !important;
+}
+
+body:has(.section-8) .section-7 .h1blog {
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(2.25rem, 5vw, 5rem) !important;
+  font-weight: 450 !important;
+  letter-spacing: -0.06em !important;
+  line-height: 0.98 !important;
+}
+
+body:has(.section-8) .section-7 .dateblog {
+  color: rgba(245, 240, 232, 0.62) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.68rem !important;
+  letter-spacing: 0.1em;
+  margin-top: 1.25rem !important;
+  text-transform: uppercase;
+}
+
+body:has(.section-8) .div-block-95 {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line);
+  border-radius: 1.75rem;
+  box-shadow: 0 1rem 2.5rem rgba(33, 29, 26, 0.08);
+  padding: clamp(1.25rem, 4vw, 4rem) !important;
+}
+
+body:has(.section-8) .rich-text-block-27 {
+  color: var(--ba-ink) !important;
+  font-family: var(--ba-sans) !important;
+  font-size: clamp(1rem, 1.15vw, 1.08rem) !important;
+  line-height: 1.78 !important;
+  margin: 0 !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .div-block-97 .w-dyn-items {
+  display: grid !important;
+  gap: clamp(1rem, 2vw, 1.5rem) !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+body:has(.section-8) .collection-item-18,
+body:has(.section-8) .uui-blog02_item {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.25rem !important;
+  box-shadow: 0 0.75rem 2rem rgba(33, 29, 26, 0.07) !important;
+  display: flex !important;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  padding: 1.35rem !important;
+  transition: box-shadow 500ms var(--ba-ease), transform 500ms var(--ba-ease);
+}
+
+body:has(.section-8) .collection-item-18:hover,
+body:has(.section-8) .uui-blog02_item:hover {
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.14) !important;
+  transform: translateY(-0.2rem);
+}
+
+body:has(.section-8) .uui-blog02_item .uui-blog02_title-link {
+  color: var(--ba-ink) !important;
+  font-family: var(--ba-serif) !important;
+  text-decoration: none !important;
+}
+
+body:has(.section-8) .uui-blog02_item .uui-heading-xsmall {
+  color: var(--ba-ink) !important;
+  font-size: 1.35rem !important;
+  letter-spacing: -0.035em;
+  line-height: 1.1 !important;
+}
+
+body:has(.section-8) .uui-blog02_item .uui-button-link {
+  color: var(--ba-sage-deep) !important;
+  font-family: var(--ba-mono);
+  font-size: 0.65rem;
+  letter-spacing: 0.06em;
+  margin-top: auto;
+  text-transform: uppercase;
+}
+
+/* The same live panel is intentionally usable on all three editorial surfaces. */
+body:has(.section-properties-hero) .casa-blog-live-panel,
+body:has(.section-8) .casa-blog-live-panel {
+  margin-left: auto;
+  margin-right: auto;
+  max-width: 90rem;
+  width: 100%;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel,
+body:has(.section-8) .casa-blog-live-panel {
+  background: var(--ba-sage-deep);
+  border-radius: 1.5rem;
+  color: var(--ba-paper);
+  margin-bottom: clamp(2rem, 5vw, 4rem);
+  overflow: hidden;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  position: relative;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel::after,
+body:has(.section-8) .casa-blog-live-panel::after {
+  border: 1px solid rgba(245, 240, 232, 0.16);
+  border-radius: 50%;
+  content: "";
+  height: 18rem;
+  pointer-events: none;
+  position: absolute;
+  right: -7rem;
+  top: -9rem;
+  width: 18rem;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel__header,
+body:has(.section-8) .casa-blog-live-panel__header {
+  align-items: end;
+  display: flex;
+  gap: 1rem;
+  justify-content: space-between;
+  margin-bottom: 1.5rem;
+  position: relative;
+  z-index: 1;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel__eyebrow,
+body:has(.section-properties-hero) .casa-blog-live-panel__updated,
+body:has(.section-properties-hero) .casa-blog-live-item__meta,
+body:has(.section-properties-hero) .casa-blog-live-panel__source,
+body:has(.section-8) .casa-blog-live-panel__eyebrow,
+body:has(.section-8) .casa-blog-live-panel__updated,
+body:has(.section-8) .casa-blog-live-item__meta,
+body:has(.section-8) .casa-blog-live-panel__source {
+  color: rgba(245, 240, 232, 0.62) !important;
+  font-family: var(--ba-mono);
+  font-size: 0.6rem !important;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel__eyebrow,
+body:has(.section-8) .casa-blog-live-panel__eyebrow {
+  color: var(--ba-gold) !important;
+  margin: 0 0 0.45rem !important;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel h2,
+body:has(.section-8) .casa-blog-live-panel h2 {
+  border: 0 !important;
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(1.7rem, 3vw, 2.8rem) !important;
+  line-height: 1 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel__updated,
+body:has(.section-8) .casa-blog-live-panel__updated {
+  margin: 0 !important;
+  text-align: right;
+  white-space: nowrap;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-grid,
+body:has(.section-8) .casa-blog-live-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  position: relative;
+  z-index: 1;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-item,
+body:has(.section-8) .casa-blog-live-item {
+  background: rgba(245, 240, 232, 0.08);
+  border: 1px solid rgba(245, 240, 232, 0.16);
+  border-radius: 1rem;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 1rem;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-item__meta,
+body:has(.section-8) .casa-blog-live-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.6rem;
+  margin-bottom: 0.75rem;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-item h3,
+body:has(.section-8) .casa-blog-live-item h3 {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif);
+  font-size: 1.25rem;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  margin: 0 0 0.6rem;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-item p,
+body:has(.section-8) .casa-blog-live-item p {
+  color: rgba(245, 240, 232, 0.72) !important;
+  font-size: 0.78rem !important;
+  line-height: 1.55 !important;
+  margin: 0 0 1rem !important;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-item__link,
+body:has(.section-8) .casa-blog-live-item__link {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  margin-top: auto;
+  text-decoration: none !important;
+  text-transform: uppercase;
+}
+
+body:has(.section-properties-hero) .casa-blog-live-panel__source,
+body:has(.section-properties-hero) .casa-blog-live-empty,
+body:has(.section-8) .casa-blog-live-panel__source,
+body:has(.section-8) .casa-blog-live-empty {
+  margin: 1rem 0 0 !important;
+  position: relative;
+  z-index: 1;
+}
+
+@media screen and (max-width: 991px) {
+  body:has(.newsheader-blog) .div-block-93 {
+    display: block !important;
+  }
+
+  body:has(.newsheader-blog) .div-block-92 {
+    max-width: none !important;
+  }
+
+  body:has(.newsheader-blog) .uui-padding-contactform {
+    position: static;
+  }
+
+  body:has(.section-properties-hero) .collection-list-11.w-dyn-items,
+  body:has(.section-8) .div-block-97 .w-dyn-items,
+  body:has(.section-properties-hero) .casa-blog-live-grid,
+  body:has(.section-8) .casa-blog-live-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media screen and (max-width: 767px) {
+  body:has(.newsheader-blog) .newsheader-blog {
+    grid-template-columns: 1fr !important;
+    min-height: 0 !important;
+  }
+
+  body:has(.newsheader-blog) .newsheader-blog .div-block-69,
+  body:has(.newsheader-blog) .newsheader-blog .image-42 {
+    min-height: 20rem !important;
+  }
+
+  body:has(.newsheader-blog) .newsheader-blog .image-42 {
+    max-height: 20rem;
+    order: 1;
+  }
+
+  body:has(.newsheader-blog) .newsheader-blog .div-block-69 {
+    order: 2;
+    padding-top: 3rem !important;
+  }
+
+  body:has(.newsheader-blog) .article > div:nth-of-type(2),
+  body:has(.newsheader-blog) .article .casa-blog-layout {
+    grid-template-columns: 1fr !important;
+  }
+
+  body:has(.newsheader-blog) .casa-blog-live-grid {
+    grid-template-columns: 1fr;
+  }
+
+  body:has(.newsheader-blog) .casa-blog-live-panel__header {
+    align-items: start;
+    flex-direction: column;
+  }
+
+  body:has(.newsheader-blog) .casa-blog-live-panel__updated {
+    text-align: left;
+  }
+
+  body:has(.section-properties-hero) .collection-list-11.w-dyn-items,
+  body:has(.section-8) .div-block-97 .w-dyn-items,
+  body:has(.section-properties-hero) .casa-blog-live-grid,
+  body:has(.section-8) .casa-blog-live-grid {
+    grid-template-columns: 1fr;
+  }
+
+  body:has(.section-properties-hero) .casa-blog-live-panel__header,
+  body:has(.section-8) .casa-blog-live-panel__header {
+    align-items: start;
+    flex-direction: column;
+  }
+
+  body:has(.section-properties-hero) .casa-blog-live-panel__updated,
+  body:has(.section-8) .casa-blog-live-panel__updated {
+    text-align: left;
+  }
+}
+
+@media screen and (max-width: 479px) {
+  body:has(.newsheader-blog) .newsheader-blog .heading-10 {
+    font-size: clamp(2.4rem, 13vw, 4rem) !important;
+  }
+
+  body:has(.newsheader-blog) .div-block-93 {
+    padding-left: 1rem !important;
+    padding-right: 1rem !important;
+  }
+
+  body:has(.section-properties-hero) .div-block-103,
+  body:has(.section-properties-hero) .main-wrapper,
+  body:has(.section-8) .section-8 {
+    padding-left: 1rem !important;
+    padding-right: 1rem !important;
+  }
+
+  body:has(.section-8) .div-block-95 {
+    padding: 1rem !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body:has(.newsheader-blog) *,
+  body:has(.newsheader-blog) *::before,
+  body:has(.newsheader-blog) *::after,
+  body:has(.section-properties-hero) *,
+  body:has(.section-properties-hero) *::before,
+  body:has(.section-properties-hero) *::after,
+  body:has(.section-8) *,
+  body:has(.section-8) *::before,
+  body:has(.section-8) *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+/* BEGIN CASAMIGO 2026 EDITORIAL REFINEMENT */
+:root {
+  --ba-black: #080a09;
+  --ba-black-soft: #111513;
+  --ba-black-lift: #181d1a;
+  --ba-white: #f8f6ef;
+  --ba-clay: #ff6314;
+  --ba-gold: #d9aa62;
+  --ba-sage: #9db9a9;
+  --ba-sage-deep: #205941;
+}
+
+/* The live Pulse cards were useful as a prototype, but they duplicated the
+   document links already written into Weekly Market Briefs. Keep old cached
+   markup harmless until the browser cleanup script runs. */
+body:has(.newsheader-blog) .casa-blog-live-panel,
+body:has(.section-properties-hero) .casa-blog-live-panel,
+body:has(.section-8) .casa-blog-live-panel {
+  display: none !important;
+}
+
+/* Blog: a quiet paper canvas with a true CasaMigo black signal surface. */
+body:has(.newsheader-blog) .newsheader-blog,
+body:has(.newsheader-blog) .newsheader-blog .div-block-69,
+body:has(.newsheader-blog) .article > div:first-child,
+body:has(.newsheader-blog) .article .casa-blog-summary {
+  background: var(--ba-black) !important;
+}
+
+body:has(.newsheader-blog) .article > div:first-child,
+body:has(.newsheader-blog) .article .casa-blog-summary {
+  box-shadow: 0 1.5rem 3rem rgba(8, 10, 9, 0.18) !important;
+}
+
+body:has(.newsheader-blog) .article a {
+  color: var(--ba-clay) !important;
+  text-decoration-color: rgba(255, 99, 20, 0.48) !important;
+}
+
+body:has(.newsheader-blog) .article > div:first-child a,
+body:has(.newsheader-blog) .article .casa-blog-summary a {
+  color: var(--ba-white) !important;
+  text-decoration-color: rgba(255, 99, 20, 0.74) !important;
+}
+
+body:has(.newsheader-blog) .article #market-briefs + div,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs {
+  background: var(--ba-black) !important;
+  border: 0 !important;
+  border-radius: 1.35rem !important;
+  box-shadow: none !important;
+  color: var(--ba-white) !important;
+  padding: clamp(1.35rem, 3vw, 2.5rem) !important;
+}
+
+body:has(.newsheader-blog) .article #market-briefs + div li,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs li {
+  border-left-color: var(--ba-clay) !important;
+  color: rgba(248, 246, 239, 0.78) !important;
+}
+
+body:has(.newsheader-blog) .article #market-briefs + div a,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs a {
+  color: var(--ba-clay) !important;
+}
+
+/* Collections / Properties: remove the green cast and make the hero one
+   continuous black field. Direct-child selectors avoid the nested CMS lists
+   for typologies and bedrooms. */
+body:has(.section-properties-hero) .section-properties-hero,
+body:has(.section-properties-hero) .section-properties-hero .background-primary,
+body:has(.section-properties-hero) .section-properties-hero .div-block-53,
+body:has(.section-properties-hero) .div-block-103 {
+  background: var(--ba-black) !important;
+}
+
+body:has(.section-properties-hero) .section-properties-hero {
+  border-bottom: 1px solid rgba(255, 99, 20, 0.38);
+}
+
+body:has(.section-properties-hero) .main-wrapper {
+  background: var(--ba-paper) !important;
+}
+
+body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+  .collection-list-11.properties-card-grid-spacing,
+body:has(.section-properties-hero) .collection-list-11.w-dyn-items {
+  align-items: stretch;
+  display: grid !important;
+  gap: clamp(1rem, 2vw, 1.75rem) !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0 !important;
+  width: 100% !important;
+}
+
+body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+  .collection-list-11.properties-card-grid-spacing >
+  .cms_list-item.w-dyn-item,
+body:has(.section-properties-hero) .collection-list-11.w-dyn-items >
+  .cms_list-item.w-dyn-item {
+  float: none !important;
+  min-width: 0;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  width: auto !important;
+}
+
+body:has(.section-properties-hero) .property-card {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.25rem !important;
+  box-shadow: 0 1rem 2.5rem rgba(8, 10, 9, 0.08) !important;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+body:has(.section-properties-hero) .property-card:hover {
+  box-shadow: 0 1.5rem 3rem rgba(8, 10, 9, 0.15) !important;
+}
+
+body:has(.section-properties-hero) .property-card .property-image {
+  aspect-ratio: 4 / 3;
+  flex: 0 0 auto;
+  min-height: 0 !important;
+}
+
+body:has(.section-properties-hero) .property-card .property-card-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+  .collection-list-11.properties-card-grid-spacing >
+  .cms_list-item.w-dyn-item:has(.property-image img[src*="/placeholder."]),
+body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+  .collection-list-11.properties-card-grid-spacing >
+  .cms_list-item.w-dyn-item:has(.property-card .intel-related-title.w-dyn-bind-empty) {
+  display: none !important;
+}
+
+/* Weekly Brief: the archive is the destination, not a narrow afterthought. */
+body:has(.section-8) {
+  background: var(--ba-black) !important;
+  color: var(--ba-white) !important;
+}
+
+body:has(.section-8) .section-8 {
+  background: var(--ba-black) !important;
+  padding: 0 !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96,
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section {
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 {
+  background: var(--ba-black) !important;
+  border-bottom: 1px solid rgba(255, 99, 20, 0.38);
+  padding: clamp(3.5rem, 9vw, 8rem) max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem))
+    clamp(2.5rem, 5vw, 4.5rem) !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-95 {
+  background: var(--ba-black) !important;
+  color: var(--ba-white) !important;
+  padding: clamp(2.5rem, 6vw, 6rem) max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem))
+    clamp(3.5rem, 8vw, 8rem) !important;
+}
+
+body:has(.section-8) .rich-text-block-27,
+body:has(.section-8) .rich-text-block-27 p,
+body:has(.section-8) .rich-text-block-27 li {
+  color: rgba(248, 246, 239, 0.78) !important;
+}
+
+body:has(.section-8) .rich-text-block-27 h2,
+body:has(.section-8) .rich-text-block-27 h3,
+body:has(.section-8) .rich-text-block-27 h4,
+body:has(.section-8) .rich-text-block-27 h5 {
+  color: var(--ba-white) !important;
+}
+
+body:has(.section-8) .rich-text-block-27 a {
+  color: var(--ba-clay) !important;
+  text-decoration-color: rgba(255, 99, 20, 0.58) !important;
+}
+
+body:has(.section-8) .section-8 > section {
+  background: var(--ba-black) !important;
+  padding: 0 max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem))
+    clamp(4rem, 8vw, 8rem) !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv,
+body:has(.section-8) .section-8 > section > .div-block-97 {
+  margin-left: auto !important;
+  margin-right: auto !important;
+  max-width: 90rem !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv {
+  border-top: 1px solid rgba(248, 246, 239, 0.18);
+  padding-top: 1.25rem;
+}
+
+body:has(.section-8) .section-8 .home-section-title {
+  color: var(--ba-white) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.68rem !important;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+body:has(.section-8) .div-block-97 > .w-dyn-list,
+body:has(.section-8) .div-block-97 > .w-dyn-list > .w-dyn-items {
+  width: 100% !important;
+}
+
+body:has(.section-8) .div-block-97 > .w-dyn-list > .w-dyn-items.w-row {
+  display: grid !important;
+  gap: clamp(1rem, 2vw, 1.5rem) !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 1.5rem 0 0 !important;
+}
+
+body:has(.section-8) .collection-item-18.w-col,
+body:has(.section-8) .collection-item-18.w-dyn-item {
+  float: none !important;
+  min-width: 0;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  width: auto !important;
+}
+
+body:has(.section-8) .collection-item-18 .div-block-98,
+body:has(.section-8) .collection-item-18 .uui-blog02_item {
+  background: var(--ba-black-soft) !important;
+  border: 1px solid rgba(248, 246, 239, 0.14) !important;
+  border-radius: 1.1rem !important;
+  box-shadow: none !important;
+  color: var(--ba-white) !important;
+  display: flex !important;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  padding: clamp(1.1rem, 2vw, 1.5rem) !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-blog02_category-link,
+body:has(.section-8) .collection-item-18 .uui-blog02_title-link,
+body:has(.section-8) .collection-item-18 .uui-button-link {
+  display: flex !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-blog02_category-link {
+  color: var(--ba-clay) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.62rem !important;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+body:has(.section-8) .collection-item-18 .uui-blog02_title-link {
+  color: var(--ba-white) !important;
+  margin-top: 1.8rem;
+  text-decoration: none !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-heading-xsmall-2,
+body:has(.section-8) .collection-item-18 .uui-heading-xsmall {
+  color: inherit !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(1.35rem, 2vw, 1.8rem) !important;
+  letter-spacing: -0.04em;
+  line-height: 1.03 !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-text-size-medium {
+  color: rgba(248, 246, 239, 0.66) !important;
+  font-size: 0.86rem !important;
+  line-height: 1.55 !important;
+  margin-top: 1rem;
+}
+
+body:has(.section-8) .collection-item-18 .uui-button-link {
+  align-items: center;
+  color: var(--ba-clay) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.63rem !important;
+  letter-spacing: 0.08em;
+  margin-top: auto;
+  padding-top: 1.5rem;
+  text-decoration: none !important;
+  text-transform: uppercase;
+}
+
+body:has(.section-8) .collection-item-18 .uui-button-icon {
+  margin-left: auto;
+}
+
+body:has(.section-8) .collection-item-18:hover .uui-blog02_item {
+  border-color: rgba(255, 99, 20, 0.58) !important;
+  transform: translateY(-0.2rem);
+}
+
+@media screen and (max-width: 991px) {
+  body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+    .collection-list-11.properties-card-grid-spacing,
+  body:has(.section-properties-hero) .collection-list-11.w-dyn-items,
+  body:has(.section-8) .div-block-97 > .w-dyn-list > .w-dyn-items.w-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media screen and (max-width: 767px) {
+  body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+    .collection-list-11.properties-card-grid-spacing,
+  body:has(.section-properties-hero) .collection-list-11.w-dyn-items,
+  body:has(.section-8) .div-block-97 > .w-dyn-list > .w-dyn-items.w-row {
+    grid-template-columns: 1fr;
+  }
+
+  body:has(.section-8) .section-8 > .div-block-96,
+  body:has(.section-8) .section-8 > .div-block-95,
+  body:has(.section-8) .section-8 > section {
+    padding-left: 1rem !important;
+    padding-right: 1rem !important;
+  }
+}
+/* END CASAMIGO 2026 EDITORIAL REFINEMENT */
+
+/* BEGIN CASAMIGO VISUAL CORRECTION
+ * The editorial layer keeps the ink surface for the thesis/hero, but the
+ * reading canvas and archive must remain warm paper. This is intentionally a
+ * late, narrow override so it wins over the first-pass black treatment without
+ * disturbing the existing CMS structure. */
+body:has(.section-8) {
+  background: var(--ba-paper) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8,
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section {
+  background: var(--ba-paper) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 {
+  background:
+    radial-gradient(circle at 88% 12%, rgba(200, 155, 86, 0.26), transparent 22rem),
+    radial-gradient(circle at 8% 92%, rgba(121, 148, 135, 0.2), transparent 20rem),
+    linear-gradient(118deg, #211d1a 0%, #211d1a 60%, #342b24 100%) !important;
+  color: var(--ba-paper) !important;
+  min-height: clamp(20rem, 34vw, 31rem) !important;
+  overflow: hidden !important;
+  position: relative;
+}
+
+body:has(.section-8) .section-8 > .div-block-96::after {
+  background:
+    linear-gradient(115deg, transparent 0 58%, rgba(245, 240, 232, 0.08) 58.2%, transparent 58.5%),
+    repeating-linear-gradient(90deg, transparent 0 4rem, rgba(245, 240, 232, 0.035) 4.05rem, transparent 4.1rem);
+  content: "";
+  inset: 0;
+  pointer-events: none;
+  position: absolute;
+}
+
+body:has(.section-8) .section-8 > .div-block-95 {
+  display: block !important;
+  padding-top: clamp(3.5rem, 6vw, 6rem) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-94,
+body:has(.section-8) .section-8 .rich-text-block-27 {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 p,
+body:has(.section-8) .section-8 .rich-text-block-27 li {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 h2,
+body:has(.section-8) .section-8 .rich-text-block-27 h3,
+body:has(.section-8) .section-8 .rich-text-block-27 h4,
+body:has(.section-8) .section-8 .rich-text-block-27 h5,
+body:has(.section-8) .section-8 .rich-text-block-27 strong {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 a {
+  color: var(--ba-sage-deep) !important;
+  text-decoration-color: rgba(47, 81, 71, 0.42) !important;
+}
+
+body:has(.section-8) .section-8 > section {
+  padding-top: clamp(3.5rem, 7vw, 7rem) !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv {
+  border-top-color: var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .home-section-title {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .collection-item-18 .div-block-98,
+body:has(.section-8) .collection-item-18 .uui-blog02_item {
+  background: var(--ba-card) !important;
+  border-color: var(--ba-line) !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.08) !important;
+  color: var(--ba-ink) !important;
+  position: relative;
+  transition: transform 500ms var(--ba-ease), box-shadow 500ms var(--ba-ease), border-color 500ms var(--ba-ease) !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-blog02_category-link {
+  color: var(--ba-sage-deep) !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-blog02_title-link,
+body:has(.section-8) .collection-item-18 .uui-heading-xsmall-2,
+body:has(.section-8) .collection-item-18 .uui-heading-xsmall {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-text-size-medium {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.section-8) .collection-item-18 .uui-button-link {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.section-8) .collection-item-18:hover .div-block-98,
+body:has(.section-8) .collection-item-18:hover .uui-blog02_item {
+  border-color: rgba(189, 113, 89, 0.52) !important;
+  box-shadow: 0 1.75rem 3.5rem rgba(33, 29, 26, 0.14) !important;
+  transform: translateY(-0.35rem);
+}
+
+/* Keep every CMS item in the collection. The previous pass hid records based
+   on placeholder/empty-field heuristics, which caused real inventory gaps. */
+body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+  .collection-list-11.properties-card-grid-spacing >
+  .cms_list-item.w-dyn-item:has(.property-image img[src*="/placeholder."]),
+body:has(.section-properties-hero) #results-anchor .global-list-wrapper >
+  .collection-list-11.properties-card-grid-spacing >
+  .cms_list-item.w-dyn-item:has(.property-card .intel-related-title.w-dyn-bind-empty) {
+  display: block !important;
+}
+
+body:has(.section-properties-hero) .section-properties-hero {
+  background:
+    radial-gradient(circle at 90% 10%, rgba(200, 155, 86, 0.24), transparent 18rem),
+    linear-gradient(118deg, #211d1a 0%, #211d1a 62%, #342b24 100%) !important;
+}
+
+body:has(.section-properties-hero) #results-anchor {
+  color: var(--ba-ink) !important;
+}
+
+/* Article pages need the same restraint as Weekly Brief: keep the signal
+   surface dark and atmospheric, but let the reading surface breathe. */
+body:has(.newsheader-blog) .newsheader-blog,
+body:has(.newsheader-blog) .newsheader-blog .div-block-69 {
+  background:
+    radial-gradient(circle at 16% 8%, rgba(200, 155, 86, 0.24), transparent 20rem),
+    radial-gradient(circle at 84% 92%, rgba(121, 148, 135, 0.18), transparent 24rem),
+    linear-gradient(118deg, #211d1a 0%, #211d1a 56%, #3d3027 100%) !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-summary,
+body:has(.newsheader-blog) #market-briefs + div,
+body:has(.newsheader-blog) .casa-blog-market-briefs {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.1) !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-summary h4,
+body:has(.newsheader-blog) .casa-blog-summary p,
+body:has(.newsheader-blog) .casa-blog-summary span,
+body:has(.newsheader-blog) .casa-blog-summary a,
+body:has(.newsheader-blog) #market-briefs + div,
+body:has(.newsheader-blog) #market-briefs + div li,
+body:has(.newsheader-blog) #market-briefs + div p,
+body:has(.newsheader-blog) #market-briefs + div a,
+body:has(.newsheader-blog) .casa-blog-market-briefs,
+body:has(.newsheader-blog) .casa-blog-market-briefs li,
+body:has(.newsheader-blog) .casa-blog-market-briefs p,
+body:has(.newsheader-blog) .casa-blog-market-briefs a {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-summary h4 {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-summary a,
+body:has(.newsheader-blog) #market-briefs + div a,
+body:has(.newsheader-blog) .casa-blog-market-briefs a {
+  color: var(--ba-sage-deep) !important;
+  text-decoration-color: rgba(47, 81, 71, 0.42) !important;
+}
+
+body:has(.newsheader-blog) .casa-blog-summary > div {
+  border-top-color: var(--ba-line) !important;
+}
+
+/* The first-pass selectors intentionally include .article, so these final
+   rules match that specificity and also beat the legacy inline card theme. */
+body:has(.newsheader-blog) .article .casa-blog-summary,
+body:has(.newsheader-blog) .article #market-briefs + div,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.1) !important;
+}
+
+body:has(.newsheader-blog) .article .casa-blog-summary h4 {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.newsheader-blog) .article .casa-blog-summary p,
+body:has(.newsheader-blog) .article .casa-blog-summary span,
+body:has(.newsheader-blog) .article .casa-blog-summary a,
+body:has(.newsheader-blog) .article #market-briefs + div,
+body:has(.newsheader-blog) .article #market-briefs + div li,
+body:has(.newsheader-blog) .article #market-briefs + div p,
+body:has(.newsheader-blog) .article #market-briefs + div a,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs li,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs p,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs a {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.newsheader-blog) .article .casa-blog-summary a,
+body:has(.newsheader-blog) .article #market-briefs + div a,
+body:has(.newsheader-blog) .article .casa-blog-market-briefs a {
+  color: var(--ba-sage-deep) !important;
+  text-decoration-color: rgba(47, 81, 71, 0.42) !important;
+}
+
+body:has(.newsheader-blog) .article .casa-blog-summary > div {
+  border-top-color: var(--ba-line) !important;
+}
+
+/* The summary is CMS-authored with an inline #111 background. Match that
+   concrete node so the editorial correction can intentionally replace it. */
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] {
+  background: var(--ba-card) !important;
+  background-color: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.1) !important;
+}
+
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] h4 {
+  color: var(--ba-clay) !important;
+}
+
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] p,
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] span,
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] a {
+  color: var(--ba-ink-soft) !important;
+}
+
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] a {
+  color: var(--ba-sage-deep) !important;
+  text-decoration-color: rgba(47, 81, 71, 0.42) !important;
+}
+
+html body:has(.newsheader-blog) .article > div.casa-blog-summary[style] > div {
+  border-top-color: var(--ba-line) !important;
+}
+
+@media screen and (max-width: 767px) {
+  body:has(.section-8) .section-8 > .div-block-96 {
+    min-height: 22rem !important;
+  }
+}
+/* END CASAMIGO VISUAL CORRECTION */
+
+/* BEGIN CASAMIGO SURFACE PASS
+ * Weekly Brief is a landing surface, not a stack of legacy Webflow panels.
+ * Keep the article page's visual language, but make the hero one continuous
+ * signal field and let the reading/archive sections share one paper canvas. */
+
+body:has(.section-8) .section-8 > .div-block-96 {
+  background:
+    radial-gradient(circle at 16% 8%, rgba(200, 155, 86, 0.24), transparent 20rem),
+    radial-gradient(circle at 84% 92%, rgba(121, 148, 135, 0.18), transparent 24rem),
+    linear-gradient(118deg, #211d1a 0%, #211d1a 56%, #3d3027 100%) !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  min-height: clamp(24rem, 44vw, 42rem) !important;
+  padding: clamp(4rem, 8vw, 8rem)
+    max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem))
+    clamp(2.5rem, 6vw, 6rem) !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96::after {
+  display: none !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .section-7,
+body:has(.section-8) .section-8 > .div-block-96 .h1blog,
+body:has(.section-8) .section-8 > .div-block-96 .dateblog {
+  background: transparent !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .section-7 {
+  margin: 0 auto !important;
+  max-width: 90rem !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .h1blog {
+  color: var(--ba-paper) !important;
+  font-family: var(--ba-serif) !important;
+  font-size: clamp(2.5rem, 5.5vw, 6.5rem) !important;
+  font-weight: 450 !important;
+  letter-spacing: -0.065em !important;
+  line-height: 0.94 !important;
+  margin: 0 !important;
+  max-width: 10ch !important;
+  padding: 0 !important;
+  width: auto !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .dateblog {
+  color: rgba(245, 240, 232, 0.62) !important;
+  font-family: var(--ba-mono) !important;
+  font-size: 0.68rem !important;
+  letter-spacing: 0.1em !important;
+  margin: 2rem 0 0 !important;
+  padding: 0 !important;
+  width: auto !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section {
+  background: var(--ba-paper) !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  color: var(--ba-ink) !important;
+  margin: 0 auto !important;
+  max-width: 90rem !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-95 {
+  padding: clamp(3rem, 7vw, 7rem)
+    max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem)) !important;
+}
+
+body:has(.section-8) .section-8 > section {
+  padding: clamp(3rem, 7vw, 7rem)
+    max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem)) !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv {
+  background: transparent !important;
+  border-bottom: 0 !important;
+  border-top: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+  margin: 0 auto !important;
+  max-width: 90rem !important;
+  padding: 1.25rem 0 0 !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv * {
+  background: transparent !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97,
+body:has(.section-8) .section-8 .div-block-97 > *,
+body:has(.section-8) .section-8 .div-block-97 .w-dyn-list,
+body:has(.section-8) .section-8 .div-block-97 .w-dyn-items,
+body:has(.section-8) .section-8 .div-block-97 .w-row {
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .w-row {
+  align-items: stretch !important;
+  display: grid !important;
+  grid-auto-flow: row !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  margin: 1.5rem 0 0 !important;
+}
+
+/* Webflow's legacy collection grid leaves the first archive record in column
+   two. The published wrapper class is not stable across CMS pagination, so
+   reset every direct grid child rather than depending on collection-item-18. */
+body:has(.section-8) .section-8 .div-block-97 .w-row > * {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  display: block !important;
+  float: none !important;
+  grid-area: auto !important;
+  grid-column: auto !important;
+  grid-column-end: auto !important;
+  grid-column-start: auto !important;
+  grid-row: auto !important;
+  grid-row-end: auto !important;
+  grid-row-start: auto !important;
+  inset: auto !important;
+  left: auto !important;
+  margin: 0 !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  position: static !important;
+  right: auto !important;
+  transform: none !important;
+  width: auto !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .div-block-98 {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_item {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.25rem !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.08) !important;
+  color: var(--ba-ink) !important;
+  height: 100% !important;
+  min-width: 0 !important;
+  padding: clamp(1.1rem, 2vw, 1.5rem) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_category-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_title-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-button-link {
+  background: transparent !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_category-link {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_title-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-heading-xsmall-2,
+body:has(.section-8) .section-8 .div-block-97 .uui-heading-xsmall {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-button-link {
+  color: var(--ba-clay) !important;
+}
+
+/* Any link that remains on the black thesis surface uses the same high-contrast
+   treatment as the article hero; green is reserved for paper surfaces. */
+body:has(.section-8) .section-8 > .div-block-96 a {
+  color: var(--ba-paper) !important;
+  text-decoration-color: rgba(255, 99, 20, 0.74) !important;
+}
+
+/* Properties / Collections should open on the filters and inventory, not a
+   duplicated Pulse billboard. Hide only the presentation header; CMS results,
+   filters, and every collection record remain untouched. */
+body:has(.section-properties-hero) .section-properties-hero {
+  display: none !important;
+}
+
+body:has(.section-properties-hero) #results-anchor {
+  padding-top: clamp(1.5rem, 3vw, 3rem) !important;
+}
+
+@media screen and (min-width: 768px) {
+  body:has(.section-8) .section-8 .div-block-97 .w-row > *:nth-child(1) {
+    grid-area: 1 / 1 !important;
+  }
+
+  body:has(.section-8) .section-8 .div-block-97 .w-row > *:nth-child(2) {
+    grid-area: 1 / 2 !important;
+  }
+}
+
+@media screen and (max-width: 991px) {
+  body:has(.section-8) .section-8 .div-block-97 .w-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+
+@media screen and (max-width: 767px) {
+  body:has(.section-8) .section-8 > .div-block-96 {
+    min-height: 24rem !important;
+    padding: 3rem 1rem 2.5rem !important;
+  }
+
+  body:has(.section-8) .section-8 .div-block-97 .w-row {
+    grid-template-columns: 1fr !important;
+  }
+
+  body:has(.section-8) .section-8 .div-block-97 .w-row > * {
+    grid-area: auto !important;
+  }
+}
+/* END CASAMIGO SURFACE PASS */
+
+/* BEGIN CASAMIGO WEEKLY BRIEF CONTRAST + HERO IMAGE
+ * The Weekly Brief is a single, full-bleed intelligence surface. Keep the
+ * signal field dark from the hero through the archive, with white reading text
+ * and CasaMigo orange for actions and evidence links. The live script adds the
+ * accessible hero image as a real figure beside the headline. */
+body:has(.section-8) .section-8,
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section,
+body:has(.section-8) .section-8 > section > .titlediv,
+body:has(.section-8) .section-8 > section > .div-block-97 {
+  background: var(--ba-black) !important;
+  color: var(--ba-white) !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 {
+  padding: 0 !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section {
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 {
+  background:
+    radial-gradient(circle at 16% 8%, rgba(200, 155, 86, 0.24), transparent 20rem),
+    radial-gradient(circle at 84% 92%, rgba(121, 148, 135, 0.18), transparent 24rem),
+    linear-gradient(118deg, #211d1a 0%, #211d1a 56%, #3d3027 100%) !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  max-width: none !important;
+  min-height: clamp(28rem, 48vw, 46rem) !important;
+  padding: clamp(3rem, 7vw, 7rem)
+    max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem))
+    clamp(2.5rem, 5vw, 4.5rem) !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .section-7 {
+  align-items: center !important;
+  display: grid !important;
+  gap: clamp(2rem, 5vw, 6rem) !important;
+  grid-template-columns: minmax(0, 1.08fr) minmax(20rem, 0.92fr) !important;
+  margin: 0 auto !important;
+  max-width: 90rem !important;
+  min-height: clamp(22rem, 36vw, 34rem) !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .h1blog {
+  color: var(--ba-white) !important;
+  display: block !important;
+  grid-column: 1 !important;
+  grid-row: 1 !important;
+  max-width: 12ch !important;
+  width: auto !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .dateblog {
+  color: var(--ba-white) !important;
+  grid-column: 1 !important;
+  grid-row: 2 !important;
+  opacity: 0.9;
+}
+
+body:has(.section-8) .casa-weekly-brief-hero-image {
+  align-self: stretch;
+  border: 1px solid rgba(248, 246, 239, 0.22);
+  border-radius: 1.5rem;
+  box-shadow: 0 1.5rem 4rem rgba(0, 0, 0, 0.28);
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  margin: 0;
+  min-height: clamp(18rem, 32vw, 31rem);
+  overflow: hidden;
+  position: relative;
+}
+
+body:has(.section-8) .casa-weekly-brief-hero-image::after {
+  background: linear-gradient(135deg, rgba(8, 10, 9, 0.08), rgba(8, 10, 9, 0.42));
+  content: "";
+  inset: 0;
+  pointer-events: none;
+  position: absolute;
+}
+
+body:has(.section-8) .casa-weekly-brief-hero-image img {
+  display: block;
+  height: 100%;
+  object-fit: cover;
+  width: 100%;
+}
+
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section {
+  padding-left: max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem)) !important;
+  padding-right: max(1.25rem, calc((100vw - 90rem) / 2 + 1.25rem)) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27,
+body:has(.section-8) .section-8 .rich-text-block-27 p,
+body:has(.section-8) .section-8 .rich-text-block-27 li,
+body:has(.section-8) .section-8 .rich-text-block-27 strong,
+body:has(.section-8) .section-8 .rich-text-block-27 span,
+body:has(.section-8) .section-8 .section-8 > section,
+body:has(.section-8) .section-8 .section-8 > section * {
+  color: rgba(248, 246, 239, 0.86) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 h2,
+body:has(.section-8) .section-8 .rich-text-block-27 h3,
+body:has(.section-8) .section-8 .rich-text-block-27 h4,
+body:has(.section-8) .section-8 .rich-text-block-27 h5 {
+  color: var(--ba-white) !important;
+  border-color: rgba(248, 246, 239, 0.2) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 a {
+  color: var(--ba-clay) !important;
+  text-decoration-color: rgba(255, 99, 20, 0.72) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 a:hover,
+body:has(.section-8) .section-8 .rich-text-block-27 a:focus-visible {
+  color: var(--ba-white) !important;
+  text-decoration-color: var(--ba-white) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 div[style*="background-color: #fff6f0"],
+body:has(.section-8) .section-8 .rich-text-block-27 #market-briefs + div {
+  background: var(--ba-black-lift) !important;
+  border: 1px solid rgba(248, 246, 239, 0.16) !important;
+  color: var(--ba-white) !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv,
+body:has(.section-8) .section-8 .home-section-title {
+  border-top-color: rgba(248, 246, 239, 0.22) !important;
+  color: var(--ba-white) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_item,
+body:has(.section-8) .section-8 .div-block-97 .div-block-98 {
+  background: var(--ba-black-soft) !important;
+  border-color: rgba(248, 246, 239, 0.16) !important;
+  color: var(--ba-white) !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(0, 0, 0, 0.22) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_category-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-button-link {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_title-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-heading-xsmall-2,
+body:has(.section-8) .section-8 .div-block-97 .uui-heading-xsmall,
+body:has(.section-8) .section-8 .div-block-97 .uui-text-size-medium {
+  color: var(--ba-white) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_item:hover {
+  border-color: rgba(255, 99, 20, 0.68) !important;
+}
+
+@media screen and (max-width: 767px) {
+  body:has(.section-8) .section-8 > .div-block-96 .section-7 {
+    gap: 2rem !important;
+    grid-template-columns: 1fr !important;
+    min-height: 0 !important;
+  }
+
+  body:has(.section-8) .section-8 > .div-block-96 .h1blog {
+    grid-column: 1 !important;
+    grid-row: 1 !important;
+    max-width: none !important;
+  }
+
+  body:has(.section-8) .section-8 > .div-block-96 .dateblog {
+    grid-column: 1 !important;
+    grid-row: 2 !important;
+  }
+
+  body:has(.section-8) .casa-weekly-brief-hero-image {
+    grid-column: 1 !important;
+    grid-row: 3 !important;
+    min-height: 14rem;
+  }
+}
+/* END CASAMIGO WEEKLY BRIEF CONTRAST + HERO IMAGE */
+
+/* BEGIN CASAMIGO WEEKLY BRIEF RESTORATION
+ * Keep the existing Webflow surface and only correct the contrast/reading
+ * width.  This block intentionally comes last because older editorial passes
+ * above contain broad, now-retired dark-surface rules. */
+body:has(.section-8) {
+  background: var(--ba-paper) !important;
+  color: var(--ba-ink) !important;
+  font-family: var(--ba-sans) !important;
+}
+
+body:has(.section-8) .section-8 {
+  background: var(--ba-paper) !important;
+  color: var(--ba-ink) !important;
+  padding: clamp(2rem, 5vw, 5rem) max(1rem, 4vw) !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96,
+body:has(.section-8) .section-8 > .div-block-95,
+body:has(.section-8) .section-8 > section {
+  margin-left: auto !important;
+  margin-right: auto !important;
+  max-width: 100rem !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 {
+  background: var(--ba-ink) !important;
+  border: 0 !important;
+  border-radius: 1.75rem !important;
+  color: var(--ba-paper) !important;
+  min-height: 0 !important;
+  padding: clamp(2rem, 5vw, 4rem) !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96::after {
+  display: none !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .section-7 {
+  align-items: initial !important;
+  display: block !important;
+  gap: 0 !important;
+  grid-template-columns: none !important;
+  grid-template-rows: none !important;
+  margin: 0 !important;
+  max-width: none !important;
+  min-height: 0 !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-96 .h1blog,
+body:has(.section-8) .section-8 > .div-block-96 .dateblog {
+  grid-column: auto !important;
+  grid-row: auto !important;
+  max-width: none !important;
+  width: auto !important;
+}
+
+body:has(.section-8) .casa-weekly-brief-hero-image {
+  display: none !important;
+}
+
+body:has(.section-8) .section-8 > .div-block-95 {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-radius: 1.75rem !important;
+  box-shadow: 0 1rem 2.5rem rgba(33, 29, 26, 0.08) !important;
+  color: var(--ba-ink) !important;
+  display: block !important;
+  padding: clamp(2rem, 4vw, 4rem) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-94,
+body:has(.section-8) .section-8 .rich-text-block-27 {
+  background: transparent !important;
+  color: var(--ba-ink) !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 .casa-blog-layout {
+  align-items: flex-start !important;
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: clamp(2rem, 4vw, 4rem) !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+body:has(.section-8) .section-8 .casa-blog-main {
+  flex: 1 1 0% !important;
+  min-width: min(100%, 20rem) !important;
+}
+
+body:has(.section-8) .section-8 .casa-blog-rail {
+  background: var(--ba-card) !important;
+  color: var(--ba-ink) !important;
+  flex: 0 1 22rem !important;
+  max-width: 24rem !important;
+  min-width: 18rem !important;
+}
+
+body:has(.section-8) .section-8 .casa-blog-rail,
+body:has(.section-8) .section-8 .casa-blog-rail p,
+body:has(.section-8) .section-8 .casa-blog-rail span,
+body:has(.section-8) .section-8 .casa-blog-rail strong,
+body:has(.section-8) .section-8 .casa-blog-rail h4,
+body:has(.section-8) .section-8 .casa-blog-rail h5 {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 p,
+body:has(.section-8) .section-8 .rich-text-block-27 li {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 h2,
+body:has(.section-8) .section-8 .rich-text-block-27 h3,
+body:has(.section-8) .section-8 .rich-text-block-27 h4,
+body:has(.section-8) .section-8 .rich-text-block-27 h5,
+body:has(.section-8) .section-8 .rich-text-block-27 strong {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 a {
+  color: var(--ba-sage-deep) !important;
+  text-decoration-color: rgba(47, 81, 71, 0.42) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-summary {
+  background: var(--ba-ink) !important;
+  color: var(--ba-paper) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-summary p,
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-summary span {
+  color: rgba(245, 240, 232, 0.78) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-summary h4 {
+  color: var(--ba-gold) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-summary a {
+  color: var(--ba-paper) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 #market-briefs + div,
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-market-briefs {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+}
+
+/* Explicit light-surface exceptions: these blocks carry legacy inline dark
+ * backgrounds, so the broad article rules above cannot guarantee readable
+ * text on every Weekly Brief render. */
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-translation {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  border-left: 0.3rem solid var(--ba-clay) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27
+  div.casa-blog-translation[style*="background-color: #fff6f0"] {
+  background: var(--ba-card) !important;
+  background-color: var(--ba-card) !important;
+  border-color: var(--ba-line) !important;
+  border-left-color: var(--ba-clay) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-translation h4 {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27
+  div.casa-blog-translation[style*="background-color: #fff6f0"] h4 {
+  color: var(--ba-clay) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-translation p,
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-translation span,
+body:has(.section-8) .section-8 .rich-text-block-27 .casa-blog-translation strong {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.section-8) .section-8 .rich-text-block-27
+  div.casa-blog-translation[style*="background-color: #fff6f0"] p,
+body:has(.section-8) .section-8 .rich-text-block-27
+  div.casa-blog-translation[style*="background-color: #fff6f0"] span,
+body:has(.section-8) .section-8 .rich-text-block-27
+  div.casa-blog-translation[style*="background-color: #fff6f0"] strong {
+  color: var(--ba-ink-soft) !important;
+}
+
+body:has(.section-8) .section-8 .casa-blog-acquisition-card a,
+body:has(.section-8) .section-8 .casa-blog-rail .casa-blog-acquisition-card a {
+  background: var(--ba-ink) !important;
+  color: var(--ba-paper) !important;
+  text-decoration: none !important;
+}
+
+body:has(.section-8) .section-8 .casa-blog-acquisition-card a:hover,
+body:has(.section-8) .section-8 .casa-blog-acquisition-card a:focus-visible {
+  background: var(--ba-clay) !important;
+  color: var(--ba-paper) !important;
+}
+
+body:has(.section-8) .section-8 > section {
+  background: var(--ba-paper) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv {
+  background-color: var(--ba-paper) !important;
+  border-top: 1px solid var(--ba-line) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 > section > .titlediv .home-section-title {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 > section,
+body:has(.section-8) .section-8 > section .div-block-97,
+body:has(.section-8) .section-8 > section .div-block-97 > .w-dyn-list,
+body:has(.section-8) .section-8 > section .div-block-97 .w-dyn-items,
+body:has(.section-8) .section-8 > section .div-block-97 .w-row,
+body:has(.section-8) .section-8 > section .div-block-97 .collection-item-18 {
+  background: var(--ba-paper) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_item,
+body:has(.section-8) .section-8 .div-block-97 .div-block-98 {
+  background: var(--ba-card) !important;
+  border: 1px solid var(--ba-line) !important;
+  box-shadow: 0 1.25rem 2.5rem rgba(33, 29, 26, 0.08) !important;
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_title-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-heading-xsmall-2,
+body:has(.section-8) .section-8 .div-block-97 .uui-heading-xsmall,
+body:has(.section-8) .section-8 .div-block-97 .uui-text-size-medium {
+  color: var(--ba-ink) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_category-link,
+body:has(.section-8) .section-8 .div-block-97 .uui-blog02_title-link {
+  color: var(--ba-sage-deep) !important;
+}
+
+body:has(.section-8) .section-8 .div-block-97 .uui-button-link {
+  background: var(--ba-ink) !important;
+  color: var(--ba-paper) !important;
+}
+
+@media screen and (max-width: 767px) {
+  body:has(.section-8) .section-8 {
+    padding: 2rem 1rem !important;
+  }
+
+  body:has(.section-8) .section-8 > .div-block-96,
+  body:has(.section-8) .section-8 > .div-block-95,
+  body:has(.section-8) .section-8 > section {
+    padding-left: 1rem !important;
+    padding-right: 1rem !important;
+  }
+
+  body:has(.section-8) .section-8 .casa-blog-layout {
+    flex-direction: column !important;
+  }
+
+  body:has(.section-8) .section-8 .casa-blog-main,
+  body:has(.section-8) .section-8 .casa-blog-rail {
+    flex-basis: 100% !important;
+    max-width: none !important;
+    min-width: 0 !important;
+    width: 100% !important;
+  }
+}
+/* END CASAMIGO WEEKLY BRIEF RESTORATION */
+/* END BLOG ARTICLE READING LAYER */

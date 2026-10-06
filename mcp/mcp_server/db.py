@@ -1,0 +1,3490 @@
+# -*- coding: utf-8 -*-
+"""
+MCP Catalog — SQLite database layer.
+
+Tables:
+  developments  — one row per development (metadata from BaseTotal + seeds)
+  documents     — one row per downloaded/classified document
+  leads         — captured emails (always stored)
+  crawl_state   — per-development crawl progress (key/value)
+
+The catalog is the single source of truth for the MCP server. It is written
+only by the crawler / scanner / extractor scripts and read by the MCP server.
+"""
+import json
+import hashlib
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from . import config
+
+# sqlite3 is thread-safe per-connection; the MCP server may serve concurrent
+# requests, so each thread gets its own connection.
+_local = threading.local()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+LIFECYCLE_STATES = {"candidate", "active", "quarantined", "archived"}
+MAPPING_STATES = {
+    "unmapped", "proposed", "verifying", "verified", "suspicious_shared_parent",
+    "suspicious_identity", "suspicious_duplicate", "unreachable", "retired",
+}
+FOLDER_KINDS = {"development_root", "aggregate_parent", "content_folder", "archive_folder", "unknown"}
+SOURCE_HEALTH_STATES = {"never_scanned", "healthy", "transient_error", "unreachable", "empty", "partial"}
+DATA_STATES = {"absent", "current", "frozen"}
+SEED_POLICIES = {"bootstrap", "protected", "suppressed"}
+JOB_STATUSES = {"queued", "running", "succeeded", "failed", "review_required", "cancelled"}
+JOB_TYPES = {
+    "verify_mapping", "initial_ingest", "remap_and_reingest", "extract",
+    "validate_ready", "sync_webflow_status", "publish_webflow",
+    "publish_mcp", "publish_listing", "auto_update_listing",
+    "property_listing_pipeline", "archive_development",
+    "full_drive_audit",
+}
+SCANNER_STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}
+SCANNER_TRIGGERS = {"scheduled", "manual", "retry"}
+SOURCE_MEMBERSHIP_STATUSES = {
+    "observed", "new_upstream", "mapped", "changed", "absent", "ignored",
+}
+PUBLICATION_TARGETS = {"mcp", "webflow"}
+PUBLICATION_DRAFT_STATUSES = {"draft", "ready", "stale", "published"}
+
+
+@contextmanager
+def transaction():
+    """Run a group of catalog writes atomically on the current connection."""
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _require(value: str, allowed: set[str], label: str) -> str:
+    if value not in allowed:
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def get_conn() -> sqlite3.Connection:
+    """Return a thread-local connection to the catalog DB."""
+    conn = getattr(_local, "conn", None)
+    if conn is None:
+        config.ensure_dirs()
+        conn = sqlite3.connect(
+            str(config.CATALOG_DB),
+            check_same_thread=False,
+            timeout=config.DB_BUSY_TIMEOUT_MS / 1000.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL synchronous: durable against process crash while keeping
+        # cross-process write latency low. (FULL would fsync every txn; for a
+        # catalog that tolerates losing the last fraction of a second on a hard
+        # power loss this is fine and keeps the DB responsive under concurrency.)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        # Serialize writers: a writer that would otherwise get SQLITE_BUSY when
+        # another process (backfill/scanner) is mid-commit will instead WAIT up
+        # to DB_BUSY_TIMEOUT_MS before raising 'database is locked'.
+        conn.execute(f"PRAGMA busy_timeout={int(config.DB_BUSY_TIMEOUT_MS)}")
+        # Bound WAL growth so autocheckpoint moves committed frames into the
+        # main DB file regularly instead of letting the WAL balloon.
+        conn.execute(f"PRAGMA wal_autocheckpoint={int(config.DB_WAL_AUTOCHECKPOINT_PAGES)}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _local.conn = conn
+    return conn
+
+
+def wal_checkpoint(
+    mode: str = "PASSIVE",
+) -> tuple:
+    """Force a WAL checkpoint on the calling thread's connection.
+
+    Bounds WAL growth and (for TRUNCATE) ensures committed frames are written
+    to the main DB file. Returns the (busy, log_frames, checkpointed_frames)
+    triple from PRAGMA wal_checkpoint. Safe to call any time.
+    """
+    conn = get_conn()
+    return tuple(conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone())
+
+
+def close_conn() -> None:
+    """Close this thread's connection (if any) and drop it from thread-local.
+
+    Lets long-running daemons (scanner) release their persistent connection
+    between cycles. All committed transactions are durable in WAL mode, so
+    closing between cycles is safe and frees the WAL for other processes.
+    """
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _local.conn = None
+
+
+def init_db() -> None:
+    """Create tables if missing. Idempotent."""
+    conn = get_conn()
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS developments (
+            slug            TEXT PRIMARY KEY,
+            name            TEXT NOT NULL,
+            location        TEXT,
+            property_type   TEXT,
+            delivery        TEXT,
+            zone            TEXT,
+            marketer        TEXT,
+            drive_url       TEXT,
+            drive_folder_id TEXT,
+            summary         TEXT,
+            price_range     TEXT,
+            unit_configs    TEXT,
+            status          TEXT,
+            last_verified   TEXT,
+            source          TEXT DEFAULT 'basetotal',
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS documents (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            drive_file_id   TEXT NOT NULL,
+            drive_name      TEXT,
+            drive_path      TEXT,
+            doc_type        TEXT NOT NULL,
+            doc_type_override TEXT,
+            mime_type       TEXT,
+            size_bytes      INTEGER,
+            md5             TEXT,
+            modified_time   TEXT,
+            local_path      TEXT,
+            public_url      TEXT,
+            text_path       TEXT,
+            text_chars      INTEGER,
+            ocr_engine      TEXT,
+            extracted_at    TEXT,
+            created_at      TEXT NOT NULL,
+            UNIQUE(dev_slug, drive_file_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_documents_dev ON documents(dev_slug);
+        CREATE INDEX IF NOT EXISTS idx_documents_type ON documents(doc_type);
+
+        CREATE TABLE IF NOT EXISTS leads (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            email       TEXT NOT NULL,
+            dev_slug    TEXT,
+            dev_name    TEXT,
+            query_text  TEXT,
+            notified    INTEGER DEFAULT 0,
+            callback_requested INTEGER DEFAULT 0,
+            callback_phone TEXT,
+            callback_notes TEXT,
+            preferred_contact TEXT,
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_leads_email ON leads(email);
+
+        CREATE TABLE IF NOT EXISTS extracted (
+            dev_slug        TEXT NOT NULL,
+            drive_file_id   TEXT NOT NULL,
+            doc_type        TEXT NOT NULL,
+            data            TEXT NOT NULL,   -- JSON
+            model           TEXT,
+            created_at      TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, drive_file_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_extracted_dev ON extracted(dev_slug);
+
+        CREATE TABLE IF NOT EXISTS crawl_state (
+            dev_slug    TEXT PRIMARY KEY,
+            status      TEXT NOT NULL,          -- pending | scanning | done | failed
+            files_found INTEGER DEFAULT 0,
+            files_downloaded INTEGER DEFAULT 0,
+            error       TEXT,
+            started_at  TEXT,
+            finished_at TEXT,
+            updated_at  TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS review_queue (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_slug TEXT NOT NULL,
+            name        TEXT,
+            folder_path TEXT,
+            reason      TEXT,
+            status      TEXT DEFAULT 'pending',  -- pending | reviewed | resolved
+            created_at  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS development_drive_mappings (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug            TEXT NOT NULL REFERENCES developments(slug),
+            folder_id           TEXT NOT NULL,
+            folder_url          TEXT NOT NULL,
+            folder_name         TEXT,
+            mapping_state       TEXT NOT NULL,
+            folder_kind         TEXT,
+            source              TEXT NOT NULL,
+            confidence          REAL,
+            evidence_json       TEXT,
+            revision            INTEGER NOT NULL,
+            is_current          INTEGER NOT NULL DEFAULT 0,
+            verified_at         TEXT,
+            verified_by         TEXT,
+            retired_at          TEXT,
+            created_at          TEXT NOT NULL,
+            updated_at          TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mapping_current_dev
+            ON development_drive_mappings(dev_slug) WHERE is_current = 1;
+        CREATE INDEX IF NOT EXISTS idx_mapping_folder
+            ON development_drive_mappings(folder_id);
+
+        CREATE TABLE IF NOT EXISTS drive_scan_state (
+            dev_slug                  TEXT PRIMARY KEY REFERENCES developments(slug),
+            mapping_revision          INTEGER NOT NULL DEFAULT 0,
+            source_health             TEXT NOT NULL DEFAULT 'never_scanned',
+            consecutive_failures      INTEGER NOT NULL DEFAULT 0,
+            consecutive_empty_scans   INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at           TEXT,
+            last_success_at           TEXT,
+            last_complete_file_count  INTEGER,
+            last_error_code            TEXT,
+            last_error                 TEXT,
+             first_failure_at           TEXT,
+             frozen_at                 TEXT,
+             recovered_at              TEXT,
+             last_structure_hash       TEXT,
+             last_structure_plan       TEXT,
+             updated_at                TEXT NOT NULL
+         );
+
+        CREATE TABLE IF NOT EXISTS drive_scan_attempts (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug            TEXT NOT NULL REFERENCES developments(slug),
+            mapping_revision    INTEGER NOT NULL DEFAULT 0,
+            snapshot_status     TEXT NOT NULL,
+            file_count          INTEGER NOT NULL DEFAULT 0,
+            error_code          TEXT,
+            error               TEXT,
+            attempted_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scan_attempts_dev
+            ON drive_scan_attempts(dev_slug, attempted_at);
+
+        CREATE TABLE IF NOT EXISTS source_development_observations (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            source              TEXT NOT NULL,
+            source_key          TEXT NOT NULL,
+            observed_slug       TEXT NOT NULL,
+            observed_name       TEXT,
+            observed_folder_id  TEXT,
+            payload_json        TEXT NOT NULL,
+            payload_hash        TEXT NOT NULL,
+            observed_at         TEXT NOT NULL,
+            UNIQUE(source, source_key, payload_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_source_observations_key
+            ON source_development_observations(source, source_key, observed_at);
+
+        CREATE TABLE IF NOT EXISTS source_suppressions (
+            source              TEXT NOT NULL,
+            source_key          TEXT NOT NULL,
+            reason              TEXT,
+            created_at          TEXT NOT NULL,
+            created_by          TEXT,
+            PRIMARY KEY (source, source_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS catalog_review_cases (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            case_type       TEXT NOT NULL,
+            severity        TEXT NOT NULL,
+            dev_slug        TEXT,
+            mapping_id      INTEGER,
+            status          TEXT NOT NULL DEFAULT 'open',
+            summary         TEXT NOT NULL,
+            evidence_json   TEXT,
+            resolution_json TEXT,
+            dedupe_key      TEXT NOT NULL UNIQUE,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            resolved_at     TEXT,
+            resolved_by     TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_cases_status
+            ON catalog_review_cases(status, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_review_cases_dev
+            ON catalog_review_cases(dev_slug, status);
+
+        CREATE TABLE IF NOT EXISTS development_replacements (
+            archived_slug       TEXT NOT NULL REFERENCES developments(slug),
+            replacement_slug    TEXT NOT NULL REFERENCES developments(slug),
+            reason              TEXT,
+            created_at          TEXT NOT NULL,
+            PRIMARY KEY (archived_slug, replacement_slug)
+        );
+
+        CREATE TABLE IF NOT EXISTS webflow_development_links (
+            dev_slug             TEXT NOT NULL REFERENCES developments(slug),
+            collection_kind      TEXT NOT NULL,
+            collection_id        TEXT NOT NULL,
+            item_id              TEXT NOT NULL,
+            link_state            TEXT NOT NULL,
+            match_method          TEXT,
+            verified_at           TEXT,
+            verified_by           TEXT,
+            last_sync_at         TEXT,
+            last_sync_status     TEXT,
+            last_error            TEXT,
+            created_at           TEXT NOT NULL,
+            updated_at           TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, collection_kind),
+            UNIQUE(collection_id, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_webflow_links_item
+            ON webflow_development_links(collection_id, item_id);
+
+        CREATE TABLE IF NOT EXISTS webflow_property_match_decisions (
+            dev_slug             TEXT NOT NULL REFERENCES developments(slug),
+            collection_id        TEXT NOT NULL,
+            item_id              TEXT NOT NULL,
+            decision             TEXT NOT NULL,
+            reason               TEXT,
+            decided_at           TEXT NOT NULL,
+            decided_by           TEXT,
+            PRIMARY KEY (dev_slug, collection_id, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_webflow_match_decisions_dev
+            ON webflow_property_match_decisions(dev_slug, decision);
+
+        CREATE TABLE IF NOT EXISTS pipeline_jobs (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug       TEXT,
+            job_type       TEXT NOT NULL,
+            status         TEXT NOT NULL,
+            stage          TEXT,
+            progress_json  TEXT,
+            requested_by   TEXT,
+            attempts       INTEGER NOT NULL DEFAULT 0,
+            error          TEXT,
+            created_at     TEXT NOT NULL,
+            started_at     TEXT,
+            finished_at    TEXT,
+            updated_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_status
+            ON pipeline_jobs(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_dev
+            ON pipeline_jobs(dev_slug, created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_jobs_property_active
+            ON pipeline_jobs(dev_slug, job_type)
+            WHERE job_type = 'property_listing_pipeline'
+              AND status IN ('queued', 'running');
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_jobs_publish_listing_active
+            ON pipeline_jobs(dev_slug, job_type)
+            WHERE job_type = 'publish_listing'
+              AND status IN ('queued', 'running');
+
+        -- ── price/sqm: CURRENT state (latest extraction per price list) ──
+        -- Stored separately from `extracted` because that table's PK is
+        -- (dev_slug, drive_file_id) WITHOUT doc_type — so two extract types
+        -- for the same file can't coexist there. A dedicated table gives the
+        -- price/sqm pipeline its own home and enables clean history capture.
+        -- Unit types are fixed columns (closed set) so SQL aggregation for
+        -- charts (e.g. AVG 1-bed price/m2 in a zone over time) is trivial.
+        CREATE TABLE IF NOT EXISTS price_sqm (
+            dev_slug        TEXT NOT NULL,
+            drive_file_id   TEXT NOT NULL,
+            currency        TEXT,
+            studio          REAL,
+            price_1_bed     REAL,
+            price_2_bed     REAL,
+            price_3_bed     REAL,
+            price_4_bed     REAL,
+            penthouse       REAL,
+            villa           REAL,
+            size_m2_min     REAL,
+            size_m2_max     REAL,
+            notes           TEXT,
+            source_md5      TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, drive_file_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_psqm_updated ON price_sqm(updated_at);
+
+        -- ── price/sqm HISTORY: append-only snapshots for quant analysis ──
+        -- One row per captured state. Keyed to drive_file_id so we can see a
+        -- single price list's evolution, and stamped with zone/location and
+        -- captured_at so we can chart "avg 1-bed price/m2 in Playa del Carmen"
+        -- over time. Dedupe by value is handled in code (only changed values
+        -- get a new snapshot).
+        CREATE TABLE IF NOT EXISTS price_sqm_history (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT NOT NULL,
+            dev_name        TEXT,
+            drive_file_id   TEXT NOT NULL,
+            zone            TEXT,
+            location        TEXT,
+            currency        TEXT,
+            studio          REAL,
+            price_1_bed     REAL,
+            price_2_bed     REAL,
+            price_3_bed     REAL,
+            price_4_bed     REAL,
+            penthouse       REAL,
+            villa           REAL,
+            size_m2_min     REAL,
+            size_m2_max     REAL,
+            notes           TEXT,
+            source_md5      TEXT,
+            captured_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_dev ON price_sqm_history(dev_slug, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_zone ON price_sqm_history(zone, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_loc  ON price_sqm_history(location, captured_at);
+
+        -- ── operations dashboard state ────────────────────────────────────
+        -- Source memberships are keyed by the stable upstream identity rather
+        -- than a display name. They may exist before an MCP development is
+        -- intentionally created, so mapped_dev_slug is not a foreign key.
+        CREATE TABLE IF NOT EXISTS source_memberships (
+            source_kind       TEXT NOT NULL,
+            source_key        TEXT NOT NULL,
+            folder_id         TEXT,
+            observed_name     TEXT,
+            mapped_dev_slug   TEXT,
+            payload_hash      TEXT,
+            first_seen_at     TEXT NOT NULL,
+            last_seen_at      TEXT NOT NULL,
+            last_seen_run_id  INTEGER,
+            absent_since_at   TEXT,
+            status            TEXT NOT NULL,
+            PRIMARY KEY (source_kind, source_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_source_memberships_status
+            ON source_memberships(status, last_seen_at);
+        CREATE INDEX IF NOT EXISTS idx_source_memberships_dev
+            ON source_memberships(mapped_dev_slug, last_seen_at);
+
+        CREATE TABLE IF NOT EXISTS scanner_runs (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            trigger               TEXT NOT NULL,
+            status                TEXT NOT NULL,
+            stage                 TEXT,
+            requested_by          TEXT,
+            worker_id             TEXT,
+            started_at            TEXT,
+            heartbeat_at          TEXT,
+            finished_at           TEXT,
+            roots_total           INTEGER,
+            roots_completed       INTEGER,
+            developments_observed INTEGER,
+            new_developments      INTEGER,
+            files_observed        INTEGER,
+            files_added           INTEGER,
+            files_changed         INTEGER,
+            files_removed         INTEGER,
+            files_failed          INTEGER,
+            error_code            TEXT,
+            error                 TEXT,
+            created_at            TEXT NOT NULL,
+            updated_at            TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scanner_runs_status
+            ON scanner_runs(status, created_at);
+        DROP INDEX IF EXISTS idx_scanner_runs_active;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_scanner_runs_active
+            ON scanner_runs((1)) WHERE status IN ('queued', 'running');
+
+        CREATE TABLE IF NOT EXISTS scanner_run_targets (
+            run_id             INTEGER NOT NULL REFERENCES scanner_runs(id) ON DELETE CASCADE,
+            dev_slug           TEXT,
+            source_key         TEXT NOT NULL,
+            mapping_revision   INTEGER,
+            status             TEXT NOT NULL,
+            stage              TEXT,
+            files_observed     INTEGER,
+            files_added        INTEGER,
+            files_changed      INTEGER,
+            files_removed      INTEGER,
+            images_added       INTEGER,
+            price_lists_added  INTEGER,
+            price_lists_changed INTEGER,
+            error_code         TEXT,
+            error              TEXT,
+            started_at         TEXT,
+            heartbeat_at       TEXT,
+            finished_at        TEXT,
+            PRIMARY KEY (run_id, source_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scanner_targets_run
+            ON scanner_run_targets(run_id, status);
+
+        CREATE TABLE IF NOT EXISTS change_events (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT,
+            event_type      TEXT NOT NULL,
+            severity        TEXT NOT NULL,
+            source          TEXT NOT NULL,
+            run_id          INTEGER,
+            job_id          INTEGER,
+            summary         TEXT NOT NULL,
+            details_json    TEXT,
+            dedupe_key      TEXT,
+            occurred_at     TEXT NOT NULL,
+            acknowledged_at TEXT,
+            acknowledged_by TEXT,
+            resolved_at     TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_change_events_cursor
+            ON change_events(id);
+        CREATE INDEX IF NOT EXISTS idx_change_events_dev
+            ON change_events(dev_slug, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_change_events_open
+            ON change_events(resolved_at, acknowledged_at, occurred_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_change_events_dedupe
+            ON change_events(dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS pipeline_job_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id        INTEGER NOT NULL REFERENCES pipeline_jobs(id) ON DELETE CASCADE,
+            sequence      INTEGER NOT NULL,
+            stage         TEXT NOT NULL,
+            status        TEXT NOT NULL,
+            progress_json TEXT,
+            message       TEXT,
+            error         TEXT,
+            occurred_at   TEXT NOT NULL,
+            UNIQUE(job_id, sequence)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_job_events_job
+            ON pipeline_job_events(job_id, sequence);
+
+        CREATE TABLE IF NOT EXISTS publication_drafts (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug              TEXT NOT NULL REFERENCES developments(slug),
+            target                TEXT NOT NULL,
+            revision              INTEGER NOT NULL,
+            base_revision         INTEGER,
+            generated_payload_json TEXT NOT NULL,
+            overrides_json        TEXT NOT NULL,
+            effective_payload_json TEXT NOT NULL,
+            validation_json       TEXT NOT NULL,
+            content_hash          TEXT NOT NULL,
+            status                TEXT NOT NULL,
+            created_by            TEXT,
+            updated_by            TEXT,
+            created_at            TEXT NOT NULL,
+            updated_at            TEXT NOT NULL,
+            UNIQUE(dev_slug, target, revision)
+        );
+        CREATE INDEX IF NOT EXISTS idx_publication_drafts_current
+            ON publication_drafts(dev_slug, target, revision DESC);
+
+        CREATE TABLE IF NOT EXISTS publication_revisions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT NOT NULL REFERENCES developments(slug),
+            target          TEXT NOT NULL,
+            draft_id        INTEGER NOT NULL REFERENCES publication_drafts(id),
+            draft_revision  INTEGER NOT NULL,
+            content_hash    TEXT NOT NULL,
+            payload_json    TEXT NOT NULL,
+            status          TEXT NOT NULL,
+            remote_item_id  TEXT,
+            remote_revision TEXT,
+            requested_by    TEXT,
+            job_id          INTEGER,
+            published_at    TEXT,
+            error           TEXT,
+            created_at      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_publication_revisions_dev
+            ON publication_revisions(dev_slug, target, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS development_pipeline_state (
+            dev_slug                    TEXT PRIMARY KEY REFERENCES developments(slug),
+            city                        TEXT,
+            source_state                TEXT NOT NULL,
+            source_last_seen_at         TEXT,
+            source_last_success_at      TEXT,
+            source_changes_count        INTEGER NOT NULL DEFAULT 0,
+            usable_images_count         INTEGER NOT NULL DEFAULT 0,
+            selected_images_count       INTEGER NOT NULL DEFAULT 0,
+            discovered_images_count     INTEGER NOT NULL DEFAULT 0,
+            mcp_blocker_count           INTEGER NOT NULL DEFAULT 0,
+            mcp_warning_count           INTEGER NOT NULL DEFAULT 0,
+            mcp_state                   TEXT NOT NULL,
+            mcp_draft_revision          INTEGER,
+            mcp_published_revision      INTEGER,
+            webflow_blocker_count       INTEGER NOT NULL DEFAULT 0,
+            webflow_state               TEXT NOT NULL,
+            webflow_draft_revision     INTEGER,
+            webflow_published_revision INTEGER,
+            active_job_id               INTEGER,
+            publication_action          TEXT,
+            publication_issue_count     INTEGER NOT NULL DEFAULT -1,
+            last_significant_change_at  TEXT,
+            updated_at                  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_state_city
+            ON development_pipeline_state(city, dev_slug);
+        CREATE INDEX IF NOT EXISTS idx_pipeline_state_mcp
+            ON development_pipeline_state(mcp_state, dev_slug);
+        CREATE INDEX IF NOT EXISTS idx_pipeline_state_webflow
+            ON development_pipeline_state(webflow_state, dev_slug);
+        """
+    )
+    conn.commit()
+
+    # ── Migrations for existing DBs ──────────────────────────────────────
+    scan_state_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(drive_scan_state)").fetchall()}
+    if "last_structure_hash" not in scan_state_cols:
+        conn.execute(
+            "ALTER TABLE drive_scan_state ADD COLUMN last_structure_hash TEXT"
+        )
+    if "last_structure_plan" not in scan_state_cols:
+        conn.execute(
+            "ALTER TABLE drive_scan_state ADD COLUMN last_structure_plan TEXT"
+        )
+
+    # Add callback columns to leads if missing (older DBs lack them).
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    if "callback_requested" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN callback_requested INTEGER DEFAULT 0")
+    if "callback_phone" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN callback_phone TEXT")
+    if "callback_notes" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN callback_notes TEXT")
+    if "preferred_contact" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN preferred_contact TEXT")
+    # Phase 3: callback_wants — JSON-encoded list of structured intent options
+    # (see leads.WANTS_OPTIONS) so the broker's follow-up is actionable.
+    if "callback_wants" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN callback_wants TEXT")
+
+    # Phase 2: delivery_date / delivery_status on developments (recomputed
+    # each scan from the raw `delivery` string via normalize.parse_delivery).
+    dcols = {r[1] for r in conn.execute("PRAGMA table_info(developments)").fetchall()}
+    if "drive_url" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN drive_url TEXT")
+    if "drive_folder_id" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN drive_folder_id TEXT")
+    if "updated_at" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN updated_at TEXT")
+    if "source" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN source TEXT DEFAULT 'basetotal'")
+    if "delivery_date" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN delivery_date TEXT")
+    if "delivery_status" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN delivery_status TEXT")
+    # Google Maps backfill (human-in-the-loop). Coords are stored once here
+    # and reused by the lean Webflow sync; never auto-geocoded.
+    if "gmaps_lat" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN gmaps_lat REAL")
+    if "gmaps_lng" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN gmaps_lng REAL")
+    if "gmaps_formatted_address" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN gmaps_formatted_address TEXT")
+    if "gmaps_updated_at" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN gmaps_updated_at TEXT")
+
+    # Catalog administration state. Existing rows are deliberately kept public
+    # and protected during migration; the audit phase reports suspicious legacy
+    # mappings instead of guessing at their identity.
+    dcols = {r[1] for r in conn.execute("PRAGMA table_info(developments)").fetchall()}
+    if "lifecycle_state" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'active'")
+    if "archive_reason" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN archive_reason TEXT")
+    if "archived_at" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN archived_at TEXT")
+    if "seed_policy" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN seed_policy TEXT NOT NULL DEFAULT 'protected'")
+    if "data_state" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN data_state TEXT NOT NULL DEFAULT 'absent'")
+    if "canonical_source" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN canonical_source TEXT")
+
+    # Conservatively mark already-crawled records as current. Rows without a
+    # completed crawl remain absent and must not be presented as fresh data.
+    conn.execute(
+        "UPDATE developments SET canonical_source = COALESCE(canonical_source, source), "
+        "lifecycle_state = COALESCE(lifecycle_state, 'active'), "
+        "seed_policy = COALESCE(seed_policy, 'protected'), "
+        "updated_at = COALESCE(updated_at, created_at)"
+    )
+    conn.execute(
+        """UPDATE developments SET data_state = 'current'
+           WHERE COALESCE(data_state, 'absent') = 'absent'
+             AND EXISTS (SELECT 1 FROM documents x WHERE x.dev_slug = developments.slug)
+             AND EXISTS (SELECT 1 FROM crawl_state c
+                         WHERE c.dev_slug = developments.slug AND c.status = 'done')"""
+    )
+
+    # Transition legacy folder columns into revisioned mapping history. The
+    # partial unique index permits one current mapping per development while
+    # leaving duplicate folder IDs reportable until cluster cleanup is reviewed.
+    conn.execute(
+        """INSERT INTO development_drive_mappings
+           (dev_slug, folder_id, folder_url, folder_name, mapping_state,
+            folder_kind, source, confidence, evidence_json, revision,
+            is_current, created_at, updated_at)
+           SELECT d.slug, d.drive_folder_id,
+                  COALESCE(d.drive_url,
+                           'https://drive.google.com/drive/folders/' || d.drive_folder_id),
+                  NULL, 'proposed', 'unknown', 'legacy', NULL, NULL, 1,
+                  1, d.created_at, d.updated_at
+             FROM developments d
+            WHERE d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
+              AND NOT EXISTS (
+                    SELECT 1 FROM development_drive_mappings m
+                     WHERE m.dev_slug = d.slug AND m.is_current = 1
+              )"""
+    )
+    conn.commit()
+
+    # Phase 2: fresh_tag on documents (construction / showroom for images).
+    doccols = {r[1] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
+    if "modified_time" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN modified_time TEXT")
+    if "drive_name" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN drive_name TEXT")
+    if "fresh_tag" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN fresh_tag TEXT")
+    # Image captioning: caption + category for gallery images (vision model).
+    if "caption" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN caption TEXT")
+    if "caption_category" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN caption_category TEXT")
+    # Real-estate flag: whether a vision-classified image is actually a
+    # property photo (vs. a person, logo, event, document). Non-real-estate
+    # images are excluded from the gallery and trigger a fallback to find
+    # better ones.
+    if "is_real_estate" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN is_real_estate INTEGER DEFAULT 1")
+    # Relevance flag from the document-relevance audit: whether a document
+    # actually belongs to this development. Values: None (not audited yet),
+    # "keep" (belongs), "mismatch" (corporate/portfolio/other-project doc that
+    # doesn't belong), "review" (uncertain, needs a human).
+    if "relevance" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN relevance TEXT")
+    # Operator-selected document categories must survive future scanner runs.
+    if "doc_type_override" not in doccols:
+        conn.execute("ALTER TABLE documents ADD COLUMN doc_type_override TEXT")
+
+    # Phase 3: general column on price_sqm / price_sqm_history for unit
+    # types without bedroom labels (e.g. unit codes like A-12, B-11).
+    pscols = {r[1] for r in conn.execute("PRAGMA table_info(price_sqm)").fetchall()}
+    if "general" not in pscols:
+        conn.execute("ALTER TABLE price_sqm ADD COLUMN general REAL")
+    pshcols = {r[1] for r in conn.execute("PRAGMA table_info(price_sqm_history)").fetchall()}
+    if "general" not in pshcols:
+        conn.execute("ALTER TABLE price_sqm_history ADD COLUMN general REAL")
+    if "size_m2_min" not in pscols:
+        conn.execute("ALTER TABLE price_sqm ADD COLUMN size_m2_min REAL")
+    if "size_m2_max" not in pscols:
+        conn.execute("ALTER TABLE price_sqm ADD COLUMN size_m2_max REAL")
+    if "size_m2_min" not in pshcols:
+        conn.execute("ALTER TABLE price_sqm_history ADD COLUMN size_m2_min REAL")
+    if "size_m2_max" not in pshcols:
+        conn.execute("ALTER TABLE price_sqm_history ADD COLUMN size_m2_max REAL")
+
+    # Operations dashboard job leases are additive so old workers can still
+    # read the current projection while the new UI starts recording events.
+    jobcols = {r[1] for r in conn.execute("PRAGMA table_info(pipeline_jobs)").fetchall()}
+    for column, sql_type in (
+        ("worker_id", "TEXT"),
+        ("heartbeat_at", "TEXT"),
+        ("lease_expires_at", "TEXT"),
+        ("idempotency_key", "TEXT"),
+    ):
+        if column not in jobcols:
+            conn.execute(f"ALTER TABLE pipeline_jobs ADD COLUMN {column} {sql_type}")
+    statecols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(development_pipeline_state)").fetchall()}
+    if "publication_action" not in statecols:
+        conn.execute(
+            "ALTER TABLE development_pipeline_state ADD COLUMN publication_action TEXT"
+        )
+    if "publication_issue_count" not in statecols:
+        # -1 marks existing rows that must be rebuilt before they can be
+        # trusted by the quick-win ordering. Zero means unblocked.
+        conn.execute(
+            "ALTER TABLE development_pipeline_state "
+            "ADD COLUMN publication_issue_count INTEGER NOT NULL DEFAULT -1"
+        )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_jobs_publish_listing_active "
+        "ON pipeline_jobs(dev_slug, job_type) "
+        "WHERE job_type = 'publish_listing' AND status IN ('queued', 'running')"
+    )
+    conn.commit()
+
+
+# ── Developments ───────────────────────────────────────────────────────────
+
+def upsert_development(dev: dict) -> None:
+    """Deprecated compatibility entry point that cannot overwrite canonicals.
+
+    Source reconciliation must use :mod:`source_service`; this legacy helper
+    now inserts a protected candidate and ignores existing canonical rows.
+    """
+    if get_development(dev["slug"]):
+        return
+    insert_development(
+        dev, lifecycle_state="candidate", seed_policy="protected",
+        canonical_source=dev.get("source", "legacy"),
+    )
+
+
+def get_development(slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM developments WHERE slug = ?", (slug,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_development_by_name(name: str, *, include_inactive: bool = True) -> dict | None:
+    """Match by exact name, case-insensitive, then by slug.
+
+    Administrative callers keep the legacy inclusive behavior explicitly;
+    public callers should pass ``include_inactive=False`` or use the active
+    helper below.
+    """
+    conn = get_conn()
+    lifecycle_clause = "" if include_inactive else " AND lifecycle_state = 'active'"
+    row = conn.execute(
+        f"SELECT * FROM developments WHERE lower(name) = lower(?)"
+        f"{lifecycle_clause}", (name,)
+    ).fetchone()
+    if row:
+        return dict(row)
+    row = conn.execute(
+        f"SELECT * FROM developments WHERE slug = ?{lifecycle_clause}",
+        (slugify(name),),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_active_development(slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM developments WHERE slug = ? AND lifecycle_state = 'active'",
+        (slug,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_public_development(slug: str) -> dict | None:
+    """Resolve only a development eligible for public MCP/landing output."""
+    return get_active_development(slug)
+
+
+def get_active_development_by_name(name: str) -> dict | None:
+    return get_development_by_name(name, include_inactive=False)
+
+
+def insert_development(dev: dict, *, lifecycle_state: str = "candidate",
+                       seed_policy: str = "protected",
+                       canonical_source: str | None = None) -> bool:
+    """Insert a development without mutating an existing canonical row."""
+    conn = get_conn()
+    now = _now()
+    cur = conn.execute(
+        """INSERT OR IGNORE INTO developments
+           (slug, name, location, property_type, delivery, zone, marketer,
+            drive_url, drive_folder_id, summary, price_range, unit_configs,
+            status, last_verified, source, lifecycle_state, seed_policy,
+            canonical_source, data_state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            dev["slug"], dev["name"], dev.get("location"), dev.get("property_type"),
+            dev.get("delivery"), dev.get("zone"), dev.get("marketer"),
+            dev.get("drive_url"), dev.get("drive_folder_id"), dev.get("summary"),
+            dev.get("price_range"), dev.get("unit_configs"), dev.get("status"),
+            dev.get("last_verified"), dev.get("source", canonical_source or "manual"),
+            lifecycle_state, seed_policy, canonical_source or dev.get("source"),
+            dev.get("data_state", "absent"), now, now,
+        ),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+_CANONICAL_DEVELOPMENT_FIELDS = {
+    "name", "location", "property_type", "delivery", "zone", "marketer",
+    "summary", "price_range", "unit_configs", "status", "last_verified",
+    "delivery_date", "delivery_status", "gmaps_lat", "gmaps_lng",
+    "gmaps_formatted_address", "gmaps_updated_at", "canonical_source",
+    "data_state", "archive_reason", "archived_at", "lifecycle_state",
+    "seed_policy",
+}
+
+
+def update_development_fields(slug: str, fields: dict,
+                              *, allow_empty: bool = True) -> bool:
+    """Update explicitly approved canonical fields.
+
+    Source reconciliation should use ``allow_empty=False``. Management and
+    reviewed edits may intentionally write nulls through this narrow helper.
+    """
+    updates = {k: v for k, v in fields.items() if k in _CANONICAL_DEVELOPMENT_FIELDS}
+    if not allow_empty:
+        updates = {k: v for k, v in updates.items() if v not in (None, "", [], {})}
+    if not updates:
+        return False
+    updates["updated_at"] = _now()
+    sets = ", ".join(f"{key} = ?" for key in updates)
+    values = [updates[key] for key in updates]
+    values.append(slug)
+    cur = get_conn().execute(
+        f"UPDATE developments SET {sets} WHERE slug = ?", values
+    )
+    get_conn().commit()
+    return cur.rowcount > 0
+
+
+def archive_development_record(slug: str, reason: str,
+                               *, archived_by: str | None = None) -> bool:
+    """Archive a development while retaining all catalog evidence."""
+    if not reason:
+        raise ValueError("archive reason is required")
+    now = _now()
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE developments SET lifecycle_state='archived',
+                      archive_reason=?, archived_at=?, seed_policy='suppressed',
+                      updated_at=?
+               WHERE slug=? AND lifecycle_state != 'archived'""",
+            (reason, now, now, slug),
+        )
+        if cur.rowcount:
+            conn.execute(
+                """UPDATE development_drive_mappings
+                      SET mapping_state='retired', is_current=0,
+                          retired_at=?, updated_at=?
+                    WHERE dev_slug=? AND is_current=1""",
+                (now, now, slug),
+            )
+    return cur.rowcount > 0
+
+
+def restore_development_record(slug: str) -> bool:
+    """Restore an archived record only for an explicit administrative action."""
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT lifecycle_state FROM developments WHERE slug = ?", (slug,)
+        ).fetchone()
+        if not row or row["lifecycle_state"] != "archived":
+            return False
+        cur = conn.execute(
+            """UPDATE developments SET lifecycle_state='candidate',
+                      archive_reason=NULL, archived_at=NULL,
+                      seed_policy='protected', updated_at=? WHERE slug=?""",
+            (_now(), slug),
+        )
+    return cur.rowcount > 0
+
+
+def delete_development(slug: str) -> bool:
+    """Hard deletion is intentionally disabled; archive records instead."""
+    raise RuntimeError(
+        f"Hard deletion is disabled for '{slug}'. Use development_service.archive_development()."
+    )
+
+
+def set_development_gmaps(slug: str, lat: float, lng: float,
+                          formatted_address: str | None = None) -> None:
+    """Store human-backfilled Google Maps coordinates for a development.
+
+    Never called automatically — only via `scripts/backfill_gmaps.py` (or an
+    admin action). Coords live in the MCP catalog and are reused by the lean
+    Webflow sync.
+    """
+    conn = get_conn()
+    conn.execute(
+        """UPDATE developments SET
+             gmaps_lat = ?, gmaps_lng = ?, gmaps_formatted_address = ?,
+             gmaps_updated_at = ?, updated_at = ?
+           WHERE slug = ?""",
+        (lat, lng, formatted_address, _now(), _now(), slug),
+    )
+    conn.commit()
+
+
+def clear_development_gmaps(slug: str) -> None:
+    """Remove the backfilled Google Maps data for a development."""
+    conn = get_conn()
+    conn.execute(
+        """UPDATE developments SET
+             gmaps_lat = NULL, gmaps_lng = NULL, gmaps_formatted_address = NULL,
+             gmaps_updated_at = NULL, updated_at = ?
+           WHERE slug = ?""",
+        (_now(), slug),
+    )
+    conn.commit()
+
+
+def list_developments(limit: int = 100, offset: int = 0, *,
+                      include_inactive: bool = True) -> list[dict]:
+    where = "" if include_inactive else " WHERE lifecycle_state = 'active'"
+    rows = get_conn().execute(
+        f"SELECT * FROM developments{where} ORDER BY name LIMIT ? OFFSET ?",
+        (limit, offset),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_active_developments(limit: int = 100, offset: int = 0) -> list[dict]:
+    return list_developments(limit, offset, include_inactive=False)
+
+
+# ── Drive mappings ────────────────────────────────────────────────────────
+
+def get_current_drive_mapping(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM development_drive_mappings
+           WHERE dev_slug=? AND is_current=1 ORDER BY revision DESC LIMIT 1""",
+        (dev_slug,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_drive_mapping(mapping_id: int) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM development_drive_mappings WHERE id = ?", (mapping_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_drive_mappings(dev_slug: str | None = None, *, current_only: bool = False,
+                        limit: int = 1000) -> list[dict]:
+    clauses = []
+    values: list[object] = []
+    if dev_slug is not None:
+        clauses.append("dev_slug = ?")
+        values.append(dev_slug)
+    if current_only:
+        clauses.append("is_current = 1")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = get_conn().execute(
+        f"SELECT * FROM development_drive_mappings{where} ORDER BY dev_slug, revision DESC LIMIT ?",
+        (*values, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def find_current_mapping_by_folder(folder_id: str, *, exclude_slug: str | None = None) -> list[dict]:
+    clauses = ["folder_id = ?", "is_current = 1", "mapping_state = 'verified'"]
+    values: list[object] = [folder_id]
+    if exclude_slug is not None:
+        clauses.append("dev_slug != ?")
+        values.append(exclude_slug)
+    rows = get_conn().execute(
+        f"SELECT * FROM development_drive_mappings WHERE {' AND '.join(clauses)}",
+        values,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_drive_mapping(dev_slug: str, folder_id: str, folder_url: str,
+                      *, folder_name: str | None = None,
+                      mapping_state: str = "proposed",
+                      folder_kind: str = "unknown", source: str = "admin",
+                      confidence: float | None = None,
+                      evidence: dict | list | None = None,
+                      is_current: bool = False,
+                      verified_by: str | None = None) -> dict:
+    _require(mapping_state, MAPPING_STATES, "mapping state")
+    _require(folder_kind, FOLDER_KINDS, "folder kind")
+    if not folder_id or not folder_url:
+        raise ValueError("folder_id and folder_url are required")
+    now = _now()
+    evidence_json = json.dumps(evidence, sort_keys=True) if evidence is not None else None
+    with transaction() as conn:
+        dev = conn.execute(
+            "SELECT slug FROM developments WHERE slug = ?", (dev_slug,)
+        ).fetchone()
+        if not dev:
+            raise ValueError(f"unknown development: {dev_slug}")
+        if is_current:
+            conn.execute(
+                "UPDATE development_drive_mappings SET is_current=0, updated_at=? WHERE dev_slug=?",
+                (now, dev_slug),
+            )
+        next_revision = conn.execute(
+            "SELECT COALESCE(MAX(revision), 0) + 1 FROM development_drive_mappings WHERE dev_slug=?",
+            (dev_slug,),
+        ).fetchone()[0]
+        cur = conn.execute(
+            """INSERT INTO development_drive_mappings
+               (dev_slug, folder_id, folder_url, folder_name, mapping_state,
+                folder_kind, source, confidence, evidence_json, revision,
+                is_current, verified_at, verified_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, folder_id, folder_url, folder_name, mapping_state,
+             folder_kind, source, confidence, evidence_json, next_revision,
+             1 if is_current else 0,
+             now if mapping_state == "verified" else None, verified_by,
+             now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM development_drive_mappings WHERE id = ?", (cur.lastrowid,)
+        ).fetchone()
+    return dict(row)
+
+
+def update_drive_mapping(mapping_id: int, *, mapping_state: str | None = None,
+                         folder_kind: str | None = None,
+                         folder_name: str | None = None,
+                         confidence: float | None = None,
+                         evidence: dict | list | None = None,
+                         verified_by: str | None = None) -> bool:
+    if mapping_state is not None:
+        _require(mapping_state, MAPPING_STATES, "mapping state")
+    if folder_kind is not None:
+        _require(folder_kind, FOLDER_KINDS, "folder kind")
+    updates: dict[str, object] = {"updated_at": _now()}
+    if mapping_state is not None:
+        updates["mapping_state"] = mapping_state
+    if folder_kind is not None:
+        updates["folder_kind"] = folder_kind
+    if folder_name is not None:
+        updates["folder_name"] = folder_name
+    if confidence is not None:
+        updates["confidence"] = confidence
+    if evidence is not None:
+        updates["evidence_json"] = json.dumps(evidence, sort_keys=True)
+    if verified_by is not None:
+        updates["verified_by"] = verified_by
+        updates["verified_at"] = _now()
+    if len(updates) == 1:
+        return False
+    values = [updates[key] for key in updates]
+    values.append(mapping_id)
+    with transaction() as conn:
+        cur = conn.execute(
+            f"UPDATE development_drive_mappings SET {', '.join(f'{key}=?' for key in updates)} WHERE id=?",
+            values,
+        )
+    return cur.rowcount > 0
+
+
+def promote_drive_mapping(mapping_id: int, *, verified_by: str,
+                          folder_kind: str = "development_root") -> dict:
+    _require(folder_kind, FOLDER_KINDS, "folder kind")
+    if folder_kind != "development_root":
+        raise ValueError("only development_root mappings can be promoted")
+    now = _now()
+    with transaction() as conn:
+        mapping = conn.execute(
+            "SELECT * FROM development_drive_mappings WHERE id = ?", (mapping_id,)
+        ).fetchone()
+        if not mapping:
+            raise ValueError(f"unknown mapping: {mapping_id}")
+        if mapping["mapping_state"] == "retired":
+            raise ValueError("retired mappings cannot be promoted")
+        duplicate = conn.execute(
+            """SELECT dev_slug FROM development_drive_mappings
+                 WHERE folder_id=? AND is_current=1 AND mapping_state='verified'
+                   AND dev_slug != ? LIMIT 1""",
+            (mapping["folder_id"], mapping["dev_slug"]),
+        ).fetchone()
+        if duplicate:
+            raise ValueError(
+                f"folder is already verified for development {duplicate['dev_slug']}"
+            )
+        conn.execute(
+            """UPDATE development_drive_mappings
+                  SET is_current=0, mapping_state='retired', retired_at=?, updated_at=?
+                WHERE dev_slug=? AND is_current=1 AND id != ?""",
+            (now, now, mapping["dev_slug"], mapping_id),
+        )
+        conn.execute(
+            """UPDATE development_drive_mappings
+                  SET is_current=1, mapping_state='verified', folder_kind=?,
+                      verified_at=?, verified_by=?, updated_at=?
+                WHERE id=?""",
+            (folder_kind, now, verified_by, now, mapping_id),
+        )
+        conn.execute(
+            """UPDATE developments
+                  SET drive_url=?, drive_folder_id=?, lifecycle_state='active',
+                      seed_policy='protected', updated_at=?
+                WHERE slug=?""",
+            (mapping["folder_url"], mapping["folder_id"], now, mapping["dev_slug"]),
+        )
+        conn.execute(
+            """INSERT INTO drive_scan_state
+               (dev_slug, mapping_revision, source_health, updated_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 mapping_revision=excluded.mapping_revision,
+                 source_health='never_scanned', consecutive_failures=0,
+                 consecutive_empty_scans=0, last_error_code=NULL, last_error=NULL,
+                 frozen_at=NULL, updated_at=excluded.updated_at""",
+            (mapping["dev_slug"], mapping["revision"], "never_scanned", now),
+        )
+        result = conn.execute(
+            "SELECT * FROM development_drive_mappings WHERE id = ?", (mapping_id,)
+        ).fetchone()
+    return dict(result)
+
+
+def retire_drive_mapping(mapping_id: int) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE development_drive_mappings
+                  SET is_current=0, mapping_state='retired', retired_at=?, updated_at=?
+                WHERE id=?""",
+            (_now(), _now(), mapping_id),
+        )
+    return cur.rowcount > 0
+
+
+# ── Drive scan health ─────────────────────────────────────────────────────
+
+def get_drive_scan_state(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM drive_scan_state WHERE dev_slug = ?", (dev_slug,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_drive_structure_state(dev_slug: str, structure_hash: str,
+                                 plan: dict) -> bool:
+    """Persist the last folder-structure classification for a development."""
+    cur = get_conn().execute(
+        """UPDATE drive_scan_state
+              SET last_structure_hash=?, last_structure_plan=?, updated_at=?
+            WHERE dev_slug=?""",
+        (structure_hash, json.dumps(plan, ensure_ascii=False, sort_keys=True),
+         _now(), dev_slug),
+    )
+    get_conn().commit()
+    return cur.rowcount > 0
+
+
+def list_drive_scan_states(limit: int = 1000) -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM drive_scan_state ORDER BY dev_slug LIMIT ?", (limit,)
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def record_drive_scan_result(dev_slug: str, snapshot_status: str, file_count: int,
+                             *, mapping_revision: int, error_code: str | None = None,
+                             error: str | None = None, failure_threshold: int = 3,
+                             empty_threshold: int = 2) -> dict:
+    """Persist one per-development snapshot and apply the health state machine."""
+    if snapshot_status not in {"complete", "partial", "unreachable", "failed"}:
+        raise ValueError(f"invalid snapshot status: {snapshot_status!r}")
+    if file_count < 0:
+        raise ValueError("file_count cannot be negative")
+    now = _now()
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+        previous_health = row["source_health"] if row else "never_scanned"
+        failures = row["consecutive_failures"] if row else 0
+        empties = row["consecutive_empty_scans"] if row else 0
+        data_row = conn.execute(
+            "SELECT data_state FROM developments WHERE slug=?", (dev_slug,)
+        ).fetchone()
+        if not data_row:
+            raise ValueError(f"unknown development: {dev_slug}")
+        data_state = data_row["data_state"] or "absent"
+        recovered_at = None
+        frozen_at = row["frozen_at"] if row else None
+
+        if snapshot_status == "complete" and file_count > 0:
+            health = "healthy"
+            failures = 0
+            empties = 0
+            recovered_at = now if previous_health in {"transient_error", "unreachable", "empty", "partial"} else (row["recovered_at"] if row else None)
+            frozen_at = None
+            last_success_at = now
+        elif snapshot_status == "complete":
+            failures = 0
+            empties += 1
+            health = "empty" if empties >= empty_threshold else (
+                previous_health if previous_health in {"transient_error", "unreachable", "partial"} else "healthy"
+            )
+            last_success_at = row["last_success_at"] if row else None
+            if health == "empty" and data_state != "absent":
+                data_state = "frozen"
+                frozen_at = frozen_at or now
+        elif snapshot_status == "partial":
+            health = "partial"
+            failures = failures
+            empties = 0
+            last_success_at = row["last_success_at"] if row else None
+        else:
+            failures += 1
+            empties = 0
+            health = "unreachable" if failures >= failure_threshold else "transient_error"
+            last_success_at = row["last_success_at"] if row else None
+            if health == "unreachable" and data_state != "absent":
+                data_state = "frozen"
+                frozen_at = frozen_at or now
+
+        conn.execute(
+            """INSERT INTO drive_scan_state
+               (dev_slug, mapping_revision, source_health, consecutive_failures,
+                consecutive_empty_scans, last_attempt_at, last_success_at,
+                last_complete_file_count, last_error_code, last_error,
+                first_failure_at, frozen_at, recovered_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 mapping_revision=excluded.mapping_revision,
+                 source_health=excluded.source_health,
+                 consecutive_failures=excluded.consecutive_failures,
+                 consecutive_empty_scans=excluded.consecutive_empty_scans,
+                 last_attempt_at=excluded.last_attempt_at,
+                 last_success_at=excluded.last_success_at,
+                 last_complete_file_count=excluded.last_complete_file_count,
+                 last_error_code=excluded.last_error_code,
+                 last_error=excluded.last_error,
+                 first_failure_at=CASE
+                   WHEN excluded.source_health IN ('transient_error','unreachable')
+                    AND drive_scan_state.first_failure_at IS NOT NULL
+                   THEN drive_scan_state.first_failure_at
+                   ELSE CASE WHEN excluded.source_health IN ('transient_error','unreachable')
+                             THEN excluded.last_attempt_at ELSE NULL END END,
+                 frozen_at=excluded.frozen_at,
+                 recovered_at=COALESCE(excluded.recovered_at, drive_scan_state.recovered_at),
+                 updated_at=excluded.updated_at""",
+            (dev_slug, mapping_revision, health, failures, empties, now,
+             last_success_at, file_count if snapshot_status == "complete" else (row["last_complete_file_count"] if row else None),
+             error_code if snapshot_status != "complete" else None,
+             error if snapshot_status != "complete" else None,
+             now if health in {"transient_error", "unreachable"} else None,
+             frozen_at, recovered_at, now),
+        )
+        conn.execute(
+            """INSERT INTO drive_scan_attempts
+               (dev_slug, mapping_revision, snapshot_status, file_count,
+                error_code, error, attempted_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (dev_slug, mapping_revision, snapshot_status, file_count,
+             error_code, error, now),
+        )
+        if data_state != (data_row["data_state"] or "absent"):
+            conn.execute(
+                "UPDATE developments SET data_state=?, updated_at=? WHERE slug=?",
+                (data_state, now, dev_slug),
+            )
+        result = conn.execute(
+            "SELECT * FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+    return dict(result)
+
+
+def backfill_drive_scan_success(dev_slug: str, *, mapping_revision: int,
+                                file_count: int, observed_at: str) -> dict:
+    """Restore source-health state from a previously completed crawl.
+
+    This is intentionally idempotent and never overwrites a newer scan result.
+    The crawl timestamp is retained so the dashboard distinguishes historical
+    evidence from a scan that happened during reconciliation.
+    """
+    if file_count <= 0:
+        raise ValueError("file_count must be positive")
+    now = _now()
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+        if row and (row["last_success_at"] or row["source_health"] != "never_scanned"):
+            return dict(row)
+        conn.execute(
+            """INSERT INTO drive_scan_state
+               (dev_slug, mapping_revision, source_health, consecutive_failures,
+                consecutive_empty_scans, last_attempt_at, last_success_at,
+                last_complete_file_count, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 mapping_revision=excluded.mapping_revision,
+                 source_health='healthy', consecutive_failures=0,
+                 consecutive_empty_scans=0, last_attempt_at=excluded.last_attempt_at,
+                 last_success_at=excluded.last_success_at,
+                 last_complete_file_count=excluded.last_complete_file_count,
+                 last_error_code=NULL, last_error=NULL, frozen_at=NULL,
+                 updated_at=excluded.updated_at""",
+            (dev_slug, mapping_revision, "healthy", 0, 0, observed_at,
+             observed_at, file_count, now),
+        )
+        conn.execute(
+            """INSERT INTO drive_scan_attempts
+               (dev_slug, mapping_revision, snapshot_status, file_count, attempted_at)
+               VALUES (?,?,?,?,?)""",
+            (dev_slug, mapping_revision, "complete", file_count, observed_at),
+        )
+        result = conn.execute(
+            "SELECT * FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+    return dict(result)
+
+
+def mark_data_current(dev_slug: str) -> bool:
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT source_health FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+        if not row or row["source_health"] != "healthy":
+            return False
+        if not conn.execute(
+            "SELECT 1 FROM documents WHERE dev_slug=? LIMIT 1", (dev_slug,)
+        ).fetchone():
+            return False
+        cur = conn.execute(
+            "UPDATE developments SET data_state='current', updated_at=? WHERE slug=?",
+            (_now(), dev_slug),
+        )
+    return cur.rowcount > 0
+
+
+def get_drive_scan_attempts(dev_slug: str, limit: int = 100) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM drive_scan_attempts WHERE dev_slug=?
+           ORDER BY attempted_at DESC, id DESC LIMIT ?""", (dev_slug, limit)
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# ── Source observations and review cases ──────────────────────────────────
+
+def record_source_observation(source: str, source_key: str, observed_slug: str,
+                              payload: dict, *, observed_name: str | None = None,
+                              observed_folder_id: str | None = None) -> dict:
+    payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO source_development_observations
+               (source, source_key, observed_slug, observed_name, observed_folder_id,
+                payload_json, payload_hash, observed_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (source, source_key, observed_slug, observed_name, observed_folder_id,
+             payload_json, payload_hash, now),
+        )
+        row = conn.execute(
+            """SELECT * FROM source_development_observations
+               WHERE source=? AND source_key=? AND payload_hash=?""",
+            (source, source_key, payload_hash),
+        ).fetchone()
+    return dict(row)
+
+
+def get_latest_source_observation(source: str, source_key: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM source_development_observations
+           WHERE source=? AND source_key=? ORDER BY observed_at DESC, id DESC LIMIT 1""",
+        (source, source_key),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def is_source_suppressed(source: str, source_key: str) -> bool:
+    return get_conn().execute(
+        "SELECT 1 FROM source_suppressions WHERE source=? AND source_key=?",
+        (source, source_key),
+    ).fetchone() is not None
+
+
+def set_source_suppression(source: str, source_key: str, reason: str | None = None,
+                           *, created_by: str | None = None) -> None:
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO source_suppressions (source, source_key, reason, created_at, created_by)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(source, source_key) DO UPDATE SET reason=excluded.reason,
+                 created_by=excluded.created_by""",
+            (source, source_key, reason, _now(), created_by),
+        )
+
+
+def open_review_case(case_type: str, severity: str, summary: str, *,
+                     dev_slug: str | None = None, mapping_id: int | None = None,
+                     evidence: dict | list | None = None,
+                     dedupe_key: str | None = None) -> dict:
+    if not case_type or not severity or not summary:
+        raise ValueError("case_type, severity, and summary are required")
+    dedupe_key = dedupe_key or ":".join(
+        str(value) for value in (case_type, dev_slug or "", mapping_id or "", summary)
+    )
+    evidence_json = json.dumps(evidence, sort_keys=True) if evidence is not None else None
+    now = _now()
+    with transaction() as conn:
+        existing = conn.execute(
+            "SELECT * FROM catalog_review_cases WHERE dedupe_key=?", (dedupe_key,)
+        ).fetchone()
+        if existing:
+            if existing["status"] == "resolved":
+                row = existing
+            else:
+                conn.execute(
+                    """UPDATE catalog_review_cases SET severity=?, summary=?, evidence_json=?,
+                              status='open', updated_at=? WHERE id=?""",
+                    (severity, summary, evidence_json, now, existing["id"]),
+                )
+                row = conn.execute(
+                    "SELECT * FROM catalog_review_cases WHERE id=?", (existing["id"],)
+                ).fetchone()
+        else:
+            cur = conn.execute(
+                """INSERT INTO catalog_review_cases
+                   (case_type, severity, dev_slug, mapping_id, status, summary,
+                    evidence_json, dedupe_key, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (case_type, severity, dev_slug, mapping_id, "open", summary,
+                 evidence_json, dedupe_key, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM catalog_review_cases WHERE id=?", (cur.lastrowid,)
+            ).fetchone()
+    return dict(row)
+
+
+def list_review_cases(*, status: str | None = None, dev_slug: str | None = None,
+                      limit: int = 100, offset: int = 0) -> list[dict]:
+    clauses = []
+    values: list[object] = []
+    if status:
+        clauses.append("status=?")
+        values.append(status)
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = get_conn().execute(
+        f"SELECT * FROM catalog_review_cases{where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+        (*values, limit, offset),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def resolve_review_case(case_id: int, resolution: dict | list | None = None,
+                        *, resolved_by: str | None = None) -> bool:
+    now = _now()
+    resolution_json = json.dumps(resolution, sort_keys=True) if resolution is not None else None
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE catalog_review_cases SET status='resolved', resolution_json=?,
+                      resolved_at=?, resolved_by=?, updated_at=? WHERE id=?""",
+            (resolution_json, now, resolved_by, now, case_id),
+        )
+    return cur.rowcount > 0
+
+
+def reopen_review_case(case_id: int) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE catalog_review_cases SET status='open', resolved_at=NULL,
+                      resolved_by=NULL, updated_at=? WHERE id=?""",
+            (_now(), case_id),
+        )
+    return cur.rowcount > 0
+
+
+def add_development_replacement(archived_slug: str, replacement_slug: str,
+                                reason: str | None = None) -> None:
+    if archived_slug == replacement_slug:
+        raise ValueError("a development cannot replace itself")
+    with transaction() as conn:
+        for slug in (archived_slug, replacement_slug):
+            if not conn.execute("SELECT 1 FROM developments WHERE slug=?", (slug,)).fetchone():
+                raise ValueError(f"unknown development: {slug}")
+        conn.execute(
+            """INSERT INTO development_replacements
+               (archived_slug, replacement_slug, reason, created_at)
+               VALUES (?,?,?,?) ON CONFLICT(archived_slug, replacement_slug)
+               DO UPDATE SET reason=excluded.reason""",
+            (archived_slug, replacement_slug, reason, _now()),
+        )
+
+
+def list_development_replacements(slug: str | None = None) -> list[dict]:
+    if slug:
+        rows = get_conn().execute(
+            """SELECT * FROM development_replacements
+               WHERE archived_slug=? OR replacement_slug=? ORDER BY created_at""",
+            (slug, slug),
+        ).fetchall()
+    else:
+        rows = get_conn().execute(
+            "SELECT * FROM development_replacements ORDER BY created_at"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# ── Webflow links ─────────────────────────────────────────────────────────
+
+def get_webflow_link(dev_slug: str, collection_kind: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM webflow_development_links
+           WHERE dev_slug=? AND collection_kind=?""",
+        (dev_slug, collection_kind),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_webflow_links(*, dev_slug: str | None = None,
+                       collection_kind: str | None = None,
+                       limit: int = 1000) -> list[dict]:
+    clauses = []
+    values: list[object] = []
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    if collection_kind:
+        clauses.append("collection_kind=?")
+        values.append(collection_kind)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = get_conn().execute(
+        f"SELECT * FROM webflow_development_links{where} ORDER BY dev_slug, collection_kind LIMIT ?",
+        (*values, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def save_webflow_link(dev_slug: str, collection_kind: str, collection_id: str,
+                      item_id: str, *, link_state: str = "verified",
+                      match_method: str | None = None,
+                      verified_by: str | None = None) -> dict:
+    if not dev_slug or not collection_kind or not collection_id or not item_id:
+        raise ValueError("development, collection, and item IDs are required")
+    now = _now()
+    with transaction() as conn:
+        conflict = conn.execute(
+            """SELECT dev_slug FROM webflow_development_links
+               WHERE collection_id=? AND item_id=? AND dev_slug != ?
+                 AND link_state NOT IN ('unlinked', 'archived')""",
+            (collection_id, item_id, dev_slug),
+        ).fetchone()
+        if conflict:
+            raise ValueError(
+                f"Webflow item is already linked to development {conflict['dev_slug']}"
+            )
+        conn.execute(
+            """INSERT INTO webflow_development_links
+               (dev_slug, collection_kind, collection_id, item_id, link_state,
+                match_method, verified_at, verified_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug, collection_kind) DO UPDATE SET
+                 collection_id=excluded.collection_id, item_id=excluded.item_id,
+                 link_state=excluded.link_state, match_method=excluded.match_method,
+                 verified_at=excluded.verified_at, verified_by=excluded.verified_by,
+                 last_sync_at=NULL, last_sync_status=NULL, last_error=NULL,
+                 updated_at=excluded.updated_at""",
+            (dev_slug, collection_kind, collection_id, item_id, link_state,
+             match_method, now, verified_by, now, now),
+        )
+        row = conn.execute(
+            """SELECT * FROM webflow_development_links
+               WHERE dev_slug=? AND collection_kind=?""",
+            (dev_slug, collection_kind),
+        ).fetchone()
+    return dict(row)
+
+
+def reassign_webflow_link(dev_slug: str, collection_kind: str, collection_id: str,
+                          item_id: str, *, replace_existing: bool = False,
+                          match_method: str | None = None,
+                          verified_by: str | None = None) -> dict:
+    """Move an existing Webflow item mapping to a reviewed development.
+
+    A target owned by another active mapping requires explicit replacement. The
+    current link row is moved atomically so the unique item constraint cannot
+    leave two developments pointing at the same Property Listing.
+    """
+    if not dev_slug or not collection_kind or not collection_id or not item_id:
+        raise ValueError("development, collection, and item IDs are required")
+    now = _now()
+    with transaction() as conn:
+        current = conn.execute(
+            """SELECT * FROM webflow_development_links
+               WHERE dev_slug=? AND collection_kind=?""",
+            (dev_slug, collection_kind),
+        ).fetchone()
+        occupant = conn.execute(
+            """SELECT * FROM webflow_development_links
+               WHERE collection_id=? AND item_id=? AND dev_slug != ?""",
+            (collection_id, item_id, dev_slug),
+        ).fetchone()
+        active_occupant = (
+            occupant and occupant["link_state"] not in {"unlinked", "archived"}
+        )
+        if active_occupant and not replace_existing:
+            raise ValueError(
+                f"Webflow item is already linked to development {occupant['dev_slug']}"
+            )
+
+        if current and current["item_id"] != item_id:
+            conn.execute(
+                "DELETE FROM webflow_development_links WHERE dev_slug=? AND collection_kind=?",
+                (dev_slug, collection_kind),
+            )
+
+        if occupant:
+            if active_occupant:
+                # The current link for dev_slug was removed above, so the
+                # unique primary key and item constraint permit this move.
+                conn.execute(
+                    """UPDATE webflow_development_links
+                          SET dev_slug=?, collection_kind=?, link_state='verified',
+                              match_method=?, verified_at=?, verified_by=?,
+                              last_sync_at=NULL, last_sync_status=NULL, last_error=NULL,
+                              updated_at=?
+                        WHERE dev_slug=? AND collection_kind=?""",
+                    (dev_slug, collection_kind, match_method, now, verified_by, now,
+                     occupant["dev_slug"], occupant["collection_kind"]),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM webflow_development_links WHERE dev_slug=? AND collection_kind=?",
+                    (occupant["dev_slug"], occupant["collection_kind"]),
+                )
+
+        conn.execute(
+            """INSERT INTO webflow_development_links
+               (dev_slug, collection_kind, collection_id, item_id, link_state,
+                match_method, verified_at, verified_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug, collection_kind) DO UPDATE SET
+                 collection_id=excluded.collection_id, item_id=excluded.item_id,
+                 link_state=excluded.link_state, match_method=excluded.match_method,
+                 verified_at=excluded.verified_at, verified_by=excluded.verified_by,
+                 last_sync_at=NULL, last_sync_status=NULL, last_error=NULL,
+                 updated_at=excluded.updated_at""",
+            (dev_slug, collection_kind, collection_id, item_id, "verified",
+             match_method, now, verified_by, now, now),
+        )
+        row = conn.execute(
+            """SELECT * FROM webflow_development_links
+               WHERE dev_slug=? AND collection_kind=?""",
+            (dev_slug, collection_kind),
+        ).fetchone()
+    return dict(row)
+
+
+def list_webflow_property_match_decisions(*, dev_slug: str | None = None,
+                                          collection_id: str | None = None,
+                                          decision: str | None = None,
+                                          limit: int = 1000) -> list[dict]:
+    clauses = []
+    values: list[object] = []
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    if collection_id:
+        clauses.append("collection_id=?")
+        values.append(collection_id)
+    if decision:
+        clauses.append("decision=?")
+        values.append(decision)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = get_conn().execute(
+        f"""SELECT * FROM webflow_property_match_decisions{where}
+            ORDER BY decided_at DESC LIMIT ?""",
+        (*values, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def save_webflow_property_match_decision(dev_slug: str, collection_id: str,
+                                         item_id: str, decision: str, *,
+                                         reason: str | None = None,
+                                         decided_by: str | None = None) -> dict:
+    if not dev_slug or not collection_id or not item_id or not decision:
+        raise ValueError("development, collection, item, and decision are required")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO webflow_property_match_decisions
+               (dev_slug, collection_id, item_id, decision, reason, decided_at, decided_by)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug, collection_id, item_id) DO UPDATE SET
+                 decision=excluded.decision, reason=excluded.reason,
+                 decided_at=excluded.decided_at, decided_by=excluded.decided_by""",
+            (dev_slug, collection_id, item_id, decision, reason, now, decided_by),
+        )
+        row = conn.execute(
+            """SELECT * FROM webflow_property_match_decisions
+               WHERE dev_slug=? AND collection_id=? AND item_id=?""",
+            (dev_slug, collection_id, item_id),
+        ).fetchone()
+    return dict(row)
+
+
+def clear_webflow_property_match_decision(dev_slug: str, collection_id: str,
+                                          item_id: str) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            """DELETE FROM webflow_property_match_decisions
+               WHERE dev_slug=? AND collection_id=? AND item_id=?""",
+            (dev_slug, collection_id, item_id),
+        )
+    return cur.rowcount > 0
+
+
+def set_webflow_link_state(dev_slug: str, collection_kind: str,
+                           link_state: str, *, last_sync_status: str | None = None,
+                           last_error: str | None = None) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE webflow_development_links SET link_state=?,
+                      last_sync_at=CASE WHEN ? IS NOT NULL THEN ? ELSE last_sync_at END,
+                      last_sync_status=COALESCE(?, last_sync_status),
+                      last_error=?, updated_at=?
+                    WHERE dev_slug=? AND collection_kind=?""",
+            (link_state, last_sync_status, _now() if last_sync_status is not None else None,
+             last_sync_status, last_error, _now(), dev_slug, collection_kind),
+        )
+    return cur.rowcount > 0
+
+
+def unlink_webflow_link(dev_slug: str, collection_kind: str) -> bool:
+    return set_webflow_link_state(dev_slug, collection_kind, "unlinked")
+
+
+# ── Pipeline jobs ─────────────────────────────────────────────────────────
+
+def enqueue_job(job_type: str, dev_slug: str | None = None, *,
+                requested_by: str | None = None,
+                progress: dict | None = None,
+                idempotency_key: str | None = None) -> dict:
+    _require(job_type, JOB_TYPES, "job type")
+    now = _now()
+    progress_json = json.dumps(progress, sort_keys=True) if progress is not None else None
+    with transaction() as conn:
+        if job_type in {"property_listing_pipeline", "publish_listing", "auto_update_listing"} and dev_slug:
+            existing = conn.execute(
+                """SELECT * FROM pipeline_jobs
+                   WHERE dev_slug=? AND job_type=?
+                     AND status IN ('queued', 'running')
+                   ORDER BY id DESC LIMIT 1""",
+                (dev_slug, job_type),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+        if idempotency_key:
+            existing = conn.execute(
+                """SELECT * FROM pipeline_jobs
+                   WHERE idempotency_key=? AND status IN ('queued', 'running')
+                   ORDER BY id DESC LIMIT 1""",
+                (idempotency_key,),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+        cur = conn.execute(
+            """INSERT INTO pipeline_jobs
+               (dev_slug, job_type, status, stage, progress_json, requested_by,
+                idempotency_key, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, job_type, "queued", "queued", progress_json, requested_by,
+             idempotency_key, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM pipeline_jobs WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+        _append_pipeline_job_event(
+            conn, row["id"], row["stage"] or "queued", row["status"],
+            progress=progress, message="Job queued",
+        )
+    return dict(row)
+
+
+def get_active_job(job_type: str, dev_slug: str) -> dict | None:
+    """Return the current queued/running job for one development, if any."""
+    row = get_conn().execute(
+        """SELECT * FROM pipeline_jobs
+           WHERE dev_slug=? AND job_type=?
+             AND status IN ('queued', 'running')
+           ORDER BY id DESC LIMIT 1""",
+        (dev_slug, job_type),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_job(job_id: int) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_jobs(*, status: str | None = None, dev_slug: str | None = None,
+              limit: int = 100, offset: int = 0) -> list[dict]:
+    clauses = []
+    values: list[object] = []
+    if status:
+        clauses.append("status=?")
+        values.append(status)
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = get_conn().execute(
+        f"SELECT * FROM pipeline_jobs{where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        (*values, limit, offset),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def claim_job() -> dict | None:
+    conn = get_conn()
+    now = _now()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM pipeline_jobs WHERE status='queued' ORDER BY id LIMIT 1"
+        ).fetchone()
+        if not row:
+            conn.commit()
+            return None
+        conn.execute(
+            """UPDATE pipeline_jobs SET status='running', stage='started',
+                      attempts=attempts+1, started_at=COALESCE(started_at,?),
+                      heartbeat_at=?, lease_expires_at=?, updated_at=?
+                  WHERE id=? AND status='queued'""",
+            (now, now, (datetime.now(timezone.utc) + timedelta(seconds=1800)).isoformat(),
+             now, row["id"]),
+        )
+        _append_pipeline_job_event(
+            conn, row["id"], "started", "running", message="Job claimed by worker",
+        )
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM pipeline_jobs WHERE id=?", (row["id"],)).fetchone())
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def requeue_stale_jobs(stale_after_seconds: int = 1800) -> int:
+    """Return abandoned worker jobs to the queue after a lease expires."""
+    if stale_after_seconds < 1:
+        raise ValueError("stale_after_seconds must be positive")
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)).isoformat()
+    with transaction() as conn:
+        stale_rows = conn.execute(
+            "SELECT id FROM pipeline_jobs WHERE status='running' AND updated_at < ?",
+            (cutoff,),
+        ).fetchall()
+        cur = conn.execute(
+            """UPDATE pipeline_jobs
+                  SET status='queued', stage='stale_requeued',
+                      error='worker lease expired', heartbeat_at=NULL,
+                      lease_expires_at=NULL, updated_at=?
+                WHERE status='running' AND updated_at < ?""",
+            (_now(), cutoff),
+        )
+        for row in stale_rows:
+            _append_pipeline_job_event(
+                conn, row["id"], "stale_requeued", "queued",
+                message="Worker lease expired; job returned to queue",
+                error="worker lease expired",
+            )
+    return cur.rowcount
+
+
+def update_job(job_id: int, *, stage: str | None = None,
+               progress: dict | None = None, error: str | None = None,
+               status: str | None = None, worker_id: str | None = None,
+               message: str | None = None) -> bool:
+    if status is not None:
+        _require(status, JOB_STATUSES, "job status")
+    now = _now()
+    updates: dict[str, object] = {"updated_at": now}
+    if stage is not None:
+        updates["stage"] = stage
+    if progress is not None:
+        updates["progress_json"] = json.dumps(progress, sort_keys=True)
+    if error is not None:
+        updates["error"] = error
+    if status is not None:
+        updates["status"] = status
+        if status == "running":
+            updates["heartbeat_at"] = now
+            updates["lease_expires_at"] = (
+                datetime.now(timezone.utc) + timedelta(seconds=1800)
+            ).isoformat()
+        if status in {"succeeded", "failed", "review_required", "cancelled"}:
+            updates["finished_at"] = now
+            updates["heartbeat_at"] = now
+            updates["lease_expires_at"] = None
+    elif stage is not None or progress is not None:
+        # A worker update is also a heartbeat. Keep the lease alive without
+        # requiring every existing caller to learn a new API first.
+        updates["heartbeat_at"] = now
+        updates["lease_expires_at"] = (
+            datetime.now(timezone.utc) + timedelta(seconds=1800)
+        ).isoformat()
+    if worker_id is not None:
+        updates["worker_id"] = worker_id
+    sets = ", ".join(f"{key}=?" for key in updates)
+    values = [updates[key] for key in updates]
+    values.append(job_id)
+    with transaction() as conn:
+        cur = conn.execute(f"UPDATE pipeline_jobs SET {sets} WHERE id=?", values)
+        if cur.rowcount:
+            current = conn.execute(
+                "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            event_progress = progress
+            if event_progress is None:
+                event_progress = _decode_json(current["progress_json"])
+            _append_pipeline_job_event(
+                conn, job_id, current["stage"] or stage or "updated",
+                current["status"], progress=event_progress, message=message,
+                error=error,
+            )
+    return cur.rowcount > 0
+
+
+def retry_job(job_id: int) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE pipeline_jobs SET status='queued', stage='retry_queued',
+                      error=NULL, finished_at=NULL, heartbeat_at=NULL,
+                      lease_expires_at=NULL, updated_at=?
+                    WHERE id=? AND status='failed'""",
+            (_now(), job_id),
+        )
+        if cur.rowcount:
+            _append_pipeline_job_event(
+                conn, job_id, "retry_queued", "queued", message="Job retry queued",
+            )
+    return cur.rowcount > 0
+
+
+def resume_review_job(job_id: int, *, progress: dict | None = None,
+                      message: str = "Review resolved; job requeued") -> bool:
+    """Requeue a job paused for operator review without creating a duplicate."""
+    progress_json = json.dumps(progress, sort_keys=True) if progress is not None else None
+    now = _now()
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE pipeline_jobs SET status='queued', stage='review_resolved',
+                      progress_json=COALESCE(?, progress_json), error=NULL,
+                      finished_at=NULL, heartbeat_at=NULL, lease_expires_at=NULL,
+                      updated_at=?
+                    WHERE id=? AND status='review_required'""",
+            (progress_json, now, job_id),
+        )
+        if cur.rowcount:
+            row = conn.execute(
+                "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            event_progress = progress
+            if event_progress is None:
+                event_progress = _decode_json(row["progress_json"])
+            _append_pipeline_job_event(
+                conn, job_id, "review_resolved", "queued",
+                progress=event_progress, message=message,
+            )
+    return cur.rowcount > 0
+
+
+def list_crawl_targets(limit: int = 20) -> list[dict]:
+    """Select the next batch of developments to crawl.
+
+    Returns developments that:
+      - have a Drive folder, AND
+      - have NOT been completed yet (not in crawl_state as 'done').
+
+    A dev is a target if it is either:
+      - brand new (not in crawl_state at all), OR
+      - was interrupted / failed (in crawl_state with status 'scanning' or
+        'failed') — so a crawl stopped mid-way resumes where it left off,
+        even if it already has partial documents (the per-file md5-skip
+        logic finishes the rest).
+
+    Excluding devs marked 'done' in `crawl_state` is what stops empty folders
+    (a-nah-hunab, acanto, adora, ...) from reappearing in every batch — they
+    were attempted, found empty, and marked done, so they must not be
+    re-selected. Only genuinely new or incomplete devs are returned.
+    """
+    # limit=0 means "all" (no cap). SQL `LIMIT 0` would return nothing, so
+    # omit the LIMIT clause entirely when 0.
+    if limit and limit > 0:
+        rows = get_conn().execute(
+            """SELECT d.* FROM developments d
+               WHERE d.lifecycle_state = 'active'
+                 AND d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
+                 AND d.slug NOT IN (
+                     SELECT dev_slug FROM crawl_state WHERE status = 'done'
+                 )
+               ORDER BY d.slug LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    else:
+        rows = get_conn().execute(
+            """SELECT d.* FROM developments d
+               WHERE d.lifecycle_state = 'active'
+                 AND d.drive_folder_id IS NOT NULL AND d.drive_folder_id != ''
+                 AND d.slug NOT IN (
+                     SELECT dev_slug FROM crawl_state WHERE status = 'done'
+                 )
+               ORDER BY d.slug""",
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+def count_developments() -> int:
+    return get_conn().execute("SELECT COUNT(*) FROM developments").fetchone()[0]
+
+
+def update_development_drive(slug: str, drive_url: str,
+                             drive_folder_id: str) -> None:
+    """Re-point a development to its correct Drive folder (cluster fix).
+
+    Used by scripts/fix_cluster_folders.py to fix developments whose BaseTotal
+    seed pointed at a shared parent (city/developer root) instead of their own
+    sub-folder.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE developments SET drive_url = ?, drive_folder_id = ?, updated_at = ? "
+        "WHERE slug = ?",
+        (drive_url, drive_folder_id, _now(), slug),
+    )
+    conn.commit()
+
+
+def update_development_delivery(slug: str, delivery_date: str | None,
+                                delivery_status: str | None) -> None:
+    """Store the derived delivery_date / delivery_status on a development.
+
+    Called each scan cycle after recomputing from the raw `delivery` string
+    (see normalize.parse_delivery). Idempotent.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE developments SET delivery_date = ?, delivery_status = ?, updated_at = ? WHERE slug = ?",
+        (delivery_date, delivery_status, _now(), slug),
+    )
+    conn.commit()
+
+
+def set_development_delivery_raw(slug: str, raw: str) -> None:
+    """Persist the RAW delivery string on the developments row.
+
+    The derived delivery_date/delivery_status are computed via
+    normalize.parse_delivery by the caller (sync._apply_delivery) or
+    recomputed each scan cycle by the scanner. Idempotent.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE developments SET delivery = ?, updated_at = ? WHERE slug = ?",
+        (raw, _now(), slug),
+    )
+    conn.commit()
+
+
+# ── Documents ──────────────────────────────────────────────────────────────
+
+def upsert_document(doc: dict) -> None:
+    conn = get_conn()
+    now = _now()
+    conn.execute(
+        """INSERT INTO documents
+           (dev_slug, drive_file_id, drive_name, drive_path, doc_type, mime_type,
+            size_bytes, md5, modified_time, local_path, public_url, text_path,
+            text_chars, ocr_engine, extracted_at, fresh_tag, caption,
+            caption_category, is_real_estate, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
+             drive_name=excluded.drive_name, drive_path=excluded.drive_path,
+              doc_type=COALESCE(documents.doc_type_override, excluded.doc_type),
+              mime_type=excluded.mime_type,
+             size_bytes=excluded.size_bytes, md5=excluded.md5,
+             modified_time=excluded.modified_time, local_path=excluded.local_path,
+             public_url=excluded.public_url, text_path=excluded.text_path,
+             text_chars=excluded.text_chars, ocr_engine=excluded.ocr_engine,
+             extracted_at=excluded.extracted_at, fresh_tag=excluded.fresh_tag,
+             caption=excluded.caption, caption_category=excluded.caption_category,
+             is_real_estate=excluded.is_real_estate""",
+        (
+            doc["dev_slug"], doc["drive_file_id"], doc.get("drive_name"),
+            doc.get("drive_path"), doc["doc_type"], doc.get("mime_type"),
+            doc.get("size_bytes"), doc.get("md5"), doc.get("modified_time"),
+            doc.get("local_path"), doc.get("public_url"), doc.get("text_path"),
+            doc.get("text_chars"), doc.get("ocr_engine"), doc.get("extracted_at"),
+            doc.get("fresh_tag"), doc.get("caption"), doc.get("caption_category"),
+            doc.get("is_real_estate", 1), now,
+        ),
+    )
+    conn.commit()
+
+
+def get_documents(dev_slug: str) -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM documents WHERE dev_slug = ? ORDER BY doc_type, drive_name",
+        (dev_slug,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_document_by_drive_id(dev_slug: str, drive_file_id: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM documents WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_document_type(dev_slug: str, drive_file_id: str, doc_type: str) -> bool:
+    """Persist a post-extraction refinement of a document's classification."""
+    cur = get_conn().execute(
+        """UPDATE documents
+              SET doc_type = COALESCE(doc_type_override, ?)
+            WHERE dev_slug = ? AND drive_file_id = ?""",
+        (doc_type, dev_slug, drive_file_id),
+    )
+    get_conn().commit()
+    return cur.rowcount > 0
+
+
+def update_extraction_type(dev_slug: str, drive_file_id: str, doc_type: str) -> bool:
+    """Keep an extraction's source type aligned with its document row."""
+    cur = get_conn().execute(
+        "UPDATE extracted SET doc_type = ? WHERE dev_slug = ? AND drive_file_id = ?",
+        (doc_type, dev_slug, drive_file_id),
+    )
+    get_conn().commit()
+    return cur.rowcount > 0
+
+
+def set_document_type_overrides(dev_slug: str, updates: list[dict]) -> list[dict]:
+    """Apply reviewed document categories and align any stored extraction."""
+    if not isinstance(updates, list) or not updates:
+        raise ValueError("at least one document category is required")
+
+    normalized = []
+    seen = set()
+    allowed = set(config.DOC_TYPES)
+    for update in updates:
+        if not isinstance(update, dict):
+            raise ValueError("each document category must be an object")
+        drive_file_id = str(update.get("drive_file_id") or "").strip()
+        doc_type = str(update.get("doc_type") or "").strip()
+        if not drive_file_id:
+            raise ValueError("document id is required")
+        if drive_file_id in seen:
+            raise ValueError(f"duplicate document: {drive_file_id}")
+        if doc_type not in allowed:
+            raise ValueError(f"invalid document type: {doc_type!r}")
+        seen.add(drive_file_id)
+        normalized.append((drive_file_id, doc_type))
+
+    with transaction() as conn:
+        for drive_file_id, doc_type in normalized:
+            current = conn.execute(
+                """SELECT 1 FROM documents
+                   WHERE dev_slug=? AND drive_file_id=?""",
+                (dev_slug, drive_file_id),
+            ).fetchone()
+            if not current:
+                raise ValueError(f"document not found: {drive_file_id}")
+            conn.execute(
+                """UPDATE documents
+                      SET doc_type=?, doc_type_override=?
+                    WHERE dev_slug=? AND drive_file_id=?""",
+                (doc_type, doc_type, dev_slug, drive_file_id),
+            )
+            conn.execute(
+                """UPDATE extracted SET doc_type=?
+                    WHERE dev_slug=? AND drive_file_id=?""",
+                (doc_type, dev_slug, drive_file_id),
+            )
+        rows = [
+            conn.execute(
+                """SELECT * FROM documents
+                    WHERE dev_slug=? AND drive_file_id=?""",
+                (dev_slug, drive_file_id),
+            ).fetchone()
+            for drive_file_id, _ in normalized
+        ]
+    return [dict(row) for row in rows]
+
+
+def update_document_caption(dev_slug: str, drive_file_id: str,
+                            category: str | None, caption: str | None) -> None:
+    """Store the vision-model caption + category for an image document."""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE documents SET caption = ?, caption_category = ? WHERE dev_slug = ? AND drive_file_id = ?",
+        (caption, category, dev_slug, drive_file_id),
+    )
+    conn.commit()
+
+
+def update_document_real_estate(dev_slug: str, drive_file_id: str,
+                                is_real_estate: bool) -> None:
+    """Mark whether a vision-classified image is actually a property photo.
+
+    Non-real-estate images (person, logo, event, document) are excluded from
+    the gallery and trigger a fallback to find better ones.
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE documents SET is_real_estate = ? WHERE dev_slug = ? AND drive_file_id = ?",
+        (1 if is_real_estate else 0, dev_slug, drive_file_id),
+    )
+    conn.commit()
+
+
+def update_document_relevance(dev_slug: str, drive_file_id: str,
+                              relevance: str | None) -> None:
+    """Mark whether a document belongs to its development.
+
+    relevance values: None (not audited), "keep" (belongs), "mismatch"
+    (corporate/portfolio/other-project doc that doesn't belong), "review"
+    (uncertain, needs a human).
+    """
+    conn = get_conn()
+    conn.execute(
+        "UPDATE documents SET relevance = ? WHERE dev_slug = ? AND drive_file_id = ?",
+        (relevance, dev_slug, drive_file_id),
+    )
+    conn.commit()
+
+
+def remove_document(dev_slug: str, drive_file_id: str) -> None:
+    """Remove a document (and its extraction) from the catalog.
+
+    Used when a Drive file is deleted, so stale documents (e.g. old price
+    lists) don't linger and get picked as the primary price.
+    """
+    conn = get_conn()
+    conn.execute(
+        "DELETE FROM documents WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    )
+    conn.execute(
+        "DELETE FROM extracted WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    )
+    conn.commit()
+
+
+def count_documents() -> int:
+    return get_conn().execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+
+
+# ── Leads ──────────────────────────────────────────────────────────────────
+
+def add_lead(email: str, dev_slug: str | None, dev_name: str | None,
+             query_text: str | None) -> int:
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO leads (email, dev_slug, dev_name, query_text, created_at) VALUES (?,?,?,?,?)",
+        (email, dev_slug, dev_name, query_text, _now()),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def recent_lead(email: str, dev_slug: str | None, days: int) -> bool:
+    """True if this email+dev was captured within the last N days."""
+    conn = get_conn()
+    row = conn.execute(
+        """SELECT 1 FROM leads
+           WHERE lower(email) = lower(?) AND dev_slug = ?
+             AND created_at >= datetime('now', ?) LIMIT 1""",
+        (email, dev_slug, f"-{days} days"),
+    ).fetchone()
+    return row is not None
+
+
+def mark_lead_notified(lead_id: int) -> None:
+    conn = get_conn()
+    conn.execute("UPDATE leads SET notified = 1 WHERE id = ?", (lead_id,))
+    conn.commit()
+
+
+# ── Crawl state ────────────────────────────────────────────────────────────
+
+def set_crawl_state(slug: str, status: str, **fields) -> None:
+    conn = get_conn()
+    now = _now()
+    existing = conn.execute(
+        "SELECT * FROM crawl_state WHERE dev_slug = ?", (slug,)
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            """INSERT INTO crawl_state (dev_slug, status, started_at, updated_at)
+               VALUES (?,?,?,?)""",
+            (slug, status, now, now),
+        )
+    else:
+        if fields:
+            sets = ", ".join(f"{k}=?" for k in fields)
+            conn.execute(
+                f"UPDATE crawl_state SET status=?, {sets}, updated_at=? WHERE dev_slug=?",
+                (status, *fields.values(), now, slug),
+            )
+        else:
+            conn.execute(
+                "UPDATE crawl_state SET status=?, updated_at=? WHERE dev_slug=?",
+                (status, now, slug),
+            )
+    conn.commit()
+
+
+def get_crawl_state(slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM crawl_state WHERE dev_slug = ?", (slug,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_crawl_state() -> list[dict]:
+    rows = get_conn().execute("SELECT * FROM crawl_state ORDER BY dev_slug").fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Review queue ───────────────────────────────────────────────────────────
+
+def add_review_item(parent_slug: str, name: str | None, folder_path: str | None,
+                    reason: str) -> int:
+    """Add a sub-development to the review queue (held until human review)."""
+    conn = get_conn()
+    cur = conn.execute(
+        """INSERT INTO review_queue (parent_slug, name, folder_path, reason, created_at)
+           VALUES (?,?,?,?,?)""",
+        (parent_slug, name, folder_path, reason, _now()),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def list_review_queue(status: str | None = None) -> list[dict]:
+    conn = get_conn()
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM review_queue WHERE status = ? ORDER BY created_at", (status,)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM review_queue ORDER BY created_at").fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_review_resolved(review_id: int, status: str = "resolved") -> None:
+    conn = get_conn()
+    conn.execute("UPDATE review_queue SET status = ? WHERE id = ?", (status, review_id))
+    conn.commit()
+
+
+# ── price/sqm (current state + history) ────────────────────────────────────
+
+# Column name for each unit type in the price_sqm / price_sqm_history tables.
+# Fixed closed set — the schema uses these exact columns.
+PRICE_SQM_COLUMNS = [
+    "studio", "price_1_bed", "price_2_bed", "price_3_bed", "price_4_bed",
+    "penthouse", "villa", "general",
+]
+
+# Map the canonical unit-type key (as used in the LLM JSON: studio, 1_bed,
+# 2_bed, ...) to the DB column name.
+UNIT_TYPE_TO_COL = {
+    "studio": "studio", "1_bed": "price_1_bed", "2_bed": "price_2_bed",
+    "3_bed": "price_3_bed", "4_bed": "price_4_bed",
+    "penthouse": "penthouse", "villa": "villa", "general": "general",
+}
+
+
+def _psqm_row(values: dict) -> list:
+    """Map a unit-type-keyed values dict to the fixed column order."""
+    return [values.get(k) for k in UNIT_TYPE_TO_COL]
+
+
+def upsert_price_sqm(dev_slug: str, drive_file_id: str, currency: str | None,
+                     values: dict, notes: str | None = None,
+                     source_md5: str | None = None,
+                     size_m2_min: float | None = None,
+                     size_m2_max: float | None = None) -> None:
+    """Upsert the CURRENT price/sqm state for a price list.
+
+    `values` maps unit-type keys (studio, 1_bed, 2_bed, 3_bed, 4_bed,
+    penthouse, villa) to a price/sqm number or None. Surface values are
+    optional and stored as a normalized min/max unit range. This is the
+    "latest" row the MCP serves.
+    """
+    conn = get_conn()
+    now = _now()
+    if size_m2_min is None:
+        size_m2_min = size_m2_max
+    if size_m2_max is None:
+        size_m2_max = size_m2_min
+    cols = ["dev_slug", "drive_file_id", "currency", "notes", "source_md5",
+            "created_at", "updated_at"] + PRICE_SQM_COLUMNS + [
+                "size_m2_min", "size_m2_max"]
+    # Build values from the canonical unit-type keys.
+    row = [dev_slug, drive_file_id, currency, notes, source_md5, now, now]
+    row += _psqm_row(values)
+    row += [size_m2_min, size_m2_max]
+    placeholders = ",".join("?" for _ in cols)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in
+                        ("dev_slug", "drive_file_id", "created_at",
+                         "size_m2_min", "size_m2_max"))
+    updates += ", size_m2_min=COALESCE(excluded.size_m2_min, price_sqm.size_m2_min), " \
+               "size_m2_max=COALESCE(excluded.size_m2_max, price_sqm.size_m2_max)"
+    conn.execute(
+        f"""INSERT INTO price_sqm ({','.join(cols)}) VALUES ({placeholders})
+            ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
+              {updates}""",
+        row,
+    )
+    conn.commit()
+
+
+def get_price_sqm(dev_slug: str, drive_file_id: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM price_sqm WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_price_sqm_for_dev(dev_slug: str) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT p.*, d.modified_time AS source_modified_time,
+                  d.relevance AS source_relevance
+             FROM price_sqm p
+             LEFT JOIN documents d
+               ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
+            WHERE p.dev_slug = ?
+            ORDER BY p.updated_at""",
+        (dev_slug,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
+                              drive_file_id: str, zone: str | None,
+                              location: str | None, currency: str | None,
+                              values: dict, notes: str | None = None,
+                              source_md5: str | None = None,
+                              captured_at: str | None = None,
+                              size_m2_min: float | None = None,
+                              size_m2_max: float | None = None) -> None:
+    """Append a price/sqm snapshot to history (for charts / quant analysis).
+
+    Callers decide whether a snapshot is warranted (e.g. only when the value
+    changed). Each row is timestamped and stamped with the dev's zone/location
+    so we can aggregate "avg 1-bed price/m2 in Playa del Carmen" over time.
+    """
+    conn = get_conn()
+    now = captured_at or _now()
+    if size_m2_min is None:
+        size_m2_min = size_m2_max
+    if size_m2_max is None:
+        size_m2_max = size_m2_min
+    cols = ["dev_slug", "dev_name", "drive_file_id", "zone", "location",
+            "currency", "notes", "source_md5", "captured_at"] + PRICE_SQM_COLUMNS + [
+                "size_m2_min", "size_m2_max"]
+    row = [dev_slug, dev_name, drive_file_id, zone, location, currency, notes,
+           source_md5, now]
+    row += _psqm_row(values)
+    row += [size_m2_min, size_m2_max]
+    placeholders = ",".join("?" for _ in cols)
+    conn.execute(
+        f"INSERT INTO price_sqm_history ({','.join(cols)}) VALUES ({placeholders})",
+        row,
+    )
+    conn.commit()
+
+
+def get_price_sqm_history(dev_slug: str | None = None,
+                          drive_file_id: str | None = None,
+                          zone: str | None = None,
+                          location: str | None = None,
+                          unit_type: str | None = None,
+                          limit: int = 1000) -> list[dict]:
+    """Query price/sqm history for charts.
+
+    Filters: dev_slug, drive_file_id, zone, location (substring match on
+    location), unit_type (studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa|general).
+    Returns rows ordered by captured_at with the requested unit_type column
+    aliased to `value` for easy plotting.
+    """
+    col = UNIT_TYPE_TO_COL.get(unit_type or "")
+    conn = get_conn()
+    sql = "SELECT * FROM price_sqm_history WHERE 1=1"
+    args = []
+    if dev_slug:
+        sql += " AND dev_slug = ?"
+        args.append(dev_slug)
+    if drive_file_id:
+        sql += " AND drive_file_id = ?"
+        args.append(drive_file_id)
+    if zone:
+        sql += " AND zone = ?"
+        args.append(zone)
+    if location:
+        sql += " AND lower(location) LIKE ?"
+        args.append(f"%{location.lower()}%")
+    sql += " ORDER BY captured_at DESC LIMIT ?"
+    args.append(limit)
+    rows = conn.execute(sql, args).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        if col:
+            d["value"] = d.get(col)
+            d["unit_type"] = unit_type
+        out.append(d)
+    return out
+
+
+# ── Operations dashboard persistence ───────────────────────────────────────
+
+def _decode_json(value):
+    if value in (None, ""):
+        return None
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _append_pipeline_job_event(conn: sqlite3.Connection, job_id: int,
+                               stage: str, status: str, *,
+                               progress: dict | list | None = None,
+                               message: str | None = None,
+                               error: str | None = None) -> dict:
+    sequence = conn.execute(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM pipeline_job_events WHERE job_id=?",
+        (job_id,),
+    ).fetchone()[0]
+    cur = conn.execute(
+        """INSERT INTO pipeline_job_events
+           (job_id, sequence, stage, status, progress_json, message, error, occurred_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (job_id, sequence, stage or "updated", status,
+         json.dumps(progress, sort_keys=True) if progress is not None else None,
+         message, error, _now()),
+    )
+    return dict(conn.execute(
+        "SELECT * FROM pipeline_job_events WHERE id=?", (cur.lastrowid,)
+    ).fetchone())
+
+
+def get_job_events(job_id: int, *, after_event_id: int = 0,
+                   limit: int = 100) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM pipeline_job_events
+           WHERE job_id=? AND id>?
+           ORDER BY id LIMIT ?""",
+        (job_id, max(0, int(after_event_id)), max(1, min(int(limit), 500))),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["progress"] = _decode_json(item.pop("progress_json", None))
+        result.append(item)
+    return result
+
+
+def recover_stale_scanner_runs(stale_after_seconds: int = 7200) -> int:
+    """Fail running scanner runs whose worker stopped heartbeating."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1, int(stale_after_seconds)))).isoformat()
+    now = _now()
+    with transaction() as conn:
+        rows = conn.execute(
+            """SELECT id FROM scanner_runs
+               WHERE status='running'
+                 AND COALESCE(heartbeat_at, updated_at, created_at) < ?""",
+            (cutoff,),
+        ).fetchall()
+        if rows:
+            conn.execute(
+                """UPDATE scanner_runs
+                   SET status='failed', stage='stale_recovery',
+                       error_code='stale_heartbeat',
+                       error='scanner worker heartbeat expired',
+                       finished_at=?, heartbeat_at=?, updated_at=?
+                   WHERE status='running'
+                     AND COALESCE(heartbeat_at, updated_at, created_at) < ?""",
+                (now, now, now, cutoff),
+            )
+            run_ids = tuple(row["id"] for row in rows)
+            placeholders = ",".join("?" for _ in run_ids)
+            conn.execute(
+                f"""UPDATE scanner_run_targets
+                    SET status='failed', stage='stale_recovery',
+                        error_code='stale_scanner_run',
+                        error='scanner run heartbeat expired',
+                        finished_at=?, heartbeat_at=?
+                    WHERE run_id IN ({placeholders})
+                      AND status IN ('queued', 'running')""",
+                (now, now, *run_ids),
+            )
+    for row in rows:
+        record_change_event(
+            "scanner_stale_recovered", "error", "scanner",
+            f"Recovered stale scanner run #{row['id']}", run_id=row["id"],
+            details={"cutoff": cutoff},
+            dedupe_key=f"scanner_stale_recovered:{row['id']}",
+        )
+    return len(rows)
+
+
+def create_scanner_run(trigger: str, *, requested_by: str | None = None) -> dict:
+    _require(trigger, SCANNER_TRIGGERS, "scanner trigger")
+    recover_stale_scanner_runs()
+    now = _now()
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute(
+            """SELECT * FROM scanner_runs
+               WHERE status IN ('queued', 'running')
+               ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        if active:
+            conn.commit()
+            result = dict(active)
+            result["already_active"] = True
+            return result
+        cur = conn.execute(
+            """INSERT INTO scanner_runs
+               (trigger, status, stage, requested_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?)""",
+            (trigger, "queued", "queued", requested_by, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM scanner_runs WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+        conn.commit()
+        return dict(row)
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        active = conn.execute(
+            """SELECT * FROM scanner_runs
+               WHERE status IN ('queued', 'running')
+               ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        if active:
+            result = dict(active)
+            result["already_active"] = True
+            return result
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def get_scanner_run(run_id: int) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM scanner_runs WHERE id=?", (run_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_active_scanner_run() -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM scanner_runs
+           WHERE status IN ('queued', 'running')
+           ORDER BY id DESC LIMIT 1"""
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def claim_scanner_run(run_id: int, worker_id: str) -> bool:
+    """Atomically claim a queued scanner run for one dedicated worker."""
+    if not worker_id:
+        raise ValueError("worker_id is required")
+    now = _now()
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE scanner_runs
+               SET status='running', stage='drive_preflight', worker_id=?,
+                   started_at=?, heartbeat_at=?, updated_at=?
+               WHERE id=? AND status='queued'""",
+            (worker_id, now, now, now, run_id),
+        )
+    return cur.rowcount > 0
+
+
+def list_scanner_runs(*, limit: int = 50, offset: int = 0) -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM scanner_runs ORDER BY id DESC LIMIT ? OFFSET ?",
+        (max(1, min(int(limit), 500)), max(0, int(offset))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+_SCANNER_RUN_FIELDS = {
+    "stage", "requested_by", "worker_id", "roots_total", "roots_completed",
+    "developments_observed", "new_developments", "files_observed", "files_added",
+    "files_changed", "files_removed", "files_failed", "error_code", "error",
+}
+
+
+def update_scanner_run(run_id: int, *, status: str | None = None,
+                       stage: str | None = None, **fields) -> bool:
+    if status is not None:
+        _require(status, SCANNER_STATUSES, "scanner status")
+    unknown = set(fields) - _SCANNER_RUN_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported scanner fields: {', '.join(sorted(unknown))}")
+    now = _now()
+    updates: dict[str, object] = {"updated_at": now}
+    if status is not None:
+        updates["status"] = status
+    if stage is not None:
+        updates["stage"] = stage
+    updates.update(fields)
+    if status == "running":
+        updates["started_at"] = now
+        updates["heartbeat_at"] = now
+    elif status in {"succeeded", "failed", "cancelled"}:
+        updates["finished_at"] = now
+        updates["heartbeat_at"] = now
+    elif status is None and (stage is not None or fields):
+        updates["heartbeat_at"] = now
+    values = [updates[key] for key in updates]
+    values.append(run_id)
+    with transaction() as conn:
+        cur = conn.execute(
+            f"UPDATE scanner_runs SET {', '.join(f'{key}=?' for key in updates)} WHERE id=?",
+            values,
+        )
+    return cur.rowcount > 0
+
+
+def heartbeat_scanner_run(run_id: int, *, stage: str | None = None,
+                          worker_id: str | None = None, **counters) -> bool:
+    fields = dict(counters)
+    if worker_id is not None:
+        fields["worker_id"] = worker_id
+    return update_scanner_run(run_id, stage=stage, **fields)
+
+
+def upsert_scanner_target(run_id: int, source_key: str, *,
+                          dev_slug: str | None = None,
+                          mapping_revision: int | None = None,
+                          status: str = "queued", stage: str | None = None,
+                          **fields) -> dict:
+    if not source_key:
+        raise ValueError("source_key is required")
+    allowed = {
+        "files_observed", "files_added", "files_changed", "files_removed",
+        "images_added", "price_lists_added", "price_lists_changed", "error_code",
+        "error", "started_at", "heartbeat_at", "finished_at",
+    }
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(f"unsupported scanner target fields: {', '.join(sorted(unknown))}")
+    _require(status, SCANNER_STATUSES, "scanner target status")
+    now = _now()
+    values = {
+        "dev_slug": dev_slug,
+        "mapping_revision": mapping_revision,
+        "status": status,
+        "stage": stage,
+        **fields,
+    }
+    if status == "running":
+        values.setdefault("started_at", now)
+        values["heartbeat_at"] = now
+    elif status in {"succeeded", "failed", "cancelled"}:
+        values.setdefault("finished_at", now)
+    columns = ["run_id", "source_key", *values]
+    params = [run_id, source_key, *(values[column] for column in values)]
+    with transaction() as conn:
+        conn.execute(
+            f"""INSERT INTO scanner_run_targets ({', '.join(columns)})
+                VALUES ({','.join('?' for _ in columns)})
+                ON CONFLICT(run_id, source_key) DO UPDATE SET
+                  {', '.join(f'{column}=excluded.{column}' for column in values)}""",
+            params,
+        )
+        row = conn.execute(
+            "SELECT * FROM scanner_run_targets WHERE run_id=? AND source_key=?",
+            (run_id, source_key),
+        ).fetchone()
+    return dict(row)
+
+
+def list_scanner_targets(run_id: int, *, limit: int = 1000) -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM scanner_run_targets WHERE run_id=? ORDER BY source_key LIMIT ?",
+        (run_id, max(1, min(int(limit), 10000))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def upsert_source_membership(source_kind: str, source_key: str, *,
+                             folder_id: str | None = None,
+                             observed_name: str | None = None,
+                             mapped_dev_slug: str | None = None,
+                             payload_hash: str | None = None,
+                             status: str = "observed", run_id: int | None = None,
+                             observed_at: str | None = None) -> dict:
+    if not source_kind or not source_key:
+        raise ValueError("source_kind and source_key are required")
+    _require(status, SOURCE_MEMBERSHIP_STATUSES, "source membership status")
+    now = observed_at or _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO source_memberships
+               (source_kind, source_key, folder_id, observed_name, mapped_dev_slug,
+                payload_hash, first_seen_at, last_seen_at, last_seen_run_id,
+                absent_since_at, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(source_kind, source_key) DO UPDATE SET
+                 folder_id=COALESCE(excluded.folder_id, source_memberships.folder_id),
+                 observed_name=COALESCE(excluded.observed_name, source_memberships.observed_name),
+                 mapped_dev_slug=COALESCE(excluded.mapped_dev_slug, source_memberships.mapped_dev_slug),
+                 payload_hash=COALESCE(excluded.payload_hash, source_memberships.payload_hash),
+                 last_seen_at=excluded.last_seen_at, last_seen_run_id=excluded.last_seen_run_id,
+                 absent_since_at=NULL, status=excluded.status""",
+            (source_kind, source_key, folder_id, observed_name, mapped_dev_slug,
+             payload_hash, now, now, run_id, None, status),
+        )
+        row = conn.execute(
+            "SELECT * FROM source_memberships WHERE source_kind=? AND source_key=?",
+            (source_kind, source_key),
+        ).fetchone()
+    return dict(row)
+
+
+def mark_source_memberships_absent(source_kind: str, seen_keys: set[str], *,
+                                   run_id: int | None = None,
+                                   observed_at: str | None = None) -> int:
+    now = observed_at or _now()
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT source_key FROM source_memberships WHERE source_kind=? AND status != 'ignored'",
+            (source_kind,),
+        ).fetchall()
+        absent = [row["source_key"] for row in rows if row["source_key"] not in seen_keys]
+        for source_key in absent:
+            conn.execute(
+                """UPDATE source_memberships
+                   SET status='absent', absent_since_at=COALESCE(absent_since_at,?),
+                       last_seen_run_id=COALESCE(?, last_seen_run_id)
+                   WHERE source_kind=? AND source_key=? AND status != 'ignored'""",
+                (now, run_id, source_kind, source_key),
+            )
+    return len(absent)
+
+
+def list_source_memberships(*, source_kind: str | None = None,
+                            status: str | None = None, limit: int = 1000) -> list[dict]:
+    clauses, values = [], []
+    if source_kind:
+        clauses.append("source_kind=?")
+        values.append(source_kind)
+    if status:
+        _require(status, SOURCE_MEMBERSHIP_STATUSES, "source membership status")
+        clauses.append("status=?")
+        values.append(status)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = get_conn().execute(
+        f"SELECT * FROM source_memberships{where} ORDER BY last_seen_at DESC LIMIT ?",
+        (*values, max(1, min(int(limit), 10000))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def record_change_event(event_type: str, severity: str, source: str,
+                        summary: str, *, dev_slug: str | None = None,
+                        run_id: int | None = None, job_id: int | None = None,
+                        details: dict | list | None = None,
+                        dedupe_key: str | None = None,
+                        occurred_at: str | None = None) -> dict:
+    if not event_type or not severity or not source or not summary:
+        raise ValueError("event_type, severity, source, and summary are required")
+    now = occurred_at or _now()
+    with transaction() as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO change_events
+               (dev_slug, event_type, severity, source, run_id, job_id, summary,
+                details_json, dedupe_key, occurred_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, event_type, severity, source, run_id, job_id, summary,
+             json.dumps(details, sort_keys=True) if details is not None else None,
+             dedupe_key, now),
+        )
+        if cur.rowcount == 0 and dedupe_key:
+            row = conn.execute(
+                "SELECT * FROM change_events WHERE dedupe_key=?", (dedupe_key,)
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM change_events WHERE id=?", (cur.lastrowid,)
+            ).fetchone()
+    return dict(row)
+
+
+def list_change_events(*, after_id: int = 0, dev_slug: str | None = None,
+                       limit: int = 100) -> list[dict]:
+    clauses = ["id > ?"]
+    values: list[object] = [max(0, int(after_id))]
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    rows = get_conn().execute(
+        f"SELECT * FROM change_events WHERE {' AND '.join(clauses)} ORDER BY id LIMIT ?",
+        (*values, max(1, min(int(limit), 500))),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["details"] = _decode_json(item.pop("details_json", None))
+        result.append(item)
+    return result
+
+
+def get_latest_change_event(*, dev_slug: str | None = None) -> dict | None:
+    clauses, values = [], []
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    row = get_conn().execute(
+        f"SELECT * FROM change_events{where} ORDER BY id DESC LIMIT 1", values
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["details"] = _decode_json(result.pop("details_json", None))
+    return result
+
+
+def count_change_events(*, dev_slug: str | None = None,
+                        event_types: set[str] | None = None) -> int:
+    clauses, values = [], []
+    if dev_slug:
+        clauses.append("dev_slug=?")
+        values.append(dev_slug)
+    if event_types:
+        placeholders = ",".join("?" for _ in event_types)
+        clauses.append(f"event_type IN ({placeholders})")
+        values.extend(sorted(event_types))
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return get_conn().execute(
+        f"SELECT COUNT(*) FROM change_events{where}", values
+    ).fetchone()[0]
+
+
+def acknowledge_change_event(event_id: int, *, actor: str | None = None,
+                             resolved: bool = False) -> bool:
+    now = _now()
+    with transaction() as conn:
+        cur = conn.execute(
+            f"""UPDATE change_events SET acknowledged_at=?, acknowledged_by=?
+                {', resolved_at=?' if resolved else ''} WHERE id=?""",
+            (now, actor, now, event_id) if resolved else (now, actor, event_id),
+        )
+    return cur.rowcount > 0
+
+
+def db_development_exists(dev_slug: str) -> bool:
+    return get_conn().execute(
+        "SELECT 1 FROM developments WHERE slug=?", (dev_slug,)
+    ).fetchone() is not None
+
+
+def get_pipeline_state(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM development_pipeline_state WHERE dev_slug=?", (dev_slug,)
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["publication_action"] = _decode_json(result.get("publication_action"))
+    return result
+
+
+def upsert_pipeline_state(dev_slug: str, values: dict) -> dict:
+    if not db_development_exists(dev_slug):
+        raise ValueError(f"unknown development: {dev_slug}")
+    allowed = {
+        "city", "source_state", "source_last_seen_at", "source_last_success_at",
+        "source_changes_count", "usable_images_count", "selected_images_count",
+        "discovered_images_count", "mcp_blocker_count", "mcp_warning_count",
+        "mcp_state", "mcp_draft_revision", "mcp_published_revision",
+        "webflow_blocker_count", "webflow_state", "webflow_draft_revision",
+        "webflow_published_revision", "active_job_id", "publication_action",
+        "publication_issue_count",
+        "last_significant_change_at",
+    }
+    unknown = set(values) - allowed
+    if unknown:
+        raise ValueError(f"unsupported pipeline state fields: {', '.join(sorted(unknown))}")
+    current = get_pipeline_state(dev_slug) or {}
+    merged = {key: current.get(key) for key in allowed}
+    merged.update(values)
+    merged["source_state"] = merged.get("source_state") or "not_observed"
+    merged["mcp_state"] = merged.get("mcp_state") or "blocked"
+    merged["webflow_state"] = merged.get("webflow_state") or "blocked"
+    for key in (
+        "source_changes_count", "usable_images_count", "selected_images_count",
+        "discovered_images_count", "mcp_blocker_count", "mcp_warning_count",
+        "webflow_blocker_count", "publication_issue_count",
+    ):
+        merged[key] = merged.get(key) or 0
+    if merged.get("publication_action") is not None:
+        merged["publication_action"] = json.dumps(
+            merged["publication_action"], sort_keys=True,
+        ) if isinstance(merged["publication_action"], (dict, list)) else str(
+            merged["publication_action"]
+        )
+    merged["updated_at"] = _now()
+    columns = ["dev_slug", *merged]
+    with transaction() as conn:
+        conn.execute(
+            f"""INSERT INTO development_pipeline_state ({', '.join(columns)})
+                VALUES ({','.join('?' for _ in columns)})
+                ON CONFLICT(dev_slug) DO UPDATE SET
+                {', '.join(f'{key}=excluded.{key}' for key in merged)}""",
+            [dev_slug, *(merged[column] for column in merged)],
+        )
+        conn.execute(
+            "SELECT * FROM development_pipeline_state WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+    return get_pipeline_state(dev_slug) or {}
+
+
+def list_pipeline_states(*, q: str | None = None, city: str | None = None,
+                         status: str | None = None, missing_field: str | None = None,
+                         recent_change: bool | None = None,
+                         source_state: str | None = None, mcp_state: str | None = None,
+                         webflow_state: str | None = None, sort: str = "name",
+                         direction: str = "asc", page: int = 1,
+                         page_size: int = 50) -> dict:
+    sort_map = {
+        "name": "d.name", "city": "s.city", "last_change": "s.last_significant_change_at",
+        "updated": "s.updated_at", "source": "s.source_state", "mcp": "s.mcp_state",
+        "webflow": "s.webflow_state", "quick_wins": None,
+    }
+    if sort not in sort_map:
+        raise ValueError(f"unsupported pipeline sort: {sort}")
+    if direction.lower() not in {"asc", "desc"}:
+        raise ValueError("direction must be asc or desc")
+    clauses, values = [], []
+    if q:
+        clauses.append("(lower(d.name) LIKE ? OR lower(d.slug) LIKE ?)")
+        values.extend([f"%{q.lower()}%", f"%{q.lower()}%"])
+    if city:
+        clauses.append("lower(COALESCE(s.city, d.location, d.zone, '')) = ?")
+        values.append(city.lower())
+    if status:
+        if status in LIFECYCLE_STATES:
+            clauses.append("COALESCE(d.lifecycle_state, 'active')=?")
+            values.append(status)
+        elif status == "webflow_needs":
+            clauses.append("s.webflow_state IN ('absent', 'blocked')")
+        elif status == "source_changes":
+            clauses.append("s.source_state='changes_available'")
+        elif status == "ready_to_publish":
+            clauses.append("json_extract(s.publication_action, '$.state') = 'ready'")
+        elif status == "first_publish":
+            clauses.append(
+                "json_extract(s.publication_action, '$.automatic') IS NOT 1 "
+                "AND json_extract(s.publication_action, '$.state') IN "
+                "('ready', 'review_required', 'failed')"
+            )
+        elif status == "quick_fix":
+            # These records have a single persisted publication blocker. They
+            # are deliberately separate from the broad blocked queue so the
+            # operator can clear easy work before opening complex reviews.
+            clauses.append(
+                "json_extract(s.publication_action, '$.state') = 'review_required' "
+                "AND json_extract(s.publication_action, '$.automatic') IS NOT 1 "
+                "AND COALESCE(s.publication_issue_count, -1) = 1"
+            )
+        elif status == "needs_attention":
+            clauses.append(
+                "(json_extract(s.publication_action, '$.state') = 'auto_blocked' "
+                "OR (json_extract(s.publication_action, '$.state') = 'review_required' "
+                "AND json_extract(s.publication_action, '$.automatic') IS NOT 1 "
+                "AND COALESCE(s.publication_issue_count, -1) > 1))"
+            )
+        else:
+            clauses.append("(s.mcp_state=? OR s.webflow_state=?)")
+            values.extend([status, status])
+    if missing_field:
+        clauses.append("s.mcp_blocker_count > 0")
+    if recent_change:
+        clauses.append("s.last_significant_change_at IS NOT NULL")
+    for field, value in (("s.source_state", source_state),
+                         ("s.mcp_state", mcp_state), ("s.webflow_state", webflow_state)):
+        if value:
+            clauses.append(f"{field}=?")
+            values.append(value)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = get_conn()
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM developments d LEFT JOIN development_pipeline_state s ON s.dev_slug=d.slug{where}",
+        values,
+    ).fetchone()[0]
+    page = max(1, int(page))
+    page_size = max(1, min(int(page_size), 100))
+    state_columns = (
+        "city", "source_state", "source_last_seen_at", "source_last_success_at",
+        "source_changes_count", "usable_images_count", "selected_images_count",
+        "discovered_images_count", "mcp_blocker_count", "mcp_warning_count",
+        "mcp_state", "mcp_draft_revision", "mcp_published_revision",
+        "webflow_blocker_count", "webflow_state", "webflow_draft_revision",
+        "webflow_published_revision", "active_job_id", "publication_action",
+        "publication_issue_count",
+        "last_significant_change_at",
+        "updated_at",
+    )
+    select_state = ", ".join(f"s.{column} AS pipeline_{column}" for column in state_columns)
+    if sort == "quick_wins":
+        # Keep fully publishing-ready work at the top, then order review work
+        # by distinct human fixes. This avoids favoring an MCP-ready record
+        # whose Webflow action is still blocked over a true one-field fix.
+        order_by = """
+            CASE
+              WHEN json_extract(s.publication_action, '$.state') = 'ready' THEN 0
+              WHEN json_extract(s.publication_action, '$.state') = 'review_required' THEN 1
+              WHEN json_extract(s.publication_action, '$.state') = 'failed'
+                   AND json_extract(s.publication_action, '$.automatic') IS NOT 1 THEN 2
+              WHEN json_extract(s.publication_action, '$.state') = 'auto_blocked' THEN 3
+              WHEN json_extract(s.publication_action, '$.state') = 'publishing' THEN 4
+              WHEN json_extract(s.publication_action, '$.state') = 'failed' THEN 5
+              WHEN json_extract(s.publication_action, '$.state') IN ('auto_sync', 'published') THEN 6
+              ELSE 7
+            END ASC,
+            COALESCE(s.publication_issue_count, 999) ASC,
+            CASE WHEN s.active_job_id IS NULL THEN 0 ELSE 1 END ASC,
+            s.last_significant_change_at DESC,
+            lower(d.name) ASC,
+            d.slug ASC
+        """
+    else:
+        order_by = f"{sort_map[sort]} {direction.upper()}, d.slug ASC"
+    rows = conn.execute(
+        f"""SELECT d.*, {select_state} FROM developments d
+            LEFT JOIN development_pipeline_state s ON s.dev_slug=d.slug{where}
+            ORDER BY {order_by}
+            LIMIT ? OFFSET ?""",
+        (*values, page_size, (page - 1) * page_size),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["dev_slug"] = item["slug"]
+        for column in state_columns:
+            item[column] = item.pop(f"pipeline_{column}")
+        item["publication_action"] = _decode_json(item.get("publication_action"))
+        result.append(item)
+    return {"total": total, "page": page, "page_size": page_size, "rows": result}
+
+
+class RevisionConflict(RuntimeError):
+    def __init__(self, current_revision: int):
+        self.current_revision = current_revision
+        super().__init__(f"draft revision conflict; current revision is {current_revision}")
+
+
+def get_publication_draft(dev_slug: str, target: str, *,
+                          draft_id: int | None = None) -> dict | None:
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    if draft_id is not None:
+        row = get_conn().execute(
+            "SELECT * FROM publication_drafts WHERE id=? AND dev_slug=? AND target=?",
+            (draft_id, dev_slug, target),
+        ).fetchone()
+    else:
+        row = get_conn().execute(
+            """SELECT * FROM publication_drafts
+               WHERE dev_slug=? AND target=? ORDER BY revision DESC LIMIT 1""",
+            (dev_slug, target),
+        ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    for column in ("generated_payload_json", "overrides_json", "effective_payload_json", "validation_json"):
+        result[column[:-5]] = _decode_json(result.pop(column))
+    return result
+
+
+def save_publication_draft(dev_slug: str, target: str, *,
+                           generated_payload: dict, overrides: dict,
+                           effective_payload: dict, validation_result: dict,
+                           content_hash: str, status: str = "draft",
+                           expected_revision: int | None = None,
+                           base_revision: int | None = None,
+                           actor: str | None = None) -> dict:
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    _require(status, PUBLICATION_DRAFT_STATUSES, "publication draft status")
+    if not db_development_exists(dev_slug):
+        raise ValueError(f"unknown development: {dev_slug}")
+    if not content_hash:
+        raise ValueError("content_hash is required")
+    now = _now()
+    with transaction() as conn:
+        latest = conn.execute(
+            """SELECT revision FROM publication_drafts
+               WHERE dev_slug=? AND target=? ORDER BY revision DESC LIMIT 1""",
+            (dev_slug, target),
+        ).fetchone()
+        current_revision = latest["revision"] if latest else 0
+        if expected_revision is not None and int(expected_revision) != current_revision:
+            raise RevisionConflict(current_revision)
+        revision = current_revision + 1
+        cur = conn.execute(
+            """INSERT INTO publication_drafts
+               (dev_slug, target, revision, base_revision, generated_payload_json,
+                overrides_json, effective_payload_json, validation_json, content_hash,
+                status, created_by, updated_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, target, revision, base_revision,
+             json.dumps(generated_payload, sort_keys=True),
+             json.dumps(overrides, sort_keys=True),
+             json.dumps(effective_payload, sort_keys=True),
+             json.dumps(validation_result, sort_keys=True), content_hash, status,
+             actor, actor, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM publication_drafts WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+    return get_publication_draft(dev_slug, target, draft_id=row["id"]) or {}
+
+
+def update_publication_draft_status(draft_id: int, status: str) -> bool:
+    _require(status, PUBLICATION_DRAFT_STATUSES, "publication draft status")
+    with transaction() as conn:
+        cur = conn.execute(
+            "UPDATE publication_drafts SET status=?, updated_at=? WHERE id=?",
+            (status, _now(), draft_id),
+        )
+    return cur.rowcount > 0
+
+
+def create_publication_revision(dev_slug: str, target: str, *, draft_id: int,
+                                draft_revision: int, content_hash: str,
+                                payload: dict, status: str = "queued",
+                                remote_item_id: str | None = None,
+                                remote_revision: str | None = None,
+                                requested_by: str | None = None,
+                                job_id: int | None = None,
+                                error: str | None = None) -> dict:
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    now = _now()
+    with transaction() as conn:
+        draft = conn.execute(
+            """SELECT id, revision, content_hash FROM publication_drafts
+               WHERE id=? AND dev_slug=? AND target=?""",
+            (draft_id, dev_slug, target),
+        ).fetchone()
+        if not draft:
+            raise ValueError("publication draft not found")
+        if draft["revision"] != draft_revision or draft["content_hash"] != content_hash:
+            raise RevisionConflict(draft["revision"])
+        cur = conn.execute(
+            """INSERT INTO publication_revisions
+               (dev_slug, target, draft_id, draft_revision, content_hash, payload_json,
+                status, remote_item_id, remote_revision, requested_by, job_id, error, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, target, draft_id, draft_revision, content_hash,
+             json.dumps(payload, sort_keys=True), status, remote_item_id,
+             remote_revision, requested_by, job_id, error, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+    return dict(row)
+
+
+def get_publication_revision(dev_slug: str, target: str, *, draft_id: int,
+                             draft_revision: int, content_hash: str,
+                             status: str = "succeeded") -> dict | None:
+    """Return an existing publication for an exact immutable draft snapshot."""
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    row = get_conn().execute(
+        """SELECT * FROM publication_revisions
+           WHERE dev_slug=? AND target=? AND draft_id=? AND draft_revision=?
+             AND content_hash=? AND status=?
+           ORDER BY id DESC LIMIT 1""",
+        (dev_slug, target, draft_id, draft_revision, content_hash, status),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+def update_publication_revision(revision_id: int, *, status: str,
+                                remote_item_id: str | None = None,
+                                remote_revision: str | None = None,
+                                job_id: int | None = None,
+                                error: str | None = None) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE publication_revisions SET status=?, remote_item_id=COALESCE(?, remote_item_id),
+                remote_revision=COALESCE(?, remote_revision), job_id=COALESCE(?, job_id),
+                error=?, published_at=CASE WHEN ?='succeeded' THEN ? ELSE published_at END
+                WHERE id=?""",
+            (status, remote_item_id, remote_revision, job_id, error,
+             status, _now(), revision_id),
+        )
+    return cur.rowcount > 0
+
+
+def get_latest_publication_revision(dev_slug: str, target: str, *,
+                                    status: str = "succeeded") -> dict | None:
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    row = get_conn().execute(
+        """SELECT * FROM publication_revisions
+           WHERE dev_slug=? AND target=? AND status=?
+           ORDER BY draft_revision DESC, id DESC LIMIT 1""",
+        (dev_slug, target, status),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def slugify(name: str) -> str:
+    """'404 Tulum' -> '404-tulum'; 'A-Nah Hunab' -> 'a-nah-hunab'."""
+    import re
+    s = re.sub(r"[^a-z0-9\s-]", "", name.lower())
+    s = re.sub(r"[\s-]+", "-", s).strip("-")
+    return s or "unknown"
+
+
+def load_json(path: Path) -> dict | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)

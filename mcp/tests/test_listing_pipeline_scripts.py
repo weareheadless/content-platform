@@ -1,0 +1,802 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for the staged Property Listings helper scripts."""
+import unittest
+import importlib.util
+import json
+import tempfile
+import os
+from pathlib import Path
+from unittest import mock
+from types import SimpleNamespace
+
+
+def _load_script(name: str):
+    path = Path(__file__).resolve().parent.parent / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+create_listing_from_mcp = _load_script("create_listing_from_mcp")
+complete_listing_from_mcp = _load_script("complete_listing_from_mcp")
+sync_webflow_price_docs = _load_script("sync_webflow_price_docs")
+backfill_price_sqm = _load_script("backfill_price_sqm")
+
+
+class ListingPipelineScriptTest(unittest.TestCase):
+    def test_publication_snapshot_helpers_prefer_pinned_values(self):
+        payload = {
+            "structured": {"description": "Pinned"},
+            "price_per_sqm": {"currency": "USD", "values": {"studio": 2500}},
+            "size_m2_min": 40,
+            "size_m2_max": 60,
+        }
+        with mock.patch.dict(
+            os.environ,
+            {create_listing_from_mcp.publication_snapshot.PAYLOAD_ENV:
+             json.dumps(payload)},
+            clear=False,
+        ):
+            snapshot = create_listing_from_mcp.publication_snapshot.load_payload()
+
+        self.assertEqual(
+            create_listing_from_mcp.publication_snapshot.structured(
+                snapshot, {"description": "Mutable"},
+            ),
+            {"description": "Pinned"},
+        )
+        self.assertEqual(
+            create_listing_from_mcp.publication_snapshot.price_sqm_rows(snapshot),
+            [{"currency": "USD", "studio": 2500,
+              "size_m2_min": 40, "size_m2_max": 60}],
+        )
+
+    def test_publication_snapshot_normalizes_old_encoded_description(self):
+        snapshot = {"structured": {"description": "Tulum&amp;#x27;s"}}
+
+        self.assertEqual(
+            create_listing_from_mcp.publication_snapshot.structured(snapshot),
+            {"description": "Tulum's"},
+        )
+
+    def test_publication_snapshot_filters_grouped_source_documents(self):
+        snapshot = {
+            "documents": {
+                "primary": [{"type": "price_list", "name": "prices.pdf"}],
+                "secondary": [{"type": "developer_profile", "name": "cv.pdf"}],
+            },
+        }
+        docs = [
+            {"drive_file_id": "price", "drive_name": "prices.pdf"},
+            {"drive_file_id": "profile", "drive_name": "cv.pdf"},
+            {"drive_file_id": "other", "drive_name": "other.pdf"},
+        ]
+
+        filtered = create_listing_from_mcp.publication_snapshot.filter_documents(
+            docs, snapshot, "documents",
+        )
+
+        self.assertEqual(
+            [doc["drive_file_id"] for doc in filtered], ["price", "profile"],
+        )
+
+    def test_image_metadata_matches_compressed_local_file(self):
+        name, mime = create_listing_from_mcp.image_upload_metadata(
+            {"drive_name": "1 Recamara"}, Path("/tmp/file.webp"), "alto-mare",
+        )
+
+        self.assertEqual(name, "1-Recamara.webp")
+        self.assertEqual(mime, "image/webp")
+
+    def test_image_metadata_replaces_original_extension(self):
+        name, mime = create_listing_from_mcp.image_upload_metadata(
+            {"drive_name": "Acceso.png"}, Path("/tmp/file.webp"), "alto-mare",
+        )
+
+        self.assertEqual(name, "Acceso.webp")
+        self.assertEqual(mime, "image/webp")
+
+    def test_image_selection_retains_an_amenity_image(self):
+        images = [{"drive_file_id": str(i)} for i in range(10)]
+        images.append({"drive_file_id": "amenity", "caption_category": "amenity"})
+
+        selected = create_listing_from_mcp.select_image_documents(images)
+
+        self.assertEqual(len(selected), 10)
+        self.assertIn("amenity", {doc["drive_file_id"] for doc in selected})
+
+    def test_image_selection_excludes_construction_updates(self):
+        images = [
+            {"drive_file_id": "construction", "fresh_tag": "construction"},
+            {"drive_file_id": "marketing"},
+            {"drive_file_id": "amenity", "caption_category": "amenity"},
+        ]
+
+        selected = create_listing_from_mcp.select_image_documents(images)
+
+        self.assertNotIn("construction", {doc["drive_file_id"] for doc in selected})
+        self.assertEqual(
+            {doc["drive_file_id"] for doc in selected}, {"marketing", "amenity"},
+        )
+
+    def test_image_documents_excludes_construction_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marketing_path = Path(tmp) / "marketing.webp"
+            construction_path = Path(tmp) / "construction.webp"
+            marketing_path.write_bytes(b"marketing")
+            construction_path.write_bytes(b"construction")
+            docs = [
+                {"drive_file_id": "construction", "mime_type": "image/webp",
+                 "local_path": str(construction_path),
+                 "fresh_tag": "construction"},
+                {"drive_file_id": "marketing", "mime_type": "image/webp",
+                 "local_path": str(marketing_path)},
+            ]
+
+            images = create_listing_from_mcp.image_documents(docs)
+
+        self.assertEqual([doc["drive_file_id"] for doc in images], ["marketing"])
+
+    def test_existing_construction_image_fields_are_replaced(self):
+        construction_caption = "Excavation site with sandy ground"
+        current = {
+            "thumbnail-image": {"url": "old", "alt": construction_caption},
+            "slider-images": [{"url": "old", "alt": construction_caption}],
+            "amenity-slider": [{"url": "amenity", "alt": "Pool"}],
+        }
+        candidates = {
+            "thumbnail-image": {"url": "new-thumb"},
+            "slider-images": [{"url": "new-slider"}],
+        }
+        stale_fields = create_listing_from_mcp.construction_image_fields(
+            current, [{"fresh_tag": "construction", "caption": construction_caption}],
+        )
+
+        changed = create_listing_from_mcp.replace_construction_image_fields(
+            current, candidates, stale_fields,
+        )
+
+        self.assertEqual(changed["thumbnail-image"]["url"], "new-thumb")
+        self.assertEqual(changed["slider-images"][0]["url"], "new-slider")
+        self.assertNotIn("amenity-slider", changed)
+
+    def test_existing_image_repair_preserves_populated_slots(self):
+        current = {
+            "thumbnail-image": {"url": "thumb"},
+            "square-image-2": {"url": "square-2"},
+            "slider-images": [{"url": str(i)} for i in range(4)],
+        }
+        candidates = {
+            "thumbnail-image": {"url": "new-thumb"},
+            "square-image-1": {"url": "square-1"},
+            "square-image-2": {"url": "new-square-2"},
+            "slider-images": [{"url": str(i)} for i in range(6)],
+        }
+
+        changed = create_listing_from_mcp.merge_missing_image_fields(current, candidates)
+
+        self.assertNotIn("thumbnail-image", changed)
+        self.assertEqual(changed["square-image-1"]["url"], "square-1")
+        self.assertEqual(changed["slider-images"], candidates["slider-images"])
+
+    def test_documentation_payload_contains_required_file_reference(self):
+        payload = sync_webflow_price_docs.build_documentation_item_payload(
+            {"name": "Alto Mare"},
+            {"price-list-url": {
+                "fileId": "asset-1", "url": "https://cdn.example/asset-1.pdf",
+            }},
+        )
+
+        self.assertEqual(payload["name"], "Alto Mare - Documentation")
+        self.assertEqual(payload["slug"], "alto-mare-documentation")
+        self.assertEqual(payload["price-list-url"], {
+            "fileId": "asset-1", "url": "https://cdn.example/asset-1.pdf",
+        })
+        self.assertIsNone(payload["developer-profile-url"])
+
+    def test_documentation_payload_carries_all_supported_document_types(self):
+        refs = {
+            field: {"fileId": f"{field}-id", "url": f"https://cdn.example/{field}"}
+            for field in sync_webflow_price_docs.DOCUMENT_FIELDS
+        }
+
+        payload = sync_webflow_price_docs.build_documentation_item_payload(
+            {"name": "Alpha"}, refs,
+        )
+
+        self.assertEqual(
+            {field for field in sync_webflow_price_docs.DOCUMENT_FIELDS
+             if payload[field]},
+             set(sync_webflow_price_docs.DOCUMENT_FIELDS),
+        )
+
+    def test_documentation_name_matching_ignores_spacing(self):
+        self.assertTrue(
+            complete_listing_from_mcp._documentation_name_matches(
+                "Deja Vu - Documentation", "DejaVu",
+            )
+        )
+
+    def test_documentation_update_uses_collection_level_items_shape(self):
+        self.assertEqual(
+            sync_webflow_price_docs._update_items_payload(
+                "item-1", {"brochure-url": {"fileId": "asset-1"}},
+            ),
+            {"items": [{
+                "id": "item-1",
+                "fieldData": {"brochure-url": {"fileId": "asset-1"}},
+            }]},
+        )
+
+    def test_oversized_pdf_uses_cached_derivative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.pdf"
+            source.write_bytes(b"%PDF-" + b"x" * sync_webflow_price_docs.WEBFLOW_DOCUMENT_MAX_BYTES)
+            cache_dir = Path(tmp) / "cache"
+            cached = cache_dir / "source-md5.pdf"
+            cached.parent.mkdir()
+            cached.write_bytes(b"compressed")
+            document = {
+                "path": str(source), "md5": "source-md5",
+                "mime_type": "application/pdf",
+            }
+            with mock.patch.object(
+                sync_webflow_price_docs, "UPLOAD_CACHE_DIR", cache_dir,
+            ), mock.patch(
+                "mcp_server.compressor.compress_pdf_to_limit",
+                return_value=cached,
+            ) as compress:
+                path, mime = sync_webflow_price_docs._prepare_upload(document)
+
+        self.assertEqual(path, cached)
+        self.assertEqual(mime, "application/pdf")
+        compress.assert_not_called()
+
+    def test_readback_state_rejects_skipped_file(self):
+        with self.assertRaisesRegex(RuntimeError, "brochure-url"):
+            sync_webflow_price_docs._state_refs_from_readback(
+                {"brochure-url": None},
+                {"brochure-url": {"doc_name": "brochure.pdf", "md5": "hash"}},
+            )
+
+    def test_document_selection_uses_newest_local_source_per_field(self):
+        from mcp_server import catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            documents = []
+            for doc_type, field in sync_webflow_price_docs.DOCUMENT_FIELD_BY_TYPE.items():
+                path = root / f"{doc_type}.pdf"
+                path.write_bytes(doc_type.encode("utf-8"))
+                documents.append({
+                    "doc_type": doc_type,
+                    "drive_name": f"{doc_type}.pdf",
+                    "local_path": str(path),
+                    "drive_file_id": doc_type,
+                    "modified_time": "2026-01-01T00:00:00Z",
+                })
+
+            old_price = root / "old-price.pdf"
+            new_price = root / "new-price.pdf"
+            old_price.write_bytes(b"old")
+            new_price.write_bytes(b"new")
+            documents.extend([
+                {"doc_type": "price_list", "drive_name": "old-price.pdf",
+                 "local_path": str(old_price), "drive_file_id": "old-price",
+                 "modified_time": "2025-01-01T00:00:00Z"},
+                {"doc_type": "price_list", "drive_name": "new-price.pdf",
+                 "local_path": str(new_price), "drive_file_id": "new-price",
+                 "modified_time": "2026-02-01T00:00:00Z"},
+                {"doc_type": "developer_profile", "drive_name": "wrong.pdf",
+                 "local_path": str(new_price), "drive_file_id": "wrong",
+                 "relevance": "mismatch", "modified_time": "2026-03-01T00:00:00Z"},
+            ])
+
+            with mock.patch.object(catalog, "effective_document_type",
+                                   side_effect=lambda _slug, doc: doc["doc_type"]):
+                selected = sync_webflow_price_docs._selected_documents(
+                    "alpha", documents, None,
+                )
+
+        self.assertEqual(
+            set(selected), set(sync_webflow_price_docs.DOCUMENT_FIELDS),
+        )
+        self.assertEqual(selected["price-list-url"]["doc_name"], "new-price.pdf")
+        self.assertNotEqual(
+            selected["developer-profile-url"]["doc_name"], "wrong.pdf",
+        )
+
+    def test_documentation_state_migrates_price_only_shape(self):
+        state = sync_webflow_price_docs._state_document_refs({
+            "md5": "hash", "file_id": "asset", "url": "https://cdn.example/file",
+        })
+
+        self.assertEqual(state, {
+            "price-list-url": {
+                "md5": "hash", "file_id": "asset",
+                "url": "https://cdn.example/file",
+            },
+        })
+
+    def test_reference_fields_cover_all_property_listing_template_relations(self):
+        dev = {"location": "Playa del Carmen", "property_type": "Condo"}
+        with mock.patch.dict(create_listing_from_mcp.os.environ, {
+            "WEBFLOW_CITIES_COLLECTION_ID": "cities",
+            "WEBFLOW_PROPERTY_TYPES_COLLECTION_ID": "types",
+            "WEBFLOW_LISTING_TYPES_COLLECTION_ID": "listing-types",
+            "WEBFLOW_BEDROOMS_COLLECTION_ID": "bedrooms",
+        }, clear=False), \
+             mock.patch.object(create_listing_from_mcp, "_resolve_ref",
+                               side_effect=["city-1", "type-1", "listing-1"]), \
+             mock.patch.object(
+                 create_listing_from_mcp.ws,
+                 "get_webflow_item_ids_by_field_list",
+                 return_value=["bed-1", "bed-2"],
+             ):
+            refs = create_listing_from_mcp.resolve_reference_fields(
+                dev,
+                [{"price_1_bed": 100}, {"price_2_bed": 200}],
+                object(),
+            )
+
+        self.assertEqual(refs, {
+            "city-2": "city-1",
+            "available-property-types": ["type-1"],
+            "listing-type": "listing-1",
+            "bedrooms": ["bed-1", "bed-2"],
+        })
+
+    def test_reference_fields_fall_back_to_live_taxonomy_aliases(self):
+        dev = {"location": "Tulum Country", "property_type": "Casas"}
+        with mock.patch.dict(create_listing_from_mcp.os.environ, {
+            "WEBFLOW_CITIES_COLLECTION_ID": "cities",
+            "WEBFLOW_PROPERTY_TYPES_COLLECTION_ID": "types",
+            "WEBFLOW_LISTING_TYPES_COLLECTION_ID": "listing-types",
+        }, clear=False), \
+             mock.patch.object(
+                 create_listing_from_mcp,
+                 "_resolve_ref",
+                 side_effect=[None, "city-1", None, "type-1", "listing-1"],
+             ):
+            refs = create_listing_from_mcp.resolve_reference_fields(dev, [], object())
+
+        self.assertEqual(refs, {
+            "city-2": "city-1",
+            "available-property-types": ["type-1"],
+            "listing-type": "listing-1",
+        })
+
+    def test_marketer_is_not_written_as_developer(self):
+        marketer_only = create_listing_from_mcp.build_core_listing_fields(
+            {"slug": "alpha", "zone": "Centro", "marketer": "THE AGENCY"},
+            {}, [],
+        )
+        self.assertNotIn("developer", marketer_only)
+
+        with_developer = create_listing_from_mcp.build_core_listing_fields(
+            {"slug": "alpha", "developer": "IN-CAP",
+             "marketer": "THE AGENCY"},
+            {}, [],
+        )
+        self.assertEqual(with_developer["developer"], "IN-CAP")
+
+    def test_generated_sections_do_not_inject_marketer_as_developer(self):
+        prompts = []
+
+        def fake_llm(prompt, max_tokens=1024, json_mode=False):
+            prompts.append(prompt)
+            if json_mode:
+                return ('{"wellness_and_recreation_html":"<p>Wellness</p>",'
+                        '"services_and_comfort_html":"<p>Services</p>",'
+                        '"social_and_entertainment_html":"<p>Social</p>"}')
+            return "<p>Section</p>"
+
+        with mock.patch.object(create_listing_from_mcp, "_llm", side_effect=fake_llm):
+            create_listing_from_mcp.generate_html_sections(
+                {"name": "Alpha", "marketer": "THE AGENCY"},
+                {"amenities": ["pool"], "description": "A development"},
+            )
+
+        self.assertNotIn("THE AGENCY", "\n".join(prompts))
+
+    def test_generated_html_converts_markdown_bold(self):
+        self.assertEqual(
+            create_listing_from_mcp._wrap_html(
+                "A **bold fact** for investors.", "Introduction",
+            ),
+            "A <strong>bold fact</strong> for investors.",
+        )
+
+    def test_existing_plain_description_is_detected_as_legacy_html_fallback(self):
+        self.assertTrue(
+            create_listing_from_mcp._is_description_fallback(
+                "<p>Beh K&amp;#x27;eech is in Tulum.</p>",
+                "Beh K'eech is in Tulum.",
+            )
+        )
+        self.assertFalse(
+            create_listing_from_mcp._is_description_fallback(
+                "<p><strong>Beh Keech</strong> is positioned for buyers.</p>",
+                "Beh Keech is in Tulum.",
+            )
+        )
+        self.assertEqual(
+            complete_listing_from_mcp._wrap(
+                "A **bold fact** for investors.", "Investment Thesis",
+            ),
+            "A <strong>bold fact</strong> for investors.",
+        )
+
+    def test_prices_payload_falls_back_to_development_price_range(self):
+        payload = complete_listing_from_mcp.build_prices_item_payload(
+            {"name": "Alpha", "price_range": "2,000,000 - 3,000,000 MXN"},
+            {},
+        )
+
+        self.assertEqual(
+            payload["q-price-usd-min"],
+            round(complete_listing_from_mcp.cur.convert(2_000_000, "MXN", "USD")),
+        )
+        self.assertEqual(
+            payload["q-price-usd-max"],
+            round(complete_listing_from_mcp.cur.convert(3_000_000, "MXN", "USD")),
+        )
+        self.assertFalse(
+            complete_listing_from_mcp.prices_item_write_body(payload)["isDraft"]
+        )
+
+    def test_supporting_prices_collection_is_published_independently(self):
+        response = mock.Mock(status_code=200)
+        with mock.patch.object(
+            complete_listing_from_mcp.requests, "post", return_value=response,
+        ) as post:
+            complete_listing_from_mcp.publish_collection_items(
+                "prices", ["price-1"],
+            )
+
+        post.assert_called_once_with(
+            f"{complete_listing_from_mcp.API_BASE}/collections/prices/items/publish",
+            headers=mock.ANY, json={"itemIds": ["price-1"]}, timeout=30,
+        )
+
+    def test_size_only_backfill_preserves_existing_price_values(self):
+        table = (
+            "| Unit | Construction m2 | Price |\n"
+            "|---|---:|---:|\n"
+            "| A | 68 | $2,000,000 |\n"
+            "| B | 92 | $3,000,000 |\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            text_path = Path(tmp) / "prices.txt"
+            text_path.write_text(table, encoding="utf-8")
+            doc = {"doc_type": "price_list", "drive_file_id": "fid",
+                   "text_path": str(text_path), "md5": "md5"}
+            row = {"currency": "MXN", "studio": 73500,
+                   **{column: None for column in backfill_price_sqm.db.PRICE_SQM_COLUMNS
+                      if column != "studio"}}
+            with mock.patch.object(backfill_price_sqm.db, "get_documents",
+                                   return_value=[doc]), \
+                 mock.patch.object(backfill_price_sqm.db, "get_price_sqm",
+                                   return_value=row), \
+                 mock.patch.object(backfill_price_sqm.price_sqm, "store_price_sqm") as store, \
+                 mock.patch.object(backfill_price_sqm.price_sqm, "capture_history") as history:
+                count = backfill_price_sqm.backfill_sizes_dev(
+                    {"slug": "alpha", "name": "Alpha"},
+                )
+
+        self.assertEqual(count, 1)
+        data = store.call_args.args[2]
+        self.assertEqual(data["price_per_sqm"]["studio"], 73500)
+        self.assertEqual(data["size_m2_min"], 68)
+        self.assertEqual(data["size_m2_max"], 92)
+        history.assert_called_once()
+
+    def test_investment_analysis_delegates_to_investment_brief(self):
+        brief = complete_listing_from_mcp.rc._gib
+        generated = {
+            "html": "<div>thesis</div>",
+            "summary_html": "<div>summary</div>",
+            "rating": "Strategic Asset",
+            "rating_score": 82,
+            "developer_name": "Verified Developer",
+            "developer_details": {"name": "Verified Developer"},
+            "delivery_date": "June 2027",
+        }
+
+        with mock.patch.object(
+            brief, "generate_investment_brief", return_value=generated,
+        ) as generate:
+            result = complete_listing_from_mcp.rc.investment_analysis(
+                "Alpha", "Tulum", "Condo", "$100,000 USD", 100000,
+                "2 Bedroom", [], "Description", None, "June 2027",
+                psqm_rows=[], total_units=33,
+                 total_units_source="features 33 units",
+                 completed_projects=["Chukum-Nah"],
+                 developer_experience_years=7,
+                 developer_profile_paths=["profile-a", "profile-b"],
+             )
+
+        generate.assert_called_once()
+        payload = generate.call_args.args[0]
+        self.assertEqual(payload["development_name"], "Alpha")
+        self.assertEqual(payload["unit_prices"][0]["total_m2"], 80)
+        self.assertNotIn("availability", payload["unit_prices"][0])
+        self.assertTrue(payload["unit_prices"][0]["_representative_typology"])
+        self.assertEqual(payload["unit_prices"][0]["_pricing_source"], "price_range")
+        self.assertEqual(payload["total_units"], 33)
+        self.assertEqual(payload["completed_projects"], ["Chukum-Nah"])
+        self.assertEqual(payload["developer_experience_years"], 7)
+        self.assertEqual(payload["developer_profile_url"], "profile-a")
+        self.assertEqual(payload["developer_profile_urls"], ["profile-a", "profile-b"])
+        self.assertEqual(result["investment_thesis_html"], "<div>thesis</div>")
+        self.assertEqual(result["verified_developer_name"], "Verified Developer")
+        self.assertEqual(brief.GEMINI_SEARCH_MODEL,
+                         complete_listing_from_mcp.rc.mcp_config.GEMINI_SEARCH_MODEL)
+
+    def test_inventory_context_uses_total_units_and_bedroom_types(self):
+        brief = complete_listing_from_mcp.rc._gib
+        context = brief.parse_inventory_data({
+            "total_units": 33,
+            "unit_prices": [
+                {"bedrooms": 1, "total_m2": 65,
+                 "_representative_typology": True},
+                {"bedrooms": 2, "total_m2": 90,
+                 "_representative_typology": True},
+            ],
+        })
+
+        self.assertIn("33 total units", context)
+        self.assertIn("1 Bed", context)
+        self.assertIn("2 Bed", context)
+        self.assertNotIn("Available Inventory", context)
+        self.assertNotIn("2x", context)
+        self.assertIn("not a count of available units", context)
+
+    def test_legacy_unit_rows_are_not_reported_as_current_inventory(self):
+        brief = complete_listing_from_mcp.rc._gib
+        context = brief.parse_inventory_data({
+            "unit_prices": [{
+                "availability": "available", "bedrooms": 2,
+                "total_m2": 90,
+            }],
+        })
+
+        self.assertNotIn("Available Inventory", context)
+        self.assertNotIn("2x", context)
+        self.assertEqual(context, "Detailed inventory data unavailable.")
+
+    def test_source_claim_guard_corrects_track_record_and_scarcity_copy(self):
+        brief = complete_listing_from_mcp.rc._gib
+        html = (
+            '<div class="report-container">'
+            '<div><strong>Risk:</strong> High execution risk due to an '
+            'unverified developer with no completed projects.</div>'
+            '<li><strong>Scarcity Factor:</strong> Only two units available.</li>'
+            '</div>'
+        )
+
+        sanitized, changed = brief._sanitize_contradictory_source_claims(
+            html,
+            {"name": "Namus", "completed_projects": []},
+            "The 5th project of Namus features 33 units.",
+            33,
+            True,
+        )
+
+        self.assertTrue(changed)
+        self.assertIn("Namus", sanitized)
+        self.assertIn("fifth project", sanitized)
+        self.assertIn("33 total units", sanitized)
+        self.assertNotIn("no completed projects", sanitized.lower())
+        self.assertNotIn("only two units", sanitized.lower())
+
+    def test_reused_text_writers_use_mcp_provider_configuration(self):
+        rc = complete_listing_from_mcp.rc
+        with mock.patch.object(
+            rc.mcp_extractor, "chat_completion", return_value=("answer", "stop")
+        ) as completion:
+            result = rc._mcp_text_completion("prompt", max_tokens=128)
+
+        self.assertEqual(result, "answer")
+        kwargs = completion.call_args.kwargs
+        self.assertEqual(kwargs["model"], rc.mcp_config.TEXT_MODEL_ACTUAL)
+        self.assertEqual(kwargs["api_key"], rc.mcp_config.TEXT_API_KEY)
+        self.assertEqual(kwargs["base_url"], rc.mcp_config.TEXT_BASE_URL)
+        self.assertEqual(kwargs["max_tokens"], 128)
+
+    def test_brief_generation_uses_gemini_google_search_grounding(self):
+        brief = complete_listing_from_mcp.rc._gib
+        search_response_text = json.dumps({
+            "developer_name": "Known Developer",
+            "developer_summary": "No official source verified.",
+            "years_of_experience": 0,
+            "completed_projects": [],
+            "market_context": "unavailable",
+            "rental_context": "unavailable",
+            "sources": [],
+        })
+        writer_response_text = json.dumps({
+            "analysis_html": '<div class="report-container"><p>Thesis</p></div>',
+            "executive_summary_html": "<p>Summary</p>",
+            "metadata": {
+                "rating_tier": "High-Yield Opportunity",
+                "alpha_score": 81,
+                "delivery_date_display": "June 2027",
+                "developer_name_final": "Known Developer",
+            },
+        })
+
+        class _Models:
+            def __init__(self):
+                self.calls = []
+
+            def generate_content(self, **kwargs):
+                self.calls.append(kwargs)
+                return SimpleNamespace(text=search_response_text)
+
+        client = SimpleNamespace(models=_Models())
+        search_tool = object()
+        search_config = object()
+        with mock.patch.object(brief, "GEMINI_API_KEY", "test-key"), \
+             mock.patch.object(brief, "get_gemini_client", return_value=client), \
+             mock.patch.object(brief, "call_deepseek_text", return_value=writer_response_text) as writer, \
+             mock.patch.object(brief, "analyze_developer_from_url", side_effect=[
+                 {"name": "Known Developer", "reputation_summary": "Tulum builder",
+                  "years_of_experience": 9, "completed_projects": ["Project One"]},
+                 {"name": "Known Developer", "reputation_summary": "CDMX builder",
+                  "years_of_experience": 12, "completed_projects": ["Project Two"]},
+             ]) as profile_analysis, \
+             mock.patch.object(brief.types, "GoogleSearch", return_value=object()) as search, \
+             mock.patch.object(brief.types, "Tool", return_value=search_tool) as tool, \
+             mock.patch.object(brief.types, "GenerateContentConfig",
+                               return_value=search_config) as config:
+            result = brief.generate_investment_brief({
+                "development_name": "Alpha",
+                "city": "Tulum",
+                "listing_type": "DEVELOPMENT",
+                "delivery_status_text": "June 2027",
+                "delivery_date": "June 2027",
+                "price_usd_min": 100000,
+                "price_usd_range_display": "$100,000 USD",
+                "unit_prices": [{
+                    "availability": "available",
+                    "pricing_options": [{"price": 100000}],
+                    "currency": "USD",
+                    "total_m2": 50,
+                    "bedrooms": 2,
+                }],
+                "location_features": ["La Veleta"],
+                 "developer_name": "Known Developer",
+                 "developer_profile_urls": ["profile-a", "profile-b"],
+                 "visual_intelligence_summary": {},
+                "inventory_analysis_summary": "",
+            })
+
+        search.assert_called_once_with()
+        tool.assert_called_once_with(google_search=search.return_value)
+        config.assert_called_once_with(
+            tools=[search_tool], temperature=0.0, max_output_tokens=1600,
+            response_mime_type="application/json",
+        )
+        self.assertEqual(client.models.calls[0]["model"], brief.GEMINI_SEARCH_MODEL)
+        self.assertEqual(client.models.calls[0]["config"], search_config)
+        self.assertIn("Use Google Search", client.models.calls[0]["contents"])
+        self.assertIn("direct official primary source", client.models.calls[0]["contents"])
+        self.assertIn("Reddit", client.models.calls[0]["contents"])
+        self.assertIn("research_sources", writer.call_args.args[0])
+        self.assertIn("Do not call a", writer.call_args.args[0])
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertEqual(
+            profile_analysis.call_args_list,
+            [mock.call("profile-a"), mock.call("profile-b")],
+        )
+        self.assertIn("Project One", writer.call_args.args[0])
+        self.assertIn("Project Two", writer.call_args.args[0])
+        self.assertIn("Thesis", result["html"])
+        self.assertIn("width: 100%; max-width: none;", result["html"])
+        self.assertEqual(result["rating_score"], 81)
+
+    def test_unverified_adverse_claims_are_removed_but_good_analysis_remains(self):
+        brief = complete_listing_from_mcp.rc._gib
+        html = (
+            '<div class="report-container">'
+            '<p>Entry pricing is attractive for a completed asset in this zone.</p>'
+            '<p>Documented post-delivery mismanagement by Podio Capital left residents locked out of common areas.</p>'
+            '<div><strong>Risk:</strong> This creates a toxic operational environment.</div>'
+            '</div>'
+        )
+
+        sanitized, changed = brief._sanitize_unverified_adverse_claims(html, [])
+
+        self.assertTrue(changed)
+        self.assertIn("Entry pricing is attractive", sanitized)
+        self.assertIn("No official primary source verified", sanitized)
+        self.assertNotIn("mismanagement", sanitized.lower())
+        self.assertNotIn("locked out", sanitized.lower())
+        self.assertNotIn("toxic operational", sanitized.lower())
+
+    def test_each_adverse_element_needs_matching_source_support(self):
+        brief = complete_listing_from_mcp.rc._gib
+        html = (
+            '<div class="report-container">'
+            '<p>An official notice supports the documented mismanagement finding.</p>'
+            '<p>Residents were locked out of common areas.</p>'
+            '</div>'
+        )
+
+        sanitized, changed = brief._sanitize_unverified_adverse_claims(
+            html, [{"supports": "Official notice supports mismanagement."}],
+        )
+
+        self.assertTrue(changed)
+        self.assertIn("documented mismanagement", sanitized)
+        self.assertNotIn("locked out of common areas", sanitized)
+
+    def test_adverse_claim_requires_a_grounded_official_source(self):
+        brief = complete_listing_from_mcp.rc._gib
+        url = "https://records.example.gov/hoa/notice"
+        grounded = {url}
+        records = [{
+            "url": url,
+            "source_type": "government",
+            "supports": "Official notice confirms the HOA lockout dispute",
+        }]
+
+        self.assertEqual(
+            brief._official_sources(records, grounded, adverse=True),
+            [{
+                "url": url,
+                "source_type": "government",
+                "supports": "Official notice confirms the HOA lockout dispute",
+            }],
+        )
+        self.assertEqual(brief._official_sources(records, set(), adverse=True), [])
+        self.assertEqual(
+            brief._official_sources(
+                [{**records[0], "url": "https://www.reddit.com/r/realestate/comments/1"}],
+                {"https://reddit.com/r/realestate/comments/1"},
+                adverse=True,
+            ),
+            [],
+        )
+
+    def test_local_developer_profile_uses_mcp_text_route(self):
+        brief = complete_listing_from_mcp.rc._gib
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(complete_listing_from_mcp.mcp_extractor,
+                               "extract_text_fitz", return_value="Developer profile text"), \
+             mock.patch.object(brief, "call_deepseek_text", return_value=json.dumps({
+                 "name": "Verified Developer",
+                 "reputation_summary": "Track record",
+                 "years_of_experience": 12,
+                 "completed_projects": ["Project One"],
+             })) as writer:
+            profile_path = Path(tmp) / "developer.pdf"
+            profile_path.write_bytes(b"pdf bytes")
+            result = brief.analyze_developer_from_url(str(profile_path))
+
+        writer.assert_called_once()
+        self.assertIn("Developer profile text", writer.call_args.args[0])
+        self.assertEqual(result["name"], "Verified Developer")
+
+    def test_pinned_developer_profiles_are_all_selected_for_the_thesis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            older = Path(tmp) / "older.pdf"
+            newer = Path(tmp) / "newer.pdf"
+            older.write_bytes(b"older")
+            newer.write_bytes(b"newer")
+            sources = complete_listing_from_mcp._developer_profile_sources(
+                "alpha", [
+                    {"doc_type": "developer_profile", "local_path": str(older),
+                     "modified_time": "2025-01-01", "relevance": "developer"},
+                    {"doc_type": "developer_profile", "local_path": str(newer),
+                     "modified_time": "2026-01-01", "relevance": "developer"},
+                ],
+            )
+
+        self.assertEqual(sources, [str(newer), str(older)])
+
+
+if __name__ == "__main__":
+    unittest.main()

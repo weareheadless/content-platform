@@ -1,0 +1,29 @@
+<aside class="pulse-rail pulse-reader-rail" aria-label="Historia y documento seleccionados">
+  <span class="pulse-rail-heading">HISTORIA SELECCIONADA · DOCUMENTO</span>
+  <button class="pulse-reader-back" type="button" data-pulse-reader-back>← VOLVER AL FEED</button>
+  <div class="pulse-document-reader" data-pulse-reader>
+    <div class="pulse-reader-empty" data-pulse-reader-empty><span class="pulse-reader-empty-label">SELECTOR DE DOCUMENTOS</span><strong>Elige un titular</strong><p>El documento de la actualización seleccionada aparecerá aquí.</p></div>
+  </div>
+  <template data-pulse-reader-document-template>
+    <div class="pulse-reader-document">
+      <div class="pulse-reader-top"><span class="pulse-reader-category" data-pulse-reader-category>ACTUALIZACIÓN</span><span class="pulse-reader-time" data-pulse-reader-time>HACE UN MOMENTO</span></div>
+      <h3 class="pulse-reader-title" data-pulse-reader-title></h3>
+      <div class="pulse-reader-context"><strong data-pulse-reader-development></strong><span data-pulse-reader-context></span></div>
+      <p class="pulse-reader-summary" data-pulse-reader-summary hidden></p>
+      <section class="pulse-source-document"><div class="pulse-source-heading"><span>LA MISMA HISTORIA · DOCUMENTO COMPLETO</span><span data-pulse-source-kind><span data-pulse-record-source>REGISTRO DEL CATÁLOGO</span><span data-pulse-pdf-source hidden>FUENTE PDF</span></span></div>
+        <div class="pulse-source-body" data-pulse-source-body></div>
+        <img class="pulse-reader-image" data-pulse-reader-image hidden alt="" loading="lazy">
+        <iframe class="pulse-document-frame" data-pulse-pdf-frame hidden title="PDF de la fuente original" loading="lazy" referrerpolicy="no-referrer"></iframe>
+        <a class="pulse-source-link" data-pulse-source-link hidden target="_blank" rel="noopener noreferrer">ABRIR DOCUMENTO ORIGINAL</a>
+      </section>
+      <a class="pulse-listing-link" data-pulse-listing-link hidden target="_blank" rel="noopener noreferrer">ABRIR FICHA DEL DESARROLLO ↗</a>
+    </div>
+  </template>
+  <section class="pulse-price-monitor" aria-label="Monitor de precios">
+    <div class="pulse-module-heading"><span>MONITOR DE PRECIOS</span><span class="pulse-price-dot"></span></div>
+    <strong class="pulse-price-number" data-pulse-price-value>—</strong>
+    <div class="pulse-price-meta"><span data-pulse-price-unit></span><span> · </span><span data-pulse-price-city>TODOS LOS MERCADOS</span><span> · </span><span data-pulse-price-description>mediana del precio publicado</span></div>
+    <div class="pulse-price-coverage"><span><span data-pulse-price-covered>0</span> / <span data-pulse-price-total>0</span> propiedades en catálogo</span><span><strong data-pulse-price-percent>0</strong>% observado</span></div>
+    <p class="pulse-price-disclaimer">Los precios publicados no son datos de transacciones. La cobertura de precios es independiente del feed de novedades.</p>
+  </section>
+</aside>

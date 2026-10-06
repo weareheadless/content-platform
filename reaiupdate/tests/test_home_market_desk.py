@@ -1,0 +1,117 @@
+from webflow.home_market_desk import build_home_market_desk
+
+
+def _package(city="Playa del Carmen", slug="playa-del-carmen", as_of="2026-09-21T11:30:00Z"):
+    return {
+        "schema_version": "city-brochure.v1",
+        "city": {"name": city, "slug": slug},
+        "as_of": as_of,
+        "market_state": "Selective growth",
+        "availability": {"state": "partial", "priced_developments": 118, "total_developments": 185},
+        "metrics": {"median_price_sqm": {"value": 68550, "currency": "MXN", "unit": "MXN/m²"}},
+        "research": {
+            "research_status": "grounded",
+            "market_thesis": "<p>Buyer choice has widened in selected areas.</p><script>alert(1)</script>",
+            "tailwinds": ["Transit investment supports access."],
+            "headwinds": ["Full unit-level inventory is not available."],
+            "gaps": ["Utility details remain incomplete."],
+        },
+        "research_manifest": {"confidence": "High", "source_count": 43, "grounding_source_count": 32},
+        "validation": {"publication_ready": True},
+        "shortlist": [
+            {
+                "property_listing_id": "listing-1",
+                "development_name": "Casa Centro",
+                "public_url": "https://www.casamigo.net/property/casa-centro",
+                "image_url": "https://cdn.casamigo.net/casa.jpg",
+                "image_alt": "Casa Centro exterior",
+                "neighborhood": "Centro",
+                "price_usd_min": 150000,
+                "price_usd_max": 220000,
+                "price_source": "webflow_api_default_price",
+                "price_per_sqm": 4200,
+                "change_label": "New this week",
+                "opportunity_category": "Value Opportunity",
+            },
+            {
+                "property_listing_id": "bad-url",
+                "development_name": "Unsafe Link",
+                "public_url": "javascript:alert(1)",
+                "image_url": "https://cdn.casamigo.net/unsafe.jpg",
+                "price_usd_min": 100000,
+                "price_usd_max": 120000,
+            },
+        ],
+    }
+
+
+def test_home_market_desk_exposes_buyer_fields_not_partial_inventory_claims():
+    pulse = {
+        "as_of": "2026-09-24T17:00:00Z",
+        "coverage": {"active_developments": 723, "priced_developments": 314, "history_developments": 352},
+        "metrics": [{
+            "scope": "city", "city": "Playa del Carmen", "currency": "MXN", "unit_type": "1_bed",
+            "median_price_sqm": 70000, "p25_price_sqm": 65000, "p75_price_sqm": 76000,
+            "development_count": 12, "total_developments": 185, "fresh_development_count": 12,
+            "trend_state": "insufficient_history", "matched_developments": 1, "change_percent": None,
+        }],
+    }
+    result = build_home_market_desk(
+        {"playa-del-carmen": _package()},
+        {"results": [{"slug": "playa-del-carmen", "publication_ready": True}]},
+        pulse,
+        now="2026-09-25T00:00:00Z",
+    )
+    city = result["cities"][0]
+    assert result["regional"]["active_developments"] == 723
+    assert city["brief_status"] == "current"
+    assert city["pricing_coverage"] == {"priced": 118, "total": 185, "percent": 64}
+    assert city["listings"][0]["price_usd_min"] == 150000
+    assert city["listings"][0]["brief_label"] == "New to this brief"
+    assert "availability" not in city["listings"][0]
+    assert "unit" not in city["listings"][0]
+    assert city["pulse_metrics"][0]["change_percent"] is None
+    assert "<script" not in city["thesis"]
+    assert all(item["url"].startswith("https://www.casamigo.net/") for item in city["listings"])
+
+
+def test_home_market_desk_suppresses_stale_or_failed_city_shortlists():
+    packages = {
+        "playa-del-carmen": _package(),
+        "puerto-morelos": _package("Puerto Morelos", "puerto-morelos", "2026-09-10T00:00:00Z"),
+    }
+    result = build_home_market_desk(
+        packages,
+        {"failed": [{"slug": "puerto-morelos", "status": "failed"}]},
+        {"coverage": {}, "metrics": []},
+        now="2026-09-25T00:00:00Z",
+    )
+    playa = next(city for city in result["cities"] if city["slug"] == "playa-del-carmen")
+    puerto = next(city for city in result["cities"] if city["slug"] == "puerto-morelos")
+    assert playa["brief_status"] == "current"
+    assert playa["listings"]
+    assert puerto["brief_status"] == "refresh_failed"
+    assert puerto["listings"] == []
+
+
+def test_home_market_desk_can_fill_brochure_layout_with_four_valid_developments():
+    package = _package()
+    package["shortlist"] = [
+        {
+            "property_listing_id": f"listing-{index}",
+            "development_name": f"Casa {index}",
+            "public_url": f"https://www.casamigo.net/property/casa-{index}",
+            "image_url": f"https://cdn.casamigo.net/casa-{index}.jpg",
+            "price_usd_min": 150000 + index * 1000,
+        }
+        for index in range(1, 7)
+    ]
+    result = build_home_market_desk(
+        {"playa-del-carmen": package},
+        {"results": [{"slug": "playa-del-carmen", "publication_ready": True}]},
+        {"coverage": {}, "metrics": []},
+        now="2026-09-25T00:00:00Z",
+    )
+    listings = result["cities"][0]["listings"]
+    assert len(listings) == 4
+    assert [item["id"] for item in listings] == ["listing-1", "listing-2", "listing-3", "listing-4"]

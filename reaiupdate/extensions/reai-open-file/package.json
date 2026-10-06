@@ -1,0 +1,21 @@
+{
+  "name": "reai-open-file",
+  "displayName": "REAI Open File (Split Editor)",
+  "description": "Opens REAI dev_data JSON files from the admin app's News tab in a split editor group beside the current editor.",
+  "version": "0.0.1",
+  "publisher": "reai",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onUri",
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {},
+  "scripts": {}
+}

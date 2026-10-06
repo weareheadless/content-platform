@@ -1,0 +1,36 @@
+{
+  "city": "Puerto Morelos",
+  "executive_summary": "The investment thesis for Puerto Morelos is defined by a critical conflict between national tourism trends and regional performance indicators. While aggregate national data from DATATUR for early 2025 showed a robust +21.7% YoY increase in hotel occupancy, this masks a concerning trend in the immediate vicinity. Official data for the key regional bellwether, Cancún, reveals a -2.8% YoY decline in hotel occupancy for February 2025. Our synthesized view is that the hyper-competitive Riviera Maya corridor may be experiencing market saturation or losing share, even as Mexico's broader tourism sector grows. This regional cooling is compounded by macro headwinds, including recessionary signals from the primary U.S. consumer market and persistently high domestic interest rates in Mexico. The complete absence of specific quantitative or qualitative data for Puerto Morelos itself elevates uncertainty, making any investment contingent on extensive, on-the-ground due diligence.",
+  "final_recommendation": "Proceed with Caution",
+  "macro_economic_context": {
+    "us_drivers": "The U.S. market, the primary source of demand, presents a conflicted picture. While consumers' assessment of the present situation has improved, their forward-looking expectations have fallen to recessionary levels. This pessimism, combined with expectations of higher U.S. interest rates, could significantly dampen tourism and real estate purchases. A strengthening USD offers increased purchasing power for American buyers but also signals a risk-off environment that could slow investment flows into Mexico.",
+    "mexico_drivers": "Mexico's domestic economy shows resilience with strong Q3 2025 GDP growth (1.1%), but faces significant headwinds. The central bank's high policy rate of 11.25%, maintained to combat inflation that remains well above target (4.63% vs 3.0%), elevates mortgage and construction financing costs, constraining the local market. Furthermore, fiscal risks associated with the downgraded state oil company, Pemex, pose a contingent liability that could trigger peso volatility and impact investor confidence."
+  },
+  "local_market_analysis": {
+    "growth_drivers": [
+      "Strategic location between the major hubs of Cancún and Playa del Carmen, offering access to the Cancún International Airport while maintaining a distinct, quieter town identity.",
+      "Positioning as a 'boutique' destination focused on ecotourism, diving (given its famous reef), and a more relaxed lifestyle, potentially attracting a demographic less sensitive to mega-resort trends."
+    ],
+    "market_dynamics": "A significant data conflict defines the current market. Official national data from DATATUR for early 2025 indicated a +21.7% YoY surge in hotel occupancy across selected centers. However, more recent and geographically relevant official data for the regional proxy, Cancún, showed a -2.8% YoY decline for February 2025. Our synthesized view is that the national tourism boom is not uniform, and the Riviera Maya specifically is facing headwinds, potentially from market saturation or increased competition. This suggests that price appreciation and rental yield growth in the corridor may be moderating. The lack of any direct official data for Puerto Morelos makes it impossible to determine if it is bucking this regional trend or being pulled down by it.",
+    "on_the_ground_factors": "No qualitative intelligence was provided on local factors such as public safety, specific infrastructure projects (e.g., Tren Maya impact), community development, or sargassum mitigation efforts. This represents a significant information gap and a primary area for deep due diligence.",
+    "neighborhood_hotspots": [
+      {
+        "neighborhood_name": "Centro",
+        "analysis": "No specific intelligence was provided for any neighborhood, including the traditional town center. Analysis of investment potential at a sub-market level is not possible with the available data."
+      }
+    ]
+  },
+  "risk_assessment": {
+    "macro_risks": [
+      "A U.S. recession, which is strongly signaled by the consumer Expectations Index, would directly curtail demand from the primary international buyer and tourist market for Riviera Maya real estate."
+    ],
+    "regional_and_environmental_risks": [
+      "The increasing frequency and severity of sargassum seaweed events pose a persistent and unpredictable threat to the region's primary asset—its beaches and coastal appeal—which can directly impact tourism, occupancy rates, and property values.",
+      "Intense competition and potential market saturation across the Riviera Maya corridor could lead to price stagnation and pressure on rental yields, as suggested by the negative occupancy trend in Cancún."
+    ],
+    "local_risks": [
+      "The primary local risk is that Puerto Morelos's performance is tied to the cooling regional trend. This concern is directly supported by the 'quantitative_official' data point showing a -2.8% YoY decline in hotel occupancy in neighboring Cancún. Without conflicting local data showing outperformance, we must assume the regional trend is the dominant force."
+    ]
+  },
+  "investor_profile": "The ideal investor for this market is a long-term, value-oriented buyer, not a momentum speculator. They must have a high tolerance for uncertainty and be prepared to fund extensive, on-the-ground due diligence to fill the critical information gaps identified in this analysis. The investor should be capitalized to withstand potential short-to-medium term market softness driven by U.S. economic headwinds and regional market saturation."
+}

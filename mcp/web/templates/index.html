@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Casamigo — Development listings</title>
+<style>
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; color:#1a2233; line-height:1.6; padding:32px 20px; }
+  .wrap { max-width:720px; margin:0 auto; }
+  h1 { font-size:1.4rem; }
+  ul { list-style:none; padding:0; columns:2; column-gap:32px; }
+  li { margin:6px 0; }
+  a { color:#0e7490; text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  .muted { color:#64748b; font-size:.85rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🏠 Casamigo — development listings</h1>
+  <p class="muted">Server-rendered dynamic listings, embeddable via iframe. Contact/forms live on the Webflow page.</p>
+  <ul>
+    {% for d in devs %}
+    <li><a href="/dev/{{ d.slug }}">{{ d.name }}</a>{% if d.location %} <span class="muted">— {{ d.location }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+</div>
+</body>
+</html>

@@ -1,0 +1,35 @@
+{
+  "city": "Cozumel",
+  "executive_summary": "The investment thesis for Cozumel is defined by a critical divergence in Mexico's national tourism trends. Official data from DATATUR ('quantitative_official') reveals a robust surge in cruise passenger arrivals (+8.9% YoY through July 2025), contrasting sharply with a weak and volatile year for international air arrivals (which were down -2.0% YoY as of May before a recent recovery). Our synthesis is that Cozumel, as a world-leading cruise port, is a primary beneficiary of the booming maritime sector, making it a significant outperformer relative to destinations more dependent on air travel. This specialized strength is promising but is set against a backdrop of declining national hotel occupancy (-1.5% YoY) and significant macroeconomic headwinds, including U.S. recessionary fears and high domestic interest rates in Mexico.",
+  "final_recommendation": "Proceed with Caution",
+  "macro_economic_context": {
+    "us_drivers": "The U.S. market presents a conflicted picture. A strong USD increases purchasing power for American buyers; however, this is overshadowed by deeply pessimistic consumer outlooks for the future. The Expectations Index remains at a level historically signaling a recession, which could significantly dampen demand for tourism and international real estate investment.",
+    "mexico_drivers": "Mexico's economy shows domestic resilience with strong Q3 GDP growth of 1.1%. However, the investment climate is constrained by BANXICO's high policy rate of 11.25% to combat persistent inflation (4.63% in Q3 2025), which elevates mortgage and construction costs. A significant fiscal risk associated with the state-owned oil company, Pemex, adds a layer of sovereign-level uncertainty."
+  },
+  "local_market_analysis": {
+    "growth_drivers": [
+      "Exceptional strength in the cruise tourism sector. National cruise passenger arrivals are up a significant +8.9% year-over-year as of July 2025 (source_type: quantitative_official, DATATUR). As a primary global destination, Cozumel is uniquely positioned to capitalize on this specific, high-growth segment.",
+      "Demonstrated historical resilience. A 2020 study of the 2019 sargassum crisis showed Cozumel's local economy grew +0.5% even as the broader Riviera Maya region contracted by -3.3%, indicating an ability to outperform regional peers during periods of environmental stress (source_type: qualitative_news, historical data)."
+    ],
+    "market_dynamics": "A significant data conflict at the national level defines the current market. Official data from DATATUR shows a stark divergence: while international air arrivals have been weak for most of 2025 (e.g., -2.0% YoY through May), cruise passenger arrivals have surged by +8.9% YoY. Our synthesized view is that Mexico's tourism markets are bifurcating. Cozumel, as one of the world's top cruise ports, is capturing the significant upside of this trend, insulating it from the softness seen in the air travel market that more heavily affects other destinations. This dynamic is further complicated by a persistent nationwide decline in hotel occupancy (-1.5% YoY), which suggests that even with strong cruise arrivals, the lodging market may face headwinds from increased supply or changing travel patterns.",
+    "on_the_ground_factors": "Current intelligence on local safety, infrastructure development, and community sentiment is not available in the provided briefing. Historical reports suggest a functioning public-private partnership for addressing environmental challenges like sargassum, but a current assessment is required.",
+    "neighborhood_hotspots": [
+      {
+        "neighborhood_name": "Centro",
+        "analysis": "No specific intelligence on neighborhood-level performance or real estate dynamics was provided in the briefing. On-the-ground due diligence is required to identify specific investment hotspots."
+      }
+    ]
+  },
+  "risk_assessment": {
+    "macro_risks": [
+      "A U.S. economic downturn, as signaled by the consistently low Consumer Expectations Index, which would directly reduce the primary source of tourism and real estate investment for the region."
+    ],
+    "regional_and_environmental_risks": [
+      "The recurrence of a severe sargassum season remains a major environmental and economic threat. While Cozumel has shown resilience in the past, a catastrophic event could still negatively impact tourism and property values."
+    ],
+    "local_risks": [
+      "The market's heavy dependence on the cruise industry creates significant concentration risk. While there are no qualitative mentions of a 'bubble', the hard data from DATATUR ('quantitative_official') showing a national decline in hotel occupancy (-1.5% YoY) directly contradicts a narrative of demand-driven overheating. This suggests a potential risk of lodging oversupply, which could compress rental yields even as arrival numbers grow."
+    ]
+  },
+  "investor_profile": "The ideal investor for Cozumel is a specialist with a high risk tolerance who understands the cruise industry ecosystem. They should be focused on assets that directly serve this niche (e.g., short-term rentals catering to cruise tourists, commercial property in high-traffic port areas) rather than the broader, weaker air-travel-dependent market. The investor must be prepared for volatility driven by U.S. economic health and be capitalized to withstand potential environmental or segment-specific downturns."
+}

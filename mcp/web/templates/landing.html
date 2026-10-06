@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{ dev.name }} — Casamigo Intelligence</title>
+<style>
+  :root{
+    --ink:#0a0a0a;
+    --paper:#ffffff;
+    --accent:#ff6314;
+    --accent-soft:rgba(255,99,20,.08);
+    --muted:#6b7280;
+    --line:#e8e8e8;
+    --dark:#0a0a0a;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+  body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--paper);line-height:1.5}
+
+  /* ── Header band ─────────────────────────────────────────────── */
+  .hd{background:var(--dark);color:#fff;padding:40px 0 40px}
+  .hd .in{max-width:1280px;margin:0 auto;padding:0 24px}
+  .hd-grid{display:grid;grid-template-columns:1fr 1.2fr;gap:44px;align-items:center}
+  @media(max-width:860px){.hd-grid{grid-template-columns:1fr;gap:28px}.hd{padding:30px 0}}
+
+  /* ── Banner carousel ────────────────────────────────────────── */
+  .hd-carousel{position:relative;border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,.16);background:#141414}
+  .c-track{display:flex;transition:transform .55s cubic-bezier(.4,0,.2,1)}
+  .c-slide{min-width:100%;position:relative}
+  .c-slide img{width:100%;height:clamp(280px,34vw,440px);object-fit:cover;display:block}
+  .c-cap{position:absolute;left:0;right:0;bottom:0;padding:44px 64px 40px;font-size:.88rem;font-weight:500;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.86))}
+  .c-btn{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:40px;border-radius:50%;border:1px solid rgba(255,255,255,.28);background:rgba(0,0,0,.5);color:#fff;font-size:1.3rem;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .15s ease;z-index:2}
+  .c-btn:hover{background:var(--accent);border-color:var(--accent)}
+  .c-prev{left:12px}
+  .c-next{right:12px}
+  .c-dots{position:absolute;bottom:14px;left:0;right:0;display:flex;justify-content:center;gap:7px;z-index:2}
+  .c-dot{width:8px;height:8px;border-radius:999px;background:rgba(255,255,255,.45);border:0;cursor:pointer;padding:0;transition:all .2s ease}
+  .c-dot.on{background:var(--accent);width:22px}
+  .brand{display:flex;align-items:center;gap:10px;font-size:.7rem;font-weight:700;letter-spacing:.24em;text-transform:uppercase;color:#8a8a8a;margin-bottom:20px}
+  .brand .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px rgba(255,99,20,.18)}
+  .brand b{color:#fff;font-weight:800}
+  h1{margin:0;font-size:clamp(1.5rem,3vw,2rem);font-weight:800;letter-spacing:-.015em;line-height:1.12}
+  .sub{margin-top:8px;color:#a3a3a3;font-size:.95rem;font-weight:500}
+  .pills{margin-top:20px;display:flex;flex-wrap:wrap;gap:8px}
+  .pill{display:inline-flex;align-items:center;gap:7px;font-size:.78rem;font-weight:600;color:#d4d4d4;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:6px 13px}
+  .pill b{color:#fff;font-weight:700}
+  .pill .acc{color:var(--accent);font-weight:700}
+
+  /* ── Body ────────────────────────────────────────────────────── */
+  .wrap{max-width:1280px;margin:0 auto;padding:32px 24px 64px}
+  .sec{margin:34px 0}
+  .lbl{display:flex;align-items:center;gap:10px;font-size:.7rem;font-weight:800;letter-spacing:.2em;text-transform:uppercase;color:var(--muted);margin-bottom:16px}
+  .lbl::before{content:"";width:20px;height:3px;background:var(--accent);border-radius:2px}
+  .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+  .box{border:1px solid var(--line);border-radius:14px;padding:20px;background:#fff}
+  .box h3{margin:0 0 6px;font-size:.8rem;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+  .price{font-size:clamp(1.25rem,2.6vw,1.65rem);font-weight:800;color:var(--accent);letter-spacing:-.01em;line-height:1.15;margin-top:8px}
+  .price small{font-size:.7rem;font-weight:600;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;display:block;margin-top:5px}
+  table.psqm{width:100%;border-collapse:collapse;margin-top:12px;font-size:.9rem}
+  table.psqm th{text-align:left;font-size:.66rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);padding:6px 4px;border-bottom:2px solid var(--ink)}
+  table.psqm th:last-child{text-align:right}
+  table.psqm td{padding:9px 4px;border-bottom:1px solid var(--line)}
+  table.psqm td.v{text-align:right;font-family:var(--mono);font-weight:600;color:var(--ink)}
+  table.psqm tr:last-child td{border-bottom:0}
+  .kv{margin-top:10px;display:grid;gap:0}
+  .kv .row{display:flex;justify-content:space-between;gap:14px;font-size:.9rem;padding:9px 0;border-bottom:1px dashed var(--line)}
+  .kv .row:last-child{border-bottom:0}
+  .kv .k{color:var(--muted)}
+  .kv .v{font-weight:700;text-align:right}
+  .desc{font-size:.97rem;color:#333;margin:20px 0 0;line-height:1.65}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+  .chip{font-size:.78rem;font-weight:600;color:var(--ink);background:#f5f5f5;border:1px solid var(--line);border-radius:999px;padding:5px 12px}
+  .chip::before{content:"·";color:var(--accent);font-weight:800;margin-right:6px}
+  .note{margin-top:20px;font-size:.82rem;color:#7a2c00;background:var(--accent-soft);border:1px solid rgba(255,99,20,.28);border-radius:10px;padding:11px 14px}
+  .note b{color:var(--accent)}
+
+  /* ── Docs / construction / footer ────────────────────────────── */
+  .docs{display:flex;flex-wrap:wrap;gap:10px}
+  .doc{display:inline-flex;align-items:center;gap:9px;font-size:.85rem;font-weight:600;color:#fff;background:var(--ink);border:1px solid var(--ink);border-radius:9px;padding:10px 16px;text-decoration:none;transition:background .16s ease,border-color .16s ease}
+  .doc:hover{background:var(--accent);border-color:var(--accent)}
+  .doc .ar{color:var(--accent);font-weight:800;transition:color .16s ease}
+  .doc:hover .ar{color:#fff}
+  .cons{border-left:3px solid var(--accent);padding:9px 0 9px 15px;margin:10px 0;font-size:.9rem}
+  .cons b{font-weight:700}
+  .cons a{color:var(--accent);font-weight:600;text-decoration:none}
+  .cons a:hover{text-decoration:underline}
+  .foot{margin-top:38px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:.78rem;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+  .foot .dotw{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+  .foot .end{margin-left:auto;letter-spacing:.16em;text-transform:uppercase;font-weight:700;font-size:.68rem}
+  .empty{color:var(--muted);font-size:.9rem;padding:28px;text-align:center;border:1px dashed var(--line);border-radius:12px}
+</style>
+</head>
+<body>
+<header class="hd">
+  <div class="in hd-grid">
+    <div class="hd-left">
+      <div class="brand"><span class="dot"></span>Casamigo <b>Intelligence</b></div>
+      <h1>{{ dev.name }}</h1>
+      {% if dev.property_type or dev.zone %}
+      <div class="sub">{% if dev.property_type %}{{ dev.property_type }}{% endif %}{% if dev.property_type and dev.zone %} · {% endif %}{% if dev.zone %}{{ dev.zone }}{% endif %}</div>
+      {% endif %}
+      <div class="pills">
+        {% if dev.location %}<span class="pill">{{ dev.location }}</span>{% endif %}
+        {% if dev.delivery %}<span class="pill">Delivery <b>{{ dev.delivery }}</b>{% if dev.delivery_status %}<span class="acc">{{ dev.delivery_status.replace('_', ' ') }}</span>{% endif %}</span>{% endif %}
+        {% if dev.developer %}<span class="pill">Developer {{ dev.developer }}</span>{% endif %}
+      </div>
+    </div>
+    {% if gallery %}
+    <div class="hd-carousel">
+      <div class="c-track">
+        {% for g in gallery[:8] %}
+        <div class="c-slide">
+          <img src="{{ g.url }}" alt="{{ g.caption or g.name }}" loading="lazy">
+          {% if g.caption %}<div class="c-cap">{{ g.caption }}</div>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% if gallery|length > 1 %}
+      <button class="c-btn c-prev" aria-label="Previous">&#8249;</button>
+      <button class="c-btn c-next" aria-label="Next">&#8250;</button>
+      <div class="c-dots">
+        {% for g in gallery[:8] %}<button class="c-dot{% if loop.first %} on{% endif %}" aria-label="Slide {{ loop.index }}"></button>{% endfor %}
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+</header>
+
+<div class="wrap">
+
+  <div class="sec">
+    <div class="grid2">
+      {% if structured.price_range or price_per_sqm_rows %}
+      <div class="box">
+        <h3>Price</h3>
+        {% if structured.price_range %}<div class="price">{{ structured.price_range }}{% if structured.currency and structured.currency != 'unknown' %}<small>{{ structured.currency }}</small>{% endif %}</div>{% endif %}
+        {% if price_per_sqm_rows %}
+        <table class="psqm">
+          <thead><tr><th>Unit</th><th>Price / m²</th></tr></thead>
+          <tbody>
+          {% for r in price_per_sqm_rows %}<tr><td>{{ r.label }}</td><td class="v">~{{ r.value_fmt }}</td></tr>{% endfor %}
+          </tbody>
+        </table>
+        {% endif %}
+      </div>
+      {% endif %}
+      <div class="box">
+        <h3>Overview</h3>
+        <div class="kv">
+          {% if structured.unit_types %}<div class="row"><span class="k">Unit types</span><span class="v">{{ structured.unit_types }}</span></div>{% endif %}
+          {% if structured.region %}<div class="row"><span class="k">Region</span><span class="v">{{ structured.region }}</span></div>{% endif %}
+          {% if dev.property_type %}<div class="row"><span class="k">Type</span><span class="v">{{ dev.property_type }}</span></div>{% endif %}
+          {% if dev.delivery %}<div class="row"><span class="k">Delivery</span><span class="v">{{ dev.delivery }}</span></div>{% endif %}
+          {% if structured.financing_plan %}<div class="row"><span class="k">Financing</span><span class="v">{{ structured.financing_plan }}</span></div>{% endif %}
+        </div>
+      </div>
+    </div>
+    {% if structured.description %}<p class="desc">{{ structured.description }}</p>{% endif %}
+    {% if structured.amenities %}
+    <div class="chips">{% for a in structured.amenities %}<span class="chip">{{ a }}</span>{% endfor %}</div>
+    {% endif %}
+    {% if confidence_pct is not none and confidence_pct < 70 %}
+    <div class="note"><b>Data quality:</b> partial ({{ confidence_pct }}%) — the official documents below are the source of truth for exact prices and availability.</div>
+    {% endif %}
+  </div>
+
+  {% if not gallery %}
+  <div class="sec">
+    <div class="lbl">Gallery</div>
+    <div class="empty">No gallery images digitized yet.</div>
+  </div>
+  {% endif %}
+
+  {% if construction %}
+  <div class="sec">
+    <div class="lbl">Construction Progress</div>
+    {% for c in construction %}
+    <div class="cons"><b>{{ (c.timestamp or '')[:10] }}</b> — {{ c.caption or c.name }} <a href="{{ c.url }}" target="_blank">view ↗</a></div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if primary or secondary %}
+  <div class="sec">
+    <div class="lbl">Official Documents</div>
+    <div class="docs">
+      {% for d in primary %}<a class="doc" href="{{ d.url }}" target="_blank">{{ d.label }}{% if d.name %} — {{ d.name }}{% endif %}<span class="ar">↗</span></a>{% endfor %}
+      {% for d in secondary %}<a class="doc" href="{{ d.url }}" target="_blank">{{ d.label }}{% if d.name %} — {{ d.name }}{% endif %}<span class="ar">↗</span></a>{% endfor %}
+    </div>
+    {% if other %}<p class="foot" style="margin:16px 0 0;border:0;padding:0">Plus {{ other|length }} more document(s) on request.</p>{% endif %}
+  </div>
+  {% endif %}
+
+  <div class="foot">
+    <span class="dotw"></span>
+    <span>{{ stats.total_documents }} documents · {{ stats.total_images }} images{% if dev.last_verified %} · last verified {{ dev.last_verified }}{% endif %}</span>
+    <span class="end">Casamigo Intelligence</span>
+  </div>
+
+</div>
+<script>
+(function () {
+  var box = document.querySelector('.hd-carousel');
+  if (!box) return;
+  var track = box.querySelector('.c-track');
+  var slides = track.children;
+  var n = slides.length;
+  if (n < 2) return;  // single image: no slider needed
+  var dots = box.querySelectorAll('.c-dot');
+  var i = 0, timer = null;
+  function go(j) {
+    i = (j + n) % n;
+    track.style.transform = 'translateX(-' + (i * 100) + '%)';
+    for (var d = 0; d < dots.length; d++) dots[d].classList.toggle('on', d === i);
+  }
+  box.querySelector('.c-prev').addEventListener('click', function () { go(i - 1); });
+  box.querySelector('.c-next').addEventListener('click', function () { go(i + 1); });
+  for (var d = 0; d < dots.length; d++) {
+    (function (idx) { dots[idx].addEventListener('click', function () { go(idx); }); })(d);
+  }
+  function play() { if (!timer) timer = setInterval(function () { go(i + 1); }, 5000); }
+  function stop() { if (timer) { clearInterval(timer); timer = null; } }
+  box.addEventListener('mouseenter', stop);
+  box.addEventListener('mouseleave', play);
+  play();
+})();
+</script>
+</body>
+</html>

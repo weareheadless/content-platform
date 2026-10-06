@@ -1,0 +1,300 @@
+# -*- coding: utf-8 -*-
+"""
+MCP Catalog — central configuration.
+
+All paths are relative to the /MCP root so the whole system is self-contained
+and independent from /REAIupdate (the website pipeline). The only read-only
+inputs from REAIupdate are the BaseTotal snapshot and the dev_data/*.json
+seed files.
+"""
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load .env from /REAIupdate (shared secrets: OpenRouter, Drive, Brevo).
+load_dotenv(Path(os.getenv("REAI_ROOT", "/REAIupdate")) / ".env")
+# Also load a local /MCP/.env if present (MCP-specific overrides).
+# override=True so MCP's own .env can replace shared values (e.g. a dedicated
+# OpenRouter key) instead of being silently ignored by python-dotenv's default
+# no-override behaviour.
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
+
+# ── Root ────────────────────────────────────────────────────────────────────
+MCP_ROOT = Path(os.getenv("MCP_ROOT", "/MCP"))
+
+# ── Data & storage ─────────────────────────────────────────────────────────
+DATA_DIR = Path(os.getenv("MCP_DATA_DIR", MCP_ROOT / "data"))
+STORAGE_DIR = Path(os.getenv("MCP_STORAGE_DIR", MCP_ROOT / "storage"))
+LOGS_DIR = Path(os.getenv("MCP_LOGS_DIR", MCP_ROOT / "logs"))
+
+CATALOG_DB = DATA_DIR / "mcp_catalog.db"
+LEADS_DB = DATA_DIR / "mcp_leads.db"
+CRAWL_STATE_FILE = DATA_DIR / "crawl_state.json"
+SEED_INDEX_FILE = DATA_DIR / "seed_index.json"
+
+# Per-development storage layout:
+#   storage/{dev_slug}/docs/{doc_type}/{file_id}.pdf
+#   storage/{dev_slug}/images/{file_id}.jpg
+#   storage/{dev_slug}/text/{file_id}.txt
+DOCS_DIR_NAME = "docs"
+IMAGES_DIR_NAME = "images"
+TEXT_DIR_NAME = "text"
+VIDEOS_DIR_NAME = "videos"
+
+# ── Read-only seeds from the website pipeline ──────────────────────────────
+REAI_ROOT = Path(os.getenv("REAI_ROOT", "/REAIupdate"))
+BASETOTAL_SNAPSHOT = Path(os.getenv("BASETOTAL_SNAPSHOT", REAI_ROOT / "data" / "basetotal_snapshot.json"))
+DEV_DATA_DIR = Path(os.getenv("DEV_DATA_DIR", REAI_ROOT / "dev_data"))
+# Shared exchange rate cache (USD base: MXN, CAD, EUR).
+EXCHANGE_RATES_FILE = Path(os.getenv("EXCHANGE_RATES_FILE", REAI_ROOT / "data" / "exchange_rates.json"))
+
+# ── Google Drive ───────────────────────────────────────────────────────────
+# OAuth token.json (user delegation) can access public "Anyone with the link"
+# folders — the service account alone cannot. Prefer token.json, fall back to
+# the service account, then to public direct-download URLs.
+DRIVE_TOKEN_FILE = Path(os.getenv("DRIVE_TOKEN_FILE", REAI_ROOT / "token.json"))
+SERVICE_ACCOUNT_FILE = Path(os.getenv("GOOGLE_APPLICATION_CREDENTIALS", REAI_ROOT / "service-account.json"))
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
+
+# ── Crawl behaviour ────────────────────────────────────────────────────────
+# Validation mode: only crawl the first N developments (ordered by snapshot).
+# Set to 0 to crawl everything.
+CRAWL_LIMIT = int(os.getenv("MCP_CRAWL_LIMIT", "5"))
+# Minimum file size to consider (bytes) — skips tiny junk files.
+MIN_FILE_SIZE_BYTES = int(os.getenv("MCP_MIN_FILE_SIZE", "10240"))
+# Maximum file size to download (bytes) — skips huge videos/archives.
+MAX_FILE_SIZE_BYTES = int(os.getenv("MCP_MAX_FILE_SIZE", str(50 * 1024 * 1024)))
+# Seconds to sleep between Drive API calls (rate-limit politeness).
+DRIVE_API_DELAY = float(os.getenv("MCP_DRIVE_API_DELAY", "0.25"))
+# Seconds to sleep between file downloads.
+DOWNLOAD_DELAY = float(os.getenv("MCP_DOWNLOAD_DELAY", "0.5"))
+# Retry count for downloads.
+DOWNLOAD_RETRIES = int(os.getenv("MCP_DOWNLOAD_RETRIES", "3"))
+
+# ── Document classification ────────────────────────────────────────────────
+# Doc types aligned with the dev_data/*.json schema (10 types) + other.
+DOC_TYPES = [
+    "brochure",
+    "price_list",
+    "availability_map",
+    "financing_plan",
+    "developer_profile",
+    "technical_specs",
+    "finishes_list",
+    "master_plan",
+    "video_tour",
+    "promo",
+    "other",
+]
+
+# ── LLM (cheap text extraction) ────────────────────────────────────────────
+LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+# Output token budget for the text LLM (structured extraction). The code
+# retries with 2x/4x this budget on finish_reason='length', so this is the
+# floor, not a hard cap. 2000 is the proven value for fact-dense summaries.
+LLM_MAX_TOKENS = int(os.getenv("MCP_LLM_MAX_TOKENS", "2000"))
+# Max input chars sent to the text LLM. long/garbled OCR text burns the
+# model's token budget on reasoning (finish_reason='length', empty output),
+# which made extractions get rejected. We keep the doc prefix PLUS windows
+# around amenity keywords instead of the whole document.
+LLM_MAX_INPUT_CHARS = int(os.getenv("MCP_LLM_MAX_INPUT_CHARS", "4000"))
+# Disable chain-of-thought (thinking) for the text model. DeepSeek-V4-Flash
+# is a reasoning model that spends its entire output budget on
+# reasoning_content BEFORE emitting the JSON answer. On long/table-heavy
+# price lists this caused finish='length' with empty content, slow responses
+# that hit the API gateway's timeout (504), and wasted reasoning tokens. With
+# thinking=disabled the model returns the JSON directly (~25x faster, ~0
+# reasoning tokens = big cost saving).
+TEXT_DISABLE_THINKING = os.getenv("MCP_TEXT_DISABLE_THINKING", "true").lower() == "true"
+
+# ── API providers ──────────────────────────────────────────────────────────
+# Two providers: Entrim (default) and OpenRouter (alternative).
+# Each model type (vision, text) can be routed to either provider.
+#
+# Entrim (default):
+ENTRIM_API_KEY = os.getenv("ENTRIM_API_KEY", "")
+ENTRIM_BASE_URL = "https://api.entrim.ai/v1"
+#
+# OpenRouter (fallback):
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Model routing — which provider for each purpose.
+# Set MCP_VISION_PROVIDER="openrouter" or MCP_TEXT_PROVIDER="openrouter" to switch.
+# Default: both use Entrim.
+VISION_PROVIDER = os.getenv("MCP_VISION_PROVIDER", "entrim")
+TEXT_PROVIDER = os.getenv("MCP_TEXT_PROVIDER", "entrim")
+
+# Google Gemini is reserved for the small, grounded web-search pass used by
+# the investment brief. Final writing and document extraction stay on the
+# configured Entrim text model below.
+GEMINI_SEARCH_MODEL = os.getenv("MCP_GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
+
+# Resolved API key, base URL, and model name for each purpose.
+if VISION_PROVIDER == "entrim":
+    VISION_API_KEY = ENTRIM_API_KEY
+    VISION_BASE_URL = ENTRIM_BASE_URL
+else:
+    VISION_API_KEY = OPENROUTER_API_KEY
+    VISION_BASE_URL = OPENROUTER_BASE_URL
+
+if TEXT_PROVIDER == "entrim":
+    TEXT_API_KEY = ENTRIM_API_KEY
+    TEXT_BASE_URL = ENTRIM_BASE_URL
+    TEXT_MODEL_ACTUAL = "deepseek-ai/DeepSeek-V4-Flash"
+else:
+    TEXT_API_KEY = OPENROUTER_API_KEY
+    TEXT_BASE_URL = OPENROUTER_BASE_URL
+    TEXT_MODEL_ACTUAL = LLM_TEXT_MODEL
+
+# ── OCR / text extraction ──────────────────────────────────────────────────
+# OCR engine: "zerox" (OpenRouter vision model) or "none".
+OCR_ENGINE = os.getenv("MCP_OCR_ENGINE", "zerox")
+# Vision model used by Zerox OCR (OpenRouter: qwen/qwen3.7-plus; Entrim: Qwen/Qwen3.6-27B).
+OCR_VISION_MODEL = os.getenv("MCP_OCR_VISION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen3.7-plus")
+# DPI for rendering PDF pages before OCR (higher = better tables, more tokens).
+OCR_DPI = int(os.getenv("MCP_OCR_DPI", "300"))
+# Max pages to OCR per document (cost control).
+OCR_MAX_PAGES = int(os.getenv("MCP_OCR_MAX_PAGES", "8"))
+# Max tokens for OCR transcription (normal docs). Price lists get a higher
+# budget (OCR_PRICELIST_MAX_TOKENS) since they contain dense tables that need
+# more tokens to transcribe as markdown tables without truncation.
+OCR_MAX_TOKENS = int(os.getenv("MCP_OCR_MAX_TOKENS", "2048"))
+# Higher token budget for price-list OCR pages (table-heavy, needs room to
+# output full markdown rows without hitting max_tokens).
+OCR_PRICELIST_MAX_TOKENS = int(os.getenv("MCP_OCR_PRICELIST_MAX_TOKENS", "4096"))
+# Max pages to extract text from via PyMuPDF (free path).
+TEXT_MAX_PAGES = int(os.getenv("MCP_TEXT_MAX_PAGES", "20"))
+# Minimum extracted text length (chars) below which OCR kicks in.
+# Raised to 1000: many brochures have a thin text layer (Issuu links, titles)
+# but the real content (amenities, descriptions) is in images. Below this
+# threshold we OCR with the vision model (qwen) to capture the image content.
+TEXT_MIN_CHARS = int(os.getenv("MCP_TEXT_MIN_CHARS", "1000"))
+# Hard wall-clock budget for a single ask_vision() crawl (seconds). The vision
+# fallback used to cascade 5 pages x 3 retries x 240s timeouts — up to 60 min
+# per price list. This bounds the whole crawl so a slow provider can never
+# stall a simple "what's the price?" question. 300s (5 min) is a wide ceiling
+# that still lets the model answer without turning a price lookup into a
+# 30-minute run.
+VISION_TIME_BUDGET_SECONDS = float(os.getenv("MCP_VISION_TIME_BUDGET_SECONDS", "300"))
+
+# ── Compression ────────────────────────────────────────────────────────────
+# Compress PDFs with Ghostscript if the compressed size is < this fraction of
+# the original (otherwise keep the original — already optimized).
+COMPRESS_RATIO = float(os.getenv("MCP_COMPRESS_RATIO", "0.9"))
+# Ghostscript PDF settings: /ebook (~150dpi) is a good quality/size tradeoff.
+GS_PDF_SETTINGS = os.getenv("MCP_GS_PDF_SETTINGS", "/ebook")
+# Convert images to webp if the webp is < this fraction of the original size.
+IMAGE_COMPRESS_RATIO = float(os.getenv("MCP_IMAGE_COMPRESS_RATIO", "0.9"))
+# Max dimension (px) for the longest side of stored images (gallery quality).
+IMAGE_MAX_DIM = int(os.getenv("MCP_IMAGE_MAX_DIM", "1600"))
+# WebP quality (0-100).
+IMAGE_WEBP_QUALITY = int(os.getenv("MCP_IMAGE_WEBP_QUALITY", "80"))
+
+# ── Per-development download budget ────────────────────────────────────────
+# Hard cap on total files downloaded per development. Prevents the crawler
+# from pulling thousands of raw photos / unclassified PDFs from large Drive
+# folders. The key documents (brochure, price list, availability, financing)
+# are always prioritized; "other" docs and gallery images fill the remaining
+# budget.
+MAX_FILES_PER_DEV = int(os.getenv("MCP_MAX_FILES_PER_DEV", "20"))
+# Max gallery images per development (subset of MAX_FILES_PER_DEV).
+MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "12"))
+# Max "other" (unclassified) documents per development (subset of budget).
+MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
+# Max documents of each key type per development (e.g. 2 brochures, 2 price
+# lists). Prevents grabbing every brochure variant from a large folder.
+MAX_DOCS_PER_TYPE = int(os.getenv("MCP_MAX_DOCS_PER_TYPE", "2"))
+# If a Drive folder listing returns fewer than this many files, re-list once
+# to rule out a transient listing failure (which can return a tiny subset).
+MIN_FILES_RETRY_THRESHOLD = int(os.getenv("MCP_MIN_FILES_RETRY_THRESHOLD", "5"))
+# Max sample files to list per folder in the structure tree (so the LLM sees
+# what's in each folder without listing thousands of files).
+TREE_SAMPLE_FILES = int(os.getenv("MCP_TREE_SAMPLE_FILES", "5"))
+
+# ── Image captioning ───────────────────────────────────────────────────────
+# Caption gallery images with the vision model so the LLM can describe what
+# each photo shows (e.g. "master bedroom", "rooftop pool"). Uses the same
+# vision model as Zerox OCR.
+IMAGE_CAPTION_ENABLED = os.getenv("MCP_IMAGE_CAPTION_ENABLED", "true").lower() == "true"
+# Max gallery images to caption per development (cost control).
+IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
+# Output token budget for caption/classify calls. The Entrim vision model
+# (Qwen3.6-27B) is a reasoning model that burns its output budget on
+# chain-of-thought BEFORE emitting the JSON — with a small budget (200-2000)
+# it hits finish='length' with EMPTY content (this is why captions were
+# silently broken before). 8000 gives it room to reason AND return the JSON,
+# and leaves margin for larger/denser image prompts (reasoning tokens scale
+# with input size). caption_image/classify_image escalate 2x on
+# finish='length' as a safety net.
+IMAGE_CAPTION_MAX_TOKENS = int(os.getenv("MCP_IMAGE_CAPTION_MAX_TOKENS", "8000"))
+# Vision model used for captioning (same as OCR).
+IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
+
+# Max PDF pages the full-document vision extractor renders for the model.
+# Many project brochures are long decks (20-30+ pages) where the real content
+# (reception, landscaping, design details) sits on later pages. Previously
+# fixed at 3, so the model only ever saw the cover + first pages and returned
+# sparse descriptions. Rendering the whole deck (at a lower DPI to keep the
+# input cheap) lets the vision model capture the full project.
+VISION_FULLDOC_MAX_PAGES = int(os.getenv("MCP_VISION_FULLDOC_MAX_PAGES", "40"))
+# DPI used for the full-doc vision render. Lower than OCR/standard because we
+# send many pages at once; the model reads for content, not fine tables.
+VISION_FULLDOC_DPI = int(os.getenv("MCP_VISION_FULLDOC_DPI", "110"))
+# Max contact-sheet images to send in a single vision call. The vision provider
+# caps at 4 images per prompt, so longer brochures are batched: first batch with
+# the full prompt, later batches with an "additional pages" prompt, results are
+# merged (amenities union, best non-empty fields, highest confidence).
+VISION_FULLDOC_IMAGES_PER_CALL = int(os.getenv("MCP_VISION_FULLDOC_IMAGES_PER_CALL", "4"))
+
+# ── Leads ──────────────────────────────────────────────────────────────────
+LEAD_EMAIL_ENABLED = os.getenv("MCP_LEAD_EMAIL_ENABLED", "false").lower() == "true"
+LEAD_EMAIL_RECIPIENTS = os.getenv("MCP_LEAD_EMAIL_RECIPIENTS", "")  # comma-separated
+LEAD_EMAIL_DEDUP_DAYS = int(os.getenv("MCP_LEAD_EMAIL_DEDUP_DAYS", "7"))
+# Reject dummy emails (case-insensitive substring match).
+DUMMY_EMAIL_PATTERNS = ["test@", "example.com", "your@email", "user@", "foo@", "bar@", "@test"]
+
+# ── Webflow CMS sync ───────────────────────────────────────────────────────
+# Routine ingestion patches only reviewed links in the "Developments" CMS
+# collection. New Webflow items and publication require explicit reviewed jobs.
+# Only TEXT fields are synced — gallery images stay in the dynamic iframe
+# (they're signed, expiring URLs). No-op unless enabled.
+WEBFLOW_ENABLED = os.getenv("MCP_WEBFLOW_ENABLED", "false").lower() == "true"
+WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY", "")
+WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID", "")
+# The "Developments" CMS collection id. `WEBFLOW_MCP_ID` is the legacy name for
+# the same value — keep reading it as a fallback.
+WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID") or os.getenv("WEBFLOW_MCP_ID", "")
+# The "Property Listings" collection — MCP developments link to an EXISTING
+# listing here via the `listing-reference` field (never a fabricated URL).
+WEBFLOW_PROPERTY_COLLECTION_ID = os.getenv(
+    "WEBFLOW_PROPERTY_COLLECTION_ID", "686dd0050aa32faae154834b")
+
+# ── SQLite / DB ─────────────────────────────────────────────────────────────
+# Connection timeout & busy-wait for cross-process writes (WAL). Prevents
+# 'database is locked' failures when the scanner and a backfill/script write
+# concurrently. Milliseconds.
+DB_BUSY_TIMEOUT_MS = int(os.getenv("MCP_DB_BUSY_TIMEOUT_MS", "30000"))
+# Auto-checkpoint every N WAL pages (~4KB each). Bounds WAL growth so committed
+# frames are written to the main DB regularly instead of accumulating.
+DB_WAL_AUTOCHECKPOINT_PAGES = int(os.getenv("MCP_DB_WAL_AUTOCHECKPOINT_PAGES", "1000"))
+
+# ── MCP server ─────────────────────────────────────────────────────────────
+MCP_SERVER_NAME = "casamigo-mcp"
+MCP_SERVER_VERSION = "0.1.0"
+# Public base URL for served documents (nginx). Empty = local file paths only.
+PUBLIC_BASE_URL = os.getenv("MCP_PUBLIC_BASE_URL", "https://static.casamigo.net/mcp")
+# Expiry (seconds) for signed document links.
+LINK_TTL_SECONDS = int(os.getenv("MCP_LINK_TTL", str(24 * 3600)))
+# HMAC secret for signed links. MUST be set in production.
+LINK_SECRET = os.getenv("MCP_LINK_SECRET", "dev-secret-change-me")
+
+# ── Logging ────────────────────────────────────────────────────────────────
+LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "INFO")
+
+
+def ensure_dirs() -> None:
+    """Create all runtime directories if missing."""
+    for d in (DATA_DIR, STORAGE_DIR, LOGS_DIR):
+        d.mkdir(parents=True, exist_ok=True)

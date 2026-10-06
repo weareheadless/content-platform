@@ -1,0 +1,36 @@
+{
+  "city": "Chemuyil",
+  "executive_summary": "The investment thesis for Chemuyil is defined by a complete absence of direct local data, forcing reliance on regional proxies and broad macroeconomic trends. A critical conflict exists even within the regional proxy data for Cancún from official source DATATUR: a strong +6.2% YoY increase in hotel occupancy in the first week of 2025 is immediately contrasted by a -2.8% YoY decline for the full month of February 2025. Our synthesized view is that the broader Riviera Maya region may be experiencing volatility, with post-holiday demand softening in line with a deeply pessimistic U.S. consumer outlook. This regional inconsistency, coupled with a challenging Mexican interest rate environment, makes any investment in the data-poor Chemuyil market a highly speculative endeavor.",
+  "final_recommendation": "Proceed with Caution",
+  "macro_economic_context": {
+    "us_drivers": "The U.S. economic outlook presents a significant headwind. While consumers' assessment of the current situation has improved, their forward-looking expectations have fallen to recessionary levels as of October 2025. This divergence signals potential cutbacks in discretionary spending, including international travel and real estate investment. An expectation of higher U.S. interest rates may strengthen the dollar, increasing purchasing power, but also signifies a risk-off environment that could slow capital flows to Mexico.",
+    "mexico_drivers": "Mexico's economy shows resilience with strong 1.1% GDP growth in Q3 2025, but faces headwinds from persistent inflation (4.63%) well above the central bank's target. The resulting high policy rate of 11.25% makes local mortgage financing expensive, potentially capping domestic demand and price appreciation. A significant contingent liability risk from the downgraded state oil company, Pemex, could create fiscal pressure and currency volatility."
+  },
+  "local_market_analysis": {
+    "growth_drivers": [
+      "Proximity to established tourism hubs like Tulum and Akumal, which could generate spillover demand. This is an inference, as no direct data for Chemuyil is available.",
+      "Potential development linked to regional infrastructure projects like the Tren Maya, though specific impacts on Chemuyil are unquantified."
+    ],
+    "market_dynamics": "A significant data vacuum for Chemuyil forces reliance on regional proxy data from Cancún, which itself presents a conflicting picture. Official national data from DATATUR shows Cancún's hotel occupancy surged +6.2% YoY in the first week of 2025, a bullish signal for the high season. However, this is directly contradicted by data for the full month of February 2025, which shows a -2.8% YoY decline in occupancy. Our synthesized view is that the region experienced a strong but brief post-holiday peak followed by a notable softening. This volatility in the primary regional market, which aligns with worsening U.S. consumer future expectations, suggests an unstable demand environment for smaller, dependent markets like Chemuyil.",
+    "on_the_ground_factors": "No qualitative intelligence was provided in the briefing regarding local safety, community development, infrastructure quality, or general livability in Chemuyil.",
+    "neighborhood_hotspots": [
+      {
+        "neighborhood_name": "Centro",
+        "analysis": "No intelligence is available for specific neighborhoods within Chemuyil."
+      }
+    ]
+  },
+  "risk_assessment": {
+    "macro_risks": [
+      "A U.S. recession, signaled by the consumer Expectations Index, would severely curtail the primary source of tourism and real estate investment for the region.",
+      "Sustained high interest rates in Mexico (currently 11.25%) will continue to suppress the local credit market and increase the cost of capital for development."
+    ],
+    "regional_and_environmental_risks": [
+      "The region is susceptible to environmental risks such as sargassum seaweed influxes and hurricane season, which can disrupt tourism and damage property."
+    ],
+    "local_risks": [
+      "The primary local risk is the complete lack of official, granular data on Chemuyil's real estate or tourism performance. There were no qualitative news reports mentioning a 'bubble' or market overheating. The available official data for the broader region (Cancún's -2.8% YoY occupancy decline in Feb 2025) directly contradicts any sentiment of an overheating market and instead points toward potential cooling."
+    ]
+  },
+  "investor_profile": "The ideal investor for this market is one with a very high tolerance for risk and a long-term investment horizon. This profile requires the capacity and budget to conduct extensive on-the-ground, primary due diligence to compensate for the total absence of reliable secondary data. This is not suitable for a passive or data-reliant investor."
+}

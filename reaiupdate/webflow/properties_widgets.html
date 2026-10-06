@@ -1,0 +1,95 @@
+<!-- Properties Market Intelligence / investor-toolbar (CMS RichText: English and Spanish locales) -->
+<div class="properties-pulse-ticker" aria-label="Riviera Maya market Pulse">
+  <div class="properties-pulse-ticker__label">
+    <span class="properties-pulse-ticker__live" aria-hidden="true"></span>
+    <div>
+      <strong data-pulse-ticker-label>MARKET PULSE</strong>
+      <span data-properties-pulse-asof>PULSE SNAPSHOT · CONNECTING</span>
+    </div>
+  </div>
+  <div class="properties-pulse-ticker__viewport" tabindex="0" aria-label="Live city price snapshots">
+    <div class="properties-pulse-ticker__track">
+      <div class="properties-pulse-ticker__group">
+        <a class="properties-pulse-ticker__chip" data-pulse-city="playa-del-carmen" href="/cities/playa-del-carmen"><span class="properties-pulse-ticker__city">Playa del Carmen</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></a>
+        <a class="properties-pulse-ticker__chip" data-pulse-city="tulum" href="/cities/tulum"><span class="properties-pulse-ticker__city">Tulum</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></a>
+        <a class="properties-pulse-ticker__chip" data-pulse-city="cancun" href="/cities/cancun"><span class="properties-pulse-ticker__city">Cancún</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></a>
+        <a class="properties-pulse-ticker__chip" data-pulse-city="puerto-morelos" href="/cities/puerto-morelos"><span class="properties-pulse-ticker__city">Puerto Morelos</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></a>
+        <a class="properties-pulse-ticker__chip" data-pulse-city="cozumel" href="/cities/cozumel"><span class="properties-pulse-ticker__city">Cozumel</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></a>
+        <a class="properties-pulse-ticker__chip" data-pulse-city="bacalar" href="/cities/bacalar"><span class="properties-pulse-ticker__city">Bacalar</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></a>
+      </div>
+      <div class="properties-pulse-ticker__group" aria-hidden="true">
+        <div class="properties-pulse-ticker__chip" data-pulse-city="playa-del-carmen"><span class="properties-pulse-ticker__city">Playa del Carmen</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></div>
+        <div class="properties-pulse-ticker__chip" data-pulse-city="tulum"><span class="properties-pulse-ticker__city">Tulum</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></div>
+        <div class="properties-pulse-ticker__chip" data-pulse-city="cancun"><span class="properties-pulse-ticker__city">Cancún</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></div>
+        <div class="properties-pulse-ticker__chip" data-pulse-city="puerto-morelos"><span class="properties-pulse-ticker__city">Puerto Morelos</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></div>
+        <div class="properties-pulse-ticker__chip" data-pulse-city="cozumel"><span class="properties-pulse-ticker__city">Cozumel</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></div>
+        <div class="properties-pulse-ticker__chip" data-pulse-city="bacalar"><span class="properties-pulse-ticker__city">Bacalar</span><span class="properties-pulse-ticker__value" data-pulse-city-value>Loading Pulse data</span><span class="properties-pulse-ticker__sample" data-pulse-city-sample>Recent price sample</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+<style>
+  .properties-pulse-ticker{box-sizing:border-box;display:flex;width:100%;height:60px;min-height:60px;overflow:hidden;background:#09090b;color:#f4f4f5;font-family:Inter,system-ui,-apple-system,sans-serif;border-bottom:1px solid #27272a}
+  .properties-pulse-ticker *{box-sizing:border-box}
+  .properties-pulse-ticker__label{position:relative;z-index:2;display:flex;flex:0 0 205px;align-items:center;gap:11px;padding:0 18px;background:#18181b;border-right:1px solid #303036;box-shadow:4px 0 12px #0005}
+  .properties-pulse-ticker__label strong,.properties-pulse-ticker__label span:not(.properties-pulse-ticker__live){display:block}
+  .properties-pulse-ticker__label strong{color:#ff7945;font-size:10px;font-weight:800;letter-spacing:.11em}
+  .properties-pulse-ticker__label span:not(.properties-pulse-ticker__live){margin-top:4px;color:#a1a1aa;font-size:9px;font-weight:600;letter-spacing:.025em;text-transform:uppercase;white-space:nowrap}
+  .properties-pulse-ticker__live{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:#4ade80;box-shadow:0 0 10px #4ade8070}
+  .properties-pulse-ticker__viewport{position:relative;flex:1;min-width:0;overflow:hidden;mask-image:linear-gradient(90deg,transparent,#000 3%,#000 97%,transparent)}
+  .properties-pulse-ticker__track{display:flex;width:max-content;min-width:max-content;height:100%;animation:casamigo-market-pulse-marquee 48s linear infinite;will-change:transform}
+  .properties-pulse-ticker__group{display:flex;width:max-content;min-width:max-content;height:100%;flex:0 0 auto;align-items:center}
+  .properties-pulse-ticker__chip{display:flex;min-width:205px;height:38px;flex:0 0 auto;flex-direction:column;justify-content:center;padding:0 20px;border-right:1px solid #303036;color:inherit;text-decoration:none;white-space:nowrap}
+  .properties-pulse-ticker__chip:hover .properties-pulse-ticker__city{color:#ff9b73}
+  .properties-pulse-ticker__city{color:#e4e4e7;font-size:12px;font-weight:800;letter-spacing:.025em}
+  .properties-pulse-ticker__value{margin-top:3px;color:#fafafa;font-size:11px;font-weight:700}
+  .properties-pulse-ticker__sample{margin-top:2px;color:#a1a1aa;font-size:9px;font-weight:500}
+  @keyframes casamigo-market-pulse-marquee{from{transform:translate3d(0,0,0)}to{transform:translate3d(-50%,0,0)}}
+  @media(hover:hover){.properties-pulse-ticker__viewport:hover .properties-pulse-ticker__track,.properties-pulse-ticker__viewport:focus-within .properties-pulse-ticker__track{animation-play-state:paused}}
+  @media(max-width:600px){.properties-pulse-ticker__label{flex-basis:132px;padding:0 10px;gap:8px}.properties-pulse-ticker__chip{min-width:188px;padding:0 14px}}
+  @media(prefers-reduced-motion:reduce){.properties-pulse-ticker__track{animation:none;transform:none;will-change:auto}.properties-pulse-ticker__group[aria-hidden=true]{display:none}.properties-pulse-ticker__viewport{overflow-x:auto;overscroll-behavior-inline:contain;mask-image:none}}
+</style>
+<script>
+(() => {
+  'use strict';
+  if (window.CasamigoPropertiesPulse?.initialized) return;
+  window.CasamigoPropertiesPulse = {initialized:true};
+  const es = document.documentElement.lang?.toLowerCase().startsWith('es') || /^\/es(?:\/|$)/.test(location.pathname);
+  const C = es ? {ticker:'PULSO DEL MERCADO',tickerAria:'Pulso de precios de la Riviera Maya',stamp:'INSTANTÁNEA PULSE',last:'ÚLTIMA INSTANTÁNEA PULSE',connecting:'PULSE · CONECTANDO',loading:'Cargando datos Pulse',sample:'Muestra de precios reciente',limited:'Muestra de precios limitada',coverage:'Cobertura de precios',dev:'desarrollos',regional:'Riviera Maya · mercado completo',active:'desarrollos activos',priced:'con precios actuales',history:'con historial de precios',select:'Elige una ciudad en los filtros para ver su panorama.',open:'Ver datos del mercado →',outlook:'panorama de ciudad',noPrice:'Sin muestra de precios confiable',count:'desarrollos con precio',noSnapshot:'No hay una instantánea Pulse actual para esta ciudad.',refreshing:'El informe semanal se está actualizando; las observaciones Pulse se muestran por separado.',price:'Instantánea de precios Pulse para esta zona.',explore:'Ver análisis de',general:'general',bed:'recámara',beds:'recámaras',median:'mediana'} : {ticker:'MARKET PULSE',tickerAria:'Riviera Maya live city price snapshots',stamp:'PULSE SNAPSHOT',last:'LAST PULSE SNAPSHOT',connecting:'PULSE · CONNECTING',loading:'Loading Pulse data',sample:'Recent price sample',limited:'Price sample limited',coverage:'Price coverage',dev:'developments',regional:'Riviera Maya · all markets',active:'active developments',priced:'with current prices',history:'with price history',select:'Select a city above for a focused outlook.',open:'Open market data →',outlook:'city outlook',noPrice:'No reliable price sample',count:'developments priced',noSnapshot:'No current Pulse snapshot for this city.',refreshing:'Weekly city brief is refreshing; Pulse observations are shown separately.',price:'Pulse price snapshot for this area.',explore:'Explore',general:'general',bed:'bedroom',beds:'bedrooms',median:'median'};
+  const UNITS = {general:C.general,studio:es?'estudio':'studio','1_bed':'1 '+C.bed,'2_bed':'2 '+C.beds,'3_bed':'3 '+C.beds,'4_bed':'4 '+C.beds,penthouse:es?'penthouse':'penthouse',villa:es?'villa':'villa'};
+  const API='https://static.casamigo.net/api/news/home-market-desk', KEY='casamigo-home-market-desk-v1', MAX_AGE=86400000;
+  const $=s=>document.querySelector(s), fmt=n=>Number.isFinite(Number(n))?new Intl.NumberFormat(es?'es-MX':'en-US',{maximumFractionDigits:0}).format(Number(n)):'—';
+  const norm=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
+  const time=s=>s&&Number.isFinite(Date.parse(s))?new Intl.DateTimeFormat(es?'es-MX':'en-US',{timeZone:'UTC',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',timeZoneName:'short'}).format(new Date(s)):'—';
+  let data=null,busy=false;
+  function cache(){try{const x=JSON.parse(localStorage.getItem(KEY)||'null');return x?.desk?.schema_version===1&&Array.isArray(x.desk.cities)&&Date.now()-x.saved_at<=MAX_AGE?x.desk:null}catch(_){return null}}
+  function best(city){const currency=/\bMXN\b/i.test($('.prefs-pill-btn')?.textContent||'')?'MXN':'USD',rows=(city?.pulse_metrics||[]).filter(x=>x&&x.median_price_sqm!=null&&Number(x.development_count)>0);rows.sort((a,b)=>((b.unit_type==='1_bed'?4:0)+(b.currency===currency?2:0)+(Number(b.development_count)||0)/100)-((a.unit_type==='1_bed'?4:0)+(a.currency===currency?2:0)+(Number(a.development_count)||0)/100));return rows[0]||null}
+  function selected(){const s=$('#field-Location'),v=s?.value||'',label=s?.selectedOptions?.[0]?.textContent||v,k=norm(v);if(!k||/^(all|any|select|choose|all-locations|all-cities)$/.test(k))return null;return data.cities.find(x=>norm(x.slug)===k||norm(x.city)===k||norm(x.city)===norm(label))||{city:label,slug:k,brief_status:'not_in_pulse',pulse_metrics:[]}}
+  function render(stale=false){const asof=$('[data-properties-pulse-asof]');if(asof)asof.textContent=data?`${stale?C.last:C.stamp} · ${time(data.pulse_as_of)}`:C.connecting;document.querySelectorAll('[data-pulse-city]').forEach(el=>{const city=data?.cities.find(x=>x.slug===el.dataset.pulseCity),value=el.querySelector('[data-pulse-city-value]'),sample=el.querySelector('[data-pulse-city-sample]');if(!value)return;const m=best(city);value.textContent=m?`${UNITS[m.unit_type]||C.general} · ${fmt(m.median_price_sqm)} ${m.currency}/m² · n=${fmt(m.development_count)}`:city?.brief_status==='current'&&city.pricing_coverage?.total?`${C.coverage} ${fmt(city.pricing_coverage.priced)}/${fmt(city.pricing_coverage.total)} ${C.dev}`:city?C.limited:C.loading;if(sample)sample.textContent=m?`n=${fmt(m.development_count)} ${C.dev}`:C.sample;if(city&&el instanceof HTMLAnchorElement)el.href=`${es?'/es':''}/cities/${encodeURIComponent(city.slug)}`});const ticker=$('.properties-pulse-ticker');if(ticker){ticker.setAttribute('aria-label',C.tickerAria);const h=ticker.querySelector('[data-pulse-ticker-label]');if(h)h.textContent=C.ticker}const a=$('[data-pulse-widget-asof]'),title=$('[data-pulse-widget-title]'),main=$('[data-pulse-widget-main]'),detail=$('[data-pulse-widget-detail]'),note=$('[data-pulse-widget-note]'),link=$('[data-pulse-widget-link]');if(a)a.textContent=`${C.stamp} · ${time(data?.pulse_as_of)}`;if(!title)return;if(!data){title.textContent=C.regional;if(main)main.textContent=C.connecting;if(detail)detail.textContent='';if(note)note.textContent=C.loading;if(link){link.textContent=C.open;link.href=es?'/es/pulse':'/pulse'}return}const city=selected(),m=best(city);if(!city){title.textContent=C.regional;if(main)main.textContent=`${fmt(data.regional?.active_developments)} ${C.active}`;if(detail)detail.textContent=`${fmt(data.regional?.priced_developments)} ${C.priced} · ${fmt(data.regional?.history_developments)} ${C.history}`;if(note)note.textContent=C.select;if(link){link.textContent=C.open;link.href=es?'/es/pulse':'/pulse'}return}title.textContent=`${city.city} · ${C.outlook}`;if(main)main.textContent=m?`${fmt(m.median_price_sqm)} ${m.currency}/m²`:city.pricing_coverage?.total&&city.brief_status==='current'?`${fmt(city.pricing_coverage.percent)}% ${C.priced}`:C.noPrice;if(detail)detail.textContent=m?`${UNITS[m.unit_type]||C.general} ${C.median} · n=${fmt(m.development_count)} ${C.dev}`:city.brief_status==='current'&&city.pricing_coverage?.total?`${fmt(city.pricing_coverage.priced)}/${fmt(city.pricing_coverage.total)} ${C.count}`:C.noPrice;if(note)note.textContent=city.brief_status==='refresh_failed'?C.refreshing:city.brief_status==='current'?C.price:C.noSnapshot;if(link){link.textContent=`${C.explore} ${city.city} →`;link.href=`${es?'/es':''}/cities/${encodeURIComponent(city.slug)}`}}
+  async function refresh(){if(busy||document.visibilityState==='hidden')return;busy=true;try{const r=await fetch(API,{credentials:'omit',cache:'no-store'}),fresh=await r.json();if(!r.ok||fresh?.schema_version!==1||!Array.isArray(fresh.cities))throw Error('Pulse unavailable');data=fresh;try{localStorage.setItem(KEY,JSON.stringify({saved_at:Date.now(),desk:fresh}))}catch(_){}render(false)}catch(_){if(!data)data=cache();render(true)}finally{busy=false}}
+  function init(){data=cache();render(true);$('#wf-form-Fitler-Form')?.addEventListener('change',e=>{if(e.target?.id==='field-Location'&&data)render(false)});refresh();setInterval(refresh,300000);document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refresh()})}
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
+})();
+</script>
+
+<!-- Sidebar Market Depth / sidebar-market-depth (CMS RichText: English and Spanish locales) -->
+<section class="market-depth-widget properties-pulse-sidebar" aria-label="Property market Pulse">
+  <div class="properties-pulse-sidebar__kicker" data-pulse-widget-asof>PULSE · CONNECTING</div>
+  <h3 class="properties-pulse-sidebar__title" data-pulse-widget-title>Riviera Maya · all markets</h3>
+  <strong class="properties-pulse-sidebar__main" data-pulse-widget-main>723 active developments</strong>
+  <p class="properties-pulse-sidebar__detail" data-pulse-widget-detail>314 with current prices · 352 with price history</p>
+  <p class="properties-pulse-sidebar__note" data-pulse-widget-note>Select a city above for a focused outlook.</p>
+  <a class="properties-pulse-sidebar__link" data-pulse-widget-link href="/pulse">Open market data →</a>
+</section>
+<style>
+  .properties-pulse-sidebar{box-sizing:border-box;display:flex;width:100%;height:180px;min-height:180px;max-height:180px;flex-direction:column;gap:7px;overflow:hidden;padding:12px 14px;border:1px solid #29292f;border-left:3px solid #ff6314;border-radius:10px;background:#09090b;color:#fafafa;font-family:Inter,system-ui,-apple-system,sans-serif}
+  .properties-pulse-sidebar *{box-sizing:border-box}
+  .properties-pulse-sidebar__kicker{color:#ff8a5b;font-size:9px;font-weight:800;letter-spacing:.1em;line-height:1.2;text-transform:uppercase}
+  .properties-pulse-sidebar__title{overflow:hidden;margin:0;color:#fff;font-size:14px;font-weight:750;line-height:1.2;text-overflow:ellipsis;white-space:nowrap}
+  .properties-pulse-sidebar__main{overflow:hidden;color:#ff8a5b;font-size:22px;font-weight:850;letter-spacing:-.035em;line-height:1.05;text-overflow:ellipsis;white-space:nowrap}
+  .properties-pulse-sidebar__detail,.properties-pulse-sidebar__note{overflow:hidden;margin:0;color:#d4d4d8;font-size:10px;font-weight:600;line-height:1.2;text-overflow:ellipsis;white-space:nowrap}
+  .properties-pulse-sidebar__note{color:#a1a1aa;font-size:9px;font-weight:500}
+  .properties-pulse-sidebar__link{align-self:flex-start;margin-top:auto;color:#fff;font-size:10px;font-weight:700;text-decoration:underline;text-decoration-color:#ff6314;text-underline-offset:3px;white-space:nowrap}
+  .properties-pulse-sidebar__link:focus-visible{outline:2px solid #ff8a5b;outline-offset:3px}
+  @media(max-width:991px){.properties-pulse-sidebar{height:180px;min-height:180px;max-height:180px}}
+</style>

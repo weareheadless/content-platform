@@ -1,0 +1,49 @@
+# Secrets & environment
+.env
+.env.*
+*.env
+*.env.*
+token.json
+credentials.json
+service-account.json
+*.pem
+
+# Runtime data (host-authoritative)
+data/
+storage/
+logs/
+qa/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.jsonl
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Node
+node_modules/
+
+# Caches / tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.audit_trail/
+.api_cache/
+.openchamber/
+
+# Logs
+*.log
+reai_orchestrator_logs/
+reai_updater_logs/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

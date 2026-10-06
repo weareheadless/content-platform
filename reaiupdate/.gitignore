@@ -1,0 +1,39 @@
+# Python virtual environment
+reai-venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment
+.env
+*.env.local
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+reai_orchestrator_logs/
+reai_updater_logs/
+*.log
+
+# Audit & cache
+.audit_trail/
+.api_cache/
+
+# Data artifacts
+data/exchange_rates.json
+data/image_cache.json
+data/tasks.db
+data/basetotal_snapshot.json
+
+# Logs
+*.log
+logs/
+*.swp

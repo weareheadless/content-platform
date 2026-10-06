@@ -1,0 +1,66 @@
+# =============================================================================
+# REAI Core Dependencies - generated from actual codebase imports
+# =============================================================================
+# Install: python3 -m venv reai-venv && source reai-venv/bin/activate && pip install -r requirements.txt
+
+# --- Configuration & Environment ---
+python-dotenv
+
+# --- HTTP & API Clients ---
+requests
+urllib3
+
+# --- Data Validation ---
+pydantic
+
+# --- Vector Database ---
+qdrant-client
+
+# --- Google Cloud & AI ---
+google-generativeai
+google-genai
+google-cloud-vision
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib
+googlemaps
+google-cloud-aiplatform
+
+# --- LLM Providers & Embeddings ---
+openai
+sentence-transformers
+tenacity
+tiktoken
+
+# --- PDF Processing ---
+PyMuPDF
+pdf2image
+pypdf
+Pillow
+
+# --- Web Scraping & Parsing ---
+beautifulsoup4
+playwright>=1.62,<2
+
+# --- Date/Time ---
+python-dateutil
+pytz
+
+# --- Slug/URL ---
+python-slugify
+
+# --- Web Framework (Dashboard) ---
+fastapi
+uvicorn
+jinja2
+python-multipart
+
+# --- Data Science ---
+numpy
+scikit-learn
+rapidfuzz
+diskcache
+imagehash
+
+# --- Utilities ---
+cloudconvert

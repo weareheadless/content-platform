@@ -1,0 +1,2516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>REAI Admin Dashboard</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        .status-badge { font-size: 0.85em; }
+        .iframe-preview { width: 100%; min-height: 200px; border: 1px solid #ddd; border-radius: 4px; background: #fff; }
+        .price-table-grid td, .price-table-grid th { border: 1px solid #dee2e6; padding: 6px 10px; }
+        .price-table-grid td[contenteditable="true"] { background: #fff; cursor: text; }
+        .price-table-grid td[contenteditable="true"]:focus { outline: 2px solid #0d6efd; }
+        .log-icon { position: relative; cursor: pointer; }
+        .log-icon .badge-count { position: absolute; top: -6px; right: -10px; font-size: 0.65em; }
+        .log-dropdown { max-height: 400px; overflow-y: auto; }
+        .log-dropdown .log-item { font-size: 0.85em; border-bottom: 1px solid #eee; padding: 6px 0; }
+        .log-dropdown .log-item:last-child { border-bottom: none; }
+        .task-row-running {
+            animation: pulse-bg 1.5s ease-in-out infinite;
+        }
+        @keyframes pulse-bg {
+            0%, 100% { background-color: rgba(13, 110, 253, 0.05); }
+            50% { background-color: rgba(13, 110, 253, 0.18); }
+        }
+        .badge-running {
+            animation: pulse-badge 1.5s ease-in-out infinite;
+        }
+        @keyframes pulse-badge {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.6; }
+        }
+        .log-live-indicator {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: #dc3545;
+            animation: pulse-live 1s ease-in-out infinite;
+            margin-right: 6px;
+            vertical-align: middle;
+        }
+        @keyframes pulse-live {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.4; transform: scale(0.8); }
+        }
+        .toast-container { position: fixed; top: 20px; right: 20px; z-index: 9999; }
+        .html-toggle-btn { font-size: 0.8em; }
+        .nav-tabs .nav-link { font-weight: 500; }
+        .pagination-info { font-size: 0.9em; color: #6c757d; }
+    </style>
+    <!-- reai-* CSS classes for inventory table (also available in templates/webflow_css.html) -->
+    <script type="text/css-template" id="reai-css">
+.reai-table-wrapper { overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; border: 1px solid #e2e8f0; }
+.reai-table { width: 100%; min-width: 800px; border-collapse: collapse; background-color: #ffffff; color: #1a202c; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 16px; table-layout: fixed; }
+.reai-th { background-color: #f8f9fa; font-weight: 600; padding: 15px; text-align: left; border-bottom: 2px solid #dee2e6; }
+.reai-summary { list-style: none; display: block; cursor: pointer; }
+.reai-summary-row { display: flex; width: 100%; align-items: center; }
+.reai-summary-row.reai-row-available { background-color: #e6f4ea; }
+.reai-summary-row.reai-row-soldout { background-color: #fcebe9; }
+.reai-typology { padding: 0; margin: 0; }
+.reai-typology-name strong { font-weight: 600; color: #000; }
+.reai-chevron { font-size: 12px; }
+.reai-td { padding: 15px; text-align: left; border-bottom: 1px solid #e2e8f0; box-sizing: border-box; }
+.reai-sold { color: #dc3545; font-weight: bold; }
+.reai-available { color: #28a745; font-weight: bold; }
+.reai-velocity-bar { display: flex; align-items: center; gap: 8px; }
+.reai-velocity-label { white-space: nowrap; }
+.reai-progress { width: 90%; background-color: #e9ecef; border-radius: 4px; overflow: hidden; display: flex; height: 12px; }
+.reai-progress-fill { height: 100%; }
+.reai-progress-sold { background-color: #dc3545; }
+.reai-progress-available { background-color: #ffc107; }
+.reai-details-content { padding: 20px; background-color: #f7fafc; border-bottom: 1px solid #e2e8f0; }
+.reai-sub-table { width: 100%; border-collapse: collapse; }
+.reai-sub-table .reai-th { background-color: #edf2f7; }
+.reai-sub-table .reai-td { padding: 12px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+.reai-asset-link { color: #2b6cb0; text-decoration: none; margin-right: 8px; }
+.reai-status-available { color: #28a745; }
+.reai-status-other { color: #6c757d; }
+    </script>
+</head>
+<body class="bg-light">
+
+<div class="container-fluid my-4 px-4">
+
+    <!-- Header Row -->
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <h3 class="mb-0">REAI Admin Dashboard</h3>
+        <div class="d-flex align-items-center gap-3">
+            <!-- News Alerts -->
+            <div class="dropdown">
+                <button class="btn btn-outline-danger position-relative log-icon" data-bs-toggle="dropdown" aria-expanded="false" id="newsBell">
+                    🔔
+                    <span class="badge bg-danger rounded-pill badge-count" id="newsCount" style="display:none;">0</span>
+                </button>
+                <div class="dropdown-menu dropdown-menu-end p-2 log-dropdown" style="width: 380px;" id="newsDropdown">
+                    <h6 class="dropdown-header">News Alerts (Pipeline)</h6>
+                    <div id="newsList"><small class="text-muted">Loading...</small></div>
+                    <div class="dropdown-divider"></div>
+                    <button class="dropdown-item text-center small" onclick="loadNews()">🔄 Refresh</button>
+                </div>
+            </div>
+            <!-- Edit Log -->
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary position-relative log-icon" data-bs-toggle="dropdown" aria-expanded="false" id="logBell">
+                    📋
+                    <span class="badge bg-secondary rounded-pill badge-count" id="logCount" style="display:none;">0</span>
+                </button>
+                <div class="dropdown-menu dropdown-menu-end p-2 log-dropdown" style="width: 380px;" id="logDropdown">
+                    <h6 class="dropdown-header">Edit Log</h6>
+                    <div id="logList"><small class="text-muted">Loading...</small></div>
+                    <div class="dropdown-divider"></div>
+                    <button class="dropdown-item text-center small" onclick="loadLog()">🔄 Refresh</button>
+                </div>
+            </div>
+            <!-- Task Queue Bell -->
+            <div class="dropdown">
+                <button class="btn btn-outline-warning position-relative log-icon" data-bs-toggle="dropdown" aria-expanded="false" id="taskBell">
+                    📌
+                    <span class="badge bg-warning text-dark rounded-pill badge-count" id="taskCount" style="display:none;">0</span>
+                </button>
+                <div class="dropdown-menu dropdown-menu-end p-2 log-dropdown" style="width: 380px;" id="taskDropdown">
+                    <h6 class="dropdown-header">Task Queue <span class="text-muted fw-normal" id="taskDropdownSummary"></span></h6>
+                    <div id="taskDropdownList"><small class="text-muted">Loading...</small></div>
+                    <div class="dropdown-divider"></div>
+                    <button class="dropdown-item text-center small" onclick="loadTaskStats()">🔄 Refresh</button>
+                </div>
+            </div>
+            <!-- Sync Basetotal Button -->
+            <button class="btn btn-outline-info btn-sm" onclick="syncBasetotal()" id="syncBasetotalBtn">
+                🔄 Sync basetotal
+            </button>
+            <span class="pagination-info" id="listingCount">Loading...</span>
+        </div>
+    </div>
+
+    <!-- Tab Navigation -->
+    <ul class="nav nav-tabs mb-3" id="mainTabs" role="tablist">
+        <li class="nav-item" role="presentation">
+            <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-management" type="button">📋 Management</button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-tasks" type="button">📌 Tasks</button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-news" type="button">📰 News</button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-registry" type="button">📂 Registry</button>
+        </li>
+    </ul>
+
+    <!-- Tab: Management -->
+    <div class="tab-content">
+        <div class="tab-pane fade show active" id="tab-management">
+            <!-- Search & Filter Row -->
+            <div class="row g-2 mb-3">
+                <div class="col-md-6">
+                    <input type="text" class="form-control" id="searchInput" placeholder="🔍 Search by development name..." oninput="debounceSearch()">
+                </div>
+                <div class="col-md-3">
+                    <select class="form-select" id="statusFilter" onchange="loadData()">
+                        <option value="">All Statuses</option>
+                        <option value="Active Sync">Active Sync</option>
+                        <option value="Orphaned in Qdrant">Orphaned in Qdrant</option>
+                        <option value="Orphaned in Webflow">Orphaned in Webflow</option>
+                        <option value="Draft">Draft</option>
+                        <option value="Archived">Archived</option>
+                        <option value="Broken Link">Broken Link</option>
+                        <option value="Missing">Missing</option>
+                    </select>
+                </div>
+                <div class="col-md-1">
+                    <button class="btn btn-outline-primary w-100" onclick="loadData()">Go</button>
+                </div>
+            </div>
+
+            <!-- Status Table -->
+            <div class="card shadow-sm">
+                <div class="card-body table-responsive p-0">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Development Name</th>
+                                <th>Qdrant</th>
+                                <th>Webflow Status</th>
+                                <th>Min Price</th>
+                                <th>Delivery</th>
+                                <th class="text-end">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="table-body">
+                            <tr><td colspan="6" class="text-center py-4">Loading mapping data...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Pagination -->
+            <div class="d-flex justify-content-between align-items-center mt-2">
+                <small class="text-muted" id="paginationInfo"></small>
+                <div class="btn-group btn-group-sm">
+                    <button class="btn btn-outline-secondary" id="prevPage" onclick="changePage(-1)" disabled>← Prev</button>
+                    <button class="btn btn-outline-secondary" id="nextPage" onclick="changePage(1)" disabled>Next →</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab: Tasks -->
+        <div class="tab-pane fade" id="tab-tasks">
+            <!-- Task Queue Section -->
+            <div id="task-queue-section" class="card shadow-sm">
+                <div class="card-header bg-warning bg-opacity-10 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <h5 class="mb-0">📌 Task Queue <small class="text-muted fw-normal" id="taskQueueSummary"></small></h5>
+                    <div class="btn-group btn-group-sm" role="group">
+                        <button class="btn btn-outline-secondary task-filter-btn active" data-filter="">All</button>
+                        <button class="btn btn-outline-warning task-filter-btn" data-filter="pending">Pending</button>
+                        <button class="btn btn-outline-info task-filter-btn" data-filter="in_progress">Running</button>
+                        <button class="btn btn-outline-success task-filter-btn" data-filter="completed">Completed</button>
+                        <button class="btn btn-outline-danger task-filter-btn" data-filter="failed">Failed</button>
+                        <button class="btn btn-outline-secondary task-filter-btn" data-filter="dismissed">Archived</button>
+                    </div>
+                </div>
+                <div class="card-body p-0">
+                    <div class="p-2 bg-light border-bottom">
+                        <div class="row g-2 align-items-center">
+                            <div class="col-md-4">
+                                <input type="text" class="form-control form-control-sm" id="taskSearchInput" placeholder="🔍 Search by listing name..." oninput="debounceTaskSearch()">
+                            </div>
+                            <div class="col-md-2">
+                                <select class="form-select form-select-sm" id="taskSourceFilter" onchange="loadTasks()">
+                                    <option value="">All sources</option>
+                                    <option value="basetotal">basetotal</option>
+                                    <option value="orchestrator">orchestrator</option>
+                                    <option value="news_processor">news_processor</option>
+                                    <option value="manual">manual</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th style="width:40px;">Type</th>
+                                    <th style="width:130px;">Listing</th>
+                                    <th>Summary</th>
+                                    <th style="width:80px;">Delivery</th>
+                                    <th style="width:130px;">Source</th>
+                                    <th style="width:80px;">Time</th>
+                                    <th style="width:100px;" class="text-end">Action</th>
+                                </tr>
+                            </thead>
+                            <tbody id="task-table-body">
+                                <tr><td colspan="7" class="text-center py-4">Loading tasks...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="card-footer d-flex justify-content-between align-items-center py-2">
+                    <div>
+                        <small class="text-muted" id="taskPaginationInfo"></small>
+                    </div>
+                    <div class="d-flex gap-2 align-items-center">
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-outline-secondary" id="taskPrevPage" onclick="changeTaskPage(-1)" disabled>← Prev</button>
+                            <button class="btn btn-outline-secondary" id="taskNextPage" onclick="changeTaskPage(1)" disabled>Next →</button>
+                        </div>
+                        <div class="input-group input-group-sm">
+                            <input type="text" class="form-control" id="runOrchInput" placeholder="Dev name..." style="width:150px;">
+                            <button class="btn btn-outline-danger" onclick="runOrchestrator(document.getElementById('runOrchInput').value.trim())">▶ Run</button>
+                        </div>
+                        <button class="btn btn-outline-warning btn-sm" onclick="checkLockedDrives()" id="checkLockedBtn">🔒 Check Drives</button>
+                        <button class="btn btn-outline-primary btn-sm" onclick="openCreateTaskModal()">+ New Task</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab: News -->
+        <div class="tab-pane fade" id="tab-news">
+            <div class="card shadow-sm">
+                <div class="card-header bg-danger bg-opacity-10">
+                    <h5 class="mb-0">📰 Pipeline News Alerts</h5>
+                </div>
+                <div class="card-body" id="newsTabBody">
+                    <p class="text-muted">Loading news alerts...</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab: Registry -->
+        <div class="tab-pane fade" id="tab-registry">
+            <div class="row g-2 mb-3">
+                <div class="col-md-12">
+                    <button class="btn btn-outline-primary btn-sm" onclick="openAddDevModal()">➕ Add Development</button>
+                    <span class="text-muted ms-2" id="registryCount"></span>
+                </div>
+            </div>
+            <div class="card shadow-sm">
+                <div class="card-body table-responsive p-0">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Development Name</th>
+                                <th>Drive URL</th>
+                                <th>Status</th>
+                                <th>Created</th>
+                                <th class="text-end">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="registry-table-body">
+                            <tr><td colspan="5" class="text-center py-4">Loading registry...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+</div><!-- end container-fluid -->
+
+<!-- Edit Modal -->
+<div class="modal fade" id="editModal" tabindex="-1" data-bs-backdrop="static">
+    <div class="modal-dialog modal-xl">
+        <div class="modal-content">
+            <div class="modal-header bg-primary text-white">
+                <h5 class="modal-title" id="editModalTitle">Edit Listing</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" style="max-height: 75vh; overflow-y: auto;">
+                <form id="editForm">
+                    <input type="hidden" id="edit-qdrant-id">
+
+                    <!-- 4 Tabs -->
+                    <ul class="nav nav-tabs" id="editTabs" role="tablist">
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-basic" type="button">Basic Info</button>
+                        </li>
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-richtext" type="button">Rich Text</button>
+                        </li>
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-price" type="button">Price Table</button>
+                        </li>
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-es" type="button">Español</button>
+                        </li>
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-changes" type="button">Changes</button>
+                        </li>
+                    </ul>
+
+                    <div class="tab-content p-3 border border-top-0 rounded-bottom bg-white" id="editTabsContent">
+
+                        <!-- TAB 1: Basic Info -->
+                        <div class="tab-pane fade show active" id="tab-basic">
+                            <div class="row" id="dynamic-basic-fields"></div>
+                        </div>
+
+                        <!-- TAB 2: Rich Text with Preview Toggle -->
+                        <div class="tab-pane fade" id="tab-richtext">
+                            <div id="dynamic-html-fields"></div>
+                        </div>
+
+                        <!-- TAB 3: Price Table -->
+                        <div class="tab-pane fade" id="tab-price">
+                            <div id="price-table-container">
+                                <p class="text-muted">Loading price table...</p>
+                            </div>
+                        </div>
+
+                        <!-- TAB 4: Español -->
+                        <div class="tab-pane fade" id="tab-es">
+                            <div id="dynamic-es-fields"><p class="text-muted">Loading Spanish translations...</p></div>
+                        </div>
+
+                        <!-- TAB 5: Changes -->
+                        <div class="tab-pane fade" id="tab-changes">
+                            <div id="changes-container">
+                                <p class="text-muted">Loading change history...</p>
+                            </div>
+                        </div>
+
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <span id="save-status" class="text-success me-auto fw-bold" style="display:none;">
+                    ⏳ Saving & syncing...
+                </span>
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="saveEdits()" id="saveBtn">Save & Sync</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Edit History Modal -->
+<div class="modal fade" id="logModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-secondary text-white">
+                <h5 class="modal-title">Edit History</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" style="max-height: 60vh; overflow-y: auto;">
+                <table class="table table-sm">
+                    <thead><tr><th>Time</th><th>Listing</th><th>Field</th><th>Old</th><th>New</th></tr></thead>
+                    <tbody id="logHistoryBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Create Task Modal -->
+<div class="modal fade" id="createTaskModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-warning text-dark">
+                <h5 class="modal-title">📌 Create Manual Task</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <form id="createTaskForm">
+                    <div class="mb-3">
+                        <label class="form-label">Source</label>
+                        <select class="form-select" id="task-source">
+                            <option value="manual">manual</option>
+                            <option value="basetotal">basetotal</option>
+                            <option value="orchestrator">orchestrator</option>
+                            <option value="news_processor">news_processor</option>
+                            <option value="price_updater">price_updater</option>
+                        </select>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Task Type</label>
+                        <select class="form-select" id="task-type">
+                            <option value="manual_review">Manual Review</option>
+                            <option value="new_development">New Development</option>
+                            <option value="update_development">Update Development</option>
+                            <option value="news_alert">News Alert</option>
+                            <option value="price_change">Price Change</option>
+                            <option value="data_check">Data Check</option>
+                        </select>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Listing Name</label>
+                        <input type="text" class="form-control" id="task-listing" placeholder="e.g. Santamar">
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Summary</label>
+                        <input type="text" class="form-control" id="task-summary" placeholder="Brief description">
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Priority</label>
+                        <input type="number" class="form-control" id="task-priority" value="0" min="0" max="10">
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-warning" onclick="submitCreateTask()">Create Task</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Create dev_data Modal -->
+<div class="modal fade" id="devDataModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-success text-white">
+                <h5 class="modal-title">📝 Create dev_data</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" style="max-height: 70vh; overflow-y: auto;">
+                <form id="devDataForm">
+                    <input type="hidden" id="devdata-task-id">
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Development Name *</label>
+                            <input class="form-control" id="dd-name">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">City</label>
+                            <input class="form-control" id="dd-city">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Region</label>
+                            <input class="form-control" id="dd-region">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Property Type</label>
+                            <input class="form-control" id="dd-property-type" placeholder="e.g. Condo">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Delivery Date</label>
+                            <input class="form-control" id="dd-delivery" placeholder="e.g. Inmediata, dic-2026">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Marketer</label>
+                            <input class="form-control" id="dd-marketer">
+                        </div>
+                    </div>
+                    <hr>
+                    <h6>Google Drive URLs</h6>
+                    <div class="row">
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Brochure URL</label>
+                            <input class="form-control form-control-sm" id="dd-brochure">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Price List URL</label>
+                            <input class="form-control form-control-sm" id="dd-price-list">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Financing Plan URL</label>
+                            <input class="form-control form-control-sm" id="dd-financing">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Developer Profile URL</label>
+                            <input class="form-control form-control-sm" id="dd-developer">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Technical Specs URL</label>
+                            <input class="form-control form-control-sm" id="dd-tech-specs">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Finishes List URL</label>
+                            <input class="form-control form-control-sm" id="dd-finishes">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Master Plan URL</label>
+                            <input class="form-control form-control-sm" id="dd-master-plan">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Video Tour URL</label>
+                            <input class="form-control form-control-sm" id="dd-video-tour">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Google Maps URL</label>
+                            <input class="form-control form-control-sm" id="dd-gmaps">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Availability Map URL</label>
+                            <input class="form-control form-control-sm" id="dd-availability">
+                        </div>
+                        <div class="col-md-12 mb-3">
+                            <label class="form-label">Google Drive URL *</label>
+                            <input class="form-control" id="dd-drive-url" placeholder="https://drive.google.com/drive/folders/...">
+                        </div>
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-success" onclick="submitDevData()">💾 Save dev_data</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Log Viewer Modal -->
+<div class="modal fade" id="logViewerModal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header bg-dark text-white">
+                <h5 class="modal-title">📄 <span id="logModalTitle">Pipeline Logs</span></h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" style="max-height: 70vh; overflow-y: auto;">
+                <div class="mb-2">
+                    <select class="form-select form-select-sm" id="logFileSelect" style="width:auto;display:inline-block;" onchange="onLogFileChange()"></select>
+                    <span class="text-muted small ms-2" id="logFileInfo"></span>
+                </div>
+                <pre id="logContent" class="bg-dark text-light p-3 rounded" style="font-size:0.8em;max-height:55vh;overflow-y:auto;white-space:pre-wrap;word-break:break-all;">Loading...</pre>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-sm btn-outline-secondary" onclick="loadLogFile()">🔄 Refresh</button>
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Add Development Modal (Registry) -->
+<div class="modal fade" id="addDevModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-primary text-white">
+                <h5 class="modal-title">➕ Add Development</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" style="max-height: 70vh; overflow-y: auto;">
+                <form id="addDevForm">
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Development Name *</label>
+                            <input class="form-control" id="ad-name" placeholder="e.g. My Development">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Google Drive URL *</label>
+                            <input class="form-control" id="ad-drive-url" placeholder="https://drive.google.com/drive/folders/...">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">City</label>
+                            <input class="form-control" id="ad-city" placeholder="e.g. Tulum">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Region/Zone</label>
+                            <input class="form-control" id="ad-region">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Property Type</label>
+                            <input class="form-control" id="ad-property-type" placeholder="e.g. Condo">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Delivery Date</label>
+                            <input class="form-control" id="ad-delivery" placeholder="e.g. Inmediata, dic-2026">
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Marketer</label>
+                            <input class="form-control" id="ad-marketer">
+                        </div>
+                    </div>
+                    <hr>
+                    <h6>Google Drive Document URLs</h6>
+                    <div class="row">
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Brochure URL</label>
+                            <input class="form-control form-control-sm" id="ad-brochure">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Price List URL</label>
+                            <input class="form-control form-control-sm" id="ad-price-list">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Financing Plan URL</label>
+                            <input class="form-control form-control-sm" id="ad-financing">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Developer Profile URL</label>
+                            <input class="form-control form-control-sm" id="ad-developer">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Technical Specs URL</label>
+                            <input class="form-control form-control-sm" id="ad-tech-specs">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Finishes List URL</label>
+                            <input class="form-control form-control-sm" id="ad-finishes">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Master Plan URL</label>
+                            <input class="form-control form-control-sm" id="ad-master-plan">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Video Tour URL</label>
+                            <input class="form-control form-control-sm" id="ad-video-tour">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Google Maps URL</label>
+                            <input class="form-control form-control-sm" id="ad-gmaps">
+                        </div>
+                        <div class="col-md-6 mb-2">
+                            <label class="form-label small">Availability Map URL</label>
+                            <input class="form-control form-control-sm" id="ad-availability">
+                        </div>
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="submitAddDev()">💾 Save & Create Task</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+    let editModalObj = null;
+    let webflowSchema = null;
+    let currentPayload = {};
+    let currentPage = 0;
+    let pageLimit = 100;
+    let searchTimer = null;
+
+    // Auto-detect API prefix (/admin or empty) — works behind nginx proxy
+    const BASE = window.location.pathname.replace(/\/+$/, '');
+
+    function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+    function api(path) {
+        return BASE + path;
+    }
+
+    // ── Dashboard ──────────────────────────────────────────────────────────
+
+    function debounceSearch() {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => { currentPage = 0; loadData(); }, 400);
+    }
+
+    async function loadData() {
+        const search = document.getElementById('searchInput').value;
+        const statusFilter = document.getElementById('statusFilter').value;
+        const params = new URLSearchParams({
+            search: search,
+            status_filter: statusFilter,
+            limit: pageLimit,
+            offset: currentPage * pageLimit
+        });
+        try {
+            const res = await fetch(api('/api/status?' + params.toString()));
+            if (res.status === 401) { document.body.innerHTML = '<div class="container mt-5"><div class="alert alert-danger">Unauthorized. Please refresh and login.</div></div>'; return; }
+            const json = await res.json();
+            renderTable(json.data);
+            document.getElementById('listingCount').textContent = `Showing ${json.data.length} of ${json.total} listings`;
+            document.getElementById('paginationInfo').textContent = `Page ${currentPage + 1} (${json.total} total)`;
+            document.getElementById('prevPage').disabled = currentPage === 0;
+            document.getElementById('nextPage').disabled = (currentPage + 1) * pageLimit >= json.total;
+        } catch (e) {
+            console.error('loadData error:', e);
+        }
+    }
+
+    function changePage(delta) {
+        currentPage = Math.max(0, currentPage + delta);
+        loadData();
+    }
+
+    function renderTable(data) {
+        const tbody = document.getElementById('table-body');
+        if (data.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4">No listings found.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = '';
+        data.forEach(item => {
+            let statusClass = 'bg-success';
+            if (item.status.includes('Orphaned')) statusClass = 'bg-warning text-dark';
+            if (item.status.includes('Missing')) statusClass = 'bg-danger';
+            if (item.status.includes('Archived')) statusClass = 'bg-secondary';
+            if (item.status.includes('Broken')) statusClass = 'bg-danger';
+
+            let actions = '';
+            if (item.needs_healing && item.qdrant_id && item.webflow_id) {
+                actions += `<button class="btn btn-sm btn-warning me-2" onclick="healLink('${item.qdrant_id}', '${item.webflow_id}')">Fix Link</button>`;
+            } else {
+                if (item.qdrant_id) {
+                    actions += `<button class="btn btn-sm btn-outline-primary me-2" onclick="openEdit('${item.qdrant_id}')">Edit</button>`;
+                    actions += `<button class="btn btn-sm btn-outline-danger me-2" onclick="deleteQdrant('${item.qdrant_id}')">Del Q</button>`;
+                }
+                if (item.webflow_id) {
+                    actions += `<button class="btn btn-sm btn-outline-dark" onclick="deleteWebflow('${item.webflow_id}')">Del WF</button>`;
+                }
+            }
+
+            tbody.innerHTML += `<tr>
+                <td><strong>${escHtml(item.development_name)}</strong></td>
+                <td>${item.qdrant_id ? '<span class="badge bg-primary">✓</span>' : '<span class="badge bg-danger">✗</span>'}</td>
+                <td><span class="badge ${statusClass} status-badge">${escHtml(item.status)}</span></td>
+                <td>${item.q_price_usd_min ? '$' + Number(item.q_price_usd_min).toLocaleString() : 'N/A'}</td>
+                <td>${item.delivery || 'N/A'}</td>
+                <td class="text-end text-nowrap">${actions}</td>
+            </tr>`;
+        });
+    }
+
+    function escHtml(s) {
+        if (s == null) return '';
+        return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    // ── CRUD Helpers ──────────────────────────────────────────────────────
+
+    async function healLink(qdrantId, webflowId) {
+        if (!confirm('Re-link Qdrant to this Webflow item?')) return;
+        await fetch(api(`/api/heal/${qdrantId}`), { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ webflow_item_id: webflowId }) });
+        loadData();
+    }
+
+    async function deleteQdrant(id) {
+        if (!confirm('Delete this point from Qdrant?')) return;
+        await fetch(api(`/api/listings/${id}`), { method: 'DELETE' });
+        loadData();
+    }
+
+    async function deleteWebflow(id) {
+        if (!confirm('Delete this item from Webflow?')) return;
+        await fetch(api(`/api/webflow/${id}`), { method: 'DELETE' });
+        loadData();
+    }
+
+    // ── Schema ─────────────────────────────────────────────────────────────
+
+    async function loadSchema() {
+        if (!webflowSchema) {
+            const res = await fetch(api('/api/schema'));
+            const data = await res.json();
+            webflowSchema = data.schema;
+        }
+    }
+
+    // ── Open Edit Modal ────────────────────────────────────────────────────
+
+    async function openEdit(qdrantId) {
+        await loadSchema();
+
+        const res = await fetch(api(`/api/listings/${qdrantId}`));
+        const json = await res.json();
+        currentPayload = json.payload;
+
+        document.getElementById('editModalTitle').innerText = 'Edit: ' + (currentPayload.development_name || 'Listing');
+        document.getElementById('edit-qdrant-id').value = qdrantId;
+
+        renderBasicFields();
+        renderRichTextFields();
+        renderPriceTable(qdrantId);
+        renderSpanishFields(qdrantId);
+        renderChangesTab(qdrantId);
+
+        // Reset to first tab
+        const firstTab = new bootstrap.Tab(document.querySelector('#editTabs [data-bs-target="#tab-basic"]'));
+        firstTab.show();
+
+        if (!editModalObj) editModalObj = new bootstrap.Modal(document.getElementById('editModal'));
+        editModalObj.show();
+    }
+
+    // ── Tab 1: Basic Fields ────────────────────────────────────────────────
+
+    function renderBasicFields() {
+        const container = document.getElementById('dynamic-basic-fields');
+        const skipTypes = ['Set', 'Image', 'ItemRef', 'ItemRefSet', 'ImageRef', 'Video', 'File'];
+        const ignoreLabels = ['name', 'slug', 'publication date', 'related properties'];
+
+        let html = '';
+        const overrides = {
+            'default price min': 'q_price_usd_min',
+            'default_price_min': 'q_price_usd_min',
+            'default price max': 'q_price_usd_max',
+            'default_price_max': 'q_price_usd_max',
+            'delivery date': 'delivery',
+            'amenities search text': 'amenities_list'
+        };
+
+        Object.entries(webflowSchema).forEach(([label, info]) => {
+            const cleanLabel = label.toLowerCase();
+            if (ignoreLabels.includes(cleanLabel) || cleanLabel.includes('investment tag')) return;
+
+            let qKey = label.toLowerCase().replace(/ /g, '_');
+            if (overrides[cleanLabel]) qKey = overrides[cleanLabel];
+
+            const inputId = 'dyn-' + qKey;
+            let val = currentPayload[qKey];
+            if (val === undefined || val === null) val = '';
+            if (Array.isArray(val) && info.type !== 'RichText') val = val.join(', ');
+
+            if (info.type === 'RichText') {
+                // handled in renderRichTextFields
+            } else if (info.type === 'Option' && info.validations && info.validations.options) {
+                let opts = '<option value="">-- Select --</option>';
+                info.validations.options.forEach(opt => {
+                    const n = opt.name || opt.id;
+                    opts += `<option value="${escHtml(n)}">${escHtml(n)}</option>`;
+                });
+                html += `<div class="col-md-4 mb-3"><label class="form-label fw-bold">${escHtml(label)}</label>
+                    <div class="input-group"><select class="form-select dynamic-input border-secondary" id="${inputId}" data-key="${qKey}">${opts}</select>
+                    <button class="btn btn-sm btn-outline-success" onclick="saveSingleField('${qKey}')" title="Save this field only">💾</button></div></div>`;
+            } else if (info.type === 'Bool' || info.type === 'Switch') {
+                html += `<div class="col-md-4 mb-3 d-flex align-items-center"><div class="form-check form-switch mt-4">
+                    <input class="form-check-input dynamic-input" type="checkbox" id="${inputId}" data-key="${qKey}">
+                    <label class="form-check-label fw-bold">${escHtml(label)}</label>
+                    <button class="btn btn-sm btn-outline-success ms-2" onclick="saveSingleField('${qKey}')" title="Save this field only">💾</button></div></div>`;
+            } else if (!skipTypes.includes(info.type)) {
+                const t = info.type === 'Number' ? 'number' : 'text';
+                html += `<div class="col-md-4 mb-3"><label class="form-label fw-bold">${escHtml(label)}</label>
+                    <div class="input-group"><input type="${t}" class="form-control dynamic-input border-secondary" id="${inputId}" data-key="${qKey}">
+                    <button class="btn btn-sm btn-outline-success" onclick="saveSingleField('${qKey}')" title="Save this field only">💾</button></div></div>`;
+            }
+        });
+
+        container.innerHTML = html;
+
+        // Set values
+        Object.entries(webflowSchema).forEach(([label, info]) => {
+            const cleanLabel = label.toLowerCase();
+            let qKey = label.toLowerCase().replace(/ /g, '_');
+            if (overrides[cleanLabel]) qKey = overrides[cleanLabel];
+            const el = document.getElementById('dyn-' + qKey);
+            if (el) {
+                let val = currentPayload[qKey];
+                if (val === undefined || val === null) val = '';
+                if (Array.isArray(val) && info.type !== 'RichText') val = val.join(', ');
+                if (el.type === 'checkbox') el.checked = !!val;
+                else el.value = val;
+            }
+        });
+    }
+
+    // ── Tab 2: Rich Text with Preview Toggle ───────────────────────────────
+
+    function renderRichTextFields() {
+        const container = document.getElementById('dynamic-html-fields');
+        let html = '';
+        let hasRichText = false;
+
+        Object.entries(webflowSchema).forEach(([label, info]) => {
+            if (info.type !== 'RichText') return;
+            hasRichText = true;
+
+            let qKey = label.toLowerCase().replace(/ /g, '_');
+            const overrides = {
+                'default price min': 'q_price_usd_min',
+                'default_price_min': 'q_price_usd_min',
+                'default price max': 'q_price_usd_max',
+                'default_price_max': 'q_price_usd_max',
+                'delivery date': 'delivery',
+                'amenities search text': 'amenities_list'
+            };
+            if (overrides[label.toLowerCase()]) qKey = overrides[label.toLowerCase()];
+
+            const inputId = 'dyn-' + qKey;
+            let val = currentPayload[qKey] || '';
+
+            html += `<div class="mb-4">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                    <label class="form-label fw-bold text-primary mb-0">${escHtml(label)} <small class="text-muted fw-normal">(${qKey})</small></label>
+                    <div>
+                        <button class="btn btn-sm btn-outline-secondary html-toggle-btn" type="button" onclick="togglePreview('${inputId}')">Toggle Preview</button>
+                    </div>
+                </div>
+                <div id="preview-${inputId}" class="iframe-preview p-2 mb-1" style="display:block; overflow:auto;">
+                    ${val ? '<iframe srcdoc="' + escHtml(val.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')) + '" style="width:100%;min-height:180px;border:none;"></iframe>' : '<small class="text-muted">(empty)</small>'}
+                </div>
+                <textarea class="form-control dynamic-input font-monospace bg-light" style="font-size:0.85em;display:none;" id="${inputId}" data-key="${qKey}" rows="10">${escHtml(val)}</textarea>
+            </div>`;
+        });
+
+        container.innerHTML = hasRichText ? html : '<div class="alert alert-secondary">No Rich Text fields detected.</div>';
+    }
+
+    function togglePreview(inputId) {
+        const preview = document.getElementById('preview-' + inputId);
+        const textarea = document.getElementById(inputId);
+        if (!preview || !textarea) return;
+
+        // Load reai CSS from template
+        const cssTemplate = document.getElementById('reai-css');
+        const reaiCss = cssTemplate ? cssTemplate.textContent : '';
+
+        if (preview.style.display === 'none') {
+            // Switch to preview: update iframe from textarea content
+            const html = textarea.value.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
+            const styledHtml = reaiCss ? '<style>' + reaiCss + '</style>' + html : html;
+            preview.style.display = 'block';
+            textarea.style.display = 'none';
+            preview.innerHTML = styledHtml
+                ? '<iframe srcdoc="' + escHtml(styledHtml) + '" style="width:100%;min-height:180px;border:none;"></iframe>'
+                : '<small class="text-muted">(empty)</small>';
+        } else {
+            // Switch to source edit
+            preview.style.display = 'none';
+            textarea.style.display = 'block';
+        }
+    }
+
+    // ── Tab 3: Inventory Table ────────────────────────────────────────────
+
+    let inventoryState = { groups: [], aggregates: {} };
+
+    async function renderPriceTable(qdrantId) {
+        const container = document.getElementById('price-table-container');
+        container.innerHTML = '<p class="text-muted">Loading inventory data...</p>';
+        try {
+            const res = await fetch(api(`/api/listings/${qdrantId}/inventory`));
+            const data = await res.json();
+            inventoryState = data;
+            renderInventoryGrid();
+        } catch (e) {
+            container.innerHTML = '<div class="alert alert-warning">Could not load inventory data.</div>';
+        }
+    }
+
+    function renderInventoryGrid() {
+        const container = document.getElementById('price-table-container');
+        const { groups, aggregates } = inventoryState;
+
+        if (!groups || groups.length === 0) {
+            container.innerHTML = `<div class="alert alert-secondary">No inventory data found in this listing.</div>`;
+            return;
+        }
+
+        // Aggregates summary
+        let html = `<div class="mb-3 p-2 bg-light rounded border">
+            <strong>📊 Inventory Summary</strong> —
+            ${escHtml(aggregates.total_units)} total units,
+            ${escHtml(aggregates.available_count)} available,
+            ${escHtml(aggregates.sold_count)} sold
+            (${escHtml(aggregates.sold_percentage)}% sold)
+            ${aggregates.price_usd_min ? ' · Price range: $' + Number(aggregates.price_usd_min).toLocaleString() + ' – $' + Number(aggregates.price_usd_max).toLocaleString() : ''}
+        </div>`;
+
+        // Editable grid
+        const headers = ['Typology', 'Property Type', 'Bedrooms', 'Available', 'Total', 'Sold', 'Sold %', 'Size m²', 'Min Price (USD)', 'Max Price (USD)'];
+        html += `<div class="mb-2">
+            <button class="btn btn-sm btn-success ms-1" onclick="addInventoryRow()">+ Add Row</button>
+            <button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteInventoryRow()">− Delete Last Row</button>
+            <button class="btn btn-sm btn-outline-info ms-1" onclick="updateInventoryHtml()">↻ Regenerate residences_html</button>
+        </div>`;
+
+        html += `<div class="table-responsive"><table class="table table-bordered price-table-grid mb-0"><thead><tr>`;
+        headers.forEach((h, i) => {
+            html += `<th>${escHtml(h)} <button class="btn btn-sm btn-outline-secondary py-0 px-1" onclick="renameInventoryHeader(${i})" title="Rename">✎</button></th>`;
+        });
+        html += `</tr></thead><tbody>`;
+        groups.forEach((g, ri) => {
+            html += `<tr>`;
+            const cells = [
+                g.name, g.property_type, g.bedrooms ?? '',
+                g.available_count, g.total_count, g.sold_count,
+                g.sold_percentage + '%',
+                (g.size_m2_min || g.size_m2_max) ? (g.size_m2_min + ' – ' + g.size_m2_max) : '',
+                g.starting_price_usd ? '$' + Number(g.starting_price_usd).toLocaleString() : '',
+                g.max_price_usd ? '$' + Number(g.max_price_usd).toLocaleString() : '',
+            ];
+            cells.forEach((cell, ci) => {
+                html += `<td contenteditable="true" data-row="${ri}" data-col="${ci}" onblur="updateInventoryCell(this)">${escHtml(String(cell))}</td>`;
+            });
+            html += `</tr>`;
+        });
+        html += `</tbody></table></div>`;
+
+        container.innerHTML = html;
+    }
+
+    function updateInventoryCell(el) {
+        const row = parseInt(el.dataset.row);
+        const col = parseInt(el.dataset.col);
+        const groups = inventoryState.groups;
+        const keys = ['name', 'property_type', 'bedrooms', 'available_count', 'total_count', 'sold_count', 'sold_percentage', 'size_range', 'starting_price_usd', 'max_price_usd'];
+        const key = keys[col];
+        let val = el.innerText;
+        if (key === 'sold_percentage') val = val.replace('%', '');
+        if (['available_count', 'total_count', 'sold_count', 'bedrooms'].includes(key)) val = parseInt(val) || 0;
+        if (['starting_price_usd', 'max_price_usd'].includes(key)) {
+            val = val.replace(/[$,]/g, '');
+            val = parseFloat(val) || 0;
+        }
+        if (key === 'size_range') {
+            // size_range is a special composite
+            const parts = val.split('–').map(s => parseFloat(s.trim()) || 0);
+            groups[row].size_m2_min = parts[0] || 0;
+            groups[row].size_m2_max = parts[1] || parts[0] || 0;
+            return;
+        }
+        groups[row][key] = val;
+    }
+
+    function addInventoryRow() {
+        inventoryState.groups.push({
+            name: '', property_type: '', bedrooms: null,
+            available_count: 0, total_count: 0, sold_count: 0, sold_percentage: 0,
+            size_m2_min: 0, size_m2_max: 0, starting_price_usd: 0, max_price_usd: 0,
+        });
+        renderInventoryGrid();
+    }
+
+    function deleteInventoryRow() {
+        if (inventoryState.groups.length <= 1) return;
+        inventoryState.groups.pop();
+        renderInventoryGrid();
+    }
+
+    function renameInventoryHeader(index) {
+        // Headers are fixed — no-op or could prompt, but kept for consistency
+    }
+
+    function inventoryGridToHtml(groups) {
+        // Build a simple HTML table from inventory groups for the residences_html field
+        if (!groups || groups.length === 0) return '';
+        let h = '<table class="reai-table"><thead><tr>';
+        h += '<th class="reai-th">Typology</th><th class="reai-th">Type</th><th class="reai-th">Bedrooms</th>';
+        h += '<th class="reai-th">Available</th><th class="reai-th">Total</th><th class="reai-th">Sold %</th>';
+        h += '<th class="reai-th">Size m²</th><th class="reai-th">Min Price</th><th class="reai-th">Max Price</th>';
+        h += '</tr></thead><tbody>';
+        groups.forEach(g => {
+            const sizeStr = (g.size_m2_min || g.size_m2_max) ? (g.size_m2_min + ' – ' + g.size_m2_max) : '';
+            const minPrice = g.starting_price_usd ? '$' + Number(g.starting_price_usd).toLocaleString() : '';
+            const maxPrice = g.max_price_usd ? '$' + Number(g.max_price_usd).toLocaleString() : '';
+            h += `<tr><td class="reai-td">${escHtml(g.name)}</td><td class="reai-td">${escHtml(g.property_type)}</td>`;
+            h += `<td class="reai-td">${g.bedrooms ?? ''}</td><td class="reai-td">${g.available_count}</td>`;
+            h += `<td class="reai-td">${g.total_count}</td><td class="reai-td">${g.sold_percentage}%</td>`;
+            h += `<td class="reai-td">${sizeStr}</td><td class="reai-td">${minPrice}</td><td class="reai-td">${maxPrice}</td>`;
+            h += `</tr>`;
+        });
+        h += '</tbody></table>';
+        return h;
+    }
+
+    function updateInventoryHtml() {
+        // Regenerate HTML and put into the residences_html Rich Text textarea
+        const html = inventoryGridToHtml(inventoryState.groups);
+        const ta = document.querySelector(`#dynamic-html-fields textarea[data-key="residences_html"]`);
+        if (ta) {
+            ta.value = html;
+            // Also update preview if visible
+            const preview = document.getElementById('preview-' + ta.id);
+            if (preview && preview.style.display !== 'none') {
+                togglePreview(ta.id);
+                togglePreview(ta.id);
+            }
+            alert('✅ Inventory table HTML regenerated into residences_html. Save the listing to persist.');
+        } else {
+            alert('Could not find the residences_html field. Save from the Rich Text tab.');
+        }
+    }
+
+    // ── Save ───────────────────────────────────────────────────────────────
+
+    async function saveEdits() {
+        const btn = document.getElementById('saveBtn');
+        const status = document.getElementById('save-status');
+        btn.disabled = true;
+        status.style.display = 'inline';
+
+        const qdrantId = document.getElementById('edit-qdrant-id').value;
+        const updatePayload = {};
+
+        document.querySelectorAll('.dynamic-input').forEach(input => {
+            const key = input.getAttribute('data-key');
+            let val = input.value;
+
+            if (input.type === 'checkbox') {
+                val = input.checked;
+            } else if (input.type === 'number') {
+                val = val === '' ? null : parseFloat(val);
+            } else if (val === '') {
+                val = null;
+            }
+
+            if (currentPayload[key] && Array.isArray(currentPayload[key]) && typeof val === 'string') {
+                val = val.split(',').map(s => s.trim()).filter(s => s);
+            }
+
+            if (val !== null || currentPayload[key] !== undefined) {
+                updatePayload[key] = val;
+            }
+        });
+
+        try {
+            const res = await fetch(api(`/api/listings/${qdrantId}`), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(updatePayload)
+            });
+            const result = await res.json();
+            editModalObj.hide();
+            loadData();
+            if (result.changes_detected > 0) {
+                showToast(`Saved: ${result.changes_detected} change(s), HTML sync: ${result.html_sync_queued}`, 'success');
+            } else {
+                showToast('No changes detected.', 'info');
+            }
+        } catch (e) {
+            showToast('Error saving data!', 'danger');
+        } finally {
+            btn.disabled = false;
+            status.style.display = 'none';
+        }
+    }
+
+    // ── Single-Field Save ──────────────────────────────────────────────────
+
+    async function saveSingleField(fieldKey) {
+        // Find input in Basic Info tab or RichText tab
+        let input = document.querySelector(`.dynamic-input[data-key="${fieldKey}"]`);
+        if (!input) input = document.querySelector(`#dynamic-html-fields textarea[data-key="${fieldKey}"]`);
+        if (!input) return;
+        const qdrantId = document.getElementById('edit-qdrant-id').value;
+        let value = input.value;
+        if (input.type === 'checkbox') value = input.checked;
+        if (input.type === 'number') value = value === '' ? null : parseFloat(value);
+
+        const res = await fetch(api(`/api/listings/${qdrantId}/field/${fieldKey}`), {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({value: value})
+        });
+        const result = await res.json();
+        showToast(`✅ ${fieldKey} saved${result.html_sync_queued ? ' (HTML sync queued)' : ''}`, 'success');
+        loadData();
+    }
+
+    // ── Tab 4: Spanish Fields ──────────────────────────────────────────────
+
+    async function renderSpanishFields(qdrantId) {
+        const container = document.getElementById('dynamic-es-fields');
+        try {
+            const res = await fetch(api(`/api/listings/${qdrantId}/es`));
+            const data = await res.json();
+            const esFields = data.es_fields || {};
+            const keys = Object.keys(esFields);
+            if (keys.length === 0) {
+                container.innerHTML = '<p class="text-muted">No Spanish translations available.</p>';
+                return;
+            }
+            let html = '<div class="alert alert-info">These are the Spanish (ES) locale values from Webflow. Edit and save to push changes.</div>';
+            keys.forEach(key => {
+                let val = esFields[key] || '';
+                // Detect if it's HTML content
+                const isHtml = /<[a-z][\s\S]*>/i.test(val);
+                if (isHtml) {
+                    html += `<div class="mb-3">
+                        <label class="form-label fw-bold text-primary">${escHtml(key)} <small class="text-muted fw-normal">(ES)</small></label>
+                        <textarea class="form-control font-monospace bg-light" rows="6" data-es-key="${key}">${escHtml(val)}</textarea>
+                    </div>`;
+                } else {
+                    html += `<div class="mb-3">
+                        <label class="form-label fw-bold">${escHtml(key)} <small class="text-muted fw-normal">(ES)</small></label>
+                        <input class="form-control" data-es-key="${key}" value="${escHtml(val)}">
+                    </div>`;
+                }
+            });
+            // Add a save button for Spanish fields
+            html += `<button class="btn btn-primary mt-2" onclick="saveSpanishFields('${qdrantId}')">💾 Save Spanish Fields</button>`;
+            container.innerHTML = html;
+        } catch (e) {
+            container.innerHTML = '<p class="text-danger">Failed to load Spanish translations.</p>';
+        }
+    }
+
+    async function saveSpanishFields(qdrantId) {
+        const inputs = document.querySelectorAll('#dynamic-es-fields [data-es-key]');
+        const fieldData = {};
+        inputs.forEach(inp => {
+            fieldData[inp.getAttribute('data-es-key')] = inp.value;
+        });
+
+        // Send ALL Spanish fields in one call — patches Webflow ES locale directly
+        await fetch(api(`/api/listings/${qdrantId}/es`), {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({field_data: fieldData})
+        });
+        showToast('✅ Spanish fields saved to Webflow ES locale', 'success');
+    }
+
+    // ── Tab 5: Changes ────────────────────────────────────────────────────
+
+    async function renderChangesTab(qdrantId) {
+        const container = document.getElementById('changes-container');
+        container.innerHTML = '<p class="text-muted">Loading change history...</p>';
+        try {
+            const res = await fetch(api(`/api/listings/${qdrantId}/changes`));
+            const json = await res.json();
+            const changes = json.changes || [];
+            if (changes.length === 0) {
+                container.innerHTML = '<div class="alert alert-secondary">No changes recorded yet for this listing.</div>';
+                return;
+            }
+            let html = `<div class="alert alert-info">Showing ${changes.length} change(s) for <strong>${escHtml(json.development_name)}</strong></div>`;
+            changes.forEach(entry => {
+                const time = new Date(entry.timestamp).toLocaleString();
+                html += `<div class="mb-3 p-2 border rounded">
+                    <small class="text-muted">${time}</small>`;
+                (entry.changes || []).forEach(c => {
+                    const oldVal = String(c.old || '').substring(0, 80);
+                    const newVal = String(c.new || '').substring(0, 80);
+                    html += `<div class="d-flex align-items-center mt-1">
+                        <span class="badge bg-light text-dark me-2" style="min-width:140px;">${escHtml(c.field)}</span>
+                        <span class="text-muted text-decoration-line-through me-2" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;">${escHtml(oldVal)}</span>
+                        <span class="text-success fw-bold me-1">→</span>
+                        <span class="fw-bold" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;">${escHtml(newVal)}</span>
+                    </div>`;
+                });
+                html += '</div>';
+            });
+            container.innerHTML = html;
+        } catch (e) {
+            container.innerHTML = '<div class="alert alert-danger">Failed to load changes.</div>';
+        }
+    }
+
+    // ── News Tab (full page view) ─────────────────────────────────────────
+
+    async function loadNewsTab() {
+        const container = document.getElementById('newsTabBody');
+        container.innerHTML = '<p class="text-muted">Loading news alerts...</p>';
+        try {
+            const res = await fetch(api('/api/news'));
+            const json = await res.json();
+            const alerts = json.alerts || [];
+            if (alerts.length === 0) {
+                container.innerHTML = '<div class="alert alert-secondary">No news alerts yet.</div>';
+                return;
+            }
+            const icons = {"Price": "💲", "Inventory": "🔑", "Construction": "🏗️", "News": "📰", "Promo": "🎉", "Showroom": "🛋️", "Financing": "💰"};
+            let html = `<div class="list-group">`;
+            alerts.slice().reverse().slice(-50).reverse().forEach(a => {
+                const icon = icons[a.category] || "📰";
+                const time = new Date(a.timestamp).toLocaleString();
+                const listingAttr = escAttr(a.listing);
+                html += `<div class="list-group-item">
+                    <div class="d-flex w-100 justify-content-between align-items-start">
+                        <h6 class="mb-1">${icon} <a href="javascript:void(0)" class="text-decoration-none" onclick="openNewsDevelopment('${listingAttr}')" title="Open this development in the Edit window">${escHtml(a.listing)}</a> — ${escHtml(a.category)}</h6>
+                        <small class="text-muted text-nowrap ms-2">${time}</small>
+                    </div>
+                    <p class="mb-1">${escHtml(a.summary || '')}</p>
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                        <div>
+                            ${a.files ? `<small class="text-muted">${a.files} file(s) processed</small>` : ''}
+                            ${a.task_id ? `<span class="badge bg-info ms-1">task: ${a.status}</span>` : ''}
+                        </div>
+                        <div class="btn-group btn-group-sm" role="group">
+                            <button class="btn btn-outline-primary btn-sm" onclick="openNewsDevelopment('${listingAttr}')" title="Open the development in the Edit window">✏️ Edit</button>
+                            <button class="btn btn-outline-secondary btn-sm" onclick="openNewsFile('${listingAttr}')" title="Open dev_data JSON file in VS Code">📄 File</button>
+                            <button class="btn btn-outline-info btn-sm" onclick="openNewsFileSplit('${listingAttr}')" title="Open the file split-screen beside the Edit window">🪟 Split</button>
+                        </div>
+                    </div>
+                </div>`;
+            });
+            html += '</div>';
+            container.innerHTML = html;
+        } catch (e) {
+            container.innerHTML = '<div class="alert alert-danger">Failed to load news.</div>';
+        }
+    }
+
+    // ── News → Development / File helpers ────────────────────────────────
+    // Clicking a news alert resolves the listing to its Qdrant point (to open
+    // the Edit window) and its dev_data JSON file (to open in VS Code — either
+    // in the active editor group via vscode://file/... or split-screen beside
+    // the current editor via the REAI Open File extension).
+
+    function escAttr(s) { return escHtml(s).replace(/'/g, '&#39;'); }
+
+    async function newsLookup(listing) {
+        const res = await fetch(api('/api/news/lookup/' + encodeURIComponent(listing)));
+        if (!res.ok) throw new Error('lookup failed (' + res.status + ')');
+        return res.json();
+    }
+
+    async function openNewsDevelopment(listing) {
+        try {
+            const data = await newsLookup(listing);
+            if (data.qdrant_id) {
+                await openEdit(data.qdrant_id);
+                showToast('Opened "' + listing + '" in the Edit window', 'primary');
+            } else if (data.file_exists) {
+                showToast('"' + listing + '" is not in Qdrant — opening dev_data file instead', 'warning');
+                openNewsFile(listing, false);
+            } else {
+                showToast('"' + listing + '" not found in Qdrant or dev_data', 'danger');
+            }
+        } catch (e) {
+            showToast('Failed to open development: ' + e.message, 'danger');
+        }
+    }
+
+    // Opens the dev_data JSON file in the VS Code editor. Runs through the
+    // backend (remote `code` CLI) so it works from any browser, including the
+    // integrated browser where vscode:// links are not routed to VS Code.
+    async function openNewsFile(listing, split) {
+        try {
+            const res = await fetch(api('/api/news/open-file/' + encodeURIComponent(listing) + (split ? '?split=1' : '')), { method: 'POST' });
+            if (res.status === 404) {
+                showToast('No dev_data file found for "' + listing + '"', 'warning');
+                return;
+            }
+            if (!res.ok) throw new Error('open failed (' + res.status + ')');
+            const d = await res.json();
+            showToast((split ? 'Opened split-screen: ' : 'Opened file: ') + d.file.replace(/^.*dev_data\//, 'dev_data/'), 'success');
+        } catch (e) {
+            showToast('Failed to open file: ' + e.message, 'danger');
+        }
+    }
+
+    async function openNewsFileSplit(listing) {
+        openNewsFile(listing, true);
+    }
+
+    // ── News Alerts (Pipeline) ────────────────────────────────────────────
+
+    async function loadNews() {
+        try {
+            const res = await fetch(api('/api/news'));
+            const json = await res.json();
+            const alerts = json.alerts || [];
+            const list = document.getElementById('newsList');
+            const countBadge = document.getElementById('newsCount');
+
+            if (alerts.length === 0) {
+                list.innerHTML = '<small class="text-muted">No news alerts yet.</small>';
+                countBadge.style.display = 'none';
+                return;
+            }
+
+            countBadge.textContent = alerts.length;
+            countBadge.style.display = 'inline';
+
+            const icons = {"Price": "💲", "Inventory": "🔑", "Construction": "🏗️"};
+            const recent = alerts.slice(-10).reverse();
+            list.innerHTML = recent.map(a => {
+                const icon = icons[a.category] || "📰";
+                const timeAgo = timeSince(new Date(a.timestamp));
+                const listingAttr = escAttr(a.listing);
+                return `<div class="log-item small">
+                    <a href="javascript:void(0)" class="text-decoration-none fw-bold" onclick="openNewsDevelopment('${listingAttr}')" title="Open this development in the Edit window">${icon} ${escHtml(a.listing)}</a> — ${escHtml(a.category)}<br>
+                    <span class="text-muted">${escHtml(a.summary || '')} • ${timeAgo}
+                    <a href="javascript:void(0)" class="text-decoration-none" onclick="openNewsFileSplit('${listingAttr}')" title="Open dev_data file split-screen in VS Code">📄</a></span>
+                </div>`;
+            }).join('');
+        } catch (e) {
+            document.getElementById('newsList').innerHTML = '<small class="text-danger">Failed to load news.</small>';
+        }
+    }
+
+    // ── Edit Log ──────────────────────────────────────────────────────────
+
+    async function loadLog() {
+        try {
+            const res = await fetch(api('/api/log'));
+            const json = await res.json();
+            const entries = json.entries || [];
+            const list = document.getElementById('logList');
+            const countBadge = document.getElementById('logCount');
+
+            if (entries.length === 0) {
+                list.innerHTML = '<small class="text-muted">No edits logged yet.</small>';
+                countBadge.style.display = 'none';
+                return;
+            }
+
+            countBadge.textContent = entries.length;
+            countBadge.style.display = 'inline';
+
+            // Show last 10 in dropdown
+            const recent = entries.slice(-10).reverse();
+            list.innerHTML = recent.map(e => {
+                const fieldNames = e.changes ? e.changes.map(c => c.field).join(', ') : '(unknown)';
+                const timeAgo = timeSince(new Date(e.timestamp));
+                return `<div class="log-item small">
+                    <strong>${escHtml(e.listing)}</strong> — ${e.changes ? e.changes.length + ' field(s) changed' : ''}<br>
+                    <span class="text-muted">${escHtml(fieldNames)} • ${timeAgo}</span>
+                </div>`;
+            }).join('') +
+            `<div class="text-center mt-1">
+                <button class="btn btn-sm btn-link" onclick="showLogHistory()">View Full History (${entries.length})</button>
+            </div>`;
+        } catch (e) {
+            document.getElementById('logList').innerHTML = '<small class="text-danger">Failed to load log.</small>';
+        }
+    }
+
+    function timeSince(date) {
+        const seconds = Math.floor((new Date() - date) / 1000);
+        if (seconds < 60) return 'just now';
+        const minutes = Math.floor(seconds / 60);
+        if (minutes < 60) return minutes + ' min ago';
+        const hours = Math.floor(minutes / 60);
+        if (hours < 24) return hours + ' hour(s) ago';
+        const days = Math.floor(hours / 24);
+        return days + ' day(s) ago';
+    }
+
+    function showLogHistory() {
+        fetch(api('/api/log')).then(r => r.json()).then(json => {
+            const tbody = document.getElementById('logHistoryBody');
+            const entries = json.entries || [];
+            const rows = [];
+            entries.slice().reverse().forEach(e => {
+                if (e.changes && e.changes.length > 0) {
+                    e.changes.forEach(c => {
+                        rows.push(`<tr>
+                            <td class="small">${new Date(e.timestamp).toLocaleString()}</td>
+                            <td>${escHtml(e.listing)}</td>
+                            <td>${escHtml(c.field)}</td>
+                            <td class="small text-muted">${escHtml(String(c.old).substring(0, 50))}</td>
+                            <td class="small">${escHtml(String(c.new).substring(0, 50))}</td>
+                        </tr>`);
+                    });
+                } else {
+                    // Fallback for legacy single-field format
+                    rows.push(`<tr>
+                        <td class="small">${new Date(e.timestamp).toLocaleString()}</td>
+                        <td>${escHtml(e.listing)}</td>
+                        <td>${escHtml(e.field || '?')}</td>
+                        <td class="small text-muted">${escHtml(String(e.old_value || '').substring(0, 50))}</td>
+                        <td class="small">${escHtml(String(e.new_value || '').substring(0, 50))}</td>
+                    </tr>`);
+                }
+            });
+            tbody.innerHTML = rows.join('');
+            const logModal = new bootstrap.Modal(document.getElementById('logModal'));
+            logModal.show();
+        });
+    }
+
+    // ── Toast Notifications ────────────────────────────────────────────────
+
+    function showToast(message, type) {
+        const container = document.getElementById('toast-container');
+        if (!container) {
+            const div = document.createElement('div');
+            div.id = 'toast-container';
+            div.className = 'toast-container';
+            document.body.appendChild(div);
+        }
+        const toast = document.createElement('div');
+        toast.className = `toast align-items-center text-bg-${type || 'primary'} border-0 show`;
+        toast.role = 'alert';
+        toast.innerHTML = `<div class="d-flex"><div class="toast-body">${message}</div>
+            <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div>`;
+        document.getElementById('toast-container').appendChild(toast);
+        setTimeout(() => { toast.remove(); }, 5000);
+    }
+
+    // ── Task Queue ────────────────────────────────────────────────────────
+
+    let currentTaskFilter = '';
+    let currentTaskPage = 0;
+    let taskPageLimit = 50;
+    let taskSearchTimer = null;
+
+    const TASK_ICONS = {
+        'new_development': '🆕',
+        'update_development': '🔄',
+        'ingestion_complete': '✅',
+        'ingestion_failed': '❌',
+        'news_alert': '📰',
+        'price_change': '💲',
+        'manual_review': '📋',
+        'data_check': '⚠️',
+    };
+
+    function getTaskIcon(taskType) {
+        return TASK_ICONS[taskType] || '📌';
+    }
+
+    function getSourceLabel(source) {
+        const labels = {
+            'basetotal': 'basetotal (sync)',
+            'orchestrator': 'orchestrator',
+            'news_processor': 'news_processor',
+            'price_updater': 'price_updater',
+            'manual': 'manual',
+        };
+        return labels[source] || source;
+    }
+
+    function getDeliveryFromTask(t) {
+        try {
+            const details = t.details || {};
+            const row = details.basetotal_row || {};
+            return row.delivery || '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function getDriveUrlFromTask(t) {
+        try {
+            if (t.details && t.details.drive_url) return t.details.drive_url;
+            if (t.details && t.details.basetotal_row) return t.details.basetotal_row.drive_url;
+            return '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function debounceTaskSearch() {
+        clearTimeout(taskSearchTimer);
+        taskSearchTimer = setTimeout(() => { currentTaskPage = 0; loadTasks(); }, 400);
+    }
+
+    async function loadTasks(statusFilter) {
+        currentTaskFilter = statusFilter !== undefined ? statusFilter : currentTaskFilter;
+        const params = new URLSearchParams({
+            limit: taskPageLimit,
+            offset: currentTaskPage * taskPageLimit,
+        });
+
+        // 'failed' filter is a client-side view over pending tasks with error notes
+        const isFailedView = currentTaskFilter === 'failed';
+        if (currentTaskFilter && !isFailedView) {
+            params.set('status', currentTaskFilter);
+        } else if (isFailedView) {
+            params.set('status', 'pending');
+        }
+
+        const searchVal = document.getElementById('taskSearchInput');
+        if (searchVal && searchVal.value.trim()) {
+            params.set('listing', searchVal.value.trim());
+        }
+        const sourceVal = document.getElementById('taskSourceFilter');
+        if (sourceVal && sourceVal.value) {
+            params.set('source', sourceVal.value);
+        }
+
+        try {
+            const res = await fetch(api('/api/tasks?' + params.toString()));
+            if (res.status === 401) return;
+            const json = await res.json();
+            let tasks = json.tasks || [];
+            const total = json.total || 0;
+
+            // Client-side: filter "failed" view to tasks with FAILED/ERROR notes
+            if (isFailedView) {
+                tasks = tasks.filter(t => t.notes && (t.notes.includes('FAILED') || t.notes.includes('ERROR')));
+            }
+
+            renderTaskTable(tasks, isFailedView ? tasks.length : total);
+        } catch (e) {
+            console.error('loadTasks error:', e);
+            document.getElementById('task-table-body').innerHTML =
+                '<tr><td colspan="7" class="text-center py-4 text-danger">Failed to load tasks.</td></tr>';
+        }
+    }
+
+    function renderTaskTable(tasks, total) {
+        const tbody = document.getElementById('task-table-body');
+        document.getElementById('taskQueueSummary').textContent =
+            total ? '(' + total + ' task' + (total !== 1 ? 's' : '') + ')' : '';
+
+        document.getElementById('taskPrevPage').disabled = currentTaskPage === 0;
+        document.getElementById('taskNextPage').disabled = (currentTaskPage + 1) * taskPageLimit >= total;
+
+        if (!tasks || tasks.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4">No tasks found.</td></tr>';
+            document.getElementById('taskPaginationInfo').textContent = '0 tasks';
+            return;
+        }
+
+        const startRow = currentTaskPage * taskPageLimit + 1;
+        document.getElementById('taskPaginationInfo').textContent =
+            'Showing ' + startRow + '\u2013' + (startRow + tasks.length - 1) + ' of ' + total + ' tasks';
+
+        tbody.innerHTML = tasks.map(t => {
+            const icon = getTaskIcon(t.task_type);
+            const sourceLabel = getSourceLabel(t.source);
+            const timeAgo = timeSince(new Date(t.created_at));
+            const delivery = getDeliveryFromTask(t);
+            const isPending = t.status === 'pending';
+            const isInProgress = t.status === 'in_progress';
+            const isDone = t.status === 'completed' || t.status === 'dismissed';
+
+            let actionBtn = '';
+            if (isPending) {
+                const driveUrl = getDriveUrlFromTask(t);
+                if (driveUrl) {
+                    actionBtn = `<a href="${escHtml(driveUrl)}" target="_blank" class="btn btn-sm btn-outline-info me-1" title="Open Google Drive">📁</a>`;
+                }
+                actionBtn += `<button class="btn btn-sm btn-outline-danger me-1" onclick="runOrchestrator('${escHtml(t.listing)}')" title="Run pipeline">▶</button>`;
+                if (t.task_type === 'new_development') {
+                    actionBtn += `<button class="btn btn-sm btn-outline-success me-1" onclick="openDevDataModal(${JSON.stringify(t).replace(/"/g, '&quot;')})" title="Create dev_data">📝</button>`;
+                }
+                if (t.task_type === 'update_development') {
+                    actionBtn += `<button class="btn btn-sm btn-outline-warning me-1" onclick="openDevDataModal(${JSON.stringify(t).replace(/"/g, '&quot;')})" title="Edit dev_data">✏️</button>`;
+                }
+                actionBtn += `<button class="btn btn-sm btn-outline-success me-1" onclick="quickUpdateTask('${t.id}','completed')" title="Mark done">✓</button>`;
+                actionBtn += `<button class="btn btn-sm btn-outline-secondary" onclick="dismissTask('${t.id}')" title="Archive">📦</button>`;
+            } else if (isInProgress) {
+                actionBtn = `<button class="btn btn-sm btn-outline-light me-1" onclick="openLogViewer('${escHtml(t.listing)}')" title="View live logs">📄</button>`;
+                actionBtn += `<button class="btn btn-sm btn-outline-secondary me-1" onclick="dismissTask('${t.id}')" title="Archive (e.g. if stuck/interrupted)">📦</button>`;
+                actionBtn += `<span class="badge bg-warning text-dark">⏳ Running</span>`;
+            } else if (t.status === 'dismissed') {
+                actionBtn = `<button class="btn btn-sm btn-outline-secondary me-1" onclick="quickUpdateTask('${t.id}','pending')" title="Restore to queue">↩</button>`;
+                actionBtn += `<span class="badge bg-secondary">📦 Archived</span>`;
+            } else {
+                const isApproved = t.notes && t.notes.includes('approved and published');
+                if (t.task_type === 'ingestion_complete' && !isApproved) {
+                    actionBtn = `<button class="btn btn-sm btn-outline-primary me-1" onclick="openListingForTask(${JSON.stringify(t).replace(/"/g, '&quot;')})" title="Open for review">🔍</button>`;
+                    actionBtn += `<button class="btn btn-sm btn-outline-success me-1" onclick="approveAndPublish('${t.id}','${escHtml(t.listing)}')" title="Approve & publish">✅ Pub</button>`;
+                } else if (t.task_type === 'ingestion_complete' && isApproved) {
+                    actionBtn = `<span class="badge bg-success">✅ Published</span>`;
+                } else {
+                    actionBtn = `<span class="text-muted small">\u2014</span>`;
+                }
+            }
+
+            // Show ❌ badge for failed tasks (pending with error notes)
+            const isFailed = isPending && t.notes && (t.notes.includes('FAILED') || t.notes.includes('ERROR'));
+
+            const statusClass = isFailed ? 'bg-danger' :
+                               isPending ? 'bg-warning text-dark' :
+                               isInProgress ? 'bg-info' :
+                               t.status === 'dismissed' ? 'bg-secondary' :
+                               isDone ? 'bg-success' : 'bg-secondary';
+
+            const statusLabel = isFailed ? '❌ Failed' :
+                                isPending ? 'pending' :
+                                isInProgress ? '⏳ Running' :
+                                t.status === 'dismissed' ? '📦 Archived' :
+                                'completed';
+
+            const rowClass = isInProgress ? 'task-row-running' : (isPending ? 'table-warning' : '');
+            const badgeClass = isInProgress ? 'badge-running' : '';
+
+            return `<tr class="${rowClass}">
+                <td class="text-center fs-5">${icon}</td>
+                <td><strong>${escHtml(t.listing)}</strong>
+                    <br><small class="text-muted">${escHtml(t.task_type)}</small></td>
+                <td>
+                    <div>${escHtml(t.summary)}</div>
+                    ${t.notes ? '<small class="text-muted fst-italic">' + escHtml(t.notes) + '</small>' : ''}
+                    <span class="badge ${statusClass} status-badge ${badgeClass} ms-1">${escHtml(statusLabel)}</span>
+                </td>
+                <td><span class="badge bg-light text-dark">${escHtml(delivery || '\u2014')}</span></td>
+                <td><small>${escHtml(sourceLabel)}</small></td>
+                <td><small class="text-muted">${timeAgo}</small></td>
+                <td class="text-end text-nowrap">${actionBtn}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    function changeTaskPage(delta) {
+        currentTaskPage = Math.max(0, currentTaskPage + delta);
+        loadTasks();
+    }
+
+    async function quickUpdateTask(taskId, newStatus) {
+        try {
+            const res = await fetch(api('/api/tasks/' + taskId), {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: newStatus }),
+            });
+            if (!res.ok) throw new Error('Update failed');
+            loadTasks();
+            loadTaskStats();
+            showToast('Task ' + newStatus, 'success');
+        } catch (e) {
+            showToast('Failed to update task', 'danger');
+        }
+    }
+
+    async function dismissTask(taskId) {
+        const reason = prompt('Reason for archiving this task? (optional)');
+        try {
+            const body = { status: 'dismissed' };
+            if (reason && reason.trim()) body.notes = reason.trim();
+            const res = await fetch(api('/api/tasks/' + taskId), {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            if (!res.ok) throw new Error('Archive failed');
+            showToast('📦 Task archived' + (reason ? ': ' + reason : ''), 'info');
+            loadTasks();
+            loadTaskStats();
+        } catch (e) {
+            showToast('Failed to archive task: ' + e.message, 'danger');
+        }
+    }
+
+    // ── Approve & Publish ────────────────────────────────────────────────
+
+    async function approveAndPublish(taskId, listingName) {
+        if (!confirm(`Approve and publish "${listingName}"? This confirms the listing is live on Webflow.`)) return;
+        try {
+            const res = await fetch(api('/api/tasks/' + taskId), {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: 'completed', notes: 'approved and published' }),
+            });
+            if (!res.ok) throw new Error('Approve failed');
+            showToast(`✅ ${listingName} approved and published`, 'success');
+            loadTasks();
+            loadTaskStats();
+        } catch (e) {
+            showToast('Failed to approve: ' + e.message, 'danger');
+        }
+    }
+
+    async function openListingForTask(task) {
+        try {
+            const res = await fetch(api('/api/status?search=' + encodeURIComponent(task.listing) + '&limit=5'));
+            const json = await res.json();
+            const match = json.data && json.data.find(d =>
+                d.qdrant_id && d.development_name.toLowerCase() === task.listing.toLowerCase()
+            );
+            if (match && match.qdrant_id) {
+                openEdit(match.qdrant_id);
+            } else {
+                const found = json.data && json.data[0];
+                if (found && found.qdrant_id) {
+                    openEdit(found.qdrant_id);
+                } else {
+                    showToast(`Could not find listing "${task.listing}" in Qdrant`, 'warning');
+                }
+            }
+        } catch (e) {
+            showToast('Error finding listing: ' + e.message, 'danger');
+        }
+    }
+
+    // ── Log Viewer ───────────────────────────────────────────────────────
+
+    let currentLogListing = '';
+
+    async function openLogViewer(listingName) {
+        currentLogListing = listingName;
+        document.getElementById('logModalTitle').innerHTML = '📄 <span id="logModalTitleText">Logs: ' + listingName + '</span>';
+        document.getElementById('logContent').textContent = 'Loading...';
+        document.getElementById('logFileSelect').innerHTML = '<option>Loading...</option>';
+
+        const modal = new bootstrap.Modal(document.getElementById('logViewerModal'));
+        modal.show();
+
+        // Check if there's an active pipeline for this dev to show LIVE status
+        try {
+            const taskRes = await fetch(api('/api/tasks?listing=' + encodeURIComponent(listingName) + '&limit=5'));
+            const taskJson = await taskRes.json();
+            const runningTask = (taskJson.tasks || []).find(t => t.status === 'in_progress');
+            setLogLiveStatus(!!runningTask);
+        } catch (_) {}
+
+        // Start auto-refresh if not already running
+        if (!logRefreshTimer) {
+            logRefreshTimer = setInterval(() => {
+                if (document.getElementById('logViewerModal').classList.contains('show')) {
+                    refreshCurrentLog();
+                } else {
+                    // Stop when modal closes
+                    clearInterval(logRefreshTimer);
+                    logRefreshTimer = null;
+                    setLogLiveStatus(false);
+                }
+            }, 5000);
+        }
+
+        // Fetch log file list
+        try {
+            const res = await fetch(api('/api/orchestrator/logs?listing=' + encodeURIComponent(listingName)));
+            const json = await res.json();
+            const files = json.files || [];
+            const sel = document.getElementById('logFileSelect');
+
+            if (files.length === 0) {
+                const oldOnchange = sel.onchange;
+                sel.onchange = null;
+                sel.innerHTML = '<option value="">No log files yet</option>';
+                sel.onchange = oldOnchange;
+                document.getElementById('logContent').textContent = '⏳ No log files found yet for "' + listingName + '".\n\nThe pipeline just started — logs will appear here as each pipeline step runs.\n\nCheck back in a few seconds, or click the 🔄 Refresh button.';
+                document.getElementById('logFileInfo').textContent = '';
+                return;
+            }
+
+            const oldOnchange = sel.onchange;
+            sel.onchange = null;
+            sel.innerHTML = files.map(f => `<option value="${f}">${f}</option>`).join('');
+
+            // Auto-select the orchestrator log (most recent) if it exists
+            const orchLog = files.find(f => f.startsWith('orchestrator_'));
+            if (orchLog) {
+                sel.value = orchLog;
+            }
+            sel.onchange = oldOnchange;
+
+            loadLogFile();
+        } catch (e) {
+            document.getElementById('logContent').textContent = 'Failed to load log list: ' + e.message;
+        }
+    }
+
+    let lastLogContent = '';
+
+    async function loadLogFile(silent) {
+        const sel = document.getElementById('logFileSelect');
+        const filename = sel.value;
+        if (!filename || filename === 'Loading...' || filename.startsWith('No log') || filename === '') return;
+
+        const content = document.getElementById('logContent');
+        const info = document.getElementById('logFileInfo');
+        if (!silent) {
+            content.textContent = 'Loading...';
+            lastLogContent = '';
+        }
+
+        try {
+            const res = await fetch(api('/api/orchestrator/logs?file=' + encodeURIComponent(filename) + '&lines=200'));
+            const json = await res.json();
+            const lines = json.lines || [];
+            const newContent = lines.join('').trimEnd() || '(empty log file)';
+
+            // Only update if content actually changed (avoids unnecessary DOM churn)
+            if (newContent !== lastLogContent) {
+                content.textContent = newContent;
+                lastLogContent = newContent;
+                // Auto-scroll to bottom so user follows the latest output
+                content.scrollTop = content.scrollHeight;
+            }
+            info.textContent = json.total_lines + ' total lines, showing last ' + lines.length;
+        } catch (e) {
+            if (!silent) content.textContent = 'Failed to load log file: ' + e.message;
+        }
+    }
+
+    async function loadTaskStats() {
+        try {
+            const res = await fetch(api('/api/tasks/stats'));
+            if (res.status === 401) return;
+            const stats = await res.json();
+            const pending = (stats.pending || 0) + (stats.in_progress || 0);
+            const badge = document.getElementById('taskCount');
+            const summary = document.getElementById('taskDropdownSummary');
+            const list = document.getElementById('taskDropdownList');
+
+            if (pending > 0) {
+                badge.textContent = pending;
+                badge.style.display = 'inline';
+            } else {
+                badge.style.display = 'none';
+            }
+
+            if (summary) {
+                summary.textContent = '(' + (stats.pending || 0) + ' pending, ' +
+                    (stats.in_progress || 0) + ' running, ' +
+                    (stats.completed || 0) + ' done, ' +
+                    (stats.dismissed || 0) + ' dismissed)';
+            }
+
+            if (list) {
+                const lines = [];
+                if (stats.pending > 0) lines.push('⏳ ' + stats.pending + ' pending');
+                if (stats.in_progress > 0) lines.push('🔄 ' + stats.in_progress + ' in progress');
+                if (stats.completed > 0) lines.push('✅ ' + stats.completed + ' completed');
+                if (stats.dismissed > 0) lines.push('📌 ' + stats.dismissed + ' dismissed');
+                list.innerHTML = lines.length
+                    ? lines.map(l => '<div class="log-item small">' + l + '</div>').join('')
+                    : '<small class="text-muted">No tasks yet.</small>';
+            }
+        } catch (e) {
+            console.error('loadTaskStats error:', e);
+        }
+    }
+
+    // ── Filter button handlers ────────────────────────────────────────────
+
+    document.addEventListener('click', function (e) {
+        const btn = e.target.closest('.task-filter-btn');
+        if (!btn) return;
+        document.querySelectorAll('.task-filter-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        loadTasks(btn.getAttribute('data-filter') || '');
+    });
+
+    // ── Create Task Modal ─────────────────────────────────────────────────
+
+    function openCreateTaskModal() {
+        const modal = new bootstrap.Modal(document.getElementById('createTaskModal'));
+        modal.show();
+    }
+
+    async function submitCreateTask() {
+        const source = document.getElementById('task-source').value;
+        const taskType = document.getElementById('task-type').value;
+        const listing = document.getElementById('task-listing').value.trim();
+        const summary = document.getElementById('task-summary').value.trim();
+        const priority = parseInt(document.getElementById('task-priority').value) || 0;
+
+        if (!listing || !summary) {
+            showToast('Listing name and summary are required.', 'warning');
+            return;
+        }
+
+        try {
+            const res = await fetch(api('/api/tasks'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ source, task_type: taskType, listing, summary, priority }),
+            });
+            if (!res.ok) throw new Error('Create failed');
+            const json = await res.json();
+            showToast('Task created: ' + json.task_id, 'success');
+            bootstrap.Modal.getInstance(document.getElementById('createTaskModal')).hide();
+            loadTasks();
+            loadTaskStats();
+            // Clear form
+            document.getElementById('task-listing').value = '';
+            document.getElementById('task-summary').value = '';
+            document.getElementById('task-priority').value = '0';
+        } catch (e) {
+            showToast('Failed to create task', 'danger');
+        }
+    }
+
+    // ── Run Orchestrator ──────────────────────────────────────────────────
+
+    async function runOrchestrator(devName) {
+        if (!confirm(`Run ingestion pipeline for "${devName}"?`)) return;
+        try {
+            const res = await fetch(api('/api/orchestrator/run'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ dev_name: devName }),
+            });
+            if (res.status === 409) {
+                // Pipeline is already running — open log viewer instead
+                showToast('Pipeline already running — opening logs', 'info');
+                openLogViewer(devName);
+                // Find and poll the running task
+                try {
+                    const taskRes = await fetch(api('/api/tasks?listing=' + encodeURIComponent(devName) + '&limit=5'));
+                    const taskJson = await taskRes.json();
+                    const runningTask = (taskJson.tasks || []).find(t => t.status === 'in_progress');
+                    if (runningTask) {
+                        startOrchestratorPoll(runningTask.id, devName);
+                    }
+                } catch (_) {}
+                return;
+            }
+            if (!res.ok) throw new Error('Failed to start orchestrator');
+            const json = await res.json();
+            showToast(`▶ Pipeline started for "${devName}"`, 'info');
+            loadTasks();
+            loadTaskStats();
+
+            // Auto-open log viewer so user can see progress
+            openLogViewer(devName);
+
+            // Start polling for task completion
+            startOrchestratorPoll(json.task_id, devName);
+        } catch (e) {
+            showToast('Error starting pipeline: ' + e.message, 'danger');
+        }
+    }
+
+    let orchestratorPollTimers = {};
+
+    function startOrchestratorPoll(taskId, devName) {
+        if (orchestratorPollTimers[taskId]) {
+            clearInterval(orchestratorPollTimers[taskId]);
+        }
+        orchestratorPollTimers[taskId] = setInterval(async () => {
+            try {
+                const res = await fetch(api('/api/tasks?id=' + taskId));
+                const json = await res.json();
+                const task = json.tasks && json.tasks[0];
+                if (!task) return;
+
+                // Refresh task list so row updates visually
+                loadTasks();
+                loadTaskStats();
+
+                // If log viewer is open for this dev, auto-refresh logs
+                if (currentLogListing === devName && document.getElementById('logViewerModal').classList.contains('show')) {
+                    refreshLogViewer();
+                }
+
+                if (task.status === 'completed') {
+                    clearInterval(orchestratorPollTimers[taskId]);
+                    delete orchestratorPollTimers[taskId];
+                    showToast(`✅ Pipeline completed for "${task.listing}"`, 'success');
+                    loadTasks();
+                    loadTaskStats();
+                    setLogLiveStatus(false);
+                } else if (task.status === 'pending' || task.status === 'dismissed') {
+                    clearInterval(orchestratorPollTimers[taskId]);
+                    delete orchestratorPollTimers[taskId];
+                    const isError = task.notes && (task.notes.includes('FAILED') || task.notes.includes('ERROR'));
+                    showToast(isError ? `❌ Pipeline failed for "${task.listing}"` : `⚠️ Pipeline ended for "${task.listing}"`, isError ? 'danger' : 'warning');
+                    loadTasks();
+                    loadTaskStats();
+                    setLogLiveStatus(false);
+                }
+            } catch (e) {
+                // Silently retry on next interval
+            }
+        }, 3000);
+    }
+
+    let logRefreshTimer = null;
+
+    function onLogFileChange() {
+        // User manually selected a different log file from the dropdown
+        loadLogFile(false);
+    }
+
+    function refreshLogViewer() {
+        const sel = document.getElementById('logFileSelect');
+
+        // Re-fetch the file list to see if new step logs appeared
+        fetch(api('/api/orchestrator/logs?listing=' + encodeURIComponent(currentLogListing)))
+            .then(r => r.json())
+            .then(json => {
+                const files = json.files || [];
+                if (files.length === 0) return;
+
+                const currentFile = sel.value;
+                const orchLog = files.find(f => f.startsWith('orchestrator_'));
+                const stepLogs = files.filter(f => !f.startsWith('orchestrator_'));
+
+                let targetFile = currentFile;
+
+                if (!currentFile || currentFile === '' || currentFile.startsWith('No log')) {
+                    // No selection yet — pick orchestrator log
+                    targetFile = orchLog || stepLogs[0] || files[0];
+                } else {
+                    // Auto-switch: if viewing orchestrator log and a step log appeared, switch to it
+                    if (currentFile === orchLog && stepLogs.length > 0) {
+                        targetFile = stepLogs[0];
+                    }
+                    // If the current file no longer exists, fall back
+                    if (!files.includes(currentFile)) {
+                        targetFile = orchLog || files[0];
+                    }
+                }
+
+                // Rebuild dropdown and select target without triggering onchange
+                const oldOnchange = sel.onchange;
+                sel.onchange = null;
+                sel.innerHTML = files.map(f => `<option value="${f}">${f}</option>`).join('');
+                sel.value = targetFile;
+                sel.onchange = oldOnchange;
+                loadLogFile(true);
+            })
+            .catch(() => {
+                // Offline fallback: just refresh current file silently
+                if (sel.value && !sel.value.startsWith('No log') && sel.value !== '' && sel.value !== 'Loading...') {
+                    loadLogFile(true);
+                }
+            });
+    }
+
+    function setLogLiveStatus(live) {
+        const title = document.getElementById('logModalTitle');
+        if (live) {
+            if (!title.querySelector('.log-live-indicator')) {
+                title.innerHTML = '<span class="log-live-indicator"></span> 📄 <span id="logModalTitleText">' + (currentLogListing ? 'Logs: ' + currentLogListing : 'Pipeline Logs') + '</span> <span class="badge bg-danger ms-2" style="font-size:0.5em;">LIVE</span>';
+            }
+        } else {
+            const indicator = title.querySelector('.log-live-indicator');
+            if (indicator) {
+                title.innerHTML = '📄 <span id="logModalTitleText">' + (currentLogListing ? 'Logs: ' + currentLogListing : 'Pipeline Logs') + '</span>';
+            }
+        }
+    }
+
+    function refreshCurrentLog() {
+        const sel = document.getElementById('logFileSelect');
+        const val = sel.value;
+        if (val && !val.startsWith('No log') && val !== 'Loading...' && val !== '') {
+            loadLogFile(true);
+        }
+    }
+
+    // ── Sync Basetotal ────────────────────────────────────────────────────
+
+    async function syncBasetotal() {
+        const btn = document.getElementById('syncBasetotalBtn');
+        btn.disabled = true;
+        btn.innerHTML = '⏳ Syncing...';
+        try {
+            const res = await fetch(api('/api/basetotal/sync'), { method: 'POST' });
+            const json = await res.json();
+
+            // Show output in a dialog for visibility
+            const output = json.output || '';
+            const lines = output.split('\n').filter(l => l.trim()).slice(-8);
+            const summary = lines.join('\n');
+
+            if (json.status === 'ok') {
+                showToast('✅ Basetotal sync complete', 'success');
+                // Also show summary in the task queue bell dropdown
+                const list = document.getElementById('taskDropdownList');
+                if (list && summary) {
+                    list.innerHTML = '<div class="log-item small"><strong>Sync Summary</strong><br>' +
+                        summary.replace(/\n/g, '<br>') + '</div>';
+                }
+            } else {
+                showToast('❌ Basetotal sync failed', 'danger');
+            }
+            loadTasks();
+            loadTaskStats();
+        } catch (e) {
+            showToast('Sync failed: ' + e.message, 'danger');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = '🔄 Sync basetotal';
+        }
+    }
+
+    // ── Check Locked Drives ───────────────────────────────────────────────
+
+    async function checkLockedDrives() {
+        const btn = document.getElementById('checkLockedBtn');
+        btn.disabled = true;
+        btn.innerHTML = '⏳ Checking...';
+        try {
+            const res = await fetch(api('/api/orchestrator/check-locked'), { method: 'POST' });
+            const json = await res.json();
+            if (json.status === 'ok') {
+                showToast('🔒 Locked drive check complete', 'info');
+                // Show summary in task dropdown
+                const list = document.getElementById('taskDropdownList');
+                if (list && json.output) {
+                    const lines = json.output.split('\n').filter(l => l.trim()).slice(-5);
+                    list.innerHTML = '<div class="log-item small"><strong>Drive Check</strong><br>' +
+                        lines.join('<br>') + '</div>';
+                }
+            } else {
+                showToast('❌ Drive check failed', 'danger');
+            }
+            loadTasks();
+            loadTaskStats();
+        } catch (e) {
+            showToast('Check failed: ' + e.message, 'danger');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = '🔒 Check Drives';
+        }
+    }
+
+    // ── Create dev_data from task ─────────────────────────────────────────
+
+    function openDevDataModal(taskData) {
+        const details = taskData.details || {};
+        const basetotalRow = details.basetotal_row || {};
+        const baseFields = {
+            'dd-name': taskData.listing || basetotalRow.name || '',
+            'dd-city': basetotalRow.location || '',
+            'dd-region': basetotalRow.zone || '',
+            'dd-property-type': basetotalRow.type || '',
+            'dd-delivery': basetotalRow.delivery || '',
+            'dd-marketer': basetotalRow.marketer || '',
+            'dd-drive-url': getDriveUrlFromTask(taskData),
+        };
+        Object.entries(baseFields).forEach(([id, val]) => {
+            document.getElementById(id).value = val;
+        });
+        ['dd-brochure','dd-price-list','dd-financing','dd-developer',
+         'dd-tech-specs','dd-finishes','dd-master-plan','dd-video-tour',
+         'dd-gmaps','dd-availability'].forEach(id => {
+            document.getElementById(id).value = '';
+        });
+        document.getElementById('devdata-task-id').value = taskData.id || '';
+
+        // Try to load existing dev_data to prefill fields
+        const devName = taskData.listing || basetotalRow.name || '';
+        const devNameSlug = devName.replace(/\s+/g, '_');
+        if (devName) {
+            fetch(api('/api/dev-data?name=' + encodeURIComponent(devNameSlug)))
+                .then(r => r.ok ? r.json() : null)
+                .then(data => {
+                    if (data && data.payload) {
+                        const p = data.payload;
+                        if (p.drive_url) document.getElementById('dd-drive-url').value = p.drive_url;
+                        if (p.city) document.getElementById('dd-city').value = p.city;
+                        if (p.region) document.getElementById('dd-region').value = p.region;
+                        if (p.property_type) document.getElementById('dd-property-type').value = p.property_type;
+                        if (p.delivery_date) document.getElementById('dd-delivery').value = p.delivery_date;
+                        if (p.marketer) document.getElementById('dd-marketer').value = p.marketer;
+                        if (p.brochure_url) document.getElementById('dd-brochure').value = p.brochure_url;
+                        if (p.price_list_url) document.getElementById('dd-price-list').value = p.price_list_url;
+                        if (p.financing_plan_url) document.getElementById('dd-financing').value = p.financing_plan_url;
+                        if (p.developer_profile_url) document.getElementById('dd-developer').value = p.developer_profile_url;
+                        if (p.technical_specs_url) document.getElementById('dd-tech-specs').value = p.technical_specs_url;
+                        if (p.finishes_list_url) document.getElementById('dd-finishes').value = p.finishes_list_url;
+                        if (p.master_plan_url) document.getElementById('dd-master-plan').value = p.master_plan_url;
+                        if (p.video_tour_url) document.getElementById('dd-video-tour').value = p.video_tour_url;
+                        if (p.gmaps_url) document.getElementById('dd-gmaps').value = p.gmaps_url;
+                        if (p.availability_map_url) document.getElementById('dd-availability').value = p.availability_map_url;
+                    }
+                })
+                .catch(() => {}); // ignore — file just doesn't exist yet
+        }
+
+        const modal = new bootstrap.Modal(document.getElementById('devDataModal'));
+        modal.show();
+    }
+
+    async function submitDevData() {
+        const payload = {
+            development_name: document.getElementById('dd-name').value.trim(),
+            city: document.getElementById('dd-city').value.trim(),
+            region: document.getElementById('dd-region').value.trim(),
+            property_type: document.getElementById('dd-property-type').value.trim(),
+            delivery_date: document.getElementById('dd-delivery').value.trim(),
+            marketer: document.getElementById('dd-marketer').value.trim(),
+            brochure_url: document.getElementById('dd-brochure').value.trim(),
+            price_list_url: document.getElementById('dd-price-list').value.trim(),
+            financing_plan_url: document.getElementById('dd-financing').value.trim(),
+            developer_profile_url: document.getElementById('dd-developer').value.trim(),
+            technical_specs_url: document.getElementById('dd-tech-specs').value.trim(),
+            finishes_list_url: document.getElementById('dd-finishes').value.trim(),
+            master_plan_url: document.getElementById('dd-master-plan').value.trim(),
+            video_tour_url: document.getElementById('dd-video-tour').value.trim(),
+            gmaps_url: document.getElementById('dd-gmaps').value.trim(),
+            availability_map_url: document.getElementById('dd-availability').value.trim(),
+            drive_url: document.getElementById('dd-drive-url').value.trim(),
+        };
+
+        if (!payload.development_name) {
+            showToast('Development name is required', 'warning');
+            return;
+        }
+
+        const filenameSlug = payload.development_name.replace(/\s+/g, '_');
+
+        try {
+            // Check if the file already exists
+            const checkRes = await fetch(api('/api/dev-data?name=' + encodeURIComponent(filenameSlug)));
+            const fileExists = checkRes.ok;
+
+            let method = 'POST';
+            let url = api('/api/dev-data');
+            if (fileExists) {
+                method = 'PUT';
+                url = api('/api/dev-data/' + encodeURIComponent(filenameSlug));
+            }
+
+            const res = await fetch(url, {
+                method: method,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+
+            if (res.status === 409) {
+                // File exists but GET failed? Fallback: try PUT
+                const putRes = await fetch(api('/api/dev-data/' + encodeURIComponent(filenameSlug)), {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                if (!putRes.ok) throw new Error('Update failed: ' + (await putRes.text()));
+                showToast('dev_data updated', 'success');
+            } else if (!res.ok) {
+                throw new Error((fileExists ? 'Update' : 'Create') + ' failed: ' + (await res.text()));
+            } else {
+                const json = await res.json();
+                showToast('dev_data ' + (fileExists ? 'updated' : 'created') + ': ' + json.file, 'success');
+            }
+
+            bootstrap.Modal.getInstance(document.getElementById('devDataModal')).hide();
+        } catch (e) {
+            showToast('Failed to save dev_data: ' + e.message, 'danger');
+        }
+    }
+
+    // ── Registry Tab ───────────────────────────────────────────────────────
+
+    async function loadRegistry() {
+        const tbody = document.getElementById('registry-table-body');
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center py-4">Loading...</td></tr>';
+        try {
+            const res = await fetch(api('/api/registry'));
+            const data = await res.json();
+            const entries = data.entries || [];
+            document.getElementById('registryCount').textContent = entries.length + ' entries';
+            if (!entries.length) {
+                tbody.innerHTML = '<tr><td colspan="5" class="text-center py-4 text-muted">No entries in registry.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = entries.map(e => {
+                const shortUrl = (e.drive_url || '').length > 50
+                    ? e.drive_url.substring(0, 50) + '…'
+                    : (e.drive_url || '-');
+                return `<tr>
+                    <td><strong>${esc(e.listing_name)}</strong></td>
+                    <td><code title="${esc(e.drive_url)}">${esc(shortUrl)}</code></td>
+                    <td><span class="badge bg-${e.status === 'ingested' ? 'success' : e.status === 'error' ? 'danger' : e.status === 'dev_data_ready' ? 'info' : 'secondary'}">${esc(e.status)}</span></td>
+                    <td><small class="text-muted">${e.created_at ? new Date(e.created_at).toLocaleDateString() : '-'}</small></td>
+                    <td class="text-end">
+                        <button class="btn btn-outline-danger btn-sm" title="Remove" onclick="deleteRegistryEntry('${esc(e.listing_slug)}')">🗑</button>
+                    </td>
+                </tr>`;
+            }).join('');
+        } catch (e) {
+            tbody.innerHTML = '<tr><td colspan="5" class="text-center py-4 text-danger">Failed to load: ' + e.message + '</td></tr>';
+        }
+    }
+
+    function openAddDevModal() {
+        // Clear all fields
+        document.getElementById('addDevForm').reset();
+        const modal = new bootstrap.Modal(document.getElementById('addDevModal'));
+        modal.show();
+    }
+
+    async function submitAddDev() {
+        const name = document.getElementById('ad-name').value.trim();
+        const driveUrl = document.getElementById('ad-drive-url').value.trim();
+        if (!name || !driveUrl) {
+            showToast('Development name and Drive URL are required', 'warning');
+            return;
+        }
+
+        // 1. Create registry entry
+        try {
+            const regRes = await fetch(api('/api/registry'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ listing_name: name, drive_url: driveUrl }),
+            });
+            if (!regRes.ok) throw new Error('Registry: ' + (await regRes.text()));
+        } catch (e) {
+            showToast('Failed to create registry entry: ' + e.message, 'danger');
+            return;
+        }
+
+        // 2. Create dev_data JSON
+        const devDataPayload = {
+            development_name: name,
+            drive_url: driveUrl,
+            city: document.getElementById('ad-city').value.trim(),
+            region: document.getElementById('ad-region').value.trim(),
+            property_type: document.getElementById('ad-property-type').value.trim(),
+            delivery_date: document.getElementById('ad-delivery').value.trim(),
+            marketer: document.getElementById('ad-marketer').value.trim(),
+            brochure_url: document.getElementById('ad-brochure').value.trim(),
+            price_list_url: document.getElementById('ad-price-list').value.trim(),
+            financing_plan_url: document.getElementById('ad-financing').value.trim(),
+            developer_profile_url: document.getElementById('ad-developer').value.trim(),
+            technical_specs_url: document.getElementById('ad-tech-specs').value.trim(),
+            finishes_list_url: document.getElementById('ad-finishes').value.trim(),
+            master_plan_url: document.getElementById('ad-master-plan').value.trim(),
+            video_tour_url: document.getElementById('ad-video-tour').value.trim(),
+            gmaps_url: document.getElementById('ad-gmaps').value.trim(),
+            availability_map_url: document.getElementById('ad-availability').value.trim(),
+        };
+
+        try {
+            const ddRes = await fetch(api('/api/dev-data'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(devDataPayload),
+            });
+            if (ddRes.status === 409) {
+                showToast('dev_data file already exists — continuing', 'warning');
+            } else if (!ddRes.ok) {
+                throw new Error('dev_data: ' + (await ddRes.text()));
+            } else {
+                const json = await ddRes.json();
+                showToast('dev_data created: ' + json.file, 'success');
+            }
+        } catch (e) {
+            showToast('Failed to create dev_data: ' + e.message, 'danger');
+            return;
+        }
+
+        // 3. Create a task for the orchestrator
+        try {
+            const taskRes = await fetch(api('/api/tasks'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    source: 'manual',
+                    task_type: 'new_development',
+                    listing: name,
+                    summary: 'New development (manual) — ' + (devDataPayload.city || 'no city'),
+                    priority: 5,
+                    details: { drive_url: driveUrl, manual_entry: true },
+                }),
+            });
+            if (!taskRes.ok) throw new Error('Task: ' + (await taskRes.text()));
+            showToast('Task created — orchestrator can pick it up', 'success');
+        } catch (e) {
+            showToast('Failed to create task: ' + e.message, 'danger');
+            return;
+        }
+
+        bootstrap.Modal.getInstance(document.getElementById('addDevModal')).hide();
+        loadRegistry();
+        loadTasks();
+        loadTaskStats();
+    }
+
+    async function deleteRegistryEntry(slug) {
+        if (!confirm('Dismiss this entry from the registry?')) return;
+        try {
+            const res = await fetch(api('/api/registry/' + slug), {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: 'dismissed' }),
+            });
+            if (!res.ok) throw new Error(await res.text());
+            showToast('Entry dismissed', 'success');
+            loadRegistry();
+        } catch (e) {
+            showToast('Failed: ' + e.message, 'danger');
+        }
+    }
+
+    // ── Init ───────────────────────────────────────────────────────────────
+
+    // Tab switching — load content on first show
+    document.querySelectorAll('#mainTabs button[data-bs-toggle="tab"]').forEach(btn => {
+        btn.addEventListener('shown.bs.tab', function (e) {
+            const target = e.target.getAttribute('data-bs-target');
+            if (target === '#tab-tasks') {
+                loadTasks();
+                loadTaskStats();
+            } else if (target === '#tab-news') {
+                loadNewsTab();
+            } else if (target === '#tab-registry') {
+                loadRegistry();
+            }
+        });
+    });
+
+    loadData();
+    loadLog();
+    loadNews();
+    loadTasks();
+    loadTaskStats();
+    setInterval(loadLog, 30000);
+    setInterval(loadNews, 60000);
+    setInterval(loadTaskStats, 30000);
+    setInterval(loadTasks, 30000);
+</script>
+</body>
+</html>

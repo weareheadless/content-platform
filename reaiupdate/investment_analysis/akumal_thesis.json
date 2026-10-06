@@ -1,0 +1,37 @@
+{
+  "city": "Akumal",
+  "executive_summary": "The investment thesis for Akumal and the broader Riviera Maya is defined by a critical conflict between softening national tourism data and a severe local real estate oversupply. Official national data from DATATUR, our primary canon, indicates a definitive cooling trend in tourism, with international air arrivals declining -1.5% year-over-year through July 2025. This weakening demand is colliding with a massive oversupply of condominium inventory in the region, as detailed in qualitative reports from neighboring Tulum, leading to a reported 'crash' in rental yields and significant price discounts on resale units. Our synthesized view is that the market is undergoing a significant correction, particularly in the condo segment. While long-term fundamentals like major infrastructure projects remain positive, the immediate environment is a buyer's market characterized by distress and risk, presenting opportunities only for specific, well-capitalized investor profiles.",
+  "final_recommendation": "Proceed with Caution",
+  "macro_economic_context": {
+    "us_drivers": "The U.S. economy presents a mixed and concerning picture. While consumers' assessment of the present situation is stable, their future expectations have fallen to recessionary levels (Expectations Index at 71.5). This pessimism, combined with expectations of higher interest rates, is likely to curtail tourism and dampen demand from American buyers, who form the core of the foreign market. A strengthening USD increases purchasing power but also signals a risk-off environment that could slow investment flows.",
+    "mexico_drivers": "Mexico's economy shows resilience with 1.1% GDP growth in Q3 2025, but faces headwinds. The central bank's high policy rate of 11.25%, maintained to combat persistent inflation (4.63% vs. 3.0% target), makes local financing expensive and constrains domestic demand. While the nearshoring trend is a powerful long-term tailwind, significant fiscal risks associated with the state oil company, Pemex ($120B in liabilities), pose a threat of currency volatility and could deter foreign investment."
+  },
+  "local_market_analysis": {
+    "growth_drivers": [
+      "Major infrastructure investment, including the new Tulum International Airport which exceeded its first-year passenger projections (>1 million), and the Maya Train network are enhancing connectivity and long-term accessibility.",
+      "A growing influx of 'lifestyle migrants'—including digital nomads, retirees, and those seeking a lower cost of living—provides a foundational, albeit niche, source of demand for properties."
+    ],
+    "market_dynamics": "A significant data conflict defines the current market. Official national data from DATATUR shows international air arrivals are down -1.5% YoY (Jan-Jul 2025), and hotel occupancy has also declined -1.5%. This demonstrates a clear softening of tourism demand at the macro level. This trend is exacerbating a severe local oversupply crisis, particularly in the condo market of the Tulum-Akumal corridor. Qualitative reports describe condo rental yields as having 'crashed' to the point of only covering expenses, with resale units trading at 35-40% discounts to new builds. Our synthesized view is that the market is bifurcated: the overbuilt condo segment is in a deep correction, while the supply-constrained high-end villa market is reportedly still performing well (yielding ~8% net). This is not a monolithic market; it is a landscape of segment-specific distress and opportunity.",
+    "on_the_ground_factors": "Qualitative intelligence points to significant infrastructure deficits struggling to keep pace with the recent construction boom. Inadequate sewage and water systems, unpaved roads in new developments, and persistent environmental challenges like sargassum accumulation pose risks to quality of life and the long-term sustainability of the tourism model.",
+    "neighborhood_hotspots": [
+      {
+        "neighborhood_name": "Centro",
+        "analysis": "No specific intelligence is available for 'Centro Akumal'. However, the regional analysis suggests the primary market differentiator is not neighborhood but asset class. Developments closer to the beach, particularly standalone villas, are likely to outperform inland, high-density condominium projects which are at the epicenter of the oversupply crisis."
+      }
+    ]
+  },
+  "risk_assessment": {
+    "macro_risks": [
+      "A U.S. recession materializing would severely depress the primary source of tourism and real estate investment, deepening the current market correction.",
+      "Continued high interest rates and inflation in Mexico will suppress the domestic market and increase carrying costs for leveraged investors."
+    ],
+    "regional_and_environmental_risks": [
+      "The chronic sargassum issue poses a direct threat to the region's main attraction—its beaches—and could permanently alter tourism appeal if not managed effectively.",
+      "The failure of local infrastructure (water, sewage, electricity) to support the scale of development creates long-term livability and environmental risks."
+    ],
+    "local_risks": [
+      "The primary local risk is the ongoing correction from an inventory 'bubble' in the condominium market. This sentiment is explicitly validated by official data. The documented -1.5% YoY decline in international air arrivals (source: DATATUR, quantitative_official) provides hard evidence of weakening demand, which confirms that the oversupplied market is facing dual pressures, supporting the narrative of a crash in yields and prices."
+    ]
+  },
+  "investor_profile": "The ideal investor for this market is a patient, cash-heavy, long-term holder who is not reliant on immediate rental income or local financing. This profile includes 'vulture' investors seeking distressed assets (e.g., discounted resales, partially completed projects) and high-net-worth individuals focused on the resilient luxury villa segment for lifestyle use or long-term (5-10 year) capital appreciation. Short-term speculators and investors requiring high-leverage or predictable rental yields from condos should avoid this market."
+}

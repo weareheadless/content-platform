@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>MCP Admin</title>
+  <link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+<main class="shell">
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Casamigo MCP</p>
+      <h1>Location review</h1>
+      <p class="sub">Review catalog records and add human-confirmed map coordinates.</p>
+    </div>
+    <div class="stats">
+      <strong>{{ missing_count }}</strong><span>missing</span>
+      <strong>{{ with_coords }}</strong><span>mapped</span>
+      <strong>{{ total }}</strong><span>total</span>
+    </div>
+  </header>
+  <p class="nav-links"><a class="button secondary" href="/dashboard">Open catalog dashboard</a><a class="button" href="/operations">Open operations desk</a></p>
+
+  <form class="toolbar" method="get" action="/">
+    <input type="search" name="q" value="{{ q }}" placeholder="Search name, slug, zone...">
+    <label class="check"><input type="checkbox" name="missing" value="1"{% if missing %} checked{% endif %}> Missing only</label>
+    <button type="submit">Filter</button>
+    <a class="quiet" href="/?missing=0">Show all</a>
+  </form>
+
+  {% if saved %}<p class="notice success">Location saved to MCP.</p>{% endif %}
+
+  <section class="list" aria-label="Developments">
+    {% for d in devs %}
+    <a class="row" href="/dev/{{ d.slug }}">
+      <span class="row-main"><b>{{ d.name }}</b><small>{{ d.slug }}</small></span>
+      <span class="row-context">{{ d.location or "No location" }}{% if d.zone %} / {{ d.zone }}{% endif %}</span>
+      {% if d.gmaps_lat is not none and d.gmaps_lng is not none %}
+      <span class="badge mapped">Mapped</span>
+      {% else %}<span class="badge pending">Needs location</span>{% endif %}
+    </a>
+    {% else %}
+    <div class="empty">No developments match this filter.</div>
+    {% endfor %}
+  </section>
+</main>
+</body>
+</html>

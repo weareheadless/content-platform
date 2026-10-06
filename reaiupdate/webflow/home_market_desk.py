@@ -1,0 +1,239 @@
+"""Public-safe buyer-discovery projection from Pulse and City Brief packages."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import html
+import re
+import unicodedata
+from typing import Any, Mapping
+from urllib.parse import urlparse
+
+
+HOME_CITIES = (
+    ("Playa del Carmen", "playa-del-carmen"),
+    ("Tulum", "tulum"),
+    ("Cancún", "cancun"),
+    ("Puerto Morelos", "puerto-morelos"),
+    ("Cozumel", "cozumel"),
+    ("Bacalar", "bacalar"),
+)
+MAX_BRIEF_AGE_DAYS = 10
+
+
+def _time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _clean(value: Any, limit: int = 1000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, Mapping):
+        value = value.get("text") or value.get("claim") or value.get("summary") or ""
+    text = html.unescape(str(value))
+    text = re.sub(r"<[^>]*>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def _city_key(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", _clean(value).casefold())
+    return "".join(character for character in text if not unicodedata.combining(character))
+
+
+def _claims(value: Any, limit: int = 2) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        text = _clean(item, 350)
+        if text:
+            result.append(text)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _listing(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    url = str(item.get("public_url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.netloc.lower().removeprefix("www.") != "casamigo.net":
+        return None
+    image = str(item.get("image_url") or "").strip()
+    if urlparse(image).scheme != "https":
+        return None
+    name = _clean(item.get("development_name"), 120)
+    if not name:
+        return None
+    minimum, maximum = item.get("price_usd_min"), item.get("price_usd_max")
+    try:
+        minimum = float(minimum) if minimum not in (None, "") else None
+        maximum = float(maximum) if maximum not in (None, "") else None
+    except (TypeError, ValueError):
+        minimum = maximum = None
+    if minimum is not None and minimum <= 0:
+        minimum = None
+    if maximum is not None and maximum <= 0:
+        maximum = None
+    if minimum is not None and maximum is not None and minimum > maximum:
+        minimum, maximum = maximum, minimum
+    raw_change = _clean(item.get("change_label"), 40)
+    brief_label = {
+        "New this week": "New to this brief",
+        "Updated": "Updated in this brief",
+    }.get(raw_change, "")
+    return {
+        "id": _clean(item.get("property_listing_id"), 80),
+        "name": name,
+        "url": url,
+        "image_url": image,
+        "image_alt": _clean(item.get("image_alt"), 240) or f"{name} property image",
+        "neighborhood": _clean(item.get("neighborhood"), 100),
+        "price_usd_min": minimum,
+        "price_usd_max": maximum,
+        "pricing_on_request": bool(item.get("pricing_on_request")),
+        "price_source": _clean(item.get("price_source"), 80),
+        "last_updated": _clean(item.get("last_updated"), 40),
+        "brief_label": brief_label,
+        "editorial_category": _clean(item.get("opportunity_category"), 60),
+    }
+
+
+def build_home_market_desk(
+    packages: Mapping[str, Mapping[str, Any]],
+    run_summary: Mapping[str, Any],
+    pulse: Mapping[str, Any],
+    *,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Build the limited, buyer-oriented home payload from the actual products."""
+    reference = _time(now) or datetime.now(timezone.utc)
+    results = {
+        str(item.get("slug") or ""): item
+        for item in run_summary.get("results", [])
+        if isinstance(item, Mapping)
+    }
+    failed = {
+        str(item.get("slug") or "")
+        for item in run_summary.get("failed", [])
+        if isinstance(item, Mapping)
+    }
+    pulse_metrics = pulse.get("metrics") if isinstance(pulse.get("metrics"), list) else []
+    cities = []
+
+    for default_name, slug in HOME_CITIES:
+        package = packages.get(slug)
+        if not isinstance(package, Mapping):
+            cities.append({"city": default_name, "slug": slug, "brief_status": "missing", "listings": [], "neighborhoods": [], "pulse_metrics": []})
+            continue
+
+        city = package.get("city") if isinstance(package.get("city"), Mapping) else {}
+        research = package.get("research") if isinstance(package.get("research"), Mapping) else {}
+        manifest = package.get("research_manifest") if isinstance(package.get("research_manifest"), Mapping) else {}
+        availability = package.get("availability") if isinstance(package.get("availability"), Mapping) else {}
+        metrics = package.get("metrics") if isinstance(package.get("metrics"), Mapping) else {}
+        validation = package.get("validation") if isinstance(package.get("validation"), Mapping) else {}
+        run = results.get(slug, {})
+        as_of = _time(package.get("as_of"))
+        age_days = max(0, (reference - as_of).days) if as_of else None
+        research_status = str(research.get("research_status") or manifest.get("status") or "missing")
+        publication_ready = bool(validation.get("publication_ready", run.get("publication_ready", False)))
+        if slug in failed or run.get("status") == "failed":
+            status = "refresh_failed"
+        elif age_days is None or age_days > MAX_BRIEF_AGE_DAYS:
+            status = "stale"
+        elif research_status != "grounded" or not publication_ready:
+            status = "unverified"
+        else:
+            status = "current"
+
+        city_pulse = []
+        for metric in pulse_metrics:
+            if not isinstance(metric, Mapping) or metric.get("scope") != "city":
+                continue
+            if _city_key(metric.get("city")) != _city_key(city.get("name") or default_name):
+                continue
+            city_pulse.append({
+                key: metric.get(key)
+                for key in (
+                    "currency", "unit_type", "median_price_sqm", "p25_price_sqm", "p75_price_sqm",
+                    "development_count", "total_developments", "fresh_development_count",
+                    "carried_forward_development_count", "trend_state", "matched_developments",
+                    "change_percent",
+                )
+            })
+            if city_pulse[-1].get("trend_state") != "directional" or int(city_pulse[-1].get("matched_developments") or 0) < 3:
+                city_pulse[-1]["change_percent"] = None
+
+        median_metric = metrics.get("median_price_sqm") if isinstance(metrics.get("median_price_sqm"), Mapping) else {}
+        priced = availability.get("priced_developments")
+        total = availability.get("total_developments")
+        coverage_pct = round((float(priced) / float(total)) * 100) if isinstance(priced, (int, float)) and isinstance(total, (int, float)) and total > 0 else None
+
+        neighborhoods = []
+        for row in package.get("neighborhoods") or []:
+            if not isinstance(row, Mapping):
+                continue
+            currency = _clean(row.get("price_sqm_currency"), 10)
+            neighborhoods.append({
+                "name": _clean(row.get("name"), 80),
+                "signal": _clean(row.get("signal"), 60),
+                "price_sqm": row.get("median_price_sqm") if currency else None,
+                "currency": currency or None,
+                "observation_count": row.get("observation_count"),
+            })
+            if len(neighborhoods) >= 3:
+                break
+
+        listings = []
+        if status == "current":
+            for item in package.get("shortlist") or []:
+                if isinstance(item, Mapping) and (safe := _listing(item)):
+                    listings.append(safe)
+                if len(listings) == 4:
+                    break
+
+        cities.append({
+            "city": _clean(city.get("name") or default_name, 100),
+            "slug": slug,
+            "as_of": _clean(package.get("as_of"), 40),
+            "age_days": age_days,
+            "brief_status": status,
+            "market_state": _clean(package.get("market_state") or research.get("market_state"), 80),
+            "thesis": _clean(research.get("market_thesis") or research.get("investment_position"), 900),
+            "tailwinds": _claims(research.get("tailwinds"), 2),
+            "headwinds": _claims(research.get("headwinds"), 2),
+            "research_confidence": _clean(manifest.get("confidence") or research.get("confidence"), 30),
+            "research_source_count": manifest.get("source_count") or research.get("source_count"),
+            "grounding_source_count": manifest.get("grounding_source_count") or research.get("grounding_source_count"),
+            "known_gaps": _claims(research.get("gaps"), 2),
+            "pricing_coverage": {"priced": priced, "total": total, "percent": coverage_pct},
+            "city_median_price_sqm": {
+                "value": median_metric.get("value"),
+                "currency": median_metric.get("currency"),
+                "unit": median_metric.get("unit"),
+            },
+            "pulse_metrics": city_pulse,
+            "neighborhoods": neighborhoods,
+            "listings": listings,
+            "browse_url": "https://www.casamigo.net/properties",
+        })
+
+    coverage = pulse.get("coverage") if isinstance(pulse.get("coverage"), Mapping) else {}
+    return {
+        "schema_version": 1,
+        "generated_at": reference.isoformat().replace("+00:00", "Z"),
+        "city_briefs_as_of": run_summary.get("generated_at"),
+        "pulse_as_of": pulse.get("as_of"),
+        "regional": {
+            key: coverage.get(key)
+            for key in ("active_developments", "priced_developments", "fresh_priced_developments", "history_developments")
+        },
+        "cities": cities,
+    }
