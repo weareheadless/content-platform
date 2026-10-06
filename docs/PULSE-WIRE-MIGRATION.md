@@ -40,6 +40,23 @@ consumers (ticker, dashboard, weekly report, property news) still use Qdrant;
   reload.
 - `wire_items` and code are additive; nothing else to undo.
 
+## Fix log
+
+**2026-10-06 — document viewer showed the site instead of the PDF.** Generated
+cards had an empty `pdf_url`; the frontend's URL resolver resolves `""` against
+`document.baseURI`, so the iframe loaded the Pulse page itself. Fixes:
+
+1. `wire.py` now copies the summarised source PDF to
+   `/mnt/storage/reai_documents/wire/` and sets `pdf_url`
+   (`WIRE_DOC_DIR` / `WIRE_DOC_BASE_URL`). Applies to every future card.
+2. `scripts/generate_wire.py --repair-docs` attached PDFs to already-generated
+   items (3 items repaired; public URLs verified 200).
+3. `pulse_dashboard.js` `safeUrl()` now returns `""` for empty values
+   (defense for image-only cards). Repo source fixed; the live v20 bundle was
+   patched in place too — note `/assets/` is served `immutable`, so browsers
+   that already cached that file keep the old copy until a new release is
+   deployed. The `pdf_url` fix does not depend on the JS change.
+
 ## Remaining consumers of `development_events` (Phase 3)
 
 | Consumer | Read path |

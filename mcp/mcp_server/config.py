@@ -309,6 +309,13 @@ WIRE_IMAGE_DIR = Path(os.getenv("MCP_WIRE_IMAGE_DIR", "/mnt/storage/reai_images_
 WIRE_IMAGE_BASE_URL = os.getenv(
     "MCP_WIRE_IMAGE_BASE_URL", "https://static.casamigo.net/property-images/wire"
 ).rstrip("/")
+# Source PDFs summarised by the generator are copied here and served from
+# WIRE_DOC_BASE_URL so the Pulse reader can embed the real document. Never use
+# signed /mcp/ links here: cards must stay valid for the whole feed window.
+WIRE_DOC_DIR = Path(os.getenv("MCP_WIRE_DOC_DIR", "/mnt/storage/reai_documents/wire"))
+WIRE_DOC_BASE_URL = os.getenv(
+    "MCP_WIRE_DOC_BASE_URL", "https://static.casamigo.net/documents/wire"
+).rstrip("/")
 
 
 def ensure_dirs() -> None:

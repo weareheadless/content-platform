@@ -52,7 +52,9 @@ class _WireDbTest(unittest.TestCase):
         with mock.patch.object(wire, "_llm_items", return_value=[
             {"category": "Price", "short_title": "Aldea Kalan Price Update",
              "twitter_copy": "New price list."},
-        ]) as llm, mock.patch.object(wire, "_first_image", return_value=None):
+        ]) as llm, mock.patch.object(wire, "_first_image", return_value=None), \
+                mock.patch.object(wire, "_copy_pdf", return_value={
+                    "url": "https://cdn.example/wire/doc.pdf", "name": "doc.pdf"}):
             result = wire.generate_pending(**kwargs)
         return result, llm
 
@@ -72,6 +74,7 @@ class WireGenerationTest(_WireDbTest):
         self.assertEqual(item["short_title"], "Aldea Kalan Price Update")
         self.assertEqual(item["category"], "Price")
         self.assertEqual(item["source_event_id"], event["id"])
+        self.assertEqual(item["pdf_url"], "https://cdn.example/wire/doc.pdf")
 
     def test_rerun_after_cursor_is_idle(self):
         self.add_event("price_list_added", details={"file_id": "a"})

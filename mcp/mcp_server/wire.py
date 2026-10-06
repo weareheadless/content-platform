@@ -216,6 +216,33 @@ def _copy_image(dev_slug: str, document: dict) -> dict | None:
         return None
 
 
+def _copy_pdf(dev_slug: str, docs: list[dict]) -> dict | None:
+    """Copy the summarised source PDF to the public documents dir.
+
+    The Pulse reader embeds ``pdf_url`` in an iframe. An empty value must never
+    reach the frontend (its URL resolver turns "" into the current page). The
+    copy is deterministic so repeated runs reuse the same public file.
+    """
+    for document in docs:
+        local = Path(document.get("local_path") or "")
+        if local.suffix.lower() != ".pdf" or not local.exists():
+            continue
+        try:
+            config.WIRE_DOC_DIR.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha1(str(local).encode("utf-8")).hexdigest()[:10]
+            target = config.WIRE_DOC_DIR / f"{dev_slug}-{digest}.pdf"
+            if not target.exists():
+                shutil.copyfile(local, target)
+            return {
+                "url": f"{config.WIRE_DOC_BASE_URL}/{target.name}",
+                "name": document.get("name") or target.name,
+            }
+        except OSError:
+            log.exception("wire: could not copy pdf %s", local)
+            return None
+    return None
+
+
 def _first_image(dev_slug: str, group: dict) -> dict | None:
     """Representative image: changed image first, then any catalog image."""
     for event in group["events"]:
@@ -379,6 +406,7 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
             break
         llm_calls += 1
         image = _first_image(group["dev_slug"], group)
+        pdf = _copy_pdf(group["dev_slug"], docs)
         moment = datetime.now(timezone.utc)
         for item in items:
             ok = db.insert_wire_item({
@@ -392,6 +420,7 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
                 "twitter_summary": item["twitter_copy"],
                 "main_image": (image or {}).get("url"),
                 "image_alt": (image or {}).get("alt"),
+                "pdf_url": (pdf or {}).get("url"),
                 "slug": _wire_slug(group["dev_slug"], item["category"], moment),
                 "published_at": moment.isoformat(),
             })
@@ -411,8 +440,42 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
     }
 
 
-# ── Qdrant backfill (one-time, read-only, no LLM) ──────────────────────────
+# ── repair: attach source PDFs to generated items ──────────────────────────
 
+def repair_generated_pdfs(*, dry_run: bool = False) -> dict:
+    """Attach the newest source PDF to generated items that lack one.
+
+    Used after the 2026-10-06 fix for cards whose empty ``pdf_url`` made the
+    frontend resolve "" to the current page (showing the site instead of the
+    document). No LLM calls.
+    """
+    rows = db.wire_items_missing_pdf()
+    repaired = []
+    for row in rows:
+        documents = db.get_documents(row.get("dev_slug") or "")
+        docs = [
+            {
+                "local_path": document.get("local_path"),
+                "name": document.get("drive_name"),
+                "doc_type": document.get("doc_type") or "other",
+            }
+            for document in documents
+            if str(document.get("local_path") or "").lower().endswith(".pdf")
+        ]
+        docs.sort(key=lambda d: 0 if d["doc_type"] in ("price_list", "availability_map") else 1)
+        pdf = _copy_pdf(row.get("dev_slug") or "", docs)
+        if not pdf:
+            continue
+        if not dry_run:
+            db.update_wire_item_pdf(row["id"], pdf["url"])
+        repaired.append({"id": row["id"], "dev_slug": row.get("dev_slug"),
+                         "pdf_url": pdf["url"]})
+    return {"status": "dry_run" if dry_run else "ok",
+            "candidates": len(rows), "repaired": len(repaired),
+            "items": repaired}
+
+
+# ── Qdrant backfill (one-time, read-only, no LLM) ──────────────────────────
 def backfill_from_qdrant(*, batch: int = 256, max_items: int | None = None) -> dict:
     """Copy legacy development_events into wire_items. Idempotent."""
     import os

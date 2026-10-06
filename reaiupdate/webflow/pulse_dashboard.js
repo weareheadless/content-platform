@@ -45,6 +45,7 @@
   const finite = value => typeof value === "number" && Number.isFinite(value);
   const norm = value => String(value || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
   const safeUrl = value => {
+    if (!value) return "";
     try { const url = new URL(value || "", document.baseURI); return ["https:", "http:"].includes(url.protocol) ? url.href : ""; }
     catch (_) { return ""; }
   };

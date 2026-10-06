@@ -34,6 +34,8 @@ def main() -> None:
                         help="Plan only: no LLM calls, no writes, no cursor move")
     parser.add_argument("--backfill-qdrant", action="store_true",
                         help="Copy legacy Qdrant development_events into wire_items")
+    parser.add_argument("--repair-docs", action="store_true",
+                        help="Attach source PDFs to generated items missing pdf_url")
     parser.add_argument("--max-items", type=int, help="Backfill cap (safety valve)")
     parser.add_argument("--print-feed", action="store_true",
                         help="Print the public wire payload and exit")
@@ -53,6 +55,8 @@ def main() -> None:
     if args.set_cursor is not None:
         db.set_wire_state(wire.CURSOR_KEY, args.set_cursor)
         result = {"status": "cursor_set", "cursor": args.set_cursor}
+    elif args.repair_docs:
+        result = wire.repair_generated_pdfs(dry_run=args.dry_run)
     elif args.init_cursor:
         latest = db.get_latest_change_event() or {}
         cursor = int(latest.get("id") or 0)

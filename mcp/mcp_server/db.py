@@ -3223,6 +3223,24 @@ def count_wire_items() -> int:
     return get_conn().execute("SELECT COUNT(*) FROM wire_items").fetchone()[0]
 
 
+def wire_items_missing_pdf(*, source: str = "mcp_generator",
+                           limit: int = 500) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM wire_items
+           WHERE source=? AND (pdf_url IS NULL OR pdf_url='')
+           ORDER BY id DESC LIMIT ?""",
+        (source, max(1, min(int(limit), 1000))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def update_wire_item_pdf(item_id: int, pdf_url: str) -> bool:
+    with transaction() as conn:
+        cur = conn.execute(
+            "UPDATE wire_items SET pdf_url=? WHERE id=?", (pdf_url, item_id))
+    return cur.rowcount > 0
+
+
 def db_development_exists(dev_slug: str) -> bool:
     return get_conn().execute(
         "SELECT 1 FROM developments WHERE slug=?", (dev_slug,)
