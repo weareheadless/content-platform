@@ -86,12 +86,27 @@ def news_for_development(dev_name: str, limit: int = 20) -> list[dict]:
 
 
 def news_for_listing(dev_slug: str, limit: int = 20) -> list[dict]:
+    """News for a development; accepts the dev slug or the Webflow listing slug."""
     with connect() as conn:
         rows = conn.execute(
             """SELECT * FROM wire_items WHERE dev_slug=?
                ORDER BY published_at DESC, id DESC LIMIT ?""",
             (dev_slug, max(1, min(int(limit), 200))),
         ).fetchall()
+        if not rows:
+            resolved = conn.execute(
+                """SELECT dev_slug FROM publication_drafts
+                   WHERE target='webflow'
+                     AND json_extract(effective_payload_json, '$.fields.slug')=?
+                   ORDER BY revision DESC LIMIT 1""",
+                (dev_slug,),
+            ).fetchone()
+            if resolved:
+                rows = conn.execute(
+                    """SELECT * FROM wire_items WHERE dev_slug=?
+                       ORDER BY published_at DESC, id DESC LIMIT ?""",
+                    (resolved["dev_slug"], max(1, min(int(limit), 200))),
+                ).fetchall()
     return [_news_item(row) for row in rows]
 
 
@@ -244,22 +259,41 @@ def city_metrics(city_name: str) -> dict:
 
 
 def city_metrics_map() -> dict[str, dict]:
-    """{city_lower: {'pps','st'}} for every stored brief (ticker shape)."""
+    """{city_lower: {'pps','st'}} for every city.
+
+    Prefers the benchmark's long-format snapshots (scope='city',
+    unit_type='all'); falls back to the legacy SQL city_briefs blob so the
+    ticker keeps working while the benchmark migrates.
+    """
     out: dict[str, dict] = {}
     with connect() as conn:
         rows = conn.execute(
+            """SELECT scope_key, median_pps, observations FROM (
+                   SELECT s.*, ROW_NUMBER() OVER (
+                       PARTITION BY scope_key ORDER BY captured_at DESC, id DESC) AS rn
+                   FROM market_snapshots s
+                   WHERE scope='city' AND unit_type='all'
+               ) WHERE rn = 1"""
+        ).fetchall()
+        for row in rows:
+            city = str(row["scope_key"] or "").strip()
+            if city:
+                out[city.lower()] = {"pps": float(row["median_pps"] or 0), "st": 0}
+        # Fill cities the benchmark has not snapshotted yet from the legacy
+        # SQL brief blob (transition only; safe to keep as a fallback).
+        briefs = conn.execute(
             "SELECT city_name, payload_json FROM city_briefs"
         ).fetchall()
-    for row in rows:
+    for row in briefs:
+        city = str(row["city_name"] or "").strip()
+        if not city or city.lower() in out:
+            continue
         try:
             payload = json.loads(row["payload_json"])
         except (TypeError, ValueError):
             continue
         macro = _extract_macro(payload)
-        if not macro:
-            continue
-        city = (payload.get("city_name") or row["city_name"] or "").strip()
-        if city:
+        if macro:
             out[city.lower()] = _stats_from_macro(macro)
     return out
 

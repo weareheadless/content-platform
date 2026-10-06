@@ -211,10 +211,14 @@ charts/APIs can discover metrics without hardcoding.
    invalid. `observed_at` comes from the source document's `modified_time`.
    Tooling: `mcp_server/market_data.py` + `scripts/backfill_price_observations.py`
    (`--dry-run`, idempotent; tests in `tests/test_market_data.py`).
-3. ⏳ Switch `process_market_data` writes to `market_snapshots` +
-   `development_market_stats` (long) and its reads to `price_observations`.
-4. ⏳ Point the ticker's `city_metrics` at `market_snapshots` (drop the Qdrant
-   fallback once the first SQL run lands).
+3. ✅ `process_market_data` switched to SQL mode (`REAI_SOURCE=sql`, default):
+   reads MCP catalog records only, writes `market_trends` + `city_briefs` +
+   long `development_market_stats` + `market_snapshots`; Webflow tag patch
+   unchanged; `--dry-run` added. Full run 2026-10-06: 308 snapshots across
+   11 cities, 12 trends, 11 briefs, 230 development stats.
+4. ✅ Ticker `city_metrics_map` reads `market_snapshots` (city / unit_type
+   `all`), falling back to SQL briefs for cities without snapshots (verified:
+   pps for Playa del Carmen 3995, Tulum 2827, Cancún 4684).
 5. ⏳ Compatibility views for consumers that still expect the old shapes.
 6. ⏳ Retire `admin_app` `/api/listings/*` + `/api/orchestrator/run` (migrate to
    MCP admin or disable), then stop `news_processor` once `/api/news/*` moves

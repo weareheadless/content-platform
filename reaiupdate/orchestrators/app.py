@@ -64,6 +64,23 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 app = FastAPI(title="REAI Admin App")
 templates = Jinja2Templates(directory="templates")
 
+
+@app.middleware("http")
+async def _retire_legacy_qdrant_admin(request, call_next):
+    """Block the retired Qdrant-backed admin surfaces with a clear pointer."""
+    if not LEGACY_ADMIN_ENABLED:
+        path = request.url.path
+        if path.startswith("/api/listings") or path.startswith("/api/orchestrator"):
+            return JSONResponse(
+                status_code=410,
+                content={
+                    "error": "legacy Qdrant admin endpoint retired",
+                    "use": "MCP admin at http://127.0.0.1:8767/",
+                    "rollback": "LEGACY_ADMIN_ENABLED=true + restart admin_app",
+                },
+            )
+    return await call_next(request)
+
 # ── Auth ───────────────────────────────────────────────────────────────────
 ADMIN_USER = os.getenv("ADMIN_USER", "admin")
 ADMIN_PASS = os.getenv("ADMIN_PASS")
@@ -114,6 +131,11 @@ _pulse_cache_lock = threading.Lock()
 # "mcp" serves mcp_server.wire from the catalog (wire_items). Flip only after
 # comparing /api/wire against /api/news/feed. Rollback = set back + restart.
 WIRE_SOURCE = os.getenv("WIRE_SOURCE", "qdrant").strip().lower()
+
+# Legacy Qdrant admin endpoints (/api/listings/*, /api/orchestrator/*) are
+# retired now that the MCP admin owns catalog editing. Set
+# LEGACY_ADMIN_ENABLED=true to re-enable them during rollback.
+LEGACY_ADMIN_ENABLED = os.getenv("LEGACY_ADMIN_ENABLED", "false").strip().lower() == "true"
 
 # Homepage city briefs are weekly package snapshots. Keep this projection
 # short-lived in memory so a successful weekly refresh appears without a
@@ -1025,8 +1047,12 @@ async def get_home_market_desk():
 @app.get("/api/news/listing/{listing_slug}")
 async def get_listing_news(listing_slug: str, limit: int = 20):
     """Public, exact listing-to-news feed for property detail pages."""
-    from lib.news_store import fetch_news_for_listing
-    items = fetch_news_for_listing(qc, listing_slug=listing_slug, limit=limit)
+    if WIRE_SOURCE == "mcp":
+        from lib import sql_source
+        items = sql_source.news_for_listing(listing_slug, limit=limit)
+    else:
+        from lib.news_store import fetch_news_for_listing
+        items = fetch_news_for_listing(qc, listing_slug=listing_slug, limit=limit)
     return JSONResponse(
         content={"listing": listing_slug, "count": len(items), "items": [_public_news_item(item) for item in items]},
         headers={"Cache-Control": "public, max-age=30"},
@@ -1036,8 +1062,12 @@ async def get_listing_news(listing_slug: str, limit: int = 20):
 @app.get("/api/news/{dev_name}")
 async def get_dev_news(dev_name: str, limit: int = 20):
     """Public: latest readable news documents for a development name."""
-    from lib.news_store import fetch_news_by_development
-    items = fetch_news_by_development(qc, dev_name=dev_name, limit=limit)
+    if WIRE_SOURCE == "mcp":
+        from lib import sql_source
+        items = sql_source.news_for_development(dev_name, limit=limit)
+    else:
+        from lib.news_store import fetch_news_by_development
+        items = fetch_news_by_development(qc, dev_name=dev_name, limit=limit)
     return {
         "development": dev_name,
         "count": len(items),

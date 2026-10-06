@@ -18,6 +18,11 @@ from dotenv import load_dotenv
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
 
+try:
+    from lib import sql_market
+except ImportError:  # legacy Qdrant-only environments
+    sql_market = None
+
 # --- Configuration ---
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -25,6 +30,28 @@ logger = logging.getLogger(__name__)
 
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
+
+# SQL mode (default since 2026-10-06): records come from the MCP catalog and
+# results are written to the MCP market-data tables. REAI_SOURCE=qdrant keeps
+# the legacy path for rollback while the migration is verified.
+USE_SQL = os.getenv("REAI_SOURCE", "sql").strip().lower() == "sql"
+
+# Benchmark asset labels -> unit_types.code
+TYPE_TO_CODE = {
+    "Studio": "studio",
+    "1 Bed": "1_bed",
+    "2 Bed": "2_bed",
+    "3 Bed": "3_bed",
+    "4+ Bed": "4_plus",
+    "Penthouse": "penthouse",
+    "Villa": "villa",
+    "General": "general",
+}
+
+
+def _dev_slug(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9\s-]", "", str(value or "").lower())
+    return re.sub(r"[\s-]+", "-", slug).strip("-")
 
 # Collections
 COL_LISTINGS = "seo_optimized_listings"  # SOURCE (Read Only / Safe Update)
@@ -787,6 +814,7 @@ def process_city_governance(
     mxn_rate,
     wf_slugs,
     target_development_name=None,
+    dry_run=False,
 ):
     logger.info(f"🏗️ Processing {city_name} with Value & Absolute Price Logic...")
 
@@ -1110,10 +1138,62 @@ def process_city_governance(
         "asset_classes": final_types,
     }
 
-    try:
-        client.upsert("market_trends_history", points=[models.PointStruct(id=snapshot_id, vector={}, payload=cube_payload)])
-    except Exception as e:
-        logger.error(f"❌ History Upsert Failed: {e}")
+    if USE_SQL and sql_market is not None:
+        if not dry_run:
+            sql_market.insert_market_trend(
+                city_name, cube_payload, timestamp=now_ts,
+                snapshot_date=today_str)
+    else:
+        try:
+            client.upsert("market_trends_history", points=[models.PointStruct(id=snapshot_id, vector={}, payload=cube_payload)])
+        except Exception as e:
+            logger.error(f"❌ History Upsert Failed: {e}")
+
+    # Long-format snapshots power charts and the ticker's SQL macro path.
+    if USE_SQL and sql_market is not None:
+        captured_at = datetime.now().isoformat()
+        snapshot_rows = [{
+            "scope": "city", "scope_key": city_name, "unit_type": "all",
+            "currency": "USD", "captured_at": captured_at,
+            "median_pps": cube_payload["macro"].get("city_median_pps"),
+            "min_pps": price_buckets.get("low"),
+            "max_pps": price_buckets.get("high"),
+            "observations": int(city_total_inv),
+            "source": "benchmark",
+        }]
+        for label, data in final_types.items():
+            code = TYPE_TO_CODE.get(label)
+            if not code:
+                continue
+            snapshot_rows.append({
+                "scope": "city", "scope_key": city_name, "unit_type": code,
+                "currency": "USD", "captured_at": captured_at,
+                "median_pps": data.get("avg_pps"),
+                "observations": int(data.get("count") or 0),
+                "source": "benchmark",
+            })
+        for region in final_regions:
+            snapshot_rows.append({
+                "scope": "zone", "scope_key": region["name"], "unit_type": "all",
+                "currency": "USD", "captured_at": captured_at,
+                "median_pps": region.get("median_pps"),
+                "observations": int(region.get("inventory") or 0),
+                "source": "benchmark",
+            })
+            for label, data in region.get("asset_classes_breakdown", {}).items():
+                code = TYPE_TO_CODE.get(label)
+                if not code:
+                    continue
+                snapshot_rows.append({
+                    "scope": "zone", "scope_key": region["name"], "unit_type": code,
+                    "currency": "USD", "captured_at": captured_at,
+                    "median_pps": data.get("median_pps"),
+                    "observations": int(data.get("visible_units") or 0),
+                    "source": "benchmark",
+                })
+        if not dry_run:
+            written = sql_market.insert_market_snapshots(snapshot_rows)
+            logger.info("📈 Stored %d market snapshot rows for %s", written, city_name)
 
     # Note: Passed updated cube_payload["macro"] to trends
     trends = calculate_trends(client, city_name, cube_payload["macro"], final_regions)
@@ -1178,7 +1258,18 @@ def process_city_governance(
             "primary_category": primary_category,
             "region_str": round(reg_str, 2)
         }
-        if not record_payload.get("_mcp_source"):
+        if USE_SQL and sql_market is not None:
+            if delta_pct is not None and not dry_run:
+                sql_market.record_development_market_stats(
+                    _dev_slug(record_payload.get("development_name")),
+                    datetime.now().isoformat(),
+                    price_pps=round(l_pps, 2),
+                    benchmark_pps=round(baseline_pps, 2) if baseline_pps > 0 else None,
+                    benchmark_scope=used_benchmark,
+                    delta_pct=round(delta_pct, 2),
+                    category=primary_category,
+                )
+        elif not record_payload.get("_mcp_source") and client is not None:
             client.set_payload(
                 COL_LISTINGS, {"market_stats": qdrant_stats}, points=[record.id]
             )
@@ -1195,7 +1286,7 @@ def process_city_governance(
             not record_payload.get("_mcp_source")
             or bool(wf_id)
         )
-        if wf_slugs and can_update_webflow and (
+        if wf_slugs and can_update_webflow and not dry_run and (
                 wf_id or record_payload.get('development_name')):
             resolved_wf_id = update_webflow_item(
                 wf_id,
@@ -1206,7 +1297,8 @@ def process_city_governance(
                 collection_id=webflow_collection_id,
             )
             if (resolved_wf_id and resolved_wf_id != wf_id
-                    and not record_payload.get("_mcp_source")):
+                    and not record_payload.get("_mcp_source")
+                    and client is not None):
                 client.set_payload(
                     COL_LISTINGS,
                     {"webflow_item_id": resolved_wf_id},
@@ -1223,11 +1315,16 @@ def process_city_governance(
         "trends": trends
     }
 
-    try:
-        client.upsert("city_investment_briefs", points=[models.PointStruct(id=brief_id, vector={}, payload=brief_payload)])
+    if USE_SQL and sql_market is not None:
+        if not dry_run:
+            sql_market.upsert_city_brief(city_name, brief_payload)
         logger.info(f"📊 Brief Updated for {city_name}. Processed {updates_count} listings.")
-    except Exception as e:
-        logger.error(f"❌ Brief Upsert Failed: {e}")
+    else:
+        try:
+            client.upsert("city_investment_briefs", points=[models.PointStruct(id=brief_id, vector={}, payload=brief_payload)])
+            logger.info(f"📊 Brief Updated for {city_name}. Processed {updates_count} listings.")
+        except Exception as e:
+            logger.error(f"❌ Brief Upsert Failed: {e}")
 
 
 
@@ -1246,18 +1343,21 @@ def calculate_trends(client, city_name, current_macro, current_regions):
         max_ts = target_ts + (86400 * 5)
         
         # Ensure COL_HISTORY is defined in your config
-        hist_filter = models.Filter(
-            must=[
-                models.FieldCondition(key="city_name", match=models.MatchValue(value=city_name)),
-                models.FieldCondition(key="timestamp", range=models.Range(gte=min_ts, lte=max_ts))
-            ]
-        )
-        
-        res = client.scroll("market_trends_history", scroll_filter=hist_filter, limit=1, with_payload=True)
-        past_record = res[0][0] if res and res[0] else None
-        
-        if past_record:
-            past_payload = past_record.payload
+        if USE_SQL and sql_market is not None:
+            past_payload = sql_market.latest_market_trend(
+                city_name, min_ts=int(min_ts), max_ts=int(max_ts))
+        else:
+            hist_filter = models.Filter(
+                must=[
+                    models.FieldCondition(key="city_name", match=models.MatchValue(value=city_name)),
+                    models.FieldCondition(key="timestamp", range=models.Range(gte=min_ts, lte=max_ts))
+                ]
+            )
+            res = client.scroll("market_trends_history", scroll_filter=hist_filter, limit=1, with_payload=True)
+            past_record = res[0][0] if res and res[0] else None
+            past_payload = past_record.payload if past_record else None
+
+        if past_payload:
             past_macro = past_payload.get("macro", {})
             
             past_median = past_macro.get("city_median_pps", 0)
@@ -1292,39 +1392,46 @@ def calculate_trends(client, city_name, current_macro, current_regions):
         
     return trends
 
-def run_pipeline(development_name=None):
+def run_pipeline(development_name=None, dry_run=False):
     logger.info("🚀 Starting Advanced Market Analysis Pipeline (SAFE MODE)...")
     mxn_rate = load_exchange_rates()
-    client = get_qdrant_client()
-    ensure_infrastructure(client)
-    
-    # 🧹 Step 1: Clean Target DBs (Ghost Records)
-    # A targeted repair must not delete or rewrite unrelated listings.
-    if development_name:
-        logger.info("🎯 Targeted mode: skipping global ghost-record cleanup.")
+    if USE_SQL:
+        client = None
+        logger.info("📦 SQL mode: records from the MCP catalog, results to MCP market tables")
     else:
-        cleanup_ghost_records(client)
+        client = get_qdrant_client()
+        ensure_infrastructure(client)
+
+        # 🧹 Step 1: Clean Target DBs (Ghost Records)
+        # A targeted repair must not delete or rewrite unrelated listings.
+        if development_name:
+            logger.info("🎯 Targeted mode: skipping global ghost-record cleanup.")
+        else:
+            cleanup_ghost_records(client)
     
     webflow_collection_id = WEBFLOW_COLLECTION_ID or MCP_PROPERTY_COLLECTION_ID
     wf_slugs = get_webflow_field_slugs(webflow_collection_id)
 
     # 📥 Step 2: Load Source Data
-    all_points = []
-    offset = None
-    while True:
-        try:
-            res, offset = client.scroll(COL_LISTINGS, limit=500, offset=offset, with_payload=True)
-            all_points.extend(res)
-            if offset is None: break
-        except Exception as e:
-            logger.error(f"❌ Qdrant Scroll Error: {e}")
-            break
+    if USE_SQL:
+        all_points = merge_market_records([], load_mcp_market_records())
+    else:
+        all_points = []
+        offset = None
+        while True:
+            try:
+                res, offset = client.scroll(COL_LISTINGS, limit=500, offset=offset, with_payload=True)
+                all_points.extend(res)
+                if offset is None: break
+            except Exception as e:
+                logger.error(f"❌ Qdrant Scroll Error: {e}")
+                break
 
-    # MCP observations are read directly from its catalog and never inserted
-    # into Qdrant.  If a legacy record has the same development identity, the
-    # current MCP observation wins so the benchmark cannot double-count it.
-    mcp_records = load_mcp_market_records()
-    all_points = merge_market_records(all_points, mcp_records)
+        # MCP observations are read directly from its catalog and never inserted
+        # into Qdrant.  If a legacy record has the same development identity, the
+        # current MCP observation wins so the benchmark cannot double-count it.
+        mcp_records = load_mcp_market_records()
+        all_points = merge_market_records(all_points, mcp_records)
 
     if not all_points:
         logger.warning("No listings found.")
@@ -1392,6 +1499,7 @@ def run_pipeline(development_name=None):
             mxn_rate,
             wf_slugs,
             target_development_name=development_name,
+            dry_run=dry_run,
         )
 
     logger.info("✅ Pipeline Complete.")
@@ -1399,5 +1507,7 @@ def run_pipeline(development_name=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Process market benchmarks and sync Delta Perc to Webflow.")
     parser.add_argument("--development", type=str, help="Process the city containing one development.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Compute results without writing SQL or Webflow.")
     args = parser.parse_args()
-    run_pipeline(args.development)
+    run_pipeline(args.development, dry_run=args.dry_run)

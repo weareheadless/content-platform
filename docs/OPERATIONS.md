@@ -113,7 +113,7 @@ Qdrant collections (legacy): `rivieramaya-reai`, `seo_optimized_listings`,
 
 | Job | Kind | Cadence | Writes | Status |
 |---|---|---|---|---|
-| `news_processor` | PM2 daemon, `CYCLE_SLEEP_SECONDS=1800` | every 30 min | Qdrant `development_events` (LLM news stories from Drive) | **live — Pulse wire depends on it** |
+| ~~`news_processor`~~ | — | — | — | **retired 2026-10-06** — PM2 removed, archived (`/REAIupdate/archive/legacy-2026-10-06/pipeline/news_processor.py`); every live reader now uses MCP `wire_items` |
 | `admin_app` | PM2 daemon, uvicorn `:8002` | daemon | `/api/news/feed` (Qdrant), `/api/pulse*` (MCP SQLite), `/admin` | live |
 | `sync_basetotal` | cron | Mon 06:00 | `data/basetotal_snapshot.json` (scrapes `brokercenter.net/basetotal`) | live — **feeds MCP seeds** |
 | `price_monitor` | cron | daily 04:00 | Qdrant price-list URL fields + triggers legacy update | **disabled 2026-10-06** (cron commented out; superseded by the MCP scanner. Backup: `ops/archive/crontab-admin-2026-10-06.bak`) |
@@ -208,15 +208,17 @@ release bundle before changing anything.
    running `mcp_server` instance still writes to `~/.pm2/logs` until its next
    restart, after which the config's `/mnt/storage/mcp_logs` path applies.
 
-**Phase 3 — single scanner (in progress)**
-- ✅ 2026-10-06 — Pulse wire migrated: Qdrant history backfilled into
-  `wire_items`; generator + 15-min cron live; `/api/news/feed` serves MCP;
-  `/api/wire` kept for comparison. Rollback documented in
-  `docs/PULSE-WIRE-MIGRATION.md`.
-- Remaining: migrate the other `development_events` consumers (homepage ticker,
-  daily dashboard, weekly report, property news) one by one, then stop
-  `news_processor`, make `mcp_scanner` the only Drive reader, and decommission
-  Qdrant.
+**Phase 3 — single scanner (completed 2026-10-06)**
+- ✅ Pulse wire migrated (backfill + generator + cutover; `/api/wire` standby).
+- ✅ Property-page news, ticker, weekly report, blog snapshot, Alpha Pick,
+  `sync_basetotal` and the Monday benchmark all serve/write SQL
+  (`price_observations`, `market_snapshots`, `city_briefs`, `wire_items`).
+- ✅ `news_processor` stopped, PM2 entry removed and file archived; legacy
+  Qdrant admin endpoints (`/api/listings/*`, `/api/orchestrator/*`) retired
+  behind `LEGACY_ADMIN_ENABLED` (default off).
+- ✅ Qdrant exported to `/mnt/storage/mcp_storage/qdrant_export/2026-10-06/`
+  (8 collections). Remaining operator step: remove Qdrant credentials and
+  delete the cloud instance when ready — see `QDRANT-PHASE-OUT.md`.
 
 **Phase 4 — CDN**
 - Move `/city-css/` + `/assets/` to Cloudflare R2/CDN, update embeds, then

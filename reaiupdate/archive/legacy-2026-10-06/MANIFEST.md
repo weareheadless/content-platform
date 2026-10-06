@@ -40,3 +40,9 @@ credentials; they were deliberately kept out of the GitHub snapshot
   reachable via the archived launchers/orchestrator, which are not scheduled.
 - `monitoring/price_monitor.py` — file kept; its cron entry was disabled
   2026-10-06 (superseded by the MCP scanner). See crontab backup.
+
+## pipeline/ (2026-10-06 — news_processor retired)
+
+| File | Original path | Why |
+|---|---|---|
+| news_processor.py | /REAIupdate/pipeline/news_processor.py | Drive→Qdrant news writer. All live readers migrated to MCP `wire_items` (Pulse feed, ticker, weekly report, blog snapshot, property-page endpoints); PM2 process stopped and deleted. Rollback: move back + `pm2 start pipeline/news_processor.py --name news_processor` + set WIRE_SOURCE=qdrant. |

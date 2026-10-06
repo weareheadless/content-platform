@@ -41,10 +41,8 @@ credentials; they were deliberately kept out of the GitHub snapshot
 - `monitoring/price_monitor.py` — file kept; its cron entry was disabled
   2026-10-06 (superseded by the MCP scanner). See crontab backup.
 
-## scripts/ (2026-10-06, second pass — one-off Qdrant/Webflow migration relics)
+## pipeline/ (2026-10-06 — news_processor retired)
 
 | File | Original path | Why |
 |---|---|---|
-| migrate_webflow_news_to_qdrant.py | /REAIupdate/scripts/migrate_webflow_news_to_qdrant.py | one-time 2026-07 migration, completed |
-| purge_webflow_news_collection.py | /REAIupdate/scripts/purge_webflow_news_collection.py | one-time Webflow Marketing purge, completed |
-| backfill_news_media.py | /REAIupdate/scripts/backfill_news_media.py | one-off media backfill; no references |
+| news_processor.py | /REAIupdate/pipeline/news_processor.py | Drive→Qdrant news writer. All live readers migrated to MCP `wire_items` (Pulse feed, ticker, weekly report, blog snapshot, property-page endpoints); PM2 process stopped and deleted. Rollback: move back + `pm2 start pipeline/news_processor.py --name news_processor` + set WIRE_SOURCE=qdrant. |

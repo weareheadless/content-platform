@@ -27,23 +27,27 @@ script.
 | Weekly report news (`weekly_report_generator.py`) | `development_events` + `seo_optimized_listings` | `wire_items` + `developments`/drafts | ✅ code done, verified (29 items/7d) |
 | Blog live snapshot (`publish_blog_live_data.py`) | `development_events` + `seo_optimized_listings` | `wire_items` + `developments`/drafts | ✅ verified (`--dest /tmp` test) |
 | Pulse wire (`/api/news/feed`) | `development_events` | `wire_items` | ✅ 2026-10-06 cutover |
-| Property-page news (`/api/news/listing/{slug}`, `/api/news/{dev_name}`) | `development_events` | still Qdrant | ⏳ next (simple: `sql_source.news_for_listing`) |
+| Property-page news (`/api/news/listing/{slug}`, `/api/news/{dev_name}`) | `development_events` | `wire_items` via `lib.sql_source` (same `WIRE_SOURCE=mcp` flag) | ✅ 2026-10-06, verified |
 | Alpha Pick (`generate_daily_pickv2.py`) | `seo_optimized_listings`, `market_trends_history` | rebuilt on `price_sqm` (dev-level) | ✅ 2026-10-06 — unit-inventory stats dropped; "Availability / N units remaining" replaced by "Surface"; benchmarks = city/region medians from `price_sqm`; strategies now delta-based |
-| Monday benchmark (`process_market_data.py`) | reads `seo_optimized_listings`; writes briefs/trends/market_stats | — | ⏳ next: dual-write SQL, then drop Qdrant writes/reads. No dry-run mode today |
-| `news_processor` (PM2) | writes `development_events` | — | ⏳ stop after property-page endpoints migrate |
+| Monday benchmark (`process_market_data.py`) | reads `seo_optimized_listings`; writes briefs/trends/market_stats | **SQL mode** (`REAI_SOURCE=sql`, default): reads MCP records only, writes `market_trends` / `city_briefs` / `development_market_stats` / `market_snapshots`; Webflow tag patch unchanged; `--dry-run` added | ✅ 2026-10-06, full run: 308 snapshots, 12 trends, 11 briefs, 230 dev stats |
+| `news_processor` (PM2) | writes `development_events` | — | ✅ retired 2026-10-06: PM2 removed, file archived |
+| `admin_app` legacy Qdrant admin (`/api/listings/*`, `/api/orchestrator/run`) | reads+writes `seo_optimized_listings`, spawns legacy pipeline | blocked with HTTP 410 | ✅ retired 2026-10-06 (`LEGACY_ADMIN_ENABLED=true` + restart = rollback) |
+| Qdrant data | all collections | exported to `/mnt/storage/mcp_storage/qdrant_export/2026-10-06/*.jsonl` | ✅ 2026-10-06 (8 collections) |
 
-## Next steps
+## Next steps (remaining)
 
-1. **Benchmark → SQL writes** (`city_briefs`, `market_trends`,
-   `development_market_stats`) and MCP-only reads. This also fills the ticker's
-   SQL macro path.
-2. **Property-page endpoints** (`admin_app`) → `sql_source.news_for_listing` /
-   `news_for_development`, gated like `WIRE_SOURCE`.
-3. ✅ Alpha Pick rebuilt on `price_sqm` (2026-10-06): dev-level value pick,
-   no unit inventory. Eligibility still re-checked live in Webflow.
-4. Stop `news_processor`; archive `lib/news_store.py` + the Qdrant client
-   paths; export `development_events`/`seo_optimized_listings`/`market_trends_history`
-   to versioned files; remove Qdrant credentials.
+1. **Final decommission (operator):** with the export verified, remove
+   `QDRANT_URL` / `QDRANT_API_KEY` from `/REAIupdate/.env` and delete the
+   Qdrant Cloud instance. Live jobs no longer use Qdrant:
+   - Pulse wire / property pages / ticker / weekly / blog / Alpha Pick /
+     benchmark / `sync_basetotal` all read SQL or MCP.
+   - Legacy rollback paths (`REAI_SOURCE=qdrant`, `WIRE_SOURCE=qdrant`,
+     `LEGACY_ADMIN_ENABLED=true`) would need credentials again — keep the
+     export as the long-term archive.
+2. Optional cleanup: `lib/news_store.py`, `lib/qdrant_utils.py` and the legacy
+   branches can be archived once the rollback window closes.
+3. Optional: replicate the Qdrant export to Cloudflare R2 with the rest of the
+   storage offload.
 
 ## Rollback
 

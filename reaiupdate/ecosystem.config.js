@@ -1,17 +1,6 @@
 module.exports = {
   apps: [
     {
-      name: "news_processor",
-      cwd: "/REAIupdate",
-      script: "reai-venv/bin/python",
-      args: "pipeline/news_processor.py",
-      env: {
-        PYTHONPATH: "/REAIupdate",
-        GOOGLE_APPLICATION_CREDENTIALS: "/REAIupdate/service-account.json",
-        DRIVE_TOKEN_FILE: "/MCP/token.json"
-      }
-    },
-    {
       name: "admin_app",
       cwd: "/REAIupdate",
       script: "reai-venv/bin/python",
