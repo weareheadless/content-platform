@@ -12,6 +12,11 @@ except ImportError:
     print("❌ Missing libraries. Run: pip install python-dotenv qdrant-client requests")
     exit(1)
 
+try:
+    from lib import sql_source
+except ImportError:  # legacy Qdrant-only environments
+    sql_source = None
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -47,24 +52,27 @@ def find_macro_stats(payload):
             
     return None
 
-def get_data_stats(client):
+def get_data_stats(client=None):
     """
     Fetches data and identifies the Market Leader (Highest Sell-Through)
     instead of calculating averages (No Math Rule).
     """
-    try:
-        points, _ = client.scroll(collection_name=SOURCE_COLLECTION, limit=100, with_payload=True)
-    except Exception as e:
-        logger.error(f"Failed to scroll Qdrant: {e}")
+    if sql_source is not None and sql_source.source() == "sql":
+        payloads = sql_source.city_brief_payloads()
+    else:
+        try:
+            points, _ = client.scroll(collection_name=SOURCE_COLLECTION, limit=100, with_payload=True)
+        except Exception as e:
+            logger.error(f"Failed to scroll Qdrant: {e}")
+            return None
+        payloads = [p.payload for p in points]
+
+    if not payloads:
+        logger.warning("No city briefs returned.")
         return None
 
-    if not points: 
-        logger.warning("No points returned from Qdrant.")
-        return None
-
-    # DEBUG: Print structure of the first point to help diagnosis
-    first_keys = list(points[0].payload.keys())
-    logger.info(f"🔍 DEBUG: Payload Keys found in first record: {first_keys}")
+    # DEBUG: Print structure of the first record to help diagnosis
+    logger.info(f"🔍 DEBUG: Payload Keys found in first record: {list(payloads[0].keys())}")
 
     cities = []
     
@@ -72,8 +80,7 @@ def get_data_stats(client):
     velocity_leader = None
     max_sell_through = -1.0
 
-    for p in points:
-        payload = p.payload
+    for payload in payloads:
         name = payload.get('city_name', 'Unknown')
         
         # Extract Macro Stats
@@ -246,8 +253,12 @@ def get_webflow_field_slug(collection_id, api_key):
     return None
 
 def run_sync():
-    logger.info("Initializing Qdrant Client...")
-    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    if sql_source is not None and sql_source.source() == "sql":
+        client = None
+        logger.info("SQL mode: reading city briefs from the MCP catalog")
+    else:
+        logger.info("Initializing Qdrant Client...")
+        client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
     
     logger.info("Fetching Data...")
     data = get_data_stats(client)

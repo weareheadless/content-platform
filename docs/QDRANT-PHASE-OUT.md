@@ -54,3 +54,17 @@ script.
 - Per script: `REAI_SOURCE=qdrant` (env) restores the legacy reads.
 - Ticker macro falls back automatically when SQL briefs are empty.
 - Qdrant collections are untouched until the final export/decommission step.
+
+## Investor toolbar (properties) — 2026-10-06
+
+`generate_market_monitor.py` ("Properties Market Intelligence", Webflow slug
+`investor-toolbar`, embedded on property pages) was found stale: it read Qdrant
+city briefs and **was never scheduled anywhere**. Migrated to `REAI_SOURCE=sql`
+(reads SQL `city_briefs` via `sql_source.city_brief_payloads()`), run live
+(11 cities, published), and added to `launch_market_data_weekly.sh` so it
+refreshes every Monday right after the benchmark.
+
+Known gap: `generate_sidebar_widget.py` ("Sidebar Market Depth") expects
+`top_value` / `top_volume` / `top_premium` / `type_stats` fields that the brief
+payload never contained (pre-existing). It needs a rebuild from
+`development_market_stats` + `market_snapshots` rather than a data-source swap.

@@ -35,6 +35,18 @@ status=0
 {
     printf '\n%s - starting weekly market data pipeline\n' "$(date --iso-8601=seconds)"
     "${PROJECT_ROOT}/reai-venv/bin/python" -m intelligence.process_market_data || status=$?
+    printf '%s - market benchmark finished with status %s\n' "$(date --iso-8601=seconds)" "${status}"
+
+    # Investor toolbar on property pages ("Properties Market Intelligence").
+    # Reads the city briefs the benchmark just wrote; not part of the old
+    # schedule, which is why the widget went stale before.
+    monitor_status=0
+    "${PROJECT_ROOT}/reai-venv/bin/python" intelligence/generate_market_monitor.py || monitor_status=$?
+    printf '%s - investor toolbar refresh finished with status %s\n' "$(date --iso-8601=seconds)" "${monitor_status}"
+    if [[ "${monitor_status}" -ne 0 ]]; then
+        status="${monitor_status}"
+    fi
+
     printf '%s - weekly market data pipeline finished with status %s\n' "$(date --iso-8601=seconds)" "${status}"
 } >> "${LOG_FILE}" 2>&1
 

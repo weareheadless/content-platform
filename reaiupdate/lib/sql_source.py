@@ -372,6 +372,19 @@ def city_metrics_map() -> dict[str, dict]:
     return out
 
 
+def city_brief_payloads() -> list[dict]:
+    """All SQL city-brief payloads (same shape the benchmark writes)."""
+    with connect() as conn:
+        rows = conn.execute("SELECT payload_json FROM city_briefs").fetchall()
+    out = []
+    for row in rows:
+        try:
+            out.append(json.loads(row["payload_json"]))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def catalog_dev_names() -> set[str]:
     """Normalized names of every non-archived catalog development."""
     with connect() as conn:
