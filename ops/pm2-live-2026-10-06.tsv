@@ -1,0 +1,14 @@
+id	name	status	script	args	cwd	cron	autorestart	out_log	err_log
+0	news_processor	online	/REAIupdate/reai-venv/bin/python	pipeline/news_processor.py	/REAIupdate		true	/home/admin/.pm2/logs/news-processor-out.log	/home/admin/.pm2/logs/news-processor-error.log
+1	admin_app	online	/REAIupdate/reai-venv/bin/python	-m uvicorn orchestrators.app:app --host 127.0.0.1 --port 8002 --workers 2	/REAIupdate		true	/home/admin/.pm2/logs/admin-app-out.log	/home/admin/.pm2/logs/admin-app-error.log
+2	chop-watcher	online	/FYE/scripts/watcher.cjs		/FYE		true	/home/admin/.pm2/logs/chop-watcher-out.log	/home/admin/.pm2/logs/chop-watcher-error.log
+3	chop-oracle	waiting restart	/FYE/scripts/oracle.cjs		/FYE	*/5 * * * *	false	/home/admin/.pm2/logs/chop-oracle-out.log	/home/admin/.pm2/logs/chop-oracle-error.log
+4	mcp_server	online	/REAIupdate/reai-venv/bin/python	mcp_server/server.py	/MCP		true	/home/admin/.pm2/logs/mcp-server-out.log	/home/admin/.pm2/logs/mcp-server-error.log
+6	crawlseo	online	/SEO/scripts/start-production.sh		/SEO		true	/home/admin/.pm2/logs/crawlseo-out.log	/home/admin/.pm2/logs/crawlseo-error.log
+7	crawlseo-mcp	online	/SEO/scripts/start-mcp-production.sh		/SEO		true	/home/admin/.pm2/logs/crawlseo-mcp-out.log	/home/admin/.pm2/logs/crawlseo-mcp-error.log
+8	crawlseo-worker	online	/SEO/scripts/start-worker-production.sh		/SEO		true	/home/admin/.pm2/logs/crawlseo-worker-out.log	/home/admin/.pm2/logs/crawlseo-worker-error.log
+9	mcp_landing	online	/REAIupdate/reai-venv/bin/python	web/landing.py	/MCP		true	/mnt/storage/mcp_logs/mcp_landing.out.log	/mnt/storage/mcp_logs/mcp_landing.err.log
+10	mcp_admin	online	/REAIupdate/reai-venv/bin/python	web/admin.py	/MCP		true	/mnt/storage/mcp_logs/mcp_admin.out.log	/mnt/storage/mcp_logs/mcp_admin.err.log
+11	mcp_jobs	online	/REAIupdate/reai-venv/bin/python	scripts/run_catalog_jobs.py --poll-seconds 5	/MCP		true	/mnt/storage/mcp_logs/mcp_jobs.out.log	/mnt/storage/mcp_logs/mcp_jobs.err.log
+12	city_brochures_weekly_refresh	stopped	/REAIupdate/bin/launch_city_brochures_weekly.sh		/REAIupdate	30 6 * * 1	false	/home/admin/.pm2/logs/city-brochures-weekly-refresh-out.log	/home/admin/.pm2/logs/city-brochures-weekly-refresh-error.log
+13	mcp_scanner	online	/REAIupdate/reai-venv/bin/python	scripts/run_mcp_scanner.py --cycle-seconds 3600 --poll-seconds 2	/MCP		true	/mnt/storage/mcp_logs/mcp_scanner.out.log	/mnt/storage/mcp_logs/mcp_scanner.err.log

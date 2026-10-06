@@ -144,10 +144,14 @@ def main() -> int:
             forwarded.append("--reset")
         return run("crawl_basetotal_pdfs.py", forwarded)
     if args.command == "scan":
-        forwarded = ["--once"] if args.once else []
+        if args.once:
+            return run("scan_mcp_updates.py", ["--once"])
+        # Daemon mode is owned by the tracked scanner; the old
+        # scan_mcp_updates.py loop is deprecated (would duplicate scans).
+        forwarded = ["--poll-seconds", "2"]
         if args.cycle_seconds is not None:
             forwarded += ["--cycle-seconds", str(args.cycle_seconds)]
-        return run("scan_mcp_updates.py", forwarded)
+        return run("run_mcp_scanner.py", forwarded)
     if args.command == "extract":
         forwarded = []
         if args.dev:

@@ -616,6 +616,10 @@ def main():
     parser = argparse.ArgumentParser(description="Incremental MCP catalog scanner")
     parser.add_argument("--once", action="store_true", help="Run a single cycle and exit")
     parser.add_argument("--cycle-seconds", type=int, default=CYCLE_SLEEP_SECONDS)
+    parser.add_argument(
+        "--legacy-daemon", action="store_true",
+        help="Deprecated escape hatch: force the old standalone daemon loop",
+    )
     args = parser.parse_args()
 
     config.ensure_dirs()
@@ -624,6 +628,18 @@ def main():
     if args.once:
         run_cycle()
         return
+
+    # DEPRECATED (2026-10-06): the standalone daemon loop duplicates the tracked
+    # scanner (scripts/run_mcp_scanner.py) that PM2 runs in production. Both
+    # would scan the same Drive folders. Use run_mcp_scanner.py; this old loop
+    # is kept only as a rollback path behind --legacy-daemon.
+    if not args.legacy_daemon:
+        parser.error(
+            "standalone daemon mode is deprecated and would duplicate the "
+            "production scanner. Use scripts/run_mcp_scanner.py (PM2: "
+            "mcp_scanner), --once for a single cycle, or --legacy-daemon to "
+            "force the old loop."
+        )
 
     log.info(f"Scanner daemon started (cycle every {args.cycle_seconds}s)")
     while True:

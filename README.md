@@ -17,6 +17,11 @@ being retired.
 mcp/                  # /MCP source (no data/, storage/, logs/, *.db, secrets)
 reaiupdate/           # /REAIupdate source (no venv, data/, secrets)
 docs/OPERATIONS.md    # the operational map — read this
+docs/PULSE-WIRE-MIGRATION.md   # Phase 3 design: MCP wire replaces news_processor
+docs/CSS-CDN-PLAN.md           # Phase 4 design: assets → Cloudflare CDN
+ops/status.sh         # print live PM2 + cron state (compare to OPERATIONS.md)
+ops/pm2-live-2026-10-06.tsv    # PM2 snapshot at migration start
+ops/archive/          # crontab backup + archive manifests (rollback paths)
 MIGRATION-NOTES.md    # what was excluded and why; pending secret rotation
 ```
 

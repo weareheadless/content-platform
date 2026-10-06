@@ -73,6 +73,12 @@ Scanner cycle (per `mcp_server/scanner_service.py`):
    **already-live** Property Listing.
 4. Rebuild operations projection.
 
+**Verified 2026-10-06 (production):** right after the scanner was restarted,
+jobs 197–200 (`aldea-kalan`, `aldea-mayab`, `alux-33`, `amare`) queued and
+completed automatically. Job 197 published the documentation item with the
+newest `price-list-url` (Webflow CDN file, `isDraft: false`) — i.e. a new price
+list reaches the live listing without manual intervention.
+
 Key code:
 
 - `mcp_server/scanner_service.py` — tracked scanner cycle
@@ -97,14 +103,14 @@ Qdrant collections (legacy): `rivieramaya-reai`, `seo_optimized_listings`,
 | `news_processor` | PM2 daemon, `CYCLE_SLEEP_SECONDS=1800` | every 30 min | Qdrant `development_events` (LLM news stories from Drive) | **live — Pulse wire depends on it** |
 | `admin_app` | PM2 daemon, uvicorn `:8002` | daemon | `/api/news/feed` (Qdrant), `/api/pulse*` (MCP SQLite), `/admin` | live |
 | `sync_basetotal` | cron | Mon 06:00 | `data/basetotal_snapshot.json` (scrapes `brokercenter.net/basetotal`) | live — **feeds MCP seeds** |
-| `price_monitor` | cron | daily 04:00 | Qdrant price-list URL fields + triggers legacy update | live — **overlaps MCP scanner; retire candidate** |
+| `price_monitor` | cron | daily 04:00 | Qdrant price-list URL fields + triggers legacy update | **disabled 2026-10-06** (cron commented out; superseded by the MCP scanner. Backup: `ops/archive/crontab-admin-2026-10-06.bak`) |
 | `city_brochures_weekly_refresh` | PM2 `cron_restart: 30 6 * * 1`, `autorestart:false` (stopped between runs is normal) | Mon 06:30 | `/CASAMIGO/personal/*.html`, staged Webflow EN/ES HTML | live |
 | `market_data_weekly` | cron | Mon 07:00 | legacy Qdrant/Webflow market benchmark | live |
 | `weekly_report` | cron | Mon 08:00 | Webflow blog report | live |
 | `generate_market_ticker` | cron | daily 12:00 | homepage ticker (reads Qdrant via `lib/news_store`) | live |
 | `dealwidget` | cron | daily 03:00 | daily pick widget | live |
 | `exchange_rate` | cron | daily 02:00 | `data/exchange_rates.json` | live |
-| Legacy orchestrator pipeline (`orchestrators/orchestrator.py` → `price_updater.py`, `dev_processor.py`, `seo/*`, `webflow/webflow_sync.py`, …) | — | **not scheduled / not running** | legacy Qdrant collections | **dead — archive** |
+| Legacy orchestrator pipeline (`orchestrators/orchestrator.py` → `price_updater.py`, `dev_processor.py`, `seo/*`, `webflow/webflow_sync.py`, …) | — | **not scheduled / not running** | legacy Qdrant collections | **dead — launchers archived 2026-10-06** to `/REAIupdate/archive/legacy-2026-10-06/` (manifest copied to `ops/archive/`). Rollback = move files back. |
 
 Note: the legacy launchers in `bin/launch_*.sh` embed credentials directly.
 Those files are excluded from this repo and must be rotated and sanitized
@@ -154,10 +160,10 @@ release bundle before changing anything.
 | Overlap | Current state | Decision |
 |---|---|---|
 | Drive scanning | `news_processor` (news → Qdrant) and `mcp_scanner` (catalog → SQLite) both read the same folders | consolidate on `mcp_scanner` (Phase 3) |
-| Price-list change detection | `price_monitor` (daily, Qdrant) vs `mcp_scanner` (hourly, SQLite + Webflow auto-update) | retire `price_monitor` after MCP listing update is verified in production (Phase 2) |
+| Price-list change detection | `price_monitor` (daily, Qdrant) vs `mcp_scanner` (hourly, SQLite + Webflow auto-update) | **resolved 2026-10-06**: MCP auto-update verified in production; `price_monitor` cron disabled |
 | Pulse producers | metrics from MCP, wire from Qdrant | migrate wire to MCP (Phase 3) |
-| Legacy pipeline | `orchestrator.py` + `price_updater.py` etc. unscheduled dead code | archive, remove hardcoded credentials (Phase 2) |
-| Market ticker | `generate_market_tickerv2.py` live; v1 exists | v1 is dead, keep only v2 |
+| Legacy pipeline | `orchestrator.py` + `price_updater.py` etc. unscheduled dead code | launchers archived 2026-10-06; modules kept for reference |
+| Market ticker | `generate_market_tickerv2.py` live; v1 archived 2026-10-06 | keep only v2 |
 
 ---
 
@@ -174,13 +180,18 @@ release bundle before changing anything.
 - Rotate every credential that was embedded in excluded legacy files or
   exposed during investigation (do this on the host, not in this repo).
 
-**Phase 2 — quick wins**
-1. Verify the MCP listing auto-update publishes `price-list-url` end-to-end on
-   one real development (test only; confirm staged → publish).
-2. Retire `price_monitor` cron or demote it to read-only once step 1 passes.
-3. Archive dead legacy launchers/scripts; remove embedded credentials.
-4. Align each project's `ecosystem.config.js` with the live PM2 list; treat
-   config files as the source of truth (no more `pm2 start` from CLI drift).
+**Phase 2 — quick wins (completed 2026-10-06)**
+1. ✅ Verified the MCP listing auto-update publishes `price-list-url`
+   end-to-end (job 197, `aldea-kalan`; documentation item live on Webflow CDN).
+2. ✅ `price_monitor` cron disabled (commented; backup in `ops/archive/`).
+3. ✅ 10 legacy launchers + `generate_market_ticker.py` (v1) archived to
+   `/REAIupdate/archive/legacy-2026-10-06/`; the old `scan_mcp_updates.py`
+   standalone daemon loop now refuses to start without `--legacy-daemon`, and
+   `mcpctl.py scan` routes daemon mode to `run_mcp_scanner.py`.
+4. ✅ Live PM2 snapshot committed at `ops/pm2-live-2026-10-06.tsv`; both
+   ecosystem configs match the running app set. Known cosmetic drift: the
+   running `mcp_server` instance still writes to `~/.pm2/logs` until its next
+   restart, after which the config's `/mnt/storage/mcp_logs` path applies.
 
 **Phase 3 — single scanner**
 - Make `mcp_scanner` the only Drive reader. Generate the Pulse wire (and the

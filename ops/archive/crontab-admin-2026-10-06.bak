@@ -1,0 +1,57 @@
+# Safe OpenChamber reaper: web hosts require closing logind session, idle activity snapshot, no client, and a 24h age floor.
+# REAIupdate Cron Jobs
+# =====================
+
+# Daily at 3:00 AM - Generate deal widget / daily pick
+0 3 * * * /REAIupdate/bin/launch_dealwidget.sh
+
+# Daily at 12:00 PM - Generate market ticker
+0 12 * * * /REAIupdate/bin/launch_generate_market_ticker.sh
+
+# Weekly on Monday at 6:00 AM - Sync basetotal
+0 6 * * 1 cd /REAIupdate && /REAIupdate/bin/launch_basetotal_sync.sh
+
+# Daily at 2:00 AM - Update exchange rates (second run)
+0 2 * * * cd /REAIupdate && /REAIupdate/bin/launch_exchange_rate.sh
+
+# Daily at 4:00 AM - Price monitor
+0 4 * * * /REAIupdate/bin/launch_price_monitor.sh
+
+*/5 * * * * /FYE/scripts/check-css.sh >> /FYE/logs/check-css.log 2>&1
+*/10 * * * * REAP_WEB_HOSTS=1 WEB_MIN_AGE_SECONDS=86400 MIN_AGE_SECONDS=86400 ORPHAN_WEB_AGE_SECONDS=86400 PRESSURE_ORPHAN_WEB_AGE_SECONDS=86400 /home/admin/.local/bin/reap-openchamber-sessions.sh >> /home/admin/.local/share/reap-openchamber-sessions.log 2>&1
+# Clear generated MCP vision images before memory-backed /tmp can fill.
+*/30 * * * * /home/admin/.local/bin/reap-mcp-vision-temp.sh >> /home/admin/.local/share/reap-mcp-vision-temp.log 2>&1
+
+
+# OpenCode DB maintenance
+# daily: prune old sessions + WAL checkpoint (fast, no vacuum lock)
+30 4 * * * KEEP_DAYS=30 VACUUM_ENABLED=0 /home/admin/.local/bin/opencode-db-maintenance.sh >> /home/admin/.local/share/opencode-db-maintenance.log 2>&1
+# weekly Sunday 4:45: vacuum only when explicitly allowed during a maintenance window
+45 4 * * 0 KEEP_DAYS=30 VACUUM_ENABLED=0 ALLOW_ACTIVE_VACUUM=0 /home/admin/.local/bin/opencode-db-maintenance.sh >> /home/admin/.local/share/opencode-db-maintenance.log 2>&1
+# Box pre-crash health monitor: JSON history + latest state file + alert log
+*/10 * * * * REAPER_HEARTBEAT_REQUIRED=1 STATE_FILE=/home/admin/.local/share/monitor-box.state.json /home/admin/.local/bin/monitor-box.sh --cron --json >> /home/admin/.local/share/monitor-box.history.jsonl 2>> /home/admin/.local/share/monitor-box.alerts.log
+# Remove stale pytest runs without touching arbitrary /tmp content.
+*/30 * * * * /home/admin/.local/bin/reap-stale-tmp.sh >> /home/admin/.local/share/reap-stale-tmp.log 2>&1
+
+# Weekly on Monday at 7:00 AM - Full market benchmark and Delta sync (after BaseTotal)
+0 7 * * 1 /REAIupdate/bin/launch_market_data_weekly.sh
+# HelloAda workspace retention
+30 1 * * * /home/admin/bin/helloada-cleanup --apply >> /home/admin/.local/state/helloada-cleanup.log 2>&1
+# Remove disconnected orphaned SCRAPER preview workers.
+*/10 * * * * /home/admin/.local/bin/reap-orphan-previews.sh >> /home/admin/.local/share/reap-orphan-previews.log 2>&1
+# Reclaim swap only when MemAvailable can safely absorb swapped pages.
+*/30 * * * * /home/admin/.local/bin/reclaim-swap-safely.sh >> /home/admin/.local/share/reclaim-swap-safely.log 2>&1
+# Remove only stale generated preview artifacts directly under /tmp.
+15 2 * * * /home/admin/.local/bin/reap-generated-tmp.sh >> /home/admin/.local/share/reap-generated-tmp.log 2>&1
+# Bound archived systemd journal storage; active journals remain untouched.
+45 2 * * 0 /home/admin/.local/bin/reap-journal.sh >> /home/admin/.local/share/reap-journal.log 2>&1
+# Weekly garbage collection/compaction of npm cache only.
+15 3 * * 0 /home/admin/.local/bin/reap-npm-cache.sh >> /home/admin/.local/share/reap-npm-cache.log 2>&1
+# Remove disabled snap revisions only; active revisions are preserved.
+45 3 * * 0 /home/admin/.local/bin/reap-disabled-snaps.sh >> /home/admin/.local/share/reap-disabled-snaps.log 2>&1
+# Social OpenCode DB maintenance: daily 30-day prune; no vacuum during active use.
+30 5 * * * KEEP_DAYS=30 VACUUM_ENABLED=0 OPENCODE_DB=/SOCIAL/anticapitalist-bot/.runtime/opencode/data/opencode/opencode.db OPENCODE_DB_LOG=/home/admin/.local/share/social-opencode-db-maintenance.log OPENCODE_DB_LOCK=/home/admin/.local/state/social-opencode-db-maintenance.lock /home/admin/.local/bin/opencode-db-maintenance.sh >> /home/admin/.local/share/social-opencode-db-maintenance.log 2>&1
+# Unified daily storage sweep: old Docker images/build cache, package caches, transfer cache, snap cache, and stale OCR temp.
+10 1 * * * /home/admin/.local/bin/reclaim-storage-safely.sh >> /home/admin/.local/share/reclaim-storage-safely.log 2>&1
+# Weekly on Monday at 8:00 AM - Generate and publish institutional report
+0 8 * * 1 /REAIupdate/bin/launch_weekly_report.sh
