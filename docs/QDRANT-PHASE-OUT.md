@@ -28,7 +28,7 @@ script.
 | Blog live snapshot (`publish_blog_live_data.py`) | `development_events` + `seo_optimized_listings` | `wire_items` + `developments`/drafts | ✅ verified (`--dest /tmp` test) |
 | Pulse wire (`/api/news/feed`) | `development_events` | `wire_items` | ✅ 2026-10-06 cutover |
 | Property-page news (`/api/news/listing/{slug}`, `/api/news/{dev_name}`) | `development_events` | still Qdrant | ⏳ next (simple: `sql_source.news_for_listing`) |
-| Alpha Pick (`generate_daily_pickv2.py`) | `seo_optimized_listings`, `market_trends_history` | — | ⏳ needs redesign: unit inventory/availability has no MCP equivalent; pick must become development-level |
+| Alpha Pick (`generate_daily_pickv2.py`) | `seo_optimized_listings`, `market_trends_history` | rebuilt on `price_sqm` (dev-level) | ✅ 2026-10-06 — unit-inventory stats dropped; "Availability / N units remaining" replaced by "Surface"; benchmarks = city/region medians from `price_sqm`; strategies now delta-based |
 | Monday benchmark (`process_market_data.py`) | reads `seo_optimized_listings`; writes briefs/trends/market_stats | — | ⏳ next: dual-write SQL, then drop Qdrant writes/reads. No dry-run mode today |
 | `news_processor` (PM2) | writes `development_events` | — | ⏳ stop after property-page endpoints migrate |
 
@@ -39,8 +39,8 @@ script.
    SQL macro path.
 2. **Property-page endpoints** (`admin_app`) → `sql_source.news_for_listing` /
    `news_for_development`, gated like `WIRE_SOURCE`.
-3. **Alpha Pick**: decide between retirement or a dev-level value-pick rebuild
-   (drop "units remaining" — no source).
+3. ✅ Alpha Pick rebuilt on `price_sqm` (2026-10-06): dev-level value pick,
+   no unit inventory. Eligibility still re-checked live in Webflow.
 4. Stop `news_processor`; archive `lib/news_store.py` + the Qdrant client
    paths; export `development_events`/`seo_optimized_listings`/`market_trends_history`
    to versioned files; remove Qdrant credentials.

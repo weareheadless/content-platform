@@ -2,6 +2,7 @@
 import os
 import json
 import logging
+import statistics
 import time
 import requests
 import math
@@ -13,6 +14,11 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models
 import google.generativeai as genai
 import pprint
+
+try:
+    from lib import sql_source
+except ImportError:  # legacy Qdrant path remains usable
+    sql_source = None
 
 # --- Configuration ---
 load_dotenv()
@@ -79,6 +85,7 @@ STRATEGIES = {
         "criteria": {
             "min_price": 450000,
             "max_price": 2500000,
+            "min_delta": -10.0,
             "max_delta": -2.0,
             "primary_categories": ["Prime Collection", "Emerging Market"]
         },
@@ -202,6 +209,114 @@ def get_benchmark_price(benchmarks, city, region, unit_type):
         return benchmarks[city]["_global"][unit_type]
 
     return None
+
+# --- 📊 SQL data path (price_sqm; Qdrant replaced 2026-10-06) ---
+
+PPS_COLUMNS = {
+    "studio": "Studio",
+    "price_1_bed": "1 Bed",
+    "price_2_bed": "2 Bed",
+    "price_3_bed": "3 Bed",
+    "price_4_bed": "4+ Bed",
+    "penthouse": "Penthouse",
+    "villa": "Villa",
+}
+
+
+def build_sql_benchmarks(mxn_rate):
+    """City/region median price/m² per typology, computed from price_sqm.
+
+    Same shape load_market_trends produced from Qdrant: values are USD/m².
+    """
+    logger.info("📊 Building Market Benchmarks from MCP SQLite (price_sqm)...")
+    city_values: dict[str, dict[str, list]] = {}
+    region_values: dict[str, dict[str, dict[str, list]]] = {}
+    for entry in sql_source.development_index().values():
+        city = str(entry.get("city") or "").strip().title()
+        region = str(entry.get("region") or "").strip().title()
+        if not city:
+            continue
+        price = entry.get("price") or {}
+        currency = price.get("currency") or "USD"
+        for column, unit_type in PPS_COLUMNS.items():
+            value = safe_float(price.get(column))
+            if value <= 0:
+                continue
+            pps_usd = normalize_price(value, currency, mxn_rate)
+            city_values.setdefault(city, {}).setdefault(unit_type, []).append(pps_usd)
+            if region:
+                region_values.setdefault(city, {}).setdefault(region, {}).setdefault(unit_type, []).append(pps_usd)
+
+    benchmarks = {}
+    for city, types in city_values.items():
+        benchmarks[city] = {
+            "_global": {unit: statistics.median(vals) for unit, vals in types.items()},
+            "regions": {
+                region: {unit: statistics.median(vals) for unit, vals in rtypes.items()}
+                for region, rtypes in region_values.get(city, {}).items()
+            },
+        }
+    logger.info("📊 Benchmarks built for %d cities", len(benchmarks))
+    return benchmarks
+
+
+def scan_sql_developments(mxn_rate, history, strategy, benchmarks):
+    """Development-level candidates from price_sqm (unit inventory dropped)."""
+    candidates = []
+    index = sql_source.development_index()
+    for entry in index.values():
+        if str(entry.get("lifecycle_state") or "active") != "active":
+            continue
+        webflow_id = entry.get("webflow_item_id")
+        if not webflow_id:
+            continue
+        dev_name = str(entry.get("name") or entry.get("slug") or "Development").split("|")[0].strip()
+        if is_development_blocked(history, dev_name):
+            continue
+        city = str(entry.get("city") or "Riviera Maya").title()
+        region = str(entry.get("region") or "").title()
+        price = entry.get("price") or {}
+        currency = price.get("currency") or "USD"
+        size_min = safe_float(price.get("size_m2_min"))
+        size_max = safe_float(price.get("size_m2_max"))
+        sizes = [s for s in (size_min, size_max) if s > 0]
+        size_m2 = sum(sizes) / len(sizes) if sizes else 0.0
+        picked = None
+        for column, unit_type in PPS_COLUMNS.items():
+            value = safe_float(price.get(column))
+            if value <= 0:
+                continue
+            price_m2 = normalize_price(value, currency, mxn_rate)
+            market_m2 = get_benchmark_price(benchmarks, city, region, unit_type)
+            if not market_m2:
+                continue
+            delta_pct = ((price_m2 - market_m2) / market_m2) * 100.0
+            if "min_delta" in strategy["criteria"] and delta_pct < strategy["criteria"]["min_delta"]:
+                continue
+            if "max_delta" in strategy["criteria"] and delta_pct > strategy["criteria"]["max_delta"]:
+                continue
+            candidate = {
+                "unit_price_usd": price_m2 * size_m2 if size_m2 else 0.0,
+                "size_m2": size_m2,
+                "size_range": (size_min, size_max),
+                "price_m2": price_m2,
+                "market_m2": market_m2,
+                "delta_pct": delta_pct,
+                "u_type": unit_type,
+                "unit_label": unit_type,
+                "city": city,
+                "region": region,
+                "dev_name": dev_name,
+                "prop_summary": "",
+                "images": [entry.get("image_url")] if entry.get("image_url") else [],
+                "webflow_id": webflow_id,
+                "property_url": entry.get("property_url") or "#",
+            }
+            if picked is None or candidate["delta_pct"] < picked["delta_pct"]:
+                picked = candidate
+        if picked:
+            candidates.append(picked)
+    return candidates
 
 # --- 🛠️ Webflow Core Helpers (Updated for Localization) ---
 
@@ -597,12 +712,12 @@ def determine_unit_type(u_obj):
 
 def calculate_analyst_score(candidate, strategy):
     equity_per_m2 = candidate['market_m2'] - candidate['price_m2']
-    total_equity = equity_per_m2 * candidate['size_m2']
+    total_equity = equity_per_m2 * (candidate['size_m2'] or 1.0)
 
     if strategy['sort_metric'] == 'equity_gap_desc':
         return total_equity
     elif strategy['sort_metric'] == 'prestige_score':
-        return math.log(candidate['unit_price_usd']) * 10 + (total_equity / 2000)
+        return math.log(max(candidate['unit_price_usd'], 1)) * 10 + (total_equity / 2000)
     return total_equity
 
 def scan_listing_units(record, mxn_rate, history, strategy, benchmarks):
@@ -693,9 +808,10 @@ def scan_listing_units(record, mxn_rate, history, strategy, benchmarks):
 def generate_analyst_content_multilingual(winner):
     from lib.llm_utils import call_llm_with_retry
 
-    price_str = f"${int(winner['unit_price_usd']):,}"
+    price_str = f"${int(winner['unit_price_usd']):,}" if winner.get('unit_price_usd') else "—"
     pm2_str = f"${int(winner['price_m2']):,}"
     avg_pm2_str = f"${int(winner['market_m2']):,}"
+    size_text = f"{winner['size_m2']:.0f} m²" if winner.get('size_m2') else "surface on request"
 
     prompt = f"""
     ROLE: You are a Quantitative Real Estate Analyst for the Riviera Maya.
@@ -703,7 +819,8 @@ def generate_analyst_content_multilingual(winner):
     
     --- DATA FEED ---
     Asset: {winner['dev_name']}
-    Unit: {winner['u_type']} ({winner['size_m2']:.0f} m²) in {winner['city']}
+    Typology: {winner['u_type']} in {winner['city']}
+    Surface: {size_text}
     
     METRICS (The Alpha):
     - Price/m²: {pm2_str} USD/m²
@@ -717,11 +834,11 @@ def generate_analyst_content_multilingual(winner):
     1. **Format**: Single JSON object with keys "en" and "es".
     2. **English**:
        - Title: Punchy. E.g. "{winner['dev_name']}: Value Play".
-       - Body: 45 words max. Must extract features from context. Structure: "Trading at {pm2_str}/m² (vs avg {avg_pm2_str}). This unit features [FEATURES]. Only {winner['scarcity_count']} units left."
+       - Body: 45 words max. Structure: "Trading at {pm2_str}/m² (vs avg {avg_pm2_str}). [SURFACE/FEATURES]." Do NOT claim unit counts or availability.
        - CTA: "View Full Analysis"
     3. **Spanish**:
        - Title: Translated and punchy.
-       - Body: 45 words max. Professional Real Estate tone. Structure: "Cotizando a {pm2_str}/m² (vs prom {avg_pm2_str}). Esta unidad cuenta con [CARACTERÍSTICAS]. Solo quedan {winner['scarcity_count']} unidades."
+       - Body: 45 words max. Professional Real Estate tone. Structure: "Cotizando a {pm2_str}/m² (vs prom {avg_pm2_str}). [SUPERFICIE/CARACTERÍSTICAS]." No claims about units remaining.
        - CTA: "Ver Análisis Completo"
     
     OUTPUT JSON:
@@ -733,13 +850,13 @@ def generate_analyst_content_multilingual(winner):
 
     default_en = {
         "title": f"Alpha Pick: {winner['dev_name']}",
-        "body": f"Strong technical setup: Trading at {pm2_str}/m² versus the local {winner['region']} average of {avg_pm2_str}/m². This {winner['size_m2']:.0f}m² unit offers immediate equity upside. {winner['scarcity_count']} units available.",
+        "body": f"Trading at {pm2_str}/m² versus the local average of {avg_pm2_str}/m². {winner['u_type']} typology, {size_text}.",
         "cta": "View Full Analysis"
     }
 
     default_es = {
         "title": f"Selección Alpha: {winner['dev_name']}",
-        "body": f"Configuración técnica sólida: Cotizando a {pm2_str}/m² contra el promedio local de {winner['region']} de {avg_pm2_str}/m². Esta unidad de {winner['size_m2']:.0f}m² ofrece plusvalía inmediata. {winner['scarcity_count']} unidades disponibles.",
+        "body": f"Cotizando a {pm2_str}/m² contra el promedio local de {avg_pm2_str}/m². Tipología {winner['u_type']}, {size_text}.",
         "cta": "Ver Análisis Completo"
     }
 
@@ -764,28 +881,26 @@ def generate_html_widget(winner, ai_content, lang="en"):
             "badge": "Analyst's Alpha Pick",
             "entry": "Entry Price",
             "market": "Neighborhood Avg",
-            "total": "Total Price",
-            "avail": "Availability",
+            "total": "Est. Total",
+            "surface": "Surface",
             "sqm": "USD / m²",
-            "units": "Units",
-            "rem": "Remaining"
+            "m2": "m²"
         },
         "es": {
             "badge": "Selección del Analista",
             "entry": "Precio Entrada",
             "market": "Promedio Zona",
-            "total": "Precio Total",
-            "avail": "Disponibilidad",
+            "total": "Total Est.",
+            "surface": "Superficie",
             "sqm": "USD / m²",
-            "units": "Unidades",
-            "rem": "Restantes"
+            "m2": "m²"
         }
     }
 
     L = labels.get(lang, labels['en'])
     T = ai_content.get(lang, ai_content['en'])
 
-    raw_images = winner['record'].payload.get('images', [])
+    raw_images = winner.get('images', [])
     image_urls = []
     for img_obj in raw_images:
         if isinstance(img_obj, dict):
@@ -800,9 +915,10 @@ def generate_html_widget(winner, ai_content, lang="en"):
 
     slides_html = "".join([f'<div class="swiper-slide"><img src="{url}" loading="lazy"></div>' for url in image_urls])
 
-    price_fmt = f"${int(winner['unit_price_usd']):,} USD"
+    price_fmt = f"${int(winner['unit_price_usd']):,} USD" if winner.get('unit_price_usd') else "—"
     pm2_fmt = f"${int(winner['price_m2']):,}"
     avg_pm2_fmt = f"${int(winner['market_m2']):,}"
+    size_fmt = f"{winner['size_m2']:.0f}" if winner.get('size_m2') else "—"
 
     is_deal = winner['delta_pct'] < 0
     comp_color = "#ff6314" if is_deal else "#FFAB00"
@@ -936,9 +1052,8 @@ def generate_html_widget(winner, ai_content, lang="en"):
                         <div class="value">{price_fmt}</div>
                     </div>
                     <div class="data-point">
-                        <label>{L['avail']}</label>
-                        <div class="value">{winner['scarcity_count']} {L['units']}</div>
-                        <div class="sub-value" style="color: #ff6314;">{L['rem']}</div>
+                        <label>{L['surface']}</label>
+                        <div class="value">{size_fmt} <span style="font-size:0.8rem;">{L['m2']}</span></div>
                     </div>
                 </div>
                 
@@ -1018,13 +1133,21 @@ def run_daily_pick():
         time.sleep(5)
 
     configure_gemini()
-    client = get_qdrant_client()
-    ensure_listing_indices(client)
+    use_sql = sql_source is not None and sql_source.source() == "sql"
+    client = None
+    if use_sql:
+        client = None
+    else:
+        client = get_qdrant_client()
+        ensure_listing_indices(client)
 
     # Load Data
     mxn_rate = load_exchange_rates()
     history = load_history()
-    benchmarks = load_market_trends(client)
+    if use_sql:
+        benchmarks = build_sql_benchmarks(mxn_rate)
+    else:
+        benchmarks = load_market_trends(client)
     
     # Identify Locales
     locales_map, site_id = get_site_locales()
@@ -1047,29 +1170,32 @@ def run_daily_pick():
         active_strategy = STRATEGIES[strat_key]
         logger.info(f"🎰 Trying Strategy: {strat_key}")
 
-        scroll_filter = models.Filter(
-            should=[
-                models.FieldCondition(key="market_stats.primary_category", match=models.MatchValue(value=cat))
-                for cat in active_strategy['criteria']['primary_categories']
-            ]
-        )
-
         candidates = []
-        offset = None
+        if use_sql:
+            candidates = scan_sql_developments(
+                mxn_rate, history, active_strategy, benchmarks)
+        else:
+            scroll_filter = models.Filter(
+                should=[
+                    models.FieldCondition(key="market_stats.primary_category", match=models.MatchValue(value=cat))
+                    for cat in active_strategy['criteria']['primary_categories']
+                ]
+            )
+            offset = None
 
-        while True:
-            try:
-                res, offset = client.scroll(COL_LISTINGS, scroll_filter=scroll_filter, limit=100, offset=offset, with_payload=PICK_PAYLOAD_FIELDS)
-            except Exception as e:
-                logger.error(f"Qdrant Error: {e}")
-                break
+            while True:
+                try:
+                    res, offset = client.scroll(COL_LISTINGS, scroll_filter=scroll_filter, limit=100, offset=offset, with_payload=PICK_PAYLOAD_FIELDS)
+                except Exception as e:
+                    logger.error(f"Qdrant Error: {e}")
+                    break
 
-            for record in res:
-                unit_deal = scan_listing_units(record, mxn_rate, history, active_strategy, benchmarks)
-                if unit_deal:
-                    candidates.append(unit_deal)
+                for record in res:
+                    unit_deal = scan_listing_units(record, mxn_rate, history, active_strategy, benchmarks)
+                    if unit_deal:
+                        candidates.append(unit_deal)
 
-            if offset is None: break
+                if offset is None: break
 
         if not candidates:
             logger.warning(f"⚠️ No candidates found for {strat_key}. Trying next strategy...")

@@ -151,6 +151,14 @@ def development_index() -> dict[str, dict]:
         prices = _latest_price_rows(conn)
         slugs = _draft_slugs(conn)
         images = _wire_images(conn)
+        links = {
+            row["dev_slug"]: row["item_id"]
+            for row in conn.execute(
+                """SELECT dev_slug, item_id FROM webflow_development_links
+                   WHERE collection_kind='property_listings'
+                     AND link_state IN ('verified', 'sync_error')"""
+            )
+        }
         developments = conn.execute(
             """SELECT slug, name, location, zone, property_type, lifecycle_state,
                       data_state FROM developments"""
@@ -167,6 +175,7 @@ def development_index() -> dict[str, dict]:
             "property_type": dev["property_type"] or "",
             "lifecycle_state": dev["lifecycle_state"],
             "data_state": dev["data_state"],
+            "webflow_item_id": links.get(dev["slug"]) or "",
             "property_url": f"{PROPERTY_BASE_URL}/{slug}" if slug else "",
             "image_url": images.get(dev["slug"]) or "",
             "image_alt": name,
