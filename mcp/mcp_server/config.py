@@ -316,6 +316,10 @@ WIRE_DOC_DIR = Path(os.getenv("MCP_WIRE_DOC_DIR", "/mnt/storage/reai_documents/w
 WIRE_DOC_BASE_URL = os.getenv(
     "MCP_WIRE_DOC_BASE_URL", "https://static.casamigo.net/documents/wire"
 ).rstrip("/")
+# Public Property Listing URL base; the Webflow item slug is appended.
+WIRE_PROPERTY_BASE_URL = os.getenv(
+    "MCP_WIRE_PROPERTY_BASE_URL", "https://www.casamigo.net/property"
+).rstrip("/")
 
 
 def ensure_dirs() -> None:

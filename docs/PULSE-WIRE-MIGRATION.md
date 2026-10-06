@@ -49,8 +49,12 @@ cards had an empty `pdf_url`; the frontend's URL resolver resolves `""` against
 1. `wire.py` now copies the summarised source PDF to
    `/mnt/storage/reai_documents/wire/` and sets `pdf_url`
    (`WIRE_DOC_DIR` / `WIRE_DOC_BASE_URL`). Applies to every future card.
-2. `scripts/generate_wire.py --repair-docs` attached PDFs to already-generated
-   items (3 items repaired; public URLs verified 200).
+2. `scripts/generate_wire.py --repair-docs` attached PDFs **and listing URLs**
+   to already-generated items (3 items; public URLs verified 200). The
+   generator resolves `property_url` from the verified Webflow
+   `property_listings` link: it reads the item slug once per run and prefixes
+   `WIRE_PROPERTY_BASE_URL` (`https://www.casamigo.net/property`). Unlinked
+   developments keep `property_url` empty and the frontend omits the link.
 3. `pulse_dashboard.js` `safeUrl()` now returns `""` for empty values
    (defense for image-only cards). Repo source fixed; the live v20 bundle was
    patched in place too — note `/assets/` is served `immutable`, so browsers

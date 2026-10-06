@@ -24,6 +24,8 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
+
 from . import config, db, extractor
 
 log = logging.getLogger(__name__)
@@ -189,6 +191,7 @@ def _image_item(dev: dict, group: dict, image: dict,
         "twitter_summary": f"New {category.lower()} photos published for {name}.",
         "main_image": image.get("url"),
         "image_alt": image.get("alt"),
+        "property_url": _property_url(group["dev_slug"]),
         "slug": _wire_slug(group["dev_slug"], category,
                            datetime.now(timezone.utc)),
         "published_at": datetime.now(timezone.utc).isoformat(),
@@ -241,6 +244,47 @@ def _copy_pdf(dev_slug: str, docs: list[dict]) -> dict | None:
             log.exception("wire: could not copy pdf %s", local)
             return None
     return None
+
+
+# ── listing URL from the Webflow link ──────────────────────────────────────
+
+_WEBFLOW_SLUG_CACHE: dict[str, str] = {}
+
+
+def _fetch_webflow_slug(item_id: str) -> str:
+    """Read the public slug of a linked Property Listing (one API call)."""
+    if not config.WEBFLOW_API_KEY or not config.WEBFLOW_PROPERTY_COLLECTION_ID:
+        return ""
+    try:
+        response = requests.get(
+            f"https://api.webflow.com/v2/collections/"
+            f"{config.WEBFLOW_PROPERTY_COLLECTION_ID}/items/{item_id}",
+            headers={"Authorization": f"Bearer {config.WEBFLOW_API_KEY}",
+                     "accept-version": "1.0.0"},
+            timeout=30,
+        )
+        if response.status_code != 200:
+            log.warning("wire: webflow item %s lookup failed (%s)",
+                        item_id, response.status_code)
+            return ""
+        return str(((response.json().get("fieldData") or {}).get("slug")) or "").strip()
+    except Exception:
+        log.exception("wire: webflow slug lookup failed for %s", item_id)
+        return ""
+
+
+def _property_url(dev_slug: str) -> str | None:
+    """Public listing URL for a linked development, or None when unlinked."""
+    link = db.get_webflow_link(dev_slug, "property_listings")
+    if not link or not link.get("item_id"):
+        return None
+    item_id = str(link["item_id"])
+    if item_id not in _WEBFLOW_SLUG_CACHE:
+        _WEBFLOW_SLUG_CACHE[item_id] = _fetch_webflow_slug(item_id)
+    slug = _WEBFLOW_SLUG_CACHE[item_id]
+    if not slug:
+        return None
+    return f"{config.WIRE_PROPERTY_BASE_URL}/{slug}"
 
 
 def _first_image(dev_slug: str, group: dict) -> dict | None:
@@ -407,6 +451,7 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
         llm_calls += 1
         image = _first_image(group["dev_slug"], group)
         pdf = _copy_pdf(group["dev_slug"], docs)
+        property_url = _property_url(group["dev_slug"])
         moment = datetime.now(timezone.utc)
         for item in items:
             ok = db.insert_wire_item({
@@ -421,6 +466,7 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
                 "main_image": (image or {}).get("url"),
                 "image_alt": (image or {}).get("alt"),
                 "pdf_url": (pdf or {}).get("url"),
+                "property_url": property_url,
                 "slug": _wire_slug(group["dev_slug"], item["category"], moment),
                 "published_at": moment.isoformat(),
             })
@@ -443,35 +489,50 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
 # ── repair: attach source PDFs to generated items ──────────────────────────
 
 def repair_generated_pdfs(*, dry_run: bool = False) -> dict:
-    """Attach the newest source PDF to generated items that lack one.
+    """Attach missing source PDFs and/or listing URLs to generated items.
 
     Used after the 2026-10-06 fix for cards whose empty ``pdf_url`` made the
     frontend resolve "" to the current page (showing the site instead of the
-    document). No LLM calls.
+    document), and to populate ``property_url`` on already-generated cards.
+    No LLM calls.
     """
-    rows = db.wire_items_missing_pdf()
+    candidates: dict[int, dict] = {}
+    for row in db.wire_items_missing_pdf():
+        candidates[row["id"]] = row
+    for row in db.wire_items_missing_property_url():
+        candidates[row["id"]] = row
     repaired = []
-    for row in rows:
-        documents = db.get_documents(row.get("dev_slug") or "")
-        docs = [
-            {
-                "local_path": document.get("local_path"),
-                "name": document.get("drive_name"),
-                "doc_type": document.get("doc_type") or "other",
-            }
-            for document in documents
-            if str(document.get("local_path") or "").lower().endswith(".pdf")
-        ]
-        docs.sort(key=lambda d: 0 if d["doc_type"] in ("price_list", "availability_map") else 1)
-        pdf = _copy_pdf(row.get("dev_slug") or "", docs)
-        if not pdf:
+    for row in candidates.values():
+        updates: dict[str, str] = {}
+        if not (row.get("pdf_url") or ""):
+            documents = db.get_documents(row.get("dev_slug") or "")
+            docs = [
+                {
+                    "local_path": document.get("local_path"),
+                    "name": document.get("drive_name"),
+                    "doc_type": document.get("doc_type") or "other",
+                }
+                for document in documents
+                if str(document.get("local_path") or "").lower().endswith(".pdf")
+            ]
+            docs.sort(key=lambda d: 0 if d["doc_type"] in ("price_list", "availability_map") else 1)
+            pdf = _copy_pdf(row.get("dev_slug") or "", docs)
+            if pdf:
+                updates["pdf_url"] = pdf["url"]
+        if not (row.get("property_url") or ""):
+            url = _property_url(row.get("dev_slug") or "")
+            if url:
+                updates["property_url"] = url
+        if not updates:
             continue
         if not dry_run:
-            db.update_wire_item_pdf(row["id"], pdf["url"])
-        repaired.append({"id": row["id"], "dev_slug": row.get("dev_slug"),
-                         "pdf_url": pdf["url"]})
+            if updates.get("pdf_url"):
+                db.update_wire_item_pdf(row["id"], updates["pdf_url"])
+            if updates.get("property_url"):
+                db.update_wire_item_property_url(row["id"], updates["property_url"])
+        repaired.append({"id": row["id"], "dev_slug": row.get("dev_slug"), **updates})
     return {"status": "dry_run" if dry_run else "ok",
-            "candidates": len(rows), "repaired": len(repaired),
+            "candidates": len(candidates), "repaired": len(repaired),
             "items": repaired}
 
 
