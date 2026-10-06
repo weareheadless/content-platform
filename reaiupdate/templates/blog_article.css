@@ -1768,11 +1768,11 @@ body:has(.section-8) .section-8 > .div-block-96 a {
   text-decoration-color: rgba(255, 99, 20, 0.74) !important;
 }
 
-/* Properties / Collections should open on the filters and inventory, not a
-   duplicated Pulse billboard. Hide only the presentation header; CMS results,
-   filters, and every collection record remain untouched. */
+/* The properties hero now carries the live investor toolbar (CMS item
+   "Properties Market Intelligence", hydrated by live-context.js). The earlier
+   hide rule also buried that toolbar; keep the header visible. */
 body:has(.section-properties-hero) .section-properties-hero {
-  display: none !important;
+  display: block !important;
 }
 
 body:has(.section-properties-hero) #results-anchor {
