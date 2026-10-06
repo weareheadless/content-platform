@@ -1,53 +1,53 @@
 # Pulse wire migration — MCP replaces Qdrant/news_processor
 
-Status: **not started** (design only). Phase 3 of `OPERATIONS.md` §7.
+Status: **Pulse page cut over 2026-10-06.** The other `development_events`
+consumers (ticker, dashboard, weekly report, property news) still use Qdrant;
+`news_processor` is not retired yet.
 
-## Current flow (live)
+## What was built
 
-```
-Google Drive ── news_processor (30-min LLM pass) ──► Qdrant development_events
-                                                          │
-admin_app /api/news/feed ─────────────────────────────────┘
-        │
-        ├──► Pulse page "development wire" (pulse_dashboard.js, 15s poll)
-        ├──► homepage market ticker
-        ├──► daily dashboard
-        ├──► weekly report
-        └──► property-page news
-```
+- `wire_items` table + watermark (`wire_state:event_cursor`) in the catalog.
+- `mcp_server/wire.py`:
+  - `backfill_from_qdrant()` — one-time copy of history (953 items, zero LLM).
+  - `generate_pending()` — one batched LLM call per development with new
+    newsworthy change events; image-only construction/showroom changes get a
+    deterministic card with **no** LLM call; failures hold the cursor.
+  - `fetch_feed()` — same JSON shape as `/api/news/feed`.
+- `scripts/generate_wire.py` — CLI (`--dry-run`, `--limit`, `--dev`,
+  `--backfill-qdrant`, `--init-cursor`, `--set-cursor`, `--print-feed`).
+- `admin_app`: `/api/wire(.json)` standby endpoint; `WIRE_SOURCE` flag selects
+  the source for `/api/news/feed` (`qdrant` default, `mcp` after cutover).
+- Cron: `*/15 * * * *` generator run, `--limit 4`, gated by `MCP_WIRE_ENABLED`.
 
-The MCP catalog already produces structured **change events**
-(`change_events` table: `price_list_added`, `price_list_changed`,
-`images_added`, `file_added`, `scanner_target_failed`, …) with `dev_slug`,
-details, and timestamps. What it does not produce is the short marketing
-headline/summary the wire currently shows.
+## Cutover record (2026-10-06)
 
-## Options
-
-| # | Approach | Effort | Notes |
-|---|---|---|---|
-| A | MCP scanner already emits change events; add a small **wire generator** (LLM summary per meaningful event) writing into a new SQLite `wire_items` table; expose `/api/wire` from `mcp_landing` or `admin_app`; flip `data-news-source` on the Pulse page | medium | single scanner, single store; keeps headline quality |
-| B | Keep `news_processor` but change its sink from Qdrant to the MCP SQLite catalog | small | still two Drive scanners; doesn't fix duplication |
-| C | Drop the wire | small | loses live-page content; not recommended |
-
-Recommendation: **A**, staged behind a feature flag so the page can fall back
-to `/api/news/feed` until the MCP wire proves parity.
-
-## Cutover steps
-
-1. Add `wire_items` storage + generator that consumes MCP `change_events`
-   (batch summary, same voice as today's cards).
-2. Expose read-only endpoint; test against the same filters the Pulse page
-   uses (category counts, days window).
-3. Point `pulse_dashboard.js` `data-news-source` at the new endpoint on a
-   Webflow **staging** page; compare cards side by side.
-4. Flip production embed; keep `/api/news/feed` running (it is harmless).
-5. Only then stop `news_processor` and migrate the remaining consumers
-   (ticker, dashboards, reports, property news) one at a time.
-6. Decommission Qdrant once the last consumer is off it.
+1. Backfilled 953 Qdrant items into `wire_items` (no LLM calls).
+2. Enabled generator; verified one live generation (`bakaba`) — Spanish
+   summary with real prices pulled from the catalog text, image copied to
+   `/property-images/wire/`.
+3. Ran parity check on `/api/news/feed` vs `/api/wire` for 90 days/100 items:
+   1:1 match (only delta: the new generated card).
+4. Added the `/api/wire` nginx location (archived conf in `ops/archive/`).
+5. Set `WIRE_SOURCE=mcp` in `/REAIupdate/.env`, restarted `admin_app`.
+6. Verified the live page: MCP cards render, counts match.
 
 ## Rollback
 
-Steps 1–3 add code but change nothing live. The page change (step 4) is a
-one-line attribute revert. `news_processor` is stopped only at step 5, and its
-PM2 definition + Qdrant data remain intact.
+- Set `WIRE_SOURCE=qdrant` in `/REAIupdate/.env` and restart `admin_app`.
+- Remove/comment the generator cron line (pre/post backups in `ops/archive/`).
+- Nginx: restore `ops/archive/nginx-static-casamigo-pre-wire-2026-10-06.conf`
+  (secret value redacted in the copy; the live original is untouched) and
+  reload.
+- `wire_items` and code are additive; nothing else to undo.
+
+## Remaining consumers of `development_events` (Phase 3)
+
+| Consumer | Read path |
+|---|---|
+| homepage market ticker | `lib/news_store.fetch_recent_news()` |
+| daily dashboard | `lib/news_store.fetch_promo_pulses()` |
+| weekly report | `lib/news_store.fetch_weekly_pulses()` |
+| property pages | `/api/news/{dev_name}` → `fetch_news_by_development()` |
+
+Migrate each to MCP wire data, verify, then stop `news_processor`.
+

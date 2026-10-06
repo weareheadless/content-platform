@@ -54,6 +54,7 @@ MCP_ROOT = "/MCP"
 if MCP_ROOT not in sys.path:
     sys.path.insert(0, MCP_ROOT)
 from mcp_server import pulse as mcp_pulse
+from mcp_server import wire as mcp_wire
 from webflow.home_market_desk import HOME_CITIES, build_home_market_desk
 
 load_dotenv()
@@ -108,6 +109,11 @@ PULSE_CACHE_TTL = int(os.getenv("PULSE_CACHE_TTL", "900"))
 PULSE_DB = "/MCP/data/mcp_catalog.db"
 _pulse_cache: dict = {}
 _pulse_cache_lock = threading.Lock()
+
+# Pulse wire source. "qdrant" (default) keeps the legacy news_processor feed;
+# "mcp" serves mcp_server.wire from the catalog (wire_items). Flip only after
+# comparing /api/wire against /api/news/feed. Rollback = set back + restart.
+WIRE_SOURCE = os.getenv("WIRE_SOURCE", "qdrant").strip().lower()
 
 # Homepage city briefs are weekly package snapshots. Keep this projection
 # short-lived in memory so a successful weekly refresh appears without a
@@ -809,51 +815,71 @@ async def get_news_feed(days: int = 30, limit: int = 50, category: str = None):
             data = None
 
     if data is None:
-        from lib.news_store import build_feed_html, fetch_recent_news
+        if WIRE_SOURCE == "mcp":
+            data = mcp_wire.fetch_feed(days=days, limit=limit, category=category)
+        else:
+            from lib.news_store import build_feed_html, fetch_recent_news
 
-        # Pull one extra item so callers can tell whether the public page is
-        # looking at the complete window or a capped slice. The endpoint
-        # remains bounded for predictable cold-cache latency.
-        raw_items = fetch_recent_news(qc, limit=min(limit + 1, 101), days=days)
-        has_more = len(raw_items) > limit
-        items = raw_items[:limit]
-        if category:
-            items = [i for i in items if (i.get('category') or '').lower() == category.lower()]
+            # Pull one extra item so callers can tell whether the public page is
+            # looking at the complete window or a capped slice. The endpoint
+            # remains bounded for predictable cold-cache latency.
+            raw_items = fetch_recent_news(qc, limit=min(limit + 1, 101), days=days)
+            has_more = len(raw_items) > limit
+            items = raw_items[:limit]
+            if category:
+                items = [i for i in items if (i.get('category') or '').lower() == category.lower()]
 
-        category_counts = {}
-        for item in items:
-            category_key = (item.get("category") or "Update").strip() or "Update"
-            category_counts[category_key] = category_counts.get(category_key, 0) + 1
+            category_counts = {}
+            for item in items:
+                category_key = (item.get("category") or "Update").strip() or "Update"
+                category_counts[category_key] = category_counts.get(category_key, 0) + 1
 
-        data = {
-            "count": len(items),
-            "development_count": len({i.get("development_name") for i in items if i.get("development_name")}),
-            "days": days,
-            "limit": limit,
-            "has_more": has_more,
-            "category_counts": category_counts,
-            "items": [
-                {
-                    "short_title": i.get("short_title", ""),
-                    "development_name": i.get("development_name", ""),
-                    "city": i.get("city", ""),
-                    "category": i.get("category", ""),
-                    "twitter_summary": i.get("twitter_summary", ""),
-                    "html_body": build_feed_html(i),
-                    "main_image": i.get("main_image", ""),
-                    "image_alt": i.get("image_alt", ""),
-                    "gallery": i.get("gallery", []),
-                    "pdf_url": i.get("pdf_url", ""),
-                    "property_url": i.get("property_url", ""),
-                    "slug": i.get("slug", ""),
-                    "timestamp": i.get("timestamp", ""),
-                }
-                for i in items
-            ],
-        }
+            data = {
+                "count": len(items),
+                "development_count": len({i.get("development_name") for i in items if i.get("development_name")}),
+                "days": days,
+                "limit": limit,
+                "has_more": has_more,
+                "category_counts": category_counts,
+                "items": [
+                    {
+                        "short_title": i.get("short_title", ""),
+                        "development_name": i.get("development_name", ""),
+                        "city": i.get("city", ""),
+                        "category": i.get("category", ""),
+                        "twitter_summary": i.get("twitter_summary", ""),
+                        "html_body": build_feed_html(i),
+                        "main_image": i.get("main_image", ""),
+                        "image_alt": i.get("image_alt", ""),
+                        "gallery": i.get("gallery", []),
+                        "pdf_url": i.get("pdf_url", ""),
+                        "property_url": i.get("property_url", ""),
+                        "slug": i.get("slug", ""),
+                        "timestamp": i.get("timestamp", ""),
+                    }
+                    for i in items
+                ],
+            }
         with _feed_cache_lock:
             _feed_cache[cache_key] = (now, data)
 
+    return JSONResponse(
+        content=data,
+        headers={"Cache-Control": f"public, max-age={FEED_CACHE_TTL}"},
+    )
+
+
+@app.get("/api/wire")
+@app.get("/api/wire.json")
+async def get_wire_feed(days: int = 30, limit: int = 50, category: str = None):
+    """MCP-native Pulse wire (catalog wire_items).
+
+    Same response shape as /api/news/feed so the two can be compared
+    side-by-side before WIRE_SOURCE=mcp is flipped.
+    """
+    days = max(1, min(days, 365))
+    limit = max(1, min(limit, 100))
+    data = mcp_wire.fetch_feed(days=days, limit=limit, category=category)
     return JSONResponse(
         content=data,
         headers={"Cache-Control": f"public, max-age={FEED_CACHE_TTL}"},

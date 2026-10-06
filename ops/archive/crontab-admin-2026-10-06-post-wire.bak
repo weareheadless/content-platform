@@ -1,0 +1,4 @@
+
+# Pulse wire generator (MCP): turns new MCP change events into wire cards.
+# Idempotent watermark; only calls the LLM when new newsworthy events exist.
+*/15 * * * * cd /MCP && PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/generate_wire.py --limit 4 >> /mnt/storage/mcp_logs/wire_generator.log 2>&1

@@ -90,6 +90,19 @@ Key code:
 - `mcp_server/webflow_service.py` — Webflow MCPs + Property Listings.
   `DOCUMENTATION_FIELD_BY_TYPE = {"price_list": "price-list-url", ...}`
 - `mcp_server/pulse.py` — read-only Pulse metrics builder (SQLite)
+- `mcp_server/wire.py` + `scripts/generate_wire.py` — Pulse wire generator
+  (see §4)
+
+**Pulse wire generator (added 2026-10-06).** `scripts/generate_wire.py` runs
+from cron every 15 minutes (`*/15`). It is watermark-based (`wire_state:
+event_cursor`): it groups new `change_events` per development and makes **one
+LLM call per development that has a newsworthy change** — zero calls on runs
+with nothing new. Image-only changes (construction/showroom photos) produce a
+deterministic card with no LLM call. Storage: `wire_items` table; wire images
+are copied to `/mnt/storage/reai_images_webp/wire/` and served under
+`/property-images/wire/`. History was backfilled from Qdrant
+(`--backfill-qdrant`, 953 items, no LLM). Gate: `MCP_WIRE_ENABLED` in
+`/MCP/.env`.
 
 ---
 
@@ -125,13 +138,15 @@ The published page is the new terminal UI. It reads **two** sources:
 | Element | Endpoint | Backed by |
 |---|---|---|
 | metrics (median asking price, coverage, counts) | `/api/pulse.json` → `admin_app` | `/MCP/data/mcp_catalog.db` via `mcp_server/pulse.py` (cached 900s) |
-| "development wire" headlines (Price/Promo/Inventory cards) | `/api/news/feed` → `admin_app` | Qdrant `development_events` ← `news_processor` |
+| "development wire" headlines | `/api/news/feed` → `admin_app` | **MCP `wire_items` since 2026-10-06** (`WIRE_SOURCE=mcp` in `/REAIupdate/.env`; rollback: set `qdrant` + restart `admin_app`) |
+| standby verification endpoint | `/api/wire` / `/api/wire.json` | same `wire_items`; same shape as the feed for side-by-side checks |
 | assets (JS/CSS) | release bundle served from `static.casamigo.net` | see §5 — deployment path is manual/unverified |
 
-`pulse_dashboard.js` polls the feed every 15s. Because the wire still comes
-from Qdrant, **`news_processor` cannot be retired until the wire is migrated**
-(see §7, Phase 3). Several other consumers also read `development_events`:
-homepage ticker, daily dashboard, weekly report, property-page news.
+`pulse_dashboard.js` polls the feed every 15s. The cutover was verified
+1:1 (first 100 items over 90 days matched the Qdrant feed exactly apart from
+the one newly generated card). `news_processor` keeps running for its other
+consumers — homepage ticker, daily dashboard, weekly report, property-page news
+— until those are migrated (Phase 3).
 
 ---
 
@@ -161,7 +176,7 @@ release bundle before changing anything.
 |---|---|---|
 | Drive scanning | `news_processor` (news → Qdrant) and `mcp_scanner` (catalog → SQLite) both read the same folders | consolidate on `mcp_scanner` (Phase 3) |
 | Price-list change detection | `price_monitor` (daily, Qdrant) vs `mcp_scanner` (hourly, SQLite + Webflow auto-update) | **resolved 2026-10-06**: MCP auto-update verified in production; `price_monitor` cron disabled |
-| Pulse producers | metrics from MCP, wire from Qdrant | migrate wire to MCP (Phase 3) |
+| Pulse producers | metrics from MCP, wire now MCP too | **Pulse cut over 2026-10-06**; remaining `development_events` consumers migrate per-consumer (Phase 3) |
 | Legacy pipeline | `orchestrator.py` + `price_updater.py` etc. unscheduled dead code | launchers archived 2026-10-06; modules kept for reference |
 | Market ticker | `generate_market_tickerv2.py` live; v1 archived 2026-10-06 | keep only v2 |
 
@@ -193,13 +208,15 @@ release bundle before changing anything.
    running `mcp_server` instance still writes to `~/.pm2/logs` until its next
    restart, after which the config's `/mnt/storage/mcp_logs` path applies.
 
-**Phase 3 — single scanner**
-- Make `mcp_scanner` the only Drive reader. Generate the Pulse wire (and the
-  other `development_events` consumers) from MCP change events
-  (`scanner_report.py` already aggregates them) or a small summarizer that
-  consumes MCP events. Then stop `news_processor`.
-- Migrate remaining Qdrant consumers one by one; decommission Qdrant when the
-  last one is gone.
+**Phase 3 — single scanner (in progress)**
+- ✅ 2026-10-06 — Pulse wire migrated: Qdrant history backfilled into
+  `wire_items`; generator + 15-min cron live; `/api/news/feed` serves MCP;
+  `/api/wire` kept for comparison. Rollback documented in
+  `docs/PULSE-WIRE-MIGRATION.md`.
+- Remaining: migrate the other `development_events` consumers (homepage ticker,
+  daily dashboard, weekly report, property news) one by one, then stop
+  `news_processor`, make `mcp_scanner` the only Drive reader, and decommission
+  Qdrant.
 
 **Phase 4 — CDN**
 - Move `/city-css/` + `/assets/` to Cloudflare R2/CDN, update embeds, then
