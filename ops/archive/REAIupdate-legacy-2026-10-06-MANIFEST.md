@@ -40,3 +40,11 @@ credentials; they were deliberately kept out of the GitHub snapshot
   reachable via the archived launchers/orchestrator, which are not scheduled.
 - `monitoring/price_monitor.py` — file kept; its cron entry was disabled
   2026-10-06 (superseded by the MCP scanner). See crontab backup.
+
+## scripts/ (2026-10-06, second pass — one-off Qdrant/Webflow migration relics)
+
+| File | Original path | Why |
+|---|---|---|
+| migrate_webflow_news_to_qdrant.py | /REAIupdate/scripts/migrate_webflow_news_to_qdrant.py | one-time 2026-07 migration, completed |
+| purge_webflow_news_collection.py | /REAIupdate/scripts/purge_webflow_news_collection.py | one-time Webflow Marketing purge, completed |
+| backfill_news_media.py | /REAIupdate/scripts/backfill_news_media.py | one-off media backfill; no references |
