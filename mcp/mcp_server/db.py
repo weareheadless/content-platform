@@ -15,6 +15,7 @@ import json
 import hashlib
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -680,6 +681,31 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS wire_state (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+
+        -- Market analytics formerly kept in Qdrant collections
+        -- (city_investment_briefs / market_trends_history / listing market_stats).
+        -- Payloads are stored verbatim so legacy consumers can switch sources
+        -- without reshaping data.
+        CREATE TABLE IF NOT EXISTS city_briefs (
+            city_name    TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at   TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS market_trends (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            city_name     TEXT NOT NULL,
+            snapshot_date TEXT,
+            timestamp     INTEGER,
+            payload_json  TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_market_trends_city
+            ON market_trends(city_name, timestamp DESC);
+        CREATE TABLE IF NOT EXISTS development_market_stats (
+            dev_slug     TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at   TEXT NOT NULL
         );
         """
     )
@@ -3258,6 +3284,97 @@ def update_wire_item_property_url(item_id: int, property_url: str) -> bool:
             "UPDATE wire_items SET property_url=? WHERE id=?",
             (property_url, item_id))
     return cur.rowcount > 0
+
+
+# ── Market analytics storage (Qdrant replacements) ─────────────────────────
+
+def upsert_city_brief(city_name: str, payload: dict) -> None:
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO city_briefs(city_name, payload_json, updated_at)
+               VALUES(?,?,?)
+               ON CONFLICT(city_name) DO UPDATE SET
+                 payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
+            (city_name, json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
+        )
+
+
+def get_city_brief(city_name: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM city_briefs WHERE city_name=?", (city_name,)
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+def list_city_briefs(*, limit: int = 200) -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM city_briefs ORDER BY updated_at DESC LIMIT ?",
+        (max(1, min(int(limit), 1000)),),
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["payload"] = _decode_json(item.pop("payload_json", None))
+        out.append(item)
+    return out
+
+
+def insert_market_trend(city_name: str, payload: dict, *,
+                        timestamp: int | None = None,
+                        snapshot_date: str | None = None) -> None:
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO market_trends
+               (city_name, snapshot_date, timestamp, payload_json, created_at)
+               VALUES(?,?,?,?,?)""",
+            (city_name, snapshot_date, timestamp,
+             json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
+        )
+
+
+def latest_market_trend(city_name: str, *, within_seconds: int | None = None,
+                        now_ts: int | None = None) -> dict | None:
+    clauses = ["city_name=?"]
+    values: list[object] = [city_name]
+    if within_seconds is not None:
+        clauses.append("timestamp IS NOT NULL AND timestamp >= ?")
+        values.append((now_ts or int(time.time())) - int(within_seconds))
+    row = get_conn().execute(
+        f"""SELECT * FROM market_trends WHERE {' AND '.join(clauses)}
+            ORDER BY timestamp DESC, id DESC LIMIT 1""",
+        values,
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+def set_development_market_stats(dev_slug: str, payload: dict) -> None:
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO development_market_stats(dev_slug, payload_json, updated_at)
+               VALUES(?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
+            (dev_slug, json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
+        )
+
+
+def get_development_market_stats(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM development_market_stats WHERE dev_slug=?", (dev_slug,)
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
 
 
 def db_development_exists(dev_slug: str) -> bool:

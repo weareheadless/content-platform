@@ -15,6 +15,11 @@ except ImportError as e:
     print(f"❌ Missing libraries: {e}")
     exit(1)
 
+try:
+    from lib import sql_source
+except ImportError:  # keeps the legacy path usable if lib is missing
+    sql_source = None
+
 # --- Configuration ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -49,7 +54,27 @@ def extract_data_from_payload(payload):
             elif 'city_median_pps' in ms: return ms
     return macro
 
-def get_city_stats(client: QdrantClient) -> Dict[str, Any]:
+def _qdrant_client_safe():
+    if not QDRANT_URL or not QDRANT_API_KEY:
+        return None
+    try:
+        return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    except Exception as e:
+        logger.warning("Qdrant fallback unavailable: %s", e)
+        return None
+
+
+def get_city_stats(client: QdrantClient = None) -> Dict[str, Any]:
+    if sql_source is not None and sql_source.source() == "sql":
+        logger.info("📊 Pulling City Macro Data from MCP SQLite (city_briefs)...")
+        stats = sql_source.city_metrics_map()
+        if stats:
+            return stats
+        # Transition fallback: briefs move to SQL with the Monday benchmark.
+        logger.warning("No SQL city briefs yet; falling back to Qdrant macro data.")
+        client = client or _qdrant_client_safe()
+        if client is None:
+            return {}
     logger.info(f"📊 Pulling City Macro Data from {SOURCE_COLLECTION}...")
     stats = {}
     try:
@@ -69,7 +94,17 @@ def get_city_stats(client: QdrantClient) -> Dict[str, Any]:
     return stats
 
 # --- 2. PULSE NEWS EXTRACTION (VISUALS & UPDATES) ---
-def get_qdrant_developments(qc: QdrantClient) -> dict:
+def get_qdrant_developments(qc: QdrantClient = None) -> dict:
+    if sql_source is not None and sql_source.source() == "sql":
+        index = sql_source.development_index()
+        return {
+            key: {
+                "property_url": value.get("property_url") or "#",
+                "city": (value.get("city") or "Riviera Maya").title(),
+                "image_url": value.get("image_url") or None,
+            }
+            for key, value in index.items()
+        }
     meta_map = {}
     try:
         results, _ = qc.scroll(collection_name=QDRANT_DEV_COLLECTION, limit=5000, with_payload=True)
@@ -102,12 +137,17 @@ def extract_dev_name_from_pulse(pulse_name: str, qdrant_meta: dict) -> tuple:
             return known_name.title(), qdrant_meta[known_name]
     return pulse_name.split(':')[0].strip(), {}
 
-def fetch_recent_news(qc: QdrantClient) -> list:
-    logger.info("📡 Fetching Latest Pulse News from Qdrant...")
-    from lib.news_store import fetch_recent_news as qdrant_fetch_recent
+def fetch_recent_news(qc: QdrantClient = None) -> list:
+    if sql_source is not None and sql_source.source() == "sql":
+        logger.info("📡 Fetching Latest Pulse News from MCP SQLite (wire_items)...")
+        dev_meta = get_qdrant_developments()
+        raw_items = sql_source.recent_news(days=30, limit=15)
+    else:
+        logger.info("📡 Fetching Latest Pulse News from Qdrant...")
+        from lib.news_store import fetch_recent_news as qdrant_fetch_recent
 
-    qdrant_meta = get_qdrant_developments(qc)
-    raw_items = qdrant_fetch_recent(qc, limit=15, days=30)
+        dev_meta = get_qdrant_developments(qc)
+        raw_items = qdrant_fetch_recent(qc, limit=15, days=30)
     recent_items = []
 
     for item in raw_items:
@@ -117,7 +157,7 @@ def fetch_recent_news(qc: QdrantClient) -> list:
         if len(summary) > 105:
             summary = summary[:102] + "..."
 
-        dev_name, enrichment = extract_dev_name_from_pulse(pulse_name, qdrant_meta)
+        dev_name, enrichment = extract_dev_name_from_pulse(pulse_name, dev_meta)
         city = item.get('city') or enrichment.get('city', 'Riviera Maya')
         property_url = enrichment.get('property_url') or item.get('property_url') or "#"
 
@@ -129,10 +169,10 @@ def fetch_recent_news(qc: QdrantClient) -> list:
             "property_url": property_url
         })
 
-    logger.info(f"Loaded {len(recent_items)} news items from Qdrant.")
+    logger.info(f"Loaded {len(recent_items)} news items.")
     return recent_items
 
-def generate_ticker_data(qc: QdrantClient):
+def generate_ticker_data(qc: QdrantClient = None):
     city_stats = get_city_stats(qc)
     news_items = fetch_recent_news(qc)
     
@@ -318,7 +358,10 @@ def get_target_field_slug(collection_id, api_key):
     except: return None
 
 def run_sync():
-    client = get_qdrant_client()
+    if sql_source is not None and sql_source.source() == "sql":
+        client = None
+    else:
+        client = get_qdrant_client()
     data_en = generate_ticker_data(client)
     if not data_en: 
         logger.warning("No data generated. Exiting.")

@@ -1,0 +1,264 @@
+# -*- coding: utf-8 -*-
+"""Read helpers that feed the legacy REAI jobs from the MCP SQLite catalog.
+
+Companion to the Qdrant -> SQL migration (2026-10-06). Consumers should prefer
+these readers and keep a ``qdrant`` fallback only while the migration is in
+flight. ``REAI_SOURCE`` selects the backend for callers that keep both paths
+(default ``sql``).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+MCP_DB = Path(os.getenv("MCP_CATALOG_DB", "/MCP/data/mcp_catalog.db"))
+PROPERTY_BASE_URL = os.getenv(
+    "MCP_WIRE_PROPERTY_BASE_URL", "https://www.casamigo.net/property"
+).rstrip("/")
+
+
+def source() -> str:
+    """'sql' (default) or 'qdrant' for callers keeping a legacy path."""
+    return os.getenv("REAI_SOURCE", "sql").strip().lower()
+
+
+def connect() -> sqlite3.Connection:
+    """Open the catalog read-only so this can never write from a job."""
+    conn = sqlite3.connect(f"file:{MCP_DB}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _cutoff(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+
+
+# ── news (wire_items) ──────────────────────────────────────────────────────
+
+def _news_item(row: sqlite3.Row) -> dict:
+    gallery = []
+    if row["gallery_json"]:
+        try:
+            gallery = json.loads(row["gallery_json"]) or []
+        except (TypeError, ValueError):
+            gallery = []
+    return {
+        "short_title": row["short_title"] or "",
+        "development_name": row["development_name"] or "",
+        "city": row["city"] or "",
+        "category": row["category"] or "",
+        "twitter_summary": row["twitter_summary"] or "",
+        "html_body": row["html_body"] or "",
+        "main_image": row["main_image"] or "",
+        "image_alt": row["image_alt"] or "",
+        "gallery": gallery,
+        "pdf_url": row["pdf_url"] or "",
+        "document_url": row["pdf_url"] or "",
+        "property_url": row["property_url"] or "",
+        "listing_url": row["property_url"] or "",
+        "slug": row["slug"] or row["dev_slug"] or "",
+        "timestamp": row["published_at"] or "",
+    }
+
+
+def recent_news(days: int = 30, limit: int = 50) -> list[dict]:
+    """Newest wire items in the window (replaces news_store.fetch_recent_news)."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM wire_items WHERE published_at >= ?
+               ORDER BY published_at DESC, id DESC LIMIT ?""",
+            (_cutoff(days), max(1, min(int(limit), 500))),
+        ).fetchall()
+    return [_news_item(row) for row in rows]
+
+
+def news_for_development(dev_name: str, limit: int = 20) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM wire_items WHERE LOWER(development_name)=LOWER(?)
+               ORDER BY published_at DESC, id DESC LIMIT ?""",
+            (dev_name, max(1, min(int(limit), 200))),
+        ).fetchall()
+    return [_news_item(row) for row in rows]
+
+
+def news_for_listing(dev_slug: str, limit: int = 20) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM wire_items WHERE dev_slug=?
+               ORDER BY published_at DESC, id DESC LIMIT ?""",
+            (dev_slug, max(1, min(int(limit), 200))),
+        ).fetchall()
+    return [_news_item(row) for row in rows]
+
+
+# ── development index (developments + price_sqm + drafts + wire images) ────
+
+def _latest_price_rows(conn) -> dict[str, dict]:
+    """Merge price_sqm rows per dev (latest non-null per column wins)."""
+    merged: dict[str, dict] = {}
+    for row in conn.execute("SELECT * FROM price_sqm ORDER BY updated_at ASC"):
+        target = merged.setdefault(row["dev_slug"], {})
+        for key in row.keys():
+            if key == "dev_slug":
+                continue
+            value = row[key]
+            if value not in (None, ""):
+                target[key] = value
+    return merged
+
+
+def _draft_slugs(conn) -> dict[str, str]:
+    rows = conn.execute(
+        """SELECT p.dev_slug, p.effective_payload_json FROM publication_drafts p
+           WHERE p.target='webflow' AND p.revision=(
+               SELECT MAX(q.revision) FROM publication_drafts q
+               WHERE q.dev_slug=p.dev_slug AND q.target='webflow')"""
+    ).fetchall()
+    out = {}
+    for row in rows:
+        try:
+            slug = ((json.loads(row["effective_payload_json"]) or {}).get("fields") or {}).get("slug")
+        except (TypeError, ValueError):
+            slug = None
+        if slug:
+            out[row["dev_slug"]] = str(slug)
+    return out
+
+
+def _wire_images(conn) -> dict[str, str]:
+    rows = conn.execute(
+        """SELECT w.dev_slug, w.main_image FROM wire_items w
+           JOIN (SELECT dev_slug, MAX(id) AS max_id FROM wire_items
+                 WHERE main_image IS NOT NULL AND main_image != ''
+                 GROUP BY dev_slug) latest
+             ON latest.max_id = w.id"""
+    ).fetchall()
+    return {row["dev_slug"]: row["main_image"] for row in rows}
+
+
+def development_index() -> dict[str, dict]:
+    """Same lookup shape the ticker used on the seo collection.
+
+    Key: normalized development name (lower/strip). Values carry city, region,
+    property URL, representative image and merged price/sqm columns.
+    """
+    index: dict[str, dict] = {}
+    with connect() as conn:
+        prices = _latest_price_rows(conn)
+        slugs = _draft_slugs(conn)
+        images = _wire_images(conn)
+        developments = conn.execute(
+            """SELECT slug, name, location, zone, property_type, lifecycle_state,
+                      data_state FROM developments"""
+        ).fetchall()
+    for dev in developments:
+        name = dev["name"] or dev["slug"]
+        price = prices.get(dev["slug"]) or {}
+        slug = slugs.get(dev["slug"])
+        index[name.lower().strip()] = {
+            "slug": dev["slug"],
+            "name": name,
+            "city": dev["location"] or "",
+            "region": dev["zone"] or "",
+            "property_type": dev["property_type"] or "",
+            "lifecycle_state": dev["lifecycle_state"],
+            "data_state": dev["data_state"],
+            "property_url": f"{PROPERTY_BASE_URL}/{slug}" if slug else "",
+            "image_url": images.get(dev["slug"]) or "",
+            "image_alt": name,
+            "price": price,
+        }
+    return index
+
+
+def property_url(dev_slug: str) -> str:
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT effective_payload_json FROM publication_drafts
+               WHERE dev_slug=? AND target='webflow'
+               ORDER BY revision DESC LIMIT 1""",
+            (dev_slug,),
+        ).fetchone()
+    if not row:
+        return ""
+    try:
+        slug = ((json.loads(row["effective_payload_json"]) or {}).get("fields") or {}).get("slug")
+    except (TypeError, ValueError):
+        slug = None
+    return f"{PROPERTY_BASE_URL}/{slug}" if slug else ""
+
+
+# ── market analytics (city briefs written by the Monday benchmark) ─────────
+
+def _extract_macro(payload: dict) -> dict:
+    """Mirror the ticker's legacy macro extraction from a brief payload."""
+    if not isinstance(payload, dict):
+        return {}
+    if isinstance(payload.get("macro"), dict):
+        return payload["macro"]
+    market_stats = payload.get("market_stats")
+    if isinstance(market_stats, dict):
+        if isinstance(market_stats.get("macro"), dict):
+            return market_stats["macro"]
+        if "city_median_pps" in market_stats:
+            return market_stats
+    return {}
+
+
+def _stats_from_macro(macro: dict) -> dict:
+    pps = macro.get("city_median_pps")
+    sell_through = macro.get("sell_through") or macro.get("city_sell_through")
+    return {
+        "pps": float(pps) if isinstance(pps, (int, float)) else 0,
+        "st": float(sell_through) if isinstance(sell_through, (int, float)) else 0,
+    }
+
+
+def city_metrics(city_name: str) -> dict:
+    """Return {'pps', 'st'} for a city from the SQL city briefs."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM city_briefs WHERE LOWER(city_name)=LOWER(?)",
+            (city_name,),
+        ).fetchone()
+    if not row:
+        return {"pps": None, "st": None}
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, ValueError):
+        return {"pps": None, "st": None}
+    return _stats_from_macro(_extract_macro(payload))
+
+
+def city_metrics_map() -> dict[str, dict]:
+    """{city_lower: {'pps','st'}} for every stored brief (ticker shape)."""
+    out: dict[str, dict] = {}
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT city_name, payload_json FROM city_briefs"
+        ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            continue
+        macro = _extract_macro(payload)
+        if not macro:
+            continue
+        city = (payload.get("city_name") or row["city_name"] or "").strip()
+        if city:
+            out[city.lower()] = _stats_from_macro(macro)
+    return out
+
+
+def catalog_dev_names() -> set[str]:
+    """Normalized names of every non-archived catalog development."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT name FROM developments WHERE lifecycle_state != 'archived'"
+        ).fetchall()
+    return {str(row["name"]) for row in rows if row["name"]}

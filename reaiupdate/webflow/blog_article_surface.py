@@ -280,7 +280,7 @@ def build_live_snapshot(
     return {
         "schema_version": "1",
         "generated_at": _iso_timestamp(now),
-        "source": "Qdrant development_events / public Pulse updates",
+        "source": "MCP catalog wire_items / public Pulse updates",
         "window_days": int(window_days),
         "source_cutoff": source_cutoff,
         "item_count": len(normalized),

@@ -32,6 +32,11 @@ from webflow.blog_article_surface import (
 )
 
 try:
+    from lib import sql_source
+except ImportError:  # legacy path remains usable without the SQL helpers
+    sql_source = None
+
+try:
     from bs4 import BeautifulSoup, Comment
 except ImportError:
     logging.error("BeautifulSoup4 missing. Install with: pip install beautifulsoup4")
@@ -49,9 +54,9 @@ REQUIRED_ENV_KEYS =[
     "WEBFLOW_BLOG_COLLECTION_ID",
     "WEBFLOW_CITIES_COLLECTION_ID",
     "GEMINI_API_KEY",
-    "QDRANT_URL",
-    "QDRANT_API_KEY"
 ]
+if os.getenv("REAI_SOURCE", "sql").strip().lower() != "sql":
+    REQUIRED_ENV_KEYS += ["QDRANT_URL", "QDRANT_API_KEY"]
 
 missing_vars =[key for key in REQUIRED_ENV_KEYS if not os.getenv(key)]
 if missing_vars:
@@ -588,7 +593,18 @@ def generate_research_summaries(city_html_map: dict) -> dict:
 
 # --- STEP 2: Fetch and Enrich Weekly Data ---
 
-def get_qdrant_developments(qc: QdrantClient) -> dict:
+def get_qdrant_developments(qc: QdrantClient = None) -> dict:
+    if sql_source is not None and sql_source.source() == "sql":
+        index = sql_source.development_index()
+        return {
+            key: {
+                "property_url": value.get("property_url") or "#",
+                "city": value.get("city") or "Riviera Maya",
+                "image_url": value.get("image_url") or None,
+                "image_alt": value.get("name"),
+            }
+            for key, value in index.items()
+        }
     meta_map = {}
     try:
         results, _ = qc.scroll(collection_name=QDRANT_DEV_COLLECTION, limit=5000, with_payload=True)
@@ -613,12 +629,17 @@ def get_qdrant_developments(qc: QdrantClient) -> dict:
         logging.error(f"Qdrant fetch failed: {e}")
     return meta_map
 
-def fetch_recent_pulse_items(qc: QdrantClient) -> list:
-    logging.info("Fetching recent Pulse items from Qdrant...")
-    from lib.news_store import fetch_weekly_pulses
+def fetch_recent_pulse_items(qc: QdrantClient = None) -> list:
+    if sql_source is not None and sql_source.source() == "sql":
+        logging.info("Fetching recent Pulse items from MCP SQLite (wire_items)...")
+        qdrant_meta = get_qdrant_developments()
+        raw_items = sql_source.recent_news(days=7, limit=500)
+    else:
+        logging.info("Fetching recent Pulse items from Qdrant...")
+        from lib.news_store import fetch_weekly_pulses
 
-    qdrant_meta = get_qdrant_developments(qc)
-    raw_items = fetch_weekly_pulses(qc, days=7)
+        qdrant_meta = get_qdrant_developments(qc)
+        raw_items = fetch_weekly_pulses(qc, days=7)
     recent_items = []
 
     for item in raw_items:
@@ -964,11 +985,14 @@ def publish_weekly_report(
 def run_weekly_pipeline() -> int:
     logging.info("=== Starting Unified Institutional Market Report Pipeline ===")
     
-    try:
-        qc = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
-    except Exception as e:
-        logging.critical(f"Failed to connect to Qdrant: {e}")
-        return 1
+    if sql_source is not None and sql_source.source() == "sql":
+        qc = None
+    else:
+        try:
+            qc = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+        except Exception as e:
+            logging.critical(f"Failed to connect to Qdrant: {e}")
+            return 1
 
     city_html_map, city_url_map = fetch_city_reports()
     research_summaries = generate_research_summaries(city_html_map)

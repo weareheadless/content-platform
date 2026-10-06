@@ -196,8 +196,27 @@ def get_existing_dev_data_slugs() -> set[str]:
     return slugs
 
 
+def get_catalog_dev_names() -> set[str]:
+    """Normalized names of developments known to the MCP catalog.
+
+    Replaces the legacy Qdrant membership check (2026-10-06). The catalog is
+    the same data source the MCP pipeline maintains, so this also removes the
+    circular dependency on seo_optimized_listings.
+    """
+    if os.getenv("REAI_SOURCE", "sql").strip().lower() == "qdrant":
+        return get_qdrant_dev_names()
+    try:
+        from lib.sql_source import catalog_dev_names
+        names = {make_slug(name) for name in catalog_dev_names()}
+        logger.info("Found %d development names in MCP catalog", len(names))
+        return names
+    except Exception as e:
+        logger.warning("Could not read MCP catalog dev names (%s); falling back to Qdrant", e)
+        return get_qdrant_dev_names()
+
+
 def get_qdrant_dev_names() -> set[str]:
-    """Return set of normalized development names from Qdrant seo_optimized_listings."""
+    """Legacy rollback path: names from Qdrant seo_optimized_listings."""
     names: set[str] = set()
     qdrant_url = os.getenv("QDRANT_URL")
     qdrant_api_key = os.getenv("QDRANT_API_KEY")
@@ -353,13 +372,13 @@ def main():
 
     previous_snapshot = load_snapshot()
     existing_slugs = get_existing_dev_data_slugs()
-    qdrant_names = get_qdrant_dev_names()
+    catalog_names = get_catalog_dev_names()
 
     logger.info("Existing dev_data slugs: %d", len(existing_slugs))
-    logger.info("Qdrant dev names: %d", len(qdrant_names))
+    logger.info("MCP catalog dev names: %d", len(catalog_names))
 
     stats, dev_dict = classify_and_create_tasks(
-        rows, previous_snapshot, existing_slugs, qdrant_names,
+        rows, previous_snapshot, existing_slugs, catalog_names,
         dry_run=args.dry_run,
     )
 
