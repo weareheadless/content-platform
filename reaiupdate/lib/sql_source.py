@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,6 +19,12 @@ MCP_DB = Path(os.getenv("MCP_CATALOG_DB", "/MCP/data/mcp_catalog.db"))
 PROPERTY_BASE_URL = os.getenv(
     "MCP_WIRE_PROPERTY_BASE_URL", "https://www.casamigo.net/property"
 ).rstrip("/")
+
+
+def city_key(value: str) -> str:
+    """Accent-insensitive city key ('Cancún' == 'Cancun')."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(ch for ch in text if not unicodedata.combining(ch)).strip().lower()
 
 
 def source() -> str:
@@ -278,7 +285,7 @@ def city_metrics_map() -> dict[str, dict]:
         for row in rows:
             city = str(row["scope_key"] or "").strip()
             if city:
-                out[city.lower()] = {"pps": float(row["median_pps"] or 0), "st": 0}
+                out[city_key(city)] = {"pps": float(row["median_pps"] or 0), "st": 0}
         # Fill cities the benchmark has not snapshotted yet from the legacy
         # SQL brief blob (transition only; safe to keep as a fallback).
         briefs = conn.execute(
@@ -286,7 +293,7 @@ def city_metrics_map() -> dict[str, dict]:
         ).fetchall()
     for row in briefs:
         city = str(row["city_name"] or "").strip()
-        if not city or city.lower() in out:
+        if not city or city_key(city) in out:
             continue
         try:
             payload = json.loads(row["payload_json"])
@@ -294,7 +301,7 @@ def city_metrics_map() -> dict[str, dict]:
             continue
         macro = _extract_macro(payload)
         if macro:
-            out[city.lower()] = _stats_from_macro(macro)
+            out[city_key(city)] = _stats_from_macro(macro)
     return out
 
 

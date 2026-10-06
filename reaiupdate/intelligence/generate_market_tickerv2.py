@@ -66,7 +66,7 @@ def _qdrant_client_safe():
 
 def get_city_stats(client: QdrantClient = None) -> Dict[str, Any]:
     if sql_source is not None and sql_source.source() == "sql":
-        logger.info("📊 Pulling City Macro Data from MCP SQLite (city_briefs)...")
+        logger.info("📊 Pulling City Macro Data from MCP SQLite (market_snapshots)...")
         stats = sql_source.city_metrics_map()
         if stats:
             return stats
@@ -177,7 +177,8 @@ def generate_ticker_data(qc: QdrantClient = None):
     news_items = fetch_recent_news(qc)
     
     for news in news_items:
-        c_key = news['city'].lower()
+        c_key = sql_source.city_key(news['city']) if sql_source is not None \
+            else news['city'].lower()
         stats = city_stats.get(c_key, {})
         news['pps'] = stats.get('pps', 0)
         st_val = stats.get('st', 0)
