@@ -8,8 +8,10 @@ flight. ``REAI_SOURCE`` selects the backend for callers that keep both paths
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -18,6 +20,11 @@ from pathlib import Path
 MCP_DB = Path(os.getenv("MCP_CATALOG_DB", "/MCP/data/mcp_catalog.db"))
 PROPERTY_BASE_URL = os.getenv(
     "MCP_WIRE_PROPERTY_BASE_URL", "https://www.casamigo.net/property"
+).rstrip("/")
+WIRE_IMAGE_DIR = Path(os.getenv(
+    "MCP_WIRE_IMAGE_DIR", "/mnt/storage/reai_images_webp/wire"))
+WIRE_IMAGE_BASE_URL = os.getenv(
+    "MCP_WIRE_IMAGE_BASE_URL", "https://static.casamigo.net/property-images/wire"
 ).rstrip("/")
 
 
@@ -204,6 +211,66 @@ def development_index() -> dict[str, dict]:
             "price": price,
         }
     return index
+
+
+def dev_image(dev_slug: str) -> str:
+    """Permanent public image for a development, or '' when none is usable.
+
+    Order: an existing wire image, then the catalog's local image documents
+    (copied into the public wire-images dir). Signed /mcp/ links are never
+    returned because they expire long before a widget is refreshed.
+    """
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT main_image FROM wire_items
+               WHERE dev_slug=? AND main_image IS NOT NULL AND main_image != ''
+               ORDER BY id DESC LIMIT 1""",
+            (dev_slug,),
+        ).fetchone()
+        if row and row["main_image"]:
+            return row["main_image"]
+        docs = conn.execute(
+            """SELECT local_path FROM documents
+               WHERE dev_slug=? AND mime_type LIKE 'image/%'
+                 AND local_path IS NOT NULL AND local_path != ''
+                 AND COALESCE(relevance, '') != 'mismatch'
+               ORDER BY id ASC""",
+            (dev_slug,),
+        ).fetchall()
+    for doc in docs:
+        path = _resolve_storage_path(doc["local_path"])
+        if not path:
+            continue
+        try:
+            WIRE_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:10]
+            target = WIRE_IMAGE_DIR / f"{dev_slug}-{digest}{path.suffix or '.webp'}"
+            if not target.exists():
+                shutil.copyfile(path, target)
+            return f"{WIRE_IMAGE_BASE_URL}/{target.name}"
+        except OSError:
+            continue
+    return ""
+
+
+def _resolve_storage_path(local_path: str) -> Path | None:
+    """Resolve catalog local_path values that may use either storage root."""
+    path = Path(local_path)
+    if path.exists():
+        return path
+    markers = ("/mnt/storage/mcp_storage/", "/MCP/storage/")
+    relative = None
+    for marker in markers:
+        if str(local_path).startswith(marker):
+            relative = str(local_path)[len(marker):]
+            break
+    if not relative:
+        return None
+    for root in (Path("/mnt/storage/mcp_storage"), Path("/MCP/storage")):
+        candidate = root / relative
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def property_url(dev_slug: str) -> str:

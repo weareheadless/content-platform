@@ -308,7 +308,10 @@ def scan_sql_developments(mxn_rate, history, strategy, benchmarks):
                 "region": region,
                 "dev_name": dev_name,
                 "prop_summary": "",
-                "images": [entry.get("image_url")] if entry.get("image_url") else [],
+                "images": [image] if (image := (
+                    entry.get("image_url")
+                    or sql_source.dev_image(entry.get("slug") or "")
+                )) else [],
                 "webflow_id": webflow_id,
                 "property_url": entry.get("property_url") or "#",
             }
@@ -911,7 +914,13 @@ def generate_html_widget(winner, ai_content, lang="en"):
         elif isinstance(img_obj, str):
             image_urls.append(img_obj)
     image_urls = image_urls[:4]
-    if not image_urls: image_urls = ["https://via.placeholder.com/800x600?text=Analyst+Pick"]
+    if not image_urls:
+        # Always-render placeholder (via.placeholder.com is unreliable/blocked).
+        image_urls = ["data:image/svg+xml;utf8,"
+                      "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'>"
+                      "<rect width='100%' height='100%' fill='%2309090b'/>"
+                      "<text x='50%' y='50%' fill='%23ff6314' font-family='sans-serif' "
+                      "font-size='42' text-anchor='middle'>Casamigo</text></svg>"]
 
     slides_html = "".join([f'<div class="swiper-slide"><img src="{url}" loading="lazy"></div>' for url in image_urls])
 
