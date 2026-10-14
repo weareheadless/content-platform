@@ -127,6 +127,89 @@ class MonthlyRentExtractionTest(unittest.TestCase):
         self.assertEqual(rental_listing.extract_rental_property_type(dev, [doc]), "Condo")
         self.assertEqual(rental_listing.extract_rental_property_name(dev, [doc]), "Nalu Condominiums")
 
+    def test_rental_output_canonicalizes_price_suffix_and_drops_unsupported_area(self):
+        formatted = wix_content._canonicalize_rental_price_copy(
+            "<li>Monthly rent: $12,900–$15,900 MXN per month</li>",
+            {"amount": 12900, "amount_max": 15900, "currency": "MXN"},
+        )
+        self.assertEqual(formatted, "<li>Monthly rent: 12,900–15,900 MXN</li>")
+        cleaned = wix_content._remove_unsupported_area_claims(
+            "<ul><li>Built Area: 42 m²</li><li>Layout: Studio</li></ul>"
+            "<p>The unit covers 42 m².</p>",
+            has_built_area=False, has_lot_area=False,
+        )
+        self.assertNotIn("42 m²", cleaned)
+        self.assertIn("Layout: Studio", cleaned)
+        duplicate_rent = wix_content._remove_duplicate_rent_from_terms(
+            "<h2>Property Specifications</h2><ul><li>Monthly rent: 12,900 MXN</li></ul>"
+            "<h2>Rental Terms</h2><ul><li>Lease term: 12 months</li>"
+            "<li>Monthly rent ranges from 12,900 to 15,900 MXN</li></ul>"
+        )
+        self.assertEqual(duplicate_rent.count("Monthly rent"), 1)
+
+    def test_generated_h2_headings_keep_location_in_the_location_field(self):
+        result = wix_content._remove_locations_from_headings(
+            "<h2>Brand-New Studios in Playa del Carmen with Ocean-View Balconies</h2>",
+            name="Nalu Condominiums",
+            locations=["Playa del Carmen", "Luis Donaldo Colosio"],
+        )
+        self.assertIn("Nalu Condominiums", result)
+        self.assertNotIn("Playa del Carmen", result)
+        self.assertNotIn("Ocean-View Balconies", result)
+        intro_heading = wix_content._polish_rental_intro(
+            "<h2>Nalu Condominiums: Brand-New Studios in Playa del Carmen</h2>",
+            name="Nalu Condominiums",
+        )
+        self.assertEqual(
+            intro_heading,
+            "<h2>Nalu Condominiums: Long-Term Studio Rentals</h2>",
+        )
+        qualified = wix_content._preserve_rental_unit_qualifiers(
+            "Studios include private gardens for ground-floor units."
+        )
+        self.assertIn("private gardens available on select ground-floor units", qualified)
+
+    def test_long_description_discards_tagline_and_rich_text_repairs_nested_blocks(self):
+        description = wix_content._ensure_long_description_heading(
+            "<p>Nalu Condominiums – A New Standard in Playa del Carmen Living</p>"
+            "<p>First paragraph.</p><p>Second paragraph.</p>",
+            name="Nalu Condominiums",
+        )
+        repaired = wix_content._repair_rich_text_blocks(
+            "<p><h2>Amenities</h2><ul><li>Pool</li></ul></p>"
+            "<p>Contact us.</p></p>",
+        )
+        self.assertNotIn("New Standard", description)
+        self.assertTrue(description.startswith("<h2"))
+        self.assertNotIn("<p><h2", repaired)
+        self.assertNotIn("</ul></p>", repaired)
+        self.assertNotIn("</p></p>", repaired)
+        polished = wix_content._polish_rental_long_description(
+            "<h2>Contemporary Studios in Tulum</h2>"
+            "<p>Nalu Condominiums introduces a new residential address in Colosio, "
+            "within a compact footprint.</p>",
+            name="Nalu Condominiums",
+        )
+        self.assertIn("Nalu Condominiums: Studio Design and Location", polished)
+        self.assertNotIn("compact footprint", polished)
+        self.assertIn("Nalu Condominiums is in Colosio", polished)
+
+    def test_rental_amenities_separate_unit_specs_and_location(self):
+        value = (
+            "<h2>Amenities</h2><ul>"
+            "<li>Prime location in Luis Donaldo Colosio, 650 meters from the beach</li>"
+            "<li>Studio with King-size bed and kitchenette</li>"
+            "<li>Sky bar and shared rooftop jacuzzi</li>"
+            "<li>Private gardens on select ground-floor units</li>"
+            "<li>Rooftop infinity pool</li></ul>"
+        )
+        cleaned = wix_content._clean_rental_amenities(value)
+        self.assertNotIn("Prime location", cleaned)
+        self.assertNotIn("King-size bed", cleaned)
+        self.assertIn("shared rooftop jacuzzi", cleaned)
+        self.assertIn("Private gardens", cleaned)
+        self.assertIn("Rooftop infinity pool", cleaned)
+
 
 class WixRentalContentTest(unittest.TestCase):
     def setUp(self):
@@ -155,27 +238,144 @@ class WixRentalContentTest(unittest.TestCase):
             "gallery": [], "documents": {"primary": [], "secondary": []},
         }
 
+    def _writer(self):
+        writer = mock.Mock()
+        writer.generate_intro_html.return_value = (
+            '<div style="text-align: center;"><h2>Casa Verde for Rent</h2>'
+            '<p>Monthly rent: 25,000 MXN.</p></div>'
+        )
+        writer.generate_long_description.return_value = (
+            "<h2>Location and design</h2><p>Two-bedroom condo with a balcony.</p>"
+        )
+        writer.generate_specs_and_roi.return_value = (
+            "<h2>Features and Amenities</h2><ul><li>Pool and gym.</li></ul>"
+            "<h2>Property Specifications</h2><ul>"
+            "<li>Layout: 2 Bedrooms</li><li>Bathrooms: 2</li>"
+            "<li>Monthly rent: 25,000 MXN</li></ul>"
+            "<h2>Rental Terms</h2><ul><li>Lease term: 12 months</li></ul>"
+        )
+        return writer
+
+    def test_rental_import_reviews_unique_photo_hashes_instead_of_the_generic_twelve_image_cap(self):
+        photos = [
+            {"mimeType": "image/jpeg", "doc_type": "other",
+             "md5Checksum": f"photo-{index}"}
+            for index in range(54)
+        ]
+        photos.extend({**photos[index], "id": f"duplicate-{index}"} for index in range(14))
+        limits = script._rental_photo_limits(photos)
+        self.assertEqual(limits["max_images"], 54)
+        self.assertEqual(limits["max_files"], 59)
+        self.assertTrue(limits["deduplicate_images"])
+
+    def test_rental_writer_reuses_legacy_intro_and_long_description_context(self):
+        class LegacyGemini:
+            def __init__(self, **_kwargs):
+                self.style_guide = "Original Wix style guide"
+                self.prompts = []
+                self.contexts = []
+
+            def _get_type_context(self, listing_type):
+                return f"legacy context: {listing_type}"
+
+            def generate_intro_html(self, _name, _city, _summary, listing_type):
+                context = self._get_type_context(listing_type)
+                self.contexts.append(context)
+                return "legacy intro"
+
+            def generate_long_description(self, _name, _city, _details, listing_type):
+                context = self._get_type_context(listing_type)
+                self.contexts.append(context)
+                return "legacy long description"
+
+            def _generate(self, prompt):
+                self.prompts.append(prompt)
+                if "detailed property description" in prompt:
+                    return "<h2>Location</h2><p>First</p><p>Second</p>"
+                if "final rental-details section" in prompt:
+                    return "<h2>Rental details</h2><ul></ul>"
+                return (
+                    '<div style="text-align: center;"><h2>Rental details</h2>'
+                    "<p>First</p><p>Second</p><p>Third</p></div>"
+                )
+
+            def generate_specs_and_roi(self, *_args, **_kwargs):
+                raise AssertionError("rental must use the rental-adapted legacy section")
+
+        with mock.patch.object(
+            wix_content, "_legacy_writer_module",
+            return_value=type("Legacy", (), {"GeminiRewriter": LegacyGemini}),
+        ):
+            writer = wix_content._new_rental_writer()
+            intro = writer.generate_intro_html("Nalu", "Playa", "facts", "Rental")
+            description = writer.generate_long_description("Nalu", "Playa", "details", "Rental")
+            writer.generate_specs_and_roi(
+                "Nalu", ["pool"], "Monthly rent: 12,900–15,900 MXN", "", "Lease term: 12 months",
+                "Rental", source_facts="Studio, one bathroom", lot_area_range="",
+            )
+
+        self.assertEqual(intro.count("<p>"), 3)
+        self.assertEqual(description.count("<p>"), 2)
+        self.assertTrue(all("prospective tenants" in value for value in writer.contexts))
+        self.assertIn("exactly three separate <p> paragraphs", writer.prompts[0])
+        self.assertIn("exactly two separate <p> paragraphs", writer.prompts[1])
+        self.assertIn("Amenities", writer.prompts[2])
+        self.assertIn("Property Specifications", writer.prompts[2])
+        self.assertIn("Rental Terms", writer.prompts[2])
+        self.assertIn("12,900–15,900 MXN", writer.prompts[2])
+        self.assertNotIn("Investment Analysis", writer.prompts[2])
+
     def test_rental_copy_is_monthly_and_contains_no_sale_or_investment_copy(self):
-        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+        writer = self._writer()
+        with mock.patch.object(wix_content, "_new_rental_writer", return_value=writer), \
+             mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
              mock.patch.object(wix_content.db, "get_webflow_link", side_effect=AssertionError("CasaMigo lookup")), \
              mock.patch.object(wix_content, "_casamigo_property_url", side_effect=AssertionError("CasaMigo backlink")):
             generated = wix_content.generate_rental_content(self.dev, self.payload)
 
-        self.assertIn("Casa Verde for Rent", generated["intro_html"])
+        self.assertIn("Casa Verde: Long-Term Studio Rentals", generated["intro_html"])
         self.assertIn("25,000 MXN", generated["intro_html"])
-        self.assertIn("About Casa Verde", generated["description_html"])
-        self.assertIn("Monthly rent:</strong> 25,000 MXN", generated["amenities_html"])
+        self.assertIn("Rental Units Design and Location", generated["description_html"])
+        self.assertIn("Monthly rent: 25,000 MXN", generated["amenities_html"])
         self.assertIn("Monthly rent", generated["amenities_html"])
-        self.assertIn("Lease term:</strong> 12 months", generated["amenities_html"])
+        self.assertIn("Lease term: 12 months", generated["amenities_html"])
         self.assertNotIn("Source:", generated["amenities_html"])
         self.assertNotIn("rental terms.pdf", generated["amenities_html"].casefold())
         self.assertNotIn("Renta mensual MXN 25,000 por mes", generated["amenities_html"])
         self.assertNotIn("350,000", generated["intro_html"] + generated["description_html"] + generated["amenities_html"])
         self.assertNotIn("Investment Analysis", generated["amenities_html"])
         self.assertNotIn("yield", generated["amenities_html"].casefold())
+        writer.generate_intro_html.assert_called_once()
+        writer.generate_long_description.assert_called_once()
+        writer.generate_specs_and_roi.assert_called_once()
+        self.assertEqual(writer.generate_intro_html.call_args.args[-1], "Rental")
+        self.assertEqual(writer.generate_long_description.call_args.args[-1], "Rental")
+        self.assertEqual(writer.generate_specs_and_roi.call_args.args[5], "Rental")
+
+    def test_captioned_unit_photos_are_evidence_for_all_legacy_copy_passes(self):
+        writer = self._writer()
+        photo_docs = [{
+            "drive_file_id": "bedroom-photo", "drive_name": "IMG_9175.JPG",
+            "local_path": "/storage/nalu/images/bedroom.webp",
+            "publicly_shareable": 1, "is_real_estate": 1,
+            "caption_category": "interior",
+            "caption": "Studio bedroom with a King bed and natural light",
+        }]
+        with mock.patch.object(wix_content, "_new_rental_writer", return_value=writer), \
+             mock.patch.object(wix_content.db, "get_documents", return_value=photo_docs):
+            wix_content.generate_rental_content(self.dev, self.payload)
+
+        intro_summary = writer.generate_intro_html.call_args.args[2]
+        long_description_source = writer.generate_long_description.call_args.args[2]
+        amenities_source = writer.generate_specs_and_roi.call_args.kwargs["source_facts"]
+        self.assertIn("Studio bedroom with a King bed", intro_summary)
+        self.assertIn("Studio bedroom with a King bed", long_description_source)
+        self.assertIn("Studio bedroom with a King bed", amenities_source)
 
     def test_wix_fields_use_rental_type_and_monthly_price_not_catalog_sale_price(self):
-        with mock.patch.object(wix_service.db, "get_documents", return_value=[]), \
+        writer = self._writer()
+        with mock.patch.object(wix_content, "_new_rental_writer", return_value=writer), \
+             mock.patch.object(wix_service.db, "get_documents", return_value=[]), \
              mock.patch.object(wix_service.db, "get_webflow_link", side_effect=AssertionError("CasaMigo lookup")), \
              mock.patch.object(wix_content, "_casamigo_property_url", side_effect=AssertionError("CasaMigo backlink")), \
              mock.patch.object(wix_service, "_public_document_links", side_effect=AssertionError("CasaMigo PDF hosting")):
@@ -250,7 +450,9 @@ class WixRentalContentTest(unittest.TestCase):
                 "bathrooms": 1, "description": "Nalu Condominiums studios with a King bed.",
             },
         }
-        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+        writer = self._writer()
+        with mock.patch.object(wix_content, "_new_rental_writer", return_value=writer), \
+             mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
              mock.patch.object(wix_service.db, "get_documents", return_value=[]):
             generated = wix_content.generate_rental_content(dev, payload)
             fields = wix_service.build_fields(dev, payload, generated_content=generated)

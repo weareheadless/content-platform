@@ -185,6 +185,24 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         rental_listing.extract_rental_property_name(dev, documents)
         if rental else dev.get("name") or dev.get("slug")
     )
+    image_evidence = []
+    seen_image_captions = set()
+    for doc in documents:
+        caption = " ".join(str(doc.get("caption") or "").split())
+        if (not caption or not doc.get("publicly_shareable", 1)
+                or doc.get("is_real_estate") == 0
+                or not str(doc.get("local_path") or "").lower().endswith(
+                    (".webp", ".jpg", ".jpeg", ".png")
+                )):
+            continue
+        key = caption.casefold()
+        if key in seen_image_captions:
+            continue
+        seen_image_captions.add(key)
+        image_evidence.append({
+            "category": str(doc.get("caption_category") or "photo"),
+            "caption": caption,
+        })
     return {
         "development_name": display_name,
         "city": dev.get("location") or development.get("location") or "",
@@ -215,6 +233,7 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         ),
         "seo_title": structured.get("seo_title") or development.get("seo_title"),
         "images": images,
+        "image_evidence": image_evidence,
         # Rental imports write only to Wix. They must not read/link a CasaMigo
         # Property Listing as a backlink.
         "property_url": None if rental else _casamigo_property_url(dev["slug"]),
@@ -239,7 +258,7 @@ def _source_hash(dev: dict, payload: dict) -> str:
     details = _source_text(dev, payload)
     rental = is_rental_listing(dev, payload.get("structured") or {})
     material = {
-        "writer_version": "legacy-wix-writer-v11",
+        "writer_version": "legacy-wix-writer-v28",
         "name": dev.get("name"), "location": dev.get("location"),
         "zone": dev.get("zone"), "status": dev.get("status"),
         "property_type": dev.get("property_type"),
@@ -249,6 +268,20 @@ def _source_hash(dev: dict, payload: dict) -> str:
         "structured": payload.get("structured") or {},
         "source_text": details,
     }
+    if rental:
+        material["rental_image_evidence"] = [
+            {
+                "category": str(doc.get("caption_category") or "photo"),
+                "caption": " ".join(str(doc.get("caption") or "").split()),
+            }
+            for doc in db.get_documents(dev["slug"])
+            if doc.get("publicly_shareable", 1)
+            and doc.get("is_real_estate") != 0
+            and doc.get("caption")
+            and str(doc.get("local_path") or "").lower().endswith(
+                (".webp", ".jpg", ".jpeg", ".png")
+            )
+        ]
     if not rental:
         material["webflow_link_id"] = (
             db.get_webflow_link(dev["slug"], "property_listings") or {}
@@ -317,13 +350,328 @@ def _rental_safe_description(value: str) -> str:
     return " ".join(safe)
 
 
-def generate_rental_content(dev: dict, payload: dict) -> dict:
-    """Create rental-oriented Wix copy from source facts and a monthly rent quote.
+def _canonicalize_rental_price_copy(value: str, rental_price: dict) -> str:
+    """Keep every generated price mention in the exact Wix display format."""
+    low = rental_price.get("amount")
+    high = rental_price.get("amount_max")
+    if low is None or high is None:
+        return value
+    low_text = f"{float(low):,.2f}".rstrip("0").rstrip(".")
+    high_text = f"{float(high):,.2f}".rstrip("0").rstrip(".")
+    currency = re.escape(str(rental_price.get("currency") or "MXN").upper())
+    currency_code = r"(?:USD|MXN|CAD|EUR|GBP)"
+    amount = rf"(?:{currency_code}\s*)?(?:[$€£]\s*)?"
+    pattern = (
+        amount + re.escape(low_text) + rf"\s*(?:{currency}\s*)?"
+        + r"(?:to|through|a|hasta|[-–—])\s*"
+        + amount + re.escape(high_text) + rf"\s*(?:{currency_code})?"
+        + r"(?:\s*(?:per\s+month|/\s*month|monthly|al\s+mes|por\s+mes))?"
+    )
+    return re.sub(pattern, rental_listing.format_monthly_rent(rental_price), value, flags=re.I)
 
-    Unlike the legacy sale listing prompt, this deterministic variant contains
-    no valuation, yield, appreciation, or speculative demand claims. It also
-    deliberately avoids CasaMigo/Webflow backlinks and document hosting.
-    """
+
+def _remove_unsupported_area_claims(value: str, *, has_built_area: bool,
+                                    has_lot_area: bool) -> str:
+    """Do not let prose generation introduce unextracted surface measurements."""
+    if has_built_area and has_lot_area:
+        return value
+    labels = []
+    if not has_built_area:
+        labels.extend(("Built\\s+Area", "Construction\\s+Area", "Surface\\s+Area"))
+    if not has_lot_area:
+        labels.extend(("Lot\\s+Area", "Lot\\s+Size", "Land\\s+Area"))
+    if labels:
+        label_pattern = "|".join(labels)
+        value = re.sub(
+            rf"(?is)<li\b[^>]*>.*?(?:{label_pattern}).*?</li>", "", value,
+        )
+    if not has_built_area:
+        value = re.sub(
+            r"(?is)<p\b[^>]*>[^<]*(?:\d[\d,.]*\s*(?:m²|sqm|"
+            r"sq\.?\s*ft\.?|square\s+(?:meters?|feet))).*?</p>",
+            "", value,
+        )
+    return value
+
+
+def _remove_duplicate_rent_from_terms(value: str) -> str:
+    """The monthly rent belongs in specifications, not twice in Rental Terms."""
+    section = re.compile(
+        r"(?is)(<h2\b[^>]*>\s*Rental Terms\s*</h2>\s*<ul\b[^>]*>)"
+        r"(.*?)</ul>"
+    )
+
+    def clean(match):
+        items = re.sub(
+            r"(?is)<li\b[^>]*>.*?\b(?:monthly\s+rent|rent\s+range|"
+            r"rent\s+per\s+month|price\s+range)\b.*?</li>",
+            "", match.group(2),
+        )
+        return match.group(1) + items + "</ul>"
+
+    return section.sub(clean, value)
+
+
+def _clean_rental_amenities(value: str) -> str:
+    """Keep location and unit specifications out of the shared-amenities list."""
+    section = re.compile(
+        r"(?is)(<h2\b[^>]*>\s*Amenities\s*</h2>\s*<ul\b[^>]*>)"
+        r"(.*?)</ul>"
+    )
+
+    def clean(match):
+        items = []
+        for item in re.findall(r"(?is)<li\b[^>]*>.*?</li>", match.group(2)):
+            plain = html.unescape(re.sub(r"(?is)<[^>]+>", " ", item))
+            location_detail = re.search(
+                r"(?i)Playa del Carmen|Luis Donaldo Colosio|Fifth Avenue|"
+                r"Quinta Avenida|\b\d+\s*meters?\b|beach access",
+                plain,
+            )
+            unit_detail = re.search(
+                r"(?i)King[- ]size bed|kitchenette|ensuite jacuzzi|"
+                r"jacuzzi in (?:the )?bathroom|studio bathroom|dedicated workspace",
+                plain,
+            )
+            shared_jacuzzi = re.search(r"(?i)(?:shared|rooftop|common).*jacuzzi", plain)
+            if location_detail or (unit_detail and not shared_jacuzzi):
+                continue
+            items.append(item)
+        return match.group(1) + "".join(items) + "</ul>"
+
+    return section.sub(clean, value)
+
+
+def _new_rental_writer():
+    """Reuse the original Wix rewriter, changing only its listing context/last section."""
+    legacy = _legacy_writer_module()
+
+    class RentalGeminiRewriter(legacy.GeminiRewriter):
+        def _get_type_context(self, listing_type: str) -> str:
+            if str(listing_type or "").strip().casefold() == "rental":
+                return (
+                    "CONTEXT: This is a RENTAL listing for prospective tenants. "
+                    "Focus on the unit, its verified features, location, monthly rent, "
+                    "and lease terms. Do not write investment, appreciation, yield, "
+                    "ROI, resale, or presale copy. Preserve qualifiers such as 'select "
+                    "units' and 'depending on the unit'. Photo captions establish what "
+                    "is visible in a photograph, not that the same view or feature is "
+                    "included in every rental. Never claim immediate occupancy, verified "
+                    "availability, or move-in readiness unless the source says so."
+                )
+            return super()._get_type_context(listing_type)
+
+        def generate_intro_html(self, dev_name, city, summary, listing_type):
+            if str(listing_type or "").strip().casefold() != "rental":
+                return super().generate_intro_html(dev_name, city, summary, listing_type)
+            result = self._generate(f"""
+                {self.style_guide}
+                {self._get_type_context(listing_type)}
+
+                TASK: Write the original Wix concise introduction (maximum 80 words)
+                for "{dev_name}" in {city}.
+                REQUIREMENTS:
+                - Wrap everything in <div style="text-align: center;">.
+                - Start with a specific, factual <h2> heading.
+                - Do not put the city or neighborhood in the heading; those have
+                  their own Wix location fields.
+                - Do not use optional unit features (such as ocean views or private
+                  gardens) as an unqualified heading claim.
+                - Write exactly three separate <p> paragraphs, each one concise sentence:
+                  (1) location and proximity facts, (2) in-unit studio features only,
+                  and
+                  (3) monthly rent and lease length if stated.
+                - Keep shared amenities out of the intro; they belong in the final
+                  amenities section.
+                - Use only SOURCE DATA. Preserve unit-select and price-range qualifiers.
+                  Do not generalize a photographed view to every unit.
+                - Do not add availability, investment returns, demand claims,
+                  appreciation, or promotional fluff.
+                - Do not name or cite source documents.
+                SOURCE DATA: {summary}
+            """)
+            if result and "<div" not in result:
+                return f'<div style="text-align: center;">{result}</div>'
+            return result
+
+        def generate_specs_and_roi(
+            self, dev_name, amenities, specs_summary, size_range, roi_info,
+            listing_type, source_facts="", lot_area_range="",
+        ):
+            if str(listing_type or "").strip().casefold() != "rental":
+                return super().generate_specs_and_roi(
+                    dev_name, amenities, specs_summary, size_range, roi_info,
+                    listing_type, source_facts=source_facts,
+                    lot_area_range=lot_area_range,
+                )
+            return self._generate(f"""
+                {self.style_guide}
+                {self._get_type_context(listing_type)}
+
+                TASK: Write the final rental-details section for "{dev_name}" using
+                the same three-section HTML structure as the original Wix writer.
+                Return HTML only. Never name or cite a source document.
+                Do not print "SECTION 1", "SECTION 2", or "SECTION 3" as visible labels.
+                Output exactly three <h2> sections, each followed by one <ul>;
+                don't add a project-overview paragraph or repeat the location description.
+
+                SECTION 1: Amenities
+                - Use an H2 and a grouped HTML <ul> with at most 6 useful bullets.
+                - Group related facts (for example: Interior, Building, Security).
+                - Emojis may follow the original house style, but keep wording concise.
+                - Include only the amenities listed here and supported by exact source facts.
+                - List shared/building amenities here only. Do not put the location,
+                  studio layout, bed, kitchenette, private bathroom, or rent in this list.
+                - Preserve qualifiers such as "select units"; don't apply a view or
+                  private garden to every unit because it appears in some photographs.
+                AMENITY LABELS: {', '.join(amenities or [])}
+                EXACT SOURCE FACTS: {source_facts}
+
+                SECTION 2: Property Specifications
+                - Use an H2 and a short HTML <ul>.
+                - Use the supplied typology, bed, bath, and in-unit features verbatim.
+                - Include the monthly rent exactly as supplied, with the currency suffix;
+                  do not convert currency or change the range.
+                - Add built area only if the supplied built-area value is non-empty.
+                - Keep built area separate from lot area. Never infer a bedroom count
+                  from a studio or infer any dimensions.
+                SPECIFICATIONS AND MONTHLY RENT: {specs_summary}
+                BUILT AREA: {size_range or "not provided"}
+                LOT AREA: {lot_area_range or "not provided"}
+
+                SECTION 3: Rental Terms
+                - Use an H2 and an HTML <ul> for the source-stated lease duration,
+                  pet policy, included costs/utilities, and excluded costs/utilities.
+                - Do not repeat the monthly rent here; it already appears in Section 2.
+                - Use only the supplied terms; don't add deposits, move-in dates,
+                  availability, or other policies that aren't given.
+                - Do NOT write an investment analysis, ROI, rental-demand, yield,
+                  appreciation, or sales section.
+                - Finish with one brief tenant-oriented CTA to ask about current
+                  availability or arrange a viewing.
+                RENTAL TERMS: {roi_info}
+            """)
+
+        def generate_long_description(self, dev_name, city, details, listing_type):
+            if str(listing_type or "").strip().casefold() != "rental":
+                return super().generate_long_description(
+                    dev_name, city, details, listing_type,
+                )
+            return self._generate(f"""
+                {self.style_guide}
+                {self._get_type_context(listing_type)}
+
+                TASK: Write the original Wix detailed property description for
+                "{dev_name}" in {city}, maximum 180 words.
+                REQUIREMENTS:
+                - Start with one descriptive HTML <h2> heading.
+                - Do not repeat the city or neighborhood in the heading; keep place
+                  details in the body and the dedicated location field.
+                - Write exactly two separate <p> paragraphs: first location and
+                  design; second the studio layout and visible interior details.
+                - Focus on architecture, location, unit layout, finishes, and interior
+                  features. Do not list shared amenities, rental terms, monthly price,
+                  or use a CTA here; those belong in the separate details section.
+                - Use direct, factual language. Do not use phrases such as "new
+                  standard", "stands apart", or "immediate occupancy".
+                - Mention a view or private garden only as a feature of select units
+                  when the source says so. A photo of one balcony does not establish
+                  the view available from every unit.
+                - The building is 650 meters from the beach; do not imply that the
+                  property itself is directly on the beach.
+                - Do not invent a floor area, bedroom count, occupancy/availability,
+                  "move-in ready" claim, or description such as "verified listing".
+                - Source document filenames and citations are internal; never print them.
+                SOURCE DATA: {details}
+            """)
+
+    return RentalGeminiRewriter(
+        api_key=config.TEXT_API_KEY,
+        model_name=config.TEXT_MODEL_ACTUAL,
+        base_url=config.TEXT_BASE_URL,
+        extra_body=(
+            {"thinking": {"type": "disabled"}}
+            if config.TEXT_DISABLE_THINKING else None
+        ),
+    )
+
+
+def _rental_long_description_source(
+    dev: dict, payload: dict, source: dict, image_evidence: list[dict],
+) -> str:
+    """Give the legacy long-description pass unit/location facts, not terms/amenities."""
+    structured = payload.get("structured") or {}
+    rental_price = structured.get("rental_price") or {}
+    source_id = str(rental_price.get("source_id") or "")
+    document_text = ""
+    for doc in db.get_documents(str(dev.get("slug") or "")):
+        if (not source_id or str(doc.get("drive_file_id") or "") != source_id
+                or not doc.get("publicly_shareable", 1)
+                or doc.get("relevance") == "mismatch"):
+            continue
+        text_path = doc.get("text_path")
+        if text_path:
+            try:
+                document_text = rental_listing.extract_info.public_document_text(
+                    Path(text_path).read_text(encoding="utf-8", errors="ignore"),
+                )
+            except OSError:
+                document_text = ""
+        break
+
+    # The original long-description pass is explicitly the architecture/location
+    # pass. Stop before the source's amenity/security/rental-terms sections, then
+    # add the photographed unit scenes that the vision review actually saw.
+    stop_section = re.compile(
+        r"(?im)^\s*(?:premium\s+amenities|amenities|amenidades|"
+        r"total\s+security|security\s+and\s+peace|seguridad\s+total|"
+        r"rental\s+rate\s+terms|rental\s+terms|condiciones\s+de\s+la\s+tarifa|"
+        r"version\s+corta|social\s+media\s+edition|edici[oó]n\s+para\s+redes)\b.*$"
+    )
+    if document_text:
+        stop = stop_section.search(document_text)
+        if stop:
+            document_text = document_text[:stop.start()]
+        document_text = re.sub(
+            r"(?im)^\s*(?:lease\s+term|price\s+range|policies|"
+            r"contrato|rango\s+de\s+precios|pol[ií]ticas)\s*:\s*.*$",
+            "", document_text,
+        )
+    if not document_text.strip():
+        document_text = str(source.get("summary") or "")
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", document_text)
+        document_text = " ".join(
+            sentence for sentence in sentences
+            if sentence.strip() and not re.search(
+                r"(?i)\b(?:amenities include|rental terms|priced at|per month|"
+                r"hoa fees|pet policy|no pets|not included|included)\b", sentence,
+            )
+        )
+
+    interior_evidence = [
+        f"- {item.get('caption')}" for item in image_evidence
+        if str(item.get("category") or "").casefold() in {
+            "interior", "showroom", "floor_plan",
+        } and item.get("caption")
+    ][:16]
+    if interior_evidence:
+        document_text += "\n\nVisually reviewed unit photographs:\n" + "\n".join(interior_evidence)
+    source_details = str(source.get("details") or "")
+    if re.search(r"(?i)ocean\s+views?[^.\n]*select", source_details):
+        document_text += (
+            "\nSource qualifier: ocean views are available only from select premium units; "
+            "do not apply the view to every studio or balcony."
+        )
+    if re.search(r"(?i)private\s+gardens?[^.\n]*select|select[^.\n]*private\s+gardens?",
+                 source_details):
+        document_text += (
+            "\nSource qualifier: private gardens are available only on select ground-floor units."
+        )
+    return document_text.strip()[:16000]
+
+
+def generate_rental_content(dev: dict, payload: dict) -> dict:
+    """Run the legacy Wix copy workflow with rental-specific context and terms."""
     structured = payload.get("structured") or {}
     rental_price = structured.get("rental_price")
     rent = rental_listing.format_monthly_rent(rental_price)
@@ -335,52 +683,108 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
 
     name = html.escape(str(source.get("development_name") or "Rental property"))
     city = html.escape(str(dev.get("location") or ""))
-    property_type = html.escape(str(
-        dev.get("property_type") or (payload.get("development") or {}).get("property_type")
-        or "property"
-    ).casefold())
-    description = _rental_safe_description(structured.get("description") or "")
-    description_html = (
-        f"<h2>About {name}</h2><p>{html.escape(description)}</p>"
-        if description else f"<h2>About {name}</h2>"
-    )
-
-    facts = []
-    for label, low_key, high_key, suffix in (
-        ("Bathrooms", "bathrooms", "bathrooms", ""),
-        ("Built area", "size_m2_min", "size_m2_max", " m²"),
-        ("Lot area", "lot_area_m2_min", "lot_area_m2_max", " m²"),
-    ):
-        value = _format_fact_range(structured.get(low_key), structured.get(high_key))
-        if value is not None:
-            facts.append(
-                f"<li><strong>{html.escape(label)}:</strong> {html.escape(value)}{suffix}</li>"
-            )
     unit_types = structured.get("unit_types") or ""
     if isinstance(unit_types, list):
         unit_labels = [str(item).strip() for item in unit_types if str(item).strip()]
     else:
         unit_labels = [str(unit_types).strip()] if str(unit_types).strip() else []
-    if unit_labels:
-        facts.append(
-            f"<li><strong>Layout:</strong> {html.escape(', '.join(unit_labels))}</li>"
-        )
-    elif (structured.get("bedrooms_min") == 0
-          and structured.get("bedrooms_max") == 0):
-        facts.append("<li><strong>Layout:</strong> Studio</li>")
-    if structured.get("garage_spaces") is not None:
-        facts.append(
-            f"<li><strong>Parking spaces:</strong> "
-            f"{html.escape(str(structured['garage_spaces']))}</li>"
-        )
-
+    if not unit_labels and structured.get("bedrooms_min") == 0:
+        unit_labels = ["Studio"]
+    layout = ", ".join(unit_labels)
+    property_label = (
+        "Studio" if any("studio" in item.casefold() for item in unit_labels)
+        else unit_labels[0] if len(unit_labels) == 1
+        else "Rental Units"
+    )
+    specs = []
+    if layout:
+        specs.append(f"Layout: {layout}")
+    for label, key in (("Bathrooms", "bathrooms"), ("Parking spaces", "garage_spaces")):
+        if structured.get(key) is not None:
+            specs.append(f"{label}: {structured[key]}")
+    source_fact_text = " ".join((
+        str(structured.get("description") or ""),
+        str(source.get("details") or ""),
+    ))
+    unit_features = []
+    for pattern, label in (
+        (r"(?i)king[- ]size\s+bed", "King-size bed"),
+        (r"(?i)kitchenette", "Kitchenette"),
+        (r"(?i)ensuite\s+jacuzzi|jacuzzi\s+in\s+(?:the\s+)?(?:private\s+)?bathroom",
+         "Ensuite jacuzzi"),
+        (r"(?i)dedicated\s+high[- ]speed\s+internet", "Dedicated high-speed internet"),
+    ):
+        if re.search(pattern, source_fact_text):
+            unit_features.append(label)
+    if unit_features:
+        specs.append("In-unit features: " + ", ".join(unit_features))
+    built_area = _format_fact_range(
+        structured.get("size_m2_min"), structured.get("size_m2_max"),
+    )
+    lot_area = _format_fact_range(
+        structured.get("lot_area_m2_min"), structured.get("lot_area_m2_max"),
+    )
+    size_range = f"{built_area} m²" if built_area else ""
+    lot_area_range = f"{lot_area} m²" if lot_area else ""
+    specs.append(f"Monthly rent: {rent}")
+    specs_summary = "; ".join(specs)
     amenities = structured.get("amenities") or []
     if isinstance(amenities, str):
         amenities = [part.strip() for part in amenities.split(",") if part.strip()]
-    amenity_items = "".join(
-        f"<li>{html.escape(str(item))}</li>"
-        for item in amenities if str(item).strip()
-    ) if isinstance(amenities, list) else ""
+    rental_terms = structured.get("rental_terms") or []
+    rental_term_evidence = "\n".join(
+        f"{term.get('label')}: {term.get('value')}"
+        for term in rental_terms if isinstance(term, dict) and term.get("value")
+    )
+    image_evidence = [
+        item for item in (source.get("image_evidence") or [])
+        if isinstance(item, dict) and item.get("caption")
+    ]
+    image_priority = {"interior": 0, "showroom": 0, "floor_plan": 1,
+                      "exterior": 2, "amenity": 3, "render": 4}
+    image_evidence.sort(key=lambda item: (
+        image_priority.get(str(item.get("category") or "").casefold(), 5),
+        str(item.get("caption") or "").casefold(),
+    ))
+    visual_lines = [
+        f"- [{item.get('category')}] {item.get('caption')}"
+        for item in image_evidence[:40]
+    ]
+    visual_evidence = (
+        "Visual review of listing photographs (only what is visible):\n"
+        + "\n".join(visual_lines)
+        if visual_lines else ""
+    )
+    full_rental_evidence = re.sub(
+        r"(?im)^\s*Public source document\s*\([^\n)]*\):\s*",
+        "Additional verified listing details:\n",
+        str(source.get("details") or ""),
+    )
+    if visual_evidence:
+        full_rental_evidence += "\n\n" + visual_evidence
+    summary = _rental_safe_description(
+        structured.get("description") or source.get("summary") or "",
+    )
+    if summary:
+        summary += f" Monthly rent: {rent}."
+    lease_term = next((
+        str(term.get("value")) for term in rental_terms
+        if isinstance(term, dict)
+        and str(term.get("label") or "").casefold() == "lease term"
+        and term.get("value")
+    ), None)
+    if lease_term:
+        summary += f" Lease term: {lease_term}."
+    details = _rental_long_description_source(dev, payload, source, image_evidence)
+    if not details:
+        details = summary
+    interior_evidence = [
+        str(item.get("caption")) for item in image_evidence
+        if str(item.get("category") or "").casefold() in {"interior", "showroom"}
+    ][:4]
+    if interior_evidence:
+        summary += " Photographed unit interiors show: " + "; ".join(interior_evidence) + "."
+
     seo_title = f"{source.get('development_name') or 'Rental'} for Rent"
     if len(seo_title) > 60:
         seo_title = seo_title[:60].rstrip(" -|,")
@@ -394,34 +798,69 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     if len(meta_description) > 155:
         meta_description = meta_description[:152].rstrip(" ,;.") + "..."
 
-    intro = (
-        f'<div style="text-align: center;"><h2>{name} for Rent</h2>'
-        f"<p>{property_type.title()} rental in {city or 'the stated location'}. "
-        f"Monthly rent: <strong>{html.escape(rent)}</strong>.</p></div>"
+    try:
+        rewriter = _new_rental_writer()
+        intro = rewriter.generate_intro_html(
+            html.unescape(name), html.unescape(city), summary, "Rental",
+        )
+        long_description = rewriter.generate_long_description(
+            html.unescape(name), html.unescape(city), details, "Rental",
+        )
+        amenities_html = rewriter.generate_specs_and_roi(
+            html.unescape(name), amenities, specs_summary, size_range,
+            rental_term_evidence, "Rental", source_facts=full_rental_evidence,
+            lot_area_range=lot_area_range,
+        )
+    except Exception as exc:
+        raise WixContentError(
+            f"Original Wix rental copy generation failed ({exc.__class__.__name__})"
+        ) from exc
+    if not all(str(value or "").strip() for value in (intro, long_description, amenities_html)):
+        raise WixContentError("Original Wix rental writer returned empty copy")
+    intro = _clean_html(intro, centered=True)
+    long_description = _clean_html(long_description)
+    amenities_html = _clean_html(amenities_html)
+    intro = _repair_rich_text_blocks(intro)
+    long_description = _repair_rich_text_blocks(long_description)
+    amenities_html = _repair_rich_text_blocks(amenities_html)
+    display_name = str(source.get("development_name") or "Rental property")
+    title_locations = [
+        dev.get("location"), dev.get("zone"), structured.get("region"),
+        source.get("region"),
+    ]
+    intro = _remove_locations_from_headings(
+        intro, name=display_name, locations=title_locations,
     )
-    rental_html = (
-        "<h2>Rental Details</h2><ul>"
-        f"<li><strong>Monthly rent:</strong> {html.escape(rent)}</li></ul>"
+    intro = _polish_rental_intro(intro, name=display_name)
+    long_description = _remove_locations_from_headings(
+        long_description, name=display_name, locations=title_locations,
     )
-    if facts:
-        rental_html += "<h2>Property Details</h2><ul>" + "".join(facts) + "</ul>"
-    description_already_covers_features = bool(re.search(
-        r"(?i)\b(?:amenities|features|pool|jacuzzi|sky bar|private garden|"
-        r"high-speed internet|security|laundry|gym|rooftop)\b", description,
-    ))
-    if amenity_items and not description_already_covers_features:
-        rental_html += "<h2>Features and Amenities</h2><ul>" + amenity_items + "</ul>"
-    rental_terms = structured.get("rental_terms") or []
-    term_items = "".join(
-        f"<li><strong>{html.escape(str(term.get('label') or 'Rental term'))}:</strong> "
-        f"{html.escape(str(term.get('value') or ''))}</li>"
-        for term in rental_terms if isinstance(term, dict) and term.get("value")
+    long_description = _ensure_long_description_heading(
+        long_description, name=display_name, property_label=property_label,
     )
-    if term_items:
-        rental_html += "<h2>Rental Terms</h2><ul>" + term_items + "</ul>"
+    long_description = _polish_rental_long_description(
+        long_description, name=display_name, property_label=property_label,
+    )
+    intro = _preserve_rental_unit_qualifiers(intro)
+    long_description = _preserve_rental_unit_qualifiers(long_description)
+    has_built_area = bool(size_range)
+    has_lot_area = bool(lot_area_range)
+    intro, long_description, amenities_html = (
+        _canonicalize_rental_price_copy(value, rental_price)
+        for value in (intro, long_description, amenities_html)
+    )
+    intro, long_description, amenities_html = (
+        _remove_unsupported_area_claims(
+            value, has_built_area=has_built_area, has_lot_area=has_lot_area,
+        )
+        for value in (intro, long_description, amenities_html)
+    )
+    amenities_html = _remove_duplicate_rent_from_terms(amenities_html)
+    amenities_html = _clean_rental_amenities(amenities_html)
+    amenities_html = _preserve_rental_unit_qualifiers(amenities_html)
     map_url = source.get("gmaps_url")
     if map_url:
-        rental_html += (
+        amenities_html += (
             '<p><a href="' + html.escape(str(map_url), quote=True)
             + '" target="_blank" rel="noopener">View location on Google Maps</a></p>'
         )
@@ -430,8 +869,8 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
         "seo_title": seo_title,
         "meta_description": meta_description,
         "intro_html": intro,
-        "description_html": description_html,
-        "amenities_html": rental_html,
+        "description_html": long_description,
+        "amenities_html": amenities_html,
         "source_hash": source_hash,
     }
 
@@ -443,7 +882,8 @@ def _clean_html(value: str, *, centered: bool = False) -> str:
     text = re.sub(r"(?i)^\s*(?:here is|sure,|certainly)[^\n]*\n", "", text)
     text = re.sub(
         r"(?is)<p(?:\s[^>]*)?>\s*SECTION\s+[123]\s*:\s*"
-        r"(?:Amenities|Asset\s+Specifications|Investment\s+Analysis\s*&\s*Market\s+Potential)\s*</p>\s*",
+        r"(?:Amenities|Asset\s+Specifications|Property\s+Specifications|Rental\s+Terms|"
+        r"Investment\s+Analysis\s*&\s*Market\s+Potential)\s*</p>\s*",
         "", text,
     )
     for heading in (
@@ -462,6 +902,107 @@ def _clean_html(value: str, *, centered: bool = False) -> str:
     text = text.replace("<h2>", '<h2 style="margin-bottom: 16px;">')
     if centered and "<div" not in text:
         text = f'<div style="text-align: center;">{text}</div>'
+    return text
+
+
+def _remove_locations_from_headings(value: str, *, name: str,
+                                    locations: list[str]) -> str:
+    """Keep city/neighborhood in body and location fields, not generated titles."""
+    def clean(match):
+        heading = match.group(2)
+        for location in sorted({str(item).strip() for item in locations if str(item).strip()},
+                               key=len, reverse=True):
+            heading = re.sub(
+                rf"(?i)\s*(?:[-–—,:|]\s*)?(?:in\s+)?{re.escape(html.escape(location))}\b",
+                "", heading,
+            )
+        heading = re.sub(r"\s+", " ", heading).strip(" -–—,:|")
+        heading = re.sub(r"(?i)\s+(?:in|at|near)$", "", heading).strip()
+        heading = re.sub(
+            r"(?i)\s+(?:with\s+)?(?:ocean[- ]view(?:\s+balcon(?:y|ies))?|"
+            r"balcon(?:y|ies)\s+with\s+ocean[- ]view|private\s+gardens?)\s*$",
+            "", heading,
+        ).strip(" -–—,:|")
+        if name and name.casefold() not in html.unescape(heading).casefold():
+            heading = f"{html.escape(name)}: {heading}"
+        return match.group(1) + heading + match.group(3)
+
+    return re.sub(r"(?is)(<h2\b[^>]*>)(.*?)(</h2>)", clean, value or "")
+
+
+def _ensure_long_description_heading(value: str, *, name: str,
+                                    property_label: str = "Studio") -> str:
+    """Enforce the legacy H2 format if the language model returns a name-only p."""
+    text = value or ""
+    first = re.match(r"(?is)^\s*<p\b[^>]*>(.*?)</p>\s*", text)
+    if first:
+        plain = html.unescape(re.sub(r"(?is)<[^>]+>", "", first.group(1))).strip()
+        tagline = bool(re.search(
+            r"(?i)\b(?:new\s+standard|luxury\s+living|resort\s+living|"
+            r"lifestyle|welcome\s+to|for\s+rent)\b", plain,
+        ))
+        if name and (plain.casefold() == name.casefold()
+                     or (name.casefold() in plain.casefold() and tagline)):
+            text = text[first.end():]
+    if not re.search(r"(?is)<h2\b", text):
+        title = html.escape(f"{name}: {property_label} Design and Location")
+        text = f'<h2 style="margin-bottom: 16px;">{title}</h2>' + text
+    return text
+
+
+def _polish_rental_long_description(value: str, *, name: str,
+                                    property_label: str = "Studio") -> str:
+    """Apply the legacy title convention and remove unsupported stock phrasing."""
+    title = html.escape(f"{name}: {property_label} Design and Location")
+    text = re.sub(
+        r"(?is)(<h2\b[^>]*>).*?(</h2>)",
+        lambda match: match.group(1) + title + match.group(2),
+        value or "", count=1,
+    )
+    text = re.sub(
+        rf"(?i){re.escape(name)}\s+introduces\s+a\s+new\s+residential\s+address\s+in",
+        f"{name} is in", text,
+    )
+    text = re.sub(r"(?i)\s+(?:within|in)\s+a\s+compact\s+footprint\b", "", text)
+    text = re.sub(r"(?i)\s*Layout details, including[^.]*\.", "", text)
+    text = re.sub(
+        r"(?i)\s*The location supports direct beach access for those who prioritize "
+        r"proximity to the shore\.?", "", text,
+    )
+    text = re.sub(
+        r"(?i),?\s*with select units offering additional features", "", text,
+    )
+    return text
+
+
+def _polish_rental_intro(value: str, *, name: str) -> str:
+    """Use a clear, location-free display heading on the tenant intro."""
+    title = html.escape(f"{name}: Long-Term Studio Rentals")
+    return re.sub(
+        r"(?is)(<h2\b[^>]*>).*?(</h2>)",
+        lambda match: match.group(1) + title + match.group(2),
+        value or "", count=1,
+    )
+
+
+def _preserve_rental_unit_qualifiers(value: str) -> str:
+    """Keep shared/optional views and gardens from becoming universal claims."""
+    return re.sub(
+        r"(?i)private\s+gardens?\s+(?:for|on|in)\s+(?:(?:the|all)\s+)?"
+        r"ground[- ]floor\s+units?",
+        "private gardens available on select ground-floor units",
+        value or "",
+    )
+
+
+def _repair_rich_text_blocks(value: str) -> str:
+    """Repair paragraph wrappers the LLM sometimes puts around H2/list blocks."""
+    text = value or ""
+    text = re.sub(r"(?is)<p\b[^>]*>\s*(?=<h2\b|<ul\b)", "", text)
+    text = re.sub(r"(?is)</h2>\s*</p>", "</h2>", text)
+    text = re.sub(r"(?is)</ul>\s*</p>", "</ul>", text)
+    text = re.sub(r"(?is)</p>\s*</p>", "</p>", text)
+    text = re.sub(r"(?is)<p\b[^>]*>\s*</p>", "", text)
     return text
 
 
@@ -534,7 +1075,8 @@ def ensure_property_fact_bullets(
             facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
 
     heading = re.search(
-        r"(?is)<h2\b[^>]*>\s*(?:Asset Specifications|Property Details)[^<]*</h2>",
+        r"(?is)<h2\b[^>]*>\s*(?:Asset Specifications|Property Details|"
+        r"Property Specifications)[^<]*</h2>",
         value or "",
     )
     if not heading:

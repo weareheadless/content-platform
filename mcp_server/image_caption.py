@@ -13,6 +13,7 @@ gallery payload so the LLM can describe images to the user.
 import base64
 import json
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -213,7 +214,7 @@ def classify_image(image_path: Path) -> dict | None:
         return None
 
 
-def caption_development_images(slug: str) -> int:
+def caption_development_images(slug: str, *, max_images: int | None = None) -> int:
     """Caption the gallery images for a development (up to the max).
 
     Only captions images that don't already have a caption. Returns the
@@ -227,11 +228,14 @@ def caption_development_images(slug: str) -> int:
     """
     if not config.IMAGE_CAPTION_ENABLED:
         return 0
+    caption_limit = config.IMAGE_CAPTION_MAX if max_images is None else int(max_images)
+    if caption_limit < 0:
+        raise ValueError("max_images must be non-negative")
 
     captioned = 0
     flagged_non_re = False
     for doc in db.get_documents(slug):
-        if captioned >= config.IMAGE_CAPTION_MAX:
+        if captioned >= caption_limit:
             break
         # Only images.
         if not doc.get("local_path") or not doc.get("local_path", "").lower().endswith(
@@ -247,6 +251,18 @@ def caption_development_images(slug: str) -> int:
                 db.update_document_real_estate(slug, doc["drive_file_id"], False)
                 flagged_non_re = True
                 log.info(f"[{slug}] flagged non-real-estate (caption) {doc.get('drive_name')}")
+            continue
+        if (doc.get("caption") and doc.get("is_real_estate") == 0
+                and is_real_estate_image({
+                    "category": doc.get("caption_category"),
+                    "caption": doc.get("caption"),
+                    "is_real_estate": False,
+                })):
+            db.update_document_real_estate(slug, doc["drive_file_id"], True)
+            log.info(
+                f"[{slug}] restored property photo from room caption "
+                f"{doc.get('drive_name')}"
+            )
             continue
         if doc.get("caption"):
             continue
@@ -277,6 +293,10 @@ def caption_development_images(slug: str) -> int:
 # Categories that are clearly NOT a property photo — used to reject images
 # that shouldn't be in the gallery (a person speaking, logo, event, etc.).
 NON_REAL_ESTATE_CATEGORIES = {"document", "other"}
+REAL_ESTATE_IMAGE_CATEGORIES = {
+    "construction", "showroom", "interior", "exterior", "amenity",
+    "floor_plan", "render",
+}
 
 # Caption keywords that strongly indicate the image is NOT a property photo —
 # a person speaking/presenting, an event/party, a crowd, etc. The vision model
@@ -295,8 +315,11 @@ _NON_REAL_ESTATE_CAPTION_KEYWORDS = (
 
 def _caption_is_non_real_estate(caption: str) -> bool:
     """True if a caption clearly describes a person/event photo (not property)."""
-    low = (caption or "").lower()
-    return any(k in low for k in _NON_REAL_ESTATE_CAPTION_KEYWORDS)
+    normalized = " ".join(re.findall(r"[a-z0-9]+", (caption or "").casefold()))
+    return any(
+        re.search(rf"\b{re.escape(keyword.strip().casefold())}\b", normalized)
+        for keyword in _NON_REAL_ESTATE_CAPTION_KEYWORDS
+    )
 
 
 def is_real_estate_image(result: dict | None) -> bool:
@@ -315,9 +338,15 @@ def is_real_estate_image(result: dict | None) -> bool:
     caption = (result.get("caption") or "").strip()
     if _caption_is_non_real_estate(caption):
         return False
+    category = str(result.get("category") or "").strip().casefold()
+    # Qwen sometimes marks staged room photographs as is_real_estate=false
+    # while classifying them as showroom/interior and describing the room in
+    # the caption. That contradiction should not discard the apartment itself.
+    if category in REAL_ESTATE_IMAGE_CATEGORIES and caption:
+        return True
     if "is_real_estate" in result:
         return bool(result.get("is_real_estate", True))
-    return (result.get("category") or "other").strip() not in NON_REAL_ESTATE_CATEGORIES
+    return category not in NON_REAL_ESTATE_CATEGORIES
 
 
 def _folder_of(path: str) -> str:

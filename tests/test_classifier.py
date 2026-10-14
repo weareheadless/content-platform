@@ -186,10 +186,10 @@ class GalleryCurationTest(unittest.TestCase):
         ]
 
         selected = classifier.select_gallery_images(
-            images, limit=8, fill_to_limit=True, rental=True,
+            images, limit=10, fill_to_limit=True, rental=True,
         )
         names = [image["name"] for image in selected]
-        self.assertEqual(len(selected), 8)
+        self.assertEqual(len(selected), 10)
         self.assertLess(names.index("bedroom.jpg"), names.index("pool-1.jpg"))
         self.assertLess(names.index("living.jpg"), names.index("pool-1.jpg"))
         self.assertLessEqual(sum(
@@ -203,6 +203,31 @@ class GalleryCurationTest(unittest.TestCase):
         assessment = classifier.gallery_image_assessment(image, rental=True)
         self.assertEqual(assessment["scene"], "balcony")
         self.assertEqual(assessment["family"], "exterior")
+
+    def test_rental_selector_uses_a_full_studio_view_as_the_gallery_hero(self):
+        images = [
+            {"name": "bedroom.jpg", "category": "showroom",
+             "caption": "Furnished bedroom with wooden cabinetry and TV"},
+            {"name": "pool.jpg", "category": "amenity",
+             "caption": "Rooftop pool with city view"},
+            {"name": "studio-wide.jpg", "category": "interior",
+             "caption": "Furnished studio interior with bed, dining table, and kitchenette"},
+        ]
+        selected = classifier.select_gallery_images(images, limit=3, rental=True)
+        self.assertEqual(selected[0]["name"], "studio-wide.jpg")
+
+    def test_gallery_fill_does_not_reintroduce_duplicate_captions(self):
+        images = [
+            {"name": "bedroom.jpg", "category": "interior", "caption": "Studio bedroom with bed"},
+            {"name": "pool-1.jpg", "category": "amenity", "caption": "Rooftop pool with ocean view"},
+            {"name": "pool-copy.jpg", "category": "amenity", "caption": "Rooftop pool with ocean view"},
+            {"name": "kitchen.jpg", "category": "interior", "caption": "Studio kitchenette with dining table"},
+        ]
+        selected = classifier.select_gallery_images(
+            images, limit=6, fill_to_limit=True, rental=True,
+        )
+        captions = [image["caption"] for image in selected]
+        self.assertEqual(captions.count("Rooftop pool with ocean view"), 1)
 
 
 class SelectFilesForDownloadTest(unittest.TestCase):
@@ -285,6 +310,21 @@ class SelectFilesForDownloadTest(unittest.TestCase):
         # showroom should be first (gold mine), then pool (medium), then defaults.
         self.assertEqual(images[0]["name"], "showroom_model.jpg")
         self.assertEqual(images[1]["name"], "pool_amenities.jpg")
+
+    def test_rental_image_candidates_deduplicate_copies_across_drive_subfolders(self):
+        files = [
+            {**_file("bedroom.jpg", "image/jpeg", "other", "Unit 501"),
+             "md5Checksum": "same-photo"},
+            {**_file("bedroom-copy.jpg", "image/jpeg", "other", "Unit PB001"),
+             "md5Checksum": "same-photo"},
+            {**_file("kitchen.jpg", "image/jpeg", "other", "Unit PB001"),
+             "md5Checksum": "kitchen-photo"},
+        ]
+        selected = classifier.select_files_for_download(
+            files, max_files=20, max_images=10, max_other=3,
+            deduplicate_images=True,
+        )
+        self.assertEqual({file["name"] for file in selected}, {"bedroom.jpg", "kitchen.jpg"})
 
     def test_download_candidate_pool_balances_filename_scenes_before_vision_review(self):
         files = [

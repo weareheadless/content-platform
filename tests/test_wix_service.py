@@ -207,6 +207,64 @@ class WixFieldMappingTest(unittest.TestCase):
 
 
 class WixSyncWorkflowTest(unittest.TestCase):
+    def test_rental_sync_places_ten_selected_photos_in_main_slider_and_rest_below(self):
+        dev = {
+            "slug": "gallery-rental", "name": "Gallery Listing", "location": "Tulum",
+            "status": "Rental", "property_type": "Condo",
+            "lifecycle_state": "active", "data_state": "current",
+        }
+        payload = {
+            "development": {"status": "Rental", "property_type": "Condo"},
+            "structured": {
+                "listing_type": "Rental", "rental_price": {
+                    "status": "found", "amount": 25000, "currency": "MXN",
+                    "period": "month",
+                },
+            },
+            "gallery": [{"name": f"photo-{index}.jpg", "caption": f"Photo {index}"}
+                        for index in range(13)],
+            "documents": {"primary": [], "secondary": []},
+        }
+        gallery_items = [{
+            "type": "image", "src": f"wix:image://photo-{index}",
+            "description": f"Photo {index}", "alt": f"Photo {index}",
+        } for index in range(13)]
+        with mock.patch.object(wix_service.config, "WIX_SYNC_ENABLED", True), \
+             mock.patch.object(wix_service.config, "WIX_API_KEY", "test-key"), \
+             mock.patch.object(wix_service.config, "WIX_SITE_ID", "site-id"), \
+             mock.patch.object(wix_service.config, "WIX_COLLECTION_ID", "collection-id"), \
+             mock.patch.object(wix_service.db, "get_development", return_value=dev), \
+             mock.patch.object(wix_service.db, "get_current_drive_mapping", return_value={
+                 "mapping_state": "verified", "folder_kind": "development_root",
+             }), \
+             mock.patch.object(wix_service.db, "get_wix_link", return_value=None), \
+             mock.patch.object(wix_service.db, "get_documents", return_value=[]), \
+             mock.patch.object(wix_service.db, "save_wix_link"), \
+             mock.patch.object(wix_service, "_gallery_items", return_value=gallery_items), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 {"dataItems": []},
+                 {"dataItem": {"id": "gallery-item", "data": {
+                     "title": "Gallery Listing", "_publishStatus": "DRAFT",
+                 }}},
+                 {"dataItems": [{"id": "gallery-item", "data": {
+                     "title": "Gallery Listing", "_publishStatus": "DRAFT",
+                 }}]},
+             ]) as request:
+            wix_service.sync_development(
+                "gallery-rental",
+                confirmation=wix_service.confirmation_token("gallery-rental"),
+                payload_override=payload,
+                generated_content_override={
+                    "seo_title": "Gallery Listing for Rent",
+                    "meta_description": "Studio rental",
+                    "intro_html": "intro", "description_html": "description",
+                    "amenities_html": "rental details",
+                },
+            )
+        item_fields = request.call_args_list[1].kwargs["json"]["dataItem"]["data"]
+        self.assertEqual(len(item_fields["mediagallery"]), 10)
+        self.assertEqual(len(item_fields["mediaGalleryBottom"]), 3)
+
     def test_missing_config_blocks_writes(self):
         with mock.patch.object(wix_service.config, "WIX_SYNC_ENABLED", False), \
              mock.patch.object(wix_service.config, "WIX_API_KEY", "key"), \

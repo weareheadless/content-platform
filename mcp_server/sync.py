@@ -555,7 +555,8 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
 
 def sync_development(dev: dict, dry_run: bool = False,
                      force_price: bool = False,
-                     force_full: bool = False) -> dict:
+                     force_full: bool = False,
+                     image_caption_limit: int | None = None) -> dict:
     """Check EVERY field for one development and fill what's missing.
 
     Steps:
@@ -672,7 +673,9 @@ def sync_development(dev: dict, dry_run: bool = False,
 
     # ── Image captions + category (once per dev, capped) ──
     if not dry_run:
-        n = image_caption.caption_development_images(slug)
+        n = (image_caption.caption_development_images(slug)
+             if image_caption_limit is None else
+             image_caption.caption_development_images(slug, max_images=image_caption_limit))
         if n > 0:
             stats["captions"] += n
             log.info(f"[{slug}] captioned {n} images")

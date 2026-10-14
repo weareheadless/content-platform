@@ -26,13 +26,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import (  # noqa: E402
     catalog, classifier, config, db, development_service, drive,
-    job_service, mapping_service, rental_listing, sync, wix_content, wix_service,
+    job_service, mapping_service, rental_listing, scan_service, sync, wix_content, wix_service,
 )
 
 log = logging.getLogger("create_rental_listing_from_drive")
 SOURCE_NAME = "rental_drive_url"
 ACTOR = "rental-drive-import"
 WAIT_SECONDS = 20 * 60
+MAX_RENTAL_PHOTO_CANDIDATES = 80
 
 
 class RentalImportError(RuntimeError):
@@ -133,23 +134,51 @@ def _rental_development(drive_url: str, *, actor: str = ACTOR) -> tuple[dict, di
     return db.get_development(dev["slug"]) or dev, mapping
 
 
-def _selected_drive_files(folder_id: str) -> list[dict]:
-    snapshot = drive.list_folder_snapshot(folder_id)
+def _rental_photo_limits(files: list[dict]) -> dict:
+    image_candidates = [
+        file for file in files
+        if str(file.get("mimeType") or "").startswith("image/")
+        and file.get("doc_type") not in {
+            "brochure", "price_list", "availability_map", "financing_plan",
+        }
+    ]
+    unique = set()
+    for file in image_candidates:
+        digest = str(file.get("md5Checksum") or "").strip().casefold()
+        identity = ("md5", digest) if digest else (
+            "id", str(file.get("id") or file.get("path") or file.get("name") or "")
+        )
+        unique.add(identity)
+    photo_count = min(len(unique), MAX_RENTAL_PHOTO_CANDIDATES)
+    if not photo_count:
+        return {}
+    return {
+        "max_images": photo_count,
+        # Reserve space for the key rental PDF and up to two source videos.
+        "max_files": max(config.MAX_FILES_PER_DEV, photo_count + 5),
+        "deduplicate_images": True,
+    }
+
+
+def _selected_drive_files(snapshot, *, rental: bool = False) -> tuple[list[dict], dict]:
     if snapshot.status != "complete":
         raise RentalImportError(
             f"Drive source is {snapshot.status}; refusing to use a partial file snapshot"
         )
     files = classifier.classify_documents(list(snapshot.files))
     files = [item for item in files if item.get("doc_type") != "skip"]
-    return classifier.select_files_for_download(
-        files, max_files=config.MAX_FILES_PER_DEV,
-        max_images=config.MAX_IMAGES_PER_DEV,
+    limits = _rental_photo_limits(files) if rental else {}
+    selected = classifier.select_files_for_download(
+        files, max_files=limits.get("max_files", config.MAX_FILES_PER_DEV),
+        max_images=limits.get("max_images", config.MAX_IMAGES_PER_DEV),
         max_other=config.MAX_OTHER_DOCS_PER_DEV,
         max_per_type=config.MAX_DOCS_PER_TYPE,
+        deduplicate_images=bool(limits.get("deduplicate_images")),
     )
+    return selected, limits
 
 
-def _catalog_matches_drive(dev: dict, folder_id: str) -> bool:
+def _catalog_matches_drive(dev: dict, selected: list[dict]) -> bool:
     """Skip duplicate extraction work when the current catalog matches Drive."""
     if dev.get("data_state") != "current":
         return False
@@ -157,7 +186,6 @@ def _catalog_matches_drive(dev: dict, folder_id: str) -> bool:
               if row.get("publicly_shareable", 1)]
     if not stored:
         return False
-    selected = _selected_drive_files(folder_id)
     stored_by_id = {str(row.get("drive_file_id") or ""): row for row in stored}
     stored_by_md5: dict[str, list[dict]] = {}
     for row in stored:
@@ -187,27 +215,74 @@ def _catalog_matches_drive(dev: dict, folder_id: str) -> bool:
     return True
 
 
-def _ingest_and_extract(dev: dict, mapping: dict) -> dict:
+def _ingest_and_extract(dev: dict, mapping: dict, *, rental: bool = False) -> dict:
     slug = dev["slug"]
-    if _catalog_matches_drive(dev, mapping["folder_id"]):
+    snapshot = drive.list_folder_snapshot(mapping["folder_id"])
+    selected, limits = _selected_drive_files(snapshot, rental=rental)
+    if _catalog_matches_drive(dev, selected):
         return {"reused_current_catalog": True, "ingest_job_id": None,
-                "extraction": "skipped; Drive snapshot matches current catalog"}
+                "extraction": "skipped; Drive snapshot matches current catalog",
+                "rental_photos_inspected": len([
+                    file for file in selected
+                    if str(file.get("mimeType") or "").startswith("image/")
+                ])}
     key = f"rental-drive-import:{slug}:{mapping['folder_id']}:{int(time.time())}"
+    progress = {"rental_listing": rental, "mapping_id": mapping["id"]}
+    progress.update(limits)
     ingest_job = job_service.enqueue(
         "initial_ingest", slug, requested_by=ACTOR,
-        progress={"rental_listing": True, "mapping_id": mapping["id"]},
+        progress=progress,
         idempotency_key=key,
     )
     _wait_for_job(ingest_job.get("id"))
     current = db.get_development(slug)
     if not current or current.get("data_state") != "current":
         raise RentalImportError("Drive ingestion completed without current catalog data")
+    rental_direct_ingest = False
+    if rental and not _catalog_matches_drive(current, selected):
+        # A long-running catalog worker may still be on the generic 12-photo
+        # budget. The rental pipeline carries its expanded, hash-deduplicated
+        # selection explicitly and finishes that selection locally rather than
+        # silently accepting a catalog that only contains the first few Drive
+        # images.
+        from scripts import crawl_basetotal_pdfs
 
+        scan_service.record_snapshot(
+            current, snapshot, mapping_revision=mapping.get("revision", 0),
+        )
+        direct_result = crawl_basetotal_pdfs.process_development(
+            dict(current, drive_folder_id=mapping["folder_id"], drive_url=mapping.get("folder_url")),
+            snapshot=snapshot,
+            max_files=limits["max_files"], max_images=limits["max_images"],
+            deduplicate_images=True,
+        )
+        if direct_result.get("status") != "done":
+            raise RentalImportError(
+                "expanded rental photo ingestion failed: "
+                + str(direct_result.get("error") or direct_result.get("status"))
+            )
+        scan_service.mark_ingestion_complete(slug)
+        current = db.get_development(slug) or current
+        rental_direct_ingest = True
+
+    photo_document_count = sum(
+        str(document.get("local_path") or "").lower().endswith(
+            (".webp", ".jpg", ".jpeg", ".png")
+        )
+        for document in db.get_documents(slug)
+    )
     # Extraction is intentionally the local catalog synchronizer, not the
     # scanner. The scanner performs routine Webflow updates, so it is forbidden
     # in this Wix-only path.
-    sync_stats = sync.sync_development(current, force_price=True, force_full=True)
-    return {"ingest_job_id": ingest_job.get("id"), "extraction": sync_stats}
+    sync_stats = sync.sync_development(
+        current,
+        image_caption_limit=photo_document_count if rental else None,
+    )
+    return {
+        "ingest_job_id": ingest_job.get("id"), "extraction": sync_stats,
+        "rental_direct_ingest": rental_direct_ingest,
+        "rental_photos_inspected": photo_document_count if rental else 0,
+    }
 
 
 def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tuple[dict, dict]:
@@ -285,7 +360,7 @@ def create_rental_listing(drive_url: str, *, google_maps_url: str | None = None)
         db.update_development_fields(dev["slug"], {"status": "Rental"})
         dev = db.get_development(dev["slug"]) or dev
 
-    ingest = _ingest_and_extract(dev, mapping)
+    ingest = _ingest_and_extract(dev, mapping, rental=True)
     dev = db.get_development(dev["slug"]) or dev
     payload = catalog.build_payload(dev, include_published=False)
     documents = db.get_documents(dev["slug"])

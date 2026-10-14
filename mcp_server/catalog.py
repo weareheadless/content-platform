@@ -733,7 +733,8 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         "rental", "rent", "for rent", "long term rental", "short term rental",
     }
     gallery = classifier.select_gallery_images(
-        gallery_candidates, limit=8, fill_to_limit=rental_listing,
+        gallery_candidates, limit=13 if rental_listing else 8,
+        fill_to_limit=rental_listing,
         rental=rental_listing,
     )
     # Internal ranking metadata is not part of the public MCP payload.

@@ -170,7 +170,11 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
     return downloaded
 
 
-def process_development(dev: dict, snapshot: drive.DriveSnapshot | None = None) -> dict:
+def process_development(
+    dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
+    max_files: int | None = None, max_images: int | None = None,
+    deduplicate_images: bool = False,
+) -> dict:
     """Crawl a single development. Returns a summary dict."""
     slug = dev["slug"]
     folder_id = dev.get("drive_folder_id")
@@ -240,13 +244,15 @@ def process_development(dev: dict, snapshot: drive.DriveSnapshot | None = None) 
 
     # Select a bounded, prioritized subset to download (key docs first, then
     # a small gallery + a few "other" docs). Never download everything.
-    files = classifier.select_files_for_download(
-        files,
-        max_files=config.MAX_FILES_PER_DEV,
-        max_images=config.MAX_IMAGES_PER_DEV,
-        max_other=config.MAX_OTHER_DOCS_PER_DEV,
-        max_per_type=config.MAX_DOCS_PER_TYPE,
-    )
+    selection_args = {
+        "max_files": max_files or config.MAX_FILES_PER_DEV,
+        "max_images": max_images or config.MAX_IMAGES_PER_DEV,
+        "max_other": config.MAX_OTHER_DOCS_PER_DEV,
+        "max_per_type": config.MAX_DOCS_PER_TYPE,
+    }
+    if deduplicate_images:
+        selection_args["deduplicate_images"] = True
+    files = classifier.select_files_for_download(files, **selection_args)
     log.info(f"[{slug}] Selected {len(files)} files to download (budget "
              f"{config.MAX_FILES_PER_DEV})")
 

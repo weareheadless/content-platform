@@ -99,6 +99,17 @@ def _snapshot(dev: dict, mapping: dict) -> tuple[drive.DriveSnapshot, dict]:
 def _run_initial_ingest(job: dict, *, remap: bool = False) -> dict:
     dev = _development(job)
     mapping = _verified_root_mapping(dev)
+    requested = _job_progress(job)
+    max_files = requested.get("max_files")
+    max_images = requested.get("max_images")
+    try:
+        max_files = int(max_files) if max_files is not None else None
+        max_images = int(max_images) if max_images is not None else None
+    except (TypeError, ValueError) as exc:
+        raise JobExecutionError("initial-ingest file limits must be integers") from exc
+    if ((max_files is not None and not 1 <= max_files <= 120)
+            or (max_images is not None and not 1 <= max_images <= 120)):
+        raise JobExecutionError("initial-ingest file limits must be between 1 and 120")
     progress = _with_progress(
         job, stage="snapshot", mapping_id=mapping["id"],
         mapping_revision=mapping["revision"],
@@ -127,7 +138,14 @@ def _run_initial_ingest(job: dict, *, remap: bool = False) -> dict:
     from crawl_basetotal_pdfs import process_development
 
     job_service.update(job["id"], stage="ingest", progress=progress)
-    result = process_development(scan_dev, snapshot=snapshot)
+    if max_files is None and max_images is None and not requested.get("deduplicate_images"):
+        result = process_development(scan_dev, snapshot=snapshot)
+    else:
+        result = process_development(
+            scan_dev, snapshot=snapshot,
+            max_files=max_files, max_images=max_images,
+            deduplicate_images=bool(requested.get("deduplicate_images")),
+        )
     if result.get("status") != "done":
         raise JobExecutionError(result.get("error") or "initial ingest did not finish")
 

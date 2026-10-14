@@ -475,7 +475,7 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
     documents = db.get_documents(dev["slug"])
     by_name = {str(doc.get("drive_name") or ""): doc for doc in documents if doc.get("local_path")}
     result = []
-    for index, image in enumerate(images[:8]):
+    for index, image in enumerate(images[:13]):
         name = str(image.get("name") or "").strip()
         url = str(image.get("url") or "").strip()
         source_doc = by_name.get(name)
@@ -654,8 +654,8 @@ def sync_development(dev_slug: str, *, confirmation: str,
     gallery = _gallery_items(dev, payload, headers)
     if gallery:
         fields[WIX_FIELD_BY_KEY["main_image"]] = gallery[0]["src"]
-        fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery[:-3] if len(gallery) > 3 else gallery
-        fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery[-3:] if len(gallery) > 3 else []
+        fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery[:10]
+        fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery[10:13]
 
     stored = db.get_wix_link(dev_slug)
     item = None

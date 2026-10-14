@@ -453,11 +453,11 @@ _GALLERY_SCENE_SCORES = {
     "unknown": 30,
 }
 _RENTAL_GALLERY_SCENE_SCORES = {
-    "bedroom": 132, "living": 126, "kitchen": 122, "showroom": 118,
-    "interior": 114, "balcony": 108, "building": 100, "exterior": 98,
-    "pool": 88, "garden": 86, "other_amenity": 78, "gym": 74,
-    "bathroom": 70, "floor_plan": 48, "hallway": 12, "render": 38,
-    "unknown": 25,
+    "bedroom": 132, "living": 128, "kitchen": 126, "showroom": 118,
+    "interior": 116, "bathroom": 102, "balcony": 78, "pool": 55,
+    "gym": 50, "other_amenity": 45, "garden": 42, "building": 38,
+    "exterior": 38, "floor_plan": 32, "hallway": 25, "render": 20,
+    "unknown": 15,
 }
 _GALLERY_SCENE_LIMITS = {
     "pool": 2, "garden": 2, "building": 2, "balcony": 2, "kitchen": 2, "living": 2,
@@ -467,9 +467,9 @@ _GALLERY_SCENE_LIMITS = {
 }
 _RENTAL_GALLERY_SCENE_LIMITS = {
     **_GALLERY_SCENE_LIMITS,
-    "bedroom": 3, "living": 3, "kitchen": 3, "showroom": 3,
-    "interior": 3, "balcony": 2, "building": 3, "garden": 3,
-    "pool": 2,
+    "bedroom": 4, "living": 4, "kitchen": 3, "showroom": 3,
+    "interior": 4, "bathroom": 2, "balcony": 2, "building": 1,
+    "exterior": 1, "garden": 1, "pool": 1,
 }
 
 
@@ -498,7 +498,11 @@ def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
         if match:
             matches.append((match.start(), scene_name))
     if matches:
-        scene = min(matches)[1]
+        # A staged/furnished bedroom is still a bedroom photo, not a generic
+        # showroom. Use showroom only when the caption has no more-specific
+        # room, exterior, or amenity subject.
+        specific_matches = [match for match in matches if match[1] != "showroom"]
+        scene = min(specific_matches or matches)[1]
     if scene is None:
         if category in {"pool", "garden", "exterior", "building"}:
             scene = "pool" if category == "pool" else "garden" if category == "garden" else "building"
@@ -537,6 +541,10 @@ def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
     for term, points in quality_terms.items():
         if term in searchable_all:
             score += points
+    if rental and re.search(r"\bstudio\s+interior\b", searchable_caption):
+        # A comprehensive shot of the offered unit is a better rental hero
+        # image than another pool/exterior angle.
+        score += 18
     if any(term in searchable_all for term in ("close up", "detail shot", "mirror reflecting", "at resort")):
         score -= 5
 
@@ -625,10 +633,15 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
     duplicate_keys: set[str] = set()
     selected = []
     scene_limits = _RENTAL_GALLERY_SCENE_LIMITS if rental else _GALLERY_SCENE_LIMITS
+    rental_interior_target = max(0, limit - min(2, limit)) if rental else 0
     while candidates and len(selected) < limit:
         eligible = [item for item in candidates
                     if scene_counts.get(item["scene"], 0)
                     < scene_limits.get(item["scene"], 1)]
+        if rental and len(selected) < rental_interior_target:
+            interior_eligible = [item for item in eligible if item["family"] == "interior"]
+            if interior_eligible:
+                eligible = interior_eligible
         if not eligible:
             break
 
@@ -637,7 +650,10 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
             family = item["family"]
             value = item["score"]
             value += 16 if scene_counts.get(scene, 0) == 0 else -10 * scene_counts[scene]
-            value += 8 if family_counts.get(family, 0) == 0 else -3 * family_counts[family]
+            if rental:
+                value += 0 if family_counts.get(family, 0) == 0 else -2 * family_counts[family]
+            else:
+                value += 8 if family_counts.get(family, 0) == 0 else -3 * family_counts[family]
             if item["duplicate_key"] and item["duplicate_key"] in duplicate_keys:
                 value -= 1000
             return (value, -item["index"])
@@ -659,7 +675,16 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
         selected_ids = {id(image) for image in selected}
         remainder = [item for item in candidates if id(item["image"]) not in selected_ids]
         remainder.sort(key=lambda item: (-item["score"], item["index"]))
-        selected.extend(item["image"] for item in remainder[:limit - len(selected)])
+        fallback_duplicates = set(duplicate_keys)
+        for item in remainder:
+            duplicate_key = item["duplicate_key"]
+            if duplicate_key and duplicate_key in fallback_duplicates:
+                continue
+            selected.append(item["image"])
+            if duplicate_key:
+                fallback_duplicates.add(duplicate_key)
+            if len(selected) >= limit:
+                break
     return selected
 
 
@@ -691,7 +716,8 @@ def detect_image_tag(file: dict) -> str | None:
 
 def select_files_for_download(files: list[dict], max_files: int,
                               max_images: int, max_other: int,
-                              max_per_type: int = 2) -> list[dict]:
+                              max_per_type: int = 2,
+                              deduplicate_images: bool = False) -> list[dict]:
     """Select which classified files to download, respecting a per-dev budget.
 
     Prioritizes the key documents (brochure, price list, availability,
@@ -739,6 +765,19 @@ def select_files_for_download(files: list[dict], max_files: int,
                 and f.get("doc_type") in KEY_DOC_TYPES)]
     images = [f for f in files if f.get("mimeType", "").startswith("image/")
               and f.get("doc_type") not in KEY_DOC_TYPES]
+    if deduplicate_images:
+        unique_images = []
+        seen_images = set()
+        for image in images:
+            digest = str(image.get("md5Checksum") or "").strip().casefold()
+            identity = ("md5", digest) if digest else (
+                "id", str(image.get("id") or image.get("path") or image.get("name") or "")
+            )
+            if identity in seen_images:
+                continue
+            seen_images.add(identity)
+            unique_images.append(image)
+        images = unique_images
     videos = [f for f in files if f.get("mimeType", "").startswith("video/")]
 
     selected: list[dict] = []
