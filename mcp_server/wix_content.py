@@ -296,9 +296,11 @@ def _rental_safe_description(value: str) -> str:
         sentence = " ".join(sentence.split())
         if not sentence or sale_claim.search(sentence):
             continue
-        # Rental price is separately sourced and quoted in Rental Details. Strip
-        # any unrelated purchase/asking amount embedded in legacy prose.
-        sentence = money.sub("", sentence)
+        # Rental price is separately sourced and quoted in Rental Details.
+        # Drop price sentences entirely rather than leaving broken prose after
+        # removing a purchase amount from the middle of a sentence.
+        if money.search(sentence):
+            continue
         sentence = re.sub(r"\s+([,.;:])", r"\1", sentence)
         sentence = " ".join(sentence.split()).strip(" ,;:-")
         if sentence:
@@ -392,10 +394,22 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
         rental_html += "<h2>Property Specifications</h2><ul>" + "".join(facts) + "</ul>"
     if amenity_items:
         rental_html += "<h2>Source-Reported Features and Amenities</h2><ul>" + amenity_items + "</ul>"
-    rental_html += (
-        "<p>Lease duration, deposit, included utilities, and move-in date are stated "
-        "only when confirmed in the source material; contact the listing agent to confirm any terms not shown.</p>"
+    rental_terms = structured.get("rental_terms") or []
+    term_items = "".join(
+        f"<li><strong>{html.escape(str(term.get('label') or 'Rental term'))}:</strong> "
+        f"{html.escape(str(term.get('value') or ''))}<br><small>"
+        f"Source: {html.escape(str(term.get('source_document') or 'source document'))}. "
+        f"Quote: {html.escape(str(term.get('source_quote') or ''))}</small></li>"
+        for term in rental_terms if isinstance(term, dict) and term.get("value")
     )
+    if term_items:
+        rental_html += "<h2>Source-Reported Rental Terms</h2><ul>" + term_items + "</ul>"
+        rental_html += "<p>Confirm lease terms and current availability directly with the listing agent.</p>"
+    else:
+        rental_html += (
+            "<p>Lease duration, deposit, included utilities, pet policy, and move-in date "
+            "are not specified in the supplied source material; please confirm with the listing agent.</p>"
+        )
     source_hash = _source_hash(dev, payload)
     return {
         "seo_title": seo_title,

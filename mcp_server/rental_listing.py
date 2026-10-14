@@ -15,6 +15,14 @@ _DRIVE_FOLDER_ID = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
 _RENT_MARKER = re.compile(
     r"(?i)\b(?:rent(?:al|ing)?|renta(?:r|s)?|alquiler|arrendamiento)\b"
 )
+_RENT_PRICE_LABEL = re.compile(
+    r"(?i)\b(?:price|price\s+range|monthly\s+rate|rental\s+rate|rental\s+price|"
+    r"precio|rango\s+de\s+precios|tarifa)\b"
+)
+_RENT_COST_LABEL = re.compile(
+    r"(?i)\b(?:hoa|maintenance|property\s+tax|predial|water|utilities|deposit|"
+    r"security\s+deposit|cleaning\s+fee|fee|cuota|mantenimiento|impuesto|agua)\b"
+)
 _MONTH_MARKER = re.compile(
     r"(?i)\b(?:monthly|per\s+month|month(?:ly)?|mensual(?:es)?|por\s+mes|al\s+mes|mes)\b|"
     r"/(?:mo|month|mes)\b"
@@ -43,6 +51,11 @@ _TEXT_DOC_TYPES = {
     "brochure", "price_list", "availability_map", "financing_plan",
     "technical_specs", "finishes_list", "master_plan", "promo", "other",
 }
+_KNOWN_CITIES = (
+    "Playa del Carmen", "Puerto Aventuras", "Puerto Morelos", "Isla Mujeres",
+    "Cancun", "Tulum", "Cozumel", "Bacalar", "Akumal", "Mahahual",
+    "Holbox", "Chemuyil", "Xpu-Ha",
+)
 
 
 def normalize_drive_folder_url(value: str) -> tuple[str, str]:
@@ -149,8 +162,22 @@ def extract_monthly_rent(documents: list[dict]) -> dict:
         except OSError:
             continue
         public_text = extract_info.public_document_text(raw_text)
+        rental_document = bool(
+            _RENT_MARKER.search(doc.get("drive_name") or "")
+            or _RENT_MARKER.search(public_text)
+        )
         for line, context in _lines_with_context(public_text):
-            if not _RENT_MARKER.search(context):
+            money_matches = list(_MONEY.finditer(line))
+            direct_rent_context = bool(_RENT_MARKER.search(context))
+            monthly_price_context = bool(
+                rental_document and _MONTH_MARKER.search(line)
+                and (_RENT_PRICE_LABEL.search(line)
+                     or any(match.group("prefix") or match.group("suffix")
+                            for match in money_matches))
+            )
+            if not direct_rent_context and not monthly_price_context:
+                continue
+            if _RENT_COST_LABEL.match(line):
                 continue
             month_in_context = bool(_MONTH_MARKER.search(context))
             other_period_on_line = bool(_OTHER_PERIOD.search(line))
@@ -159,8 +186,35 @@ def extract_monthly_rent(documents: list[dict]) -> dict:
                 continue
             if _SALE_MARKER.search(line):
                 continue
-            money_matches = list(_MONEY.finditer(line))
             if not money_matches:
+                continue
+            is_explicit_range = (
+                len(money_matches) == 2
+                and bool(re.search(r"(?i)\b(?:to|through|a|hasta)\b|[-–—]",
+                                   line[money_matches[0].end():money_matches[1].start()]))
+            )
+            if is_explicit_range:
+                first, second = money_matches
+                first_amount, second_amount = (
+                    parse_amount(first.group("amount")),
+                    parse_amount(second.group("amount")),
+                )
+                first_currency = _currency_for_match(first, context)
+                second_currency = _currency_for_match(second, context)
+                if (first_amount and second_amount and first_currency
+                        and first_currency == second_currency):
+                    observations.append({
+                        "amount": min(first_amount, second_amount),
+                        "amount_max": max(first_amount, second_amount),
+                        "currency": first_currency,
+                        "period": "month",
+                        "period_basis": "source" if month_in_context
+                        else "rental_workflow_monthly_convention",
+                        "source_quote": (line if _RENT_MARKER.search(line)
+                                         or _MONTH_MARKER.search(line) else context)[:500],
+                        "source_document": doc.get("drive_name") or "source document",
+                        "source_id": doc.get("drive_file_id"),
+                    })
                 continue
             # On a source line such as "2 bedrooms — Monthly rent: MXN 25,000",
             # do not mistake the bedroom count for the rent. Prefer currency-
@@ -194,9 +248,30 @@ def extract_monthly_rent(documents: list[dict]) -> dict:
                     "source_id": doc.get("drive_file_id"),
                 })
 
+    # A repeated advertised starting amount and a more informative source range
+    # are one fact when the single value is one endpoint of that range.
+    ranges = [row for row in observations if row.get("amount_max") is not None]
+    if ranges:
+        range_keys = {(row["amount"], row["amount_max"], row["currency"]) for row in ranges}
+        if len(range_keys) > 1:
+            return {
+                "status": "conflicting",
+                "observations": [
+                    {**row, "amount": float(row["amount"]),
+                     "amount_max": float(row["amount_max"])} for row in ranges
+                ],
+            }
+        lower, upper, range_currency = next(iter(range_keys))
+        observations = [
+            row for row in observations
+            if row.get("amount_max") is not None
+            or row["currency"] != range_currency
+            or row["amount"] not in {lower, upper}
+        ]
+
     unique = {}
     for observation in observations:
-        key = (observation["amount"], observation["currency"])
+        key = (observation["amount"], observation.get("amount_max"), observation["currency"])
         unique.setdefault(key, observation)
     if not unique:
         return {"status": "unavailable", "observations": []}
@@ -204,13 +279,90 @@ def extract_monthly_rent(documents: list[dict]) -> dict:
         return {
             "status": "conflicting",
             "observations": [
-                {**row, "amount": float(row["amount"])} for row in unique.values()
+                {**row, "amount": float(row["amount"]),
+                 **({"amount_max": float(row["amount_max"])}
+                    if row.get("amount_max") is not None else {})}
+                for row in unique.values()
             ],
         }
     result = next(iter(unique.values()))
     result["amount"] = float(result["amount"])
+    if result.get("amount_max") is not None:
+        result["amount_max"] = float(result["amount_max"])
     result["status"] = "found"
     return result
+
+
+def extract_rental_terms(documents: list[dict]) -> list[dict]:
+    """Extract explicitly labeled rental terms with their source quotes."""
+    patterns = (
+        ("Lease term", re.compile(r"(?i)^\s*(?:lease\s+term|term|contrato)\s*[:\-]\s*(.+?)\s*$")),
+        ("Pet policy", re.compile(
+            r"(?i)^\s*(?:policies|policy|pets|mascotas)\s*[:\-]\s*(.+?)\s*$"
+        )),
+        ("Included costs/utilities", re.compile(
+            r"(?i)^\s*(?:included|incluido|incluye)\s*[:\-]\s*(.+?)\s*$"
+        )),
+        ("Excluded costs/utilities", re.compile(
+            r"(?i)^\s*(?:not\s+included|excluded|no\s+incluye|no\s+incluido)\s*[:\-]\s*(.+?)\s*$"
+        )),
+        ("Security deposit", re.compile(
+            r"(?i)^\s*(?:security\s+)?deposit(?:o)?\s*[:\-]\s*(.+?)\s*$"
+        )),
+    )
+    results = []
+    seen = set()
+    for doc in documents or []:
+        if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
+            continue
+        if catalog.effective_document_type(doc.get("dev_slug") or "", doc) not in _TEXT_DOC_TYPES:
+            continue
+        text_path = doc.get("text_path")
+        if not text_path:
+            continue
+        try:
+            raw = Path(text_path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        public_text = extract_info.public_document_text(raw)
+        lines = [" ".join(part.split()) for part in public_text.splitlines()]
+        for index, line in enumerate(lines):
+            if not line:
+                continue
+            for label, pattern in patterns:
+                match = pattern.match(line)
+                if not match:
+                    continue
+                source_key = doc.get("drive_file_id") or doc.get("drive_name")
+                key = (source_key, label)
+                # The public source may repeat the same term in a translated
+                # section. Keep its first (usually English) copy per document,
+                # but still retain conflicting observations from other files.
+                if key in seen:
+                    break
+                continuation = ""
+                if index + 1 < len(lines):
+                    next_line = lines[index + 1]
+                    if next_line and not re.match(
+                        r"(?i)^\s*(?:[-•]|lease\s+term|term\s*:|contract\s*:|"
+                        r"contrato\s*:|policies\s*:|price\s+range\s*:|rango\s+de\s+precios\s*:|"
+                        r"included\s*:|not\s+included\s*:|included|not\s+included|incluido\s*:|no\s+incluido\s*:)",
+                        next_line,
+                    ):
+                        continuation = next_line
+                quote = (line + (" " + continuation if continuation else ""))[:500]
+                value = " ".join((match.group(1) + (" " + continuation if continuation else "")).split())
+                value = value.strip(" .;-")
+                if not value or key in seen:
+                    break
+                seen.add(key)
+                results.append({
+                    "label": label, "value": value, "source_quote": quote,
+                    "source_document": doc.get("drive_name") or "source document",
+                    "source_id": doc.get("drive_file_id"),
+                })
+                break
+    return results
 
 
 def format_monthly_rent(rental_price: dict | None) -> str | None:
@@ -218,10 +370,47 @@ def format_monthly_rent(rental_price: dict | None) -> str | None:
         return None
     try:
         amount = Decimal(str(rental_price["amount"]))
+        amount_max = (Decimal(str(rental_price["amount_max"]))
+                      if rental_price.get("amount_max") is not None else None)
     except (KeyError, InvalidOperation, TypeError):
         return None
     currency = str(rental_price.get("currency") or "").upper()
     if amount <= 0 or currency not in {"USD", "MXN", "CAD", "EUR", "GBP"}:
         return None
     rendered = f"{amount:,.2f}".rstrip("0").rstrip(".")
+    if amount_max is not None:
+        rendered_max = f"{amount_max:,.2f}".rstrip("0").rstrip(".")
+        return f"{currency} {rendered}–{rendered_max} / month"
     return f"{currency} {rendered} / month"
+
+
+def extract_listing_city(dev: dict, documents: list[dict]) -> str | None:
+    """Return a known city explicitly present in the Drive folder or source text."""
+    folder_name = str(dev.get("name") or "")
+    for city in _KNOWN_CITIES:
+        if re.search(rf"(?i)\b{re.escape(city)}\b", folder_name):
+            return city
+
+    labeled_locations = []
+    for doc in documents or []:
+        if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
+            continue
+        if not doc.get("text_path"):
+            continue
+        try:
+            text = extract_info.public_document_text(
+                Path(doc["text_path"]).read_text(encoding="utf-8", errors="ignore"),
+            )
+        except OSError:
+            continue
+        labeled_locations.extend(
+            match.group(1)
+            for match in re.finditer(
+                r"(?im)^\s*(?:location|ubicaci[oó]n)\s*:\s*(.{1,160})$", text,
+            )
+        )
+    for location in labeled_locations:
+        for city in _KNOWN_CITIES:
+            if re.search(rf"(?i)\b{re.escape(city)}\b", location):
+                return city
+    return None

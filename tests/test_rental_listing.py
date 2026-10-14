@@ -83,6 +83,24 @@ class MonthlyRentExtractionTest(unittest.TestCase):
         self.assertEqual(result["status"], "conflicting")
         self.assertEqual(len(result["observations"]), 2)
 
+    def test_explicit_lease_policy_and_included_cost_terms_keep_quotes(self):
+        result = rental_listing.extract_rental_terms([
+            self._doc(
+                "Lease Term: 12 Months (Long-Term)\n"
+                "Contrato: 12 Meses (Largo Plazo)\n"
+                "Policies: No pets allowed\n"
+                "Included: Building maintenance fees (HOA) and water service.\n"
+                "Not Included: Electricity is strictly separate and must be paid based on your\n"
+                "individual consumption."
+            )
+        ])
+        terms = {row["label"]: row for row in result}
+        self.assertEqual(terms["Lease term"]["value"], "12 Months (Long-Term)")
+        self.assertEqual(terms["Pet policy"]["value"], "No pets allowed")
+        self.assertIn("water service", terms["Included costs/utilities"]["source_quote"])
+        self.assertEqual(sum(term["label"] == "Lease term" for term in result), 1)
+        self.assertIn("individual consumption", terms["Excluded costs/utilities"]["source_quote"])
+
 
 class WixRentalContentTest(unittest.TestCase):
     def setUp(self):
@@ -103,6 +121,9 @@ class WixRentalContentTest(unittest.TestCase):
                 "price_range": "USD 350,000", "currency": "USD",
                 "bedrooms_min": 2, "bedrooms_max": 2, "bathrooms": 2,
                 "size_m2_min": 90, "size_m2_max": 90,
+                "rental_terms": [{"label": "Lease term", "value": "12 months",
+                                  "source_quote": "Lease term: 12 months",
+                                  "source_document": "Rental terms.pdf"}],
                 "amenities": ["pool", "gym"],
             },
             "gallery": [], "documents": {"primary": [], "secondary": []},
@@ -118,6 +139,7 @@ class WixRentalContentTest(unittest.TestCase):
         self.assertIn("MXN 25,000 / month", generated["intro_html"])
         self.assertIn("Renta mensual MXN 25,000 por mes", generated["amenities_html"])
         self.assertIn("Monthly rent", generated["amenities_html"])
+        self.assertIn("Lease term:</strong> 12 months", generated["amenities_html"])
         self.assertNotIn("350,000", generated["intro_html"] + generated["description_html"] + generated["amenities_html"])
         self.assertNotIn("Investment Analysis", generated["amenities_html"])
         self.assertNotIn("yield", generated["amenities_html"].casefold())

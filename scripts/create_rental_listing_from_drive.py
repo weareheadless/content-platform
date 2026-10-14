@@ -25,8 +25,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import (  # noqa: E402
-    catalog, db, development_service, drive, job_service, mapping_service,
-    rental_listing, sync, wix_content, wix_service,
+    catalog, classifier, config, db, development_service, drive, extract_info,
+    job_service, mapping_service, rental_listing, sync, wix_content, wix_service,
 )
 
 log = logging.getLogger("create_rental_listing_from_drive")
@@ -133,8 +133,65 @@ def _rental_development(drive_url: str, *, actor: str = ACTOR) -> tuple[dict, di
     return db.get_development(dev["slug"]) or dev, mapping
 
 
+def _selected_drive_files(folder_id: str) -> list[dict]:
+    snapshot = drive.list_folder_snapshot(folder_id)
+    if snapshot.status != "complete":
+        raise RentalImportError(
+            f"Drive source is {snapshot.status}; refusing to use a partial file snapshot"
+        )
+    files = classifier.classify_documents(list(snapshot.files))
+    files = [item for item in files if item.get("doc_type") != "skip"]
+    return classifier.select_files_for_download(
+        files, max_files=config.MAX_FILES_PER_DEV,
+        max_images=config.MAX_IMAGES_PER_DEV,
+        max_other=config.MAX_OTHER_DOCS_PER_DEV,
+        max_per_type=config.MAX_DOCS_PER_TYPE,
+    )
+
+
+def _catalog_matches_drive(dev: dict, folder_id: str) -> bool:
+    """Skip duplicate extraction work when the current catalog matches Drive."""
+    if dev.get("data_state") != "current":
+        return False
+    stored = [row for row in db.get_documents(dev["slug"])
+              if row.get("publicly_shareable", 1)]
+    if not stored:
+        return False
+    selected = _selected_drive_files(folder_id)
+    stored_by_id = {str(row.get("drive_file_id") or ""): row for row in stored}
+    stored_by_md5: dict[str, list[dict]] = {}
+    for row in stored:
+        if row.get("md5"):
+            stored_by_md5.setdefault(str(row["md5"]), []).append(row)
+    if not selected:
+        return False
+    for item in selected:
+        current = stored_by_id.get(str(item.get("id") or ""))
+        if current is None and item.get("md5Checksum"):
+            current = next((row for row in stored_by_md5.get(str(item["md5Checksum"]), [])
+                            if row.get("doc_type_override") or row.get("doc_type") == item.get("doc_type")),
+                           None)
+        if current is None:
+            return False
+        if current.get("doc_type_override"):
+            item["doc_type"] = current["doc_type_override"]
+        if current.get("doc_type") != item.get("doc_type"):
+            return False
+        source_md5, stored_md5 = item.get("md5Checksum"), current.get("md5")
+        if source_md5 and stored_md5:
+            if str(source_md5) != str(stored_md5):
+                return False
+        elif (item.get("modifiedTime") and current.get("modified_time")
+              and str(item["modifiedTime"]) != str(current["modified_time"])):
+            return False
+    return True
+
+
 def _ingest_and_extract(dev: dict, mapping: dict) -> dict:
     slug = dev["slug"]
+    if _catalog_matches_drive(dev, mapping["folder_id"]):
+        return {"reused_current_catalog": True, "ingest_job_id": None,
+                "extraction": "skipped; Drive snapshot matches current catalog"}
     key = f"rental-drive-import:{slug}:{mapping['folder_id']}:{int(time.time())}"
     ingest_job = job_service.enqueue(
         "initial_ingest", slug, requested_by=ACTOR,
@@ -174,14 +231,28 @@ def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tup
 
     payload = dict(payload or {})
     structured = dict(payload.get("structured") or {})
+    if not structured.get("description") and rental_price.get("source_id"):
+        source_extraction = extract_info.get_extraction(
+            dev["slug"], rental_price["source_id"],
+        )
+        source_description = ((source_extraction or {}).get("data") or {}).get("description")
+        if source_description:
+            structured["description"] = source_description
     structured["listing_type"] = "Rental"
     structured["rental_price"] = rental_price
     structured["monthly_rent_display"] = rental_listing.format_monthly_rent(rental_price)
+    structured["rental_terms"] = rental_listing.extract_rental_terms(documents)
     structured["price_range"] = None
     structured["currency"] = rental_price["currency"]
     payload["structured"] = structured
     development = dict(payload.get("development") or {})
     development.update({"status": "Rental", "price_range": None})
+    city = dev.get("location") or rental_listing.extract_listing_city(dev, documents)
+    if city:
+        development["location"] = city
+        if not dev.get("location"):
+            dev["location"] = city
+            db.update_development_fields(dev["slug"], {"location": city})
     payload["development"] = development
     dev["status"] = "Rental"
     dev["price_range"] = None
@@ -215,6 +286,7 @@ def create_rental_listing(drive_url: str) -> dict:
         "development": {"slug": dev["slug"], "name": dev["name"], "status": "Rental"},
         "monthly_rent": {
             "amount": rental_price["amount"], "currency": rental_price["currency"],
+            "amount_max": rental_price.get("amount_max"),
             "period": "month", "period_basis": rental_price["period_basis"],
             "source_document": rental_price["source_document"],
             "source_quote": rental_price["source_quote"],

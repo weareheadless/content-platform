@@ -61,9 +61,10 @@ def _rental_payload(dev: dict, payload: dict) -> dict:
         return payload
     result = dict(payload)
     structured = dict(result.get("structured") or {})
+    documents = db.get_documents(dev["slug"])
     rent = structured.get("rental_price")
     if not isinstance(rent, dict) or rent.get("status") != "found":
-        rent = rental_listing.extract_monthly_rent(db.get_documents(dev["slug"]))
+        rent = rental_listing.extract_monthly_rent(documents)
     if rent.get("status") != "found" or not rental_listing.format_monthly_rent(rent):
         reason = (
             "monthly rent sources conflict" if rent.get("status") == "conflicting"
@@ -73,11 +74,15 @@ def _rental_payload(dev: dict, payload: dict) -> dict:
     structured.update({
         "listing_type": "Rental", "rental_price": rent,
         "monthly_rent_display": rental_listing.format_monthly_rent(rent),
+        "rental_terms": structured.get("rental_terms") or rental_listing.extract_rental_terms(documents),
         "price_range": None, "currency": rent["currency"],
     })
     result["structured"] = structured
     development = dict(result.get("development") or {})
     development.update({"status": "Rental", "price_range": None})
+    city = dev.get("location") or rental_listing.extract_listing_city(dev, documents)
+    if city:
+        development["location"] = city
     result["development"] = development
     return result
 
@@ -155,6 +160,7 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     payload = payload if isinstance(payload, dict) else catalog.build_payload(dev)
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
+    rental = wix_content.is_rental_listing(dev, structured)
     generated_content = generated_content or {}
     name = str(dev.get("name") or dev.get("slug") or "").strip()
     location = str(dev.get("location") or development.get("location") or "").strip()
@@ -209,7 +215,6 @@ def build_fields(dev: dict, payload: dict | None = None, *,
             f"<h2>{html.escape(name)} Property Overview</h2><p>{html.escape(summary)}</p>"
         )
 
-    rental = wix_content.is_rental_listing(dev, structured)
     if rental:
         price_range = wix_content.rental_listing.format_monthly_rent(
             structured.get("rental_price"),
