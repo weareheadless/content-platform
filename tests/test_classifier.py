@@ -100,7 +100,85 @@ class ScoreImageTest(unittest.TestCase):
         self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_HIGH)
 
 
+class GalleryCurationTest(unittest.TestCase):
+    def test_vision_captions_prevent_bathrooms_from_dominating_magia_gallery(self):
+        images = [
+            {"name": "IMG_9127.jpg", "category": "showroom",
+             "caption": "Modern bedroom with blue accent wall and marble bathroom"},
+            {"name": "IMG_9128.jpg", "category": "interior",
+             "caption": "Bathroom with marble walls and vessel sink"},
+            {"name": "IMG_9129.jpg", "category": "interior",
+             "caption": "Bathroom with marble walls and glass shower enclosure"},
+            {"name": "IMG_9130.jpg", "category": "interior",
+             "caption": "Bathroom vanity with view into bedroom with large windows"},
+            {"name": "IMG_9131.jpg", "category": "showroom",
+             "caption": "Bright bedroom with large windows and white furniture"},
+            {"name": "IMG_9132.jpg", "category": "interior",
+             "caption": "Hallway with large mirror reflecting a bedroom and blue wall"},
+            {"name": "IMG_9137.jpg", "category": "amenity",
+             "caption": "Gym with cardio equipment overlooking a pool area"},
+            {"name": "IMG_9138.jpg", "category": "amenity",
+             "caption": "Indoor gym with treadmills and weight machines"},
+            {"name": "IMG_9139.jpg", "category": "amenity",
+             "caption": "Swimming pool area with lounge chairs and palm trees"},
+            {"name": "IMG_9140.jpg", "category": "amenity",
+             "caption": "Swimming pool with lounge chairs and umbrellas at resort"},
+            {"name": "IMG_9141.jpg", "category": "amenity",
+             "caption": "Outdoor lounge seating on grassy garden area"},
+            {"name": "IMG_9142.jpg", "category": "amenity",
+             "caption": "Swimming pool with lounge chairs and pergola at resort"},
+        ]
+
+        selected = classifier.select_gallery_images(images, limit=8)
+        names = [image["name"] for image in selected]
+
+        self.assertIn("IMG_9139.jpg", names)
+        self.assertIn("IMG_9141.jpg", names)
+        self.assertIn("IMG_9131.jpg", names)
+        self.assertIn("IMG_9137.jpg", names)
+        self.assertEqual(sum(
+            classifier.gallery_image_assessment(image)["scene"] == "bathroom"
+            for image in selected
+        ), 1)
+        self.assertLessEqual(sum(
+            classifier.gallery_image_assessment(image)["scene"] == "pool"
+            for image in selected
+        ), 2)
+        self.assertEqual(names, [image["name"] for image in
+                                 classifier.select_gallery_images(images, limit=8)])
+
+    def test_gallery_curation_filters_non_real_estate_and_construction(self):
+        images = [
+            {"name": "pool.jpg", "category": "amenity", "caption": "Pool with palm trees"},
+            {"name": "event.jpg", "category": "other", "caption": "Real estate community event",
+             "is_real_estate": 0},
+            {"name": "construction.jpg", "category": "exterior", "caption": "Building exterior",
+             "fresh_tag": "construction"},
+        ]
+        self.assertEqual(
+            [image["name"] for image in classifier.select_gallery_images(images)],
+            ["pool.jpg"],
+        )
+
+    def test_gallery_assessment_prefers_captioned_scenes_over_bathroom_filename_keywords(self):
+        bathroom = {"name": "bathroom_01.jpg", "category": "interior",
+                    "caption": "Bathroom vanity and shower"}
+        pool = {"name": "IMG_001.jpg", "category": "amenity",
+                "caption": "Swimming pool with garden and lounge chairs"}
+
+        self.assertGreater(
+            classifier.gallery_image_assessment(pool)["score"],
+            classifier.gallery_image_assessment(bathroom)["score"],
+        )
+
+
 class SelectFilesForDownloadTest(unittest.TestCase):
+    def test_spanish_price_list_in_pesos(self):
+        self.assertEqual(
+            classifier.classify_file("LISTA EN PESOS OCTUBRE 2025.pdf", "", "application/pdf"),
+            "price_list",
+        )
+
     def test_prioritizes_key_docs(self):
         files = [
             _file("photo1.jpg", "image/jpeg", "other"),
@@ -174,6 +252,24 @@ class SelectFilesForDownloadTest(unittest.TestCase):
         # showroom should be first (gold mine), then pool (medium), then defaults.
         self.assertEqual(images[0]["name"], "showroom_model.jpg")
         self.assertEqual(images[1]["name"], "pool_amenities.jpg")
+
+    def test_download_candidate_pool_balances_filename_scenes_before_vision_review(self):
+        files = [
+            *[_file(f"bathroom_{i:02}.jpg", "image/jpeg", "other", "Photos")
+              for i in range(8)],
+            _file("bedroom_main.jpg", "image/jpeg", "other", "Photos"),
+            _file("pool_garden.jpg", "image/jpeg", "other", "Photos"),
+            _file("living_room.jpg", "image/jpeg", "other", "Photos"),
+        ]
+        selected = classifier.select_files_for_download(
+            files, max_files=20, max_images=8, max_other=3,
+        )
+        images = [file["name"] for file in selected if file["mimeType"].startswith("image/")]
+
+        self.assertEqual(len(images), 8)
+        self.assertIn("pool_garden.jpg", images)
+        self.assertIn("bedroom_main.jpg", images)
+        self.assertIn("living_room.jpg", images)
 
     def test_construction_images_included_not_excluded(self):
         """Construction progress images are included (not excluded anymore)."""

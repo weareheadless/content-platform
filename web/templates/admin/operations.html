@@ -5,16 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>Operations / MCP</title>
-  <link rel="stylesheet" href="/admin.css">
+  <link rel="stylesheet" href="/admin.css?v=20261008-manual-wix">
 </head>
 <body class="operations-body">
 <main class="shell operations-shell">
-  <header class="operations-head">
+  <header class="operations-head focus-head">
     <div>
       <a class="back ops-back" href="/operations">Casamigo MCP</a>
-      <p class="eyebrow">Operations / field desk</p>
-      <h1>Keep the catalog moving.</h1>
-      <p class="sub">A live handoff from source observation to reviewed MCP and Webflow publication. Nothing publishes from this screen without an explicit action.</p>
+      <p class="eyebrow">Operations / quick-win desk</p>
+      <h1>Clear the easy work first.</h1>
+      <p class="sub">Every development appears in the order it can move forward: ready work, one-fix work, then deeper reviews. Open a record only when the next step needs more context.</p>
     </div>
     <div class="ops-pulse" aria-live="polite">
       <span id="ops-live-dot" class="live-dot is-loading" aria-hidden="true"></span>
@@ -26,97 +26,104 @@
     </div>
   </header>
 
-  <p id="ops-notice" class="notice" role="status" aria-live="polite" hidden></p>
+  <p id="ops-notice" class="notice{% if error %} error{% elif notice %} success{% endif %}" role="status" aria-live="polite"{% if not error and not notice %} hidden{% endif %}>{{ error or notice or '' }}</p>
 
-  <section class="ops-system-strip" aria-label="Pipeline systems">
-    <div class="system-state" id="system-source"><span class="system-state-dot" aria-hidden="true"></span><div><small>BaseTotal Drive</small><strong>--</strong><em>--</em></div></div>
-    <div class="system-state" id="system-scanner"><span class="system-state-dot" aria-hidden="true"></span><div><small>Scanner</small><strong>--</strong><em>--</em></div></div>
-    <div class="system-state" id="system-mcp"><span class="system-state-dot" aria-hidden="true"></span><div><small>Local MCP</small><strong>--</strong><em>--</em></div></div>
-    <div class="system-state" id="system-jobs"><span class="system-state-dot" aria-hidden="true"></span><div><small>Jobs</small><strong>--</strong><em>--</em></div></div>
-    <div class="system-state" id="system-webflow"><span class="system-state-dot" aria-hidden="true"></span><div><small>Webflow</small><strong>--</strong><em>--</em></div></div>
-  </section>
-
-  <section class="ops-metrics" aria-label="Pipeline summary">
-    <button class="ops-metric metric-signal" type="button" data-filter="source_new">
-      <span>New in BaseTotal</span><strong id="metric-new-upstream">--</strong><small>folders awaiting a decision</small>
-    </button>
-    <button class="ops-metric metric-signal" type="button" data-filter="source_changes">
-      <span>Source changes</span><strong id="metric-source-changes">--</strong><small>fresh observations to review</small>
-    </button>
-    <button class="ops-metric metric-warn" type="button" data-filter="mcp_blocked">
-      <span>MCP needs action</span><strong id="metric-needs-mcp">--</strong><small>readiness blockers</small>
-    </button>
-    <button class="ops-metric metric-ready" type="button" data-filter="mcp_ready">
-      <span>MCP ready</span><strong id="metric-mcp-ready">--</strong><small>safe to review for publish</small>
-    </button>
-    <button class="ops-metric" type="button" data-filter="webflow_needs">
-      <span>Webflow queue</span><strong id="metric-needs-webflow">--</strong><small>identity or readiness review</small>
-    </button>
-    <button class="ops-metric metric-ready" type="button" data-filter="webflow_ready">
-      <span>Webflow ready</span><strong id="metric-webflow-ready">--</strong><small>approved listing drafts</small>
-    </button>
-    <div class="ops-metric ops-metric-static">
-      <span>Active jobs</span><strong id="metric-active-jobs">--</strong><small id="metric-failed-jobs">-- failed recently</small>
+  <section class="focus-deck" aria-labelledby="focus-heading">
+    <div class="focus-deck-copy">
+      <p class="section-kicker">Start here</p>
+      <h2 id="focus-heading">The next safe move</h2>
+      <p id="focus-next" class="focus-next">Loading the listings ready for their first Webflow publish…</p>
     </div>
-    <button class="ops-metric metric-warn" type="button" data-filter="failed_jobs">
-      <span>Failed jobs</span><strong id="metric-failed-count">--</strong><small>inspect before retrying</small>
+    <nav class="focus-tabs" aria-label="Development queue views">
+      <button class="focus-tab is-active" type="button" data-focus-view="quick">Quick wins</button>
+      <button class="focus-tab" type="button" data-focus-view="attention">Needs attention</button>
+      <button class="focus-tab" type="button" data-focus-view="all">All developments</button>
+    </nav>
+  </section>
+
+  <section class="focus-metrics" aria-label="Quick-win summary">
+    <button class="focus-metric is-ready" type="button" data-filter="ready_to_publish">
+      <span>First publish ready</span><strong id="metric-ready-now">--</strong><small>safe to create in Webflow</small>
+    </button>
+    <button class="focus-metric is-easy" type="button" data-filter="quick_fix">
+      <span>First publish: one fix</span><strong id="metric-quick-fixes">--</strong><small>clear one blocker, then publish</small>
+    </button>
+    <button class="focus-metric is-attention" type="button" data-filter="needs_attention">
+      <span>Needs attention</span><strong id="metric-needs-attention">--</strong><small>first-publish or auto-update blockers</small>
     </button>
   </section>
 
-  <form id="ops-filters" class="ops-filters" autocomplete="off">
-    <label class="ops-search"><span class="sr-only">Search developments</span><input id="ops-query" type="search" placeholder="Search by development or slug"></label>
-    <label><span class="sr-only">City</span><input id="ops-city" type="search" placeholder="City"></label>
-    <label><span class="sr-only">Source state</span><select id="ops-source-state">
-      <option value="">All source states</option>
-       <option value="not_observed">Not observed</option>
-       <option value="up_to_date">Up to date</option>
-       <option value="changes_available">Changes available</option>
-       <option value="unavailable">Unavailable</option>
-    </select></label>
-    <label><span class="sr-only">MCP state</span><select id="ops-mcp-state">
-      <option value="">All MCP states</option>
-      <option value="blocked">MCP blocked</option>
-      <option value="ready">MCP ready</option>
-      <option value="published">MCP published</option>
-      <option value="absent">MCP absent</option>
-    </select></label>
-    <label><span class="sr-only">Webflow state</span><select id="ops-webflow-state">
-      <option value="">All Webflow states</option>
-      <option value="blocked">Webflow blocked</option>
-      <option value="ready">Webflow ready</option>
-      <option value="published">Webflow published</option>
-      <option value="linked">Webflow linked</option>
-      <option value="absent">Needs Webflow review</option>
-      <option value="processing">Webflow processing</option>
-    </select></label>
-    <label><span class="sr-only">Missing field</span><select id="ops-missing-field">
-      <option value="">Any readiness blockers</option>
-      <option value="city">Missing city</option>
-      <option value="location">Missing map location</option>
-      <option value="region">Missing region</option>
-      <option value="price">Missing price</option>
-      <option value="description">Missing description</option>
-      <option value="images">Missing images</option>
-      <option value="source">Source not ready</option>
-    </select></label>
-    <label class="ops-check"><input id="ops-recent-change" type="checkbox"> Recent changes</label>
-    <button class="button" type="submit">Filter</button>
-    <button id="ops-clear-filters" class="button secondary" type="button">Clear</button>
-  </form>
+  <section id="manual-drive-intake" class="ops-panel manual-intake-panel" aria-labelledby="manual-intake-heading">
+    <div class="ops-panel-head compact-head">
+      <div><p class="section-kicker">Manual source</p><h2 id="manual-intake-heading">Add a development outside BaseTotal</h2></div>
+    </div>
+    <p class="hint">Paste an existing Google Drive folder URL. This creates a protected candidate and queues source verification; it does not publish to either website.</p>
+    <form method="post" action="/candidate" class="admin-form manual-intake-form">
+      <label>Development name<input name="name" required maxlength="160" placeholder="Development name"></label>
+      <label>Google Drive folder URL<input name="drive_url" type="url" required maxlength="1000" placeholder="https://drive.google.com/drive/folders/…" autocomplete="off"></label>
+      <label>Slug <span class="optional">optional</span><input name="slug" maxlength="160" placeholder="generated-from-name"></label>
+      <button class="button" type="submit">Add candidate</button>
+    </form>
+  </section>
 
-  <div class="ops-layout">
+  <details class="ops-advanced-filters">
+    <summary>Search and advanced filters</summary>
+    <form id="ops-filters" class="ops-filters" autocomplete="off">
+      <label class="ops-search"><span class="sr-only">Search developments</span><input id="ops-query" type="search" placeholder="Search a development"></label>
+      <label><span class="sr-only">City</span><input id="ops-city" type="search" placeholder="City"></label>
+      <label><span class="sr-only">Source state</span><select id="ops-source-state">
+        <option value="">All source states</option>
+        <option value="not_observed">Not observed</option>
+        <option value="up_to_date">Up to date</option>
+        <option value="changes_available">Changes available</option>
+        <option value="unavailable">Unavailable</option>
+      </select></label>
+      <label><span class="sr-only">MCP state</span><select id="ops-mcp-state">
+        <option value="">All MCP states</option>
+        <option value="blocked">MCP blocked</option>
+        <option value="ready">MCP ready</option>
+        <option value="published">MCP published</option>
+        <option value="absent">MCP absent</option>
+      </select></label>
+      <label><span class="sr-only">Webflow state</span><select id="ops-webflow-state">
+        <option value="">All Webflow states</option>
+        <option value="blocked">Webflow blocked</option>
+        <option value="ready">Webflow ready</option>
+        <option value="published">Webflow published</option>
+        <option value="linked">Webflow linked</option>
+        <option value="absent">Needs Webflow review</option>
+        <option value="processing">Webflow processing</option>
+      </select></label>
+      <label><span class="sr-only">Missing field</span><select id="ops-missing-field">
+        <option value="">Any readiness blocker</option>
+        <option value="city">Missing city</option>
+        <option value="location">Missing map location</option>
+        <option value="region">Missing region</option>
+        <option value="price">Missing price</option>
+        <option value="description">Missing description</option>
+        <option value="images">Missing images</option>
+        <option value="source">Source not ready</option>
+      </select></label>
+      <label class="ops-check"><input id="ops-recent-change" type="checkbox"> Recent changes</label>
+      <button class="button" type="submit">Apply</button>
+      <button id="ops-clear-filters" class="button secondary" type="button">Clear</button>
+    </form>
+  </details>
+
+  <div class="ops-layout quick-win-layout">
     <section class="ops-panel ops-development-panel" aria-labelledby="development-heading">
       <div class="ops-panel-head">
         <div>
           <p class="section-kicker">Pipeline inventory</p>
-          <h2 id="development-heading">Developments</h2>
+          <h2 id="development-heading">Quick-win queue</h2>
         </div>
         <span id="ops-result-count" class="ops-count">Loading...</span>
       </div>
+      <p id="quick-queue-context" class="queue-context">Listings ready for their first Webflow publish, with the fewest blockers first. Published listings update automatically.</p>
       <div class="ops-table-wrap">
-        <table class="ops-table">
-           <thead><tr><th scope="col">Development</th><th scope="col">Source</th><th scope="col">Local data</th><th scope="col">MCP</th><th scope="col">Webflow</th><th scope="col">Last change</th><th scope="col">Action</th></tr></thead>
-          <tbody id="ops-development-rows"><tr><td colspan="7" class="ops-empty">Loading the current projection...</td></tr></tbody>
+        <table class="ops-table quick-win-table">
+          <thead><tr><th scope="col">Development</th><th scope="col">Next step</th><th scope="col">Needs attention</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead>
+          <tbody id="ops-development-rows"><tr><td colspan="5" class="ops-empty">Loading the current projection...</td></tr></tbody>
         </table>
       </div>
       <div class="ops-pager">
@@ -129,55 +136,61 @@
     </section>
 
     <aside class="ops-rail">
-      <section class="ops-panel ops-scanner-panel" aria-labelledby="scanner-heading">
-        <div class="ops-panel-head compact-head">
-          <div><p class="section-kicker">Source observer</p><h2 id="scanner-heading">BaseTotal Drive</h2></div>
-          <span id="scanner-status" class="status-chip">--</span>
-        </div>
-        <p id="scanner-detail" class="ops-copy">No scanner run has been observed yet.</p>
-        <dl class="ops-mini-facts">
-          <div><dt>Run</dt><dd id="scanner-run-id">--</dd></div>
-          <div><dt>Folders</dt><dd id="scanner-target-count">--</dd></div>
-          <div><dt>Completed</dt><dd id="scanner-completed-at">--</dd></div>
-          </dl>
-      </section>
-
-      <section class="ops-panel" aria-labelledby="daily-heading">
-        <div class="ops-panel-head compact-head">
-          <div><p class="section-kicker">Daily handoff</p><h2 id="daily-heading">Actions today</h2></div>
-          <span id="daily-status" class="status-chip">--</span>
-        </div>
-        <p id="daily-headline" class="ops-copy">Waiting for the daily scanner summary.</p>
-        <div id="daily-actions" class="ops-events"><p class="ops-empty">No actions loaded.</p></div>
-      </section>
-
-      <section class="ops-panel" aria-labelledby="inbox-heading">
-        <div class="ops-panel-head compact-head">
-          <div><p class="section-kicker">Unclaimed sources</p><h2 id="inbox-heading">Source inbox</h2></div>
-          <span id="inbox-count" class="ops-count">0</span>
-        </div>
-        <div id="source-inbox" class="ops-inbox"><p class="ops-empty">No new BaseTotal folders.</p></div>
-      </section>
-
       <section class="ops-panel" aria-labelledby="events-heading">
         <div class="ops-panel-head compact-head">
-          <div><p class="section-kicker">Audit stream</p><h2 id="events-heading">Latest changes</h2></div>
+          <div><p class="section-kicker">What changed</p><h2 id="events-heading">Recently updated</h2></div>
           <span class="live-label"><span class="live-dot" aria-hidden="true"></span> live</span>
         </div>
         <div id="ops-events" class="ops-events"><p class="ops-empty">Waiting for events.</p></div>
       </section>
+
+      <section class="ops-panel" aria-labelledby="jobs-heading">
+        <div class="ops-panel-head compact-head">
+          <div><p class="section-kicker">Work in motion</p><h2 id="jobs-heading">Jobs</h2></div>
+          <span id="ops-job-count" class="ops-count">0 active</span>
+        </div>
+        <div id="ops-jobs" class="ops-jobs"><p class="ops-empty">No active jobs.</p></div>
+      </section>
+
+      <details class="ops-secondary-desk">
+        <summary>Source and system details</summary>
+        <section class="ops-system-strip" aria-label="Pipeline systems">
+          <div class="system-state" id="system-source"><span class="system-state-dot" aria-hidden="true"></span><div><small>BaseTotal Drive</small><strong>--</strong><em>--</em></div></div>
+          <div class="system-state" id="system-scanner"><span class="system-state-dot" aria-hidden="true"></span><div><small>Scanner</small><strong>--</strong><em>--</em></div></div>
+          <div class="system-state" id="system-mcp"><span class="system-state-dot" aria-hidden="true"></span><div><small>Local MCP</small><strong>--</strong><em>--</em></div></div>
+          <div class="system-state" id="system-jobs"><span class="system-state-dot" aria-hidden="true"></span><div><small>Jobs</small><strong>--</strong><em>--</em></div></div>
+          <div class="system-state" id="system-webflow"><span class="system-state-dot" aria-hidden="true"></span><div><small>Webflow</small><strong>--</strong><em>--</em></div></div>
+        </section>
+        <section class="ops-panel ops-scanner-panel" aria-labelledby="scanner-heading">
+          <div class="ops-panel-head compact-head">
+            <div><p class="section-kicker">Source observer</p><h2 id="scanner-heading">BaseTotal Drive</h2></div>
+            <span id="scanner-status" class="status-chip">--</span>
+          </div>
+          <p id="scanner-detail" class="ops-copy">No scanner run has been observed yet.</p>
+          <dl class="ops-mini-facts">
+            <div><dt>Run</dt><dd id="scanner-run-id">--</dd></div>
+            <div><dt>Folders</dt><dd id="scanner-target-count">--</dd></div>
+            <div><dt>Completed</dt><dd id="scanner-completed-at">--</dd></div>
+          </dl>
+        </section>
+        <section class="ops-panel" aria-labelledby="daily-heading">
+          <div class="ops-panel-head compact-head">
+            <div><p class="section-kicker">Daily handoff</p><h2 id="daily-heading">Actions today</h2></div>
+            <span id="daily-status" class="status-chip">--</span>
+          </div>
+          <p id="daily-headline" class="ops-copy">Waiting for the daily scanner summary.</p>
+          <div id="daily-actions" class="ops-events"><p class="ops-empty">No actions loaded.</p></div>
+        </section>
+        <section class="ops-panel" aria-labelledby="inbox-heading">
+          <div class="ops-panel-head compact-head">
+            <div><p class="section-kicker">Unclaimed sources</p><h2 id="inbox-heading">Source inbox</h2></div>
+            <span id="inbox-count" class="ops-count">0</span>
+          </div>
+          <div id="source-inbox" class="ops-inbox"><p class="ops-empty">No new BaseTotal folders.</p></div>
+        </section>
+      </details>
     </aside>
   </div>
-
-  <section class="ops-panel ops-jobs-panel" aria-labelledby="jobs-heading">
-    <details class="ops-jobs-details" open>
-      <summary class="ops-panel-head">
-        <div><p class="section-kicker">Durable work queue</p><h2 id="jobs-heading">Jobs in motion</h2></div>
-        <span id="ops-job-count" class="ops-count">0 active</span>
-      </summary>
-      <div id="ops-jobs" class="ops-jobs"><p class="ops-empty">No active jobs.</p></div>
-    </details>
-  </section>
 
   <dialog id="ops-quick-dialog" class="quick-actions-dialog" aria-labelledby="ops-quick-title">
     <div class="quick-actions-shell">
@@ -192,7 +205,46 @@
       <div id="ops-quick-body"></div>
     </div>
   </dialog>
+
+  <dialog id="quick-location-dialog" class="quick-location-dialog" aria-labelledby="quick-location-title">
+    <div class="quick-location-shell">
+      <header class="quick-actions-head">
+        <div>
+          <p class="eyebrow">One-field update</p>
+          <h2 id="quick-location-title">Update map location</h2>
+          <p id="quick-location-subtitle" class="hint">Confirm a point, then save it directly to MCP.</p>
+        </div>
+        <button class="quick-actions-close" type="button" data-quick-location-close aria-label="Close location update">&times;</button>
+      </header>
+      <div class="quick-location-content">
+        <form id="quick-location-search-form" class="tool-form">
+          <label>Search Google Maps
+            <div class="tool-row"><input id="quick-location-search" type="search" placeholder="Project name, address, or neighborhood"><button class="button secondary" type="submit">Search</button></div>
+          </label>
+        </form>
+        <details class="location-url-fallback">
+          <summary>Paste a Google Maps link</summary>
+          <form id="quick-location-url-form" class="tool-form">
+            <label>Google Maps URL
+              <div class="tool-row"><input id="quick-location-url" type="url" placeholder="https://www.google.com/maps/@20.21,-87.46,17z"><button class="button secondary" type="submit">Use link</button></div>
+            </label>
+          </form>
+        </details>
+        <div id="quick-location-results" class="search-results" aria-live="polite"></div>
+        <iframe id="quick-location-preview" class="location-preview-frame" title="Google Maps location preview" hidden loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>
+        <form id="quick-location-form" class="quick-location-form">
+          <div class="location-form-fields">
+            <label>Latitude<input id="quick-location-latitude" name="latitude" required inputmode="decimal" placeholder="20.2119"></label>
+            <label>Longitude<input id="quick-location-longitude" name="longitude" required inputmode="decimal" placeholder="-87.4631"></label>
+            <label class="wide">Confirmed address <span class="optional">optional</span><input id="quick-location-address" name="address" maxlength="500" placeholder="Human-confirmed address or map label"></label>
+          </div>
+          <p id="quick-location-status" class="map-status" aria-live="polite">Enter a point or choose a map result.</p>
+          <div class="quick-location-actions"><button id="quick-location-save" class="button" type="submit">Save location</button><button class="button secondary" type="button" data-quick-location-close>Cancel</button></div>
+        </form>
+      </div>
+    </div>
+  </dialog>
 </main>
-<script src="/operations.js"></script>
+<script src="/operations.js?v=20261003-auto-webflow"></script>
 </body>
 </html>

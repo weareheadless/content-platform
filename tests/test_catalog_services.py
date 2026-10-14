@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from mcp_server import db, development_service, job_service, mapping_service
+from mcp_server import catalog, db, development_service, job_service, mapping_service
 from mcp_server import scan_service, source_service, webflow_service
 from mcp_server.drive import DriveSnapshot
 
@@ -137,6 +137,104 @@ class LifecycleAndMappingTest(_CatalogDbTest):
         self.assertEqual(db.get_drive_scan_state("alpha")["source_health"], "never_scanned")
 
 
+class ManualDevelopmentIntakeTest(_CatalogDbTest):
+    def test_manual_drive_intake_is_protected_and_idempotent(self):
+        folder_id = "Abcdefghijk_1234567890"
+        url = f"https://drive.google.com/drive/folders/{folder_id}?usp=sharing"
+        first = development_service.create_candidate("Manual Tulum Project", url, actor="test")
+        db.init_db()
+        second = development_service.create_candidate("Manual Tulum Project", url, actor="test")
+
+        self.assertTrue(first["created"])
+        self.assertFalse(second["created"])
+        self.assertEqual(first["development"]["lifecycle_state"], "candidate")
+        self.assertEqual(first["development"]["seed_policy"], "protected")
+        self.assertEqual(first["development"]["canonical_source"], "manual")
+        self.assertEqual(first["development"]["drive_url"],
+                         f"https://drive.google.com/drive/folders/{folder_id}")
+        self.assertIsNone(first["development"]["drive_folder_id"])
+        self.assertEqual(first["mapping"]["mapping_state"], "proposed")
+        self.assertEqual(first["job"]["job_type"], "verify_mapping")
+        self.assertEqual(second["job"]["id"], first["job"]["id"])
+        self.assertEqual(len(db.list_drive_mappings(first["development"]["slug"])), 1)
+        self.assertEqual(len(db.list_jobs(dev_slug=first["development"]["slug"])), 1)
+
+    def test_manual_drive_intake_rejects_non_folder_urls_without_writes(self):
+        invalid = [
+            "https://drive.google.com/file/d/Abcdefghijk_1234567890/view",
+            "https://example.com/drive/folders/Abcdefghijk_1234567890",
+            "https://drive.google.com/drive/folders/short",
+        ]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                development_service.create_candidate("Manual Project", value)
+        self.assertEqual(db.list_developments(limit=100), [])
+        self.assertEqual(db.list_drive_mappings(), [])
+
+    def test_manual_drive_intake_blocks_another_candidate_claiming_same_folder(self):
+        folder_id = "Abcdefghijk_1234567890"
+        url = f"https://drive.google.com/drive/folders/{folder_id}"
+        development_service.create_candidate("Manual Project A", url)
+        with self.assertRaisesRegex(ValueError, "already claimed"):
+            development_service.create_candidate("Manual Project B", url)
+        self.assertIsNone(db.get_development("manual-project-b"))
+
+    def test_manual_drive_intake_blocks_legacy_development_folder_ownership(self):
+        folder_id = "Abcdefghijk_1234567890"
+        self.add_dev("legacy", name="Legacy Project", drive_folder_id=folder_id)
+        with self.assertRaisesRegex(ValueError, "already assigned"):
+            development_service.create_candidate(
+                "Manual Project", f"https://drive.google.com/drive/folders/{folder_id}",
+            )
+        self.assertIsNone(db.get_development("manual-project"))
+
+
+class WixPersistenceTest(_CatalogDbTest):
+    def test_wix_links_and_media_cache_are_idempotent(self):
+        self.add_dev("alpha")
+        db.save_wix_link(
+            "alpha", site_id="site", collection_id="collection", item_id="item-1",
+            last_sync_status="succeeded", last_synced_at="2026-10-08T00:00:00+00:00",
+        )
+        db.save_wix_link(
+            "alpha", site_id="site", collection_id="collection", item_id="item-1",
+            last_sync_status="succeeded", last_synced_at="2026-10-08T00:01:00+00:00",
+        )
+        self.assertEqual(db.get_wix_link("alpha")["item_id"], "item-1")
+        self.assertEqual(db.get_wix_link("alpha")["last_synced_at"], "2026-10-08T00:01:00+00:00")
+
+        db.save_wix_media_cache(
+            "alpha", "drive-file-1", site_id="site",
+            wix_image_uri="wix:image://v1/file.jpg/file.jpg#originWidth=10&originHeight=10",
+            file_data={"id": "file.jpg", "url": "https://static.wixstatic.com/media/file.jpg"},
+        )
+        cached = db.get_wix_media_cache("alpha", "drive-file-1", site_id="site")
+        self.assertEqual(cached["file"]["id"], "file.jpg")
+        self.assertEqual(cached["wix_image_uri"],
+                         "wix:image://v1/file.jpg/file.jpg#originWidth=10&originHeight=10")
+
+
+class PublicDocumentVisibilityTest(_CatalogDbTest):
+    def test_private_source_document_is_omitted_from_public_catalog_payload(self):
+        dev = self.add_dev("alpha", lifecycle_state="active")
+        for file_id, name in (("public", "Public brochure.pdf"), ("private", "Tax receipt.pdf")):
+            db.upsert_document({
+                "dev_slug": "alpha", "drive_file_id": file_id, "drive_name": name,
+                "doc_type": "other", "mime_type": "application/pdf",
+                "local_path": f"/tmp/{file_id}.pdf",
+            })
+        self.assertTrue(db.set_document_public_visibility("alpha", "private", False))
+        with mock.patch("mcp_server.catalog.links.make_document_url",
+                        side_effect=lambda path, lead_id=None: f"https://static.test/{Path(path).name}"):
+            payload = catalog.build_payload(dev, include_published=False)
+        self.assertEqual(
+            [item["name"] for item in payload["documents"]["other"]],
+            ["Public brochure.pdf"],
+        )
+        rows = {doc["drive_file_id"]: doc for doc in db.get_documents("alpha")}
+        self.assertEqual(rows["private"]["publicly_shareable"], 0)
+
+
 class ScanHealthTest(_CatalogDbTest):
     def test_structure_state_is_persisted_with_scan_state(self):
         self.add_dev("alpha")
@@ -203,6 +301,67 @@ class JobServiceTest(_CatalogDbTest):
             )
         self.assertEqual(second["id"], first["id"])
         self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 1)
+
+    def test_wix_sync_requires_confirmation_and_runs_as_a_durable_job(self):
+        self.add_dev("alpha")
+        token = "sync-wix:alpha"
+        with mock.patch("mcp_server.wix_service.sync_blockers", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "confirmation is required"):
+                job_service.enqueue("sync_wix_listing", "alpha")
+            job = job_service.enqueue(
+                "sync_wix_listing", "alpha", requested_by="test",
+                progress={"confirmation": token}, idempotency_key="wix-sync:alpha",
+            )
+            duplicate = job_service.enqueue(
+                "sync_wix_listing", "alpha", requested_by="test",
+                progress={"confirmation": token}, idempotency_key="wix-sync:alpha",
+            )
+        self.assertEqual(duplicate["id"], job["id"])
+        with mock.patch.object(
+            run_catalog_jobs.wix_service, "sync_development",
+            return_value={"status": "succeeded", "action": "created", "item_id": "wix-1"},
+        ) as sync:
+            result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
+        sync.assert_called_once_with("alpha", confirmation=token)
+
+    def test_property_listing_image_refresh_uses_image_only_path(self):
+        self.add_dev("alpha")
+        job = {
+            "id": 99, "dev_slug": "alpha", "requested_by": "test",
+            "job_type": "property_listing_pipeline",
+            "progress_json": json.dumps({"images_only": True}),
+        }
+        with mock.patch.object(
+            run_catalog_jobs.webflow_service, "refresh_property_listing_images",
+            return_value={"status": "updated", "changed": ["slider-images"]},
+        ) as refresh:
+            result = run_catalog_jobs._run_property_listing_pipeline(job)
+
+        self.assertEqual(result["property_listing"]["status"], "updated")
+        self.assertEqual(result["stage"], "property_listing_images_complete")
+        refresh.assert_called_once_with(
+            "alpha", actor="test", publish=False, confirmation=None,
+        )
+
+    def test_property_listing_image_refresh_publish_requires_slug_confirmation(self):
+        self.add_dev("alpha")
+        with mock.patch.object(
+            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
+        ):
+            with self.assertRaisesRegex(ValueError, "image refresh publication confirmation"):
+                job_service.enqueue(
+                    "property_listing_pipeline", "alpha", requested_by="test",
+                    progress={"images_only": True, "publish": True},
+                )
+            job = job_service.enqueue(
+                "property_listing_pipeline", "alpha", requested_by="test",
+                progress={"images_only": True, "publish": True,
+                          "confirmation": "refresh-images:alpha"},
+                idempotency_key="refresh-images:alpha",
+            )
+        self.assertEqual(job["status"], "queued")
 
     def test_jobs_are_queued_claimed_and_retryable(self):
         self.add_dev("alpha")
@@ -306,6 +465,24 @@ class JobServiceTest(_CatalogDbTest):
             result["progress"]["property_listing"], pipeline_result,
         )
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
+
+    def test_worker_forwards_explicit_force_full_to_property_pipeline(self):
+        self.add_dev("alpha")
+        with mock.patch.object(
+            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
+        ):
+            job = job_service.enqueue(
+                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
+                "alpha", requested_by="test", progress={"force_full": True},
+            )
+        with mock.patch.object(
+            run_catalog_jobs.webflow_service,
+            "run_property_listing_pipeline",
+            return_value={"dev_slug": "alpha", "status": "updated", "published": False},
+        ) as pipeline:
+            result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        pipeline.assert_called_once_with("alpha", actor="test", force_full=True)
 
 
 class WebflowLinkSafetyTest(_CatalogDbTest):
@@ -424,6 +601,22 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertNotIn("developer", fields)
         self.assertEqual(fields["size-m2-min-2"], 68)
         self.assertEqual(fields["size-m2-max-2"], 92)
+
+    def test_property_listing_fields_fall_back_to_brochure_dimensions(self):
+        dev = self.ready_dev()
+        fields = webflow_service.property_listing_fields(
+            dev,
+            structured={
+                "amenities": [], "description": "5-bedroom villa",
+                "size_m2_min": 360, "size_m2_max": 360,
+                "bedrooms_min": 5, "bedrooms_max": 5,
+            },
+            field_map=self.field_map(),
+        )
+        self.assertEqual(fields["size-m2-min-2"], 360)
+        self.assertEqual(fields["size-m2-max-2"], 360)
+        self.assertEqual(fields["bedrooms-min"], 5)
+        self.assertEqual(fields["bedrooms-max"], 5)
 
     def test_property_listing_fields_leave_pipeline_owned_rich_content_untouched(self):
         dev = self.ready_dev()

@@ -8,6 +8,7 @@ struggles with it). Instead we extract only:
 
   - price range (min/max, currency)
   - unit types (e.g. "1-3 Bedrooms", "Studio, 1 & 2 Bed")
+  - explicitly stated interior size and bedroom min/max
   - a short description of the document/development
   - explicit developer identity and development-wide unit count
   - explicitly listed completed developer projects
@@ -56,12 +57,25 @@ Return ONLY JSON with this exact schema:
   "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or 'from 429,000 USD' or null",
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or '4-Bed Villas' or null",
+  "size_m2_min": null,
+  "size_m2_max": null,
+  "lot_area_m2_min": null,
+  "lot_area_m2_max": null,
+  "bedrooms_min": null,
+  "bedrooms_max": null,
+  "bathrooms": null,
+  "garage_spaces": null,
   "developer_name": "exact developer name explicitly stated in the document, or null",
   "total_units": null,
   "total_units_source": "short exact quote supporting total_units, or null",
   "completed_projects": ["specific completed project names explicitly listed, or []"],
   "developer_experience_years": null,
   "amenities": ["pool", "gym", "rooftop", ...],
+  "operating_costs": [{{"type": "hoa", "amount": 380, "currency": "USD",
+                        "period": "year", "approximate": true,
+                        "source_quote": "exact quote"}}],
+  "investment_metrics": [{{"metric": "gross_yield", "value": "5.2%",
+                            "source_quote": "exact quote"}}],
   "region": "e.g. 'Aldea Zama', 'Region 10', 'La Veleta', 'Puerto Cancun' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
   "delivery": "e.g. 'Inmediata', 'Q3 2027', 'dic-2026', 'may-2026', '2027' or null",
@@ -73,6 +87,34 @@ Rules:
 - price_range: the overall range or starting price mentioned. If only one price, use "from X". If none, null.
 - currency: CRITICAL — the currency of the UNIT PRICES in price_range. Use your full document context to determine it. A document may mention MXN for OTHER reasons (HOA/maintenance fees, payment plans, taxes, deposits) while the actual unit prices are in USD (or vice versa). The currency field must reflect the currency of the unit prices themselves, NOT any currency mentioned elsewhere. Consider the unit types and price scale to disambiguate (e.g. a studio/1-bedroom priced at ~$2M is almost certainly MXN, not USD; a villa priced at ~$400k is almost certainly USD). If you cannot determine the unit-price currency, use "unknown".
 - unit_types: the unit configurations mentioned (bedrooms, types). If none, null.
+- size_m2_min / size_m2_max: the smallest/largest explicitly stated INTERIOR unit
+  construction area in square metres. For a single unit use the same value for both.
+  Exclude balconies, terraces, storage rooms, lot/land area, and common areas. If the
+  document gives only one interior area without a clear label/context, use it only when
+  the text explicitly identifies it as the unit's construction/interior area; otherwise
+  return null for both. Do not convert square feet unless the document gives an exact
+   conversion or the value can be converted deterministically (1 sq ft = 0.092903 m²).
+- lot_area_m2_min / lot_area_m2_max: the smallest/largest explicitly stated private
+  lot/land/plot/terreno area in square metres. Keep it separate from interior/built
+  area. A value labelled lot/land/plot/terreno must never be put in size_m2_min/max.
+  For one property, use the same value for both. Convert ft² only by the exact factor above.
+- bedrooms_min / bedrooms_max: the minimum/maximum bedroom count of the documented unit
+  configurations. For "2 bedrooms (convertible to 3)", return 2 and 3. For one fixed
+  two-bedroom unit, return 2 and 2. Do not count a TV room as a bedroom unless the source
+  explicitly says it can be converted; studios may be 0. If unclear, return null.
+- bathrooms: exact bathroom count for the described unit, as a number, only when
+  explicitly stated (including halves such as 4.5). If bathroom counts vary by typology
+  or the source is unclear, null.
+- garage_spaces: exact number of dedicated garage/parking spaces for this property, only
+  when explicitly stated. Do not count nearby/public parking; unclear = null.
+- operating_costs: extract only explicit property-specific recurring costs such as HOA,
+  property tax/predial, water, insurance or maintenance. Each item needs its type, exact
+  numeric amount, explicit currency, normalized period (month/year/one_time), whether the
+  source marks it approximate, and an exact source_quote. Do not convert periods, infer a
+  monthly fee from amenities, or use costs for another property. If none, return [].
+- investment_metrics: extract only explicit property-specific ROI/yield/rent/ADR/occupancy/
+  appreciation figures actually stated in the document. Include metric, value and an exact
+  source_quote. Do not calculate or generate estimates. If none, return [].
 - developer_name: use only an explicitly named developer/developer group. Do not use a marketer, broker, architect, or property manager name. If the document does not identify the developer, return null.
 - total_units: the total number of units in THIS development, only when the document states it explicitly. Do not count available rows, sold rows, bedrooms, or typology columns. If not stated, return null.
 - total_units_source: quote the short phrase that supports total_units. Return null when total_units is null.
@@ -105,12 +147,25 @@ Read the pages and return ONLY JSON with this exact schema:
   "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or null",
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or null",
+  "size_m2_min": null,
+  "size_m2_max": null,
+  "lot_area_m2_min": null,
+  "lot_area_m2_max": null,
+  "bedrooms_min": null,
+  "bedrooms_max": null,
+  "bathrooms": null,
+  "garage_spaces": null,
   "developer_name": "exact developer name explicitly stated, or null",
    "total_units": null,
   "total_units_source": "short exact quote supporting total_units, or null",
   "completed_projects": ["specific completed project names explicitly listed, or []"],
    "developer_experience_years": null,
   "amenities": ["pool", "gym", "rooftop", ...],
+   "operating_costs": [{{"type": "hoa", "amount": 380, "currency": "USD",
+                         "period": "year", "approximate": true,
+                         "source_quote": "exact visible quote"}}],
+   "investment_metrics": [{{"metric": "gross_yield", "value": "5.2%",
+                             "source_quote": "exact visible quote"}}],
   "region": "e.g. 'Aldea Zama', 'Region 10' or null",
   "description": "a FACT-DENSE 1-2 sentence summary of the development's concrete, verifiable attributes",
   "delivery": "e.g. 'Inmediata', 'Q3 2027', 'may-2026' or null",
@@ -122,6 +177,24 @@ Rules:
 - Extract ONLY facts visible in the pages. Do NOT invent data.
 - price_range: the overall range or starting unit price, with its currency. null if none.
 - currency: the currency of the UNIT PRICES. If you cannot tell, "unknown".
+- size_m2_min / size_m2_max: explicitly identified interior unit construction area in
+  square metres; exclude balcony/terrace/storage/lot/common-area figures. Fixed unit: same
+  value for both; range of unit configurations: minimum and maximum; otherwise null.
+- lot_area_m2_min / lot_area_m2_max: explicitly labeled private lot/land/plot/terreno
+  area in square metres, separate from built area. Never copy it into size_m2 fields.
+  For one property use the same number for both; unclear/absent = null.
+- bedrooms_min / bedrooms_max: numeric bedroom bounds from explicitly documented unit
+  configurations. "2 bedrooms, convertible to 3" = 2 and 3; fixed 2-bedroom unit = 2 and
+  2; do not count a TV room unless conversion is explicitly stated; unclear = null.
+- bathrooms: exact number of bathrooms for the described unit, only when explicitly
+  visible, including halves such as 4.5. If the source does not state a reliable count,
+  return null.
+- garage_spaces: exact dedicated garage/parking-space count only when visible in these
+  pages; do not infer from images or the building type; unclear = null.
+- operating_costs: include only explicit fees/costs visible in these pages with an exact
+  quote, currency and period; never estimate from amenities or unit count. Otherwise [].
+- investment_metrics: include only explicit property-specific numeric ROI/rent/yield/
+  occupancy/appreciation claims with exact visible quotes; do not estimate. Otherwise [].
 - developer_name: only an explicitly named developer/developer group, not a marketer, broker, architect, or manager.
 - total_units: only the explicitly stated total for THIS development; never count available rows or typology columns. Use null when absent.
 - total_units_source: a short exact visible quote for total_units, or null.
@@ -144,12 +217,22 @@ Return ONLY JSON with this exact schema (same as before):
   "price_range": "e.g. '2,000,000 - 2,500,000 MXN' or null",
   "currency": "MXN or USD or unknown",
   "unit_types": "e.g. '1 Bedroom' or 'Studio, 1 & 2 Bed' or null",
+  "size_m2_min": null,
+  "size_m2_max": null,
+  "lot_area_m2_min": null,
+  "lot_area_m2_max": null,
+  "bedrooms_min": null,
+  "bedrooms_max": null,
+  "bathrooms": null,
+  "garage_spaces": null,
   "developer_name": "exact developer name explicitly stated, or null",
    "total_units": null,
   "total_units_source": "short exact quote supporting total_units, or null",
   "completed_projects": ["specific completed project names explicitly listed, or []"],
    "developer_experience_years": null,
   "amenities": ["pool", "gym", "rooftop", ...],
+  "operating_costs": [],
+  "investment_metrics": [],
   "region": "e.g. 'Aldea Zama', 'Region 10' or null",
   "description": "a FACT-DENSE 1-2 sentence summary",
   "delivery": "e.g. 'Inmediata', 'Q3 2027', 'may-2026' or null",
@@ -267,18 +350,29 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("price_range", None)
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
+    result.setdefault("size_m2_min", None)
+    result.setdefault("size_m2_max", None)
+    result.setdefault("lot_area_m2_min", None)
+    result.setdefault("lot_area_m2_max", None)
+    result.setdefault("bedrooms_min", None)
+    result.setdefault("bedrooms_max", None)
+    result.setdefault("bathrooms", None)
+    result.setdefault("garage_spaces", None)
     result.setdefault("developer_name", None)
     result.setdefault("total_units", None)
     result.setdefault("total_units_source", None)
     result.setdefault("completed_projects", [])
     result.setdefault("developer_experience_years", None)
     result.setdefault("amenities", [])
+    result.setdefault("operating_costs", [])
+    result.setdefault("investment_metrics", [])
     result.setdefault("region", None)
     result.setdefault("description", "")
     result.setdefault("delivery", None)
     result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
+    _merge_dimension_facts(result, "")
     return result
 
 
@@ -338,18 +432,29 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
     result.setdefault("price_range", None)
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
+    result.setdefault("size_m2_min", None)
+    result.setdefault("size_m2_max", None)
+    result.setdefault("lot_area_m2_min", None)
+    result.setdefault("lot_area_m2_max", None)
+    result.setdefault("bedrooms_min", None)
+    result.setdefault("bedrooms_max", None)
+    result.setdefault("bathrooms", None)
+    result.setdefault("garage_spaces", None)
     result.setdefault("developer_name", None)
     result.setdefault("total_units", None)
     result.setdefault("total_units_source", None)
     result.setdefault("completed_projects", [])
     result.setdefault("developer_experience_years", None)
     result.setdefault("amenities", [])
+    result.setdefault("operating_costs", [])
+    result.setdefault("investment_metrics", [])
     result.setdefault("region", None)
     result.setdefault("description", "")
     result.setdefault("delivery", None)
     result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
+    _merge_dimension_facts(result, "")
     return result
 
 
@@ -371,7 +476,9 @@ def _merge_vision_batch(acc: dict, batch: dict) -> dict:
     # Prefer existing non-empty text fields; else take the batch's.
     for field in ("price_range", "unit_types", "region", "delivery",
                   "description", "financing_plan", "currency", "developer_name",
-                  "total_units", "total_units_source", "developer_experience_years"):
+                  "total_units", "total_units_source", "developer_experience_years",
+                  "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+                  "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces"):
         cur = acc.get(field)
         if cur not in (None, "", "unknown") and (
             field != "currency" or cur != "unknown"
@@ -385,6 +492,12 @@ def _merge_vision_batch(acc: dict, batch: dict) -> dict:
         if project and project not in projects:
             projects.append(project)
     out["completed_projects"] = projects
+    for field in ("operating_costs", "investment_metrics"):
+        items = []
+        for item in (acc.get(field) or []) + (batch.get(field) or []):
+            if isinstance(item, dict) and item not in items:
+                items.append(item)
+        out[field] = items
     # Max confidence.
     try:
         out["confidence"] = max(
@@ -645,6 +758,279 @@ _EXPERIENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INTERIOR_AREA_LABEL_RE = re.compile(
+    r"(?im)^\s*(?:construction(?:\s+size)?|built(?:\s+area)?|"
+    r"interior(?:\s+area)?|unit(?:\s+interior)?\s+area|"
+    r"construcci[oó]n|superficie(?:\s+de)?\s+(?:construcci[oó]n|construida|interior))"
+    r"\s*[:\-]\s*([\d.,]+)\s*(?:m\s*(?:2|²)|sqm|square\s+met(?:er|re)s?|metros\s+cuadrados)\b"
+)
+_INTERIOR_AREA_POSTFIX_RE = re.compile(
+    r"(?i)([\d.,]+)\s*m\s*(?:2|²)\s+(?:of\s+)?"
+    r"(?:interior(?:\s+area)?|construction(?:\s+area)?|built\s+area|constructed\s+area)\b"
+)
+_INTERIOR_AREA_FT_RE = re.compile(
+    r"(?i)([\d,.]+)\s*(?:ft\s*(?:2|²)|sq\.?\s*ft\.?)\s*"
+    r"(?:built|construction|constructed|living\s+area)\b"
+)
+_INTERIOR_AREA_FT_PREFIX_RE = re.compile(
+    r"(?i)\b(?:built(?:\s+area)?|construction(?:\s+size)?|living\s+area)"
+    r"\s*[:\-]?\s*([\d,.]+)\s*(?:ft\s*(?:2|²)|sq\.?\s*ft\.?)\b"
+)
+_INTERIOR_AREA_FT_SPACED_RE = re.compile(
+    r"(?i)([\d,.]+)\s*F\s*T\s*(?:2|²)\s*B\s*U\s*I\s*L\s*T\b"
+)
+_LOT_AREA_M2_LABEL_RE = re.compile(
+    r"(?im)^\s*(?:lot(?:\s+(?:area|size))?|land(?:\s+(?:area|size))?|"
+    r"plot(?:\s+(?:area|size))?|terrain|terreno|"
+    r"superficie\s+(?:de|del)\s+terreno)\s*[:\-]?\s*"
+    r"([\d.,]+)\s*(?:m\s*(?:2|²)|sqm|metros\s+cuadrados)\b"
+)
+_LOT_AREA_M2_POSTFIX_RE = re.compile(
+    r"(?i)([\d.,]+)\s*m\s*(?:2|²)\s+(?:of\s+|de\s+)?"
+    r"(?:lot|land|plot|terrain|terreno)\b"
+)
+_LOT_AREA_FT_RE = re.compile(
+    r"(?i)([\d,.]+)\s*(?:ft\s*(?:2|²)|sq\.?\s*ft\.?)\s*"
+    r"(?:lot|land|plot|terrain)\b"
+)
+_LOT_AREA_FT_PREFIX_RE = re.compile(
+    r"(?i)\b(?:lot|land|plot|terrain)\s*(?:area|size)?\s*[:\-]?\s*"
+    r"([\d,.]+)\s*(?:ft\s*(?:2|²)|sq\.?\s*ft\.?)\b"
+)
+_LOT_AREA_FT_SPACED_RE = re.compile(
+    r"(?i)([\d,.]+)\s*F\s*T\s*(?:2|²)\s*L\s*O\s*T\b"
+)
+_BEDROOM_TOKEN_RE = re.compile(
+    r"(?i)(\d+)\s*[- ]?\s*(?:bedrooms?|bed|rec[aá]maras?|dormitorios?)\b"
+)
+_BATHROOM_COUNT_RE = re.compile(r"(?i)(\d+(?:[.,]\d+)?)\s*(?:full\s*)?bathrooms?\b")
+_BATHROOM_LABEL_RE = re.compile(r"(?i)\bbathrooms?\s*[:\-]\s*(\d+(?:[.,]\d+)?)\b")
+_GARAGE_COUNT_RE = re.compile(
+    r"(?i)(\d+)\s*[- ]?\s*(?:car|vehicle)?\s*(?:garage|garages|cochera|cocheras)\b"
+)
+_GARAGE_LABEL_RE = re.compile(
+    r"(?i)(?:garage|cochera)\s*[:\-]\s*(\d+)\s*(?:cars?|coches?|autos?)?\b"
+)
+_INTERNAL_BROKER_SECTION_RE = re.compile(
+    r"(?im)^\s*(?:INFORMACI[ÓO]N\s+PARA\s+BROKERS?|BROKER(?:S)?\s+ONLY|"
+    r"NO\s+PARA\s+LISTADO|NOT\s+FOR\s+(?:PUBLIC|LISTING)|INTERNAL\s+ONLY)\b"
+)
+_COST_FIELDS = {
+    "hoa_fee": r"(?:HOA|maintenance\s+fee|cuota\s+de\s+mantenimiento)",
+    "property_tax": r"(?:property\s+tax|predial|impuesto\s+predial)",
+    "water": r"(?:water|agua)",
+    "insurance": r"(?:insurance|seguro)",
+}
+
+
+def _extract_operating_costs(text: str) -> list[dict]:
+    """Extract only explicit cost amounts with a stated currency and period."""
+    text = public_document_text(text)
+    results = []
+    for cost_type, label in _COST_FIELDS.items():
+        pattern = re.compile(
+            rf"(?i)\b(?P<label>{label})\b[^\n.;|·]{{0,35}}?"
+            rf"(?P<currency>USD|US\$|MXN|CAD|EUR|€)\s*"
+            rf"(?P<amount>[\d,]+(?:\.\d+)?)\s*(?:/|per\s*)"
+            rf"(?P<period>yr|year|month|mo)\b"
+        )
+        for match in pattern.finditer(text or ""):
+            try:
+                amount = float(match.group("amount").replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+            if amount <= 0:
+                continue
+            period = "year" if match.group("period").lower() in {"yr", "year"} else "month"
+            source_text = text or ""
+            line_start = source_text.rfind("\n", 0, match.start()) + 1
+            line_end = source_text.find("\n", match.end())
+            if line_end < 0:
+                line_end = len(source_text)
+            context = source_text[line_start:line_end].casefold()
+            results.append({
+                "type": cost_type,
+                "amount": amount,
+                "currency": match.group("currency").upper().replace("US$", "USD").replace("€", "EUR"),
+                "period": period,
+                "approximate": bool(re.search(r"approx(?:imate)?|estimated|aprox|estimad", context)),
+                "source_quote": " ".join(match.group(0).split()),
+            })
+            break
+    return results
+
+
+def public_document_text(text: str) -> str:
+    """Remove appendices explicitly marked broker-only/internal before use."""
+    text = str(text or "")
+    marker = _INTERNAL_BROKER_SECTION_RE.search(text)
+    return text[:marker.start()].rstrip() if marker else text
+
+
+def _verify_quoted_items(items, text: str, *, required_keys: tuple[str, ...]) -> list[dict]:
+    """Keep extracted metric objects only when their exact quote is in the source."""
+    source = " ".join(re.sub(r"\s+", " ", str(text or "")).split()).casefold()
+    verified = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        quote = " ".join(re.sub(r"\s+", " ", str(item.get("source_quote") or "")).split())
+        if not quote or quote.casefold() not in source:
+            continue
+        if any(item.get(key) in (None, "") for key in required_keys):
+            continue
+        verified.append({**item, "source_quote": quote})
+    return verified
+
+
+def _area_number(value: str) -> float | None:
+    """Parse a printed m² area without confusing thousands and decimal commas."""
+    raw = str(value or "").strip().replace(" ", "")
+    if not raw:
+        return None
+    if "," in raw and "." not in raw:
+        left, right = raw.rsplit(",", 1)
+        raw = f"{left}.{right}" if len(right) in (1, 2) else left + right
+    else:
+        raw = raw.replace(",", "")
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return number if 0 < number <= 100_000 else None
+
+
+def bedroom_values(unit_types: str | None) -> list[int]:
+    """Return documented bedroom counts, including explicitly convertible options."""
+    text = str(unit_types or "")
+    values = {int(value) for value in _BEDROOM_TOKEN_RE.findall(text)}
+    labeled = re.search(
+        r"(?i)(?:bedrooms?|rec[aá]maras?|dormitorios?)\s*[:\-]\s*(\d+)", text,
+    )
+    if labeled:
+        values.add(int(labeled.group(1)))
+        optional = re.search(
+            r"(?i)(?:convertible|convert|option|opci[oó]n|opcion)[^\n.;]{0,35}?"
+            r"(\d+)\s*(?:st|nd|rd|th|ª|a)?\b", text,
+        )
+        if optional:
+            values.add(int(optional.group(1)))
+    # A "2 Bedrooms (convertible to 3)" unit is displayed as both 2 and 3;
+    # the optional room is not inferred unless conversion is explicit.
+    for match in re.finditer(
+        r"(?i)(\d+)\s*[- ]?\s*(?:bedrooms?|bed|rec[aá]maras?)?[^\n.;]{0,50}?"
+        r"(?:convertible|convert|option|opci[oó]n|opcion)[^\n.;]{0,30}?"
+        r"(\d+)\s*(?:st|nd|rd|th|ª|a)?\b", text,
+    ):
+        values.update((int(match.group(1)), int(match.group(2))))
+    return sorted(value for value in values if 0 <= value <= 20)
+
+
+def _document_dimension_facts(text: str) -> dict:
+    """Extract only explicitly labeled interior m² and bedroom facts from text."""
+    facts = {}
+    area_match = _INTERIOR_AREA_LABEL_RE.search(text) or _INTERIOR_AREA_POSTFIX_RE.search(text)
+    if area_match:
+        area = _area_number(area_match.group(1))
+        if area is not None:
+            facts["size_m2_min"] = area
+            facts["size_m2_max"] = area
+            facts["size_m2_source_quote"] = " ".join(area_match.group(0).split())
+    else:
+        feet_match = (
+            _INTERIOR_AREA_FT_RE.search(text)
+            or _INTERIOR_AREA_FT_PREFIX_RE.search(text)
+            or _INTERIOR_AREA_FT_SPACED_RE.search(text)
+        )
+        if feet_match:
+            feet = _area_number(feet_match.group(1))
+            if feet is not None:
+                area = round(feet * 0.092903, 2)
+                facts["size_m2_min"] = area
+                facts["size_m2_max"] = area
+                facts["size_m2_source_quote"] = " ".join(feet_match.group(0).split())
+
+    # Parse land/lot size independently. Never let this fact fill the unit's
+    # built/interior area fields above.
+    lot_match = _LOT_AREA_M2_LABEL_RE.search(text) or _LOT_AREA_M2_POSTFIX_RE.search(text)
+    if lot_match:
+        lot_area = _area_number(lot_match.group(1))
+        if lot_area is not None:
+            facts["lot_area_m2_min"] = lot_area
+            facts["lot_area_m2_max"] = lot_area
+            facts["lot_area_m2_source_quote"] = " ".join(lot_match.group(0).split())
+    else:
+        lot_feet_match = (
+            _LOT_AREA_FT_RE.search(text)
+            or _LOT_AREA_FT_PREFIX_RE.search(text)
+            or _LOT_AREA_FT_SPACED_RE.search(text)
+        )
+        if lot_feet_match:
+            lot_feet = _area_number(lot_feet_match.group(1))
+            if lot_feet is not None:
+                lot_area = round(lot_feet * 0.092903, 2)
+                facts["lot_area_m2_min"] = lot_area
+                facts["lot_area_m2_max"] = lot_area
+                facts["lot_area_m2_source_quote"] = " ".join(lot_feet_match.group(0).split())
+
+    # Read bedroom configurations from the explicit unit-types field lines,
+    # not all numbers in a brochure (which also contains prices and unit totals).
+    unit_lines = [line for line in text.splitlines()
+                  if re.search(r"(?i)bedrooms?|\bbed\b|rec[aá]maras?|dormitorios?", line)]
+    for line in unit_lines:
+        values = bedroom_values(line)
+        if values:
+            facts["bedrooms_min"] = min(values)
+            facts["bedrooms_max"] = max(values)
+            facts["bedrooms_source_quote"] = " ".join(line.split())
+            break
+    bathroom_match = _BATHROOM_COUNT_RE.search(text) or _BATHROOM_LABEL_RE.search(text)
+    if bathroom_match:
+        raw_bathrooms = bathroom_match.group(1).replace(",", ".")
+        try:
+            value = float(raw_bathrooms)
+            bathrooms = int(value) if value.is_integer() else value
+        except (TypeError, ValueError):
+            bathrooms = None
+        if bathrooms is not None and 0 <= bathrooms <= 30:
+            facts["bathrooms"] = bathrooms
+            facts["bathrooms_source_quote"] = " ".join(bathroom_match.group(0).split())
+    garage_match = _GARAGE_COUNT_RE.search(text) or _GARAGE_LABEL_RE.search(text)
+    if garage_match:
+        garage_spaces = int(garage_match.group(1))
+        if 0 <= garage_spaces <= 30:
+            facts["garage_spaces"] = garage_spaces
+            facts["garage_spaces_source_quote"] = " ".join(garage_match.group(0).split())
+    costs = _extract_operating_costs(text)
+    if costs:
+        facts["operating_costs"] = costs
+    return facts
+
+
+def _merge_dimension_facts(result: dict, text: str) -> dict:
+    facts = _document_dimension_facts(text)
+    for field in ("size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+                  "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces"):
+        if result.get(field) is None and facts.get(field) is not None:
+            result[field] = facts[field]
+    for field in (
+        "size_m2_source_quote", "lot_area_m2_source_quote",
+        "bedrooms_source_quote", "bathrooms_source_quote",
+        "garage_spaces_source_quote",
+    ):
+        if not result.get(field) and facts.get(field):
+            result[field] = facts[field]
+    # Parsed unit_types are more precise than a broad brochure-wide line scan.
+    values = bedroom_values(result.get("unit_types"))
+    if values:
+        result.setdefault("bedrooms_min", min(values))
+        result.setdefault("bedrooms_max", max(values))
+        if result.get("bedrooms_min") is None:
+            result["bedrooms_min"] = min(values)
+        if result.get("bedrooms_max") is None:
+            result["bedrooms_max"] = max(values)
+    return result
+
 
 def _fact_name(value: object) -> str:
     """Normalize a short source fact without turning prose into a name."""
@@ -662,10 +1048,11 @@ def extract_document_facts(text: str, development_name: str = "") -> dict:
     price/sqm projection contains one synthetic row per typology and must never
     be mistaken for the development's total inventory.
     """
+    text = public_document_text(text)
     if not text:
         return {}
 
-    facts: dict = {}
+    facts: dict = _document_dimension_facts(text)
     developer_name = None
     for pattern in (_DEVELOPER_PROJECT_RE, _DEVELOPER_LABEL_RE):
         match = pattern.search(text)
@@ -772,6 +1159,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
         tp = Path(text_path)
         if tp.exists():
             text = tp.read_text(encoding="utf-8", errors="ignore").strip()
+    text = public_document_text(text)
 
     if len(text) < 50 or not _looks_like_real_text(text):
         # Image-only PDF, OCR produced nothing, OR the text is only page-marker
@@ -803,6 +1191,16 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             "price_range": None,
             "currency": "unknown",
             "unit_types": None,
+            "size_m2_min": source_facts.get("size_m2_min"),
+            "size_m2_max": source_facts.get("size_m2_max"),
+            "lot_area_m2_min": source_facts.get("lot_area_m2_min"),
+            "lot_area_m2_max": source_facts.get("lot_area_m2_max"),
+            "bedrooms_min": source_facts.get("bedrooms_min"),
+            "bedrooms_max": source_facts.get("bedrooms_max"),
+            "bathrooms": source_facts.get("bathrooms"),
+            "garage_spaces": source_facts.get("garage_spaces"),
+            "operating_costs": source_facts.get("operating_costs", []),
+            "investment_metrics": [],
             "developer_name": source_facts.get("developer_name"),
             "total_units": source_facts.get("total_units"),
             "total_units_source": source_facts.get("total_units_source"),
@@ -820,6 +1218,16 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("price_range", None)
     result.setdefault("currency", "unknown")
     result.setdefault("unit_types", None)
+    result.setdefault("size_m2_min", None)
+    result.setdefault("size_m2_max", None)
+    result.setdefault("lot_area_m2_min", None)
+    result.setdefault("lot_area_m2_max", None)
+    result.setdefault("bedrooms_min", None)
+    result.setdefault("bedrooms_max", None)
+    result.setdefault("bathrooms", None)
+    result.setdefault("garage_spaces", None)
+    result.setdefault("operating_costs", [])
+    result.setdefault("investment_metrics", [])
     result.setdefault("developer_name", None)
     result.setdefault("total_units", None)
     result.setdefault("total_units_source", None)
@@ -837,9 +1245,26 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     # output or from the number of price/sqm columns.
     source_facts = extract_document_facts(text, dev_name)
     for field in ("developer_name", "total_units", "total_units_source",
-                  "developer_experience_years"):
+                  "developer_experience_years", "size_m2_min", "size_m2_max",
+                  "lot_area_m2_min", "lot_area_m2_max", "bedrooms_min",
+                  "bedrooms_max", "bathrooms", "garage_spaces"):
         if result.get(field) in (None, "", "unknown") and source_facts.get(field) is not None:
             result[field] = source_facts[field]
+    _merge_dimension_facts(result, text)
+    deterministic_costs = source_facts.get("operating_costs") or []
+    quoted_costs = _verify_quoted_items(
+        result.get("operating_costs"), text,
+        required_keys=("type", "amount", "currency", "period"),
+    )
+    operating_costs = []
+    for item in deterministic_costs + quoted_costs:
+        if item not in operating_costs:
+            operating_costs.append(item)
+    result["operating_costs"] = operating_costs
+    result["investment_metrics"] = _verify_quoted_items(
+        result.get("investment_metrics"), text,
+        required_keys=("metric", "value"),
+    )
     projects = []
     for project in (result.get("completed_projects") or []) + source_facts.get("completed_projects", []):
         if project and project not in projects:

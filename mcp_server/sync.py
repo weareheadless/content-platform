@@ -207,7 +207,7 @@ def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
     no_financing_plan marker), this returns False so smart re-extract stops
     re-sending API requests for devs that genuinely have no payment plan.
     """
-    docs = db.get_documents(slug)
+    docs = [doc for doc in db.get_documents(slug) if doc.get("publicly_shareable", 1)]
     for d in docs:
         if d.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
             continue
@@ -583,7 +583,7 @@ def sync_development(dev: dict, dry_run: bool = False,
 
     stats = {"price_range": 0, "price_sqm": 0, "amenities": 0,
              "description": 0, "delivery": 0, "financing_plan": 0, "captions": 0}
-    docs = db.get_documents(slug)
+    docs = [doc for doc in db.get_documents(slug) if doc.get("publicly_shareable", 1)]
     if not docs:
         return stats
 
@@ -734,8 +734,10 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
                                  force_full=force_full)
             for k in totals:
                 totals[k] += s[k]
-            # Reconcile only an explicitly linked Webflow item. New items and
-            # publication require a separate reviewed workflow.
+            # Reconcile only explicitly linked Webflow items. The linked MCP
+            # record is updated here; the scanner queues the durable automatic
+            # Property Listing update for items that already passed their first
+            # publication gate. New listings still require operator review.
             #
             # IMPORTANT: only reconcile devs that were actually crawled/processed
             # (have documents). A dev with NO documents has no data to show —

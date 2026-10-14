@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Create or update a Wix rental listing from one Google Drive folder URL.
+
+Usage:
+    python scripts/create_rental_listing_from_drive.py \
+      https://drive.google.com/drive/folders/<folder-id>
+
+The folder name supplies the listing identity. The script ingests/extracts the
+source through the catalog, requires one unambiguous monthly rent, then writes
+only to the configured Wix collection. It deliberately never runs the scanner,
+Webflow listing pipeline, CasaMigo publication, or a CasaMigo document-copy
+step. Wix publication follows the existing Wix sync behavior for the target
+collection (which may create/update a live item when drafts are disabled).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from mcp_server import (  # noqa: E402
+    catalog, db, development_service, drive, job_service, mapping_service,
+    rental_listing, sync, wix_content, wix_service,
+)
+
+log = logging.getLogger("create_rental_listing_from_drive")
+SOURCE_NAME = "rental_drive_url"
+ACTOR = "rental-drive-import"
+WAIT_SECONDS = 20 * 60
+
+
+class RentalImportError(RuntimeError):
+    """A safe, source-grounded reason a Drive rental could not reach Wix."""
+
+
+def _is_rental(value) -> bool:
+    return str(value or "").strip().casefold() in {
+        "rental", "rent", "for rent", "long term rental", "short term rental",
+    }
+
+
+def _wait_for_job(job_id: int | None, *, timeout: int = WAIT_SECONDS,
+                  poll_seconds: float = 3.0) -> dict | None:
+    if not job_id:
+        return None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = db.get_job(job_id)
+        if not job:
+            raise RentalImportError(f"catalog job {job_id} disappeared")
+        status = job.get("status")
+        if status == "succeeded":
+            return job
+        if status in {"failed", "review_required", "cancelled"}:
+            progress = db._decode_json(job.get("progress_json")) or {}
+            raise RentalImportError(
+                f"{job.get('job_type')} job {job_id} ended as {status}: "
+                f"{job.get('error') or progress.get('message') or progress.get('error') or 'no details'}"
+            )
+        time.sleep(poll_seconds)
+    raise RentalImportError(f"timed out waiting for catalog job {job_id}")
+
+
+def _rental_development(drive_url: str, *, actor: str = ACTOR) -> tuple[dict, dict]:
+    folder_id, canonical_url = rental_listing.normalize_drive_folder_url(drive_url)
+    folder_name = " ".join((drive.get_folder_name(folder_id) or "").split())
+    if not folder_name:
+        raise RentalImportError("Drive returned no folder name; cannot create a listing from URL alone")
+
+    mappings = [
+        row for row in db.list_drive_mappings()
+        if row.get("folder_id") == folder_id and row.get("mapping_state") != "retired"
+    ]
+    if mappings:
+        owner_slugs = sorted({str(row.get("dev_slug")) for row in mappings if row.get("dev_slug")})
+        if len(owner_slugs) != 1:
+            raise RentalImportError("Drive folder maps to multiple catalog developments; review the mapping")
+        dev = db.get_development(owner_slugs[0])
+        mapping = db.get_current_drive_mapping(owner_slugs[0]) or max(
+            mappings, key=lambda row: (row.get("revision") or 0, row.get("id") or 0),
+        )
+        if not dev:
+            raise RentalImportError("Drive folder mapping has no corresponding development")
+        if not _is_rental(dev.get("status")):
+            if dev.get("lifecycle_state") != "candidate" or db.get_wix_link(dev["slug"]):
+                raise RentalImportError(
+                    f"Drive folder is already mapped to non-rental listing {dev['slug']}; "
+                    "refusing to convert or overwrite it"
+                )
+            db.update_development_fields(dev["slug"], {"status": "Rental"})
+            dev = db.get_development(dev["slug"]) or dev
+        if mapping.get("mapping_state") != "verified":
+            active_verify = db.get_active_job("verify_mapping", dev["slug"])
+            if active_verify:
+                _wait_for_job(active_verify.get("id"))
+                mapping = db.get_drive_mapping(mapping["id"]) or mapping
+            else:
+                mapping = mapping_service.verify_mapping(mapping["id"], actor=actor)
+        if mapping.get("mapping_state") != "verified" or mapping.get("folder_kind") != "development_root":
+            raise RentalImportError(
+                f"Drive folder is not a verified development root: "
+                f"{mapping.get('mapping_state')}/{mapping.get('folder_kind')}"
+            )
+        if not mapping.get("is_current"):
+            mapping = mapping_service.promote_mapping(mapping["id"], actor=actor)
+        return db.get_development(dev["slug"]) or dev, mapping
+
+    candidate = development_service.create_candidate(
+        folder_name, canonical_url, source=SOURCE_NAME,
+        metadata={"status": "Rental"}, actor=actor,
+    )
+    dev = candidate["development"]
+    mapping = candidate["mapping"]
+    verify_job = candidate.get("job")
+    if verify_job:
+        _wait_for_job(verify_job.get("id"))
+        mapping = db.get_drive_mapping(mapping["id"]) or mapping
+    elif mapping.get("mapping_state") != "verified":
+        mapping = mapping_service.verify_mapping(mapping["id"], actor=actor)
+    if mapping.get("mapping_state") != "verified" or mapping.get("folder_kind") != "development_root":
+        raise RentalImportError(
+            f"Drive folder failed root verification: {mapping.get('mapping_state')}/"
+            f"{mapping.get('folder_kind')}"
+        )
+    if not mapping.get("is_current"):
+        mapping = mapping_service.promote_mapping(mapping["id"], actor=actor)
+    return db.get_development(dev["slug"]) or dev, mapping
+
+
+def _ingest_and_extract(dev: dict, mapping: dict) -> dict:
+    slug = dev["slug"]
+    key = f"rental-drive-import:{slug}:{mapping['folder_id']}:{int(time.time())}"
+    ingest_job = job_service.enqueue(
+        "initial_ingest", slug, requested_by=ACTOR,
+        progress={"rental_listing": True, "mapping_id": mapping["id"]},
+        idempotency_key=key,
+    )
+    _wait_for_job(ingest_job.get("id"))
+    current = db.get_development(slug)
+    if not current or current.get("data_state") != "current":
+        raise RentalImportError("Drive ingestion completed without current catalog data")
+
+    # Extraction is intentionally the local catalog synchronizer, not the
+    # scanner. The scanner performs routine Webflow updates, so it is forbidden
+    # in this Wix-only path.
+    sync_stats = sync.sync_development(current, force_price=True, force_full=True)
+    return {"ingest_job_id": ingest_job.get("id"), "extraction": sync_stats}
+
+
+def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tuple[dict, dict]:
+    """Overlay validated monthly rent while removing sale-price projections."""
+    rental_price = rental_listing.extract_monthly_rent(documents)
+    if rental_price.get("status") == "conflicting":
+        rendered = "; ".join(
+            f"{row.get('currency')} {row.get('amount')} per month — "
+            f"{row.get('source_document')}: {row.get('source_quote')}"
+            for row in rental_price.get("observations", [])
+        )
+        raise RentalImportError(
+            "source documents contain conflicting monthly rent amounts; "
+            "resolve them before creating the Wix listing: " + rendered
+        )
+    if rental_price.get("status") != "found":
+        raise RentalImportError(
+            "no source-quoted rental amount with an explicit currency was found; "
+            "refusing to publish a sale price or invent monthly rent"
+        )
+
+    payload = dict(payload or {})
+    structured = dict(payload.get("structured") or {})
+    structured["listing_type"] = "Rental"
+    structured["rental_price"] = rental_price
+    structured["monthly_rent_display"] = rental_listing.format_monthly_rent(rental_price)
+    structured["price_range"] = None
+    structured["currency"] = rental_price["currency"]
+    payload["structured"] = structured
+    development = dict(payload.get("development") or {})
+    development.update({"status": "Rental", "price_range": None})
+    payload["development"] = development
+    dev["status"] = "Rental"
+    dev["price_range"] = None
+    return payload, rental_price
+
+
+def create_rental_listing(drive_url: str) -> dict:
+    """Run the complete one-input, Wix-only rental creation/update workflow."""
+    folder_id, canonical_url = rental_listing.normalize_drive_folder_url(drive_url)
+    dev, mapping = _rental_development(canonical_url)
+    if not mapping or mapping.get("folder_id") != folder_id:
+        raise RentalImportError("verified Drive mapping does not match the supplied folder URL")
+    if not _is_rental(dev.get("status")):
+        db.update_development_fields(dev["slug"], {"status": "Rental"})
+        dev = db.get_development(dev["slug"]) or dev
+
+    ingest = _ingest_and_extract(dev, mapping)
+    dev = db.get_development(dev["slug"]) or dev
+    payload = catalog.build_payload(dev, include_published=False)
+    documents = db.get_documents(dev["slug"])
+    payload, rental_price = build_rental_payload(dev, payload, documents)
+
+    generated = wix_content.get_or_generate(dev, payload)
+    wix_result = wix_service.sync_development(
+        dev["slug"], confirmation=wix_service.confirmation_token(dev["slug"]),
+        payload_override=payload, generated_content_override=generated,
+    )
+    return {
+        "status": "succeeded",
+        "drive_folder_url": canonical_url,
+        "development": {"slug": dev["slug"], "name": dev["name"], "status": "Rental"},
+        "monthly_rent": {
+            "amount": rental_price["amount"], "currency": rental_price["currency"],
+            "period": "month", "period_basis": rental_price["period_basis"],
+            "source_document": rental_price["source_document"],
+            "source_quote": rental_price["source_quote"],
+        },
+        "ingest": ingest,
+        "wix": wix_result,
+        "casamigo_listing_created": False,
+        "webflow_listing_created": False,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Create a Wix rental listing from a Drive folder")
+    parser.add_argument("drive_url", help="Google Drive folder URL (the only required input)")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+    try:
+        db.init_db()
+        result = create_rental_listing(args.drive_url)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        log.error("Rental listing was not synced (%s): %s", exc.__class__.__name__, exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

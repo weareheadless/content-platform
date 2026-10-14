@@ -293,6 +293,47 @@ LINK_SECRET = os.getenv("MCP_LINK_SECRET", "dev-secret-change-me")
 # ── Logging ────────────────────────────────────────────────────────────────
 LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "INFO")
 
+# ── Explicit legacy-site bridge (Wix) ───────────────────────────────────────
+# Use the legacy Wix site/API settings for compatibility, while allowing MCP-
+# specific overrides. Sync remains an explicit operator action (preview +
+# confirmation) even when the existing credentials are present.
+WIX_API_KEY = os.getenv("MCP_WIX_API_KEY") or os.getenv("WIX_API_KEY", "")
+WIX_SITE_ID = os.getenv("MCP_WIX_SITE_ID") or os.getenv("WIX_SITE_ID", "")
+WIX_COLLECTION_ID = os.getenv("MCP_WIX_COLLECTION_ID") or os.getenv("WIX_COLLECTION_ID", "Recipes")
+WIX_SYNC_ENABLED = os.getenv(
+    "MCP_WIX_SYNC_ENABLED", "true" if WIX_API_KEY and WIX_SITE_ID else "false",
+).lower() == "true"
+WIX_API_BASE = os.getenv("WIX_API_BASE", "https://www.wixapis.com").rstrip("/")
+WIX_SITE_BASE_URL = os.getenv("WIX_SITE_BASE_URL", "https://www.susimacdonald.com").rstrip("/")
+
+# ── Pulse wire (MCP-native development feed) ───────────────────────────────
+# Turns catalog change_events into Pulse "development wire" cards. Disabled by
+# default; the generator is safe to run any time because it is watermark-based
+# (each change event is processed at most once) and capped per run.
+WIRE_ENABLED = os.getenv("MCP_WIRE_ENABLED", "false").lower() == "true"
+# Maximum development groups processed per run (one LLM call per group).
+WIRE_MAX_DEVS_PER_RUN = int(os.getenv("MCP_WIRE_MAX_DEVS_PER_RUN", "6"))
+# Per-dev context caps so a single call stays small.
+WIRE_MAX_DOCS_PER_DEV = int(os.getenv("MCP_WIRE_MAX_DOCS_PER_DEV", "2"))
+WIRE_MAX_TEXT_CHARS = int(os.getenv("MCP_WIRE_MAX_TEXT_CHARS", "3000"))
+WIRE_MAX_TOKENS = int(os.getenv("MCP_WIRE_MAX_TOKENS", "900"))
+# Generated wire images are copied here and served from WIRE_IMAGE_BASE_URL.
+WIRE_IMAGE_DIR = Path(os.getenv("MCP_WIRE_IMAGE_DIR", "/mnt/storage/reai_images_webp/wire"))
+WIRE_IMAGE_BASE_URL = os.getenv(
+    "MCP_WIRE_IMAGE_BASE_URL", "https://static.casamigo.net/property-images/wire"
+).rstrip("/")
+# Source PDFs summarised by the generator are copied here and served from
+# WIRE_DOC_BASE_URL so the Pulse reader can embed the real document. Never use
+# signed /mcp/ links here: cards must stay valid for the whole feed window.
+WIRE_DOC_DIR = Path(os.getenv("MCP_WIRE_DOC_DIR", "/mnt/storage/reai_documents/wire"))
+WIRE_DOC_BASE_URL = os.getenv(
+    "MCP_WIRE_DOC_BASE_URL", "https://static.casamigo.net/documents/wire"
+).rstrip("/")
+# Public Property Listing URL base; the Webflow item slug is appended.
+WIRE_PROPERTY_BASE_URL = os.getenv(
+    "MCP_WIRE_PROPERTY_BASE_URL", "https://www.casamigo.net/property"
+).rstrip("/")
+
 
 def ensure_dirs() -> None:
     """Create all runtime directories if missing."""

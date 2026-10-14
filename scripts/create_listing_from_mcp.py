@@ -56,7 +56,7 @@ from dotenv import load_dotenv
 # which would clobber WEBFLOW_COLLECTION_ID to the MCP catalog. Re-apply the
 # site env AFTER the import to guarantee we target the live Property Listings
 # collection.
-from mcp_server import catalog, config, currency as cur, db, developer, normalize, price_sqm  # noqa: E402
+from mcp_server import catalog, config, currency as cur, db, developer, extract_info, normalize, price_sqm  # noqa: E402
 from mcp_server import publication_snapshot, webflow_service  # noqa: E402
 from mcp_server.html_utils import (  # noqa: E402
     normalize_markdown_bold, unescape_html_entities,
@@ -102,6 +102,12 @@ _REFERENCE_VALUE_ALIASES = {
     "property_type": {
         "casas": ("House",),
         "town": ("Townhouse",),
+    },
+    "listing_type": {
+        "re-sale": ("Resale",),
+        "re sale": ("Resale",),
+        "pre-sale": ("Presale", "Pre-Sale"),
+        "pre sale": ("Presale", "Pre-Sale"),
     },
 }
 
@@ -254,23 +260,9 @@ def image_documents(docs: list[dict]) -> list[dict]:
 
 
 def select_image_documents(images: list[dict], limit: int = 10) -> list[dict]:
-    """Choose a bounded gallery set while retaining a classified amenity image."""
+    """Choose a caption-ranked, scene-diverse gallery set for the listing."""
     images = [doc for doc in images if catalog.is_marketing_image(doc)]
-    selected = list(images[:limit])
-    selected_keys = {
-        doc.get("drive_file_id") or id(doc) for doc in selected
-    }
-    amenity_doc = next(
-        (doc for doc in images if doc.get("caption_category") == "amenity"), None,
-    )
-    amenity_key = ((amenity_doc or {}).get("drive_file_id")
-                   or id(amenity_doc)) if amenity_doc else None
-    if amenity_doc and amenity_key not in selected_keys:
-        if selected:
-            selected[-1] = amenity_doc
-        else:
-            selected.append(amenity_doc)
-    return selected
+    return catalog.classifier.select_gallery_images(images, limit=limit)
 
 
 _IMAGE_FIELD_NAMES = (
@@ -319,6 +311,15 @@ def replace_construction_image_fields(current: dict, candidates: dict,
         if current.get(field) != value:
             changed[field] = value
     return changed
+
+
+def replace_all_image_fields(current: dict, candidates: dict) -> dict:
+    """Replace the managed listing gallery as one curation, clearing old slots."""
+    return {
+        field: candidates.get(field)
+        for field in _IMAGE_FIELD_NAMES
+        if current.get(field) != candidates.get(field)
+    }
 
 
 def _image_fields_need_repair(current: dict, selected: list[dict]) -> bool:
@@ -445,7 +446,11 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
              "highlights": amenities or unit_types}),
         "development_name": dev_name,
         "property_type": ptype,
-        "property_details_text": description,
+        "property_details_text": (
+            "Verified structured facts (these override conflicting prose): "
+            + canonical_listing_summary(dev, structured)
+            + "\nSource-provided details: " + description
+        ),
         "developer_details_json": (
             json.dumps({"name": developer.explicit_developer_name(dev)})
             if developer.explicit_developer_name(dev) else "null"
@@ -507,6 +512,151 @@ def _wrap_html(content: str | None, label: str) -> str:
     return normalize_markdown_bold(content)
 
 
+def _format_measure_range(minimum, maximum=None) -> str | None:
+    """Format a structured numeric range without adding unit assumptions."""
+    def number(value):
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        if numeric < 0:
+            return None
+        return str(int(numeric)) if numeric.is_integer() else f"{numeric:g}"
+
+    low, high = number(minimum), number(maximum)
+    if low is None:
+        low = high
+    if high is None:
+        high = low
+    if low is None:
+        return None
+    return low if low == high else f"{low}–{high}"
+
+
+def listing_size_range(structured: dict, psqm_rows: list[dict]) -> dict:
+    """Prefer explicit catalog dimensions over typology rows for the listing."""
+    structured = structured or {}
+    low = structured.get("size_m2_min")
+    high = structured.get("size_m2_max")
+    if low is not None or high is not None:
+        if low is None:
+            low = high
+        if high is None:
+            high = low
+        return {"min": low, "max": high}
+    return price_sqm.latest_size_range(psqm_rows)
+
+
+def listing_bedroom_range(structured: dict, psqm_rows: list[dict]) -> dict:
+    """Use typed bedroom facts first; only derive a range when they are absent."""
+    structured = structured or {}
+    low, high = structured.get("bedrooms_min"), structured.get("bedrooms_max")
+    if low is not None or high is not None:
+        if low is None:
+            low = high
+        if high is None:
+            high = low
+        try:
+            return {"min": int(low), "max": int(high)}
+        except (TypeError, ValueError):
+            pass
+    values = _structured_bedroom_values(structured)
+    if values:
+        return {"min": min(values), "max": max(values)}
+    values = _distinct_bedrooms(psqm_rows)
+    return {"min": min(values), "max": max(values)} if values else {"min": None, "max": None}
+
+
+def canonical_listing_summary(dev: dict, structured: dict) -> str:
+    """Create SEO/schema copy from typed facts, never stale prose measurements."""
+    structured = structured or {}
+    name = str(dev.get("name") or dev.get("slug") or "Property").strip()
+    location = str(dev.get("location") or dev.get("zone") or "").strip()
+    property_type = str(dev.get("property_type") or "property").strip().lower()
+    bed_range = listing_bedroom_range(structured, [])
+    beds = _format_measure_range(bed_range.get("min"), bed_range.get("max"))
+    bathrooms = _format_measure_range(structured.get("bathrooms"))
+    built = _format_measure_range(
+        structured.get("size_m2_min"), structured.get("size_m2_max"),
+    )
+    lot = _format_measure_range(
+        structured.get("lot_area_m2_min"), structured.get("lot_area_m2_max"),
+    )
+    opening = [name]
+    if beds:
+        opening.append(f"{beds}-bedroom")
+    if bathrooms:
+        opening.append(f"{bathrooms}-bath")
+    opening.append(property_type)
+    if location:
+        opening.extend(("in", location))
+    facts = []
+    if built:
+        facts.append(f"{built} m² built area")
+    if lot:
+        facts.append(f"{lot} m² lot")
+    if facts:
+        return f"{' '.join(opening)}; " + " on ".join(facts) + "."
+    return " ".join(opening) + "."
+
+
+def listing_seo_title(dev: dict, structured: dict) -> str:
+    """Generate a concise title using the same canonical bedroom facts."""
+    name = str(dev.get("name") or dev.get("slug") or "Property").strip()
+    location = str(dev.get("location") or "the Riviera Maya").strip()
+    property_type = str(dev.get("property_type") or "Property").strip()
+    bedroom_range = listing_bedroom_range(structured or {}, [])
+    beds = _format_measure_range(bedroom_range.get("min"), bedroom_range.get("max"))
+    bed_label = f"{beds}-Bed " if beds else ""
+    title = f"{name}: {bed_label}{property_type} in {location}"
+    if len(title) <= 60:
+        return title
+    short_name = name
+    if property_type and short_name.casefold().endswith(property_type.casefold()):
+        short_name = short_name[:-len(property_type)].rstrip(" -:|")
+    suffix = f"{bed_label}{property_type} in {location}".strip()
+    available_name = max(1, 60 - len(suffix) - 2)
+    short_name = short_name[:available_name].rstrip(" -:|")
+    return f"{short_name}: {suffix}"[:60].rstrip(" :,-")
+
+
+def listing_meta_description(dev: dict, structured: dict, *, max_chars: int = 155) -> str:
+    """Return an SEO description grounded in typed facts and within the limit."""
+    summary = canonical_listing_summary(dev, structured)
+    if len(summary) <= max_chars:
+        return summary
+    parts = []
+    value = str(dev.get("name") or dev.get("slug") or "Property").strip()
+    location = str(dev.get("location") or "").strip()
+    beds = listing_bedroom_range(structured or {}, [])
+    bed_label = _format_measure_range(beds.get("min"), beds.get("max"))
+    if bed_label:
+        value += f": {bed_label}-bedroom"
+    if structured.get("bathrooms") is not None:
+        value += f", {_format_measure_range(structured['bathrooms'])}-bath"
+    value += f" {str(dev.get('property_type') or 'property').lower()}"
+    if location:
+        value += f" in {location}"
+    parts.append(value)
+    built = _format_measure_range(
+        structured.get("size_m2_min"), structured.get("size_m2_max"),
+    )
+    lot = _format_measure_range(
+        structured.get("lot_area_m2_min"), structured.get("lot_area_m2_max"),
+    )
+    if built:
+        parts.append(f"{built} m² built")
+    if lot:
+        parts.append(f"{lot} m² lot")
+    # Add the highest-priority complete facts first; never cut a measurement.
+    result = parts[0]
+    for part in parts[1:]:
+        candidate = result + "; " + part
+        if len(candidate) <= max_chars:
+            result = candidate
+    return result[:max_chars].rstrip(" ;,.") + ("." if result else "")
+
+
 def build_json_ld(dev: dict, structured: dict, psqm_rows: list[dict],
                   price_min_usd: float | None, price_max_usd: float | None,
                   amenities: list[str]) -> dict:
@@ -515,9 +665,30 @@ def build_json_ld(dev: dict, structured: dict, psqm_rows: list[dict],
         "@context": "https://schema.org",
         "@type": ["ApartmentComplex", "Product"],
         "name": dev_name,
-        "description": (structured.get("description") or
-                        f"{dev_name} in {dev.get('location') or 'the Riviera Maya'}."),
+        "description": canonical_listing_summary(dev, structured),
     }
+    properties = []
+    for label, minimum_key, maximum_key in (
+        ("Built area", "size_m2_min", "size_m2_max"),
+        ("Lot area", "lot_area_m2_min", "lot_area_m2_max"),
+    ):
+        value = _format_measure_range(
+            structured.get(minimum_key), structured.get(maximum_key),
+        )
+        if value:
+            properties.append({
+                "@type": "PropertyValue", "name": label,
+                "value": value, "unitText": "m²",
+            })
+    bedroom_range = listing_bedroom_range(structured, psqm_rows)
+    bedroom_value = _format_measure_range(bedroom_range.get("min"), bedroom_range.get("max"))
+    if bedroom_value:
+        properties.append({"@type": "PropertyValue", "name": "Bedrooms", "value": bedroom_value})
+    bathroom_value = _format_measure_range(structured.get("bathrooms"))
+    if bathroom_value:
+        properties.append({"@type": "PropertyValue", "name": "Bathrooms", "value": bathroom_value})
+    if properties:
+        jd["additionalProperty"] = properties
     if amenities:
         jd["amenityFeature"] = [{"@type": "LocationFeatureSpecification", "name": a}
                                 for a in amenities]
@@ -533,7 +704,8 @@ def build_json_ld(dev: dict, structured: dict, psqm_rows: list[dict],
 def build_core_listing_fields(dev: dict, structured: dict,
                               psqm_rows: list[dict],
                               *, psqm_slug: str | None = None,
-                              source_documents: list[dict] | None = None) -> dict:
+                              source_documents: list[dict] | None = None,
+                              clear_missing: bool = False) -> dict:
     """Build deterministic fields that must be repaired on existing listings."""
     structured = structured or {}
     fields = {}
@@ -554,15 +726,31 @@ def build_core_listing_fields(dev: dict, structured: dict,
     if price_min_usd is not None:
         fields["default-price-min"] = round(price_min_usd)
         fields["default-price-max"] = round(price_max_usd or price_min_usd)
+    elif clear_missing:
+        fields["default-price-min"] = None
+        fields["default-price-max"] = None
 
     psqm_usd = _first_psqm_usd(psqm_rows)
     if psqm_slug and psqm_usd is not None:
         fields[psqm_slug] = round(psqm_usd, 2)
+    elif clear_missing:
+        fields["price-per-sqm-2"] = None
 
-    size_range = price_sqm.latest_size_range(psqm_rows)
+    size_range = listing_size_range(structured, psqm_rows)
     if size_range["min"] is not None:
         fields["size-m2-min-2"] = size_range["min"]
         fields["size-m2-max-2"] = size_range["max"]
+    elif clear_missing:
+        fields["size-m2-min-2"] = None
+        fields["size-m2-max-2"] = None
+
+    bedroom_range = listing_bedroom_range(structured, psqm_rows)
+    if bedroom_range["min"] is not None:
+        fields["bedrooms-min"] = bedroom_range["min"]
+        fields["bedrooms-max"] = bedroom_range["max"]
+    elif clear_missing:
+        fields["bedrooms-min"] = None
+        fields["bedrooms-max"] = None
 
     amenities = structured.get("amenities") or []
     if isinstance(amenities, str):
@@ -571,6 +759,8 @@ def build_core_listing_fields(dev: dict, structured: dict,
         amenity_text = ", ".join(str(item) for item in amenities)
     if amenity_text:
         fields["amenities-search-field"] = amenity_text
+    elif clear_missing:
+        fields["amenities-search-field"] = None
 
     raw_delivery = dev.get("delivery")
     if raw_delivery:
@@ -611,8 +801,20 @@ def build_core_listing_fields(dev: dict, structured: dict,
         if brochure_url:
             fields["brochure"] = brochure_url
 
+    fields["seo-title-2"] = listing_seo_title(dev, structured)
+    fields["meta-description-2"] = listing_meta_description(dev, structured)
+    fields["json-ld-data-9"] = json.dumps(build_json_ld(
+        dev, structured, psqm_rows, price_min_usd, price_max_usd,
+        list(structured.get("amenities") or []),
+    ))
+
+    clearable = {
+        "default-price-min", "default-price-max", "price-per-sqm-2",
+        "size-m2-min-2", "size-m2-max-2", "bedrooms-min", "bedrooms-max",
+        "amenities-search-field",
+    }
     return {key: value for key, value in fields.items()
-            if value not in (None, "", [], {})}
+            if value not in (None, "", [], {}) or (clear_missing and key in clearable)}
 
 
 def webflow_reference_session():
@@ -623,7 +825,8 @@ def webflow_reference_session():
     return session
 
 
-def resolve_reference_fields(dev: dict, psqm_rows: list[dict], session) -> dict:
+def resolve_reference_fields(dev: dict, psqm_rows: list[dict], session,
+                             structured: dict | None = None) -> dict:
     """Resolve all CMS references used by the Property Listings template."""
     refs = {}
     city = dev.get("location")
@@ -643,15 +846,16 @@ def resolve_reference_fields(dev: dict, psqm_rows: list[dict], session) -> dict:
         if property_type_id:
             refs["available-property-types"] = [property_type_id]
 
-    listing_type_id = _resolve_ref(
-        os.getenv("WEBFLOW_LISTING_TYPES_COLLECTION_ID"), "name", "Presale", session,
-    ) or _resolve_ref(
-        os.getenv("WEBFLOW_LISTING_TYPES_COLLECTION_ID"), "name", "Pre-Sale", session,
+    listing_type = dev.get("listing_type") or dev.get("status") or "Presale"
+    listing_type_id = _resolve_ref_with_aliases(
+        os.getenv("WEBFLOW_LISTING_TYPES_COLLECTION_ID"),
+        str(listing_type), session, "listing_type",
     )
     if listing_type_id:
         refs["listing-type"] = listing_type_id
 
-    bedrooms = _distinct_bedrooms(psqm_rows)
+    bedrooms = sorted(set(_distinct_bedrooms(psqm_rows))
+                      | set(_structured_bedroom_values(structured or {})))
     bedroom_collection_id = os.getenv("WEBFLOW_BEDROOMS_COLLECTION_ID")
     if bedrooms and bedroom_collection_id:
         bed_ids = ws.get_webflow_item_ids_by_field_list(
@@ -662,6 +866,24 @@ def resolve_reference_fields(dev: dict, psqm_rows: list[dict], session) -> dict:
     return refs
 
 
+def _structured_bedroom_values(structured: dict) -> list[int]:
+    """Return bedroom references from the extracted unit types/range."""
+    values = set(extract_info.bedroom_values(structured.get("unit_types")))
+    minimum, maximum = structured.get("bedrooms_min"), structured.get("bedrooms_max")
+    try:
+        minimum = int(minimum) if minimum is not None else None
+        maximum = int(maximum) if maximum is not None else None
+    except (TypeError, ValueError):
+        minimum = maximum = None
+    if minimum is not None and maximum is not None and 0 <= minimum <= maximum <= 20:
+        values.update(range(minimum, maximum + 1))
+    elif minimum is not None and 0 <= minimum <= 20:
+        values.add(minimum)
+    elif maximum is not None and 0 <= maximum <= 20:
+        values.add(maximum)
+    return sorted(values)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Create a Property Listings item from MCP data")
     parser.add_argument("--dev", required=True, help="MCP dev slug (e.g. zonna)")
@@ -670,6 +892,8 @@ def main() -> None:
                         help="Do not upload gallery images")
     parser.add_argument("--force-full", action="store_true",
                         help="Regenerate all rich listing sections on an existing item")
+    parser.add_argument("--refresh-images", action="store_true",
+                        help="Replace only the existing listing gallery with the curated image set")
     publish_group = parser.add_mutually_exclusive_group()
     publish_group.add_argument("--confirm-publish", action="store_true",
                                help="Confirm readiness and publish the new listing")
@@ -685,6 +909,12 @@ def main() -> None:
         sys.exit(1)
     if not args.dry_run and not (args.confirm_publish or args.no_publish):
         log.error("Pass --no-publish for a staged write or --confirm-publish to publish")
+        sys.exit(1)
+    if args.refresh_images and args.confirm_publish:
+        log.error("Image-only refresh is never a publication operation")
+        sys.exit(1)
+    if args.refresh_images and args.skip_images:
+        log.error("--refresh-images cannot be combined with --skip-images")
         sys.exit(1)
 
     dev = db.get_development(args.dev) or db.get_development_by_name(args.dev)
@@ -717,6 +947,33 @@ def main() -> None:
         )
         selected_images = select_image_documents(image_documents(source_docs))
         stale_image_fields = construction_image_fields(existing_fields, source_docs)
+        if args.refresh_images:
+            if not selected_images:
+                log.error("Image-only refresh found no usable, source-backed marketing images")
+                sys.exit(1)
+            log.info("Image-only refresh selected: %s", ", ".join(
+                str(doc.get("drive_name") or doc.get("drive_file_id"))
+                for doc in selected_images
+            ))
+            if args.dry_run:
+                log.info("DRY RUN - would replace all managed listing image fields")
+                return
+            image_fields = upload_image_fields(site_id, slug, dev["name"], selected_images)
+            changed = replace_all_image_fields(existing_fields, image_fields)
+            if changed:
+                patch = _with_retry(
+                    requests.patch,
+                    f"{API_BASE}/collections/{lcid}/items/{existing['id']}",
+                    headers=_headers(), json={"fieldData": changed}, timeout=30,
+                )
+                if patch.status_code not in (200, 201, 202, 204):
+                    raise RuntimeError(
+                        f"image-only listing refresh failed {patch.status_code}: "
+                        f"{patch.text[:400]}"
+                    )
+            log.info("Image-only refresh updated %d managed image fields", len(changed))
+            return
+
         structured = publication_snapshot.structured(
             snapshot, catalog._build_structured(slug, existing_docs),
         )
@@ -727,6 +984,7 @@ def main() -> None:
                      if psqm_rows else None)
         changed = build_core_listing_fields(
             dev, structured, psqm_rows, psqm_slug=psqm_slug,
+            clear_missing=True,
             source_documents=(
                 publication_snapshot.document_entries(snapshot, "price_list")
                 + publication_snapshot.document_entries(snapshot, "brochure")
@@ -738,7 +996,7 @@ def main() -> None:
                 dev, existing_fields,
             ))
         changed.update(resolve_reference_fields(
-            dev, psqm_rows, webflow_reference_session(),
+            dev, psqm_rows, webflow_reference_session(), structured=structured,
         ))
         missing_generated = {
             "introduction": "introduction_html",
@@ -771,13 +1029,15 @@ def main() -> None:
                     changed[field] = generated[source]
 
         if (not args.skip_images
-                and (stale_image_fields
+                and (args.force_full or stale_image_fields
                      or _image_fields_need_repair(existing_fields, selected_images))):
             if args.dry_run:
                 log.info("DRY RUN - existing listing has incomplete image fields")
             else:
                 image_fields = upload_image_fields(site_id, slug, dev["name"], selected_images)
-                if stale_image_fields:
+                if args.force_full and image_fields:
+                    changed.update(replace_all_image_fields(existing_fields, image_fields))
+                elif stale_image_fields:
                     changed.update(replace_construction_image_fields(
                         existing_fields, image_fields, stale_image_fields,
                     ))
@@ -846,8 +1106,8 @@ def main() -> None:
     # ── Generate rich content ────────────────────────────────────────────
     amenities = structured.get("amenities") or []
     html = generate_html_sections(dev, structured)
-    seo_title = f"{dev['name']}: {dev.get('property_type') or 'Condos'} in {dev.get('location') or 'the Riviera Maya'}"
-    meta = (structured.get("description") or seo_title)[:160]
+    seo_title = listing_seo_title(dev, structured)
+    meta = listing_meta_description(dev, structured)
     json_ld = build_json_ld(dev, structured, psqm_rows, price_min_usd, price_max_usd, amenities)
 
     field_data = {
@@ -871,10 +1131,14 @@ def main() -> None:
         field_data["default-price-max"] = round(price_max_usd or price_min_usd)
     if psqm_usd:
         field_data[psqm_slug] = round(psqm_usd, 2)
-    size_range = price_sqm.latest_size_range(psqm_rows)
+    size_range = listing_size_range(structured, psqm_rows)
     if size_range["min"] is not None:
         field_data["size-m2-min-2"] = size_range["min"]
         field_data["size-m2-max-2"] = size_range["max"]
+    bedroom_range = listing_bedroom_range(structured, psqm_rows)
+    if bedroom_range["min"] is not None:
+        field_data["bedrooms-min"] = bedroom_range["min"]
+        field_data["bedrooms-max"] = bedroom_range["max"]
 
     raw_delivery = dev.get("delivery")
     if raw_delivery:
@@ -916,7 +1180,9 @@ def main() -> None:
             field_data["brochure"] = brochure_url
 
     # ── Reference fields ─────────────────────────────────────────────────
-    refs = resolve_reference_fields(dev, psqm_rows, webflow_reference_session())
+    refs = resolve_reference_fields(
+        dev, psqm_rows, webflow_reference_session(), structured=structured,
+    )
 
     if args.dry_run:
         log.info("=== DRY RUN — would create listing ===")

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import db, drive, extract_info, operations_service, scanner_service
+from mcp_server import webflow_service
 
 
 class OperationsDbTest(unittest.TestCase):
@@ -93,6 +94,26 @@ class OperationsDbTest(unittest.TestCase):
         )
         self.assertFalse(result["valid"])
         self.assertIn("location_required", {item["code"] for item in result["blockers"]})
+
+    def test_owner_fact_override_is_typed_auditable_and_applied_over_document_extracts(self):
+        dev = self.add_ready_dev()
+        quote = "350 m² built; 500 m² lot; 5 bedrooms; 4.5 bathrooms."
+        result = operations_service.save_source_fact_overrides(
+            dev["slug"],
+            {"size_m2_min": 350, "size_m2_max": 350,
+             "lot_area_m2_min": 500, "lot_area_m2_max": 500,
+             "bedrooms_min": 5, "bedrooms_max": 5, "bathrooms": 4.5},
+            source_label="Owner-provided property reference",
+            source_quote=quote, actor="test-owner",
+        )
+        structured = result["structured"]
+        self.assertEqual(structured["size_m2_min"], 350)
+        self.assertEqual(structured["lot_area_m2_min"], 500)
+        self.assertEqual(structured["bedrooms_min"], 5)
+        self.assertEqual(structured["bathrooms"], 4.5)
+        self.assertEqual(
+            result["fact_overrides"]["lot_area_m2_min"]["source_quote"], quote,
+        )
 
     def test_detail_state_reconciles_location_projection_changes(self):
         dev = self.add_ready_dev()
@@ -251,6 +272,34 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(gallery[0]["name"], reordered[0]["name"])
         self.assertEqual(gallery[0]["caption"], "Primary view")
         self.assertEqual(saved["images"]["images"][0]["id"], reordered[0]["id"])
+
+    def test_image_review_exposes_caption_ranked_recommendations(self):
+        dev = self.add_ready_dev()
+        db.update_document_caption(dev["slug"], "image-0", "interior",
+                                   "Bathroom vanity and marble shower")
+        db.update_document_caption(dev["slug"], "image-1", "amenity",
+                                   "Swimming pool with lounge chairs and palm trees")
+        db.update_document_caption(dev["slug"], "image-2", "showroom",
+                                   "Bright bedroom with large windows")
+        db.update_document_caption(dev["slug"], "image-3", "amenity",
+                                   "Outdoor garden lounge with palm trees")
+        db.update_document_caption(dev["slug"], "image-4", "interior",
+                                   "Bathroom with a glass shower and vanity")
+
+        review = operations_service.get_mcp_image_review(dev["slug"])
+        recommended = [image for image in review["images"] if image["recommended"]]
+        recommended_scenes = [
+            operations_service.catalog.classifier.gallery_image_assessment(image)["scene"]
+            for image in recommended
+        ]
+
+        self.assertEqual(review["selection_method"], "vision_caption_scene_diversity")
+        self.assertEqual(review["recommended_count"], len(recommended))
+        self.assertLessEqual(recommended_scenes.count("bathroom"), 1)
+        self.assertIn("pool", recommended_scenes)
+        self.assertIn("bedroom", recommended_scenes)
+        self.assertIn("garden", recommended_scenes)
+        self.assertTrue(all(image["recommendation_rank"] for image in recommended))
 
     def test_image_review_rejects_non_marketing_source_images(self):
         dev = self.add_ready_dev()
@@ -932,7 +981,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(recorded["error_code"], "drive_unavailable")
         self.assertEqual(db.list_scanner_targets(run["id"]), [])
 
-    def test_scanner_change_events_classify_price_and_construction_updates(self):
+    def test_scanner_snapshot_diff_does_not_emit_events_before_ingest(self):
         dev = self.add_ready_dev()
         run = db.create_scanner_run("manual", requested_by="test")
         snapshot = drive.DriveSnapshot(
@@ -945,13 +994,13 @@ class OperationsDbTest(unittest.TestCase):
             ], subfolders=[],
         )
 
-        scanner_service._file_changes(dev["slug"], snapshot, run["id"])
+        changes = scanner_service._file_changes(dev["slug"], snapshot, run["id"])
 
-        events = db.list_change_events(dev_slug=dev["slug"], limit=10)
-        by_type = {event["event_type"]: event for event in events}
-        self.assertIn("price_list_added", by_type)
-        self.assertEqual(by_type["price_list_added"]["details"]["doc_type"], "price_list")
-        self.assertEqual(by_type["images_added"]["details"]["fresh_tag"], "construction")
+        # Drive metadata is only a planned diff. The actual image classification
+        # and change event are recorded after the file is downloaded/upserted.
+        self.assertEqual({file["id"] for file in changes["added"]},
+                         {"new-price", "new-construction"})
+        self.assertEqual(db.list_change_events(dev_slug=dev["slug"], limit=10), [])
 
     def test_partial_snapshot_never_removes_existing_documents(self):
         dev = self.add_ready_dev()
@@ -1023,7 +1072,9 @@ class OperationsDbTest(unittest.TestCase):
              mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
              mock.patch("mcp_server.sync.sync_development", return_value={}), \
              mock.patch.object(scanner_service.webflow_service, "patch_linked_content",
-                               return_value={"status": "updated"}) as patch_webflow:
+                                return_value={"status": "updated"}) as patch_webflow, \
+             mock.patch.object(operations_service, "queue_automatic_listing_update",
+                               return_value={"status": "unlinked"}):
             result = scanner_service.run_cycle(run["id"])
 
         self.assertEqual(result["status"], "succeeded")
@@ -1045,6 +1096,68 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual([row["dev_slug"] for row in result["rows"]], ["alpha"])
         with self.assertRaises(ValueError):
             operations_service.list_development_states(missing_field="not-a-field")
+
+    def test_scanner_recovers_unique_exact_live_listing_link(self):
+        dev = self.add_ready_dev()
+        slug = webflow_service.webflow.public_slug(dev)
+        item = {
+            "id": "existing-live-item",
+            "isArchived": False,
+            "isDraft": False,
+            "lastPublished": "2026-10-01T00:00:00Z",
+            "fieldData": {"name": dev["name"], "slug": slug},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(operations_service, "_auto_link_property_items", return_value=[item]), \
+             mock.patch.object(webflow_service, "_property_listing_owner_map", return_value={}), \
+             mock.patch.object(webflow_service, "property_listing_candidates", return_value=[]), \
+             mock.patch.object(webflow_service.config, "WEBFLOW_PROPERTY_COLLECTION_ID", "properties"), \
+             mock.patch.object(
+                 operations_service, "listing_publication_preflight",
+                 return_value={"ready": True, "mcp_draft": {
+                     "id": "draft-1", "revision": 1, "content_hash": "hash-1",
+                 }},
+             ):
+            result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(result["status"], "queued")
+        link = db.get_webflow_link(dev["slug"], webflow_service.PROPERTY_COLLECTION)
+        self.assertEqual(link["item_id"], "existing-live-item")
+        self.assertEqual(link["match_method"], "scanner_exact_slug")
+
+    def test_scanner_keeps_ambiguous_listing_match_review_gated(self):
+        dev = self.add_ready_dev()
+        item = {
+            "id": "possible-item", "isArchived": False, "isDraft": False,
+            "lastPublished": "2026-10-01T00:00:00Z", "fieldData": {"name": dev["name"]},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(operations_service, "_auto_link_property_items", return_value=[item]), \
+             mock.patch.object(webflow_service, "_property_item_match",
+                               return_value=(None, "potential Property Listing duplicate")), \
+             mock.patch.object(webflow_service.config, "WEBFLOW_PROPERTY_COLLECTION_ID", "properties"):
+            result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(result["status"], "review_required")
+        self.assertIsNone(db.get_webflow_link(dev["slug"], webflow_service.PROPERTY_COLLECTION))
+
+    def test_scanner_does_not_recover_unpublished_exact_listing(self):
+        dev = self.add_ready_dev()
+        item = {
+            "id": "staged-item", "isArchived": False, "isDraft": False,
+            "lastPublished": None,
+            "fieldData": {"name": dev["name"],
+                          "slug": webflow_service.webflow.public_slug(dev)},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(operations_service, "_auto_link_property_items", return_value=[item]), \
+             mock.patch.object(webflow_service, "_property_listing_owner_map", return_value={}), \
+             mock.patch.object(webflow_service, "property_listing_candidates", return_value=[]), \
+             mock.patch.object(webflow_service.config, "WEBFLOW_PROPERTY_COLLECTION_ID", "properties"):
+            result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(result["status"], "first_publish_required")
+        self.assertIsNone(db.get_webflow_link(dev["slug"], webflow_service.PROPERTY_COLLECTION))
 
 
 if __name__ == "__main__":

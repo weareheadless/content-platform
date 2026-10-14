@@ -24,6 +24,9 @@ PRICE_LIST_KEYWORDS = [
     "price list", "pricelist", "price-list", "lista de precios", "listado de precios",
     "precios", "prices", "price sheet", "tarifa", "tarifas", "rate card",
     "price table", "tabla de precios", "costos", "costs", "precio",
+    "lista en pesos", "listado en pesos", "precios en pesos",
+    "lista de precios en pesos", "lista de precio", "precios mxn",
+    "lista en moneda nacional", "lista de precios m.n.",
 ]
 
 AVAILABILITY_KEYWORDS = [
@@ -417,6 +420,239 @@ def score_image(file: dict) -> int:
     return score
 
 
+_GALLERY_SCENE_RULES = (
+    ("pool", re.compile(r"\b(?:swimming\s+pool|pool|pools|alberca|albercas)\b")),
+    ("bathroom", re.compile(r"\b(?:bathroom|bathrooms|bath|vanity|shower|toilet|lavabo|bano|banos)\b")),
+    ("bedroom", re.compile(r"\b(?:bedroom|bedrooms|master\s+bed|bed\s+with|recamara|recamaras)\b")),
+    ("kitchen", re.compile(r"\b(?:kitchen|cocina|kitchenette)\b")),
+    ("living", re.compile(r"\b(?:living\s+room|living area|lounge|dining|comedor|sala)\b")),
+    ("gym", re.compile(r"\b(?:gym|fitness|treadmill|weight machine|gimnasio)\b")),
+    ("garden", re.compile(r"\b(?:garden|jardin|lawn|grassy|outdoor lounge|terrace|patio)\b")),
+    ("building", re.compile(r"\b(?:building|facade|exterior|architecture|edificio|fachada)\b")),
+    ("hallway", re.compile(r"\b(?:hallway|corridor|hall|pasillo|entryway)\b")),
+    ("showroom", re.compile(r"\b(?:showroom|model\s+unit|model\s+home|furnished|piloto|casa\s+muestra)\b")),
+)
+_GALLERY_SCENE_SCORES = {
+    "pool": 100,
+    "garden": 94,
+    "building": 91,
+    "kitchen": 86,
+    "living": 85,
+    "bedroom": 80,
+    "showroom": 76,
+    "gym": 73,
+    "bathroom": 38,
+    "hallway": 28,
+    "other_amenity": 68,
+    "exterior": 88,
+    "interior": 55,
+    "showroom": 72,
+    "render": 52,
+    "floor_plan": 25,
+    "unknown": 30,
+}
+_GALLERY_SCENE_LIMITS = {
+    "pool": 2, "garden": 2, "building": 2, "kitchen": 2, "living": 2,
+    "bedroom": 2, "gym": 1, "bathroom": 1, "hallway": 1,
+    "other_amenity": 2, "exterior": 2, "interior": 2, "showroom": 2,
+    "render": 2, "floor_plan": 1, "unknown": 1,
+}
+
+
+def gallery_image_assessment(image: dict) -> dict:
+    """Rank a classified gallery photo by subject usefulness and redundancy.
+
+    Vision captions/categories are the primary signal. Filename keyword scores
+    are only a fallback for images that have not been analyzed; this prevents a
+    high generic ``bathroom`` filename score from outranking a captioned pool,
+    exterior, garden or broader room photo.
+    """
+    caption = str(image.get("caption") or "")
+    name = str(image.get("name") or image.get("drive_name") or "")
+    path = str(image.get("path") or image.get("drive_path") or "")
+    category = str(image.get("category") or image.get("caption_category") or "").casefold()
+    searchable_caption = _norm(caption)
+    searchable_all = _norm(" ".join((caption, name, path)))
+
+    scene = None
+    # If a caption names multiple connected spaces, assign it by the first
+    # explicitly described scene (e.g. a bedroom photo showing an en-suite).
+    matches = []
+    scene_text = searchable_caption or searchable_all
+    for scene_name, pattern in _GALLERY_SCENE_RULES:
+        match = pattern.search(scene_text)
+        if match:
+            matches.append((match.start(), scene_name))
+    if matches:
+        scene = min(matches)[1]
+    if scene is None:
+        if category in {"pool", "garden", "exterior", "building"}:
+            scene = "pool" if category == "pool" else "garden" if category == "garden" else "building"
+        elif category == "amenity":
+            scene = "other_amenity"
+        elif category in {"interior", "showroom"}:
+            scene = "showroom" if category == "showroom" else "interior"
+        elif category in {"render", "floor_plan"}:
+            scene = category
+        else:
+            scene = "unknown"
+
+    # Captioned visual analysis outranks filename heuristics. Only use the
+    # older classifier when there is no caption/category signal to work from.
+    analyzed = bool(caption.strip() or category)
+    score = _GALLERY_SCENE_SCORES.get(scene, 30)
+    if analyzed and category == "showroom" and scene in {"bedroom", "kitchen", "living", "interior"}:
+        score += 5
+    if analyzed and category == "exterior":
+        score += 4
+    if not analyzed:
+        keyword_score = score_image({"name": name, "path": path})
+        if keyword_score <= IMAGE_SCORE_EXCLUDED:
+            score = keyword_score
+        elif keyword_score >= IMAGE_SCORE_GOLD_MINE:
+            score = max(score, 112)
+        elif keyword_score >= IMAGE_SCORE_HIGH:
+            score = max(score, 62)
+        elif keyword_score >= IMAGE_SCORE_MEDIUM:
+            score = max(score, 58)
+
+    quality_terms = {
+        "bright": 3, "sunlit": 3, "panoramic": 4, "wide view": 3,
+        "large windows": 2, "furnished": 2, "lounge chairs": 2,
+    }
+    for term, points in quality_terms.items():
+        if term in searchable_all:
+            score += points
+    if any(term in searchable_all for term in ("close up", "detail shot", "mirror reflecting", "at resort")):
+        score -= 5
+
+    family = {
+        "pool": "outdoor_amenity", "garden": "outdoor_amenity",
+        "gym": "outdoor_amenity", "other_amenity": "outdoor_amenity",
+        "building": "exterior", "exterior": "exterior",
+        "bathroom": "interior", "bedroom": "interior", "kitchen": "interior",
+        "living": "interior", "hallway": "interior", "interior": "interior",
+        "showroom": "interior", "render": "render", "floor_plan": "floor_plan",
+    }.get(scene, "other")
+    duplicate_key = re.sub(r"[^a-z0-9]+", " ", searchable_caption).strip()
+    return {
+        "scene": scene,
+        "family": family,
+        "score": score,
+        "duplicate_key": duplicate_key,
+        "reason": f"{scene.replace('_', ' ')} scene" + ("; vision caption" if analyzed else "; filename fallback"),
+    }
+
+
+def select_gallery_images(images: list[dict], limit: int = 8, *,
+                          fill_to_limit: bool = False) -> list[dict]:
+    """Select a ranked but visually balanced set; never let one room dominate.
+
+    The selector uses existing vision captions/categories, subject-specific
+    scoring, exact-caption deduplication, and per-scene/family caps. When the
+    source has enough variety, it intentionally includes outdoor/exterior and
+    amenity photos alongside representative interiors, with at most one
+    bathroom view in the primary listing gallery.
+    """
+    if limit <= 0:
+        return []
+    candidates = []
+    for index, image in enumerate(images or []):
+        if image.get("is_real_estate", 1) == 0 or image.get("fresh_tag") == "construction":
+            continue
+        if str(image.get("caption_category") or image.get("category") or "").casefold() in {
+            "construction", "document", "other_non_real_estate",
+        }:
+            continue
+        if score_image({
+            "name": image.get("name") or image.get("drive_name"),
+            "path": image.get("path") or image.get("drive_path"),
+        }) <= IMAGE_SCORE_EXCLUDED:
+            continue
+        assessment = gallery_image_assessment(image)
+        candidates.append({"index": index, "image": image, **assessment})
+
+    # Without captions or scene cues in filenames there is no reliable way to
+    # infer room-level diversity. Preserve filename-score order rather than
+    # collapsing a gallery to one generic scene.
+    has_caption = any(str(item["image"].get("caption") or "").strip()
+                     for item in candidates)
+    has_filename_scene = any(
+        any(pattern.search(_norm(" ".join((
+            str(item["image"].get("name") or item["image"].get("drive_name") or ""),
+            str(item["image"].get("path") or item["image"].get("drive_path") or ""),
+        )))) for _scene, pattern in _GALLERY_SCENE_RULES)
+        for item in candidates
+    )
+    if candidates and not has_caption and not has_filename_scene:
+        ranked = sorted(
+            candidates,
+            key=lambda item: (
+                -score_image({
+                    "name": item["image"].get("name") or item["image"].get("drive_name"),
+                    "path": item["image"].get("path") or item["image"].get("drive_path"),
+                }),
+                item["index"],
+            ),
+        )
+        selected = ranked[:limit]
+        selected_ids = {id(item["image"]) for item in selected}
+        amenity = next((item for item in ranked
+                        if str(item["image"].get("category")
+                               or item["image"].get("caption_category") or "").casefold()
+                        == "amenity" and id(item["image"]) not in selected_ids), None)
+        if amenity and selected:
+            selected[-1] = amenity
+        return [item["image"] for item in selected]
+
+    scene_counts: dict[str, int] = {}
+    family_counts: dict[str, int] = {}
+    duplicate_keys: set[str] = set()
+    selected = []
+    while candidates and len(selected) < limit:
+        eligible = [item for item in candidates
+                    if scene_counts.get(item["scene"], 0)
+                    < _GALLERY_SCENE_LIMITS.get(item["scene"], 1)]
+        if not eligible:
+            break
+
+        def marginal(item):
+            scene = item["scene"]
+            family = item["family"]
+            value = item["score"]
+            value += 16 if scene_counts.get(scene, 0) == 0 else -10 * scene_counts[scene]
+            value += 8 if family_counts.get(family, 0) == 0 else -3 * family_counts[family]
+            if item["duplicate_key"] and item["duplicate_key"] in duplicate_keys:
+                value -= 1000
+            return (value, -item["index"])
+
+        best = max(eligible, key=marginal)
+        if best["duplicate_key"] and best["duplicate_key"] in duplicate_keys:
+            candidates.remove(best)
+            continue
+        if selected and marginal(best)[0] < 45:
+            break
+        selected.append(best["image"])
+        scene_counts[best["scene"]] = scene_counts.get(best["scene"], 0) + 1
+        family_counts[best["family"]] = family_counts.get(best["family"], 0) + 1
+        if best["duplicate_key"]:
+            duplicate_keys.add(best["duplicate_key"])
+        candidates.remove(best)
+
+    if fill_to_limit and len(selected) < limit:
+        selected_ids = {id(image) for image in selected}
+        remainder = [item for item in candidates if id(item["image"]) not in selected_ids]
+        remainder.sort(key=lambda item: (
+            -score_image({
+                "name": item["image"].get("name") or item["image"].get("drive_name"),
+                "path": item["image"].get("path") or item["image"].get("drive_path"),
+            }),
+            item["index"],
+        ))
+        selected.extend(item["image"] for item in remainder[:limit - len(selected)])
+    return selected
+
+
 def detect_image_tag(file: dict) -> str | None:
     """Detect if an image is a construction-progress or showroom shot.
 
@@ -517,13 +753,13 @@ def select_files_for_download(files: list[dict], max_files: int,
             if budget <= 0:
                 break
 
-    # 2. Bounded gallery of images — scored and ranked for marketing quality.
+    # 2. Bounded gallery of images — caption/scene-ranked and diversified.
     if budget > 0 and images:
-        # Score each image, filter out excluded, sort by score descending.
-        scored = [(score_image(f), f) for f in images]
-        scored = [(s, f) for s, f in scored if s > IMAGE_SCORE_EXCLUDED]
-        scored.sort(key=lambda x: -x[0])  # highest score first
-        for score, f in scored[:max_images]:
+        # Ingestion should preserve a bounded candidate pool for vision caption
+        # analysis and the operator's review. Scene quotas are applied to the
+        # generated/public gallery after captions are available.
+        curated_images = select_gallery_images(images, max_images, fill_to_limit=True)
+        for f in curated_images:
             if budget <= 0:
                 break
             selected.append(f)

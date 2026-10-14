@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db  # noqa: E402
+from mcp_server import change_events, config, db  # noqa: E402
 from mcp_server import drive, classifier, extractor, compressor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import structure_classifier, job_service  # noqa: E402
@@ -95,10 +95,11 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         mime = f.get("mimeType", "")
 
         existing = db.get_document_by_drive_id(slug, file_id)
-        if existing and existing.get("md5") == f.get("md5Checksum"):
-            continue
         if existing and existing.get("doc_type_override"):
             doc_type = existing["doc_type_override"]
+        if (existing and existing.get("md5") == f.get("md5Checksum")
+                and existing.get("doc_type") == doc_type):
+            continue
 
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
             subdir, ext = config.DOCS_DIR_NAME, ".pdf"
@@ -139,6 +140,7 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
                 text_chars = len(text)
                 ocr_engine = engine
 
+        fresh_tag = classifier.detect_image_tag(f) if mime in drive.IMAGE_MIMES else None
         db.upsert_document({
             "dev_slug": slug,
             "drive_file_id": file_id,
@@ -153,8 +155,15 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
             "text_path": str(text_path) if text_path else None,
             "text_chars": text_chars,
             "ocr_engine": ocr_engine,
+            "fresh_tag": fresh_tag,
+            "is_real_estate": 1,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
+        persisted = db.get_document_by_drive_id(slug, file_id)
+        if persisted:
+            change_events.record_ingested_file(
+                slug, f, persisted, previous=existing,
+            )
         downloaded += 1
         time.sleep(config.DOWNLOAD_DELAY)
 
@@ -191,8 +200,10 @@ def process_development(dev: dict, snapshot: drive.DriveSnapshot | None = None) 
         # Process each sub-development (skip if it already exists).
         for sub in plan["sub_developments"]:
             _process_sub_development(slug, sub, files)
-        # Only crawl the parent's root-level files.
-        files = plan["root_files"]
+        # Complete/new child developments are routed separately. Incomplete or
+        # parent-content folders remain in parent_files and must still be
+        # ingested instead of disappearing with a non-empty subfolder plan.
+        files = plan.get("parent_files") or plan["root_files"]
         if not files:
             log.info(f"[{slug}] No root-level files for parent; only sub-developments processed")
             db.set_crawl_state(slug, "done", files_found=0, files_downloaded=0)

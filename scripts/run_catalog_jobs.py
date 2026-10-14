@@ -2,8 +2,9 @@
 """Execute durable MCP catalog jobs one at a time.
 
 The worker is intentionally conservative: Drive work uses a typed snapshot,
-new records stop at ingestion/readiness, and Webflow writes are limited to
-already-reviewed links. Publication remains an explicit separate action.
+new records stop at ingestion/readiness, and first Webflow publication remains
+an explicit action. Later updates to an already-live listing are durable,
+source-driven jobs.
 
 Usage:
   python scripts/run_catalog_jobs.py --once
@@ -23,9 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp_server import catalog, config, db, development_service  # noqa: E402
-from mcp_server import drive, job_service, mapping_service, scan_service  # noqa: E402
+from mcp_server import change_detection, change_events, drive, job_service, mapping_service, scan_service  # noqa: E402
 from mcp_server import sync, validation, webflow_service  # noqa: E402
-from mcp_server import operations_service  # noqa: E402
+from mcp_server import operations_service, wix_service  # noqa: E402
 
 
 logging.basicConfig(
@@ -118,12 +119,41 @@ def _run_initial_ingest(job: dict, *, remap: bool = False) -> dict:
     # Pass the same snapshot through the ingest path so ingestion and any
     # future stale reconciliation cannot observe different Drive states.
     scan_dev = dict(dev, drive_folder_id=mapping["folder_id"], drive_url=mapping["folder_url"])
+    before_docs = {
+        doc.get("drive_file_id"): doc
+        for doc in db.get_documents(dev["slug"])
+        if doc.get("drive_file_id")
+    }
     from crawl_basetotal_pdfs import process_development
 
     job_service.update(job["id"], stage="ingest", progress=progress)
     result = process_development(scan_dev, snapshot=snapshot)
     if result.get("status") != "done":
         raise JobExecutionError(result.get("error") or "initial ingest did not finish")
+
+    # Initial ingests use crawl_basetotal_pdfs.py rather than the incremental
+    # scanner. Emit wire events from documents it actually persisted, not from
+    # the Drive snapshot, so Pulse never consumes a dangling file ID.
+    after_docs = {
+        doc.get("drive_file_id"): doc
+        for doc in db.get_documents(dev["slug"])
+        if doc.get("drive_file_id")
+    }
+    for file_meta in snapshot.files:
+        file_id = file_meta.get("id")
+        document = after_docs.get(file_id)
+        if not file_id or not document:
+            continue
+        previous = before_docs.get(file_id)
+        current_meta = dict(file_meta)
+        if previous and previous.get("doc_type_override"):
+            current_meta["doc_type"] = previous["doc_type_override"]
+        if not change_detection.file_needs_processing(previous, current_meta):
+            continue
+        change_events.record_ingested_file(
+            dev["slug"], current_meta, document, previous=previous,
+            job_id=job.get("id"),
+        )
 
     current = scan_service.mark_ingestion_complete(dev["slug"])
     progress.update({
@@ -180,10 +210,25 @@ def _run_sync_webflow(job: dict) -> dict:
 def _run_property_listing_pipeline(job: dict) -> dict:
     """Run the complete staged Property Listings create/update pipeline."""
     dev = _development(job)
+    requested = _job_progress(job)
+    if requested.get("images_only") is True:
+        result = webflow_service.refresh_property_listing_images(
+            dev["slug"], actor=job.get("requested_by") or "worker",
+            publish=bool(requested.get("publish")),
+            confirmation=requested.get("confirmation"),
+        )
+        if result.get("status") in {"blocked", "ambiguous"}:
+            raise JobExecutionError(result.get("reason") or result["status"])
+        return _with_progress(
+            job, stage="property_listing_images_complete", property_listing=result,
+        )
     progress = _with_progress(job, stage="property_listing_create")
     job_service.update(job["id"], stage="property_listing_create", progress=progress)
+    options = {"actor": job.get("requested_by") or "worker"}
+    if requested.get("force_full") is True:
+        options["force_full"] = True
     result = webflow_service.run_property_listing_pipeline(
-        dev["slug"], actor=job.get("requested_by") or "worker",
+        dev["slug"], **options,
     )
     if result.get("status") in {"blocked", "ambiguous"}:
         raise JobExecutionError(result.get("reason") or result["status"])
@@ -252,6 +297,24 @@ def _run_publish_listing(job: dict) -> dict:
     return operations_service.complete_listing_publication(job)
 
 
+def _run_auto_update_listing(job: dict) -> dict:
+    """Apply and publish a source-driven update to an existing live listing."""
+    return operations_service.complete_listing_publication(job)
+
+
+def _run_wix_sync(job: dict) -> dict:
+    dev = _development(job)
+    progress = _job_progress(job)
+    confirmation = progress.get("confirmation")
+    if confirmation != wix_service.confirmation_token(dev["slug"]):
+        raise JobExecutionError("Wix sync confirmation is missing or invalid")
+    stage = "wix_sync"
+    job_service.update(job["id"], stage=stage,
+                       progress=_with_progress(job, stage=stage))
+    result = wix_service.sync_development(dev["slug"], confirmation=confirmation)
+    return _with_progress(job, stage="wix_sync_complete", wix_sync=result)
+
+
 def execute(job: dict) -> dict:
     job_type = job["job_type"]
     if job_type == "verify_mapping":
@@ -274,6 +337,10 @@ def execute(job: dict) -> dict:
         return _run_publish_mcp(job)
     if job_type == "publish_listing":
         return _run_publish_listing(job)
+    if job_type == "auto_update_listing":
+        return _run_auto_update_listing(job)
+    if job_type == "sync_wix_listing":
+        return _run_wix_sync(job)
     if job_type == "archive_development":
         return _run_archive(job)
     if job_type == "full_drive_audit":

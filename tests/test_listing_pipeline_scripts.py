@@ -42,9 +42,14 @@ class ListingPipelineScriptTest(unittest.TestCase):
 
         self.assertEqual(
             create_listing_from_mcp.publication_snapshot.structured(
-                snapshot, {"description": "Mutable"},
+                snapshot, {
+                    "description": "Mutable",
+                    "size_m2_min": 118, "size_m2_max": 118,
+                    "bedrooms_min": 2, "bedrooms_max": 3,
+                },
             ),
-            {"description": "Pinned"},
+            {"description": "Pinned", "size_m2_min": 118, "size_m2_max": 118,
+             "bedrooms_min": 2, "bedrooms_max": 3},
         )
         self.assertEqual(
             create_listing_from_mcp.publication_snapshot.price_sqm_rows(snapshot),
@@ -160,6 +165,74 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertEqual(changed["thumbnail-image"]["url"], "new-thumb")
         self.assertEqual(changed["slider-images"][0]["url"], "new-slider")
         self.assertNotIn("amenity-slider", changed)
+
+    def test_force_full_gallery_replaces_old_image_slots_and_clears_excess_slots(self):
+        current = {
+            "thumbnail-image": {"url": "bathroom-old"},
+            "square-image-1": {"url": "bathroom-old"},
+            "square-image-2": {"url": "bathroom-old-2"},
+            "square-image-3": {"url": "bathroom-old-3"},
+            "square-image-4": {"url": "bathroom-old-4"},
+            "square-image-5": {"url": "bathroom-old-5"},
+            "slider-images": [{"url": "bathroom-old"}],
+            "amenity-slider": [{"url": "old-amenity"}],
+        }
+        candidates = {
+            "thumbnail-image": {"url": "pool-hero"},
+            "square-image-1": {"url": "pool-hero"},
+            "square-image-2": {"url": "bedroom"},
+            "slider-images": [{"url": "pool-hero"}, {"url": "bedroom"}],
+            "amenity-slider": [{"url": "pool-hero"}],
+        }
+
+        changed = create_listing_from_mcp.replace_all_image_fields(current, candidates)
+
+        self.assertEqual(changed["thumbnail-image"]["url"], "pool-hero")
+        self.assertEqual(changed["slider-images"], candidates["slider-images"])
+        self.assertIsNone(changed["square-image-3"])
+        self.assertIsNone(changed["square-image-5"])
+
+    def test_image_selector_limits_bathrooms_and_surfaces_diverse_magia_views(self):
+        docs = [
+            {"drive_file_id": "bed-bath", "drive_name": "IMG_9127.jpg",
+             "caption_category": "showroom",
+             "caption": "Modern bedroom with blue accent wall and marble bathroom"},
+            {"drive_file_id": "bath-1", "drive_name": "IMG_9128.jpg",
+             "caption_category": "interior", "caption": "Bathroom with marble walls and vessel sink"},
+            {"drive_file_id": "bath-2", "drive_name": "IMG_9129.jpg",
+             "caption_category": "interior", "caption": "Bathroom with marble walls and glass shower enclosure"},
+            {"drive_file_id": "bath-bedroom", "drive_name": "IMG_9130.jpg",
+             "caption_category": "interior",
+             "caption": "Bathroom vanity with view into bedroom with large windows"},
+            {"drive_file_id": "bedroom", "drive_name": "IMG_9131.jpg",
+             "caption_category": "showroom", "caption": "Bright bedroom with large windows and white furniture"},
+            {"drive_file_id": "hallway", "drive_name": "IMG_9132.jpg",
+             "caption_category": "interior",
+             "caption": "Hallway with large mirror reflecting a bedroom and blue wall"},
+            {"drive_file_id": "gym-pool", "drive_name": "IMG_9137.jpg",
+             "caption_category": "amenity", "caption": "Gym with cardio equipment overlooking a pool area"},
+            {"drive_file_id": "gym", "drive_name": "IMG_9138.jpg",
+             "caption_category": "amenity", "caption": "Indoor gym with treadmills and weight machines"},
+            {"drive_file_id": "pool-1", "drive_name": "IMG_9139.jpg",
+             "caption_category": "amenity", "caption": "Swimming pool area with lounge chairs and palm trees"},
+            {"drive_file_id": "pool-2", "drive_name": "IMG_9140.jpg",
+             "caption_category": "amenity", "caption": "Swimming pool with lounge chairs and umbrellas at resort"},
+            {"drive_file_id": "garden", "drive_name": "IMG_9141.jpg",
+             "caption_category": "amenity", "caption": "Outdoor lounge seating on grassy garden area"},
+            {"drive_file_id": "pool-3", "drive_name": "IMG_9142.jpg",
+             "caption_category": "amenity", "caption": "Swimming pool with lounge chairs and pergola at resort"},
+        ]
+
+        selected = create_listing_from_mcp.select_image_documents(docs)
+        ids = [doc["drive_file_id"] for doc in selected]
+
+        self.assertLessEqual(len(ids), 8)
+        self.assertIn("pool-1", ids)
+        self.assertIn("garden", ids)
+        self.assertIn("bedroom", ids)
+        self.assertEqual(sum("bathroom" in doc["caption"].casefold()
+                             and create_listing_from_mcp.catalog.classifier.gallery_image_assessment(doc)["scene"] == "bathroom"
+                             for doc in selected), 1)
 
     def test_existing_image_repair_preserves_populated_slots(self):
         current = {
@@ -367,6 +440,107 @@ class ListingPipelineScriptTest(unittest.TestCase):
             "listing-type": "listing-1",
         })
 
+    def test_brochure_dimensions_fill_surface_and_bedroom_fields_without_price_rows(self):
+        fields = create_listing_from_mcp.build_core_listing_fields(
+            {"slug": "magia-102g", "name": "Magia 102G"},
+            {
+                "size_m2_min": 118.0,
+                "size_m2_max": 118.0,
+                "bedrooms_min": 2,
+                "bedrooms_max": 3,
+                "unit_types": "2 Bedrooms (convertible to 3)",
+            },
+            [],
+        )
+        self.assertEqual(fields["size-m2-min-2"], 118.0)
+        self.assertEqual(fields["size-m2-max-2"], 118.0)
+        self.assertEqual(fields["bedrooms-min"], 2)
+        self.assertEqual(fields["bedrooms-max"], 3)
+
+    def test_reviewed_property_facts_override_typology_rows_everywhere(self):
+        fields = create_listing_from_mcp.build_core_listing_fields(
+            {"slug": "playacar-villa", "name": "Playacar Villa",
+             "property_type": "Villa", "location": "Playa del Carmen"},
+            {
+                "description": "Old brochure claims 360 m² built and 5 bathrooms.",
+                "size_m2_min": 350, "size_m2_max": 350,
+                "lot_area_m2_min": 500, "lot_area_m2_max": 500,
+                "bedrooms_min": 5, "bedrooms_max": 5,
+                "bathrooms": 4.5,
+            },
+            [{"price_1_bed": 1000, "size_m2_min": 50, "size_m2_max": 75}],
+        )
+
+        self.assertEqual(fields["size-m2-min-2"], 350)
+        self.assertEqual(fields["size-m2-max-2"], 350)
+        self.assertEqual(fields["bedrooms-min"], 5)
+        self.assertEqual(fields["bedrooms-max"], 5)
+        self.assertIn("350 m² built", fields["meta-description-2"])
+        self.assertIn("500 m² lot", fields["meta-description-2"])
+        self.assertIn("4.5-bath", fields["meta-description-2"])
+        self.assertNotIn("360", fields["meta-description-2"])
+        self.assertNotIn("5 bathrooms", fields["meta-description-2"])
+        self.assertIn("5-Bed Villa in Playa del Carmen", fields["seo-title-2"])
+        self.assertLessEqual(len(fields["seo-title-2"]), 60)
+        json_ld = json.loads(fields["json-ld-data-9"])
+        self.assertNotIn("360", json_ld["description"])
+        properties = {item["name"]: item["value"] for item in json_ld["additionalProperty"]}
+        self.assertEqual(properties["Built area"], "350")
+        self.assertEqual(properties["Lot area"], "500")
+        self.assertEqual(properties["Bathrooms"], "4.5")
+
+    def test_existing_listing_clears_managed_dimensions_when_sources_no_longer_support_them(self):
+        fields = create_listing_from_mcp.build_core_listing_fields(
+            {"slug": "alpha", "name": "Alpha", "property_type": "Condo"},
+            {}, [], source_documents=[], clear_missing=True,
+        )
+        for key in (
+            "size-m2-min-2", "size-m2-max-2", "bedrooms-min", "bedrooms-max",
+            "default-price-min", "default-price-max", "amenities-search-field",
+        ):
+            self.assertIn(key, fields)
+            self.assertIsNone(fields[key])
+
+    def test_brochure_bedroom_references_fill_when_price_sqm_is_empty(self):
+        dev = {"location": "Playa del Carmen", "property_type": "Condo"}
+        with mock.patch.dict(create_listing_from_mcp.os.environ, {
+            "WEBFLOW_CITIES_COLLECTION_ID": "cities",
+            "WEBFLOW_PROPERTY_TYPES_COLLECTION_ID": "types",
+            "WEBFLOW_LISTING_TYPES_COLLECTION_ID": "listing-types",
+            "WEBFLOW_BEDROOMS_COLLECTION_ID": "bedrooms",
+        }, clear=False), \
+             mock.patch.object(create_listing_from_mcp, "_resolve_ref",
+                               side_effect=["city-1", "type-1", "listing-1"]), \
+             mock.patch.object(
+                 create_listing_from_mcp.ws,
+                 "get_webflow_item_ids_by_field_list",
+                 return_value=["bed-2", "bed-3"],
+             ) as get_bedrooms:
+            refs = create_listing_from_mcp.resolve_reference_fields(
+                dev, [], object(),
+                structured={
+                    "unit_types": "2 Bedrooms (convertible to 3)",
+                    "bedrooms_min": 2,
+                    "bedrooms_max": 3,
+                },
+            )
+        get_bedrooms.assert_called_once_with("bedrooms", "name", ["2", "3"], mock.ANY)
+        self.assertEqual(refs["bedrooms"], ["bed-2", "bed-3"])
+
+    def test_reference_fields_preserve_resale_listing_type(self):
+        with mock.patch.dict(create_listing_from_mcp.os.environ, {
+            "WEBFLOW_CITIES_COLLECTION_ID": "cities",
+            "WEBFLOW_PROPERTY_TYPES_COLLECTION_ID": "types",
+            "WEBFLOW_LISTING_TYPES_COLLECTION_ID": "listing-types",
+        }, clear=False), \
+             mock.patch.object(create_listing_from_mcp, "_resolve_ref",
+                               side_effect=["city-1", "type-1", "resale-1"]):
+            refs = create_listing_from_mcp.resolve_reference_fields(
+                {"location": "Playa del Carmen", "property_type": "Villa", "status": "Resale"},
+                [], object(),
+            )
+        self.assertEqual(refs["listing-type"], "resale-1")
+
     def test_marketer_is_not_written_as_developer(self):
         marketer_only = create_listing_from_mcp.build_core_listing_fields(
             {"slug": "alpha", "zone": "Centro", "marketer": "THE AGENCY"},
@@ -510,7 +684,11 @@ class ListingPipelineScriptTest(unittest.TestCase):
             result = complete_listing_from_mcp.rc.investment_analysis(
                 "Alpha", "Tulum", "Condo", "$100,000 USD", 100000,
                 "2 Bedroom", [], "Description", None, "June 2027",
-                psqm_rows=[], total_units=33,
+                psqm_rows=[], surface_m2=360, bedrooms=5, listing_type="Resale",
+                investment_metrics=[{"metric": "gross_yield", "value": "5.2%",
+                                     "source_quote": "Source-reported gross yield 5.2%."}],
+                allow_market_estimate=True,
+                total_units=33,
                  total_units_source="features 33 units",
                  completed_projects=["Chukum-Nah"],
                  developer_experience_years=7,
@@ -520,7 +698,10 @@ class ListingPipelineScriptTest(unittest.TestCase):
         generate.assert_called_once()
         payload = generate.call_args.args[0]
         self.assertEqual(payload["development_name"], "Alpha")
-        self.assertEqual(payload["unit_prices"][0]["total_m2"], 80)
+        self.assertEqual(payload["unit_prices"][0]["total_m2"], 360)
+        self.assertEqual(payload["unit_prices"][0]["bedrooms"], 5)
+        self.assertEqual(payload["listing_type"], "Resale")
+        self.assertEqual(payload["investment_metrics"][0]["value"], "5.2%")
         self.assertNotIn("availability", payload["unit_prices"][0])
         self.assertTrue(payload["unit_prices"][0]["_representative_typology"])
         self.assertEqual(payload["unit_prices"][0]["_pricing_source"], "price_range")
@@ -533,6 +714,69 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertEqual(result["verified_developer_name"], "Verified Developer")
         self.assertEqual(brief.GEMINI_SEARCH_MODEL,
                          complete_listing_from_mcp.rc.mcp_config.GEMINI_SEARCH_MODEL)
+
+    def test_investment_analysis_does_not_invent_typology_when_surface_is_missing(self):
+        with mock.patch.object(
+            complete_listing_from_mcp.rc._gib,
+            "generate_investment_brief",
+            return_value={"html": "", "summary_html": "", "metadata": {}},
+        ) as generate:
+            result = complete_listing_from_mcp.rc.investment_analysis(
+                "Alpha", "Tulum", "Villa", "$1,250,000 USD", 1250000,
+                "5-Bedroom Villa", [], "Source description", None, "Immediate",
+                psqm_rows=[], listing_type="Resale",
+            )
+        generate.assert_not_called()
+        self.assertTrue(result["source_only"])
+        self.assertIn("no explicit rental history", result["investment_thesis_html"])
+        self.assertNotIn("6-8%", result["investment_thesis_html"])
+
+    def test_source_roi_metrics_are_reported_without_generating_additional_returns(self):
+        metrics = [{"metric": "gross_yield", "value": "5.2%",
+                    "source_quote": "Owner scenario: gross yield 5.2%.",
+                    "source_document": "investment facts.pdf"}]
+        with mock.patch.object(
+            complete_listing_from_mcp.rc._gib, "generate_investment_brief",
+        ) as generate:
+            result = complete_listing_from_mcp.rc.investment_analysis(
+                "Villa", "Playa del Carmen", "Villa", "$1,250,000 USD", 1250000,
+                "5-Bedroom Villa", [], "Source description", None, "Immediate",
+                psqm_rows=[], surface_m2=350, lot_area_m2=500,
+                bedrooms=5, listing_type="Resale", investment_metrics=metrics,
+            )
+        generate.assert_not_called()
+        self.assertTrue(result["source_only"])
+        self.assertIn("5.2%", result["investment_thesis_html"])
+        self.assertIn("source quote", result["investment_thesis_html"])
+
+    def test_documented_hoa_costs_are_rendered_verbatim_not_reestimated(self):
+        rendered = complete_listing_from_mcp.rc.documented_operating_costs_html([
+            {"type": "hoa_fee", "amount": 380, "currency": "USD",
+             "period": "year", "approximate": True,
+             "source_document": "brochure.pdf", "source_quote": "HOA USD 380/yr"},
+        ])
+        self.assertIn("USD 380 per year", rendered)
+        self.assertIn("HOA USD 380/yr", rendered)
+        self.assertIn("approximate", rendered)
+        self.assertNotIn("800", rendered)
+
+    def test_legacy_investment_calculator_is_suppressed_without_explicit_opt_in(self):
+        self.assertEqual(
+            complete_listing_from_mcp.rc.create_investment_calculator_html(
+                [{"name": "Villa", "starting_price_usd": 1_250_000}], None,
+            ),
+            "",
+        )
+
+    def test_source_only_asset_summary_lists_bathrooms_and_garage(self):
+        result = complete_listing_from_mcp.rc.source_only_investment_analysis(
+            "Villa", "Playa del Carmen", "Villa", "$1,250,000 USD", 1_250_000,
+            "5-Bedroom Villa", "Verified details", None,
+            surface_m2=350, lot_area_m2=500, bedrooms=5,
+            bathrooms=4.5, garage_spaces=4, operating_costs=[],
+        )
+        self.assertIn("Bathrooms: 4.5", result["investment_thesis_html"])
+        self.assertIn("Garage spaces: 4", result["investment_thesis_html"])
 
     def test_inventory_context_uses_total_units_and_bedroom_types(self):
         brief = complete_listing_from_mcp.rc._gib

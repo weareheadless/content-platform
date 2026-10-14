@@ -31,6 +31,17 @@ def structured(payload: dict | None, fallback: dict | None = None) -> dict:
         if not isinstance(value, dict):
             return {}
         result = dict(value)
+        # Older pinned publication payloads predate typed dimensions. Recover
+        # only fields that did not exist in that payload schema from the current
+        # catalog projection; an explicit null remains an intentional null.
+        for key in (
+            "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+            "bedrooms_min", "bedrooms_max", "bathrooms", "fact_evidence",
+            "fact_conflicts", "manual_fact_overrides", "operating_costs",
+            "operating_cost_conflicts", "investment_metrics",
+        ):
+            if key not in result and isinstance(fallback, dict) and fallback.get(key) is not None:
+                result[key] = fallback[key]
         for key in ("description", "summary"):
             if isinstance(result.get(key), str):
                 result[key] = unescape_html_entities(result[key])
@@ -80,6 +91,7 @@ def document_entries(payload: dict | None, doc_type: str) -> list[dict]:
 def filter_documents(docs: list[dict], payload: dict | None,
                      payload_key: str) -> list[dict]:
     """Limit mutable catalog rows to sources present in the pinned payload."""
+    docs = [doc for doc in docs if doc.get("publicly_shareable", 1)]
     if not isinstance(payload, dict) or payload_key not in payload:
         return docs
     wanted = [str(item.get("name") or "") for item in
@@ -123,7 +135,7 @@ def source_manifest_mismatch(payload: dict | None, docs: list[dict]) -> str | No
         actual = current.get(file_id)
         if not actual:
             return f"source document disappeared: {expected.get('drive_name') or file_id}"
-        for key in ("md5", "modified_time", "size_bytes"):
+        for key in ("md5", "modified_time", "size_bytes", "publicly_shareable"):
             value = expected.get(key)
             if value is not None and actual.get(key) != value:
                 return f"source document changed: {expected.get('drive_name') or file_id}"

@@ -10,15 +10,17 @@ basic create path left empty:
                         links the listing's `prices` reference
    * Source documents -> links `listing-documentation` to the freshest docs
                          item containing the MCP's supported source files
-  * BEDROOMS         -> bedrooms-min / bedrooms-max from price/sqm unit types
+  * BEDROOMS         -> bedrooms-min / bedrooms-max from price/sqm rows, with
+                        brochure-derived typed bedroom bounds as a fallback
   * AI RATING        -> analyst-rating (PlainText) + investment-tag (Option)
   * FINANCING PLANS  -> financing-plans switch = True + financing-plans-html
   * FINANCIAL ANALYSIS tab -> investment-thesis + investment-summary-html
   * LISTING UPDATE   -> publication date
 
-Google Maps coords, surface (m2), units available, and sales velocity are NOT
-filled here — the MCP has no such data (surface/velocity need per-unit
-inventory). Those stay as "—" / "Units Available", which is expected.
+Google Maps coords, units available, and sales velocity are NOT filled here —
+the MCP has no such data (velocity needs per-unit inventory). When the source
+brochure explicitly identifies interior construction area, the typed surface
+range is now populated; balcony/storage areas are not treated as interior area.
 
 Usage:
   python scripts/complete_listing_from_mcp.py --dev zonna --dry-run
@@ -26,6 +28,7 @@ Usage:
   python scripts/complete_listing_from_mcp.py --dev zonna --confirm-publish
 """
 import argparse
+import html
 import json
 import logging
 import os
@@ -352,8 +355,8 @@ def main() -> None:
         text_path = document.get("text_path")
         if text_path and Path(text_path).exists():
             try:
-                fact_text.append(Path(text_path).read_text(
-                    encoding="utf-8", errors="ignore",
+                fact_text.append(extract_info.public_document_text(
+                    Path(text_path).read_text(encoding="utf-8", errors="ignore"),
                 ))
             except OSError:
                 pass
@@ -413,6 +416,7 @@ def main() -> None:
     ) if psqm_rows else None)
     target.update(listing_builder.build_core_listing_fields(
         dev, structured, psqm_rows, psqm_slug=psqm_slug,
+        clear_missing=True,
         source_documents=(
             publication_snapshot.document_entries(snapshot, "price_list")
             + publication_snapshot.document_entries(snapshot, "brochure")
@@ -421,21 +425,23 @@ def main() -> None:
     ))
     target.update(listing_builder.resolve_reference_fields(
         dev, psqm_rows, listing_builder.webflow_reference_session(),
+        structured=structured,
     ))
     target.update(developer.clear_legacy_marketer_developer(dev, cur_fd))
 
-    # Unit surface range is already normalized to square meters in MCP.
-    size_range = price_sqm.latest_size_range(psqm_rows)
+    # Unit surface range prefers per-unit price/sqm rows and falls back to an
+    # explicitly documented interior area from the brochure.
+    size_range = listing_builder.listing_size_range(structured, psqm_rows)
     if size_range["min"] is not None:
         target["size-m2-min-2"] = size_range["min"]
         target["size-m2-max-2"] = size_range["max"]
 
-    # BEDROOMS (min/max) from price/sqm unit types
-    beds = _bed_cols(price_sqm.merge_rows(psqm_rows))
-    beds = sorted(set(beds))
-    if beds:
-        target["bedrooms-min"] = beds[0]
-        target["bedrooms-max"] = beds[-1]
+    # A listing-level fact (especially a reviewed owner override) must not be
+    # widened by unrelated per-typology price rows.
+    bedroom_range = listing_builder.listing_bedroom_range(structured, psqm_rows)
+    if bedroom_range["min"] is not None:
+        target["bedrooms-min"] = bedroom_range["min"]
+        target["bedrooms-max"] = bedroom_range["max"]
 
     # FINANCIAL ANALYSIS tab — ORIGINAL investment-brief script (verbatim)
     # Developer credibility: pass the dev's own developer-profile doc (relevance
@@ -453,9 +459,23 @@ def main() -> None:
         structured.get("developer_name") or developer.explicit_developer_name(dev),
         dev.get("delivery"),
         location_features=[dev.get("zone") or dev.get("location") or ""],
-        price_usd_max=pmax_usd if parsed["min"] else None,
-        psqm_rows=psqm_rows,
-        zone=dev.get("zone"),
+         price_usd_max=pmax_usd if parsed["min"] else None,
+         psqm_rows=psqm_rows,
+         surface_m2=(structured.get("size_m2_min")
+                     if structured.get("size_m2_min") == structured.get("size_m2_max")
+                     else None),
+         lot_area_m2=(structured.get("lot_area_m2_min")
+                      if structured.get("lot_area_m2_min") == structured.get("lot_area_m2_max")
+                      else None),
+          bedrooms=(structured.get("bedrooms_min")
+                    if structured.get("bedrooms_min") == structured.get("bedrooms_max")
+                    else None),
+          bathrooms=structured.get("bathrooms"),
+          garage_spaces=structured.get("garage_spaces"),
+          listing_type=dev.get("status") or "DEVELOPMENT",
+         operating_costs=structured.get("operating_costs") or [],
+         investment_metrics=structured.get("investment_metrics") or [],
+         zone=dev.get("zone"),
         developer_profile_path=dev_profile_path,
         developer_profile_paths=profile_sources,
         total_units=structured.get("total_units"),
@@ -471,36 +491,48 @@ def main() -> None:
     if ia.get("investment_summary_html"):
         target["investment-summary-html"] = ia["investment_summary_html"]
 
-    # AI RATING — from the ORIGINAL brief's rating tier (objective, data-driven).
-    if ia.get("rating"):
+    # Do not imply a financial rating when the source only provides asset facts.
+    if ia.get("source_only"):
+        target["analyst-rating"] = "Source facts only"
+        target["investment-tag"] = None
+    elif ia.get("rating"):
         target["analyst-rating"] = ia["rating"]
     else:
         rating = pick_analyst_rating(dev, structured, price_display)
         target["analyst-rating"] = rating
 
     # INVESTMENT TAG (Option field)
-    tag_name = pick_investment_tag(dev, structured, price_display)
-    tag_id = INVESTMENT_TAG_OPTIONS.get(tag_name)
-    if tag_id:
-        target["investment-tag"] = tag_id
+    if not ia.get("source_only"):
+        tag_name = pick_investment_tag(dev, structured, price_display)
+        tag_id = INVESTMENT_TAG_OPTIONS.get(tag_name)
+        if tag_id:
+            target["investment-tag"] = tag_id
 
     # FINANCING PLANS
     if structured.get("financing_plan"):
         target["financing-plans"] = True
         target["financing-plans-html"] = financing_plans_html(dev, structured)
 
-    # Closing cost simulator (original module-level function) — uses the SAME
-    # typologies as the brief and calculator (all bedrooms, consistent).
+    # Closing-cost display: use a real extracted typology or the listing's
+    # explicitly documented built area/bedroom count. Never substitute the old
+    # generic 80 m² / 2-bedroom placeholder.
     try:
         units = rc.build_typology_units(psqm_rows)
         if units:
             cc = rc.closing_costs_html(units, 1.0, dev.get("location") or "Playa del Carmen")
             if cc:
                 target["closing-costs-html"] = cc
-        elif parsed["min"]:
+        elif parsed["min"] and structured.get("size_m2_min") is not None:
+            surface = float(structured["size_m2_min"])
+            beds = structured.get("bedrooms_min")
+            model = f"{int(beds)}-Bedroom Villa ({surface:g} m²)" if beds is not None \
+                and str(dev.get("property_type") or "").casefold() == "villa" \
+                else f"{int(beds)}-Bedroom ({surface:g} m²)" if beds is not None \
+                else f"{surface:g} m² unit"
             cc = rc.closing_costs_html(
                 [{"pricing_options": [{"price": pmin_usd}],
-                  "currency": "USD", "total_m2": 80, "bedrooms": 2,
+                  "currency": "USD", "total_m2": surface, "bedrooms": beds,
+                  "model": model,
                   "_representative_typology": True,
                   "_pricing_source": "price_range"}],
                 1.0, dev.get("location") or "Playa del Carmen")
@@ -509,36 +541,16 @@ def main() -> None:
     except Exception as e:
         log.warning(f"closing costs failed: {e}")
 
-    # HOA fee estimation (original prompt + formatter) — the "HOA Fees
-    # ESTIMATION" section in the Prices tab.
-    hoa_data = None
-    try:
-        hoa_html = rc.hoa_estimation_html(
-             dev["name"], dev.get("location") or "Riviera Maya",
-             dev.get("property_type") or "Condominium", price_display,
-             amenities, total_units=structured.get("total_units"))
-        if hoa_html:
-            target["hoa-estimation-html-2"] = hoa_html
-            # Parse back for the calculator's carrying-cost math.
-            m = re.search(r"\$(\d+) - \$(\d+)", hoa_html)
-            if m:
-                hoa_data = {"estimated_hoa_low_usd": int(m.group(1)),
-                            "estimated_hoa_high_usd": int(m.group(2))}
-    except Exception as e:
-        log.warning(f"HOA estimation failed: {e}")
+    # Operating costs are source-first. Without a documented figure, state the
+    # gap instead of publishing a guessed monthly HOA range.
+    operating_costs = structured.get("operating_costs") or []
+    target["hoa-estimation-html-2"] = rc.documented_operating_costs_html(operating_costs)
 
-    # 5-Year Outlook Investment Calculator (extracted from ListingGenerator) —
-    # consistent typologies (all bedrooms, full unit prices), HOA-aware.
-    try:
-        typologies = [{"name": rc._psqm_label(u["model"]),
-                       "starting_price_usd": u["pricing_options"][0]["price"]}
-                      for u in rc.build_typology_units(psqm_rows)]
-        if typologies:
-            calc = rc.create_investment_calculator_html(typologies, hoa_data)
-            if calc:
-                target["investment-calculator-html"] = calc
-    except Exception as e:
-        log.warning(f"calculator failed: {e}")
+    # The legacy rental calculator embeds unsupported $250/night, 65% occupancy,
+    # 25% management, carrying-cost and five-year growth assumptions. Until
+    # those inputs are source-backed and independently represented, do not
+    # publish a return calculator; explicitly clear any stale generated one.
+    target["investment-calculator-html"] = None
 
     # Neighborhood / POI (original geospatial agent).
     if dev.get("gmaps_lat") and dev.get("gmaps_lng"):

@@ -59,6 +59,8 @@ _PROPERTY_FIELD_FALLBACKS = {
     "price_per_sqm": "price-per-sqm-2",
     "size_m2_min": "size-m2-min-2",
     "size_m2_max": "size-m2-max-2",
+    "bedrooms_min": "bedrooms-min",
+    "bedrooms_max": "bedrooms-max",
     "amenities_search": "amenities-search-field",
     "latitude": "latitude",
     "longitude": "longitude",
@@ -84,6 +86,8 @@ _PROPERTY_FIELD_ALIASES = {
     "price_per_sqm": ("price-per-sqm-2", "price-per-sqm", "Price Per Sqm"),
     "size_m2_min": ("size-m2-min-2", "size_m2_min"),
     "size_m2_max": ("size-m2-max-2", "size_m2_max"),
+    "bedrooms_min": ("bedrooms-min", "bedrooms_min"),
+    "bedrooms_max": ("bedrooms-max", "bedrooms_max"),
     "amenities_search": ("amenities-search-field", "Amenities Search Text"),
     "latitude": ("latitude",),
     "longitude": ("longitude",),
@@ -109,6 +113,8 @@ _PROPERTY_FIELD_ROLES = {
     "price_per_sqm": ("derived", "Converted price per square meter"),
     "size_m2_min": ("optional", "Minimum unit surface"),
     "size_m2_max": ("optional", "Maximum unit surface"),
+    "bedrooms_min": ("optional", "Minimum bedrooms"),
+    "bedrooms_max": ("optional", "Maximum bedrooms"),
     "amenities_search": ("optional", "Searchable amenities"),
     "latitude": ("required", "Confirmed map latitude"),
     "longitude": ("required", "Confirmed map longitude"),
@@ -539,8 +545,31 @@ def property_listing_fields(dev: dict, *, structured: dict | None = None,
         psqm_usd = currency.convert(psqm_value, (psqm_currency or "MXN").upper(), "USD")
         add("price_per_sqm", round(psqm_usd, 2) if psqm_usd is not None else None)
     size_range = price_sqm.latest_size_range(psqm_rows)
+    if size_range["min"] is None:
+        size_range = {
+            "min": price_sqm._coerce_size(structured.get("size_m2_min")),
+            "max": price_sqm._coerce_size(structured.get("size_m2_max")),
+        }
+        if size_range["min"] is None and size_range["max"] is not None:
+            size_range["min"] = size_range["max"]
+        if size_range["max"] is None and size_range["min"] is not None:
+            size_range["max"] = size_range["min"]
     add("size_m2_min", size_range["min"])
     add("size_m2_max", size_range["max"])
+    bedrooms_min, bedrooms_max = structured.get("bedrooms_min"), structured.get("bedrooms_max")
+    try:
+        bedrooms_min = int(bedrooms_min) if bedrooms_min is not None else None
+        bedrooms_max = int(bedrooms_max) if bedrooms_max is not None else None
+    except (TypeError, ValueError):
+        bedrooms_min = bedrooms_max = None
+    if bedrooms_min is not None and bedrooms_max is None:
+        bedrooms_max = bedrooms_min
+    if bedrooms_max is not None and bedrooms_min is None:
+        bedrooms_min = bedrooms_max
+    if bedrooms_min is not None and bedrooms_max is not None \
+            and 0 <= bedrooms_min <= bedrooms_max <= 20:
+        add("bedrooms_min", bedrooms_min)
+        add("bedrooms_max", bedrooms_max)
 
     amenities = structured.get("amenities") or []
     if isinstance(amenities, str):
@@ -1081,12 +1110,18 @@ def property_listing_pipeline_block_reason(
 
 def _run_property_listing_stage(script_name: str, dev_slug: str,
                                 *, mcp_payload: dict | None = None,
-                                force_full: bool = False) -> None:
+                                force_full: bool = False,
+                                refresh_images: bool = False,
+                                dry_run: bool = False) -> None:
     """Run one proven full-pipeline script in an isolated process."""
     script = Path(__file__).resolve().parent.parent / "scripts" / script_name
     command = [sys.executable, str(script), "--dev", dev_slug, "--no-publish"]
     if force_full and script_name == "create_listing_from_mcp.py":
         command.append("--force-full")
+    if refresh_images and script_name == "create_listing_from_mcp.py":
+        command.append("--refresh-images")
+    if dry_run:
+        command.append("--dry-run")
     environment = os.environ.copy()
     # Do not let a stale process-level value influence ordinary/manual runs.
     environment.pop(publication_snapshot.PAYLOAD_ENV, None)
@@ -1236,6 +1271,97 @@ def run_property_listing_pipeline(
         "draft": bool(final_item.get("isDraft")),
         "link": webflow_link,
         "verification": verification,
+    }
+
+
+def refresh_property_listing_images(dev_slug: str, *, actor: str = "admin",
+                                    dry_run: bool = False, publish: bool = False,
+                                    confirmation: str | None = None) -> dict:
+    """Update only source-backed gallery fields, optionally publishing them.
+
+    Publishing is a separate, explicit operation from staging the image-only
+    update. It requires a slug-scoped confirmation token and never rewrites
+    listing copy, investment fields, or other CMS content.
+    """
+    dev = db.get_development(dev_slug)
+    if not dev:
+        raise ValueError(f"unknown development: {dev_slug}")
+    if not property_configured():
+        return {"dev_slug": dev_slug, "status": "disabled",
+                "reason": "Property Listings integration is not configured"}
+    reason = _property_sync_block_reason(dev)
+    if reason:
+        return {"dev_slug": dev_slug, "status": "blocked", "reason": reason}
+
+    link = db.get_webflow_link(dev_slug, PROPERTY_COLLECTION)
+    if not link or not link.get("item_id"):
+        return {"dev_slug": dev_slug, "status": "blocked",
+                "reason": "a reviewed Property Listing link is required for image-only refresh"}
+    if publish and confirmation != f"refresh-images:{dev_slug}":
+        raise ValueError("image refresh publication confirmation is required")
+    if dry_run and publish:
+        raise ValueError("a dry-run image refresh cannot publish")
+
+    before = _fetch_property_items()
+    item = next((row for row in before if row.get("id") == link.get("item_id")), None)
+    if item is None:
+        return {"dev_slug": dev_slug, "status": "blocked",
+                "reason": "the reviewed Property Listing item could not be found"}
+
+    _run_property_listing_stage(
+        "create_listing_from_mcp.py", dev_slug, refresh_images=True,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        return {
+            "dev_slug": dev_slug, "status": "planned_update",
+            "item_id": link["item_id"], "changed": [
+                "thumbnail-image", "square-image-1..5", "slider-images", "amenity-slider",
+            ], "draft": bool(item.get("isDraft")), "published": False,
+        }
+    after = _fetch_property_items()
+    final = next((row for row in after if row.get("id") == link.get("item_id")), None)
+    if final is None:
+        raise RuntimeError("image-only refresh completed but the linked Property Listing disappeared")
+    published = False
+    if publish:
+        publish_response = _request_with_retry(
+            requests.post,
+            f"{webflow.API_BASE}/collections/{link['collection_id']}/items/publish",
+            headers=webflow._headers(),
+            json={"items": [{"id": link["item_id"]}]}, timeout=30,
+        )
+        publish_response.raise_for_status()
+        verified_items = _fetch_property_items()
+        final = next((row for row in verified_items if row.get("id") == link.get("item_id")), None)
+        if final is None or final.get("isDraft"):
+            raise RuntimeError("Webflow image refresh publish could not be verified")
+        before_published = item.get("lastPublished")
+        if before_published and final.get("lastPublished") == before_published:
+            raise RuntimeError("Webflow accepted image publish but lastPublished did not advance")
+        published = True
+    before_fields = item.get("fieldData") or {}
+    after_fields = final.get("fieldData") or {}
+    changed = sorted(
+        field for field in set(before_fields) | set(after_fields)
+        if before_fields.get(field) != after_fields.get(field)
+        and (field in {
+            "thumbnail-image", "square-image-1", "square-image-2", "square-image-3",
+            "square-image-4", "square-image-5", "slider-images", "amenity-slider",
+        })
+    )
+    db.set_webflow_link_state(
+        dev_slug, PROPERTY_COLLECTION, "verified",
+        last_sync_status="images_refreshed" if changed else "images_unchanged",
+        last_error=None,
+    )
+    return {
+        "dev_slug": dev_slug,
+        "status": "updated",
+        "item_id": link["item_id"],
+        "changed": changed,
+        "draft": bool(final.get("isDraft")),
+        "published": published,
     }
 
 

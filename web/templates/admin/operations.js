@@ -7,10 +7,14 @@
     lastEventId: 0,
     events: [],
     hidden: false,
-    statusFilter: initialUrl.searchParams.get("status") || "",
+    focusView: initialUrl.searchParams.get("focus") || "quick",
+    sort: initialUrl.searchParams.get("sort") || "quick_wins",
     quickRow: null,
     quickMatch: null,
+    locationRow: null,
   };
+  state.statusFilter = initialUrl.searchParams.get("status")
+    || (state.focusView === "quick" ? "first_publish" : "");
 
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -24,6 +28,15 @@
 
   function clear(element) {
     while (element && element.firstChild) element.removeChild(element.firstChild);
+  }
+
+  // The operations page can briefly be served with an older cached shell while
+  // its script is updating. Keep a partial shell from aborting the first
+  // snapshot render; the next refresh will fill in any available targets.
+  function setText(selector, value) {
+    const element = $(selector);
+    if (element) element.textContent = value;
+    return element;
   }
 
   function safeClass(value) {
@@ -113,6 +126,8 @@
       webflow_state: $("#ops-webflow-state")?.value || "",
       missing_field: $("#ops-missing-field")?.value || "",
       recent_change: $("#ops-recent-change")?.checked ? "true" : "false",
+      sort: state.sort,
+      direction: "asc",
     };
   }
 
@@ -120,8 +135,11 @@
     const params = new URLSearchParams();
     const filters = currentFilters();
     Object.entries(filters).forEach(([key, value]) => {
+      if (key === "sort" && value === "quick_wins") return;
+      if (key === "direction" && value === "asc") return;
       if (value && value !== "false") params.set(key, value);
     });
+    if (state.focusView !== "quick") params.set("focus", state.focusView);
     if (state.page > 1) params.set("page", String(state.page));
     const query = params.toString();
     return `${window.location.pathname}${query ? `?${query}` : ""}`;
@@ -142,13 +160,23 @@
 
   function restoreFiltersFromUrl() {
     const params = initialUrl.searchParams;
-    $("#ops-query").value = params.get("q") || "";
-    $("#ops-city").value = params.get("city") || "";
-    $("#ops-source-state").value = params.get("source_state") || "";
-    $("#ops-mcp-state").value = params.get("mcp_state") || "";
-    $("#ops-webflow-state").value = params.get("webflow_state") || "";
-    $("#ops-missing-field").value = params.get("missing_field") || "";
-    $("#ops-recent-change").checked = ["true", "1"].includes(params.get("recent_change"));
+    const values = {
+      "#ops-query": params.get("q") || "",
+      "#ops-city": params.get("city") || "",
+      "#ops-source-state": params.get("source_state") || "",
+      "#ops-mcp-state": params.get("mcp_state") || "",
+      "#ops-webflow-state": params.get("webflow_state") || "",
+      "#ops-missing-field": params.get("missing_field") || "",
+    };
+    Object.entries(values).forEach(([selector, value]) => {
+      const input = $(selector);
+      if (input) input.value = value;
+    });
+    const recentChange = $("#ops-recent-change");
+    if (recentChange) recentChange.checked = ["true", "1"].includes(params.get("recent_change"));
+    $$("[data-focus-view]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.focusView === state.focusView);
+    });
   }
 
   function restoreNoticeFromUrl() {
@@ -171,15 +199,9 @@
     const webflowStates = payload.webflow_states || {};
     const webflowNeedsReview = (webflowStates.blocked || 0) + (webflowStates.absent || 0);
     setSystem("system-webflow", webflowNeedsReview ? "attention" : ((webflowStates.ready || 0) + (webflowStates.published || 0) ? "ready" : "waiting"), webflowNeedsReview ? `${webflowNeedsReview} need identity/readiness review` : `${(webflowStates.ready || 0) + (webflowStates.published || 0)} ready or published`);
-    $("#metric-new-upstream").textContent = counts.new_upstream ?? 0;
-    $("#metric-source-changes").textContent = counts.source_changes ?? 0;
-    $("#metric-needs-mcp").textContent = counts.needs_mcp ?? 0;
-    $("#metric-mcp-ready").textContent = counts.mcp_ready ?? 0;
-    $("#metric-needs-webflow").textContent = counts.needs_webflow ?? 0;
-    $("#metric-webflow-ready").textContent = counts.webflow_ready ?? 0;
-    $("#metric-active-jobs").textContent = counts.active_jobs ?? 0;
-    $("#metric-failed-jobs").textContent = `${counts.failed_jobs ?? 0} failed recently`;
-    $("#metric-failed-count").textContent = counts.failed_jobs ?? 0;
+    setText("#metric-ready-now", counts.ready_to_publish ?? 0);
+    setText("#metric-quick-fixes", counts.quick_fixes ?? 0);
+    setText("#metric-needs-attention", counts.needs_attention ?? 0);
     setConnection(true, payload.as_of);
   }
 
@@ -224,19 +246,73 @@
     return "#detail-readiness";
   }
 
+  function actionIssues(row) {
+    const issues = publicationAction(row).issues;
+    return Array.isArray(issues) ? issues : [];
+  }
+
+  function blockerCount(row) {
+    const action = publicationAction(row);
+    if (["ready", "published", "publishing", "auto_sync", "failed"].includes(action.state)
+        && !action.automatic) return 0;
+    if (action.state === "auto_sync" || action.state === "published" || action.state === "publishing") return 0;
+    if (Number.isFinite(Number(row.publication_issue_count)) && Number(row.publication_issue_count) >= 0) {
+      return Number(row.publication_issue_count);
+    }
+    if (isLocationOnlyFix(row)) return 1;
+    if (Number.isFinite(Number(action.issue_count))) return Number(action.issue_count);
+    return (Number(row.mcp_blocker_count) || 0) + (Number(row.webflow_blocker_count) || 0);
+  }
+
+  function isLocationOnlyFix(row) {
+    const issues = actionIssues(row);
+    const codes = new Set(issues.map((issue) => issue?.code).filter(Boolean));
+    const locationCodes = new Set(["location_required", "latitude_required", "longitude_required"]);
+    return codes.has("location_required")
+      && [...codes].every((code) => locationCodes.has(code) || code === "mcp_not_ready");
+  }
+
+  function queueState(row) {
+    const action = publicationAction(row);
+    const count = blockerCount(row);
+    if (action.state === "ready") return { tone: "ready", label: "Ready now", detail: "The reviewed publication gate has passed." };
+    if (action.state === "published") return { tone: "published", label: "Published", detail: "The current reviewed snapshot is live." };
+    if (action.state === "auto_sync") return { tone: "published", label: "Auto-updating", detail: "Source changes sync to the live listing automatically." };
+    if (action.state === "publishing") return { tone: "processing", label: "In progress", detail: action.stage ? `Working: ${label(action.stage)}.` : "A durable job is running." };
+    if (action.state === "auto_blocked") return { tone: "attention", label: "Auto-update paused", detail: actionIssues(row)[0]?.message || "Resolve this blocker to resume automatic updates." };
+    if (action.state === "failed") return { tone: "review", label: "Retry available", detail: "The last publication attempt needs a safe retry." };
+    if (isLocationOnlyFix(row)) return { tone: "easy", label: "One small fix", detail: "Map location is the only remaining blocker." };
+    const first = actionIssues(row)[0];
+    if (count === 1) return { tone: "easy", label: "One fix", detail: first?.message || issueLabel(first) };
+    return {
+      tone: "attention",
+      label: `${count || "Several"} blocker${count === 1 ? "" : "s"}`,
+      detail: first?.message || action.label || "Review the next blocker before publication.",
+    };
+  }
+
   function quickNextAction(row) {
     const slug = row.dev_slug || row.slug;
     const action = publicationAction(row);
+    if (action.automatic && action.state === "failed") {
+      return { kind: "link", label: "Review auto-update", href: detailUrl(slug) };
+    }
     if (action.state === "ready" || action.state === "failed") {
       return { kind: "publish", label: action.label || "Publish listing", slug };
     }
-    if (action.state === "review_required") {
+    if (["review_required", "auto_blocked"].includes(action.state)) {
       const issue = (action.issues || [])[0];
+      if (isLocationOnlyFix(row)) {
+        return { kind: "location", label: "Update map location", slug };
+      }
       return {
         kind: "link",
         label: issueLabel(issue),
         href: detailSectionUrl(slug, issueTarget(issue)),
       };
+    }
+    if (["auto_sync", "published"].includes(action.state)) {
+      return { kind: "link", label: "View live listing", href: detailUrl(slug) };
     }
     if (row.source_state !== "up_to_date") {
       return { kind: "link", label: "Review source", href: detailSectionUrl(slug, "#source-detail-heading") };
@@ -322,17 +398,25 @@
     const slug = row.dev_slug || row.slug;
     const content = make("div", "quick-actions-content");
     const next = quickNextAction(row);
-    subtitle.textContent = `${row.name || slug} / ${slug}`;
+    if (subtitle) subtitle.textContent = `${row.name || slug} / ${slug}`;
 
     const nextSection = make("section", "quick-action-section");
     nextSection.appendChild(make("h3", "", "Next safe action"));
-    nextSection.appendChild(make("p", "", next.kind === "publish" ? "The reviewed publication preflight passed." : "Resolve the first blocker before attempting publication."));
+    nextSection.appendChild(make("p", "", next.kind === "publish" ? "The reviewed publication preflight passed." : next.kind === "location" ? "Map location is the only blocker, so it can be saved without opening the full review." : "Resolve the first blocker before attempting publication."));
     const nextButtons = make("div", "quick-action-buttons");
     if (next.kind === "publish") {
       const publish = make("button", "button sync-button", next.label);
       publish.type = "button";
       publish.addEventListener("click", () => publishListing(row, publish));
       nextButtons.appendChild(publish);
+    } else if (next.kind === "location") {
+      const update = make("button", "button", next.label);
+      update.type = "button";
+      update.addEventListener("click", () => {
+        closeQuickActions();
+        openQuickLocation(row);
+      });
+      nextButtons.appendChild(update);
     } else {
       addQuickLink(nextButtons, next.label, next.href);
     }
@@ -426,75 +510,68 @@
 
   function renderDevelopments(payload) {
     const body = $("#ops-development-rows");
+    if (!body) return;
     const rows = payload.rows || [];
     clear(body);
     if (!rows.length) {
       const cell = make("td", "ops-empty", "No developments match these filters.");
-      cell.colSpan = 7;
+      cell.colSpan = 5;
       body.appendChild(make("tr")).appendChild(cell);
     } else {
       rows.forEach((row) => {
         const slug = row.dev_slug || row.slug;
         const tr = make("tr");
+        const state = queueState(row);
+        const next = quickNextAction(row);
 
         const development = make("td", "development-cell");
         const link = make("a");
-         link.href = detailUrl(slug);
+        link.href = detailUrl(slug);
         link.appendChild(make("strong", "", row.name || slug));
         const locationLabel = row.city || row.location || row.zone || "Location not set";
-        const mapNote = row.gmaps_lat == null || row.gmaps_lng == null ? " / map location needed" : "";
-        link.appendChild(make("small", "", `${locationLabel}${mapNote} / ${slug}`));
+        link.appendChild(make("small", "", `${locationLabel} / ${slug}`));
         development.appendChild(link);
         tr.appendChild(development);
 
-        const source = make("td");
-        source.appendChild(statusChip(row.source_state, "not_observed"));
-        source.appendChild(make("small", "cell-meta", `${row.source_changes_count || 0} tracked change${row.source_changes_count === 1 ? "" : "s"}`));
-        tr.appendChild(source);
+        const nextStep = make("td", "queue-next-cell");
+        nextStep.appendChild(statusChip(state.label, state.tone));
+        nextStep.appendChild(make("small", "cell-meta", next.label));
+        tr.appendChild(nextStep);
 
-        const local = make("td");
-        local.appendChild(statusChip(row.data_state, "absent"));
-        local.appendChild(make("small", "cell-meta", `${row.discovered_images_count || 0} discovered image${row.discovered_images_count === 1 ? "" : "s"}`));
-        tr.appendChild(local);
-
-        const mcp = make("td");
-        mcp.appendChild(statusChip(row.mcp_state, "blocked"));
-        mcp.appendChild(make("small", "cell-meta", `${row.mcp_blocker_count || 0} blocker${row.mcp_blocker_count === 1 ? "" : "s"}`));
-        tr.appendChild(mcp);
-
-        const webflow = make("td");
-        const webflowLabel = row.webflow_state === "absent" ? "needs review" : row.webflow_state;
-        webflow.appendChild(statusChip(webflowLabel, "needs review"));
-        webflow.appendChild(make("small", "cell-meta", row.webflow_state === "absent" ? "discover remote identity" : `${row.webflow_blocker_count || 0} blocker${row.webflow_blocker_count === 1 ? "" : "s"}`));
-        tr.appendChild(webflow);
+        const attention = make("td", "queue-attention-cell");
+        attention.appendChild(make("strong", "", state.detail));
+        const systems = [
+          `Source: ${label(row.source_state || "not observed")}`,
+          `MCP: ${label(row.mcp_state || "blocked")}`,
+          `Webflow: ${label(row.webflow_state || "absent")}`,
+        ];
+        attention.appendChild(make("small", "cell-meta", systems.join(" · ")));
+        tr.appendChild(attention);
 
         const change = make("td", "last-change", shortTime(row.last_significant_change_at));
         change.title = longTime(row.last_significant_change_at);
         tr.appendChild(change);
 
-          const open = make("td", "open-cell action-cell");
-          const quick = make("button", "button secondary small-button ops-quick-trigger", "Open quick actions");
-          quick.type = "button";
-          quick.addEventListener("click", () => openQuickActions(row));
-          open.appendChild(quick);
-          open.appendChild(make("small", "cell-meta action-next", `Next: ${quickNextAction(row).label}`));
-          const openLink = make("a", "row-arrow", "→");
-          openLink.href = detailUrl(slug);
-         openLink.setAttribute("aria-label", `Open ${row.name || slug}`);
-         open.appendChild(openLink);
-         const action = publicationAction(row);
-         if (["ready", "failed"].includes(action.state)) {
-           const publish = make("button", "button secondary small-button", action.state === "failed" ? "Retry" : "Publish");
-           publish.type = "button";
-           publish.addEventListener("click", () => publishListing(row, publish));
-           open.appendChild(publish);
-         } else if (action.state === "review_required") {
-           const review = make("a", "button secondary small-button", action.label || "Review required");
-            review.href = detailUrl(slug);
-           open.appendChild(review);
-         } else if (["publishing", "published"].includes(action.state)) {
-           open.appendChild(make("small", "cell-meta action-state", action.label || label(action.state)));
-         }
+        const open = make("td", "open-cell action-cell");
+        if (next.kind === "publish") {
+          const publish = make("button", "button sync-button small-button", next.label);
+          publish.type = "button";
+          publish.addEventListener("click", () => publishListing(row, publish));
+          open.appendChild(publish);
+        } else if (next.kind === "location") {
+          const update = make("button", "button small-button", next.label);
+          update.type = "button";
+          update.addEventListener("click", () => openQuickLocation(row));
+          open.appendChild(update);
+        } else if (next.kind === "link") {
+          const review = make("a", "button secondary small-button", next.label);
+          review.href = next.href;
+          open.appendChild(review);
+        }
+        const more = make("button", "queue-more", "More options");
+        more.type = "button";
+        more.addEventListener("click", () => openQuickActions(row));
+        open.appendChild(more);
         tr.appendChild(open);
         body.appendChild(tr);
       });
@@ -503,10 +580,181 @@
     const total = Number(payload.total || 0);
     const first = total ? ((payload.page - 1) * payload.page_size) + 1 : 0;
     const last = Math.min(payload.page * payload.page_size, total);
-    $("#ops-result-count").textContent = total ? `${first}-${last} of ${total}` : "0 results";
-    $("#ops-page-label").textContent = `Page ${payload.page || 1}`;
-    $("#ops-prev").disabled = (payload.page || 1) <= 1;
-    $("#ops-next").disabled = last >= total;
+    setText("#ops-result-count", total ? `${first}-${last} of ${total}` : "0 results");
+    setText("#ops-page-label", `Page ${payload.page || 1}`);
+    const previous = $("#ops-prev");
+    const next = $("#ops-next");
+    if (previous) previous.disabled = (payload.page || 1) <= 1;
+    if (next) next.disabled = last >= total;
+    renderFocusLead(rows);
+  }
+
+  function renderFocusLead(rows) {
+    const target = $("#focus-next");
+    const context = $("#quick-queue-context");
+    if (!target || !context) return;
+    const copy = {
+      quick: "Listings ready for their first Webflow publish, sorted by fewest blockers. Live listings update automatically.",
+      attention: "Showing first-publish blockers and any live listing whose automatic update is paused.",
+      all: "Showing every development. Use the next step to see what moves each record forward.",
+    };
+    context.textContent = copy[state.focusView] || copy.quick;
+    const row = rows[0];
+    if (!row) {
+      target.textContent = "Nothing in this view needs a move right now.";
+      return;
+    }
+    const next = quickNextAction(row);
+    const queue = queueState(row);
+    target.textContent = `${row.name || row.dev_slug}: ${next.label}. ${queue.detail}`;
+  }
+
+  function showQuickLocationStatus(message, kind = "") {
+    const status = $("#quick-location-status");
+    if (!status) return;
+    status.textContent = message;
+    status.className = `map-status ${kind}`.trim();
+  }
+
+  function validPoint(latitude, longitude) {
+    return Number.isFinite(latitude) && Number.isFinite(longitude)
+      && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180;
+  }
+
+  function setQuickLocationPoint(latitude, longitude, address = null) {
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!validPoint(lat, lng)) {
+      showQuickLocationStatus("That is not a valid latitude/longitude pair.", "error");
+      return false;
+    }
+    $("#quick-location-latitude").value = lat.toFixed(7);
+    $("#quick-location-longitude").value = lng.toFixed(7);
+    if (address !== null) $("#quick-location-address").value = address;
+    const preview = $("#quick-location-preview");
+    preview.src = `https://www.google.com/maps?q=${lat},${lng}&z=17&output=embed`;
+    preview.hidden = false;
+    showQuickLocationStatus("Point selected. Confirm it, then save the location.", "success");
+    return true;
+  }
+
+  function clearQuickLocationResults() {
+    clear($("#quick-location-results"));
+  }
+
+  function renderQuickLocationResults(results) {
+    const container = $("#quick-location-results");
+    clear(container);
+    if (!results.length) {
+      container.appendChild(make("p", "muted", "No Google results found. Try a more specific search or paste a map link."));
+      return;
+    }
+    results.forEach((result) => {
+      const button = make("button", "search-result");
+      button.type = "button";
+      button.appendChild(make("strong", "", result.name || result.address || "Map result"));
+      button.appendChild(make("small", "", result.address || ""));
+      button.addEventListener("click", () => {
+        if (setQuickLocationPoint(result.latitude, result.longitude, result.address || result.name || "")) {
+          clearQuickLocationResults();
+        }
+      });
+      container.appendChild(button);
+    });
+  }
+
+  function closeQuickLocation() {
+    const dialog = $("#quick-location-dialog");
+    if (dialog?.open) dialog.close();
+    state.locationRow = null;
+  }
+
+  function openQuickLocation(row) {
+    const dialog = $("#quick-location-dialog");
+    if (!dialog) return;
+    state.locationRow = row;
+    const slug = row.dev_slug || row.slug;
+    $("#quick-location-subtitle").textContent = `${row.name || slug} / save a confirmed map point directly to MCP.`;
+    $("#quick-location-search").value = [row.name, row.city || row.location || row.zone]
+      .filter(Boolean).join(", ");
+    $("#quick-location-url").value = "";
+    clearQuickLocationResults();
+    $("#quick-location-address").value = row.gmaps_formatted_address || "";
+    const preview = $("#quick-location-preview");
+    preview.hidden = true;
+    preview.removeAttribute("src");
+    if (row.gmaps_lat != null && row.gmaps_lng != null) {
+      setQuickLocationPoint(row.gmaps_lat, row.gmaps_lng, row.gmaps_formatted_address || "");
+    } else {
+      $("#quick-location-latitude").value = "";
+      $("#quick-location-longitude").value = "";
+      showQuickLocationStatus("Search, paste a map link, or enter coordinates manually.");
+    }
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function searchQuickLocation(event) {
+    event.preventDefault();
+    const query = $("#quick-location-search").value.trim();
+    if (!query) return;
+    showQuickLocationStatus("Searching Google Maps…");
+    clearQuickLocationResults();
+    try {
+      const payload = await request(`/api/google-search?q=${encodeURIComponent(query)}`);
+      renderQuickLocationResults(payload.results || []);
+      showQuickLocationStatus(payload.results?.length
+        ? "Choose the correct result to set the point."
+        : "No Google results found.", payload.results?.length ? "" : "error");
+    } catch (error) {
+      showQuickLocationStatus(error.message, "error");
+    }
+  }
+
+  async function parseQuickLocationUrl(event) {
+    event.preventDefault();
+    const url = $("#quick-location-url").value.trim();
+    if (!url) return;
+    showQuickLocationStatus("Reading map coordinates…");
+    try {
+      const point = await request(`/api/parse-map-url?url=${encodeURIComponent(url)}`);
+      setQuickLocationPoint(point.latitude, point.longitude);
+    } catch (error) {
+      showQuickLocationStatus(error.message, "error");
+    }
+  }
+
+  async function saveQuickLocation(event) {
+    event.preventDefault();
+    const row = state.locationRow;
+    if (!row) return;
+    const latitude = Number($("#quick-location-latitude").value);
+    const longitude = Number($("#quick-location-longitude").value);
+    if (!validPoint(latitude, longitude)) {
+      showQuickLocationStatus("Enter a valid latitude and longitude before saving.", "error");
+      return;
+    }
+    const button = $("#quick-location-save");
+    button.disabled = true;
+    button.textContent = "Saving…";
+    const slug = row.dev_slug || row.slug;
+    try {
+      await request(`/api/ops/developments/${encodeURIComponent(slug)}/location`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          latitude, longitude,
+          address: $("#quick-location-address").value.trim() || null,
+          actor: "local-admin",
+        }),
+      });
+      closeQuickLocation();
+      showNotice(`Map location saved for ${row.name || slug}. The quick-win queue has been refreshed.`);
+      await Promise.allSettled([loadDevelopments(), loadSummary(), loadEvents()]);
+    } catch (error) {
+      showQuickLocationStatus(error.message, "error");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Save location";
+    }
   }
 
   function renderScanner(payload) {
@@ -514,16 +762,17 @@
     const status = run?.status || "not observed";
     const statusElement = statusChip(status);
     statusElement.id = "scanner-status";
-    $("#scanner-status").replaceWith(statusElement);
+    const currentStatus = $("#scanner-status");
+    if (currentStatus) currentStatus.replaceWith(statusElement);
     const detail = $("#scanner-detail");
     if (detail) {
       if (!run) detail.textContent = "No scanner run has been observed yet.";
       else if (payload.active) detail.textContent = `Run #${run.id} is ${label(run.status)}${run.stage ? `: ${label(run.stage)}` : ""}.`;
       else detail.textContent = `Last run #${run.id} ${label(run.status)}${run.stage ? ` at ${label(run.stage)}` : ""}.`;
     }
-    $("#scanner-run-id").textContent = run?.id ? `#${run.id}` : "--";
-    $("#scanner-target-count").textContent = run?.targets_total ?? run?.folders_seen ?? run?.files_seen ?? "--";
-    $("#scanner-completed-at").textContent = shortTime(run?.completed_at || run?.finished_at || run?.updated_at);
+    setText("#scanner-run-id", run?.id ? `#${run.id}` : "--");
+    setText("#scanner-target-count", run?.targets_total ?? run?.folders_seen ?? run?.files_seen ?? "--");
+    setText("#scanner-completed-at", shortTime(run?.completed_at || run?.finished_at || run?.updated_at));
   }
 
   function renderDaily(payload) {
@@ -558,7 +807,8 @@
   function renderInbox(memberships) {
     const container = $("#source-inbox");
     const rows = memberships || [];
-    $("#inbox-count").textContent = rows.length;
+    setText("#inbox-count", rows.length);
+    if (!container) return;
     clear(container);
     if (!rows.length) {
       container.appendChild(make("p", "ops-empty", "No new BaseTotal folders."));
@@ -595,6 +845,7 @@
 
   function renderEvents(events) {
     const container = $("#ops-events");
+    if (!container) return;
     clear(container);
     const recent = (events || []).slice(-8).reverse();
     if (!recent.length) {
@@ -614,8 +865,9 @@
 
   function renderJobs(jobs) {
     const container = $("#ops-jobs");
+    if (!container) return;
     const visible = (jobs || []).filter((job) => ["queued", "running", "failed", "review_required"].includes(job.status)).slice(0, 12);
-    $("#ops-job-count").textContent = `${(jobs || []).filter((job) => ["queued", "running"].includes(job.status)).length} active`;
+    setText("#ops-job-count", `${(jobs || []).filter((job) => ["queued", "running"].includes(job.status)).length} active`);
     clear(container);
     if (!visible.length) {
       container.appendChild(make("p", "ops-empty", "No active or failed jobs."));
@@ -744,6 +996,36 @@
     }
   }
 
+  function resetQueueFilters() {
+    state.statusFilter = "";
+    ["#ops-source-state", "#ops-mcp-state", "#ops-webflow-state", "#ops-missing-field"].forEach((selector) => {
+      const input = $(selector);
+      if (input) input.value = "";
+    });
+    const recentChange = $("#ops-recent-change");
+    if (recentChange) recentChange.checked = false;
+  }
+
+  function setFocusView(view) {
+    state.focusView = view;
+    state.page = 1;
+    resetQueueFilters();
+    if (view === "attention") {
+      state.statusFilter = "needs_attention";
+      state.sort = "quick_wins";
+    } else if (view === "all") {
+      state.statusFilter = "";
+      state.sort = "name";
+    } else {
+      state.statusFilter = "first_publish";
+      state.sort = "quick_wins";
+    }
+    $$("[data-focus-view]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.focusView === view);
+    });
+    loadDevelopments().catch((error) => showNotice(error.message, "error"));
+  }
+
   async function refreshInitial() {
     try {
       await Promise.all([loadSummary(), loadDevelopments(), loadScanner(), loadDaily(), loadInbox(), loadEvents(), loadJobs()]);
@@ -763,44 +1045,39 @@
 
   $("#ops-filters")?.addEventListener("submit", (event) => {
     event.preventDefault();
-    state.statusFilter = "";
+    state.statusFilter = "first_publish";
+    state.focusView = "quick";
+    state.sort = "quick_wins";
+    $$("[data-focus-view]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.focusView === "quick");
+    });
     state.page = 1;
     loadDevelopments().catch((error) => showNotice(error.message, "error"));
   });
 
   $("#ops-clear-filters")?.addEventListener("click", () => {
-    state.statusFilter = "";
-    $("#ops-query").value = "";
-    $("#ops-city").value = "";
-    $("#ops-source-state").value = "";
-    $("#ops-mcp-state").value = "";
-    $("#ops-webflow-state").value = "";
-    $("#ops-missing-field").value = "";
-    $("#ops-recent-change").checked = false;
-    state.page = 1;
-    loadDevelopments().catch((error) => showNotice(error.message, "error"));
+    const query = $("#ops-query");
+    const city = $("#ops-city");
+    if (query) query.value = "";
+    if (city) city.value = "";
+    setFocusView("quick");
   });
 
   $$("[data-filter]").forEach((button) => button.addEventListener("click", () => {
     const filter = button.dataset.filter;
-    if (filter === "source_new") {
-      state.statusFilter = "";
-      showNotice("New BaseTotal sources are listed in the Source inbox.");
-      loadInbox().catch((error) => showNotice(error.message, "error"));
-      return;
-    }
-    if (filter === "failed_jobs") {
-      state.statusFilter = "";
-      showNotice("Failed jobs are listed in the Jobs in motion tray.");
-      loadJobs().catch((error) => showNotice(error.message, "error"));
-      return;
-    }
-    state.statusFilter = filter === "webflow_needs" ? "webflow_needs" : (filter === "source_changes" ? "source_changes" : "");
-    $("#ops-source-state").value = "";
-    $("#ops-mcp-state").value = filter === "mcp_blocked" ? "blocked" : (filter === "mcp_ready" ? "ready" : "");
-    $("#ops-webflow-state").value = filter === "webflow_ready" ? "ready" : "";
+    resetQueueFilters();
+    state.focusView = "quick";
+    state.sort = "quick_wins";
+    state.statusFilter = filter === "ready_to_publish" || filter === "quick_fix" || filter === "needs_attention" ? filter : "";
+    $$("[data-focus-view]").forEach((tab) => {
+      tab.classList.toggle("is-active", tab.dataset.focusView === "quick");
+    });
     state.page = 1;
     loadDevelopments().catch((error) => showNotice(error.message, "error"));
+  }));
+
+  $$("[data-focus-view]").forEach((button) => button.addEventListener("click", () => {
+    setFocusView(button.dataset.focusView || "quick");
   }));
 
   $("#ops-prev")?.addEventListener("click", () => {
@@ -816,6 +1093,13 @@
   $("#ops-quick-dialog")?.addEventListener("click", (event) => {
     if (event.target === event.currentTarget) closeQuickActions();
   });
+  $$("[data-quick-location-close]").forEach((button) => button.addEventListener("click", closeQuickLocation));
+  $("#quick-location-dialog")?.addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeQuickLocation();
+  });
+  $("#quick-location-search-form")?.addEventListener("submit", searchQuickLocation);
+  $("#quick-location-url-form")?.addEventListener("submit", parseQuickLocationUrl);
+  $("#quick-location-form")?.addEventListener("submit", saveQuickLocation);
   $("#run-scanner")?.addEventListener("click", requestScanner);
   document.addEventListener("visibilitychange", () => {
     state.hidden = document.hidden;

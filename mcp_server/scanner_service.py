@@ -161,49 +161,17 @@ def _file_changes(dev_slug: str, snapshot, run_id: int) -> dict:
     current_ids = {file.get("id") for file in snapshot.files}
     for file in candidates:
         previous = before.get(file.get("id"))
+        if previous and previous.get("doc_type_override"):
+            file["doc_type"] = previous["doc_type_override"]
         if not previous:
             added.append(file)
         elif change_detection.file_needs_processing(previous, file):
             changed.append(file)
     removed = len(set(before) - current_ids) if snapshot.status == "complete" and snapshot.files else 0
-    for file in added:
-        mime_type = str(file.get("mimeType") or "")
-        doc_type = classifier.classify_file(
-            file.get("name") or "", file.get("path") or "", mime_type,
-        )
-        event_type = "price_list_added" if doc_type == "price_list" else (
-            "images_added" if mime_type.startswith("image") else "file_added"
-        )
-        fresh_tag = classifier.detect_image_tag(file) if mime_type.startswith("image") else None
-        db.record_change_event(
-            event_type, "info", "scanner", f"File added to {dev_slug}: {file.get('name') or file.get('id')}",
-            dev_slug=dev_slug, run_id=run_id,
-            details={"file_id": file.get("id"), "name": file.get("name"),
-                     "doc_type": doc_type, "fresh_tag": fresh_tag},
-            dedupe_key=f"{event_type}:{dev_slug}:{file.get('id')}:{file.get('md5Checksum') or ''}:{run_id}",
-        )
-    for file in changed:
-        previous = before.get(file.get("id")) or {}
-        doc_type = previous.get("doc_type") or classifier.classify_file(
-            file.get("name") or "", file.get("path") or "", file.get("mimeType") or "",
-        )
-        event_type = "price_list_changed" if doc_type == "price_list" else "file_changed"
-        mime_type = str(file.get("mimeType") or "")
-        fresh_tag = classifier.detect_image_tag(file) if mime_type.startswith("image") else None
-        db.record_change_event(
-            event_type, "warning" if event_type == "price_list_changed" else "info", "scanner",
-            f"File changed in {dev_slug}: {file.get('name') or file.get('id')}",
-            dev_slug=dev_slug, run_id=run_id,
-            details={"file_id": file.get("id"), "name": file.get("name"),
-                     "doc_type": doc_type, "fresh_tag": fresh_tag},
-            dedupe_key=f"{event_type}:{dev_slug}:{file.get('id')}:{file.get('md5Checksum') or ''}:{run_id}",
-        )
-    if removed:
-        db.record_change_event(
-            "file_removed", "warning", "scanner", f"{removed} file(s) removed from {dev_slug}",
-            dev_slug=dev_slug, run_id=run_id, details={"count": removed},
-            dedupe_key=f"file_removed:{dev_slug}:{run_id}",
-        )
+    # Do not emit change_events from this metadata-only diff. Files under a
+    # non-development folder may be rerouted or skipped by process_new_files;
+    # its post-upsert callback is the only point that knows which development
+    # actually owns a successfully persisted source file.
     return {"added": added, "changed": changed, "removed": removed}
 
 
@@ -335,32 +303,17 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
             changes = _file_changes(dev["slug"], snapshot, run_id) if snapshot.status == "complete" else {"added": [], "changed": [], "removed": 0}
             counts = {
                 "files_observed": len(snapshot.files),
-                "files_added": len(changes["added"]),
-                "files_changed": len(changes["changed"]),
+                # These counters are filled from successful document upserts
+                # below, not from the pre-ingest Drive diff.
+                "files_added": 0,
+                "files_changed": 0,
                 "files_removed": changes["removed"],
-                "images_added": sum(
-                    str(file.get("mimeType") or "").startswith("image")
-                    for file in changes["added"]
-                ),
-                "price_lists_added": sum(
-                    classifier.classify_file(
-                        file.get("name") or "", file.get("path") or "",
-                        file.get("mimeType") or "",
-                    ) == "price_list"
-                    for file in changes["added"]
-                ),
-                "price_lists_changed": sum(
-                    ((db.get_document_by_drive_id(dev["slug"], file.get("id")) or {}).get("doc_type") == "price_list")
-                    or classifier.classify_file(
-                        file.get("name") or "", file.get("path") or "",
-                        file.get("mimeType") or "",
-                    ) == "price_list"
-                    for file in changes["changed"]
-                ),
+                "images_added": 0,
+                "price_lists_added": 0,
+                "price_lists_changed": 0,
             }
-            for key in listing_totals:
-                listing_totals[key] += counts[key]
             files_processed = 0
+            file_failures = 0
             if snapshot.status == "complete" and snapshot.files:
                 scan_dev = dict(dev, drive_folder_id=folder_id)
                 if mapping and mapping.get("folder_url"):
@@ -369,8 +322,23 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                     run_id,
                     stage=f"scan_development:{dev['slug']}",
                 ):
-                    files_processed = scanner.process_new_files(scan_dev, snapshot)
-                counts["files_added"] = max(counts["files_added"], files_processed)
+                    ingest = scanner.process_new_files(
+                        scan_dev, snapshot, run_id=run_id, return_details=True,
+                    )
+                if isinstance(ingest, dict):
+                    files_processed = int(ingest.get("processed") or 0)
+                    for key in ("files_added", "files_changed", "images_added",
+                                "price_lists_added", "price_lists_changed"):
+                        counts[key] = int(ingest.get(key) or 0)
+                    file_failures = int(ingest.get("failed") or 0)
+                else:
+                    # Compatibility with scanner adapters that still return
+                    # only an integer count.
+                    files_processed = int(ingest or 0)
+                    counts["files_added"] = min(len(changes["added"]), files_processed)
+                    counts["files_changed"] = max(0, files_processed - counts["files_added"])
+                for key in listing_totals:
+                    listing_totals[key] += counts[key]
                 scanner.remove_stale_documents(scan_dev, snapshot)
                 # process_new_files already performs the event-path extraction
                 # for files it actually ingested. Do not run a full sync merely
@@ -383,10 +351,14 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                         stage=f"sync_development:{dev['slug']}",
                     ):
                         sync.sync_development(dev)
-                    # Routine source-driven updates are limited to an already
-                    # verified MCP Webflow link.  This deliberately does not
-                    # create, stage, or publish a Property Listing item; those
-                    # remain behind the explicit Operations publication gate.
+                    # Mark the local catalog current before preflighting the
+                    # automatic Property Listing update. The publication
+                    # worker should consume the completed source snapshot.
+                    scan_service.mark_ingestion_complete(dev["slug"])
+                    # Keep the MCP collection current, then queue a durable
+                    # update for an already-live Property Listing. The helper
+                    # refuses to create or first-publish an item; that remains
+                    # behind the explicit Operations publication gate.
                     try:
                         webflow_result = webflow_service.patch_linked_content(dev["slug"])
                         if webflow_result.get("status") == "updated":
@@ -395,12 +367,44 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                         # A Webflow failure must not turn a successful Drive
                         # ingestion into a failed scanner target.
                         log.exception("linked Webflow sync failed for %s", dev["slug"])
+                    try:
+                        from . import operations_service
+                        auto_result = operations_service.queue_automatic_listing_update(
+                            dev["slug"], actor="scanner",
+                        )
+                        if auto_result.get("status") in {"queued", "already_active"}:
+                            webflow_updated += 1
+                        elif auto_result.get("status") != "unchanged":
+                            reason = auto_result.get("reason") or auto_result.get("status") or "unknown"
+                            log.warning(
+                                "automatic Property Listing update not queued for %s: %s",
+                                dev["slug"], reason,
+                            )
+                            db.record_change_event(
+                                "listing_auto_update_not_queued", "warning", "scanner",
+                                f"Automatic Property Listing update not queued for {dev['slug']}: {reason}",
+                                dev_slug=dev["slug"], run_id=run_id,
+                                details={"status": auto_result.get("status"), "reason": reason},
+                                dedupe_key=(
+                                    f"listing_auto_update_not_queued:{dev['slug']}:"
+                                    f"{run_id}:{auto_result.get('status')}"
+                                ),
+                            )
+                    except Exception:
+                        # Automatic publication is durable and retryable; it
+                        # must not mark the source ingestion itself as failed.
+                        log.exception("automatic listing update queue failed for %s", dev["slug"])
                 scan_service.mark_ingestion_complete(dev["slug"])
             totals = {key: totals[key] + counts.get(key, 0) for key in totals}
+            totals["files_failed"] += file_failures
             db.upsert_scanner_target(
                 run_id, source_key, dev_slug=dev["slug"],
-                mapping_revision=(mapping or {}).get("revision", 0), status="succeeded",
-                stage="complete", **counts,
+                mapping_revision=(mapping or {}).get("revision", 0),
+                status="failed" if file_failures else "succeeded",
+                stage="ingest_errors" if file_failures else "complete",
+                error_code="file_ingest_failures" if file_failures else None,
+                error=f"{file_failures} file(s) failed to ingest" if file_failures else None,
+                **counts,
             )
         except Exception as exc:
             totals["files_failed"] += 1
@@ -428,8 +432,15 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
         operations_service.rebuild_pipeline_state()
     except Exception:
         log.exception("operations projection rebuild failed after scanner run %s", run_id)
-    db.update_scanner_run(run_id, status="succeeded", stage="complete", **totals)
-    return {"run_id": run_id, "status": "succeeded", **totals,
+    run_status = "failed" if totals["files_failed"] else "succeeded"
+    db.update_scanner_run(
+        run_id, status=run_status,
+        stage="complete" if run_status == "succeeded" else "complete_with_file_errors",
+        error_code="file_ingest_failures" if run_status == "failed" else None,
+        error=f"{totals['files_failed']} file(s) failed to ingest" if run_status == "failed" else None,
+        **totals,
+    )
+    return {"run_id": run_id, "status": run_status, **totals,
             **listing_totals,
             "webflow_updated": webflow_updated,
             "developments_observed": len(memberships),
