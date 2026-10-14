@@ -428,6 +428,7 @@ _GALLERY_SCENE_RULES = (
     ("living", re.compile(r"\b(?:living\s+room|living area|lounge|dining|comedor|sala)\b")),
     ("gym", re.compile(r"\b(?:gym|fitness|treadmill|weight machine|gimnasio)\b")),
     ("garden", re.compile(r"\b(?:garden|jardin|lawn|grassy|outdoor lounge|terrace|patio)\b")),
+    ("balcony", re.compile(r"\b(?:balcony|balcon|balc[oó]n)\b")),
     ("building", re.compile(r"\b(?:building|facade|exterior|architecture|edificio|fachada)\b")),
     ("hallway", re.compile(r"\b(?:hallway|corridor|hall|pasillo|entryway)\b")),
     ("showroom", re.compile(r"\b(?:showroom|model\s+unit|model\s+home|furnished|piloto|casa\s+muestra)\b")),
@@ -451,15 +452,28 @@ _GALLERY_SCENE_SCORES = {
     "floor_plan": 25,
     "unknown": 30,
 }
+_RENTAL_GALLERY_SCENE_SCORES = {
+    "bedroom": 132, "living": 126, "kitchen": 122, "showroom": 118,
+    "interior": 114, "balcony": 108, "building": 100, "exterior": 98,
+    "pool": 88, "garden": 86, "other_amenity": 78, "gym": 74,
+    "bathroom": 70, "floor_plan": 48, "hallway": 12, "render": 38,
+    "unknown": 25,
+}
 _GALLERY_SCENE_LIMITS = {
-    "pool": 2, "garden": 2, "building": 2, "kitchen": 2, "living": 2,
+    "pool": 2, "garden": 2, "building": 2, "balcony": 2, "kitchen": 2, "living": 2,
     "bedroom": 2, "gym": 1, "bathroom": 1, "hallway": 1,
     "other_amenity": 2, "exterior": 2, "interior": 2, "showroom": 2,
     "render": 2, "floor_plan": 1, "unknown": 1,
 }
+_RENTAL_GALLERY_SCENE_LIMITS = {
+    **_GALLERY_SCENE_LIMITS,
+    "bedroom": 3, "living": 3, "kitchen": 3, "showroom": 3,
+    "interior": 3, "balcony": 2, "building": 3, "garden": 3,
+    "pool": 2,
+}
 
 
-def gallery_image_assessment(image: dict) -> dict:
+def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
     """Rank a classified gallery photo by subject usefulness and redundancy.
 
     Vision captions/categories are the primary signal. Filename keyword scores
@@ -500,7 +514,7 @@ def gallery_image_assessment(image: dict) -> dict:
     # Captioned visual analysis outranks filename heuristics. Only use the
     # older classifier when there is no caption/category signal to work from.
     analyzed = bool(caption.strip() or category)
-    score = _GALLERY_SCENE_SCORES.get(scene, 30)
+    score = (_RENTAL_GALLERY_SCENE_SCORES if rental else _GALLERY_SCENE_SCORES).get(scene, 30)
     if analyzed and category == "showroom" and scene in {"bedroom", "kitchen", "living", "interior"}:
         score += 5
     if analyzed and category == "exterior":
@@ -529,7 +543,7 @@ def gallery_image_assessment(image: dict) -> dict:
     family = {
         "pool": "outdoor_amenity", "garden": "outdoor_amenity",
         "gym": "outdoor_amenity", "other_amenity": "outdoor_amenity",
-        "building": "exterior", "exterior": "exterior",
+        "building": "exterior", "exterior": "exterior", "balcony": "exterior",
         "bathroom": "interior", "bedroom": "interior", "kitchen": "interior",
         "living": "interior", "hallway": "interior", "interior": "interior",
         "showroom": "interior", "render": "render", "floor_plan": "floor_plan",
@@ -545,7 +559,8 @@ def gallery_image_assessment(image: dict) -> dict:
 
 
 def select_gallery_images(images: list[dict], limit: int = 8, *,
-                          fill_to_limit: bool = False) -> list[dict]:
+                          fill_to_limit: bool = False,
+                          rental: bool = False) -> list[dict]:
     """Select a ranked but visually balanced set; never let one room dominate.
 
     The selector uses existing vision captions/categories, subject-specific
@@ -569,7 +584,7 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
             "path": image.get("path") or image.get("drive_path"),
         }) <= IMAGE_SCORE_EXCLUDED:
             continue
-        assessment = gallery_image_assessment(image)
+        assessment = gallery_image_assessment(image, rental=rental)
         candidates.append({"index": index, "image": image, **assessment})
 
     # Without captions or scene cues in filenames there is no reliable way to
@@ -609,10 +624,11 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
     family_counts: dict[str, int] = {}
     duplicate_keys: set[str] = set()
     selected = []
+    scene_limits = _RENTAL_GALLERY_SCENE_LIMITS if rental else _GALLERY_SCENE_LIMITS
     while candidates and len(selected) < limit:
         eligible = [item for item in candidates
                     if scene_counts.get(item["scene"], 0)
-                    < _GALLERY_SCENE_LIMITS.get(item["scene"], 1)]
+                    < scene_limits.get(item["scene"], 1)]
         if not eligible:
             break
 
@@ -642,13 +658,7 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
     if fill_to_limit and len(selected) < limit:
         selected_ids = {id(image) for image in selected}
         remainder = [item for item in candidates if id(item["image"]) not in selected_ids]
-        remainder.sort(key=lambda item: (
-            -score_image({
-                "name": item["image"].get("name") or item["image"].get("drive_name"),
-                "path": item["image"].get("path") or item["image"].get("drive_path"),
-            }),
-            item["index"],
-        ))
+        remainder.sort(key=lambda item: (-item["score"], item["index"]))
         selected.extend(item["image"] for item in remainder[:limit - len(selected)])
     return selected
 

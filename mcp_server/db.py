@@ -963,6 +963,8 @@ def init_db() -> None:
         conn.execute("ALTER TABLE developments ADD COLUMN gmaps_lng REAL")
     if "gmaps_formatted_address" not in dcols:
         conn.execute("ALTER TABLE developments ADD COLUMN gmaps_formatted_address TEXT")
+    if "gmaps_url" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN gmaps_url TEXT")
     if "gmaps_updated_at" not in dcols:
         conn.execute("ALTER TABLE developments ADD COLUMN gmaps_updated_at TEXT")
 
@@ -1196,7 +1198,7 @@ _CANONICAL_DEVELOPMENT_FIELDS = {
     "name", "location", "property_type", "delivery", "zone", "marketer",
     "summary", "price_range", "unit_configs", "status", "last_verified",
     "delivery_date", "delivery_status", "gmaps_lat", "gmaps_lng",
-    "gmaps_formatted_address", "gmaps_updated_at", "canonical_source",
+    "gmaps_formatted_address", "gmaps_url", "gmaps_updated_at", "canonical_source",
     "data_state", "archive_reason", "archived_at", "lifecycle_state",
     "seed_policy",
 }
@@ -1331,20 +1333,20 @@ def delete_development(slug: str) -> bool:
 
 
 def set_development_gmaps(slug: str, lat: float, lng: float,
-                          formatted_address: str | None = None) -> None:
-    """Store human-backfilled Google Maps coordinates for a development.
+                          formatted_address: str | None = None,
+                          map_url: str | None = None) -> None:
+    """Store human-confirmed Google Maps coordinates and optional pin URL.
 
-    Never called automatically — only via `scripts/backfill_gmaps.py` (or an
-    admin action). Coords live in the MCP catalog and are reused by the lean
-    Webflow sync.
+    Coordinates live in the MCP catalog and are reused by Wix and Webflow.
     """
     conn = get_conn()
     conn.execute(
         """UPDATE developments SET
              gmaps_lat = ?, gmaps_lng = ?, gmaps_formatted_address = ?,
+             gmaps_url = COALESCE(?, gmaps_url),
              gmaps_updated_at = ?, updated_at = ?
            WHERE slug = ?""",
-        (lat, lng, formatted_address, _now(), _now(), slug),
+        (lat, lng, formatted_address, map_url, _now(), _now(), slug),
     )
     conn.commit()
 
@@ -1355,7 +1357,7 @@ def clear_development_gmaps(slug: str) -> None:
     conn.execute(
         """UPDATE developments SET
              gmaps_lat = NULL, gmaps_lng = NULL, gmaps_formatted_address = NULL,
-             gmaps_updated_at = NULL, updated_at = ?
+             gmaps_url = NULL, gmaps_updated_at = NULL, updated_at = ?
            WHERE slug = ?""",
         (_now(), slug),
     )

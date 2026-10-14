@@ -25,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import (  # noqa: E402
-    catalog, classifier, config, db, development_service, drive, extract_info,
+    catalog, classifier, config, db, development_service, drive,
     job_service, mapping_service, rental_listing, sync, wix_content, wix_service,
 )
 
@@ -231,11 +231,12 @@ def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tup
 
     payload = dict(payload or {})
     structured = dict(payload.get("structured") or {})
+    source_facts = rental_listing.extract_rental_source_facts(dev["slug"], rental_price)
+    for key, value in source_facts.items():
+        if structured.get(key) in (None, "", []):
+            structured[key] = value
     if not structured.get("description") and rental_price.get("source_id"):
-        source_extraction = extract_info.get_extraction(
-            dev["slug"], rental_price["source_id"],
-        )
-        source_description = ((source_extraction or {}).get("data") or {}).get("description")
+        source_description = source_facts.get("description")
         if source_description:
             structured["description"] = source_description
     structured["listing_type"] = "Rental"
@@ -247,6 +248,10 @@ def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tup
     payload["structured"] = structured
     development = dict(payload.get("development") or {})
     development.update({"status": "Rental", "price_range": None})
+    property_type = rental_listing.extract_rental_property_type(dev, documents)
+    if property_type:
+        development["property_type"] = property_type
+        dev["property_type"] = property_type
     city = dev.get("location") or rental_listing.extract_listing_city(dev, documents)
     if city:
         development["location"] = city
@@ -259,10 +264,21 @@ def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tup
     return payload, rental_price
 
 
-def create_rental_listing(drive_url: str) -> dict:
+def create_rental_listing(drive_url: str, *, google_maps_url: str | None = None) -> dict:
     """Run the complete one-input, Wix-only rental creation/update workflow."""
     folder_id, canonical_url = rental_listing.normalize_drive_folder_url(drive_url)
     dev, mapping = _rental_development(canonical_url)
+    map_location = rental_listing.resolve_google_maps_url(google_maps_url) if google_maps_url else None
+    if map_location:
+        db.set_development_gmaps(
+            dev["slug"], map_location["latitude"], map_location["longitude"],
+            map_url=map_location["url"],
+        )
+        dev.update({
+            "gmaps_lat": map_location["latitude"],
+            "gmaps_lng": map_location["longitude"],
+            "gmaps_url": map_location["url"],
+        })
     if not mapping or mapping.get("folder_id") != folder_id:
         raise RentalImportError("verified Drive mapping does not match the supplied folder URL")
     if not _is_rental(dev.get("status")):
@@ -273,7 +289,10 @@ def create_rental_listing(drive_url: str) -> dict:
     dev = db.get_development(dev["slug"]) or dev
     payload = catalog.build_payload(dev, include_published=False)
     documents = db.get_documents(dev["slug"])
+    original_property_type = dev.get("property_type")
     payload, rental_price = build_rental_payload(dev, payload, documents)
+    if dev.get("property_type") and not original_property_type:
+        db.update_development_fields(dev["slug"], {"property_type": dev["property_type"]})
 
     generated = wix_content.get_or_generate(dev, payload)
     wix_result = wix_service.sync_development(
@@ -291,6 +310,11 @@ def create_rental_listing(drive_url: str) -> dict:
             "source_document": rental_price["source_document"],
             "source_quote": rental_price["source_quote"],
         },
+        "google_maps": ({
+            "url": map_location["url"],
+            "latitude": map_location["latitude"],
+            "longitude": map_location["longitude"],
+        } if map_location else None),
         "ingest": ingest,
         "wix": wix_result,
         "casamigo_listing_created": False,
@@ -301,11 +325,15 @@ def create_rental_listing(drive_url: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create a Wix rental listing from a Drive folder")
     parser.add_argument("drive_url", help="Google Drive folder URL (the only required input)")
+    parser.add_argument(
+        "--google-maps-url",
+        help="Optional Google Maps place/short URL to save the verified listing pin",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     try:
         db.init_db()
-        result = create_rental_listing(args.drive_url)
+        result = create_rental_listing(args.drive_url, google_maps_url=args.google_maps_url)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:

@@ -728,7 +728,14 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                 "is_real_estate": d.get("is_real_estate", 1),
                 "path": d.get("drive_path"),
             })
-    gallery = classifier.select_gallery_images(gallery_candidates, limit=8)
+    listing_kind = str(dev.get("listing_type") or dev.get("status") or "").casefold()
+    rental_listing = listing_kind in {
+        "rental", "rent", "for rent", "long term rental", "short term rental",
+    }
+    gallery = classifier.select_gallery_images(
+        gallery_candidates, limit=8, fill_to_limit=rental_listing,
+        rental=rental_listing,
+    )
     # Internal ranking metadata is not part of the public MCP payload.
     gallery = [{key: value for key, value in image.items()
                 if key not in {"caption_category", "fresh_tag", "is_real_estate", "path"}}

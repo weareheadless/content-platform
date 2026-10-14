@@ -171,6 +171,39 @@ class GalleryCurationTest(unittest.TestCase):
             classifier.gallery_image_assessment(bathroom)["score"],
         )
 
+    def test_rental_gallery_prioritizes_unit_interiors_and_fills_available_slots(self):
+        images = [
+            {"name": "pool-1.jpg", "category": "amenity", "caption": "Rooftop swimming pool"},
+            {"name": "bedroom.jpg", "category": "showroom", "caption": "Bright furnished bedroom with King bed"},
+            {"name": "living.jpg", "category": "interior", "caption": "Studio living and dining area"},
+            {"name": "kitchen.jpg", "category": "interior", "caption": "Modern kitchenette with cabinets"},
+            {"name": "balcony.jpg", "category": "exterior", "caption": "Balcony with ocean view"},
+            {"name": "facade-1.jpg", "category": "exterior", "caption": "Residential building exterior"},
+            {"name": "facade-2.jpg", "category": "exterior", "caption": "Apartment building facade with greenery"},
+            {"name": "terrace-1.jpg", "category": "amenity", "caption": "Rooftop terrace with lounge chairs"},
+            {"name": "terrace-2.jpg", "category": "amenity", "caption": "Private terrace with plunge pool and greenery"},
+            {"name": "pool-2.jpg", "category": "amenity", "caption": "Rooftop pool with ocean view"},
+        ]
+
+        selected = classifier.select_gallery_images(
+            images, limit=8, fill_to_limit=True, rental=True,
+        )
+        names = [image["name"] for image in selected]
+        self.assertEqual(len(selected), 8)
+        self.assertLess(names.index("bedroom.jpg"), names.index("pool-1.jpg"))
+        self.assertLess(names.index("living.jpg"), names.index("pool-1.jpg"))
+        self.assertLessEqual(sum(
+            classifier.gallery_image_assessment(image, rental=True)["scene"] == "pool"
+            for image in selected
+        ), 2)
+
+    def test_rental_selector_can_promote_balcony_views_as_a_distinct_scene(self):
+        image = {"name": "view.jpg", "category": "exterior",
+                 "caption": "Balcony view overlooking town and ocean"}
+        assessment = classifier.gallery_image_assessment(image, rental=True)
+        self.assertEqual(assessment["scene"], "balcony")
+        self.assertEqual(assessment["family"], "exterior")
+
 
 class SelectFilesForDownloadTest(unittest.TestCase):
     def test_spanish_price_list_in_pesos(self):

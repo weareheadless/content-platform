@@ -185,9 +185,9 @@ class WixFieldMappingTest(unittest.TestCase):
                 "amenities_html": "<p>Monthly rent</p>",
             })
         self.assertEqual(fields["type"], "Rental")
-        self.assertEqual(fields["price"], "MXN 25,000 / month")
-        self.assertEqual(fields["priceRange"], "MXN 25,000 / month")
-        self.assertEqual(fields["title12"], "Green Home - Tulum (Rental)")
+        self.assertEqual(fields["price"], "25,000 MXN")
+        self.assertEqual(fields["priceRange"], "25,000 MXN")
+        self.assertEqual(fields["title12"], "Green Home for Rent")
         self.assertEqual(fields["link-recipes-title"], "/real-estate-listings/green-home---tulum-rental")
 
     def test_multiple_remote_title_matches_are_blocked_unless_long_title_disambiguates(self):

@@ -180,8 +180,13 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         rental_listing.format_monthly_rent(rental_price)
         if rental else structured.get("price_range") or development.get("price_range")
     )
+    documents = db.get_documents(dev["slug"])
+    display_name = (
+        rental_listing.extract_rental_property_name(dev, documents)
+        if rental else dev.get("name") or dev.get("slug")
+    )
     return {
-        "development_name": dev.get("name") or dev.get("slug"),
+        "development_name": display_name,
         "city": dev.get("location") or development.get("location") or "",
         "region": dev.get("zone") or development.get("zone") or structured.get("region") or "",
         "summary": structured.get("description") or development.get("summary") or "",
@@ -214,6 +219,7 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         # Property Listing as a backlink.
         "property_url": None if rental else _casamigo_property_url(dev["slug"]),
         "gmaps_formatted_address": dev.get("gmaps_formatted_address"),
+        "gmaps_url": dev.get("gmaps_url"),
         "gmaps_lat": dev.get("gmaps_lat"),
         "gmaps_lng": dev.get("gmaps_lng"),
         "source_hash": _source_hash(dev, payload),
@@ -233,10 +239,13 @@ def _source_hash(dev: dict, payload: dict) -> str:
     details = _source_text(dev, payload)
     rental = is_rental_listing(dev, payload.get("structured") or {})
     material = {
-        "writer_version": "legacy-wix-writer-v10",
+        "writer_version": "legacy-wix-writer-v11",
         "name": dev.get("name"), "location": dev.get("location"),
         "zone": dev.get("zone"), "status": dev.get("status"),
         "property_type": dev.get("property_type"),
+        "gmaps_url": dev.get("gmaps_url"),
+        "gmaps_lat": dev.get("gmaps_lat"),
+        "gmaps_lng": dev.get("gmaps_lng"),
         "structured": payload.get("structured") or {},
         "source_text": details,
     }
@@ -324,18 +333,20 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     if not str(source.get("details") or "").strip():
         raise WixContentError("No shareable source text is available for rental copy")
 
-    name = html.escape(str(dev.get("name") or dev.get("slug") or "Rental property"))
+    name = html.escape(str(source.get("development_name") or "Rental property"))
     city = html.escape(str(dev.get("location") or ""))
-    property_type = html.escape(str(dev.get("property_type") or "property").casefold())
+    property_type = html.escape(str(
+        dev.get("property_type") or (payload.get("development") or {}).get("property_type")
+        or "property"
+    ).casefold())
     description = _rental_safe_description(structured.get("description") or "")
     description_html = (
-        f"<h2>{name} Rental Overview</h2><p>{html.escape(description)}</p>"
-        if description else f"<h2>{name} Rental Overview</h2>"
+        f"<h2>About {name}</h2><p>{html.escape(description)}</p>"
+        if description else f"<h2>About {name}</h2>"
     )
 
     facts = []
     for label, low_key, high_key, suffix in (
-        ("Bedrooms", "bedrooms_min", "bedrooms_max", ""),
         ("Bathrooms", "bathrooms", "bathrooms", ""),
         ("Built area", "size_m2_min", "size_m2_max", " m²"),
         ("Lot area", "lot_area_m2_min", "lot_area_m2_max", " m²"),
@@ -345,6 +356,18 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
             facts.append(
                 f"<li><strong>{html.escape(label)}:</strong> {html.escape(value)}{suffix}</li>"
             )
+    unit_types = structured.get("unit_types") or ""
+    if isinstance(unit_types, list):
+        unit_labels = [str(item).strip() for item in unit_types if str(item).strip()]
+    else:
+        unit_labels = [str(unit_types).strip()] if str(unit_types).strip() else []
+    if unit_labels:
+        facts.append(
+            f"<li><strong>Layout:</strong> {html.escape(', '.join(unit_labels))}</li>"
+        )
+    elif (structured.get("bedrooms_min") == 0
+          and structured.get("bedrooms_max") == 0):
+        facts.append("<li><strong>Layout:</strong> Studio</li>")
     if structured.get("garage_spaces") is not None:
         facts.append(
             f"<li><strong>Parking spaces:</strong> "
@@ -358,23 +381,15 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
         f"<li>{html.escape(str(item))}</li>"
         for item in amenities if str(item).strip()
     ) if isinstance(amenities, list) else ""
-    rent_quote = html.escape(str(rental_price.get("source_quote") or ""))
-    source_name = html.escape(str(rental_price.get("source_document") or "source document"))
-    period_note = (
-        "The rental source states the monthly period."
-        if rental_price.get("period_basis") == "source"
-        else "Monthly period follows the rental-listing convention requested for this import; the source quote itself does not state a period."
-    )
-    seo_title = f"{dev.get('name') or 'Rental'} | Rental in {dev.get('location') or 'Mexico'}"
+    seo_title = f"{source.get('development_name') or 'Rental'} for Rent"
     if len(seo_title) > 60:
         seo_title = seo_title[:60].rstrip(" -|,")
-    meta_parts = [f"{dev.get('name') or 'Rental property'} for rent"]
+    meta_parts = [f"{source.get('development_name') or 'Rental property'} for rent"]
     if city:
         meta_parts.append(f"in {html.unescape(city)}")
     meta_parts.append(rent)
-    beds = _format_fact_range(structured.get("bedrooms_min"), structured.get("bedrooms_max"))
-    if beds:
-        meta_parts.append(f"{beds} bedrooms")
+    if unit_labels:
+        meta_parts.append(", ".join(unit_labels))
     meta_description = "; ".join(meta_parts)
     if len(meta_description) > 155:
         meta_description = meta_description[:152].rstrip(" ,;.") + "..."
@@ -386,29 +401,29 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     )
     rental_html = (
         "<h2>Rental Details</h2><ul>"
-        f"<li><strong>Monthly rent:</strong> {html.escape(rent)}"
-        f"<br><small>Source: {source_name}. Quote: {rent_quote}</small></li></ul>"
-        f"<p>{html.escape(period_note)}</p>"
+        f"<li><strong>Monthly rent:</strong> {html.escape(rent)}</li></ul>"
     )
     if facts:
-        rental_html += "<h2>Property Specifications</h2><ul>" + "".join(facts) + "</ul>"
-    if amenity_items:
-        rental_html += "<h2>Source-Reported Features and Amenities</h2><ul>" + amenity_items + "</ul>"
+        rental_html += "<h2>Property Details</h2><ul>" + "".join(facts) + "</ul>"
+    description_already_covers_features = bool(re.search(
+        r"(?i)\b(?:amenities|features|pool|jacuzzi|sky bar|private garden|"
+        r"high-speed internet|security|laundry|gym|rooftop)\b", description,
+    ))
+    if amenity_items and not description_already_covers_features:
+        rental_html += "<h2>Features and Amenities</h2><ul>" + amenity_items + "</ul>"
     rental_terms = structured.get("rental_terms") or []
     term_items = "".join(
         f"<li><strong>{html.escape(str(term.get('label') or 'Rental term'))}:</strong> "
-        f"{html.escape(str(term.get('value') or ''))}<br><small>"
-        f"Source: {html.escape(str(term.get('source_document') or 'source document'))}. "
-        f"Quote: {html.escape(str(term.get('source_quote') or ''))}</small></li>"
+        f"{html.escape(str(term.get('value') or ''))}</li>"
         for term in rental_terms if isinstance(term, dict) and term.get("value")
     )
     if term_items:
-        rental_html += "<h2>Source-Reported Rental Terms</h2><ul>" + term_items + "</ul>"
-        rental_html += "<p>Confirm lease terms and current availability directly with the listing agent.</p>"
-    else:
+        rental_html += "<h2>Rental Terms</h2><ul>" + term_items + "</ul>"
+    map_url = source.get("gmaps_url")
+    if map_url:
         rental_html += (
-            "<p>Lease duration, deposit, included utilities, pet policy, and move-in date "
-            "are not specified in the supplied source material; please confirm with the listing agent.</p>"
+            '<p><a href="' + html.escape(str(map_url), quote=True)
+            + '" target="_blank" rel="noopener">View location on Google Maps</a></p>'
         )
     source_hash = _source_hash(dev, payload)
     return {
@@ -494,20 +509,34 @@ def ensure_property_fact_bullets(
     for label, low_key, high_key, suffix in (
         ("Built Area", "size_m2_min", "size_m2_max", " m²"),
         ("Lot Area", "lot_area_m2_min", "lot_area_m2_max", " m²"),
-        ("Bedrooms", "bedrooms_min", "bedrooms_max", ""),
     ):
         rendered = _format_fact_range(structured.get(low_key), structured.get(high_key))
         if rendered is not None:
             facts.append(
                 f"<li><strong>{label}:</strong> {html.escape(rendered)}{suffix}</li>"
             )
+    unit_types = structured.get("unit_types") or ""
+    if isinstance(unit_types, list):
+        unit_types = " ".join(str(item) for item in unit_types)
+    is_studio = bool(re.search(r"(?i)\bstudios?\b", str(unit_types)))
+    if is_studio:
+        facts.append("<li><strong>Layout:</strong> Studio</li>")
+    else:
+        rendered = _format_fact_range(
+            structured.get("bedrooms_min"), structured.get("bedrooms_max"),
+        )
+        if rendered is not None:
+            facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
     for label, key in (("Bathrooms", "bathrooms"), ("Garage Spaces", "garage_spaces")):
         raw = structured.get(key)
         rendered = _format_fact_range(raw)
         if rendered is not None:
             facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
 
-    heading = re.search(r"(?is)<h2\b[^>]*>\s*Asset Specifications[^<]*</h2>", value or "")
+    heading = re.search(
+        r"(?is)<h2\b[^>]*>\s*(?:Asset Specifications|Property Details)[^<]*</h2>",
+        value or "",
+    )
     if not heading:
         result = ((value or "") + "<h2>Asset Specifications</h2><ul>"
                   + "".join(facts) + "</ul>") if facts else (value or "")
@@ -536,8 +565,12 @@ def ensure_property_fact_bullets(
                 replacement_patterns.append(
                     r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area).*?</li>"
                 )
-            if structured.get("bedrooms_min") is not None or structured.get("bedrooms_max") is not None:
-                replacement_patterns.append(r"(?is)<li\b[^>]*>.*?\bBedrooms?\b.*?</li>")
+            if (structured.get("bedrooms_min") is not None
+                    or structured.get("bedrooms_max") is not None or is_studio):
+                replacement_patterns.append(
+                    r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>"
+                    if is_studio else r"(?is)<li\b[^>]*>.*?\bBedrooms?\b.*?</li>"
+                )
             if structured.get("bathrooms") is not None:
                 replacement_patterns.append(r"(?is)<li\b[^>]*>.*?\bBathrooms?\b.*?</li>")
             if structured.get("garage_spaces") is not None:

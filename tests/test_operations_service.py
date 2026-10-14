@@ -38,7 +38,11 @@ class OperationsDbTest(unittest.TestCase):
             "slug": slug, "name": "Alpha", "location": "Tulum",
             "zone": "Quintana Roo", "summary": "Canonical summary",
         }, lifecycle_state="active", canonical_source="test")
-        db.set_development_gmaps(slug, 20.2119, -87.4631, "Tulum")
+        db.set_development_gmaps(
+            slug, 20.2119, -87.4631, "Tulum",
+            map_url="https://maps.app.goo.gl/example",
+        )
+        self.assertEqual(db.get_development(slug)["gmaps_url"], "https://maps.app.goo.gl/example")
         db.add_drive_mapping(
             slug, "folder", "https://drive.google.com/drive/folders/folder",
             mapping_state="verified", folder_kind="development_root", is_current=True,

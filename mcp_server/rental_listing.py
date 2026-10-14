@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+
+import requests
 
 from . import catalog, drive, extract_info
 
@@ -56,6 +58,17 @@ _KNOWN_CITIES = (
     "Cancun", "Tulum", "Cozumel", "Bacalar", "Akumal", "Mahahual",
     "Holbox", "Chemuyil", "Xpu-Ha",
 )
+_GOOGLE_MAP_HOSTS = {
+    "maps.app.goo.gl", "goo.gl", "google.com", "www.google.com", "maps.google.com",
+}
+_GOOGLE_SHORT_HOSTS = {"maps.app.goo.gl", "goo.gl"}
+_COORDINATE_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
+_GOOGLE_DATA_COORDS = re.compile(
+    rf"!3d({_COORDINATE_NUMBER})!4d({_COORDINATE_NUMBER})", re.I,
+)
+_COORD_PAIR = re.compile(
+    rf"(?<![\d.])({_COORDINATE_NUMBER})\s*[,;]\s*({_COORDINATE_NUMBER})(?![\d.])",
+)
 
 
 def normalize_drive_folder_url(value: str) -> tuple[str, str]:
@@ -76,6 +89,44 @@ def normalize_drive_folder_url(value: str) -> tuple[str, str]:
     if not _DRIVE_FOLDER_ID.fullmatch(folder_id):
         raise ValueError("the Drive folder ID is malformed; paste its folder URL")
     return folder_id, f"https://drive.google.com/drive/folders/{folder_id}"
+
+
+def resolve_google_maps_url(value: str) -> dict:
+    """Resolve a trusted Google Maps URL to its pinned coordinates.
+
+    Short links are expanded using a redirect-only HEAD request; arbitrary
+    hosts are rejected so this helper cannot be used to fetch internal URLs.
+    """
+    value = str(value or "").strip()
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _GOOGLE_MAP_HOSTS:
+        raise ValueError("use an HTTPS Google Maps place or short URL")
+
+    candidate = value
+    decoded = unquote(unquote(candidate))
+    match = _GOOGLE_DATA_COORDS.search(decoded) or _COORD_PAIR.search(decoded)
+    if not match and host in _GOOGLE_SHORT_HOSTS:
+        try:
+            response = requests.head(value, allow_redirects=True, timeout=10)
+            candidate = str(response.url or value)
+        except requests.RequestException as exc:
+            raise ValueError("could not resolve the Google Maps short URL") from exc
+        final = urlparse(candidate)
+        if final.scheme != "https" or (final.hostname or "").lower() not in _GOOGLE_MAP_HOSTS:
+            raise ValueError("Google Maps short URL redirected outside Google Maps")
+        decoded = unquote(unquote(candidate))
+        match = _GOOGLE_DATA_COORDS.search(decoded) or _COORD_PAIR.search(decoded)
+    if not match:
+        raise ValueError("the Google Maps URL does not contain a pinned latitude/longitude")
+    try:
+        latitude, longitude = float(match.group(1)), float(match.group(2))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Google Maps URL contains invalid coordinates") from exc
+    if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+        raise ValueError("Google Maps URL contains coordinates outside valid bounds")
+    return {"url": value, "resolved_url": candidate,
+            "latitude": latitude, "longitude": longitude}
 
 
 def parse_amount(value: str) -> Decimal | None:
@@ -380,8 +431,8 @@ def format_monthly_rent(rental_price: dict | None) -> str | None:
     rendered = f"{amount:,.2f}".rstrip("0").rstrip(".")
     if amount_max is not None:
         rendered_max = f"{amount_max:,.2f}".rstrip("0").rstrip(".")
-        return f"{currency} {rendered}–{rendered_max} / month"
-    return f"{currency} {rendered} / month"
+        return f"{rendered}–{rendered_max} {currency}"
+    return f"{rendered} {currency}"
 
 
 def extract_listing_city(dev: dict, documents: list[dict]) -> str | None:
@@ -414,3 +465,91 @@ def extract_listing_city(dev: dict, documents: list[dict]) -> str | None:
             if re.search(rf"(?i)\b{re.escape(city)}\b", location):
                 return city
     return None
+
+
+def extract_rental_property_type(dev: dict, documents: list[dict]) -> str | None:
+    """Infer a Wix housing type only from explicit words in the folder/source."""
+    if dev.get("property_type"):
+        return str(dev["property_type"])
+    chunks = [str(dev.get("name") or "")]
+    for doc in documents or []:
+        if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
+            continue
+        if doc.get("drive_name"):
+            chunks.append(str(doc["drive_name"]))
+        text_path = doc.get("text_path")
+        if text_path:
+            try:
+                chunks.append(extract_info.public_document_text(
+                    Path(text_path).read_text(encoding="utf-8", errors="ignore"),
+                ))
+            except OSError:
+                pass
+    source = " ".join(chunks)
+    for pattern, value in (
+        (r"\b(?:condominiums?|condominios?|condos?)\b", "Condo"),
+        (r"\b(?:apartments?|departamentos?)\b", "Apartment"),
+        (r"\b(?:villas?)\b", "Villa"),
+        (r"\b(?:houses?|casas?)\b", "House"),
+        (r"\b(?:townhouses?|town\s+homes?)\b", "Townhouse"),
+    ):
+        if re.search(pattern, source, re.I):
+            return value
+    return None
+
+
+def extract_rental_property_name(dev: dict, documents: list[dict]) -> str:
+    """Get a display name without a duplicated city suffix, title-cased."""
+    city = str(dev.get("location") or "").strip()
+    original = str(dev.get("name") or dev.get("slug") or "Rental property").strip()
+    fallback = original
+    if city:
+        fallback = re.sub(rf"(?i)\s*[-–—,]?\s*{re.escape(city)}\s*$", "", fallback).strip(" -–—,")
+
+    # Prefer the property's own name from an explicit public brochure heading.
+    source_name = None
+    for doc in documents or []:
+        if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
+            continue
+        text_path = doc.get("text_path")
+        if not text_path:
+            continue
+        try:
+            text = extract_info.public_document_text(
+                Path(text_path).read_text(encoding="utf-8", errors="ignore"),
+            )
+        except OSError:
+            continue
+        for line in text.splitlines()[:30]:
+            match = re.search(
+                r"(?i)\b(?:rentals?|studios?|apartments?)\s+(?:at|in|en)\s+"
+                r"(.+?)(?:\s*[–—]\s*|\s+-\s+|,\s*(?:Playa|Tulum|Canc[uú]n)\b|$)",
+                line.strip(),
+            )
+            if match:
+                name = " ".join(match.group(1).split()).strip(" .,:;-–—")
+                if name and len(name) <= 80:
+                    source_name = name
+                    break
+        if source_name:
+            break
+    # The output is a customer-facing display label, not a canonical identifier.
+    return (source_name or fallback).title()
+
+
+def extract_rental_source_facts(dev_slug: str, rental_price: dict | None) -> dict:
+    """Return typed dimensions/layout from the same public source as the rent."""
+    file_id = (rental_price or {}).get("source_id")
+    if not file_id:
+        return {}
+    try:
+        extraction = extract_info.get_extraction(dev_slug, str(file_id))
+    except Exception:
+        return {}
+    data = (extraction or {}).get("data") or {}
+    fields = (
+        "unit_types", "bedrooms_min", "bedrooms_max", "bathrooms",
+        "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+        "garage_spaces", "description", "amenities",
+    )
+    return {field: data[field] for field in fields if data.get(field) not in (None, "", [])}

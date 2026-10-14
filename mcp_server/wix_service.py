@@ -71,6 +71,12 @@ def _rental_payload(dev: dict, payload: dict) -> dict:
             else "no source-backed monthly rent with explicit currency was found"
         )
         raise WixSyncError(f"Wix rental sync blocked: {reason}")
+    source_facts = rental_listing.extract_rental_source_facts(dev["slug"], rent)
+    for key, value in source_facts.items():
+        if structured.get(key) in (None, "", []):
+            structured[key] = value
+    if not structured.get("description") and source_facts.get("description"):
+        structured["description"] = source_facts["description"]
     structured.update({
         "listing_type": "Rental", "rental_price": rent,
         "monthly_rent_display": rental_listing.format_monthly_rent(rent),
@@ -80,6 +86,9 @@ def _rental_payload(dev: dict, payload: dict) -> dict:
     result["structured"] = structured
     development = dict(result.get("development") or {})
     development.update({"status": "Rental", "price_range": None})
+    property_type = rental_listing.extract_rental_property_type(dev, documents)
+    if property_type:
+        development["property_type"] = property_type
     city = dev.get("location") or rental_listing.extract_listing_city(dev, documents)
     if city:
         development["location"] = city
@@ -162,23 +171,24 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     development = payload.get("development") or {}
     rental = wix_content.is_rental_listing(dev, structured)
     generated_content = generated_content or {}
-    name = str(dev.get("name") or dev.get("slug") or "").strip()
+    canonical_name = str(dev.get("name") or dev.get("slug") or "").strip()
     location = str(dev.get("location") or development.get("location") or "").strip()
     slug = str(dev.get("slug") or "").strip()
-    if not name or not slug:
+    if not canonical_name or not slug:
         raise ValueError("development name and slug are required for Wix sync")
+    name = (rental_listing.extract_rental_property_name(
+        dev, db.get_documents(slug),
+    ) if rental else canonical_name)
 
     # Preserve the URL shape produced by the legacy Wix writer so a sync does
     # not invent a new canonical path from the SQLite slug.
-    legacy_slug = f"{name} - {location}" if location else name
+    legacy_slug = f"{canonical_name} - {location}" if location else canonical_name
     legacy_slug = legacy_slug.lower().replace(" - ", "---").replace(" ", "-")
     legacy_slug = re.sub(r"[^a-z0-9-]", "", legacy_slug)
     if rental:
         legacy_slug = f"{legacy_slug}-rental"
     base_path = f"/real-estate-listings/{quote(legacy_slug, safe='-')}"
-    long_title = f"{name} - {location}" if location else name
-    if rental:
-        long_title += " (Rental)"
+    long_title = f"{name} for Rent" if rental else (f"{name} - {location}" if location else name)
     source_facts = wix_content.legacy_source_payload(dev, payload)
     fields = {
         WIX_FIELD_BY_KEY["name"]: name,
@@ -188,7 +198,7 @@ def build_fields(dev: dict, payload: dict | None = None, *,
         ),
         WIX_FIELD_BY_KEY["title_html"]: (
             '<p class="font_8"><strong>'
-            + html.escape(f"{name} - {location}" if location else name)
+            + html.escape(name)
             + "</strong></p>"
         ),
         WIX_FIELD_BY_KEY["relative_url"]: base_path,
@@ -241,6 +251,8 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     fields[WIX_FIELD_BY_KEY["listing_type"]] = str(raw_type).strip()
 
     housing_type = dev.get("property_type") or development.get("property_type")
+    if not housing_type and rental:
+        housing_type = rental_listing.extract_rental_property_type(dev, db.get_documents(slug))
     if housing_type:
         fields[WIX_FIELD_BY_KEY["housing_type"]] = [str(housing_type).strip()]
 
@@ -263,7 +275,12 @@ def build_fields(dev: dict, payload: dict | None = None, *,
             bedrooms.extend(int(match) for match in re.findall(
                 r"(?i)\bconvertible\s+(?:to|into)\s+(\d+)\b", unit_type,
             ))
-    if bedrooms:
+    has_studio_layout = rental and any(
+        re.search(r"(?i)\bstudios?\b", value) for value in unit_types
+    )
+    if has_studio_layout:
+        fields[WIX_FIELD_BY_KEY["bedrooms"]] = "Studio"
+    elif bedrooms:
         low, high = min(bedrooms), max(bedrooms)
         fields[WIX_FIELD_BY_KEY["bedrooms"]] = str(low) if low == high else f"{low}-{high}"
     else:
@@ -536,17 +553,45 @@ def _query_candidates(name: str, headers: dict, *, include_drafts: bool = True) 
             deduped[item_id] = item
     return list(deduped.values()) if deduped else exact
 
+
+def _query_dev_candidates(dev: dict, headers: dict) -> list[dict]:
+    """Find a rental by its original canonical title or the current display title."""
+    names = [str(dev.get("name") or "").strip()]
+    if wix_content.is_rental_listing(dev, {}):
+        names.append(rental_listing.extract_rental_property_name(
+            dev, db.get_documents(str(dev.get("slug") or "")),
+        ))
+    candidates, seen = [], set()
+    for name in dict.fromkeys(value for value in names if value):
+        for item in _query_candidates(name, headers):
+            item_id = _item_id(item)
+            identity = item_id or id(item)
+            if identity not in seen:
+                seen.add(identity)
+                candidates.append(item)
+    return candidates
+
+
 def _select_candidate(items: list[dict], dev: dict) -> dict | None:
     if not items:
         return None
     rental = wix_content.is_rental_listing(dev, {})
-    expected = f"{dev['name']} - {dev.get('location')}" if dev.get("location") else dev["name"]
     if rental:
-        expected += " (Rental)"
+        display_name = rental_listing.extract_rental_property_name(
+            dev, db.get_documents(str(dev.get("slug") or "")),
+        )
+        expected = f"{display_name} for Rent"
+    else:
+        expected = f"{dev['name']} - {dev.get('location')}" if dev.get("location") else dev["name"]
     matches = [item for item in items if str(_item_data(item).get("title12") or "").casefold() == expected.casefold()]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
+        location_matches = [item for item in matches
+                            if str(_item_data(item).get("location") or "").strip().casefold()
+                            == str(dev.get("location") or "").strip().casefold()]
+        if len(location_matches) == 1:
+            return location_matches[0]
         raise WixSyncError("multiple Wix items match this development; link the intended item for review")
     if len(items) == 1:
         item = items[0]
@@ -644,7 +689,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
             )
 
     if item is None:
-        candidates = _query_candidates(str(dev.get("name") or ""), headers)
+        candidates = _query_dev_candidates(dev, headers)
         if rental:
             # A rental with the same property name as a sale listing gets its
             # own Wix item and Rental-specific slug; never repurpose the sale.
@@ -685,7 +730,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
             raise WixSyncError("Wix accepted the create request but returned no item ID")
         action = "created"
 
-    verified_items = _query_candidates(str(dev.get("name") or ""), headers)
+    verified_items = _query_dev_candidates(dev, headers)
     remote_item = next((candidate for candidate in verified_items
                         if _item_id(candidate) == item_id), None)
     if remote_item is None:
