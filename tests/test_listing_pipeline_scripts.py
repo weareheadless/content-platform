@@ -25,6 +25,38 @@ backfill_price_sqm = _load_script("backfill_price_sqm")
 
 
 class ListingPipelineScriptTest(unittest.TestCase):
+    @staticmethod
+    def _valid_brief_response(listing_type="RESALE"):
+        risk_heading = (
+            "Asset Condition &amp; Legal" if listing_type == "RESALE"
+            else "Developer Profile &amp; Status"
+        )
+        return json.dumps({
+            "analysis_html": (
+                '<div class="report-container"><h3>Analyst Verdict</h3>'
+                '<p>Asset thesis.</p><p>Conditional rationale.</p>'
+                '<strong>Bull Case:</strong><p>Conditional upside.</p>'
+                '<strong>Bear Case:</strong><p>Conditional risk.</p>'
+                '<h3>Valuation &amp; Yield Logic</h3>'
+                '<li><strong>Entry Basis:</strong> Comparables required.</li>'
+                '<li><strong>Rental Demand:</strong> Positioning only.</li>'
+                '<li><strong>Asset Differentiation:</strong> Documented features.</li>'
+                '<h4>Location Maturity</h4>'
+                f'<h4>{risk_heading}</h4><p>Status: verify.</p></div>'
+            ),
+            "executive_summary_html": (
+                "<div><strong>Asset Profile</strong><strong>Financial Logic</strong>"
+                "<strong>Location Alpha</strong><strong>Risk Assessment</strong></div>"
+            ),
+            "metadata": {
+                "rating_tier": "Conditional / Further Underwriting",
+                "alpha_score": None,
+                "delivery_date_display": "Availability to verify",
+                "developer_name_final": "N/A",
+            },
+            "research_sources": [],
+        })
+
     def test_publication_snapshot_helpers_prefer_pinned_values(self):
         payload = {
             "structured": {"description": "Pinned"},
@@ -631,23 +663,33 @@ class ListingPipelineScriptTest(unittest.TestCase):
                         '"social_and_entertainment_html":"<p>Social</p>"}')
             return "<p>Section</p>"
 
-        with mock.patch.object(create_listing_from_mcp, "_llm", side_effect=fake_llm):
+        with mock.patch.object(create_listing_from_mcp, "_llm", side_effect=fake_llm), \
+             mock.patch.object(
+                 create_listing_from_mcp, "city_market_overview_context",
+                 return_value=(
+                     "The Playa del Carmen city brief describes Gonzalo Guerrero as a "
+                     "consolidated area near the beach and Quinta Avenida. Citywide "
+                     "signals are mixed, with softer sales and prices alongside tourism growth. "
+                     "For this resale, the flexible layout and parking may suit owner-occupiers "
+                     "or buyers considering rental use."
+                 ),
+             ):
             sections = create_listing_from_mcp.generate_html_sections(
                 {"name": "Magia 102G", "property_type": "Condo",
                  "location": "Playa del Carmen", "status": "Resale"},
                 {"listing_type": "Resale", "size_m2_min": 118,
                  "size_m2_max": 118, "bedrooms_min": 2, "bedrooms_max": 3,
-                 "description": "118 m² apartment; 2 bedrooms convertible to 3.",
-                 "listing_type_evidence": [{
-                     "source_quote": "Departamento en Venta",
-                     "supporting_quote": "Unidad lista para uso",
-                 }]},
+                 "description": (
+                     "A 118 m² apartment with 2 bedrooms convertible to 3, 2 bathrooms, "
+                     "a 9.8 m² balcony, 10 m² storage, 2 parking spaces, two pools, and a gym."
+                 )},
             )
 
         introduction = sections["introduction_html"]
-        self.assertIn("classified as a resale", introduction)
-        self.assertIn("Departamento en Venta", introduction)
-        self.assertIn("Unidad lista para uso", introduction)
+        self.assertIn("2 bedrooms convertible to 3", introduction)
+        self.assertIn("Gonzalo Guerrero", introduction)
+        self.assertIn("Citywide signals are mixed", introduction)
+        self.assertIn("For this resale", introduction)
         self.assertNotIn("consistent occupancy", introduction)
         self.assertNotIn("tenant retention", introduction)
         self.assertNotIn("long-term value appreciation", introduction)
@@ -766,7 +808,6 @@ class ListingPipelineScriptTest(unittest.TestCase):
                 psqm_rows=[], surface_m2=360, bedrooms=5, listing_type="Resale",
                 investment_metrics=[{"metric": "gross_yield", "value": "5.2%",
                                      "source_quote": "Source-reported gross yield 5.2%."}],
-                allow_market_estimate=True,
                 total_units=33,
                  total_units_source="features 33 units",
                  completed_projects=["Chukum-Nah"],
@@ -805,9 +846,8 @@ class ListingPipelineScriptTest(unittest.TestCase):
                 "5-Bedroom Villa", [], "Source description", None, "Immediate",
                 psqm_rows=[], listing_type="Resale",
             )
-        generate.assert_not_called()
-        self.assertTrue(result["source_only"])
-        self.assertIn("no explicit rental history", result["investment_thesis_html"])
+        generate.assert_called_once()
+        self.assertEqual(generate.call_args.args[0]["unit_prices"], [])
         self.assertNotIn("6-8%", result["investment_thesis_html"])
 
     def test_source_roi_metrics_are_reported_without_generating_additional_returns(self):
@@ -822,6 +862,7 @@ class ListingPipelineScriptTest(unittest.TestCase):
                 "5-Bedroom Villa", [], "Source description", None, "Immediate",
                 psqm_rows=[], surface_m2=350, lot_area_m2=500,
                 bedrooms=5, listing_type="Resale", investment_metrics=metrics,
+                allow_market_estimate=False,
             )
         generate.assert_not_called()
         self.assertTrue(result["source_only"])
@@ -944,8 +985,21 @@ class ListingPipelineScriptTest(unittest.TestCase):
             }],
         })
         writer_response_text = json.dumps({
-            "analysis_html": '<div class="report-container"><p>Thesis</p></div>',
-            "executive_summary_html": "<p>Summary</p>",
+            "analysis_html": (
+                '<div class="report-container"><h3>Analyst Verdict</h3><p>Thesis</p>'
+                '<strong>Bull Case:</strong><p>Bull case.</p>'
+                '<strong>Bear Case:</strong><p>Bear case.</p>'
+                '<h3>Valuation &amp; Yield Logic</h3>'
+                '<li><strong>Entry Basis:</strong> Evidence needed.</li>'
+                '<li><strong>Rental Demand:</strong> Evidence needed.</li>'
+                '<li><strong>Asset Differentiation:</strong> Asset facts.</li>'
+                '<h4>Location Maturity</h4><h4>Developer Profile &amp; Status</h4>'
+                '<p>Status: June 2027</p></div>'
+            ),
+            "executive_summary_html": (
+                "<div><strong>Asset Profile</strong><strong>Financial Logic</strong>"
+                "<strong>Location Alpha</strong><strong>Risk Assessment</strong></div>"
+            ),
             "metadata": {
                 "rating_tier": "High-Yield Opportunity",
                 "alpha_score": 81,
@@ -1052,6 +1106,102 @@ class ListingPipelineScriptTest(unittest.TestCase):
         )
         self.assertEqual(brief.detect_listing_type({}), "UNKNOWN")
 
+    def test_market_language_rejects_unsupported_price_and_income_verdicts(self):
+        brief = complete_listing_from_mcp.rc._gib
+        markup = (
+            "<div><p>The 118 m² layout has parking and storage. The asking price is "
+            "within a plausible range for the area, but matched sales were not provided.</p>"
+            "<p>The features could justify a premium. The unit could serve as a stable "
+            "income-generating asset if rental demand is strong.</p>"
+            "<p>Those amenities are attractive, but they are not useful to this listing, "
+            "driving future appreciation.</p>"
+            "<p>The amenities enhance the living experience but are not useful in the market.</p>"
+            "<p>The layout is potentially supporting a premium rental rate.</p>"
+            "<p>The buyer may justify a rental premium for this unit if it is well managed.</p></div>"
+            "<p>The building's amenities enhance the living experience, but these are standard "
+            "features in the market and do not imply a premium without comparable evidence.</p>"
+            "<p>The location near the beach supports strong buyer interest.</p>"
+            "<p>These features are documented and should be evaluated for buyer fit, not assumed "
+            "to be rare or unique.</p>"
+            "<p>The investment case could serve as a solid core holding.</p>"
+            "<p>The unit may attract stable rental demand.</p>"
+            "<p>Magia presents a compelling resale opportunity. The entry price is a market data point.</p>"
+            "<p>The unit's features are potentially differentiating it from smaller units in the area. "
+            "However, this is a buyer-fit mechanism, not a claim of differentiation or uniqueness.</p>"
+            "<p>These features could support rental positioning, though a rate premium is unverified "
+            "if the market holds.</p>"
+            "<p>The asset's potential is real if due diligence is satisfactory.</p>"
+            "<p>The investment logic relies on the unit's size and features, with potential for "
+            "stable occupancy if the condominium is well-managed.</p>"
+            "<p>The softening market could impact exit liquidity, but the unit's location and "
+            "features may mitigate this.</p>"
+            "<p>These features serve a specific buyer segment, not a broad market.</p>"
+            "<p>The unit may appeal to buyer segment if the condominium is maintained.</p>"
+            "<p>The spacious layout, private balcony, storage, and two parking spaces are "
+            "differentiators for families or long-term renters.</p>"
+            "<p>The location supports strong rental and resale demand.</p>"
+            "<p>These features are practical but not useful; they serve a buyer segment that values space.</p>"
+        )
+
+        cleaned = brief._finalize_asset_language(
+            markup, "$2,703 USD/m². Relative value requires matched comparable evidence.",
+        )
+
+        self.assertIn("118 m² layout has parking and storage", cleaned)
+        self.assertIn("Matched resale comparables are needed", cleaned)
+        self.assertNotIn("within a plausible range", cleaned)
+        self.assertNotIn("justify a premium", cleaned)
+        self.assertNotIn("stable income-generating asset", cleaned)
+        self.assertNotIn("not useful to this listing", cleaned)
+        self.assertNotIn("not useful in the market", cleaned)
+        self.assertIn("their effect on rent or resale pricing is unverified", cleaned)
+        self.assertNotIn("driving future appreciation", cleaned)
+        self.assertNotIn("premium rental rate", cleaned)
+        self.assertNotIn("justify a rental premium", cleaned)
+        self.assertNotIn("standard features in the market", cleaned)
+        self.assertIn("their relative effect requires comparison with similar listings", cleaned)
+        self.assertNotIn("supports strong buyer interest", cleaned)
+        self.assertIn("may broaden potential buyer fit", cleaned)
+        self.assertIn("Documented features may broaden buyer fit", cleaned)
+        self.assertNotIn("assessed on buyer utility or useful", cleaned)
+        self.assertNotIn("solid core holding", cleaned)
+        self.assertIn("unit-level occupancy and ADR remain unverified", cleaned)
+        self.assertNotIn("compelling resale opportunity", cleaned)
+        self.assertIn("asking-price basis", cleaned)
+        self.assertIn("relative advantage requires matched listings", cleaned)
+        self.assertIn("premium remains unverified without unit-level comparables", cleaned)
+        self.assertIn("the case remains conditional", cleaned)
+        self.assertNotIn("potential for stable occupancy", cleaned)
+        self.assertIn("occupancy and net returns require unit-level rental evidence", cleaned)
+        self.assertIn("effect of this unit's location and features is unverified", cleaned)
+        self.assertIn("may suit buyers seeking additional space", cleaned)
+        self.assertIn("may appeal to a defined buyer segment", cleaned)
+        self.assertNotIn("are differentiators for families", cleaned)
+        self.assertIn("may appeal to families", cleaned)
+        self.assertNotIn("supports strong rental and resale demand", cleaned)
+        self.assertIn("unit-level rental performance and resale comparables are unverified", cleaned)
+        self.assertNotIn("practical but not useful", cleaned)
+        self.assertIn("comparable listings are needed to assess relative appeal", cleaned)
+        self.assertIn("Rental use remains a scenario to evaluate", cleaned)
+
+    def test_asset_language_drops_unmatched_price_verdict_without_erasing_features(self):
+        brief = complete_listing_from_mcp.rc._gib
+        markup = (
+            "<div><p>The 118 m² layout includes parking and storage. "
+            "The asking price is within a plausible range for the area, but no matched comparables were supplied.</p>"
+            "<p>It could attract a premium from owner-occupiers.</p></div>"
+        )
+
+        cleaned = brief._finalize_asset_language(
+            markup, "$2,703 USD/m². Relative value requires matched comparable evidence.",
+        )
+
+        self.assertIn("118 m² layout includes parking and storage", cleaned)
+        self.assertIn("Matched resale comparables are needed", cleaned)
+        self.assertIn("may appeal to owner-occupiers", cleaned)
+        self.assertNotIn("within a plausible range", cleaned)
+        self.assertNotIn("attract a premium", cleaned)
+
     def test_brief_skips_writer_when_search_returns_no_grounded_source(self):
         brief = complete_listing_from_mcp.rc._gib
         empty_research = json.dumps({"sources": []})
@@ -1066,7 +1216,8 @@ class ListingPipelineScriptTest(unittest.TestCase):
                  return_value=SimpleNamespace(models=_Models()),
              ), mock.patch.object(brief, "_grounding_urls", return_value=set()), \
              mock.patch.object(brief, "analyze_developer_from_url", return_value=None), \
-             mock.patch.object(brief, "call_deepseek_text") as writer:
+              mock.patch.object(brief, "load_city_research", return_value={}), \
+              mock.patch.object(brief, "call_deepseek_text") as writer:
             result = brief.generate_investment_brief({
                 "development_name": "Unverified listing",
                 "city": "Playa del Carmen",
@@ -1075,6 +1226,136 @@ class ListingPipelineScriptTest(unittest.TestCase):
 
         self.assertIsNone(result)
         writer.assert_not_called()
+
+    def test_incomplete_writer_json_gets_one_full_template_completion_pass(self):
+        brief = complete_listing_from_mcp.rc._gib
+        search_payload = json.dumps({"sources": []})
+
+        class _Models:
+            def generate_content(self, **kwargs):
+                return SimpleNamespace(text=search_payload)
+
+        partial = json.dumps({
+            "analysis_html": '<div class="report-container"><p>Short draft</p></div>',
+            "executive_summary_html": "<p>Short summary</p>",
+            "metadata": {"rating_tier": "Conditional", "alpha_score": None},
+        })
+        complete = self._valid_brief_response("RESALE")
+        with mock.patch.object(brief, "GEMINI_API_KEY", "test-key"), \
+             mock.patch.object(
+                 brief, "get_gemini_client",
+                 return_value=SimpleNamespace(models=_Models()),
+             ), mock.patch.object(brief, "_grounding_urls", return_value=set()), \
+             mock.patch.object(
+                 brief, "load_city_research",
+                 return_value={"city_name": "Playa del Carmen", "generated_at": "2026-10-05"},
+             ), mock.patch.object(brief, "analyze_developer_from_url", return_value=None), \
+             mock.patch.object(brief, "call_deepseek_text", side_effect=[partial, complete]) as writer:
+            result = brief.generate_investment_brief({
+                "development_name": "Magia 102G", "city": "Playa del Carmen",
+                "listing_type": "Resale", "project_description": "118 m2 condo",
+            })
+
+        self.assertEqual(writer.call_count, 2)
+        self.assertIn("Bull Case", result["html"])
+        self.assertIn("Bear Case", result["html"])
+        self.assertIn("Asset Condition", result["html"])
+
+    def test_final_brief_writer_retries_truncated_json_with_more_tokens(self):
+        brief = complete_listing_from_mcp.rc._gib
+        extractor = complete_listing_from_mcp.mcp_extractor
+        attempts = []
+
+        def fake_completion(**kwargs):
+            attempts.append(kwargs["max_tokens"])
+            if len(attempts) == 1:
+                return '{"analysis_html":', "length"
+            return '{"analysis_html":"ok"}', "stop"
+
+        with mock.patch.object(complete_listing_from_mcp.config,
+                               "TEXT_API_KEY", "test-key"), \
+             mock.patch.object(extractor, "chat_completion",
+                               side_effect=fake_completion):
+            result = brief.call_deepseek_text(
+                "prompt", max_tokens=64, json_mode=True,
+            )
+
+        self.assertEqual(attempts, [64, 128])
+        self.assertEqual(json.loads(result), {"analysis_html": "ok"})
+
+    def test_local_city_research_enables_resale_analysis_without_search(self):
+        brief = complete_listing_from_mcp.rc._gib
+        context = {
+            "city_name": "Playa del Carmen",
+            "generated_at": "2026-10-05T11:51:39Z",
+            "neighborhood_analysis": {
+                "Gonzalo Guerrero": "A consolidated area near the beach and Quinta Avenida."
+            },
+            "deep_market_context": "Tourism and population growth coexist with softer sales and prices.",
+        }
+        self.assertIn("Gonzalo Guerrero", context["neighborhood_analysis"])
+        evidence = {"data": {}, "sources": [], "official_sources": [], "grounding_urls": set()}
+        output = self._valid_brief_response("RESALE")
+        with mock.patch.object(brief, "_search_investment_evidence", return_value=evidence), \
+             mock.patch.object(brief, "load_city_research", return_value=context), \
+             mock.patch.object(brief, "call_deepseek_text", return_value=output) as writer:
+            result = brief.generate_investment_brief({"development_name": "Magia",
+                "city": "Playa del Carmen", "listing_type": "Resale",
+                "location_features": ["Gonzalo Guerrero"]})
+        self.assertIsNotNone(result)
+        prompt = writer.call_args.args[0]
+        self.assertIn(context["neighborhood_analysis"]["Gonzalo Guerrero"], prompt)
+        self.assertIn("Bull Case:", prompt)
+        self.assertIn("Bear Case:", prompt)
+        self.assertNotIn("Ready for Title Transfer", prompt)
+        self.assertNotIn("13.25%", prompt)
+
+    def test_numeric_returns_are_filtered_without_destroying_qualitative_thesis(self):
+        brief = complete_listing_from_mcp.rc._gib
+        markup = "<p>Flexible layout broadens buyer fit.</p><li>Expected yield 8%.</li>"
+        cleaned = brief._sanitize_unbacked_returns(markup, [])
+        self.assertIn("Flexible layout", cleaned)
+        self.assertNotIn("8%", cleaned)
+        self.assertIn("5.2%", brief._sanitize_unbacked_returns(
+            "<li>Source-reported yield 5.2%.</li>",
+            [{"value": "5.2%", "source_quote": "Owner yield 5.2%"}]))
+
+    def test_entry_basis_and_inventory_wording_preserve_panel_styles(self):
+        brief = complete_listing_from_mcp.rc._gib
+        markup = ('<div style="background: #f0fdf4"><strong>Bull Case:</strong>'
+                  ' Two parking spaces are rare in this zone.</div>'
+                  '<ul><li style="color: #1e40af"><strong>Entry Basis:</strong>'
+                  '[Use price; do not assign Value/Fair/Premium.]</li></ul>')
+        cleaned = brief._finalize_asset_language(markup, '$2,703 USD/m².')
+        self.assertNotIn('rare', cleaned)
+        self.assertNotIn('do not assign', cleaned)
+        self.assertNotIn('[Use', cleaned)
+        self.assertIn('$2,703 USD/m².', cleaned)
+        self.assertIn('background: #f0fdf4', cleaned)
+        self.assertIn('color: #1e40af', cleaned)
+        self.assertIn('Two parking spaces', cleaned)
+
+    def test_presale_keeps_original_memo_and_summary_styling(self):
+        brief = complete_listing_from_mcp.rc._gib
+        evidence = dict(data={}, sources=[], official_sources=[], grounding_urls=set())
+        with mock.patch.object(brief, '_search_investment_evidence', return_value=evidence), \
+             mock.patch.object(brief, 'load_city_research', return_value={'city_name': 'Tulum'}), \
+             mock.patch.object(
+                 brief, 'call_deepseek_text',
+                 return_value=self._valid_brief_response("PRESALE"),
+             ) as writer:
+            brief.generate_investment_brief({'development_name': 'Presale',
+                'city': 'Tulum', 'listing_type': 'Presale', 'delivery_date': 'June 2027'})
+        prompt = writer.call_args.args[0]
+        for original_style in ('border-bottom: 2px solid #cbd5e1',
+                'background: #f8fafc; padding: 20px; border-radius: 8px',
+                'grid-template-columns: 1fr 1fr; gap: 20px',
+                'background: #eff6ff', 'border: 1px solid #fcd34d',
+                'border-left: 4px solid #ff6314; padding-left: 18px'):
+            self.assertIn(original_style, prompt)
+        self.assertIn('Developer Profile & Status', prompt)
+        self.assertIn("supplied delivery date 'June 2027'", prompt)
+        self.assertNotIn('Ready for Title Transfer', prompt)
 
     def test_unverified_adverse_claims_are_removed_but_good_analysis_remains(self):
         brief = complete_listing_from_mcp.rc._gib

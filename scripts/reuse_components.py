@@ -412,17 +412,14 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
                           investment_metrics: list[dict] | None = None,
                           listing_type_source_quote: str | None = None,
                           listing_type_supporting_quote: str | None = None,
-                          allow_market_estimate: bool = False) -> dict:
+                           allow_market_estimate: bool = True) -> dict:
     """Run the investment-brief generator with MCP provider routing.
 
     This calls `intelligence/generate_investment_brief.generate_investment_brief`
     with MCP-derived data. Gemini is limited to the compact Search pass; text
     extraction and final writing use the configured Entrim DeepSeek route.
     """
-    # Do not manufacture investment ratings, rental demand or ROI from generic
-    # priors. The structured extraction now carries explicitly quoted
-    # investment_metrics; when those are absent, publish a fact-only brief and
-    # state the gap instead of calling a prose model that guesses financials.
+    # Restore qualitative underwriting by default; numeric returns require evidence.
     if not allow_market_estimate:
         return source_only_investment_analysis(
             dev_name, city, property_type, price_usd_range_display,
@@ -475,6 +472,10 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
         "developer_experience_years": developer_experience_years,
         "operating_costs": operating_costs or [],
         "investment_metrics": investment_metrics or [],
+        "asset_facts": {"surface_m2": surface_m2, "lot_area_m2": lot_area_m2,
+                        "bedrooms": bedrooms, "bathrooms": bathrooms,
+                        "garage_spaces": garage_spaces, "unit_types": unit_types,
+                        "amenities": amenities, "description": description},
          "project_description": description or "",
          "location_features": location_features or ([zone] if zone else [city]),
         "developer_name": developer_name,

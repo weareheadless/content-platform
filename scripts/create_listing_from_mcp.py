@@ -519,43 +519,90 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
 
 def source_grounded_listing_introduction(dev: dict, structured: dict, *,
                                          listing_type: str) -> str:
-    """Write type-aware sale-listing copy without model-generated returns."""
+    """Pair the source description with concise, city-brief market context."""
     h = html.escape
-    summary = canonical_listing_summary(dev, structured or {})
-    evidence = (structured or {}).get("listing_type_evidence") or []
-    first = evidence[0] if evidence and isinstance(evidence[0], dict) else {}
-    quotes = [
-        str(quote).strip() for quote in (
-            first.get("source_quote"), first.get("supporting_quote"),
-        ) if str(quote or "").strip()
-    ]
-    evidence_html = (
-        " Source wording: "
-        + "; ".join(f'“{h(quote)}”' for quote in quotes)
-        + "."
-        if quotes else ""
-    )
+    description = str((structured or {}).get("description") or "").strip()
+    if not description:
+        description = canonical_listing_summary(dev, structured or {})
+    context = city_market_overview_context(dev, listing_type=listing_type)
+    if not context:
+        # Keep the asset overview useful if its city research file is absent;
+        # the Investment Thesis section carries the detailed underwriting.
+        context = (
+            f"This is a {listing_type.casefold()} listing. Its room configuration and "
+            "documented parking/storage may suit an owner-occupier or a buyer evaluating rental use."
+        )
+    return f"<p>{h(description)}</p><p>{h(context)}</p>"
 
-    if listing_type == "Resale":
-        type_copy = (
-            "This is classified as a resale of an existing unit."
-            + evidence_html
-            + " No verified comparable-sale or rental-operating data is available in the supplied "
-            "record, so no market-value, occupancy, yield, or appreciation claim is made. "
-            "Confirm title, condominium records, unit condition, current operating costs, and "
-            "rental rules as part of buyer due diligence; these are checks, not reported defects."
-        )
-    else:
-        type_copy = (
-            "This is classified as a presale/development offering."
-            + evidence_html
-            + " Confirm the contract, construction stage, payment schedule, and delivery "
-            "commitments before underwriting. No rental, yield, or appreciation forecast is made."
-        )
-    return (
-        f"<p>{h(summary)}</p>"
-        f"<p>{type_copy}</p>"
+
+def city_market_overview_context(dev: dict, *,
+                                listing_type: str | None = None) -> str:
+    """Summarize the matching neighborhood and mixed city signals from its brief."""
+    city = str(dev.get("location") or "").strip()
+    zone = str(dev.get("zone") or "").strip()
+    if not city:
+        return ""
+    city_slug = re.sub(r"[^a-z0-9]+", "-", city.casefold()).strip("-")
+    research_path = Path(os.getenv("REAI_ROOT") or "/REAIupdate") / "data" / f"{city_slug}_city_research.json"
+    try:
+        research = json.loads(research_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    if str(research.get("city_name") or "").casefold() != city.casefold():
+        return ""
+
+    neighborhoods = research.get("neighborhood_analysis") or {}
+    neighborhood = next(
+        (str(text).strip() for name, text in neighborhoods.items()
+         if zone and str(name).casefold() == zone.casefold() and str(text).strip()),
+        "",
     )
+    if ("consolidated" in neighborhood.casefold()
+            and "near the beach" in neighborhood.casefold()
+            and "quinta avenida" in neighborhood.casefold()):
+        neighborhood = "a consolidated area near the beach and Quinta Avenida"
+    deep_context = str(research.get("deep_market_context") or "").casefold()
+    has_growth_context = any(term in deep_context for term in (
+        "tourism", "population growth", "economic growth",
+    ))
+    has_softening_context = any(term in deep_context for term in (
+        "softening", "sales declining", "sales decline", "prices beginning to soften",
+    ))
+    generated_at = str(research.get("generated_at") or "")[:10]
+    if generated_at:
+        try:
+            brief_date = datetime.fromisoformat(generated_at).strftime("%-d %B %Y")
+        except ValueError:
+            brief_date = generated_at
+    else:
+        brief_date = ""
+
+    parts = []
+    if neighborhood:
+        parts.append(
+            f"The {city} city brief describes {zone} as {neighborhood.rstrip('.')}"
+        )
+    citywide = []
+    if has_growth_context:
+        citywide.append("tourism and population growth")
+    if has_softening_context:
+        citywide.append("recent reports of softer sales and prices")
+    if citywide:
+        date_text = f" (brief dated {brief_date})" if brief_date else ""
+        parts.append(
+            f"Citywide signals{date_text} are mixed: " + " alongside ".join(citywide)
+        )
+    normalized_type = (
+        extract_info.normalize_listing_type(listing_type)
+        or extract_info.normalize_listing_type(dev.get("status"))
+    )
+    if normalized_type == "Resale":
+        parts.append(
+            "For this resale, the flexible layout, parking and storage may suit "
+            "owner-occupiers or buyers considering rental use; compare the asking "
+            "price with current nearby resales before judging value"
+        )
+    return ". ".join(part.rstrip(" .") for part in parts) + ("." if parts else "")
 
 
 def _writing_guide() -> str:
