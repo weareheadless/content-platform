@@ -69,6 +69,16 @@ class ScoreImageTest(unittest.TestCase):
         f = _file("inauguration_party.jpg", "image/jpeg", "other")
         self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
 
+    def test_whatsapp_property_image_names_are_reviewed_but_chat_exports_stay_skipped(self):
+        self.assertEqual(
+            classifier.classify_file("WhatsApp Image 2026-10-07.jpg", "", "image/jpeg"),
+            "other",
+        )
+        self.assertEqual(
+            classifier.classify_file("WhatsApp Chat Screenshot.png", "", "image/png"),
+            "skip",
+        )
+
     def test_logo_excluded(self):
         f = _file("logo_empresa.png", "image/png", "other")
         self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)

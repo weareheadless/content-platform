@@ -235,10 +235,21 @@ def classify_file(file_name: str, folder_path: str = "", mime_type: str = "") ->
     name_norm = _norm(file_name)
     path_norm = _norm(folder_path)
 
-    # Skip administrative/private files entirely.
-    for kw in SKIP_KEYWORDS:
-        if kw in name_norm or kw in path_norm:
-            return "skip"
+    # Skip administrative/private files entirely. A Drive export often names
+    # genuine property photos "WhatsApp Image ...jpg"; allow only that narrow
+    # image-file case through to vision review. Chat exports and every other
+    # WhatsApp-named file remain excluded.
+    matched_skip_keywords = [
+        kw for kw in SKIP_KEYWORDS if kw in name_norm or kw in path_norm
+    ]
+    is_whatsapp_photo = (
+        mime_type.startswith("image/")
+        and "whatsapp" in matched_skip_keywords
+        and set(matched_skip_keywords) == {"whatsapp"}
+        and re.search(r"\bwhatsapp\s+image\b", name_norm)
+    )
+    if matched_skip_keywords and not is_whatsapp_photo:
+        return "skip"
 
     # Videos: only classify as video_tour if the name clearly indicates a
     # presentation/tour video. Generic videos (drone clips, raw footage) are

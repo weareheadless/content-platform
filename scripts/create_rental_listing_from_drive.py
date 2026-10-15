@@ -327,6 +327,10 @@ def build_rental_payload(dev: dict, payload: dict, documents: list[dict]) -> tup
     if property_type:
         development["property_type"] = property_type
         dev["property_type"] = property_type
+    region = dev.get("zone") or development.get("zone") or structured.get("region")
+    if region:
+        development["zone"] = region
+        dev["zone"] = region
     city = dev.get("location") or rental_listing.extract_listing_city(dev, documents)
     if city:
         development["location"] = city
@@ -365,9 +369,15 @@ def create_rental_listing(drive_url: str, *, google_maps_url: str | None = None)
     payload = catalog.build_payload(dev, include_published=False)
     documents = db.get_documents(dev["slug"])
     original_property_type = dev.get("property_type")
+    original_zone = dev.get("zone")
     payload, rental_price = build_rental_payload(dev, payload, documents)
+    updates = {}
     if dev.get("property_type") and not original_property_type:
-        db.update_development_fields(dev["slug"], {"property_type": dev["property_type"]})
+        updates["property_type"] = dev["property_type"]
+    if dev.get("zone") and not original_zone:
+        updates["zone"] = dev["zone"]
+    if updates:
+        db.update_development_fields(dev["slug"], updates)
 
     generated = wix_content.get_or_generate(dev, payload)
     wix_result = wix_service.sync_development(

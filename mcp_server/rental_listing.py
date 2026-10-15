@@ -25,6 +25,11 @@ _RENT_COST_LABEL = re.compile(
     r"(?i)\b(?:hoa|maintenance|property\s+tax|predial|water|utilities|deposit|"
     r"security\s+deposit|cleaning\s+fee|fee|cuota|mantenimiento|impuesto|agua)\b"
 )
+_NON_RENT_AMOUNT_CONTEXT = re.compile(
+    r"(?i)\b(?:parking|estacionamiento|unassigned\s+spaces?|"
+    r"spaces?|lugares|bedrooms?|rec[aá]maras?|bathrooms?|baths?|"
+    r"lavadoras?|secadoras?|washers?|dryers?)\b"
+)
 _MONTH_MARKER = re.compile(
     r"(?i)\b(?:monthly|per\s+month|month(?:ly)?|mensual(?:es)?|por\s+mes|al\s+mes|mes)\b|"
     r"/(?:mo|month|mes)\b"
@@ -37,6 +42,11 @@ _OTHER_PERIOD = re.compile(
 _SALE_MARKER = re.compile(
     r"(?i)\b(?:for\s+sale|sale\s+price|purchase\s+price|asking\s+price|"
     r"precio\s+de\s+venta|en\s+venta|precio\s+de\s+compra)\b"
+)
+_RENTAL_TERM_NUMBER = re.compile(
+    r"(?i)\b(?:lease|rental|contract)\s+term\b|"
+    r"\b\d+[- ]month\s+(?:lease|rental|contract)\b|"
+    r"\b(?:plazo|contrato)\s+(?:de\s+)?\d+\s+mes(?:es)?\b"
 )
 _MONEY = re.compile(
     r"(?i)(?:(?P<prefix>US\s*DOLLARS?|USD|MXN|MX\$|CAD|EUR|GBP|M\.?N\.?|[$€£])\s*(?:[$€£]\s*)?)?"
@@ -173,7 +183,7 @@ def _currency_for_match(match: re.Match, context: str) -> str | None:
     for token, currency in (("USD", "USD"), ("US DOLLAR", "USD"),
                             ("MXN", "MXN"), ("PESO", "MXN"),
                             ("CAD", "CAD"), ("EUR", "EUR"), ("GBP", "GBP")):
-        if token in upper:
+        if re.search(rf"(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])", upper):
             return currency
     return None
 
@@ -219,6 +229,14 @@ def extract_monthly_rent(documents: list[dict]) -> dict:
         )
         for line, context in _lines_with_context(public_text):
             money_matches = list(_MONEY.finditer(line))
+            if (_NON_RENT_AMOUNT_CONTEXT.search(line)
+                    and not _RENT_PRICE_LABEL.search(line)):
+                continue
+            # A month count on a rental/lease-term line is a duration, not a
+            # rent amount (e.g. "6-month rental term"). It must not inherit
+            # MXN from the adjacent monthly-rate line.
+            if _RENTAL_TERM_NUMBER.search(line) and not _RENT_PRICE_LABEL.search(line):
+                continue
             direct_rent_context = bool(_RENT_MARKER.search(context))
             monthly_price_context = bool(
                 rental_document and _MONTH_MARKER.search(line)
@@ -413,6 +431,74 @@ def extract_rental_terms(documents: list[dict]) -> list[dict]:
                     "source_id": doc.get("drive_file_id"),
                 })
                 break
+    # Short social-style rental sheets often express terms as plain bullets
+    # rather than field labels ("6-month rental term", "pet friendly", or
+    # "tenant pays utilities"). Recover those explicit terms without treating
+    # their numbers as rent or inventing a term the source omits.
+    for doc in documents or []:
+        if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
+            continue
+        if catalog.effective_document_type(doc.get("dev_slug") or "", doc) not in _TEXT_DOC_TYPES:
+            continue
+        text_path = doc.get("text_path")
+        if not text_path:
+            continue
+        try:
+            public_text = extract_info.public_document_text(
+                Path(text_path).read_text(encoding="utf-8", errors="ignore"),
+            )
+        except OSError:
+            continue
+        source_key = doc.get("drive_file_id") or doc.get("drive_name")
+        for line in (" ".join(part.split()) for part in public_text.splitlines()):
+            if not line:
+                continue
+            normalized = re.sub(r"^[^A-Za-z0-9]+", "", line).strip()
+            label = value = None
+            duration = re.search(r"(?i)\b(\d+)\s*[- ]?(months?|mes(?:es)?)\b", normalized)
+            if duration and re.search(
+                r"(?i)\b(?:lease\s+term|rental\s+term|contrato|plazo)\b", normalized,
+            ):
+                count = int(duration.group(1))
+                label, value = "Lease term", f"{count} month" + ("s" if count != 1 else "")
+            elif re.match(r"(?i)^pet[- ]friendly\b", normalized):
+                label, value = "Pet policy", "Pet friendly"
+            elif re.search(
+                r"(?i)\b(?:tenant\s+(?:pays|covers?)\s+(?:utilities|services)|"
+                r"el\s+inquilino\s+cubre\s+(?:sus\s+)?servicios)\b", normalized,
+            ):
+                label, value = "Excluded costs/utilities", normalized
+                tenant_costs = re.search(
+                    r"(?i)(?:tenant\s+(?:pays|covers?)\s+(?:utilities|services)"
+                    r"[^).]*|el\s+inquilino\s+cubre\s+(?:sus\s+)?servicios[^).]*)",
+                    normalized,
+                )
+                if tenant_costs:
+                    value = tenant_costs.group(0).strip(" -–—,.")
+            else:
+                included = re.search(r"(?i)\b(?:includes?|incluye)\b\s*(.+)$", normalized)
+                if included and re.search(
+                    r"(?i)\b(?:water|agua|maintenance|mantenimiento|utilities|servicios)\b",
+                    included.group(1),
+                ):
+                    source_value = included.group(1)
+                    value_parts = []
+                    if re.search(r"(?i)\b(?:water|agua)\b", source_value):
+                        value_parts.append("water")
+                    if re.search(r"(?i)\b(?:maintenance|mantenimiento)\b", source_value):
+                        value_parts.append("building maintenance")
+                    if not value_parts and re.search(r"(?i)\b(?:utilities|servicios)\b", source_value):
+                        value_parts.append("utilities")
+                    label = "Included costs/utilities"
+                    value = " and ".join(value_parts) + " included"
+            if label and value and (source_key, label) not in seen:
+                seen.add((source_key, label))
+                results.append({
+                    "label": label, "value": value.strip(" .;-"),
+                    "source_quote": line[:500],
+                    "source_document": doc.get("drive_name") or "source document",
+                    "source_id": doc.get("drive_file_id"),
+                })
     return results
 
 
@@ -443,9 +529,16 @@ def extract_listing_city(dev: dict, documents: list[dict]) -> str | None:
             return city
 
     labeled_locations = []
+    source_headings = []
     for doc in documents or []:
         if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
             continue
+        identifier_text = " ".join((
+            str(doc.get("drive_name") or ""), str(doc.get("drive_path") or ""),
+        ))
+        for city in _KNOWN_CITIES:
+            if re.search(rf"(?i)\b{re.escape(city)}\b", identifier_text):
+                return city
         if not doc.get("text_path"):
             continue
         try:
@@ -460,9 +553,14 @@ def extract_listing_city(dev: dict, documents: list[dict]) -> str | None:
                 r"(?im)^\s*(?:location|ubicaci[oó]n)\s*:\s*(.{1,160})$", text,
             )
         )
+        source_headings.extend(text.splitlines()[:30])
     for location in labeled_locations:
         for city in _KNOWN_CITIES:
             if re.search(rf"(?i)\b{re.escape(city)}\b", location):
+                return city
+    for line in source_headings:
+        for city in _KNOWN_CITIES:
+            if re.search(rf"(?i)\b{re.escape(city)}\b", line):
                 return city
     return None
 
@@ -477,6 +575,8 @@ def extract_rental_property_type(dev: dict, documents: list[dict]) -> str | None
             continue
         if doc.get("drive_name"):
             chunks.append(str(doc["drive_name"]))
+        if doc.get("caption"):
+            chunks.append(str(doc["caption"]))
         text_path = doc.get("text_path")
         if text_path:
             try:
@@ -550,6 +650,6 @@ def extract_rental_source_facts(dev_slug: str, rental_price: dict | None) -> dic
     fields = (
         "unit_types", "bedrooms_min", "bedrooms_max", "bathrooms",
         "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
-        "garage_spaces", "description", "amenities",
+        "garage_spaces", "description", "amenities", "region",
     )
     return {field: data[field] for field in fields if data.get(field) not in (None, "", [])}

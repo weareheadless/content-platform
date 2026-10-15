@@ -86,6 +86,9 @@ def _rental_payload(dev: dict, payload: dict) -> dict:
     result["structured"] = structured
     development = dict(result.get("development") or {})
     development.update({"status": "Rental", "price_range": None})
+    region = dev.get("zone") or development.get("zone") or structured.get("region")
+    if region:
+        development["zone"] = region
     property_type = rental_listing.extract_rental_property_type(dev, documents)
     if property_type:
         development["property_type"] = property_type

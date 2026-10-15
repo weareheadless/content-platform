@@ -258,7 +258,7 @@ def _source_hash(dev: dict, payload: dict) -> str:
     details = _source_text(dev, payload)
     rental = is_rental_listing(dev, payload.get("structured") or {})
     material = {
-        "writer_version": "legacy-wix-writer-v28",
+        "writer_version": "legacy-wix-writer-v37",
         "name": dev.get("name"), "location": dev.get("location"),
         "zone": dev.get("zone"), "status": dev.get("status"),
         "property_type": dev.get("property_type"),
@@ -354,13 +354,19 @@ def _canonicalize_rental_price_copy(value: str, rental_price: dict) -> str:
     """Keep every generated price mention in the exact Wix display format."""
     low = rental_price.get("amount")
     high = rental_price.get("amount_max")
-    if low is None or high is None:
+    if low is None:
         return value
     low_text = f"{float(low):,.2f}".rstrip("0").rstrip(".")
-    high_text = f"{float(high):,.2f}".rstrip("0").rstrip(".")
     currency = re.escape(str(rental_price.get("currency") or "MXN").upper())
     currency_code = r"(?:USD|MXN|CAD|EUR|GBP)"
     amount = rf"(?:{currency_code}\s*)?(?:[$€£]\s*)?"
+    if high is None:
+        pattern = (
+            amount + re.escape(low_text) + rf"\s*(?:{currency_code})?"
+            + r"(?:\s*(?:per\s+month|/\s*month|monthly|al\s+mes|por\s+mes))?"
+        )
+        return re.sub(pattern, rental_listing.format_monthly_rent(rental_price), value, flags=re.I)
+    high_text = f"{float(high):,.2f}".rstrip("0").rstrip(".")
     pattern = (
         amount + re.escape(low_text) + rf"\s*(?:{currency}\s*)?"
         + r"(?:to|through|a|hasta|[-–—])\s*"
@@ -404,7 +410,8 @@ def _remove_duplicate_rent_from_terms(value: str) -> str:
     def clean(match):
         items = re.sub(
             r"(?is)<li\b[^>]*>.*?\b(?:monthly\s+rent|rent\s+range|"
-            r"rent\s+per\s+month|price\s+range)\b.*?</li>",
+            r"rent\s+per\s+month|price\s+range|rental\s+rate|"
+            r"long[- ]term\s+rental|short[- ]term\s+rental)\b.*?</li>",
             "", match.group(2),
         )
         return match.group(1) + items + "</ul>"
@@ -414,6 +421,11 @@ def _remove_duplicate_rent_from_terms(value: str) -> str:
 
 def _clean_rental_amenities(value: str) -> str:
     """Keep location and unit specifications out of the shared-amenities list."""
+    value = re.sub(
+        r"(?is)<p\b[^>]*>\s*[^<]*(?:property\s+)?amenities[^<]*</p>\s*"
+        r"(?=<h2\b[^>]*>\s*Amenities\b)",
+        "", value or "",
+    )
     section = re.compile(
         r"(?is)(<h2\b[^>]*>\s*Amenities\s*</h2>\s*<ul\b[^>]*>)"
         r"(.*?)</ul>"
@@ -430,7 +442,10 @@ def _clean_rental_amenities(value: str) -> str:
             )
             unit_detail = re.search(
                 r"(?i)King[- ]size bed|kitchenette|ensuite jacuzzi|"
-                r"jacuzzi in (?:the )?bathroom|studio bathroom|dedicated workspace",
+                r"jacuzzi in (?:the )?bathroom|studio bathroom|dedicated workspace|"
+                r"private bedroom|private balcony|in[- ]unit|laundry center|"
+                r"two tvs|two televisions|pet[- ]friendly|no pets|"
+                r"fully furnished|furnished and equipped",
                 plain,
             )
             shared_jacuzzi = re.search(r"(?i)(?:shared|rooftop|common).*jacuzzi", plain)
@@ -440,6 +455,109 @@ def _clean_rental_amenities(value: str) -> str:
         return match.group(1) + "".join(items) + "</ul>"
 
     return section.sub(clean, value)
+
+
+def _remove_shared_amenity_sentences(value: str) -> str:
+    """Keep the long property description focused on the unit/location pass."""
+    shared_terms = re.compile(
+        r"(?i)\b(?:pool|swimming pool|gym|spa|parking garage|underground parking|"
+        r"lobby|rooftop bar|shared jacuzzi|security cameras|keycard access|"
+        r"community laundry)\b"
+    )
+    unit_terms = re.compile(
+        r"(?i)\b(?:unit|studio|apartment|bedroom|bathroom|ensuite|private|"
+        r"kitchenette|balcony|dedicated high[- ]speed internet)\b"
+    )
+    paragraphs = re.compile(r"(?is)(<p\b[^>]*>)(.*?)(</p>)")
+
+    def clean(match):
+        parts = re.split(r"(?<=[.!?])\s+", match.group(2))
+        kept = []
+        for part in parts:
+            plain = re.sub(r"(?is)<[^>]+>", " ", part)
+            if shared_terms.search(plain) and not unit_terms.search(plain):
+                continue
+            if plain.strip():
+                kept.append(part)
+        return match.group(1) + " ".join(kept) + match.group(3) if kept else ""
+
+    return paragraphs.sub(clean, value or "")
+
+
+def _clean_rental_terms(value: str) -> str:
+    section = re.compile(
+        r"(?is)(<h2\b[^>]*>\s*Rental Terms\s*</h2>\s*<ul\b[^>]*>)"
+        r"(.*?)</ul>"
+    )
+
+    def clean(match):
+        items = re.findall(r"(?is)<li\b[^>]*>.*?</li>", match.group(2))
+        kept = [item for item in items if not re.search(
+            r"(?is)\b(?:not\s+specified|not\s+stated|not\s+provided|"
+            r"no\s+deposit|move[- ]in\s+date)\b", item,
+        )]
+        return match.group(1) + "".join(kept) + "</ul>"
+
+    return section.sub(clean, value or "")
+
+
+def _ensure_rental_terms(value: str, terms: list[dict]) -> str:
+    """Restore source-stated terms the prose model may omit from its bullet list."""
+    section = re.compile(
+        r"(?is)(<h2\b[^>]*>\s*Rental Terms\s*</h2>\s*<ul\b[^>]*>)"
+        r"(.*?)</ul>"
+    )
+    match = section.search(value or "")
+    if not match:
+        return value or ""
+    body = match.group(2)
+    normalized_body = re.sub(
+        r"[^a-z0-9]+", " ",
+        html.unescape(re.sub(r"(?is)<[^>]+>", " ", body)).casefold(),
+    ).strip()
+    additions = []
+    for term in terms or []:
+        if not isinstance(term, dict) or not term.get("value"):
+            continue
+        label = str(term.get("label") or "Rental term")
+        value_text = " ".join(str(term.get("value") or "").split())
+        normalized_value = re.sub(r"[^a-z0-9]+", " ", value_text.casefold()).strip()
+        present = bool(normalized_value and normalized_value in normalized_body)
+        if label.casefold() == "lease term" and not present:
+            duration = re.search(r"(?i)\b(\d+)\s*(months?|years?|mes(?:es)?|a[nñ]os?)\b", value_text)
+            if duration:
+                source_unit = duration.group(2).casefold()
+                unit_pattern = (
+                    r"months?" if source_unit.startswith(("month", "mes"))
+                    else r"years?" if source_unit.startswith(("year", "año", "ano"))
+                    else re.escape(source_unit)
+                )
+                present = bool(re.search(
+                    rf"\b{duration.group(1)}\s*[- ]?{unit_pattern}\b",
+                    normalized_body,
+                ))
+        if label.casefold() == "included costs/utilities" and not present:
+            present = all(word in normalized_body for word in (
+                "water" if re.search(r"(?i)water|agua", value_text) else "included",
+                "maintenance" if re.search(r"(?i)maintenance|mantenimiento", value_text) else "water",
+            ))
+        if label.casefold() == "excluded costs/utilities" and not present:
+            present = ("electricity" in normalized_body and "separate" in normalized_body)
+        if not present:
+            additions.append(
+                f"<li><strong>{html.escape(label)}:</strong> "
+                f"{html.escape(value_text)}</li>"
+            )
+    if not additions:
+        return value or ""
+    replacement = match.group(1) + body + "".join(additions) + "</ul>"
+    return (value or "")[:match.start()] + replacement + (value or "")[match.end():]
+
+
+def _remove_unsupported_sauna_claims(value: str, source_facts: str) -> str:
+    if re.search(r"(?i)\bsauna\b", source_facts or ""):
+        return value
+    return re.sub(r"(?i)\s*(?:,\s*)?(?:plus\s+|and\s+)?sauna\b", "", value or "")
 
 
 def _new_rental_writer():
@@ -464,6 +582,7 @@ def _new_rental_writer():
         def generate_intro_html(self, dev_name, city, summary, listing_type):
             if str(listing_type or "").strip().casefold() != "rental":
                 return super().generate_intro_html(dev_name, city, summary, listing_type)
+            layout = getattr(self, "rental_layout_description", "rental unit")
             result = self._generate(f"""
                 {self.style_guide}
                 {self._get_type_context(listing_type)}
@@ -478,7 +597,7 @@ def _new_rental_writer():
                 - Do not use optional unit features (such as ocean views or private
                   gardens) as an unqualified heading claim.
                 - Write exactly three separate <p> paragraphs, each one concise sentence:
-                  (1) location and proximity facts, (2) in-unit studio features only,
+                  (1) location and proximity facts, (2) {layout} in-unit features only,
                   and
                   (3) monthly rent and lease length if stated.
                 - Keep shared amenities out of the intro; they belong in the final
@@ -522,6 +641,8 @@ def _new_rental_writer():
                 - Include only the amenities listed here and supported by exact source facts.
                 - List shared/building amenities here only. Do not put the location,
                   studio layout, bed, kitchenette, private bathroom, or rent in this list.
+                - Do not turn a dry steam room into a sauna unless the source explicitly
+                  calls it a sauna.
                 - Preserve qualifiers such as "select units"; don't apply a view or
                   private garden to every unit because it appears in some photographs.
                 AMENITY LABELS: {', '.join(amenities or [])}
@@ -557,6 +678,7 @@ def _new_rental_writer():
                 return super().generate_long_description(
                     dev_name, city, details, listing_type,
                 )
+            layout = getattr(self, "rental_layout_description", "rental unit")
             return self._generate(f"""
                 {self.style_guide}
                 {self._get_type_context(listing_type)}
@@ -568,7 +690,7 @@ def _new_rental_writer():
                 - Do not repeat the city or neighborhood in the heading; keep place
                   details in the body and the dedicated location field.
                 - Write exactly two separate <p> paragraphs: first location and
-                  design; second the studio layout and visible interior details.
+                  design; second the {layout} layout and visible interior details.
                 - Focus on architecture, location, unit layout, finishes, and interior
                   features. Do not list shared amenities, rental terms, monthly price,
                   or use a CTA here; those belong in the separate details section.
@@ -578,7 +700,8 @@ def _new_rental_writer():
                   when the source says so. A photo of one balcony does not establish
                   the view available from every unit.
                 - The building is 650 meters from the beach; do not imply that the
-                  property itself is directly on the beach.
+                  property itself is directly on the beach or add a negative
+                  disclaimer about direct access.
                 - Do not invent a floor area, bedroom count, occupancy/availability,
                   "move-in ready" claim, or description such as "verified listing".
                 - Source document filenames and citations are internal; never print them.
@@ -618,12 +741,15 @@ def _rental_long_description_source(
             except OSError:
                 document_text = ""
         break
+    english = re.search(r"(?im)^\s*(?:english\s+version|english)\s*$", document_text)
+    if english:
+        document_text = document_text[english.end():]
 
     # The original long-description pass is explicitly the architecture/location
     # pass. Stop before the source's amenity/security/rental-terms sections, then
     # add the photographed unit scenes that the vision review actually saw.
     stop_section = re.compile(
-        r"(?im)^\s*(?:premium\s+amenities|amenities|amenidades|"
+        r"(?im)^\s*(?:(?:[^\n:]{0,80}\s)?amenities|amenidades|"
         r"total\s+security|security\s+and\s+peace|seguridad\s+total|"
         r"rental\s+rate\s+terms|rental\s+terms|condiciones\s+de\s+la\s+tarifa|"
         r"version\s+corta|social\s+media\s+edition|edici[oó]n\s+para\s+redes)\b.*$"
@@ -670,6 +796,25 @@ def _rental_long_description_source(
     return document_text.strip()[:16000]
 
 
+def _rental_layout_phrase(unit_labels: list[str], structured: dict) -> str:
+    value = " ".join(str(item) for item in unit_labels)
+    if re.search(r"(?i)\bstudios?\b", value):
+        return "studio apartment"
+    bedrooms = structured.get("bedrooms_min")
+    try:
+        count = int(bedrooms) if bedrooms is not None else None
+    except (TypeError, ValueError):
+        count = None
+    if count is None:
+        match = re.search(r"(?i)\b(\d+)\s*[- ]?bed(?:room)?s?\b", value)
+        count = int(match.group(1)) if match else None
+    if count is not None and count > 0:
+        number_words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+        count_text = number_words.get(count, str(count))
+        return f"{count_text}-bedroom apartment"
+    return "rental unit"
+
+
 def generate_rental_content(dev: dict, payload: dict) -> dict:
     """Run the legacy Wix copy workflow with rental-specific context and terms."""
     structured = payload.get("structured") or {}
@@ -696,6 +841,7 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
         else unit_labels[0] if len(unit_labels) == 1
         else "Rental Units"
     )
+    layout_phrase = _rental_layout_phrase(unit_labels, structured)
     specs = []
     if layout:
         specs.append(f"Layout: {layout}")
@@ -775,15 +921,14 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     ), None)
     if lease_term:
         summary += f" Lease term: {lease_term}."
+    if not re.search(
+        r"(?i)\bstudios?\b|\b(?:one|two|three|four|five|\d+)\s*[- ]?bedrooms?\b",
+        summary,
+    ):
+        summary += f" Documented layout: {layout_phrase}."
     details = _rental_long_description_source(dev, payload, source, image_evidence)
     if not details:
         details = summary
-    interior_evidence = [
-        str(item.get("caption")) for item in image_evidence
-        if str(item.get("category") or "").casefold() in {"interior", "showroom"}
-    ][:4]
-    if interior_evidence:
-        summary += " Photographed unit interiors show: " + "; ".join(interior_evidence) + "."
 
     seo_title = f"{source.get('development_name') or 'Rental'} for Rent"
     if len(seo_title) > 60:
@@ -800,6 +945,7 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
 
     try:
         rewriter = _new_rental_writer()
+        rewriter.rental_layout_description = layout_phrase
         intro = rewriter.generate_intro_html(
             html.unescape(name), html.unescape(city), summary, "Rental",
         )
@@ -823,6 +969,8 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     intro = _repair_rich_text_blocks(intro)
     long_description = _repair_rich_text_blocks(long_description)
     amenities_html = _repair_rich_text_blocks(amenities_html)
+    amenities_html = _normalize_rental_sections(amenities_html)
+    long_description = _remove_shared_amenity_sentences(long_description)
     display_name = str(source.get("development_name") or "Rental property")
     title_locations = [
         dev.get("location"), dev.get("zone"), structured.get("region"),
@@ -831,7 +979,10 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     intro = _remove_locations_from_headings(
         intro, name=display_name, locations=title_locations,
     )
-    intro = _polish_rental_intro(intro, name=display_name)
+    intro = _polish_rental_intro(
+        intro, name=display_name, layout_phrase=layout_phrase,
+    )
+    intro = _clean_rental_intro_unit_paragraph(intro)
     long_description = _remove_locations_from_headings(
         long_description, name=display_name, locations=title_locations,
     )
@@ -843,6 +994,10 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     )
     intro = _preserve_rental_unit_qualifiers(intro)
     long_description = _preserve_rental_unit_qualifiers(long_description)
+    intro = _remove_unsupported_sauna_claims(intro, full_rental_evidence)
+    long_description = _remove_unsupported_sauna_claims(long_description, full_rental_evidence)
+    intro = _remove_unverified_availability_claims(intro)
+    long_description = _remove_unverified_availability_claims(long_description)
     has_built_area = bool(size_range)
     has_lot_area = bool(lot_area_range)
     intro, long_description, amenities_html = (
@@ -856,8 +1011,11 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
         for value in (intro, long_description, amenities_html)
     )
     amenities_html = _remove_duplicate_rent_from_terms(amenities_html)
+    amenities_html = _clean_rental_terms(amenities_html)
+    amenities_html = _ensure_rental_terms(amenities_html, rental_terms)
     amenities_html = _clean_rental_amenities(amenities_html)
     amenities_html = _preserve_rental_unit_qualifiers(amenities_html)
+    amenities_html = _remove_unsupported_sauna_claims(amenities_html, full_rental_evidence)
     map_url = source.get("gmaps_url")
     if map_url:
         amenities_html += (
@@ -969,20 +1127,41 @@ def _polish_rental_long_description(value: str, *, name: str,
         r"(?i)\s*The location supports direct beach access for those who prioritize "
         r"proximity to the shore\.?", "", text,
     )
+    text = re.sub(r"(?i),?\s*not directly on the beach\b", "", text)
     text = re.sub(
         r"(?i),?\s*with select units offering additional features", "", text,
     )
     return text
 
 
-def _polish_rental_intro(value: str, *, name: str) -> str:
+def _polish_rental_intro(value: str, *, name: str,
+                        layout_phrase: str = "studio apartment") -> str:
     """Use a clear, location-free display heading on the tenant intro."""
-    title = html.escape(f"{name}: Long-Term Studio Rentals")
+    layout_title = str(layout_phrase or "rental unit").replace(" apartment", "")
+    layout_title = layout_title.replace(" ", "-").title()
+    title = html.escape(f"{name}: Long-Term {layout_title} Rentals")
     return re.sub(
         r"(?is)(<h2\b[^>]*>).*?(</h2>)",
         lambda match: match.group(1) + title + match.group(2),
         value or "", count=1,
     )
+
+
+def _clean_rental_intro_unit_paragraph(value: str) -> str:
+    """Keep the intro's unit paragraph from drifting into shared amenities."""
+    paragraphs = list(re.finditer(r"(?is)(<p\b[^>]*>)(.*?)(</p>)", value or ""))
+    if len(paragraphs) < 2:
+        return value or ""
+    match = paragraphs[1]
+    body = re.sub(
+        r"(?i)(?:,?\s*(?:and|with|plus)\s+|,\s*)(?:24[- ]?hour\s+security|"
+        r"security|underground\s+parking|parking\s+garage|parking|"
+        r"rooftop\s+(?:pool|bar|jacuzzi)|pool|gym|spa|lobby|shared\s+amenities?)"
+        r"[^.!?]*(?=[.!?]|$)",
+        "", match.group(2),
+    )
+    body = re.sub(r"\s+([,;])", r"\1", body)
+    return value[:match.start(2)] + body + value[match.end(2):]
 
 
 def _preserve_rental_unit_qualifiers(value: str) -> str:
@@ -995,6 +1174,13 @@ def _preserve_rental_unit_qualifiers(value: str) -> str:
     )
 
 
+def _remove_unverified_availability_claims(value: str) -> str:
+    return re.sub(
+        r"(?i)\s+(?:for\s+immediate\s+(?:lease|occupancy|move[- ]in)|"
+        r"available\s+immediately|move[- ]in\s+ready)\b", "", value or "",
+    )
+
+
 def _repair_rich_text_blocks(value: str) -> str:
     """Repair paragraph wrappers the LLM sometimes puts around H2/list blocks."""
     text = value or ""
@@ -1004,6 +1190,28 @@ def _repair_rich_text_blocks(value: str) -> str:
     text = re.sub(r"(?is)</p>\s*</p>", "</p>", text)
     text = re.sub(r"(?is)<p\b[^>]*>\s*</p>", "", text)
     return text
+
+
+def _normalize_rental_sections(value: str) -> str:
+    """Map the legacy rewriter's final output to Amenities/Specs/Terms fields."""
+    text = re.sub(
+        r"(?is)^\s*<p\b[^>]*>[^<]{1,120}</p>\s*(?=<h2\b)", "", value or "", count=1,
+    )
+    index = 0
+
+    def heading(match):
+        nonlocal index
+        current = html.unescape(re.sub(r"(?is)<[^>]+>", "", match.group(2))).casefold()
+        if index == 0:
+            label = "Amenities"
+        elif index == 1:
+            label = "Property Specifications"
+        else:
+            label = "Rental Terms"
+        index += 1
+        return match.group(1) + label + match.group(3)
+
+    return re.sub(r"(?is)(<h2\b[^>]*>)(.*?)(</h2>)", heading, text)
 
 
 def _ensure_lot_area_bullet(value: str, lot_area: str) -> str:

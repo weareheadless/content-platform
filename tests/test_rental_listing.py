@@ -64,6 +64,25 @@ class MonthlyRentExtractionTest(unittest.TestCase):
         self.assertIn("Monthly rent", result["source_quote"])
         self.assertIn("MXN $25,000", result["source_quote"])
 
+    def test_lease_duration_number_is_not_misread_as_a_conflicting_rent(self):
+        result = rental_listing.extract_monthly_rent([
+            self._doc("Rental rate: MXN 40,000 per month\nRental term: 6 months")
+        ])
+        self.assertEqual(result["status"], "found")
+        self.assertEqual(result["amount"], 40000)
+
+    def test_parking_and_laundry_counts_are_not_monthly_rent_or_currency(self):
+        result = rental_listing.extract_monthly_rent([
+            self._doc(
+                "Rental Details\n"
+                "Laundry room has 3 washers and dryers; parking has 12 unassigned spaces.\n"
+                "Long-Term Rental Rate: MXN 27,000 per month."
+            )
+        ])
+        self.assertEqual(result["status"], "found")
+        self.assertEqual(result["amount"], 27000)
+        self.assertEqual(result["currency"], "MXN")
+
     def test_sale_only_nightly_and_currency_ambiguous_prices_are_not_monthly_rent(self):
         sale = rental_listing.extract_monthly_rent([
             self._doc("For sale: MXN 2,500,000. Rental potential is excellent.")
@@ -104,6 +123,20 @@ class MonthlyRentExtractionTest(unittest.TestCase):
         self.assertEqual(sum(term["label"] == "Lease term" for term in result), 1)
         self.assertIn("individual consumption", terms["Excluded costs/utilities"]["source_quote"])
 
+    def test_social_style_rental_terms_extract_bullet_duration_pets_and_inclusions(self):
+        terms = rental_listing.extract_rental_terms([self._doc(
+            "📅 6-month rental term\n"
+            "💰 MXN 40,000 per month — includes water and maintenance\n"
+            "Pet friendly 🐾\n"
+            "Tenant pays utilities under this plan"
+        )])
+        values = {item["label"]: item["value"] for item in terms}
+        self.assertEqual(values["Lease term"], "6 months")
+        self.assertIn("water", values["Included costs/utilities"])
+        self.assertIn("maintenance", values["Included costs/utilities"])
+        self.assertEqual(values["Pet policy"], "Pet friendly")
+        self.assertIn("Tenant pays utilities", values["Excluded costs/utilities"])
+
     def test_google_maps_short_link_resolves_to_pinned_coordinates(self):
         response = mock.Mock()
         response.url = (
@@ -127,12 +160,29 @@ class MonthlyRentExtractionTest(unittest.TestCase):
         self.assertEqual(rental_listing.extract_rental_property_type(dev, [doc]), "Condo")
         self.assertEqual(rental_listing.extract_rental_property_name(dev, [doc]), "Nalu Condominiums")
 
+    def test_city_and_apartment_type_can_be_grounded_in_source_filename_and_photo_caption(self):
+        dev = {"name": "Olaya 209"}
+        docs = [{
+            "drive_name": "Olaya Playa del Carmen 209 Renta.pdf",
+            "doc_type": "brochure", "publicly_shareable": 1,
+        }, {
+            "drive_name": "IMG_9010.jpg", "caption": "Olaya Playa Apartments signage",
+            "doc_type": "other", "publicly_shareable": 1,
+        }]
+        self.assertEqual(rental_listing.extract_listing_city(dev, docs), "Playa del Carmen")
+        self.assertEqual(rental_listing.extract_rental_property_type(dev, docs), "Apartment")
+
     def test_rental_output_canonicalizes_price_suffix_and_drops_unsupported_area(self):
         formatted = wix_content._canonicalize_rental_price_copy(
             "<li>Monthly rent: $12,900–$15,900 MXN per month</li>",
             {"amount": 12900, "amount_max": 15900, "currency": "MXN"},
         )
         self.assertEqual(formatted, "<li>Monthly rent: 12,900–15,900 MXN</li>")
+        single = wix_content._canonicalize_rental_price_copy(
+            "Long-term rental: $40,000 MXN per month",
+            {"amount": 40000, "currency": "MXN"},
+        )
+        self.assertEqual(single, "Long-term rental: 40,000 MXN")
         cleaned = wix_content._remove_unsupported_area_claims(
             "<ul><li>Built Area: 42 m²</li><li>Layout: Studio</li></ul>"
             "<p>The unit covers 42 m².</p>",
@@ -164,10 +214,20 @@ class MonthlyRentExtractionTest(unittest.TestCase):
             intro_heading,
             "<h2>Nalu Condominiums: Long-Term Studio Rentals</h2>",
         )
+        intro_copy = wix_content._clean_rental_intro_unit_paragraph(
+            "<div><h2>Title</h2><p>Place and beach.</p>"
+            "<p>Private bedroom with King bed, kitchenette, and 24-hour security and parking.</p>"
+            "<p>Rent and lease.</p></div>"
+        )
+        self.assertIn("Private bedroom with King bed, kitchenette.", intro_copy)
+        self.assertNotIn("24-hour security", intro_copy)
         qualified = wix_content._preserve_rental_unit_qualifiers(
             "Studios include private gardens for ground-floor units."
         )
         self.assertIn("private gardens available on select ground-floor units", qualified)
+        self.assertNotIn("immediate lease", wix_content._remove_unverified_availability_claims(
+            "The unit is available for immediate lease."
+        ).casefold())
 
     def test_long_description_discards_tagline_and_rich_text_repairs_nested_blocks(self):
         description = wix_content._ensure_long_description_heading(
@@ -196,9 +256,11 @@ class MonthlyRentExtractionTest(unittest.TestCase):
 
     def test_rental_amenities_separate_unit_specs_and_location(self):
         value = (
+            "<p>Olaya 209 – Property Amenities</p>"
             "<h2>Amenities</h2><ul>"
             "<li>Prime location in Luis Donaldo Colosio, 650 meters from the beach</li>"
             "<li>Studio with King-size bed and kitchenette</li>"
+            "<li>In-unit: two TVs, private balcony, and washer/dryer</li>"
             "<li>Sky bar and shared rooftop jacuzzi</li>"
             "<li>Private gardens on select ground-floor units</li>"
             "<li>Rooftop infinity pool</li></ul>"
@@ -206,9 +268,56 @@ class MonthlyRentExtractionTest(unittest.TestCase):
         cleaned = wix_content._clean_rental_amenities(value)
         self.assertNotIn("Prime location", cleaned)
         self.assertNotIn("King-size bed", cleaned)
+        self.assertNotIn("Property Amenities", cleaned)
+        self.assertNotIn("two TVs", cleaned)
+        self.assertNotIn("Pet friendly", cleaned)
         self.assertIn("shared rooftop jacuzzi", cleaned)
         self.assertIn("Private gardens", cleaned)
         self.assertIn("Rooftop infinity pool", cleaned)
+        long_description = wix_content._remove_shared_amenity_sentences(
+            "<p>Located on Calle 38. The building offers a rooftop pool, gym, and lobby.</p>"
+            "<p>The private bathroom has an ensuite jacuzzi.</p>"
+        )
+        self.assertIn("Located on Calle 38", long_description)
+        self.assertNotIn("The building offers a rooftop pool", long_description)
+        self.assertIn("ensuite jacuzzi", long_description)
+        terms = wix_content._clean_rental_terms(
+            "<h2>Rental Terms</h2><ul><li>Lease term: 12 months</li>"
+            "<li>No deposit or move-in date specified; confirm with agent</li></ul>"
+        )
+        self.assertIn("Lease term", terms)
+        self.assertNotIn("deposit", terms)
+        completed_terms = wix_content._ensure_rental_terms(
+            "<h2>Rental Terms</h2><ul>"
+            "<li>Lease term: 6-month lease</li>"
+            "<li>Water and building maintenance included</li></ul>",
+            [
+                {"label": "Lease term", "value": "6 months"},
+                {"label": "Pet policy", "value": "Pet friendly"},
+                {"label": "Included costs/utilities",
+                 "value": "Water and building maintenance included"},
+            ],
+        )
+        self.assertEqual(completed_terms.count("Lease term"), 1)
+        self.assertIn("Pet policy", completed_terms)
+        self.assertEqual(completed_terms.count("Water and building maintenance included"), 1)
+        sections = wix_content._normalize_rental_sections(
+            "<p>Olaya 209 – Rental Details</p>"
+            "<h2>Residence Highlights</h2><ul></ul>"
+            "<h2>Asset Specifications</h2><ul></ul>"
+            "<h2>Lease Terms</h2><ul></ul>"
+        )
+        self.assertNotIn("Rental Details</p>", sections)
+        self.assertEqual(sections.count("<h2"), 3)
+        self.assertIn("<h2>Amenities</h2>", sections)
+        self.assertIn("<h2>Property Specifications</h2>", sections)
+        self.assertIn("<h2>Rental Terms</h2>", sections)
+        self.assertNotIn(
+            "sauna",
+            wix_content._remove_unsupported_sauna_claims(
+                "Dry steam room, plus sauna", "Dry steam room"
+            ).casefold(),
+        )
 
 
 class WixRentalContentTest(unittest.TestCase):
@@ -333,7 +442,7 @@ class WixRentalContentTest(unittest.TestCase):
              mock.patch.object(wix_content, "_casamigo_property_url", side_effect=AssertionError("CasaMigo backlink")):
             generated = wix_content.generate_rental_content(self.dev, self.payload)
 
-        self.assertIn("Casa Verde: Long-Term Studio Rentals", generated["intro_html"])
+        self.assertIn("Casa Verde: Long-Term Two-Bedroom Rentals", generated["intro_html"])
         self.assertIn("25,000 MXN", generated["intro_html"])
         self.assertIn("Rental Units Design and Location", generated["description_html"])
         self.assertIn("Monthly rent: 25,000 MXN", generated["amenities_html"])
@@ -368,7 +477,7 @@ class WixRentalContentTest(unittest.TestCase):
         intro_summary = writer.generate_intro_html.call_args.args[2]
         long_description_source = writer.generate_long_description.call_args.args[2]
         amenities_source = writer.generate_specs_and_roi.call_args.kwargs["source_facts"]
-        self.assertIn("Studio bedroom with a King bed", intro_summary)
+        self.assertNotIn("Studio bedroom with a King bed", intro_summary)
         self.assertIn("Studio bedroom with a King bed", long_description_source)
         self.assertIn("Studio bedroom with a King bed", amenities_source)
 
@@ -422,6 +531,7 @@ class WixRentalContentTest(unittest.TestCase):
         source_facts = {
             "unit_types": "Studio", "bedrooms_min": 0, "bedrooms_max": 0,
             "bathrooms": 1, "description": "A studio with a King bed and kitchenette.",
+            "region": "Luis Donaldo Colosio",
         }
         with mock.patch.object(script.rental_listing, "extract_monthly_rent", return_value=self.rent), \
              mock.patch.object(script.rental_listing, "extract_rental_source_facts", return_value=source_facts), \
@@ -434,6 +544,7 @@ class WixRentalContentTest(unittest.TestCase):
         self.assertEqual(payload["structured"]["bedrooms_min"], 0)
         self.assertEqual(payload["structured"]["bathrooms"], 1)
         self.assertEqual(payload["development"]["property_type"], "Condo")
+        self.assertEqual(payload["development"]["zone"], "Luis Donaldo Colosio")
         self.assertIn("King bed", payload["structured"]["description"])
 
     def test_wix_fields_show_studio_bathroom_title_case_and_google_map(self):
