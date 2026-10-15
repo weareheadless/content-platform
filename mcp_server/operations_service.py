@@ -2511,6 +2511,93 @@ def complete_mcp_publication(job: dict) -> dict:
     return {"publication_revision": revision, "draft_revision": draft["revision"]}
 
 
+def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict) -> dict:
+    """Queue one Wix upsert for each verified, non-rental Webflow publication.
+
+    Wix is a downstream integration: configuration or source-readiness blockers
+    are reported in the publication result, but do not roll back or fail a
+    Webflow publication that has already been verified live.
+    """
+    from . import wix_content, wix_service
+
+    dev_slug = job.get("dev_slug")
+    revision_id = publication_revision.get("id")
+    if not dev_slug or not revision_id:
+        return {
+            "status": "not_queued",
+            "reason": "verified Webflow publication revision is unavailable",
+        }
+
+    dev = _dev(dev_slug)
+    progress = db._decode_json(job.get("progress_json")) or {}
+    mcp_draft = None
+    if progress.get("mcp_draft_id") is not None:
+        mcp_draft = db.get_publication_draft(
+            dev_slug, "mcp", draft_id=progress["mcp_draft_id"],
+        )
+    if not mcp_draft:
+        mcp_draft = db.get_publication_draft(dev_slug, "mcp")
+    mcp_payload = (mcp_draft or {}).get("effective_payload") or {}
+    source_dev = {**dev, **(mcp_payload.get("development") or {})}
+    structured = mcp_payload.get("structured") or {}
+    if wix_content.is_rental_listing(source_dev, structured):
+        return {
+            "status": "skipped",
+            "reason": "rental listings are not automatically synchronized to Wix",
+            "publication_revision_id": revision_id,
+        }
+
+    idempotency_key = f"wix-after-webflow:{dev_slug}:{revision_id}"
+    prior = db.get_job_by_idempotency_key(idempotency_key)
+    if prior and prior.get("status") in {"queued", "running", "succeeded"}:
+        return {
+            "status": f"already_{prior['status']}",
+            "job_id": prior.get("id"),
+            "publication_revision_id": revision_id,
+        }
+
+    confirmation = wix_service.confirmation_token(dev_slug)
+    try:
+        wix_job = job_service.enqueue(
+            "sync_wix_listing", dev_slug,
+            requested_by=job.get("requested_by") or "webflow-publication",
+            progress={
+                "confirmation": confirmation,
+                "trigger": "webflow_publication",
+                "webflow_publication_revision_id": revision_id,
+                "webflow_item_id": publication_revision.get("remote_item_id"),
+            },
+            idempotency_key=idempotency_key,
+        )
+    except ValueError as exc:
+        return {
+            "status": "blocked",
+            "reason": str(exc)[:500],
+            "publication_revision_id": revision_id,
+        }
+
+    status = (
+        "already_active"
+        if wix_job.get("idempotency_key") != idempotency_key
+        else "queued"
+        if wix_job.get("status") == "queued"
+        else wix_job.get("status") or "queued"
+    )
+    if status == "queued":
+        db.record_change_event(
+            "wix_sync_queued", "info", "operations",
+            f"Wix sync queued after Webflow publication for {dev_slug}",
+            dev_slug=dev_slug, job_id=wix_job.get("id"),
+            details={"webflow_publication_revision_id": revision_id},
+            dedupe_key=f"wix_after_webflow:{dev_slug}:{revision_id}",
+        )
+    return {
+        "status": status,
+        "job_id": wix_job.get("id"),
+        "publication_revision_id": revision_id,
+    }
+
+
 def complete_webflow_publication(job: dict) -> dict:
     progress = db._decode_json(job.get("progress_json")) or {}
     dev_slug = job["dev_slug"]
@@ -2523,11 +2610,14 @@ def complete_webflow_publication(job: dict) -> dict:
     )
     if existing:
         db.update_publication_draft_status(draft["id"], "published")
+        wix_sync = _queue_wix_sync_after_webflow_publish(job, existing)
+        rebuild_pipeline_state(dev_slug)
         return {
             "publication_revision": existing,
             "draft_revision": draft["revision"],
             "item_id": existing.get("remote_item_id"),
             "already_published": True,
+            "wix_sync": wix_sync,
         }
     link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
     if not link or link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
@@ -2591,5 +2681,11 @@ def complete_webflow_publication(job: dict) -> dict:
         dev_slug=dev_slug, job_id=job["id"], details={"revision": draft["revision"], "item_id": item_id},
         dedupe_key=f"webflow_published:{dev_slug}:{draft['revision']}",
     )
+    wix_sync = _queue_wix_sync_after_webflow_publish(job, revision)
     rebuild_pipeline_state(dev_slug)
-    return {"publication_revision": revision, "draft_revision": draft["revision"], "item_id": item_id}
+    return {
+        "publication_revision": revision,
+        "draft_revision": draft["revision"],
+        "item_id": item_id,
+        "wix_sync": wix_sync,
+    }

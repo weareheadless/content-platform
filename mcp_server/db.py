@@ -1102,6 +1102,10 @@ def init_db() -> None:
         "ON pipeline_jobs(dev_slug, job_type) "
         "WHERE job_type = 'publish_listing' AND status IN ('queued', 'running')"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_idempotency "
+        "ON pipeline_jobs(idempotency_key, id DESC)"
+    )
     conn.commit()
 
 
@@ -2362,6 +2366,15 @@ def get_active_job(job_type: str, dev_slug: str) -> dict | None:
 def get_job(job_id: int) -> dict | None:
     row = get_conn().execute(
         "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_job_by_idempotency_key(idempotency_key: str) -> dict | None:
+    """Return the latest job for a durable idempotency key, regardless of status."""
+    row = get_conn().execute(
+        "SELECT * FROM pipeline_jobs WHERE idempotency_key=? ORDER BY id DESC LIMIT 1",
+        (idempotency_key,),
     ).fetchone()
     return dict(row) if row else None
 

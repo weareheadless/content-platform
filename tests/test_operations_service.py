@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import db, drive, extract_info, operations_service, scanner_service
-from mcp_server import webflow_service
+from mcp_server import db, drive, extract_info, job_service, operations_service, scanner_service
+from mcp_server import webflow_service, wix_service
 
 
 class OperationsDbTest(unittest.TestCase):
@@ -670,6 +670,7 @@ class OperationsDbTest(unittest.TestCase):
 
     def test_webflow_publication_uses_reviewed_link_and_verifies_remote_item(self):
         dev = self.add_ready_dev()
+        db.update_development_fields(dev["slug"], {"status": "Presale"})
         mcp_draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
         mcp_job = operations_service.publish_mcp(
             dev["slug"], draft_id=mcp_draft["id"], revision=mcp_draft["revision"],
@@ -700,15 +701,105 @@ class OperationsDbTest(unittest.TestCase):
         with mock.patch.object(
             operations_service.webflow_service, "_request_with_retry",
             side_effect=[Response(), Response(), Response()],
-        ) as publication_requests:
+        ) as publication_requests, mock.patch.object(
+            wix_service, "sync_blockers", return_value=[],
+        ):
             result = operations_service.complete_webflow_publication(queued["job"])
         self.assertEqual(result["item_id"], "item")
         self.assertEqual(result["draft_revision"], webflow_draft["revision"])
+        self.assertEqual(result["wix_sync"]["status"], "queued")
+        self.assertEqual(result["wix_sync"]["publication_revision_id"],
+                         result["publication_revision"]["id"])
+        wix_jobs = [j for j in db.list_jobs(dev_slug=dev["slug"])
+                    if j["job_type"] == "sync_wix_listing"]
+        self.assertEqual(len(wix_jobs), 1)
+        wix_progress = db._decode_json(wix_jobs[0]["progress_json"])
+        self.assertEqual(wix_progress["trigger"], "webflow_publication")
+        self.assertEqual(wix_progress["webflow_item_id"], "item")
         written_fields = publication_requests.call_args_list[0].kwargs["json"]["fieldData"]
         self.assertNotIn("name", written_fields)
         self.assertNotIn("slug", written_fields)
-        again = operations_service.complete_webflow_publication(queued["job"])
+        job_service.succeed(wix_jobs[0]["id"])
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            again = operations_service.complete_webflow_publication(queued["job"])
         self.assertTrue(again["already_published"])
+        self.assertEqual(again["wix_sync"]["status"], "already_succeeded")
+        self.assertEqual(
+            len([j for j in db.list_jobs(dev_slug=dev["slug"])
+                 if j["job_type"] == "sync_wix_listing"]),
+            1,
+        )
+
+    def test_post_publish_wix_dispatch_skips_rentals_and_reports_blockers(self):
+        dev = self.add_ready_dev()
+        db.update_development_fields(dev["slug"], {"status": "Rental"})
+        job = {
+            "dev_slug": dev["slug"], "requested_by": "test",
+            "progress_json": "{}",
+        }
+        publication = {"id": 91, "remote_item_id": "webflow-item"}
+
+        skipped = operations_service._queue_wix_sync_after_webflow_publish(
+            job, publication,
+        )
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertIn("rental listings", skipped["reason"])
+        self.assertEqual(db.list_jobs(dev_slug=dev["slug"]), [])
+
+        db.update_development_fields(dev["slug"], {"status": "Resale"})
+        with mock.patch.object(
+            wix_service, "sync_blockers", return_value=["Wix integration is not configured"],
+        ):
+            blocked = operations_service._queue_wix_sync_after_webflow_publish(
+                job, publication,
+            )
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("Wix sync is blocked", blocked["reason"])
+        self.assertEqual(db.list_jobs(dev_slug=dev["slug"]), [])
+
+    def test_unverified_webflow_draft_does_not_trigger_wix(self):
+        dev = self.add_ready_dev()
+        db.update_development_fields(dev["slug"], {"status": "Resale"})
+        mcp_draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
+        mcp_job = operations_service.publish_mcp(
+            dev["slug"], draft_id=mcp_draft["id"], revision=mcp_draft["revision"],
+            payload_hash=mcp_draft["content_hash"], actor="test",
+        )
+        operations_service.complete_mcp_publication(mcp_job["job"])
+        db.save_webflow_link(
+            dev["slug"], "property_listings", "collection", "item",
+            link_state="verified", verified_by="test",
+        )
+        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
+            draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
+            queued = operations_service.publish_webflow(
+                dev["slug"], draft_id=draft["id"], revision=draft["revision"],
+                payload_hash=draft["content_hash"], confirmation=True, actor="test",
+            )
+
+        class DraftResponse:
+            status_code = 200
+            headers = {}
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"id": "item", "isDraft": True, "fieldData": {}}
+
+        with mock.patch.object(
+            operations_service.webflow_service, "_request_with_retry",
+            side_effect=[DraftResponse(), DraftResponse(), DraftResponse()],
+        ), mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "remained a draft"):
+                operations_service.complete_webflow_publication(queued["job"])
+
+        self.assertIsNone(db.get_latest_publication_revision(dev["slug"], "webflow"))
+        self.assertEqual(
+            [j for j in db.list_jobs(dev_slug=dev["slug"])
+             if j["job_type"] == "sync_wix_listing"],
+            [],
+        )
 
     def test_publish_listing_queues_one_immutable_snapshot_and_is_single_flight(self):
         dev = self.add_ready_dev()
@@ -821,6 +912,7 @@ class OperationsDbTest(unittest.TestCase):
 
     def test_publish_listing_worker_verifies_remote_publication(self):
         dev = self.add_ready_dev()
+        db.update_development_fields(dev["slug"], {"status": "Resale"})
         db.save_webflow_link(
             dev["slug"], operations_service.webflow_service.PROPERTY_COLLECTION,
             "collection", "item", link_state="verified", verified_by="test",
@@ -860,6 +952,8 @@ class OperationsDbTest(unittest.TestCase):
         ) as publish_requests, mock.patch.dict(
             operations_service.os.environ, {"WEBFLOW_DOCS_COLLECTION_ID": "docs"},
             clear=False,
+        ), mock.patch.object(
+            wix_service, "sync_blockers", return_value=[],
         ):
             import importlib.util
             worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
@@ -876,9 +970,16 @@ class OperationsDbTest(unittest.TestCase):
             f"{operations_service.webflow_service.webflow.API_BASE}/collections/docs/items/publish",
         )
         self.assertEqual(result["progress"]["stage"], "complete")
-        self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 1)
+        self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 2)
         self.assertIsNotNone(db.get_latest_publication_revision("alpha", "mcp"))
         self.assertIsNotNone(db.get_latest_publication_revision("alpha", "webflow"))
+        wix_jobs = [j for j in db.list_jobs(dev_slug="alpha")
+                    if j["job_type"] == "sync_wix_listing"]
+        self.assertEqual(len(wix_jobs), 1)
+        self.assertEqual(
+            db._decode_json(wix_jobs[0]["progress_json"])["trigger"],
+            "webflow_publication",
+        )
         self.assertEqual(
             {event["stage"] for event in db.get_job_events(queued["job"]["id"])},
             {

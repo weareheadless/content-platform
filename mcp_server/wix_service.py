@@ -421,7 +421,8 @@ def preview(dev_slug: str) -> dict:
         "notes": [
             "Wix sync writes only supported non-empty fields; omitted data is preserved.",
             "Source PDFs are linked from persistent public static URLs in the rich-text content; they are not uploaded as Wix file fields.",
-            "Wix writes occur only after explicit operator confirmation.",
+            "Wix writes require Wix confirmation, or are queued after a verified "
+            "Webflow listing publication; rentals are excluded from automatic sync.",
         ],
     }
 
