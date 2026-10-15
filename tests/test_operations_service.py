@@ -277,6 +277,61 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(gallery[0]["caption"], "Primary view")
         self.assertEqual(saved["images"]["images"][0]["id"], reordered[0]["id"])
 
+    def test_image_review_supports_ten_curated_images(self):
+        dev = self.add_ready_dev()
+        for index in range(5, 10):
+            image = self.storage / f"image-{index}.jpg"
+            image.write_bytes(b"image")
+            db.upsert_document({
+                "dev_slug": dev["slug"], "drive_file_id": f"image-{index}",
+                "drive_name": f"Image {index}.jpg", "doc_type": "other",
+                "mime_type": "image/jpeg", "local_path": str(image),
+                "md5": f"image-md5-{index}", "is_real_estate": 1,
+            })
+
+        review = operations_service.get_mcp_image_review(dev["slug"])
+        selected = [image for image in review["images"] if image["usable"]][:10]
+        saved = operations_service.save_mcp_gallery(
+            dev["slug"], revision=0,
+            images=[{"id": image["id"], "caption": image.get("caption") or ""}
+                    for image in selected],
+            actor="test",
+        )
+
+        self.assertEqual(len(saved["draft"]["effective_payload"]["gallery"]), 10)
+        with self.assertRaises(ValueError):
+            operations_service.save_mcp_gallery(
+                dev["slug"], revision=saved["draft"]["revision"],
+                images=[{"id": image["id"]} for image in selected] + [{"id": selected[0]["id"]}],
+                actor="test",
+            )
+
+    def test_catalog_uses_source_listing_type_when_canonical_type_is_generic(self):
+        dev = self.add_ready_dev()
+        source_path = self.storage / "magia-brochure.txt"
+        source_path.write_text(
+            "Departamento en Venta en Condominio Example. "
+            "Unidad lista para uso habitacional. "
+            "Construction Size: 118 m². Two bedrooms and two bathrooms.",
+            encoding="utf-8",
+        )
+        brochure = db.get_document_by_drive_id(dev["slug"], "brochure")
+        db.upsert_document({
+            **brochure, "text_path": str(source_path), "text_chars": source_path.stat().st_size,
+        })
+        db.update_development_fields(dev["slug"], {"status": "Development"})
+
+        payload = operations_service.catalog.build_payload(
+            db.get_development(dev["slug"]), include_published=False,
+        )
+
+        self.assertEqual(payload["structured"]["listing_type"], "Resale")
+        self.assertEqual(payload["development"]["status"], "Resale")
+        self.assertEqual(
+            payload["structured"]["listing_type_evidence"][0]["basis"],
+            "unit_for_sale_ready_for_occupancy",
+        )
+
     def test_image_review_exposes_caption_ranked_recommendations(self):
         dev = self.add_ready_dev()
         db.update_document_caption(dev["slug"], "image-0", "interior",

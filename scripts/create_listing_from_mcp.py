@@ -37,6 +37,7 @@ Usage (POC):
   python scripts/create_listing_from_mcp.py --dev zonna --skip-images
 """
 import argparse
+import html
 import json
 import logging
 import mimetypes
@@ -69,6 +70,11 @@ load_dotenv("/MCP/.env")
 load_dotenv("/REAIupdate/.env", override=True)
 
 # REAIupdate helpers (imported after env so their module-level reads win).
+_REAI_ROOT = Path(os.getenv("REAI_ROOT") or "/REAIupdate")
+if _REAI_ROOT.is_dir() and str(_REAI_ROOT) not in sys.path:
+    # This worker runs with /MCP as its cwd; add the sibling dependency root
+    # explicitly rather than relying on the launching shell's PYTHONPATH.
+    sys.path.insert(0, str(_REAI_ROOT))
 from lib import table_builder  # noqa: E402
 from lib import prompts  # noqa: E402
 from webflow import webflow_sync as ws  # noqa: E402
@@ -259,9 +265,12 @@ def image_documents(docs: list[dict]) -> list[dict]:
     ]
 
 
-def select_image_documents(images: list[dict], limit: int = 10) -> list[dict]:
-    """Choose a caption-ranked, scene-diverse gallery set for the listing."""
+def select_image_documents(images: list[dict], limit: int = 10, *,
+                           preserve_order: bool = False) -> list[dict]:
+    """Choose a caption-ranked set, or honor an approved pinned gallery order."""
     images = [doc for doc in images if catalog.is_marketing_image(doc)]
+    if preserve_order:
+        return images[:limit]
     return catalog.classifier.select_gallery_images(images, limit=limit)
 
 
@@ -332,7 +341,7 @@ def _image_fields_need_repair(current: dict, selected: list[dict]) -> bool:
            for i in range(1, required_squares + 1)):
         return True
     slider = current.get("slider-images")
-    if not isinstance(slider, list) or len(slider) < min(6, len(selected)):
+    if not isinstance(slider, list) or len(slider) < min(10, len(selected)):
         return True
     return (any(doc.get("caption_category") == "amenity" for doc in selected)
             and not current.get("amenity-slider"))
@@ -364,7 +373,10 @@ def upload_image_fields(site_id: str, slug: str, dev_name: str,
 
     fields = {}
     if image_urls:
-        fields["slider-images"] = image_urls[:6]
+        # `slider-images` is a MultiImage field. Preserve the full reviewed
+        # gallery order rather than silently dropping selected photos after
+        # slot six; square cards still use the first five.
+        fields["slider-images"] = image_urls
         fields["thumbnail-image"] = image_urls[0]
         for i, image in enumerate(image_urls[:5]):
             fields[f"square-image-{i+1}"] = image
@@ -463,11 +475,26 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
     }
 
     out = {}
-    try:
-        raw = _llm(prompts.prompt_section_introduction.format(**common), 1024)
-        out["introduction_html"] = _wrap_html(raw, "Introduction")
-    except Exception as e:
-        log.warning(f"intro gen failed: {e}")
+    canonical_type = extract_info.normalize_listing_type(dev.get("status"))
+    listing_type = (
+        canonical_type
+        if canonical_type in {"Resale", "Presale", "Rental"}
+        else extract_info.normalize_listing_type(structured.get("listing_type"))
+        or canonical_type
+    )
+    if listing_type in {"Resale", "Presale"}:
+        # Sale-type introductions stay deterministic and evidence-based. The
+        # former generic investor prompt invented occupancy, tenant-retention,
+        # appreciation, and market-value conclusions from amenities alone.
+        out["introduction_html"] = source_grounded_listing_introduction(
+            dev, structured, listing_type=listing_type,
+        )
+    else:
+        try:
+            raw = _llm(prompts.prompt_section_introduction.format(**common), 1024)
+            out["introduction_html"] = _wrap_html(raw, "Introduction")
+        except Exception as e:
+            log.warning(f"intro gen failed: {e}")
     try:
         raw = _llm(prompts.prompt_section_vision_from_arguments_html.format(**common), 2048)
         out["vision_and_concept_html"] = _wrap_html(raw, "Vision and Concept")
@@ -488,6 +515,47 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
 
     out["investment_summary_html"] = _wrap_html(description, "Overview")
     return out
+
+
+def source_grounded_listing_introduction(dev: dict, structured: dict, *,
+                                         listing_type: str) -> str:
+    """Write type-aware sale-listing copy without model-generated returns."""
+    h = html.escape
+    summary = canonical_listing_summary(dev, structured or {})
+    evidence = (structured or {}).get("listing_type_evidence") or []
+    first = evidence[0] if evidence and isinstance(evidence[0], dict) else {}
+    quotes = [
+        str(quote).strip() for quote in (
+            first.get("source_quote"), first.get("supporting_quote"),
+        ) if str(quote or "").strip()
+    ]
+    evidence_html = (
+        " Source wording: "
+        + "; ".join(f'“{h(quote)}”' for quote in quotes)
+        + "."
+        if quotes else ""
+    )
+
+    if listing_type == "Resale":
+        type_copy = (
+            "This is classified as a resale of an existing unit."
+            + evidence_html
+            + " No verified comparable-sale or rental-operating data is available in the supplied "
+            "record, so no market-value, occupancy, yield, or appreciation claim is made. "
+            "Confirm title, condominium records, unit condition, current operating costs, and "
+            "rental rules as part of buyer due diligence; these are checks, not reported defects."
+        )
+    else:
+        type_copy = (
+            "This is classified as a presale/development offering."
+            + evidence_html
+            + " Confirm the contract, construction stage, payment schedule, and delivery "
+            "commitments before underwriting. No rental, yield, or appreciation forecast is made."
+        )
+    return (
+        f"<p>{h(summary)}</p>"
+        f"<p>{type_copy}</p>"
+    )
 
 
 def _writing_guide() -> str:
@@ -945,7 +1013,10 @@ def main() -> None:
         source_docs = publication_snapshot.filter_documents(
             existing_docs, snapshot, "gallery",
         )
-        selected_images = select_image_documents(image_documents(source_docs))
+        selected_images = select_image_documents(
+            image_documents(source_docs),
+            preserve_order=bool(snapshot and isinstance(snapshot.get("gallery"), list)),
+        )
         stale_image_fields = construction_image_fields(existing_fields, source_docs)
         if args.refresh_images:
             if not selected_images:
@@ -1156,7 +1227,10 @@ def main() -> None:
 
     # ── Images ───────────────────────────────────────────────────────────
     images = image_documents(docs)
-    selected_images = select_image_documents(images)
+    selected_images = select_image_documents(
+        images,
+        preserve_order=bool(snapshot and isinstance(snapshot.get("gallery"), list)),
+    )
     if not args.skip_images and not args.dry_run:
         image_fields = upload_image_fields(site_id, slug, dev["name"], selected_images)
         field_data.update(image_fields)

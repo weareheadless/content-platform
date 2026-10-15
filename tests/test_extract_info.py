@@ -89,6 +89,79 @@ class LooksLikeRealTextTest(unittest.TestCase):
 
 
 class SourceFactsTest(unittest.TestCase):
+    def test_classifies_magia_unit_level_sale_as_resale_with_two_source_quotes(self):
+        text = (
+            "Departamento en Venta en Condominio Magia – Playa del Carmen\n"
+            "Precio: $319,000 USD\nConstrucción: 118 m²\n"
+            "Unidad lista para uso habitacional, renta vacacional o largo plazo."
+        )
+
+        facts = extract_info.extract_document_facts(text, "Magia 102G")
+
+        self.assertEqual(facts["listing_type"], "Resale")
+        self.assertEqual(
+            facts["listing_type_basis"], "unit_for_sale_ready_for_occupancy",
+        )
+        self.assertIn(facts["listing_type_source_quote"], text)
+        self.assertIn(facts["listing_type_supporting_quote"], text)
+
+    def test_explicit_presale_wins_over_ready_inventory_context(self):
+        facts = extract_info.extract_document_facts(
+            "Preventa de departamento en Playa del Carmen. Entrega 2028.",
+            "Example",
+        )
+
+        self.assertEqual(facts["listing_type"], "Presale")
+        self.assertEqual(facts["listing_type_basis"], "explicit_presale_term")
+
+    def test_for_sale_without_resale_or_ready_evidence_stays_unclassified(self):
+        facts = extract_info.extract_document_facts(
+            "Apartment for sale in Playa del Carmen, 2 bedrooms and 2 bathrooms.",
+            "Example",
+        )
+
+        self.assertIsNone(facts["listing_type"])
+        self.assertEqual(
+            facts["listing_type_basis"], "insufficient_source_evidence",
+        )
+
+    def test_conflicting_explicit_terms_stay_unclassified(self):
+        facts = extract_info.extract_document_facts(
+            "Resale or presale units available in Playa del Carmen.", "Example",
+        )
+
+        self.assertIsNone(facts["listing_type"])
+        self.assertTrue(facts["listing_type_conflict"])
+        self.assertEqual(
+            facts["listing_type_basis"], "conflicting_source_signals",
+        )
+
+    def test_normalizes_presale_before_resale_and_does_not_infer_from_delivery(self):
+        self.assertEqual(extract_info.normalize_listing_type("Pre-sale"), "Presale")
+        self.assertEqual(extract_info.normalize_listing_type("Resale"), "Resale")
+        self.assertIsNone(extract_info.normalize_listing_type("Inmediata"))
+
+    def test_document_extraction_overrides_model_type_with_verified_source_result(self):
+        text = (
+            "Departamento en Venta en Condominio Magia. "
+            "Unidad lista para uso habitacional. Construction Size: 118 m². "
+            "The bright apartment includes bedrooms and bathrooms in Playa del Carmen."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "magia.txt"
+            path.write_text(text, encoding="utf-8")
+            with mock.patch.object(extract_info, "_call_llm_json", return_value={
+                "listing_type": "Presale", "description": "Source summary",
+                "amenities": [], "confidence": 0.9,
+            }):
+                result = extract_info.extract_document_info(
+                    "Magia 102G", {"doc_type": "brochure", "text_path": str(path)},
+                )
+
+        self.assertEqual(result["listing_type"], "Resale")
+        self.assertEqual(result["listing_type_basis"], "unit_for_sale_ready_for_occupancy")
+        self.assertTrue(result["listing_type_checked"])
+
     def test_extracts_developer_total_and_completed_projects(self):
         text = (
             "The 5th project of Namus, one of the market top performers, "

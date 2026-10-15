@@ -697,6 +697,17 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                 "modified": d.get("modified_time"),
             })
 
+    # Build structured source facts before gallery selection so a documented
+    # resale can use the unit-listing image policy even when the canonical
+    # status field is blank or a generic "Development" label.
+    structured = _build_structured(slug, documents)
+    canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
+    listing_type = (
+        canonical_listing_type
+        if canonical_listing_type in {"Resale", "Presale", "Rental"}
+        else structured.get("listing_type") or canonical_listing_type
+    )
+
     # Image gallery — split marketing images from construction-progress shots.
     # Construction images keep their timestamps so users can see the
     # development's evolution over time.
@@ -728,14 +739,13 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                 "is_real_estate": d.get("is_real_estate", 1),
                 "path": d.get("drive_path"),
             })
-    listing_kind = str(dev.get("listing_type") or dev.get("status") or "").casefold()
-    rental_listing = listing_kind in {
-        "rental", "rent", "for rent", "long term rental", "short term rental",
-    }
+    rental_listing = listing_type == "Rental"
+    resale_listing = listing_type == "Resale"
     gallery = classifier.select_gallery_images(
-        gallery_candidates, limit=13 if rental_listing else 8,
-        fill_to_limit=rental_listing,
+        gallery_candidates, limit=13 if rental_listing else 10,
+        fill_to_limit=rental_listing or resale_listing,
         rental=rental_listing,
+        interior_first=resale_listing,
     )
     # Internal ranking metadata is not part of the public MCP payload.
     gallery = [{key: value for key, value in image.items()
@@ -756,9 +766,6 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
 
     # Basic info from extracted text (if present).
     basic_info = _extract_basic_info(documents)
-
-    # Structured extraction results (clean JSON from the cheap LLM).
-    structured = _build_structured(slug, documents)
 
     # Representative price/sqm per unit type (from the dedicated price_sqm
     # table — merged by source-document recency, newest source wins).
@@ -798,7 +805,8 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "delivery_status": dev.get("delivery_status"),
             "zone": dev.get("zone"),
             "developer": public_developer,
-            "status": dev.get("status"),
+            "status": listing_type or dev.get("status"),
+            "listing_type": listing_type,
             "last_verified": dev.get("last_verified"),
             "summary": dev.get("summary"),
             "price_range": dev.get("price_range"),
@@ -941,6 +949,8 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # those facts from the same local source text so existing developments do
     # not lose facts that are already present in their brochure.
     fact_text_parts = []
+    listing_type_observations = []
+    source_listing_type_conflicts = []
     dimension_fields = (
         "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
         "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
@@ -975,6 +985,32 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
                 source_facts = extract_info.extract_document_facts(
                     source_text, slug.replace("-", " "),
                 )
+                # Only primary listing materials can determine the listing
+                # type. A developer profile or technical document mentioning
+                # a different project's presale/resale is not evidence about
+                # this unit.
+                if (document.get("doc_type") in {
+                        "brochure", "price_list", "availability_map",
+                } and source_facts.get("listing_type")):
+                    listing_type_observations.append({
+                        "value": source_facts["listing_type"],
+                        "basis": source_facts.get("listing_type_basis"),
+                        "source_kind": "document",
+                        "source_document": document.get("drive_name"),
+                        "source_id": document.get("drive_file_id"),
+                        "source_quote": source_facts.get("listing_type_source_quote"),
+                        "supporting_quote": source_facts.get("listing_type_supporting_quote"),
+                    })
+                elif (document.get("doc_type") in {
+                        "brochure", "price_list", "availability_map",
+                } and source_facts.get("listing_type_conflict")):
+                    source_listing_type_conflicts.append({
+                        "source_kind": "document",
+                        "source_document": document.get("drive_name"),
+                        "source_id": document.get("drive_file_id"),
+                        "presale_quote": source_facts.get("listing_type_source_quote"),
+                        "resale_quote": source_facts.get("listing_type_supporting_quote"),
+                    })
                 for field in dimension_fields:
                     value = source_facts.get(field)
                     if value is None:
@@ -1009,6 +1045,41 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     for extraction in extractions:
         data = extraction.get("data") or {}
         file_id = str(extraction.get("drive_file_id") or "")
+        listing_type_value = extract_info.normalize_listing_type(
+            data.get("listing_type") if isinstance(data, dict) else None,
+        )
+        source_text = document_text_by_id.get(file_id)
+        if (listing_type_value in {"Resale", "Presale"}
+                and source_text
+                and _extraction_type(extraction) in {
+                    "brochure", "price_list", "availability_map",
+                }):
+            normalized_source = " ".join(source_text.split()).casefold()
+            quote = " ".join(str(data.get("listing_type_source_quote") or "").split())
+            support = " ".join(str(data.get("listing_type_supporting_quote") or "").split())
+            basis = str(data.get("listing_type_basis") or "")
+            quotes_verified = bool(quote) and quote.casefold() in normalized_source
+            if basis == "unit_for_sale_ready_for_occupancy":
+                quotes_verified = (
+                    quotes_verified and bool(support)
+                    and support.casefold() in normalized_source
+                )
+            if quotes_verified:
+                observation = {
+                    "value": listing_type_value,
+                    "basis": basis,
+                    "source_kind": "extraction",
+                    "source_document": document_names.get(file_id),
+                    "source_id": file_id,
+                    "source_quote": quote,
+                    "supporting_quote": support or None,
+                }
+                if not any(
+                    item.get("source_id") == file_id
+                    and item.get("value") == listing_type_value
+                    for item in listing_type_observations
+                ):
+                    listing_type_observations.append(observation)
         for field in dimension_fields:
             value = data.get(field) if isinstance(data, dict) else None
             if value is None:
@@ -1338,6 +1409,19 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     confidences = [e["data"].get("confidence") for e in extractions
                    if e["data"].get("confidence") is not None]
     confidence = min(confidences) if confidences else None
+    listing_type_values = {
+        item.get("value") for item in listing_type_observations
+        if item.get("value") in {"Resale", "Presale"}
+    }
+    listing_type = next(iter(listing_type_values)) if len(listing_type_values) == 1 else None
+    listing_type_conflicts = list(source_listing_type_conflicts)
+    if len(listing_type_values) > 1:
+        listing_type_conflicts.extend(listing_type_observations)
+    listing_type_evidence = (
+        [item for item in listing_type_observations
+         if item.get("value") == listing_type]
+        if listing_type else []
+    )
 
     return {
         "price_range": price_range,
@@ -1362,6 +1446,9 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "total_units_source": total_units_source,
         "completed_projects": completed_projects,
         "developer_experience_years": experience_years,
+        "listing_type": listing_type,
+        "listing_type_evidence": listing_type_evidence,
+        "listing_type_conflicts": listing_type_conflicts,
         "amenities": amenities,
         "region": region,
         "description": description,

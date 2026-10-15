@@ -758,6 +758,106 @@ _EXPERIENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Listing classification is deliberately source-first. "For sale" alone is
+# not enough to distinguish a resale from developer inventory; a specific
+# unit-for-sale listing is treated as resale only when the same source also
+# says the unit is ready for occupancy/use. Pre-sale and resale terms, when
+# present, are stronger than that contextual fallback.
+_PRESALE_LISTING_RE = re.compile(
+    r"\b(?:pre[\s-]?sale|pre[\s-]?venta|preventa|off[\s-]?plan)\b",
+    re.IGNORECASE,
+)
+_RESALE_LISTING_RE = re.compile(
+    r"\b(?:re[\s-]?sale|reventa|reventas|second[\s-]?hand|pre[\s-]?owned|"
+    r"used\s+(?:home|house|condo|condominium|apartment|property)|"
+    r"propiedad\s+usada|de\s+segunda\s+mano)\b",
+    re.IGNORECASE,
+)
+_UNIT_FOR_SALE_RE = re.compile(
+    r"\b(?:apartments?|condos?|condominiums?|units?|properties?|"
+    r"departamentos?|condominios?|inmuebles?|viviendas?)\b"
+    r"[^\n.;]{0,90}?\b(?:for\s+sale|en\s+venta|a\s+la\s+venta)\b",
+    re.IGNORECASE,
+)
+_READY_UNIT_RE = re.compile(
+    r"\b(?:ready\s+to\s+(?:move\s+in|occupy|use)|ready\s+for\s+occupancy|"
+    r"turnkey\s+ready|(?:unit|unidad|apartment|departamento|property|propiedad)"
+    r"\s+(?:is\s+|est[aá]\s+)?(?:ready|list[oa])\s+para\s+"
+    r"(?:use|uso|habitar|ocuparse|vivir)|lista\s+para\s+"
+    r"(?:habitar|ocuparse|vivir)|entrega\s+inmediata)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_listing_type(value: object) -> str | None:
+    """Normalize known sale-listing labels without guessing from delivery."""
+    text = " ".join(str(value or "").strip().casefold().split())
+    if not text:
+        return None
+    if _PRESALE_LISTING_RE.search(text) or text in {
+        "preventa", "pre venta", "presale", "pre sale", "pre-sale",
+    }:
+        return "Presale"
+    if _RESALE_LISTING_RE.search(text) or text in {"resale", "re sale", "re-sale"}:
+        return "Resale"
+    if text in {"development", "new development", "new build", "new construction"}:
+        return "Development"
+    if text in {"rental", "rent", "for rent", "long term rental", "short term rental"}:
+        return "Rental"
+    return None
+
+
+def _listing_type_facts(text: str) -> dict:
+    """Classify only source-supported presale/resale language and retain quotes."""
+    text = public_document_text(text)
+    presale = _PRESALE_LISTING_RE.search(text)
+    resale = _RESALE_LISTING_RE.search(text)
+    if presale and resale:
+        return {
+            "listing_type": None,
+            "listing_type_basis": "conflicting_source_signals",
+            "listing_type_source_quote": " ".join(presale.group(0).split()),
+            "listing_type_supporting_quote": " ".join(resale.group(0).split()),
+            "listing_type_conflict": True,
+        }
+    if presale:
+        return {
+            "listing_type": "Presale",
+            "listing_type_basis": "explicit_presale_term",
+            "listing_type_source_quote": " ".join(presale.group(0).split()),
+            "listing_type_supporting_quote": None,
+            "listing_type_conflict": False,
+        }
+    if resale:
+        return {
+            "listing_type": "Resale",
+            "listing_type_basis": "explicit_resale_term",
+            "listing_type_source_quote": " ".join(resale.group(0).split()),
+            "listing_type_supporting_quote": None,
+            "listing_type_conflict": False,
+        }
+
+    # A singular property-for-sale heading plus an explicit ready-to-use /
+    # occupancy statement distinguishes a listed existing unit from a general
+    # development brochure. Neither signal by itself is sufficient.
+    unit_sale = _UNIT_FOR_SALE_RE.search(text)
+    ready = _READY_UNIT_RE.search(text)
+    if unit_sale and ready:
+        return {
+            "listing_type": "Resale",
+            "listing_type_basis": "unit_for_sale_ready_for_occupancy",
+            "listing_type_source_quote": " ".join(unit_sale.group(0).split()),
+            "listing_type_supporting_quote": " ".join(ready.group(0).split()),
+            "listing_type_conflict": False,
+        }
+    return {
+        "listing_type": None,
+        "listing_type_basis": "insufficient_source_evidence",
+        "listing_type_source_quote": None,
+        "listing_type_supporting_quote": None,
+        "listing_type_conflict": False,
+    }
+
 _INTERIOR_AREA_LABEL_RE = re.compile(
     r"(?im)^\s*(?:construction(?:\s+size)?|built(?:\s+area)?|"
     r"interior(?:\s+area)?|unit(?:\s+interior)?\s+area|"
@@ -1053,6 +1153,7 @@ def extract_document_facts(text: str, development_name: str = "") -> dict:
         return {}
 
     facts: dict = _document_dimension_facts(text)
+    facts.update(_listing_type_facts(text))
     developer_name = None
     for pattern in (_DEVELOPER_PROJECT_RE, _DEVELOPER_LABEL_RE):
         match = pattern.search(text)
@@ -1167,7 +1268,18 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
         # the rendered pages directly and returns the same structured summary
         # (description, amenities, delivery, price_range...), which captures
         # the details that live in the images.
-        return _vision_full_extraction(dev_name, doc)
+        vision_result = _vision_full_extraction(dev_name, doc)
+        if vision_result is not None:
+            # A vision-only pass has no independently searchable source text
+            # with which to verify a listing-type quote. Leave the type
+            # unclassified rather than accepting an unverified guess.
+            vision_result["listing_type"] = None
+            vision_result["listing_type_basis"] = "unverified_vision_only"
+            vision_result["listing_type_source_quote"] = None
+            vision_result["listing_type_supporting_quote"] = None
+            vision_result["listing_type_conflict"] = False
+            vision_result["listing_type_checked"] = True
+        return vision_result
 
     # Cap input text: deepseek-v4-flash burns its token budget on reasoning
     # over long garbled OCR text (finish_reason='length', empty output).
@@ -1211,6 +1323,12 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             "description": "",
             "delivery": None,
             "financing_plan": None,
+            "listing_type": source_facts.get("listing_type"),
+            "listing_type_basis": source_facts.get("listing_type_basis"),
+            "listing_type_source_quote": source_facts.get("listing_type_source_quote"),
+            "listing_type_supporting_quote": source_facts.get("listing_type_supporting_quote"),
+            "listing_type_conflict": bool(source_facts.get("listing_type_conflict")),
+            "listing_type_checked": True,
             "confidence": 0.1,
         }
 
@@ -1244,6 +1362,15 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     # These are extracted from the same source text, not inferred from model
     # output or from the number of price/sqm columns.
     source_facts = extract_document_facts(text, dev_name)
+    # Never let a generative summary guess this categorical field. The type
+    # and its evidence are derived from the same source text by the constrained
+    # classifier above; ambiguous/unsupported documents stay unclassified.
+    result["listing_type"] = source_facts.get("listing_type")
+    result["listing_type_basis"] = source_facts.get("listing_type_basis")
+    result["listing_type_source_quote"] = source_facts.get("listing_type_source_quote")
+    result["listing_type_supporting_quote"] = source_facts.get("listing_type_supporting_quote")
+    result["listing_type_conflict"] = bool(source_facts.get("listing_type_conflict"))
+    result["listing_type_checked"] = True
     for field in ("developer_name", "total_units", "total_units_source",
                   "developer_experience_years", "size_m2_min", "size_m2_max",
                   "lot_area_m2_min", "lot_area_m2_max", "bedrooms_min",

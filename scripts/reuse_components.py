@@ -406,11 +406,13 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
                          total_units: int | None = None,
                          total_units_source: str | None = None,
                          completed_projects: list[str] | None = None,
-                         developer_experience_years: int | None = None,
-                         lot_area_m2: float | None = None,
-                         operating_costs: list[dict] | None = None,
-                         investment_metrics: list[dict] | None = None,
-                         allow_market_estimate: bool = False) -> dict:
+                          developer_experience_years: int | None = None,
+                          lot_area_m2: float | None = None,
+                          operating_costs: list[dict] | None = None,
+                          investment_metrics: list[dict] | None = None,
+                          listing_type_source_quote: str | None = None,
+                          listing_type_supporting_quote: str | None = None,
+                          allow_market_estimate: bool = False) -> dict:
     """Run the investment-brief generator with MCP provider routing.
 
     This calls `intelligence/generate_investment_brief.generate_investment_brief`
@@ -430,6 +432,9 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
             garage_spaces=garage_spaces,
             operating_costs=operating_costs or [],
             developer_name=developer_name, investment_metrics=investment_metrics or [],
+            listing_type=listing_type,
+            listing_type_source_quote=listing_type_source_quote,
+            listing_type_supporting_quote=listing_type_supporting_quote,
         )
 
     gib = _gib
@@ -493,10 +498,22 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
     )
 
     if not result:
-        return {"investment_thesis_html": "", "investment_summary_html": "",
-                "rating": None, "rating_score": None,
-                "developer_name": None, "verified_developer_name": verified_developer_name,
-                "delivery_date": None}
+        # A failed Search or writer call must never fall through to a generic
+        # rating in the completion script. Keep the type-aware source facts
+        # and clearly state that market returns were not established.
+        return source_only_investment_analysis(
+            dev_name, city, property_type, price_usd_range_display,
+            price_usd_min, unit_types, description, delivery,
+            surface_m2=surface_m2, lot_area_m2=lot_area_m2,
+            bedrooms=bedrooms, bathrooms=bathrooms,
+            garage_spaces=garage_spaces,
+            operating_costs=operating_costs or [],
+            developer_name=developer_name,
+            investment_metrics=investment_metrics or [],
+            listing_type=listing_type,
+            listing_type_source_quote=listing_type_source_quote,
+            listing_type_supporting_quote=listing_type_supporting_quote,
+        )
 
     return {
         "investment_thesis_html": result.get("html") or "",
@@ -517,6 +534,9 @@ def source_only_investment_analysis(
     bathrooms: float | None = None, garage_spaces: int | None = None,
     operating_costs: list[dict], developer_name: str | None = None,
     investment_metrics: list[dict] | None = None,
+    listing_type: str | None = None,
+    listing_type_source_quote: str | None = None,
+    listing_type_supporting_quote: str | None = None,
 ) -> dict:
     """Build a conservative investment section using only structured facts."""
     h = html.escape
@@ -539,6 +559,42 @@ def source_only_investment_analysis(
         facts.append(f"Delivery/availability: {h(delivery)}")
     if developer_name:
         facts.append(f"Developer stated in source: {h(developer_name)}")
+    normalized_type = str(listing_type or "").strip().casefold()
+    if normalized_type in {"resale", "re-sale", "re sale"}:
+        type_label = "Resale / existing-unit listing"
+        type_context = (
+            "This is treated as a resale of a specific existing unit, not a new-development "
+            "sales-velocity case. Verify title, physical condition, condominium records, and "
+            "operating costs as due-diligence items; none is presented here as a known defect."
+        )
+    elif normalized_type in {"presale", "pre-sale", "pre sale", "preventa", "pre venta"}:
+        type_label = "Presale / development listing"
+        type_context = (
+            "This is treated as a presale/development listing. Verify contract protections, "
+            "payment schedule, construction status, and delivery commitments before estimating returns."
+        )
+    elif normalized_type == "development":
+        type_label = "Development listing; presale/resale subtype not established"
+        type_context = (
+            "The supplied evidence does not establish a more specific presale or resale subtype. "
+            "No delivery-stage or secondary-market assumption is made."
+        )
+    else:
+        type_label = "Presale/resale type not established"
+        type_context = (
+            "The supplied evidence does not establish whether this is a presale or resale. "
+            "No development-stage or secondary-market assumption is made."
+        )
+    facts.append(f"Listing type: {h(type_label)}")
+    type_quotes = [quote for quote in (
+        listing_type_source_quote, listing_type_supporting_quote,
+    ) if str(quote or "").strip()]
+    type_evidence = (
+        " Source classification evidence: "
+        + "; ".join(f'“{h(str(quote).strip())}”' for quote in type_quotes)
+        + "."
+        if type_quotes else ""
+    )
     source_costs = []
     for cost in operating_costs:
         if not isinstance(cost, dict) or not cost.get("source_quote"):
@@ -556,7 +612,7 @@ def source_only_investment_analysis(
         ppb = price_usd_min / surface_m2
     source_paragraph = (
         "The following is a source-based asset summary, not an investment recommendation. "
-        "The listing source identifies this property as "
+        + type_context + type_evidence + " The listing source identifies this property as "
         f"{h(property_type or 'property')} in {h(city or 'the stated location')}. "
         + (h(description) if description else "No detailed property description was extracted.")
     )
@@ -604,7 +660,7 @@ def source_only_investment_analysis(
         + fact_list + cost_html + metric_html + f"<p>{h(financial_gap)}</p></div>"
     )
     summary = (
-        "<div><p>Source facts only: "
+        "<div><p>Source facts only — " + h(type_label) + ": "
         + "; ".join(facts[:6])
         + ".</p><p>No source-verified ROI or rental-yield figure is available; none is estimated.</p></div>"
     )
@@ -617,6 +673,7 @@ def source_only_investment_analysis(
         "verified_developer_name": developer_name,
         "delivery_date": delivery,
         "source_only": True,
+        "listing_type": type_label,
     }
 
 

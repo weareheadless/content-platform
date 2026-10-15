@@ -55,6 +55,12 @@ db.init_db()
 load_dotenv("/MCP/.env")
 load_dotenv("/REAIupdate/.env", override=True)
 
+# Reused SEO, Webflow, and neighborhood components are maintained in this
+# sibling checkout; the durable MCP worker starts with /MCP as its cwd.
+_REAI_ROOT = Path(os.getenv("REAI_ROOT") or "/REAIupdate")
+if _REAI_ROOT.is_dir() and str(_REAI_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REAI_ROOT))
+
 from webflow import webflow_sync as ws  # noqa: E402
 from mcp_server import extractor as mcp_extractor  # noqa: E402
 import reuse_components as rc  # noqa: E402
@@ -449,6 +455,15 @@ def main() -> None:
     # (e.g. an unrelated developer's portfolio) are excluded.
     profile_sources = _developer_profile_sources(slug, docs)
     dev_profile_path = profile_sources[0] if profile_sources else None
+    canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
+    listing_type = (
+        canonical_listing_type
+        if canonical_listing_type in {"Resale", "Presale", "Rental"}
+        else structured.get("listing_type") or canonical_listing_type
+        or dev.get("status") or "UNKNOWN"
+    )
+    listing_type_evidence = structured.get("listing_type_evidence") or []
+    listing_type_evidence = listing_type_evidence[0] if listing_type_evidence else {}
     ia = rc.investment_analysis(
         dev["name"], dev.get("location") or "Riviera Maya",
         dev.get("property_type") or "Condominium",
@@ -472,7 +487,9 @@ def main() -> None:
                     else None),
           bathrooms=structured.get("bathrooms"),
           garage_spaces=structured.get("garage_spaces"),
-          listing_type=dev.get("status") or "DEVELOPMENT",
+          listing_type=listing_type,
+          listing_type_source_quote=listing_type_evidence.get("source_quote"),
+          listing_type_supporting_quote=listing_type_evidence.get("supporting_quote"),
          operating_costs=structured.get("operating_costs") or [],
          investment_metrics=structured.get("investment_metrics") or [],
          zone=dev.get("zone"),

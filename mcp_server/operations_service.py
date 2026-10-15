@@ -1077,8 +1077,8 @@ def save_mcp_gallery(dev_slug: str, *, revision: int, images: list,
     """Persist a source-backed gallery selection as an MCP draft override."""
     if not isinstance(images, list):
         raise ValueError("images must be a list")
-    if len(images) > 8:
-        raise ValueError("no more than 8 marketing images may be selected")
+    if len(images) > 10:
+        raise ValueError("no more than 10 marketing images may be selected")
 
     candidates = _image_candidate_data(dev_slug)
     by_id = {item["id"]: item for item in candidates if item["id"]}

@@ -470,6 +470,15 @@ _RENTAL_GALLERY_SCENE_SCORES = {
     "exterior": 38, "floor_plan": 32, "hallway": 25, "render": 20,
     "unknown": 15,
 }
+_UNIT_LISTING_GALLERY_SCENE_SCORES = {
+    # For an existing-unit sale, start with a wide living-area image, then
+    # show kitchens/bedrooms; amenities should support rather than dominate.
+    "living": 160, "kitchen": 134, "bedroom": 128, "showroom": 122,
+    "interior": 112, "balcony": 104, "bathroom": 92, "pool": 78,
+    "gym": 72, "other_amenity": 68, "garden": 66, "building": 62,
+    "exterior": 62, "floor_plan": 58, "hallway": 42, "render": 35,
+    "unknown": 20,
+}
 _GALLERY_SCENE_LIMITS = {
     "pool": 2, "garden": 2, "building": 2, "balcony": 2, "kitchen": 2, "living": 2,
     "bedroom": 2, "gym": 1, "bathroom": 1, "hallway": 1,
@@ -482,9 +491,18 @@ _RENTAL_GALLERY_SCENE_LIMITS = {
     "interior": 4, "bathroom": 2, "balcony": 2, "building": 1,
     "exterior": 1, "garden": 1, "pool": 1,
 }
+_UNIT_LISTING_GALLERY_SCENE_LIMITS = {
+    **_GALLERY_SCENE_LIMITS,
+    "pool": 1, "garden": 1, "building": 1, "balcony": 1,
+    "kitchen": 2, "living": 2, "bedroom": 2, "gym": 1,
+    "bathroom": 1, "hallway": 1, "other_amenity": 1,
+    "exterior": 1, "interior": 1, "showroom": 1,
+    "render": 1, "floor_plan": 1, "unknown": 1,
+}
 
 
-def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
+def gallery_image_assessment(image: dict, *, rental: bool = False,
+                             interior_first: bool = False) -> dict:
     """Rank a classified gallery photo by subject usefulness and redundancy.
 
     Vision captions/categories are the primary signal. Filename keyword scores
@@ -529,7 +547,12 @@ def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
     # Captioned visual analysis outranks filename heuristics. Only use the
     # older classifier when there is no caption/category signal to work from.
     analyzed = bool(caption.strip() or category)
-    score = (_RENTAL_GALLERY_SCENE_SCORES if rental else _GALLERY_SCENE_SCORES).get(scene, 30)
+    if rental:
+        score = _RENTAL_GALLERY_SCENE_SCORES.get(scene, 30)
+    elif interior_first:
+        score = _UNIT_LISTING_GALLERY_SCENE_SCORES.get(scene, 30)
+    else:
+        score = _GALLERY_SCENE_SCORES.get(scene, 30)
     if analyzed and category == "showroom" and scene in {"bedroom", "kitchen", "living", "interior"}:
         score += 5
     if analyzed and category == "exterior":
@@ -552,6 +575,13 @@ def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
     for term, points in quality_terms.items():
         if term in searchable_all:
             score += points
+    if any(term in searchable_caption for term in (
+        "storage closet", "utility closet", "cleaning tools", "cleaning supplies",
+    )):
+        # A closet photo can document storage, but it should not outrank a
+        # living room, kitchen, bedroom, bathroom, or outdoor amenity in the
+        # public marketing gallery.
+        score -= 90
     if rental and re.search(r"\bstudio\s+interior\b", searchable_caption):
         # A comprehensive shot of the offered unit is a better rental hero
         # image than another pool/exterior angle.
@@ -579,7 +609,8 @@ def gallery_image_assessment(image: dict, *, rental: bool = False) -> dict:
 
 def select_gallery_images(images: list[dict], limit: int = 8, *,
                           fill_to_limit: bool = False,
-                          rental: bool = False) -> list[dict]:
+                          rental: bool = False,
+                          interior_first: bool = False) -> list[dict]:
     """Select a ranked but visually balanced set; never let one room dominate.
 
     The selector uses existing vision captions/categories, subject-specific
@@ -603,7 +634,9 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
             "path": image.get("path") or image.get("drive_path"),
         }) <= IMAGE_SCORE_EXCLUDED:
             continue
-        assessment = gallery_image_assessment(image, rental=rental)
+        assessment = gallery_image_assessment(
+            image, rental=rental, interior_first=interior_first,
+        )
         candidates.append({"index": index, "image": image, **assessment})
 
     # Without captions or scene cues in filenames there is no reliable way to
@@ -643,13 +676,25 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
     family_counts: dict[str, int] = {}
     duplicate_keys: set[str] = set()
     selected = []
-    scene_limits = _RENTAL_GALLERY_SCENE_LIMITS if rental else _GALLERY_SCENE_LIMITS
-    rental_interior_target = max(0, limit - min(2, limit)) if rental else 0
+    prioritize_interiors = rental or interior_first
+    scene_limits = (
+        _UNIT_LISTING_GALLERY_SCENE_LIMITS if interior_first
+        else _RENTAL_GALLERY_SCENE_LIMITS if rental
+        else _GALLERY_SCENE_LIMITS
+    )
+    interior_target = (
+        max(0, limit - min(2 if rental else 3, limit))
+        if prioritize_interiors else 0
+    )
     while candidates and len(selected) < limit:
         eligible = [item for item in candidates
                     if scene_counts.get(item["scene"], 0)
                     < scene_limits.get(item["scene"], 1)]
-        if rental and len(selected) < rental_interior_target:
+        if interior_first and len(selected) >= interior_target:
+            non_interior = [item for item in eligible if item["family"] != "interior"]
+            if non_interior:
+                eligible = non_interior
+        elif prioritize_interiors and len(selected) < interior_target:
             interior_eligible = [item for item in eligible if item["family"] == "interior"]
             if interior_eligible:
                 eligible = interior_eligible
@@ -673,7 +718,8 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
         if best["duplicate_key"] and best["duplicate_key"] in duplicate_keys:
             candidates.remove(best)
             continue
-        if selected and marginal(best)[0] < 45:
+        if (selected and marginal(best)[0] < 45 and not interior_first
+                and not (prioritize_interiors and len(selected) < interior_target)):
             break
         selected.append(best["image"])
         scene_counts[best["scene"]] = scene_counts.get(best["scene"], 0) + 1

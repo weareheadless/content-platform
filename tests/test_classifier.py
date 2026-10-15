@@ -207,6 +207,37 @@ class GalleryCurationTest(unittest.TestCase):
             for image in selected
         ), 2)
 
+    def test_resale_gallery_puts_unit_interiors_before_at_most_two_outdoor_scenes(self):
+        images = [
+            {"name": "bedroom-1.jpg", "category": "interior", "caption": "Primary bedroom with large windows"},
+            {"name": "bedroom-2.jpg", "category": "interior", "caption": "Second bedroom with wardrobe"},
+            {"name": "living.jpg", "category": "interior", "caption": "Living room connected to dining area"},
+            {"name": "kitchen.jpg", "category": "interior", "caption": "Kitchen with stone counter"},
+            {"name": "bathroom.jpg", "category": "interior", "caption": "Bathroom with walk-in shower"},
+            {"name": "hallway.jpg", "category": "interior", "caption": "Entry hallway with storage"},
+            {"name": "room.jpg", "category": "interior", "caption": "Bright apartment interior with natural light"},
+            {"name": "model.jpg", "category": "showroom", "caption": "Furnished model unit with living area"},
+            {"name": "storage.jpg", "category": "interior", "caption": "Small storage closet with wooden shelves and cleaning tools"},
+            {"name": "pool.jpg", "category": "amenity", "caption": "Swimming pool with lounge chairs"},
+            {"name": "garden.jpg", "category": "amenity", "caption": "Garden lounge with palm trees"},
+            {"name": "facade.jpg", "category": "exterior", "caption": "Condominium building exterior"},
+        ]
+
+        selected = classifier.select_gallery_images(
+            images, limit=10, fill_to_limit=True, interior_first=True,
+        )
+
+        self.assertEqual(len(selected), 10)
+        self.assertNotIn("storage.jpg", {image["name"] for image in selected})
+        self.assertTrue(all(
+            classifier.gallery_image_assessment(image, interior_first=True)["family"] == "interior"
+            for image in selected[:7]
+        ))
+        self.assertTrue(all(
+            classifier.gallery_image_assessment(image, interior_first=True)["family"] != "interior"
+            for image in selected[7:]
+        ))
+
     def test_rental_selector_can_promote_balcony_views_as_a_distinct_scene(self):
         image = {"name": "view.jpg", "category": "exterior",
                  "caption": "Balcony view overlooking town and ocean"}

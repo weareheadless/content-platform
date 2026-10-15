@@ -102,6 +102,33 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertEqual(name, "Acceso.webp")
         self.assertEqual(mime, "image/webp")
 
+    def test_webflow_slider_keeps_all_ten_images_in_curated_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            selected = []
+            for index in range(10):
+                path = Path(tmp) / f"image-{index}.jpg"
+                path.write_bytes(b"image")
+                selected.append({
+                    "drive_name": f"IMG_{index:04d}.jpg",
+                    "local_path": str(path),
+                    "caption": f"Curated view {index}",
+                    "caption_category": "interior" if index < 7 else "amenity",
+                })
+
+            with mock.patch.object(
+                create_listing_from_mcp, "upload_image",
+                side_effect=lambda _site, _path, name, _mime: f"https://assets.test/{name}",
+            ):
+                fields = create_listing_from_mcp.upload_image_fields(
+                    "site", "magia-102g", "Magia 102G", selected,
+                )
+
+        self.assertEqual(len(fields["slider-images"]), 10)
+        self.assertEqual(
+            [image["alt"] for image in fields["slider-images"]],
+            [f"Curated view {index}" for index in range(10)],
+        )
+
     def test_image_selection_retains_an_amenity_image(self):
         images = [{"drive_file_id": str(i)} for i in range(10)]
         images.append({"drive_file_id": "amenity", "caption_category": "amenity"})
@@ -110,6 +137,25 @@ class ListingPipelineScriptTest(unittest.TestCase):
 
         self.assertEqual(len(selected), 10)
         self.assertIn("amenity", {doc["drive_file_id"] for doc in selected})
+
+    def test_image_selection_preserves_approved_pinned_gallery_order(self):
+        images = [
+            {"drive_file_id": "living", "drive_name": "Living room.jpg",
+             "is_real_estate": 1},
+            {"drive_file_id": "bedroom", "drive_name": "Bedroom.jpg",
+             "is_real_estate": 1},
+            {"drive_file_id": "pool", "drive_name": "Pool.jpg",
+             "is_real_estate": 1},
+        ]
+
+        selected = create_listing_from_mcp.select_image_documents(
+            images, limit=10, preserve_order=True,
+        )
+
+        self.assertEqual(
+            [doc["drive_file_id"] for doc in selected],
+            ["living", "bedroom", "pool"],
+        )
 
     def test_image_selection_excludes_construction_updates(self):
         images = [
@@ -574,6 +620,39 @@ class ListingPipelineScriptTest(unittest.TestCase):
 
         self.assertNotIn("THE AGENCY", "\n".join(prompts))
 
+    def test_resale_introduction_uses_verified_type_and_avoids_market_claims(self):
+        prompts = []
+
+        def fake_llm(prompt, max_tokens=1024, json_mode=False):
+            prompts.append(prompt)
+            if json_mode:
+                return ('{"wellness_and_recreation_html":"<p>Wellness</p>",'
+                        '"services_and_comfort_html":"<p>Services</p>",'
+                        '"social_and_entertainment_html":"<p>Social</p>"}')
+            return "<p>Section</p>"
+
+        with mock.patch.object(create_listing_from_mcp, "_llm", side_effect=fake_llm):
+            sections = create_listing_from_mcp.generate_html_sections(
+                {"name": "Magia 102G", "property_type": "Condo",
+                 "location": "Playa del Carmen", "status": "Resale"},
+                {"listing_type": "Resale", "size_m2_min": 118,
+                 "size_m2_max": 118, "bedrooms_min": 2, "bedrooms_max": 3,
+                 "description": "118 m² apartment; 2 bedrooms convertible to 3.",
+                 "listing_type_evidence": [{
+                     "source_quote": "Departamento en Venta",
+                     "supporting_quote": "Unidad lista para uso",
+                 }]},
+            )
+
+        introduction = sections["introduction_html"]
+        self.assertIn("classified as a resale", introduction)
+        self.assertIn("Departamento en Venta", introduction)
+        self.assertIn("Unidad lista para uso", introduction)
+        self.assertNotIn("consistent occupancy", introduction)
+        self.assertNotIn("tenant retention", introduction)
+        self.assertNotIn("long-term value appreciation", introduction)
+        self.assertEqual(len(prompts), 2)  # Vision + amenities; no generative intro call.
+
     def test_generated_html_converts_markdown_bold(self):
         self.assertEqual(
             create_listing_from_mcp._wrap_html(
@@ -858,7 +937,11 @@ class ListingPipelineScriptTest(unittest.TestCase):
             "completed_projects": [],
             "market_context": "unavailable",
             "rental_context": "unavailable",
-            "sources": [],
+            "sources": [{
+                "url": "https://www.gob.mx/market-context",
+                "source_type": "government",
+                "supports": "A dated government market context fact.",
+            }],
         })
         writer_response_text = json.dumps({
             "analysis_html": '<div class="report-container"><p>Thesis</p></div>',
@@ -893,6 +976,10 @@ class ListingPipelineScriptTest(unittest.TestCase):
              ]) as profile_analysis, \
              mock.patch.object(brief.types, "GoogleSearch", return_value=object()) as search, \
              mock.patch.object(brief.types, "Tool", return_value=search_tool) as tool, \
+             mock.patch.object(
+                 brief, "_grounding_urls",
+                 return_value={"https://gob.mx/market-context"},
+             ), \
              mock.patch.object(brief.types, "GenerateContentConfig",
                                return_value=search_config) as config:
             result = brief.generate_investment_brief({
@@ -921,7 +1008,7 @@ class ListingPipelineScriptTest(unittest.TestCase):
         tool.assert_called_once_with(google_search=search.return_value)
         config.assert_called_once_with(
             tools=[search_tool], temperature=0.0, max_output_tokens=1600,
-            response_mime_type="application/json",
+            response_mime_type="text/plain",
         )
         self.assertEqual(client.models.calls[0]["model"], brief.GEMINI_SEARCH_MODEL)
         self.assertEqual(client.models.calls[0]["config"], search_config)
@@ -940,6 +1027,54 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertIn("Thesis", result["html"])
         self.assertIn("width: 100%; max-width: none;", result["html"])
         self.assertEqual(result["rating_score"], 81)
+
+    def test_listing_type_detection_reads_canonical_nested_status(self):
+        brief = complete_listing_from_mcp.rc._gib
+
+        self.assertEqual(
+            brief.detect_listing_type({"development": {"status": "Resale"}}),
+            "RESALE",
+        )
+        self.assertEqual(
+            brief.detect_listing_type({"development": {"status": "Presale"}}),
+            "PRESALE",
+        )
+        self.assertEqual(
+            brief.detect_listing_type({
+                "listing_type": "DEVELOPMENT",
+                "development": {"status": "Resale"},
+            }),
+            "RESALE",
+        )
+        self.assertEqual(
+            brief.detect_listing_type({"listing_type": "Pre-sale"}),
+            "PRESALE",
+        )
+        self.assertEqual(brief.detect_listing_type({}), "UNKNOWN")
+
+    def test_brief_skips_writer_when_search_returns_no_grounded_source(self):
+        brief = complete_listing_from_mcp.rc._gib
+        empty_research = json.dumps({"sources": []})
+
+        class _Models:
+            def generate_content(self, **kwargs):
+                return SimpleNamespace(text=empty_research)
+
+        with mock.patch.object(brief, "GEMINI_API_KEY", "test-key"), \
+             mock.patch.object(
+                 brief, "get_gemini_client",
+                 return_value=SimpleNamespace(models=_Models()),
+             ), mock.patch.object(brief, "_grounding_urls", return_value=set()), \
+             mock.patch.object(brief, "analyze_developer_from_url", return_value=None), \
+             mock.patch.object(brief, "call_deepseek_text") as writer:
+            result = brief.generate_investment_brief({
+                "development_name": "Unverified listing",
+                "city": "Playa del Carmen",
+                "listing_type": "Resale",
+            })
+
+        self.assertIsNone(result)
+        writer.assert_not_called()
 
     def test_unverified_adverse_claims_are_removed_but_good_analysis_remains(self):
         brief = complete_listing_from_mcp.rc._gib
@@ -1040,6 +1175,24 @@ class ListingPipelineScriptTest(unittest.TestCase):
             )
 
         self.assertEqual(sources, [str(newer), str(older)])
+
+    def test_source_only_analysis_reflects_resale_classification_without_claiming_returns(self):
+        result = complete_listing_from_mcp.rc.source_only_investment_analysis(
+            "Magia 102G", "Playa del Carmen", "Condo", "$319,000 USD",
+            319000, "2 Bedrooms", "118 m² apartment ready for use", "Inmediata",
+            surface_m2=118, lot_area_m2=None, bedrooms=2,
+            operating_costs=[], listing_type="Resale",
+            listing_type_source_quote="Departamento en Venta en Condominio Magia",
+            listing_type_supporting_quote="Unidad lista para uso habitacional",
+        )
+
+        self.assertTrue(result["source_only"])
+        self.assertEqual(result["rating"], "Source facts only")
+        self.assertIsNone(result["rating_score"])
+        self.assertIn("Resale / existing-unit listing", result["investment_thesis_html"])
+        self.assertIn("Departamento en Venta", result["investment_thesis_html"])
+        self.assertIn("not a market comparison", result["investment_thesis_html"])
+        self.assertNotIn("project rejection", result["investment_thesis_html"].casefold())
 
 
 if __name__ == "__main__":
