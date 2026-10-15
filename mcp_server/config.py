@@ -317,6 +317,19 @@ WIRE_MAX_DEVS_PER_RUN = int(os.getenv("MCP_WIRE_MAX_DEVS_PER_RUN", "6"))
 WIRE_MAX_DOCS_PER_DEV = int(os.getenv("MCP_WIRE_MAX_DOCS_PER_DEV", "2"))
 WIRE_MAX_TEXT_CHARS = int(os.getenv("MCP_WIRE_MAX_TEXT_CHARS", "3000"))
 WIRE_MAX_TOKENS = int(os.getenv("MCP_WIRE_MAX_TOKENS", "900"))
+# Alert when an unresolved wire event sits behind the completion watermark for
+# longer than the generation cadence. Delivery reuses the explicitly opted-in
+# MCP lead-email recipients unless dedicated monitoring recipients are set.
+WIRE_HEALTH_ALERT_AFTER_HOURS = int(os.getenv("MCP_WIRE_HEALTH_ALERT_AFTER_HOURS", "1"))
+WIRE_HEALTH_EMAIL_RECIPIENTS = os.getenv(
+    "MCP_WIRE_HEALTH_EMAIL_RECIPIENTS",
+    os.getenv("MCP_LEAD_EMAIL_RECIPIENTS", os.getenv("RECIPIENT_EMAIL", "")),
+)
+WIRE_HEALTH_EMAIL_ENABLED = os.getenv(
+    "MCP_WIRE_HEALTH_EMAIL_ENABLED",
+    "true" if WIRE_HEALTH_EMAIL_RECIPIENTS else "false",
+).lower() == "true"
+WIRE_HEALTH_ALERT_SIGNATURE_KEY = "wire_health_alert_signature"
 # Generated wire images are copied here and served from WIRE_IMAGE_BASE_URL.
 WIRE_IMAGE_DIR = Path(os.getenv("MCP_WIRE_IMAGE_DIR", "/mnt/storage/reai_images_webp/wire"))
 WIRE_IMAGE_BASE_URL = os.getenv(

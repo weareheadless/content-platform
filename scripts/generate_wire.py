@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from mcp_server import config, db, wire  # noqa: E402
+from mcp_server import config, db, wire, wire_health  # noqa: E402
 
 
 def main() -> None:
@@ -71,6 +71,16 @@ def main() -> None:
     else:
         result = wire.generate_pending(max_devs=args.limit, only_dev=args.dev,
                                        dry_run=args.dry_run)
+        if not args.dry_run:
+            try:
+                result["wire_health"] = wire_health.check_and_alert()
+            except Exception as exc:
+                # Health reporting must not retroactively fail a generation
+                # batch that may already have safely published cards.
+                result["wire_health"] = {
+                    "status": "monitor_error",
+                    "error": type(exc).__name__,
+                }
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
 
 

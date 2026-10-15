@@ -6,10 +6,9 @@ Replaces the Qdrant/``news_processor`` feed path in two stages:
 * :func:`backfill_from_qdrant` copies the existing ``development_events``
   collection into ``wire_items`` once — no LLM calls, exact parity for history.
 * :func:`generate_pending` turns new catalog ``change_events`` into wire items
-  with **one batched LLM call per development per run**. A watermark row
-  (``wire_state:event_cursor``) guarantees every event is handled once; the
-  cursor never advances past the first failed group, so nothing is silently
-  lost, and a re-run resumes there.
+  with **one batched LLM call per development per run**. The global cursor is a
+  contiguous completion watermark; per-event outcomes retain exclusions and
+  retryable blocks so one unavailable source cannot hold up later developments.
 
 The public feed shape mirrors ``orchestrators/app.py::get_news_feed`` so the
 same frontend can switch between sources with an env flag.
@@ -123,6 +122,90 @@ def _event_category(event: dict) -> str | None:
                 return None
             return "General"
     return None
+
+
+def _explicit_false(value: object) -> bool:
+    """Recognize explicit false values without treating missing metadata as false."""
+    if value is False:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 0
+    return str(value).strip().lower() in {"0", "false", "no"} if value is not None else False
+
+
+def _event_evidence(event: dict, document: dict | None = None) -> dict:
+    """Small, auditable snapshot of event facts and current document eligibility."""
+    details = event.get("details") or {}
+    return {
+        "event_type": event.get("event_type"),
+        "file_id": details.get("file_id"),
+        "event_fresh_tag": details.get("fresh_tag"),
+        "event_is_real_estate": details.get("is_real_estate"),
+        "document": None if document is None else {
+            "exists": True,
+            "publicly_shareable": document.get("publicly_shareable", 1),
+            "is_real_estate": document.get("is_real_estate"),
+            "mime_type": document.get("mime_type"),
+            "fresh_tag": document.get("fresh_tag"),
+        },
+    }
+
+
+def reconcile_missing_sources_from_snapshot(
+    dev_slug: str, snapshot, *, run_id: int | None = None,
+) -> list[dict]:
+    """Resolve pending events only when a complete Drive listing proves absence.
+
+    A missing local document is normally retryable: the scanner may have seen
+    Drive before ingestion finished. Once a later *complete* snapshot of this
+    development's current source no longer contains the event's file id, the
+    file is no longer a valid public source for a new card. Record an auditable
+    terminal exclusion rather than retrying it forever or advancing the cursor
+    silently. Partial/failed snapshots never resolve missing sources.
+    """
+    if getattr(snapshot, "status", None) != "complete":
+        return []
+    observed_ids = {
+        str(item.get("id")) for item in (getattr(snapshot, "files", None) or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    cursor = int(db.get_wire_state(CURSOR_KEY, "0") or 0)
+    rows = db.get_conn().execute(
+        """SELECT e.* FROM change_events AS e
+             LEFT JOIN wire_event_outcomes AS o ON o.event_id=e.id
+            WHERE e.dev_slug=? AND e.id > ?
+              AND (o.event_id IS NULL OR o.status NOT IN ('processed', 'excluded'))
+              AND e.event_type IN (
+                  'file_added','file_changed','file_removed',
+                  'price_list_added','price_list_changed',
+                  'images_added','images_changed'
+              )
+            ORDER BY e.id""",
+        (dev_slug, cursor),
+    ).fetchall()
+    excluded = []
+    for row in rows:
+        event = dict(row)
+        details = db._decode_json(event.pop("details_json", None)) or {}
+        event["details"] = details
+        file_id = str(details.get("file_id") or "")
+        if not file_id or file_id in observed_ids:
+            continue
+        evidence = _event_evidence(event)
+        evidence.update({
+            "resolution": "file_absent_from_complete_drive_snapshot",
+            "snapshot_folder_id": getattr(snapshot, "folder_id", None),
+            "snapshot_file_count": len(observed_ids),
+            "snapshot_checked_at": db._now(),
+            "scanner_run_id": run_id,
+        })
+        db.set_wire_event_outcome(
+            int(event["id"]), dev_slug, "excluded",
+            reason="file_absent_from_complete_drive_snapshot",
+            details=evidence,
+        )
+        excluded.append({"event_id": int(event["id"]), "file_id": file_id})
+    return excluded
 
 
 def _group_events(events: list[dict], only_dev: str | None = None) -> list[dict]:
@@ -304,7 +387,7 @@ def _copy_gallery(dev_slug: str, group: dict, *, category: str | None = None,
     for key, document in ordered:
         if not str(document.get("mime_type") or "").lower().startswith("image/"):
             continue
-        if document.get("is_real_estate") == 0:
+        if _explicit_false(document.get("is_real_estate")):
             continue
         fresh_tag = str(document.get("fresh_tag") or "").lower()
         if category == "Construction":
@@ -544,16 +627,6 @@ def _metadata_only_items(dev: dict, docs: list[dict]) -> list[dict]:
     return list(items_by_category.values())
 
 
-def _missing_event_sources(group: dict, events: list[dict]) -> list[str]:
-    missing = []
-    for event in events:
-        details = event.get("details") or {}
-        file_id = details.get("file_id")
-        if file_id and not db.get_document_by_drive_id(group["dev_slug"], file_id):
-            missing.append(str(file_id))
-    return missing
-
-
 def _category_docs(docs: list[dict], category: str) -> list[dict]:
     non_images = [d for d in docs if not str(d.get("mime_type") or "").lower().startswith("image/")]
     exact = [d for d in non_images if d.get("category_hint") == category]
@@ -577,13 +650,53 @@ def repair_missing_photo_cards(*, dry_run: bool = False, lookback_events: int = 
     for group in _group_events(events):
         dev = db.get_development(group["dev_slug"]) or {"slug": group["dev_slug"]}
         for category in ("Construction", "Showroom"):
-            category_events = [
+            category_candidates = [
                 event for event in group["events"]
                 if _event_category(event) == category
                 and event.get("event_type") in {"images_added", "images_changed"}
             ]
+            if not category_candidates:
+                continue
+            category_events = []
+            for event in category_candidates:
+                event_id = int(event["id"])
+                outcome = db.get_wire_event_outcome(event_id)
+                if outcome and outcome.get("status") == "excluded":
+                    continue
+                details = event.get("details") or {}
+                file_id = details.get("file_id")
+                document = (db.get_document_by_drive_id(
+                    group["dev_slug"], str(file_id)) if file_id else None)
+                evidence = _event_evidence(event, document)
+                if not document:
+                    if not dry_run:
+                        db.set_wire_event_outcome(
+                            event_id, group["dev_slug"], "blocked",
+                            reason=("source_document_missing" if file_id
+                                    else "source_file_id_missing"),
+                            details=evidence,
+                        )
+                    continue
+                if (_explicit_false(document.get("publicly_shareable", 1))
+                        or _explicit_false(document.get("is_real_estate"))):
+                    if not dry_run:
+                        db.set_wire_event_outcome(
+                            event_id, group["dev_slug"], "excluded",
+                            reason=("document_not_publicly_shareable"
+                                    if _explicit_false(document.get("publicly_shareable", 1))
+                                    else "document_marked_not_real_estate"),
+                            details=evidence,
+                        )
+                    continue
+                category_events.append(event)
             if not category_events:
                 continue
+            photo_group = {
+                "dev_slug": group["dev_slug"],
+                "events": category_events,
+                "min_id": min(int(event["id"]) for event in category_events),
+                "max_id": max(int(event["id"]) for event in category_events),
+            }
             source_event_id = max(int(event["id"]) for event in category_events)
             existing = db.get_conn().execute(
                 "SELECT id FROM wire_items WHERE source='mcp_generator' "
@@ -593,11 +706,11 @@ def repair_missing_photo_cards(*, dry_run: bool = False, lookback_events: int = 
             if existing:
                 continue
             gallery = _copy_gallery(
-                group["dev_slug"], group, category=category, dry_run=dry_run,
+                group["dev_slug"], photo_group, category=category, dry_run=dry_run,
             )
             if not gallery:
                 continue
-            card = _image_item(dev, group, gallery, category)
+            card = _image_item(dev, photo_group, gallery, category)
             inserted = True if dry_run else db.insert_wire_item(card)
             if not inserted:
                 continue
@@ -612,191 +725,311 @@ def repair_missing_photo_cards(*, dry_run: bool = False, lookback_events: int = 
 
 def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None,
                      dry_run: bool = False) -> dict:
-    """Turn new change_events into wire items. Safe to re-run (watermark)."""
+    """Generate wire items with durable per-event outcomes and retryable blocks."""
     if not config.WIRE_ENABLED:
         return {"status": "disabled", "hint": "set MCP_WIRE_ENABLED=true"}
     cap = max_devs if max_devs is not None else config.WIRE_MAX_DEVS_PER_RUN
     cursor = int(db.get_wire_state(CURSOR_KEY, "0") or 0)
-    events = db.list_change_events(after_id=cursor, dev_slug=only_dev,
-                                   limit=EVENT_SCAN_LIMIT)
+    events = db.list_pending_wire_events(
+        after_id=cursor, dev_slug=only_dev, limit=EVENT_SCAN_LIMIT,
+    )
     if not events:
-        return {"status": "idle", "cursor": cursor,
+        advanced = cursor if dry_run else db.advance_wire_event_cursor(cursor)
+        if not dry_run and advanced != cursor:
+            db.set_wire_state(CURSOR_KEY, advanced)
+        return {"status": "idle", "cursor": advanced,
+                "cursor_before": cursor, "cursor_after": advanced,
                 "llm_calls": 0, "items_created": 0}
-    groups = _group_events(events)
 
-    planned, generated, llm_calls = [], 0, 0
-    llm_groups = 0
-    skipped_groups = 0
-    processed_upto = cursor
-    stopped_on = None
+    planned: list[dict] = []
+    generated = llm_calls = skipped_groups = 0
+    groups_attempted = 0
+    blocked_events: list[dict] = []
+    excluded_events: list[dict] = []
+    blocked_on = None
+
+    def record(event: dict, status: str, reason: str, evidence: dict | None = None) -> None:
+        nonlocal blocked_on
+        event_id = int(event["id"])
+        dev_slug = event.get("dev_slug")
+        if not dry_run:
+            db.set_wire_event_outcome(
+                event_id, dev_slug, status, reason=reason, details=evidence,
+            )
+        summary = {
+            "event_id": event_id,
+            "dev_slug": dev_slug,
+            "event_type": event.get("event_type"),
+            "reason": reason,
+        }
+        if status == "blocked":
+            blocked_events.append(summary)
+            if blocked_on is None:
+                blocked_on = dev_slug
+        elif status == "excluded":
+            excluded_events.append(summary)
+
+    # Events without a development cannot produce a public wire item. Resolve
+    # them explicitly so they do not pin the global completion watermark.
+    scoped_events = []
+    for event in events:
+        if event.get("dev_slug"):
+            scoped_events.append(event)
+        else:
+            record(event, "excluded", "development_slug_missing",
+                   _event_evidence(event))
+
+    groups = _group_events(scoped_events)
+    # Retryable old failures must not consume the event scan's first slots or
+    # a small per-run development cap ahead of never-attempted work.
+    groups.sort(key=lambda group: (
+        0 if any(event.get("wire_outcome_status") is None
+                 for event in group["events"]) else 1,
+        group["min_id"],
+    ))
+
     for group in groups:
-        newsworthy = [e for e in group["events"] if _event_category(e)]
-        if not newsworthy:
-            # Nothing to say: advance past the group without an LLM call.
-            if not dry_run:
-                processed_upto = group["max_id"]
-            skipped_groups += 1
+        dev_slug = group["dev_slug"]
+        dev = db.get_development(dev_slug) or {"slug": dev_slug}
+        active_events = []
+        documents_by_event: dict[int, dict] = {}
+
+        for event in group["events"]:
+            category_hint = _event_category(event)
+            if not category_hint:
+                record(event, "processed", "not_newsworthy",
+                       _event_evidence(event))
+                continue
+            details = event.get("details") or {}
+            file_id = details.get("file_id")
+            if not file_id:
+                record(event, "blocked", "source_file_id_missing",
+                       _event_evidence(event))
+                continue
+            document = db.get_document_by_drive_id(dev_slug, str(file_id))
+            if not document:
+                record(event, "blocked", "source_document_missing",
+                       _event_evidence(event))
+                continue
+            evidence = _event_evidence(event, document)
+            if _explicit_false(document.get("publicly_shareable", 1)):
+                record(event, "excluded", "document_not_publicly_shareable", evidence)
+                continue
+            mime = str(document.get("mime_type") or details.get("mime_type") or "")
+            is_image = (
+                event.get("event_type") in {"images_added", "images_changed"}
+                or mime.lower().startswith("image/")
+                or str(details.get("mime_type") or "").lower().startswith("image/")
+            )
+            if is_image and _explicit_false(document.get("is_real_estate")):
+                record(event, "excluded", "document_marked_not_real_estate", evidence)
+                continue
+            active_events.append(event)
+            documents_by_event[int(event["id"])] = document
+
+        if not active_events:
+            if not any(_event_category(event) for event in group["events"]):
+                skipped_groups += 1
             continue
-        if llm_groups >= max(1, int(cap)):
-            break
-        llm_groups += 1
-        dev = db.get_development(group["dev_slug"]) or {"slug": group["dev_slug"]}
-        docs = _group_docs(group)
-        missing_sources = _missing_event_sources(group, newsworthy)
+
+        working_group = {
+            "dev_slug": dev_slug,
+            "events": active_events,
+            "min_id": min(int(event["id"]) for event in active_events),
+            "max_id": max(int(event["id"]) for event in active_events),
+        }
+        docs = _group_docs(working_group)
+        usable_ids = {str(doc["file_id"]) for doc in docs}
+        usable_events = []
+        for event in active_events:
+            file_id = str((event.get("details") or {}).get("file_id") or "")
+            if file_id not in usable_ids:
+                record(event, "blocked", "source_document_not_usable",
+                       _event_evidence(event, documents_by_event.get(int(event["id"]))))
+            else:
+                usable_events.append(event)
+        if len(usable_events) != len(active_events):
+            active_events = usable_events
+            working_group = {
+                "dev_slug": dev_slug,
+                "events": active_events,
+                "min_id": min(int(event["id"]) for event in active_events)
+                if active_events else group["min_id"],
+                "max_id": max(int(event["id"]) for event in active_events)
+                if active_events else group["max_id"],
+            }
+            docs = _group_docs(working_group) if active_events else []
+        if not active_events:
+            continue
+
         planned.append({
-            "dev_slug": group["dev_slug"],
+            "dev_slug": dev_slug,
             "events": len(group["events"]),
-            "newsworthy": [e["event_type"] for e in newsworthy],
-            "docs": [d["name"] for d in docs],
-            "missing_sources": missing_sources,
+            "newsworthy": [event["event_type"] for event in group["events"]
+                           if _event_category(event)],
+            "docs": [doc["name"] for doc in docs],
+            "blocked_events": [entry["event_id"] for entry in blocked_events
+                               if entry["dev_slug"] == dev_slug],
+            "excluded_events": [entry["event_id"] for entry in excluded_events
+                                if entry["dev_slug"] == dev_slug],
         })
         if dry_run:
             continue
-        if missing_sources:
-            # The scanner can observe a Drive file before the download/upsert
-            # finishes. Do not consume that event: the cursor will resume here
-            # after ingestion so the document/photo is not permanently lost.
-            log.warning("wire: holding cursor at %s; source files are not ingested: %s",
-                        group["dev_slug"], missing_sources[:8])
-            stopped_on = group["dev_slug"]
+        if groups_attempted >= max(1, int(cap)):
             break
+        groups_attempted += 1
 
-        if not docs and any(
-                not (event.get("details") or {}).get("file_id")
-                for event in newsworthy):
-            log.warning("wire: holding cursor at %s; newsworthy event has no source file ID",
-                        group["dev_slug"])
-            stopped_on = group["dev_slug"]
-            break
+        image_events = []
+        document_events = []
+        for event in active_events:
+            file_id = str((event.get("details") or {}).get("file_id") or "")
+            document = documents_by_event.get(int(event["id"])) or {}
+            mime = str(document.get("mime_type") or
+                       (event.get("details") or {}).get("mime_type") or "")
+            if (event.get("event_type") in {"images_added", "images_changed"}
+                    or mime.lower().startswith("image/")):
+                image_events.append(event)
+            else:
+                document_events.append(event)
 
+        if image_events:
+            image_group = {
+                "dev_slug": dev_slug,
+                "events": image_events,
+                "min_id": min(int(event["id"]) for event in image_events),
+                "max_id": max(int(event["id"]) for event in image_events),
+            }
+            category = _image_category(image_group)
+            try:
+                gallery = (_copy_gallery(dev_slug, image_group, category=category)
+                           if category else [])
+                if category and gallery:
+                    generated += int(db.insert_wire_item(
+                        _image_item(dev, image_group, gallery, category)))
+                    for event in image_events:
+                        record(event, "processed", "wire_photo_item_created",
+                               _event_evidence(
+                                   event, documents_by_event.get(int(event["id"]))))
+                else:
+                    for event in image_events:
+                        record(event, "blocked", "image_gallery_unavailable",
+                               _event_evidence(
+                                   event, documents_by_event.get(int(event["id"]))))
+            except Exception:
+                log.exception("wire: image generation failed for %s", dev_slug)
+                for event in image_events:
+                    record(event, "blocked", "image_generation_error",
+                           _event_evidence(
+                               event, documents_by_event.get(int(event["id"]))))
+
+        if not document_events:
+            continue
+
+        document_ids = {
+            str((event.get("details") or {}).get("file_id") or "")
+            for event in document_events
+        }
         document_docs = [
             doc for doc in docs
-            if not str(doc.get("mime_type") or "").lower().startswith("image/")
+            if str(doc.get("file_id") or "") in document_ids
+            and not str(doc.get("mime_type") or "").lower().startswith("image/")
         ]
         text_docs = [doc for doc in document_docs if doc.get("text")]
-        if not document_docs:
-            # Image-only change: build a deterministic card (no LLM call).
-            category = _image_category(group)
-            gallery = _copy_gallery(group["dev_slug"], group, category=category) if category else []
-            if category and gallery:
-                generated += int(db.insert_wire_item(
-                    _image_item(dev, group, gallery, category)))
-            elif category:
-                log.warning("wire: holding cursor at %s; image event has no accessible gallery",
-                            group["dev_slug"])
-                stopped_on = group["dev_slug"]
-                break
-            processed_upto = group["max_id"]
-            continue
-
-        if text_docs:
-            # Limit prompt context, not the source/attachment set. Every
-            # changed document remains available for deterministic fallback
-            # and PDF linking even when the LLM context budget is reached.
-            items = _llm_items(
-                dev, text_docs[: config.WIRE_MAX_DOCS_PER_DEV],
-            )
-            if items is None:
-                stopped_on = group["dev_slug"]
-                break
-            llm_calls += 1
-        else:
-            items = []
-        document_categories = {
-            doc.get("category_hint") for doc in document_docs
-            if doc.get("category_hint")
-        }
-        items = [item for item in items if item.get("category") in document_categories]
-        fallback_items = _metadata_only_items(dev, docs)
-        represented = {item.get("category") for item in items}
-        items.extend(item for item in fallback_items
-                     if item.get("category") not in represented)
-        if not items:
-            # A persisted image file with no text can still make a factual
-            # photo card; an unclassified non-image is intentionally not
-            # promoted to news without a safe category.
-            category = _image_category(group)
-            gallery = _copy_gallery(group["dev_slug"], group, category=category) if category else []
-            if category and gallery:
-                generated += int(db.insert_wire_item(
-                    _image_item(dev, group, gallery, category)))
-                processed_upto = group["max_id"]
-                continue
-            if category:
-                stopped_on = group["dev_slug"]
-                break
-            processed_upto = group["max_id"]
-            skipped_groups += 1
-            continue
-
-        property_url = _property_url(group["dev_slug"])
-        moment = datetime.now(timezone.utc)
-        for item in items:
-            category_docs = _category_docs(docs, item["category"])
-            pdf_source = next((
-                doc for doc in category_docs
-                if str(doc.get("mime_type") or "").lower() == "application/pdf"
-                or str(doc.get("local_path") or "").lower().endswith(".pdf")
-            ), None)
-            pdf = _copy_pdf(group["dev_slug"], category_docs)
-            pdf_sources = [
-                doc for doc in category_docs
-                if (str(doc.get("mime_type") or "").lower() == "application/pdf"
-                    or str(doc.get("local_path") or "").lower().endswith(".pdf"))
-            ]
-            if pdf_sources and not pdf:
-                log.warning("wire: holding cursor at %s; could not publish a source PDF",
-                            group["dev_slug"])
-                stopped_on = group["dev_slug"]
-                break
-            gallery = _copy_gallery(
-                group["dev_slug"], group, category=item["category"],
-            )
-            image = gallery[0] if gallery else None
-            ok = db.insert_wire_item({
-                "source": "mcp_generator",
-                "source_event_id": (
-                    int(pdf_source["event_id"])
-                    if pdf_source and pdf_source.get("event_id") is not None
-                    else _source_event_id(group, item["category"])
-                ),
-                "dev_slug": group["dev_slug"],
-                "development_name": dev.get("name"),
-                "city": dev.get("city") or dev.get("location"),
-                "category": item["category"],
-                "short_title": item["short_title"],
-                "twitter_summary": item["twitter_copy"],
-                "main_image": (image or {}).get("url"),
-                "image_alt": (image or {}).get("alt"),
-                "gallery": gallery,
-                "pdf_url": (pdf or {}).get("url"),
-                "property_url": property_url,
-                "slug": _wire_slug(group["dev_slug"], item["category"], moment),
-                "published_at": moment.isoformat(),
-            })
-            generated += int(ok)
-        photo_category = _image_category(group)
-        has_tagged_photo_update = (
-            photo_category in {"Construction", "Showroom"}
-            and any(
-                _event_category(event) == photo_category
-                for event in group["events"]
-            )
-        )
-        if not stopped_on and has_tagged_photo_update:
-            photo_gallery = _copy_gallery(
-                group["dev_slug"], group, category=photo_category,
-            )
-            if not photo_gallery:
-                log.warning("wire: holding cursor at %s; tagged photo update has no accessible gallery",
-                            group["dev_slug"])
-                stopped_on = group["dev_slug"]
+        try:
+            if text_docs:
+                items = _llm_items(
+                    dev, text_docs[: config.WIRE_MAX_DOCS_PER_DEV],
+                )
+                if items is None:
+                    for event in document_events:
+                        record(event, "blocked", "wire_content_generation_failed",
+                               _event_evidence(
+                                   event, documents_by_event.get(int(event["id"]))))
+                    continue
+                llm_calls += 1
             else:
-                generated += int(db.insert_wire_item(
-                    _image_item(dev, group, photo_gallery, photo_category)))
-        if stopped_on:
-            break
-        processed_upto = group["max_id"]
+                items = []
+
+            document_categories = {
+                doc.get("category_hint") for doc in document_docs
+                if doc.get("category_hint")
+            }
+            items = [item for item in items
+                     if item.get("category") in document_categories]
+            fallback_items = _metadata_only_items(dev, document_docs)
+            represented = {item.get("category") for item in items}
+            items.extend(item for item in fallback_items
+                         if item.get("category") not in represented)
+
+            failed_file_ids: set[str] = set()
+            if items:
+                property_url = _property_url(dev_slug)
+                moment = datetime.now(timezone.utc)
+                for item in items:
+                    category_docs = _category_docs(document_docs, item["category"])
+                    pdf_source = next((
+                        doc for doc in category_docs
+                        if str(doc.get("mime_type") or "").lower() == "application/pdf"
+                        or str(doc.get("local_path") or "").lower().endswith(".pdf")
+                    ), None)
+                    pdf = _copy_pdf(dev_slug, category_docs)
+                    pdf_sources = [
+                        doc for doc in category_docs
+                        if (str(doc.get("mime_type") or "").lower() == "application/pdf"
+                            or str(doc.get("local_path") or "").lower().endswith(".pdf"))
+                    ]
+                    if pdf_sources and not pdf:
+                        failed_file_ids.update(str(doc["file_id"])
+                                               for doc in pdf_sources)
+                        log.warning(
+                            "wire: source PDF unavailable for %s category %s",
+                            dev_slug, item["category"],
+                        )
+                        continue
+                    gallery = _copy_gallery(dev_slug, working_group,
+                                            category=item["category"])
+                    image = gallery[0] if gallery else None
+                    generated += int(db.insert_wire_item({
+                        "source": "mcp_generator",
+                        "source_event_id": (
+                            int(pdf_source["event_id"])
+                            if pdf_source and pdf_source.get("event_id") is not None
+                            else _source_event_id(working_group, item["category"])
+                        ),
+                        "dev_slug": dev_slug,
+                        "development_name": dev.get("name"),
+                        "city": dev.get("city") or dev.get("location"),
+                        "category": item["category"],
+                        "short_title": item["short_title"],
+                        "twitter_summary": item["twitter_copy"],
+                        "main_image": (image or {}).get("url"),
+                        "image_alt": (image or {}).get("alt"),
+                        "gallery": gallery,
+                        "pdf_url": (pdf or {}).get("url"),
+                        "property_url": property_url,
+                        "slug": _wire_slug(dev_slug, item["category"], moment),
+                        "published_at": moment.isoformat(),
+                    }))
+
+            for event in document_events:
+                file_id = str((event.get("details") or {}).get("file_id") or "")
+                if file_id in failed_file_ids:
+                    record(event, "blocked", "source_pdf_unavailable",
+                           _event_evidence(
+                               event, documents_by_event.get(int(event["id"]))))
+                else:
+                    reason = "wire_item_created" if items else "no_wire_item_generated"
+                    record(event, "processed", reason,
+                           _event_evidence(
+                               event, documents_by_event.get(int(event["id"]))))
+        except Exception:
+            log.exception("wire: document generation failed for %s", dev_slug)
+            for event in document_events:
+                record(event, "blocked", "wire_generation_error",
+                       _event_evidence(
+                           event, documents_by_event.get(int(event["id"]))))
+
+    processed_upto = cursor if dry_run else db.advance_wire_event_cursor(cursor)
     if not dry_run:
         db.set_wire_state(CURSOR_KEY, processed_upto)
     return {
@@ -807,7 +1040,10 @@ def generate_pending(*, max_devs: int | None = None, only_dev: str | None = None
         "skipped_groups": skipped_groups,
         "llm_calls": llm_calls,
         "items_created": generated,
-        "stopped_on": stopped_on,
+        "blocked_events": blocked_events,
+        "excluded_events": excluded_events,
+        "blocked_on": blocked_on,
+        "stopped_on": None,
     }
 
 

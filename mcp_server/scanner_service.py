@@ -300,6 +300,17 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
             snapshot = drive.list_folder_snapshot(folder_id)
             state = scan_service.record_snapshot(dev, snapshot,
                                                  mapping_revision=(mapping or {}).get("revision", 0))
+            if snapshot.status == "complete":
+                from . import wire
+                resolved_wire_events = wire.reconcile_missing_sources_from_snapshot(
+                    dev["slug"], snapshot, run_id=run_id,
+                )
+                if resolved_wire_events:
+                    log.info(
+                        "[%s] excluded %d pending Pulse event(s) whose source files "
+                        "are absent from the complete Drive snapshot",
+                        dev["slug"], len(resolved_wire_events),
+                    )
             changes = _file_changes(dev["slug"], snapshot, run_id) if snapshot.status == "complete" else {"added": [], "changed": [], "removed": 0}
             counts = {
                 "files_observed": len(snapshot.files),
@@ -327,8 +338,16 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                     )
                 if isinstance(ingest, dict):
                     files_processed = int(ingest.get("processed") or 0)
-                    for key in ("files_added", "files_changed", "images_added",
-                                "price_lists_added", "price_lists_changed"):
+                    # scan_mcp_updates.process_new_files uses the concise
+                    # `added`/`changed` names; accept both that contract and
+                    # legacy adapters that already return `files_*`.
+                    counts["files_added"] = int(
+                        ingest.get("files_added", ingest.get("added")) or 0
+                    )
+                    counts["files_changed"] = int(
+                        ingest.get("files_changed", ingest.get("changed")) or 0
+                    )
+                    for key in ("images_added", "price_lists_added", "price_lists_changed"):
                         counts[key] = int(ingest.get(key) or 0)
                     file_failures = int(ingest.get("failed") or 0)
                 else:

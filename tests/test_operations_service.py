@@ -1162,6 +1162,52 @@ class OperationsDbTest(unittest.TestCase):
                          {"new-price", "new-construction"})
         self.assertEqual(db.list_change_events(dev_slug=dev["slug"], limit=10), [])
 
+    def test_scanner_maps_ingestion_added_changed_counters_to_run_summary(self):
+        dev = self.add_ready_dev()
+        mapping = db.get_current_drive_mapping(dev["slug"])
+        run = db.create_scanner_run("manual", requested_by="test")
+        snapshot = drive.DriveSnapshot(
+            status="complete", folder_id=mapping["folder_id"], folder_name="Alpha",
+            files=[
+                {"id": "new-price", "name": "New price list.pdf",
+                 "mimeType": "application/pdf", "md5Checksum": "new-price-md5"},
+                {"id": "image-0", "name": "Image 0.jpg", "mimeType": "image/jpeg",
+                 "md5Checksum": "changed-image-md5"},
+            ],
+            subfolders=[],
+        )
+        legacy = mock.Mock()
+        legacy.process_new_files.return_value = {
+            "processed": 2,
+            "added": 1,
+            "changed": 1,
+            "failed": 0,
+            "images_added": 0,
+            "price_lists_added": 1,
+            "price_lists_changed": 0,
+        }
+        with mock.patch.object(scanner_service.drive, "check_access", return_value=(True, None)), \
+             mock.patch.object(scanner_service.seeds, "seed_catalog", return_value={}), \
+             mock.patch.object(scanner_service.seeds, "load_basetotal_snapshot", return_value={}), \
+             mock.patch.object(scanner_service.scan_service, "periodic_targets", return_value=[dev]), \
+             mock.patch.object(scanner_service.scan_service, "mapping_for_scan", return_value=mapping), \
+             mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
+             mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
+             mock.patch("mcp_server.sync.sync_development", return_value={}), \
+             mock.patch.object(scanner_service.webflow_service, "patch_linked_content",
+                               return_value={"status": "unlinked"}), \
+             mock.patch.object(operations_service, "queue_automatic_listing_update",
+                               return_value={"status": "unchanged"}):
+            result = scanner_service.run_cycle(run["id"])
+
+        target = db.list_scanner_targets(run["id"])[0]
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["files_added"], 1)
+        self.assertEqual(result["files_changed"], 1)
+        self.assertEqual(target["files_added"], 1)
+        self.assertEqual(target["files_changed"], 1)
+        self.assertTrue(legacy.process_new_files.call_args.kwargs["return_details"])
+
     def test_partial_snapshot_never_removes_existing_documents(self):
         dev = self.add_ready_dev()
         mapping = db.get_current_drive_mapping(dev["slug"])

@@ -698,6 +698,24 @@ def init_db() -> None:
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        -- Per-event generation state lets the global cursor remain a contiguous
+        -- completion watermark without making one transient event block every
+        -- later development. `blocked` rows are retried; `processed` and
+        -- `excluded` rows are terminal and retain their auditable reason.
+        CREATE TABLE IF NOT EXISTS wire_event_outcomes (
+            event_id                    INTEGER PRIMARY KEY REFERENCES change_events(id) ON DELETE CASCADE,
+            dev_slug                    TEXT,
+            status                      TEXT NOT NULL,
+            reason                      TEXT,
+            details_json                TEXT,
+            attempts                    INTEGER NOT NULL DEFAULT 1,
+            last_blocked_reason         TEXT,
+            last_blocked_details_json   TEXT,
+            created_at                  TEXT NOT NULL,
+            updated_at                  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_wire_event_outcomes_status
+            ON wire_event_outcomes(status, event_id);
 
         -- Explicitly linked Wix items and imported media. Wix is a separate
         -- publication target from Webflow; these records never imply that an
@@ -3612,6 +3630,108 @@ def set_wire_state(key: str, value: str) -> None:
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
             (key, str(value)),
         )
+
+
+WIRE_EVENT_TERMINAL_STATUSES = {"processed", "excluded"}
+WIRE_EVENT_OUTCOME_STATUSES = WIRE_EVENT_TERMINAL_STATUSES | {"blocked"}
+
+
+def set_wire_event_outcome(event_id: int, dev_slug: str | None, status: str, *,
+                           reason: str | None = None,
+                           details: dict | None = None) -> None:
+    """Persist the latest per-event result while retaining the last block reason."""
+    if status not in WIRE_EVENT_OUTCOME_STATUSES:
+        raise ValueError(f"invalid wire event outcome status: {status!r}")
+    now = _now()
+    encoded = json.dumps(details, ensure_ascii=False, sort_keys=True) if details is not None else None
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO wire_event_outcomes
+                   (event_id, dev_slug, status, reason, details_json, attempts,
+                    last_blocked_reason, last_blocked_details_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 1,
+                       CASE WHEN ?='blocked' THEN ? ELSE NULL END,
+                       CASE WHEN ?='blocked' THEN ? ELSE NULL END, ?, ?)
+               ON CONFLICT(event_id) DO UPDATE SET
+                   dev_slug=excluded.dev_slug,
+                   status=excluded.status,
+                   reason=excluded.reason,
+                   details_json=excluded.details_json,
+                   attempts=wire_event_outcomes.attempts + 1,
+                   last_blocked_reason=CASE WHEN excluded.status='blocked'
+                       THEN excluded.reason ELSE wire_event_outcomes.last_blocked_reason END,
+                   last_blocked_details_json=CASE WHEN excluded.status='blocked'
+                       THEN excluded.details_json ELSE wire_event_outcomes.last_blocked_details_json END,
+                   updated_at=excluded.updated_at""",
+            (int(event_id), dev_slug, status, reason, encoded,
+             status, reason, status, encoded, now, now),
+        )
+
+
+def get_wire_event_outcome(event_id: int) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM wire_event_outcomes WHERE event_id=?", (int(event_id),)
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["details"] = _decode_json(result.pop("details_json", None))
+    result["last_blocked_details"] = _decode_json(
+        result.pop("last_blocked_details_json", None)
+    )
+    return result
+
+
+def list_pending_wire_events(*, after_id: int = 0,
+                             dev_slug: str | None = None,
+                             limit: int = 500) -> list[dict]:
+    """List unhandled events plus retryable blocks; fresh work comes first."""
+    clauses = [
+        "e.id > ?",
+        "(o.event_id IS NULL OR o.status NOT IN ('processed', 'excluded'))",
+    ]
+    values: list[object] = [max(0, int(after_id))]
+    if dev_slug:
+        clauses.append("e.dev_slug=?")
+        values.append(dev_slug)
+    rows = get_conn().execute(
+        f"""SELECT e.*, o.status AS wire_outcome_status
+            FROM change_events AS e
+            LEFT JOIN wire_event_outcomes AS o ON o.event_id=e.id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY CASE WHEN o.event_id IS NULL THEN 0 ELSE 1 END, e.id
+            LIMIT ?""",
+        (*values, max(1, min(int(limit), 500))),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["details"] = _decode_json(item.pop("details_json", None))
+        result.append(item)
+    return result
+
+
+def advance_wire_event_cursor(current: int = 0) -> int:
+    """Return the highest contiguous event ID with a terminal outcome.
+
+    The wire cursor remains a global completion watermark. A later event may
+    already have a terminal per-event outcome while an earlier event is
+    blocked; the cursor only crosses that gap once the earlier event resolves.
+    """
+    cursor = max(0, int(current))
+    conn = get_conn()
+    first_pending = conn.execute(
+        """SELECT MIN(e.id)
+             FROM change_events AS e
+             LEFT JOIN wire_event_outcomes AS o ON o.event_id=e.id
+            WHERE e.id > ?
+              AND (o.event_id IS NULL OR o.status NOT IN ('processed', 'excluded'))""",
+        (cursor,),
+    ).fetchone()[0]
+    if first_pending is not None:
+        return max(cursor, int(first_pending) - 1)
+    latest = conn.execute("SELECT COALESCE(MAX(id), 0) FROM change_events").fetchone()[0]
+    return max(cursor, int(latest or 0))
 
 
 def insert_wire_item(item: dict) -> bool:
