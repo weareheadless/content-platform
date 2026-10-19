@@ -93,8 +93,17 @@ class WixFieldMappingTest(unittest.TestCase):
             fields = wix_service.build_fields(dev, payload)
         self.assertEqual(fields["bed"], "2-3")
         self.assertEqual(fields["bath"], "2")
-        self.assertEqual(fields["type"], "Presale")
+        self.assertNotIn(wix_service.WIX_FIELD_BY_KEY["listing_type"], fields)
         self.assertEqual(fields["shortDescription1"], fields["metaDescription"])
+
+    def test_wix_does_not_guess_presale_when_listing_type_is_unknown(self):
+        dev = {
+            "slug": "unknown-type", "name": "Unknown Type", "location": "Tulum",
+            "status": "Active",
+        }
+        with mock.patch.object(wix_service.db, "get_documents", return_value=[]):
+            fields = wix_service.build_fields(dev, {"structured": {"description": "Source facts."}})
+        self.assertNotIn(wix_service.WIX_FIELD_BY_KEY["listing_type"], fields)
 
     def test_media_uri_uses_wix_media_metadata(self):
         uri = wix_service._image_uri(

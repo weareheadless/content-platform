@@ -1295,8 +1295,10 @@ def main() -> None:
         publication_snapshot.document_entries(snapshot, "brochure")
         if snapshot is not None else [catalog.freshest_document(slug, "brochure")]
     )
-    if bro_doc:
-        brochure_url = bro_doc[0].get("public_url") or bro_doc[0].get("url")
+    if isinstance(bro_doc, list):
+        bro_doc = next((doc for doc in bro_doc if isinstance(doc, dict)), None)
+    if isinstance(bro_doc, dict):
+        brochure_url = bro_doc.get("public_url") or bro_doc.get("url")
         if brochure_url:
             field_data["brochure"] = brochure_url
 

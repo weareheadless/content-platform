@@ -944,6 +944,11 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         e["data"] for e in extractions
         if _extraction_type(e) in {"technical_specs", "master_plan"}
     ]
+    secondary_descriptions = [
+        e["data"] for e in extractions
+        if _extraction_type(e) in {"technical_specs", "master_plan"}
+        and e["data"].get("description")
+    ]
 
     # Some older extractions predate the explicit identity/unit fields. Recover
     # those facts from the same local source text so existing developments do
@@ -985,13 +990,21 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
                 source_facts = extract_info.extract_document_facts(
                     source_text, slug.replace("-", " "),
                 )
-                # Only primary listing materials can determine the listing
-                # type. A developer profile or technical document mentioning
-                # a different project's presale/resale is not evidence about
-                # this unit.
-                if (document.get("doc_type") in {
-                        "brochure", "price_list", "availability_map",
-                } and source_facts.get("listing_type")):
+                # Primary listing materials can determine the listing type.
+                # A technical-spec sheet may do so only when it explicitly
+                # pairs a singular unit-for-sale heading with a ready/turnkey
+                # statement; a generic mention of another project's sale
+                # status is not evidence about this unit.
+                primary_listing_types = {
+                    "brochure", "price_list", "availability_map",
+                }
+                ready_unit_spec = (
+                    document.get("doc_type") == "technical_specs"
+                    and source_facts.get("listing_type_basis")
+                    == "unit_for_sale_ready_for_occupancy"
+                )
+                if ((document.get("doc_type") in primary_listing_types or ready_unit_spec)
+                        and source_facts.get("listing_type")):
                     listing_type_observations.append({
                         "value": source_facts["listing_type"],
                         "basis": source_facts.get("listing_type_basis"),
@@ -1001,9 +1014,8 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
                         "source_quote": source_facts.get("listing_type_source_quote"),
                         "supporting_quote": source_facts.get("listing_type_supporting_quote"),
                     })
-                elif (document.get("doc_type") in {
-                        "brochure", "price_list", "availability_map",
-                } and source_facts.get("listing_type_conflict")):
+                elif (document.get("doc_type") in primary_listing_types
+                      and source_facts.get("listing_type_conflict")):
                     source_listing_type_conflicts.append({
                         "source_kind": "document",
                         "source_document": document.get("drive_name"),
@@ -1049,11 +1061,17 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
             data.get("listing_type") if isinstance(data, dict) else None,
         )
         source_text = document_text_by_id.get(file_id)
+        extraction_type = _extraction_type(extraction)
+        ready_unit_spec = (
+            extraction_type == "technical_specs"
+            and data.get("listing_type_basis")
+            == "unit_for_sale_ready_for_occupancy"
+        )
         if (listing_type_value in {"Resale", "Presale"}
                 and source_text
-                and _extraction_type(extraction) in {
+                and (extraction_type in {
                     "brochure", "price_list", "availability_map",
-                }):
+                } or ready_unit_spec)):
             normalized_source = " ".join(source_text.split()).casefold()
             quote = " ".join(str(data.get("listing_type_source_quote") or "").split())
             support = " ".join(str(data.get("listing_type_supporting_quote") or "").split())
@@ -1321,6 +1339,12 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         description = brochure["description"]
     elif price_list and price_list.get("description"):
         description = price_list["description"]
+    elif secondary_descriptions:
+        # Technical specifications and master plans can carry the only
+        # unit-specific description (e.g. a condo spec sheet). Use that as a
+        # descriptive fallback, but deliberately do not take their
+        # development-wide "from" price as the unit's current asking price.
+        description = secondary_descriptions[0]["description"]
     if description and manual_fact_overrides:
         description = str(description)
 

@@ -1,0 +1,122 @@
+# MCP pipeline runbook
+
+This is the canonical operator/agent runbook for the MCP development catalog.
+When asked to extract or publish a listing, use the durable Operations pipeline
+described here. Do not improvise by writing CMS fields, choosing media, or
+calling low-level publication scripts directly.
+
+## Add a development or unit
+
+The catalog is development-level. Keep a parent project (for example, AAK)
+separate from an individual unit (for example, AAK G01) when they have different
+Drive folders or locations. Verify the exact Drive folder and map before
+promotion; a unit must not overwrite or repurpose its parent listing.
+
+Use `development_service.create_candidate`, not the deprecated
+`db.upsert_development`. It queues `verify_mapping`. Promote only after that job
+confirms a complete, unique `development_root`, then queue `initial_ingest` and
+wait for success before extracting:
+
+```python
+from mcp_server import development_service, job_service, mapping_service
+
+candidate = development_service.create_candidate(
+    name="Example G01",
+    drive_url="https://drive.google.com/drive/folders/<folder-id>",
+    source="manual",
+    metadata={
+        "location": "Tulum",
+        "zone": "Region 15",
+        "property_type": "Condo",
+        "price_range": "MXN 2,600,000",
+        "summary": "Unit-specific asking price provided by the operator; provenance recorded.",
+    },
+    actor="operator",
+)
+
+# Wait for candidate["job"]["id"] (verify_mapping) to succeed and review its mapping.
+slug = candidate["development"]["slug"]
+mapping_id = candidate["mapping"]["id"]
+mapping_service.promote_mapping(mapping_id, actor="operator")
+ingest = job_service.enqueue(
+    "initial_ingest", slug, requested_by="operator",
+    idempotency_key=f"manual-initial-ingest:{slug}:{mapping_id}",
+)
+# Wait for ingest["id"] to succeed before extraction.
+```
+
+Keep an operator-provided unit price and its provenance separate from a
+project-wide extracted “from” price. Never substitute one for the other without
+evidence that they describe the same unit.
+
+## Run extraction
+
+For a requested full extraction, use MCP Operations **Source documents → Force
+extraction**. This calls `operations_service.queue_extraction(slug)` and queues a
+durable `extract` job with `force_full` and `force_price`. The job worker runs
+`sync.sync_development`; it refreshes catalog extraction and the MCP draft, but
+does not publish anything.
+
+```python
+from mcp_server import db, operations_service
+
+result = operations_service.queue_extraction("<slug>", actor="operator")
+job_id = result["job"]["id"]
+# Poll db.get_job(job_id) until status is succeeded; inspect its extraction result.
+```
+
+Do not use `mcpctl extract` as a substitute for this requested full durable job;
+that CLI dispatches the separate gap-only sweep. Save document-category changes
+before forcing extraction. If the job fails or readiness remains blocked, repair
+the source/category or the pipeline gate and rerun—do not skip the gate.
+
+## Publish to Webflow and Wix
+
+For a standard operator request to publish, use MCP Operations **Publish listing**
+or the equivalent service call below. The durable `publish_listing` job validates
+and publishes the MCP snapshot, runs `webflow_service.run_property_listing_pipeline`,
+publishes and verifies the Webflow item, and then queues the downstream
+`sync_wix_listing` job. That Wix job runs the automated Wix copy and media mapping.
+
+```python
+from mcp_server import db, operations_service
+
+slug = "<slug>"
+preflight = operations_service.listing_publication_preflight(slug)
+if not preflight["ready"]:
+    raise RuntimeError(preflight["blockers"])
+
+result = operations_service.publish_listing(
+    slug,
+    confirmation=f"publish-listing:{slug}",
+    actor="operator",
+)
+publication_job_id = result["job"]["id"]
+# Wait for the parent job and its sync_wix_listing child to finish.
+# Verify both job results and the remote Webflow/Wix publish states.
+```
+
+For an explicitly requested complete rebuild of all rich sections, use
+`full_republish=True` with confirmation `full-republish:<slug>`. Do not use this
+as a shortcut around source validation.
+
+Copy, CMS fields, and gallery/media are generated and selected by the pipeline.
+Do not hand-write or patch listing copy, pick replacement photos, or call
+`mcpctl webflow create`, `complete_listing_from_mcp.py`, or
+`wix_service.sync_development()` in place of the integrated flow. If generated
+content or media is wrong, correct its source data or generator, invalidate its
+cache as appropriate, then republish through this pipeline.
+
+Always verify the Wix child job: a successful Webflow parent does not by itself
+prove Wix ran. If the parent succeeds without a Wix child, treat it as an
+orchestration failure. Check parent progress and worker freshness; do not patch
+Wix directly. The persistent `mcp_jobs` worker runs `scripts/run_catalog_jobs.py`
+and should not be duplicated. After worker-code changes, restart the existing
+worker (`pm2 restart mcp_jobs`) when no job is active so it loads the current
+implementation.
+
+For sale listings, only propagate `Resale`/`Presale` when supported by source
+evidence. Unknown type stays unknown; do not default it to `Presale`. If Wix
+copy-generation prompts or mappings change, bump the `writer_version` used in
+`wix_content._source_hash`, then restart `mcp_jobs` before running publication so
+cached copy is regenerated.

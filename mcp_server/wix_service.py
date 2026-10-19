@@ -250,8 +250,9 @@ def build_fields(dev: dict, payload: dict | None = None, *,
         raw_status = str(dev.get("status") or development.get("status") or "").strip()
         raw_type = raw_status if raw_status.casefold() in {
             "resale", "re-sale", "presale", "pre-sale", "pre sale", "rental", "rent",
-        } else "Presale"  # Keep the legacy writer's documented fallback.
-    fields[WIX_FIELD_BY_KEY["listing_type"]] = str(raw_type).strip()
+        } else None
+    if raw_type:
+        fields[WIX_FIELD_BY_KEY["listing_type"]] = str(raw_type).strip()
 
     housing_type = dev.get("property_type") or development.get("property_type")
     if not housing_type and rental:

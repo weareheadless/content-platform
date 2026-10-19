@@ -87,6 +87,12 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
 
         legacy_module.GeminiRewriter.assert_called_once()
         rewriter.generate_intro_html.assert_called_once()
+        self.assertIn("existing residential unit currently offered for sale",
+                      rewriter._get_type_context("Resale"))
+        self.assertNotIn(
+            "Focus on immediate livability and established value",
+            rewriter._get_type_context("Resale"),
+        )
         self.assertIn("118 m² condo", rewriter.generate_long_description.call_args.args[2])
         self.assertIn("2 Bedrooms (convertible to 3)", rewriter.generate_specs_and_roi.call_args.args[2])
         self.assertIn('style="text-align: center;"', result["intro_html"])
@@ -119,6 +125,29 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
             with self.assertRaisesRegex(wix_content.WixContentError, "No shareable source text"):
                 wix_content.generate_legacy_content(dev, {"structured": {}})
         legacy.assert_not_called()
+
+    def test_sale_copy_refuses_to_assume_presale_without_source_classification(self):
+        dev = {"slug": "unknown-sale", "name": "Unknown Sale", "location": "Tulum"}
+        source = {
+            "development_name": "Unknown Sale", "city": "Tulum",
+            "summary": "Source-backed details", "details": "Source-backed details",
+            "listing_type": None,
+        }
+        with mock.patch.object(wix_content, "legacy_source_payload", return_value=source), \
+             mock.patch.object(wix_content, "_legacy_writer_module") as legacy:
+            with self.assertRaisesRegex(
+                wix_content.WixContentError,
+                "Source-backed Resale/Presale classification is required",
+            ):
+                wix_content.generate_legacy_content(dev, {"structured": {}})
+        legacy.assert_not_called()
+
+    def test_sale_context_does_not_assume_investment_or_resale_value(self):
+        resale = wix_content._sale_type_context("Resale")
+        presale = wix_content._sale_type_context("Presale")
+        self.assertIn("Do not call it an investment opportunity", resale)
+        self.assertIn("do not imply", resale)
+        self.assertIn("Do not claim current occupancy", presale)
 
     def test_seo_fields_are_deterministic_and_limited_to_verified_facts(self):
         dev = {"name": "Magia 102G", "property_type": "Condo"}

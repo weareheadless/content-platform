@@ -15,7 +15,7 @@ import json
 import re
 from pathlib import Path
 
-from . import catalog, config, db, rental_listing
+from . import catalog, config, db, extract_info, rental_listing
 
 
 class WixContentError(RuntimeError):
@@ -228,8 +228,10 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         "bathrooms": structured.get("bathrooms"),
         "garage_spaces": structured.get("garage_spaces"),
         "listing_type": (
-            "Rental" if rental else
-            dev.get("listing_type") or development.get("status") or dev.get("status")
+            "Rental" if rental else extract_info.normalize_listing_type(
+                structured.get("listing_type") or dev.get("listing_type")
+                or development.get("status") or dev.get("status")
+            )
         ),
         "seo_title": structured.get("seo_title") or development.get("seo_title"),
         "images": images,
@@ -258,7 +260,7 @@ def _source_hash(dev: dict, payload: dict) -> str:
     details = _source_text(dev, payload)
     rental = is_rental_listing(dev, payload.get("structured") or {})
     material = {
-        "writer_version": "legacy-wix-writer-v37",
+        "writer_version": "legacy-wix-writer-v38",
         "name": dev.get("name"), "location": dev.get("location"),
         "zone": dev.get("zone"), "status": dev.get("status"),
         "property_type": dev.get("property_type"),
@@ -717,6 +719,26 @@ def _new_rental_writer():
             if config.TEXT_DISABLE_THINKING else None
         ),
     )
+
+
+def _sale_type_context(listing_type: str) -> str:
+    """Replace legacy sales copy that encouraged unsupported value claims."""
+    if listing_type == "Resale":
+        return (
+            "CONTEXT: This is an existing residential unit currently offered for sale. "
+            "Use only facts stated in SOURCE DATA. Do not call it an investment "
+            "opportunity, established asset, or established value; do not imply "
+            "appreciation, demand, occupancy, or neighborhood proximity unless the "
+            "source explicitly states that exact claim. Preserve delivery and "
+            "turnkey qualifiers exactly as sourced."
+        )
+    if listing_type == "Presale":
+        return (
+            "CONTEXT: This is a presale listing. Use only facts stated in SOURCE DATA. "
+            "Do not claim current occupancy, immediate delivery, appreciation, demand, "
+            "or investment returns unless the source explicitly states the exact claim."
+        )
+    return "CONTEXT: Use only facts stated in SOURCE DATA; do not infer sale status or value."
 
 
 def _rental_long_description_source(
@@ -1554,7 +1576,11 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
         raise WixContentError(
             "No shareable source text is available for detailed Wix copy; refusing to invent listing content"
         )
-    listing_type = str(source["listing_type"] or "Presale").strip()
+    listing_type = str(source.get("listing_type") or "").strip()
+    if listing_type not in {"Resale", "Presale"}:
+        raise WixContentError(
+            "Source-backed Resale/Presale classification is required; refusing to assume Presale"
+        )
     amenities = source["amenities_list"]
     roi = source["investment_highlights"] or (
         "No market comparisons, rental-demand data, yield figures, or quantified ROI are present in the supplied source. "
@@ -1585,6 +1611,10 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
                 if config.TEXT_DISABLE_THINKING else None
             ),
         )
+        # The legacy writer's default Resale context says to emphasize
+        # "established value", which is not evidence for this listing. Keep the
+        # same automated editorial methods but replace that unsafe instruction.
+        rewriter._get_type_context = _sale_type_context
         intro = rewriter.generate_intro_html(name, city, summary, listing_type)
     except Exception as exc:
         raise WixContentError(f"Original Wix intro generation failed ({exc.__class__.__name__})") from exc

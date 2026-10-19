@@ -309,23 +309,47 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
         self.assertEqual(structured["financing_plan"], "30/70")
 
     def test_structured_data_uses_explicit_technical_spec_amenities(self):
-        technical = {
-            "doc_type": "technical_specs", "drive_name": "Architectural plan.pdf",
-            "drive_file_id": "technical", "local_path": "/docs/plan.pdf",
-            "modified_time": "2026-08-07T21:52:18.000Z",
-        }
-        extractions = [{
-            "doc_type": "technical_specs", "drive_file_id": "technical",
-            "data": {"amenities": ["pool", "gym"]},
-        }]
-        with mock.patch.object(
-            catalog.extract_info,
-            "get_extractions_for_dev",
-            return_value=extractions,
-        ):
-            structured = catalog._build_structured("musa-del-puerto", [technical])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "technical-specs.txt"
+            text_path.write_text(
+                "Unit For Sale: G1 Ground Floor\n"
+                "Fully furnished and equipped; turnkey ready.\n",
+                encoding="utf-8",
+            )
+            technical = {
+                "doc_type": "technical_specs", "drive_name": "Unit specs.pdf",
+                "drive_file_id": "technical", "local_path": "/docs/plan.pdf",
+                "text_path": str(text_path), "modified_time": "2026-08-07T21:52:18.000Z",
+            }
+            extractions = [{
+                "doc_type": "technical_specs", "drive_file_id": "technical",
+                "data": {
+                    "amenities": ["pool", "gym"],
+                    "description": "A one-bedroom condo with 68 m² of interior space.",
+                    "price_range": "from 3,400,000 MXN",
+                    "listing_type": "Resale",
+                    "listing_type_basis": "unit_for_sale_ready_for_occupancy",
+                    "listing_type_source_quote": "Unit For Sale",
+                    "listing_type_supporting_quote": "turnkey ready",
+                },
+            }]
+            with mock.patch.object(
+                catalog.extract_info,
+                "get_extractions_for_dev",
+                return_value=extractions,
+            ):
+                structured = catalog._build_structured("musa-del-puerto", [technical])
 
         self.assertEqual(structured["amenities"], ["pool", "gym"])
+        self.assertEqual(
+            structured["description"],
+            "A one-bedroom condo with 68 m² of interior space.",
+        )
+        # A project-wide starting price in technical specifications is not
+        # promoted to the current asking price of a particular unit.
+        self.assertIsNone(structured["price_range"])
+        self.assertEqual(structured["listing_type"], "Resale")
+        self.assertTrue(structured["listing_type_evidence"])
 
 
 if __name__ == "__main__":
