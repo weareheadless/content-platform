@@ -1,9 +1,11 @@
 # MCP pipeline runbook
 
 This is the canonical operator/agent runbook for the MCP development catalog.
-When asked to extract or publish a listing, use the durable Operations pipeline
-described here. Do not improvise by writing CMS fields, choosing media, or
-calling low-level publication scripts directly.
+Choose the workflow by listing type. Sale/presale listings use the durable
+Operations pipeline below. Rentals use the distinct Wix-only rental workflow
+described under **Rental listings**; do not send rentals through the sale
+investment-thesis or Webflow publication flow. Do not improvise by writing CMS
+fields, choosing media, or calling low-level publication scripts directly.
 
 ## Add a development or unit
 
@@ -152,6 +154,43 @@ folder for the verified parent project (AAK G01 uses `AAK`); existing cached
 files are moved there through Wix's media-file update API. Gallery image titles
 stay blank, while source-backed description/alt metadata and the listing's SEO
 meta description are preserved.
+
+## Rental listings: separate Wix-only pipeline
+
+Rentals are not sale/presale listings. Use the dedicated Drive-to-Wix rental
+workflow, not `publish_listing` and not the Casamigo Webflow Property Listing
+pipeline. The workflow is implemented by
+`scripts/create_rental_listing_from_drive.py`:
+
+```bash
+cd /MCP
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python \
+  scripts/create_rental_listing_from_drive.py \
+  "https://drive.google.com/drive/folders/<rental-folder-id>"
+# Optional, if the verified rental pin is not already in MCP:
+PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python \
+  scripts/create_rental_listing_from_drive.py \
+  "https://drive.google.com/drive/folders/<rental-folder-id>" \
+  --google-maps-url "<verified-google-maps-url>"
+```
+
+The Drive folder name supplies the listing identity. The rental workflow
+verifies/maps the folder, ingests and extracts source documents, deduplicates
+and captions rental photos, requires one unambiguous source-quoted monthly rent
+with explicit currency, and uses rental-specific Wix content that excludes sale
+price and investment/ROI copy. It synchronizes to Wix only: it deliberately
+does not run the scanner, publish a Casamigo MCP/Webflow listing, create
+Casamigo document references, or generate a sale investment thesis. Verify the
+returned Wix item ID and read the remote CMS publish status; a successful sync
+response alone does not prove that the item is live.
+
+**Operations UI/orchestration limitation:** the rental importer is currently a
+standalone workflow, not a durable top-level Operations job or Operations UI
+action. It internally queues/waits for initial ingestion, then runs its rental
+extraction and Wix-specific completion. Do not describe it as the sale
+`publish_listing` parent/child orchestrator. If a rental must be run from the
+Operations UI, stop and add a dedicated rental Operations action/job first;
+do not simulate one by manually calling `wix_service.sync_development()`.
 
 ## GitHub updates
 
