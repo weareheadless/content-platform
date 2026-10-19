@@ -751,6 +751,18 @@ def init_db() -> None:
             created_at      TEXT NOT NULL,
             updated_at      TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS investment_analysis_cache (
+            dev_slug        TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            source_hash     TEXT NOT NULL,
+            status          TEXT NOT NULL,
+            result_json     TEXT,
+            error           TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, source_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_investment_analysis_cache_latest
+            ON investment_analysis_cache(dev_slug, updated_at DESC);
 
         -- Market analytics formerly kept in Qdrant collections
         -- (city_investment_briefs / market_trends_history / listing market_stats).
@@ -2320,6 +2332,68 @@ def save_wix_content_cache(dev_slug: str, source_hash: str, content: dict) -> No
                  updated_at=excluded.updated_at""",
             (dev_slug, source_hash, json.dumps(content, sort_keys=True), now, now),
         )
+
+
+def get_investment_analysis_cache(dev_slug: str, source_hash: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM investment_analysis_cache
+           WHERE dev_slug=? AND source_hash=?""",
+        (dev_slug, source_hash),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    try:
+        result["result"] = json.loads(result.pop("result_json")) \
+            if result.get("result_json") else None
+    except (TypeError, ValueError):
+        result["result"] = None
+        result.pop("result_json", None)
+    return result
+
+
+def get_latest_investment_analysis_cache(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM investment_analysis_cache
+           WHERE dev_slug=? ORDER BY updated_at DESC LIMIT 1""",
+        (dev_slug,),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    try:
+        result["result"] = json.loads(result.pop("result_json")) \
+            if result.get("result_json") else None
+    except (TypeError, ValueError):
+        result["result"] = None
+        result.pop("result_json", None)
+    return result
+
+
+def save_investment_analysis_cache(dev_slug: str, source_hash: str, *,
+                                   status: str, result: dict | None = None,
+                                   error: str | None = None) -> dict:
+    if not dev_slug or not source_hash:
+        raise ValueError("development and source hash are required")
+    if status not in {"succeeded", "failed"}:
+        raise ValueError("investment analysis status must be succeeded or failed")
+    if status == "succeeded" and not isinstance(result, dict):
+        raise ValueError("successful investment analysis requires a result")
+    now = _now()
+    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True) \
+        if result is not None else None
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO investment_analysis_cache
+                   (dev_slug, source_hash, status, result_json, error, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(dev_slug, source_hash) DO UPDATE SET
+                   status=excluded.status, result_json=excluded.result_json,
+                   error=excluded.error, updated_at=excluded.updated_at""",
+            (dev_slug, source_hash, status, encoded, (error or "")[:1000] or None,
+             now, now),
+        )
+    return get_investment_analysis_cache(dev_slug, source_hash) or {}
 
 
 # ── Pipeline jobs ─────────────────────────────────────────────────────────

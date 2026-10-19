@@ -404,6 +404,8 @@ class JobServiceTest(_CatalogDbTest):
             result = run_catalog_jobs.run_once()
         self.assertEqual(result["status"], "succeeded")
         self.assertIs(process.call_args.kwargs["snapshot"], snapshot)
+        self.assertEqual(process.call_args.kwargs["max_images"], 30)
+        self.assertGreaterEqual(process.call_args.kwargs["max_files"], 40)
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
 
     def test_worker_rejects_publish_without_confirmation(self):
@@ -749,6 +751,29 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertIn("Drive source is not verified", result["reason"])
         run.assert_not_called()
 
+    def test_full_property_pipeline_stops_before_webflow_writes_if_brief_fails(self):
+        self.full_ready_dev()
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.dict(webflow_service.os.environ, {
+                 "WEBFLOW_SITE_ID": "site",
+                 "WEBFLOW_PRICES_COLLECTION_ID": "prices",
+                 "WEBFLOW_DOCS_COLLECTION_ID": "docs",
+             }, clear=False), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"price_range": "2,000,000 MXN",
+                                             "amenities": ["pool"],
+                                             "description": "A home"}), \
+             mock.patch.object(webflow_service, "_fetch_property_items", return_value=[]), \
+             mock.patch.object(
+                 webflow_service, "run_investment_analysis_stage",
+                 side_effect=RuntimeError("researched investment brief unavailable"),
+             ), \
+             mock.patch.object(webflow_service.subprocess, "run") as webflow_stage:
+            with self.assertRaisesRegex(RuntimeError, "researched investment brief"):
+                webflow_service.run_property_listing_pipeline("alpha")
+
+        webflow_stage.assert_not_called()
+
     def test_full_property_pipeline_verifier_rejects_missing_documentation(self):
         self.full_ready_dev()
         with mock.patch.dict(webflow_service.os.environ, {
@@ -870,11 +895,15 @@ class PropertyListingSyncTest(_CatalogDbTest):
                                              "description": "A home"}), \
              mock.patch.object(webflow_service, "_fetch_property_items",
                                 side_effect=items), \
-             mock.patch.object(webflow_service,
-                               "_verify_property_listing_pipeline_output",
-                               return_value={"image_count": 0}), \
+              mock.patch.object(webflow_service,
+                                "_verify_property_listing_pipeline_output",
+                                return_value={"image_count": 0}), \
+             mock.patch(
+                 "mcp_server.investment_analysis_service.latest_status",
+                 return_value={"status": "succeeded", "research_sources": 2},
+             ), \
              mock.patch.object(webflow_service.subprocess, "run",
-                                return_value=completed) as run:
+                                 return_value=completed) as run:
             result = webflow_service.run_property_listing_pipeline("alpha", actor="test")
 
         self.assertEqual(result["status"], "created")
@@ -882,9 +911,17 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertFalse(result["published"])
         self.assertTrue(result["draft"])
         self.assertEqual(result["verification"], {"image_count": 0})
-        self.assertEqual(run.call_count, 3)
-        for call in run.call_args_list:
+        self.assertEqual(run.call_count, 4)
+        analysis_command = run.call_args_list[0].args[0]
+        self.assertIn("--analysis-only", analysis_command)
+        self.assertNotIn("--force-analysis", analysis_command)
+        for call in run.call_args_list[1:]:
             self.assertEqual(call.args[0][-3:], ["--dev", "alpha", "--no-publish"])
+        self.assertEqual(
+            result["pipeline"],
+            ["investment_analysis", "create_listing_from_mcp",
+             "sync_webflow_price_docs", "complete_listing_from_mcp"],
+        )
         self.assertEqual(
             db.get_webflow_link("alpha", webflow_service.PROPERTY_COLLECTION)["item_id"],
             "property-1",
@@ -899,9 +936,16 @@ class PropertyListingSyncTest(_CatalogDbTest):
             webflow_service._run_property_listing_stage(
                 "sync_webflow_price_docs.py", "alpha", force_full=True,
             )
+            webflow_service._run_property_listing_stage(
+                "complete_listing_from_mcp.py", "alpha",
+                analysis_only=True, force_analysis=True,
+            )
 
         self.assertIn("--force-full", run.call_args_list[0].args[0])
         self.assertNotIn("--force-full", run.call_args_list[1].args[0])
+        self.assertIn("--analysis-only", run.call_args_list[2].args[0])
+        self.assertIn("--force-analysis", run.call_args_list[2].args[0])
+        self.assertNotIn("--no-publish", run.call_args_list[2].args[0])
 
     def test_full_property_pipeline_passes_pinned_payload_to_each_stage(self):
         self.full_ready_dev()
@@ -920,15 +964,19 @@ class PropertyListingSyncTest(_CatalogDbTest):
                  "WEBFLOW_PRICES_COLLECTION_ID": "prices",
                  "WEBFLOW_DOCS_COLLECTION_ID": "docs",
              }, clear=False), \
-             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[], [{
-                 "id": "property-1", "isArchived": False, "isDraft": True,
-                 "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
-             }]]), \
-             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output", return_value={}), \
-             mock.patch.object(webflow_service.subprocess, "run", return_value=completed) as run:
-            webflow_service.run_property_listing_pipeline("alpha", mcp_payload=payload)
+              mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[], [{
+                  "id": "property-1", "isArchived": False, "isDraft": True,
+                  "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+              }]]), \
+              mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output", return_value={}), \
+              mock.patch(
+                  "mcp_server.investment_analysis_service.latest_status",
+                  return_value={"status": "succeeded", "research_sources": 2},
+              ), \
+              mock.patch.object(webflow_service.subprocess, "run", return_value=completed) as run:
+             webflow_service.run_property_listing_pipeline("alpha", mcp_payload=payload)
 
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 4)
         for call in run.call_args_list:
             self.assertEqual(
                 json.loads(call.kwargs["env"]["MCP_PUBLICATION_PAYLOAD_JSON"]),

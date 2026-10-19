@@ -89,6 +89,35 @@ class LooksLikeRealTextTest(unittest.TestCase):
 
 
 class SourceFactsTest(unittest.TestCase):
+    def test_interior_area_extracts_misspelled_square_meters_source_label(self):
+        text = "Squre Meters: 68 m2\nUnit Type: 1BR 1 BA"
+
+        facts = extract_info.extract_document_facts(text, "AAK G01")
+
+        self.assertEqual(facts["size_m2_min"], 68)
+        self.assertEqual(facts["size_m2_max"], 68)
+        self.assertEqual(facts["size_m2_source_quote"], "Squre Meters: 68 m2")
+
+    def test_bathroom_count_extracts_hyphenated_unit_description(self):
+        facts = extract_info.extract_document_facts(
+            "The unit is a 1-bedroom, 1-bathroom condo with 68 m² interior area.",
+            "AAK G01",
+        )
+
+        self.assertEqual(facts["bedrooms_min"], 1)
+        self.assertEqual(facts["bathrooms"], 1)
+
+    def test_operating_costs_accept_currency_suffix_after_dollar_amount(self):
+        facts = extract_info.extract_document_facts(
+            "HOA: $2,515 MXN per Month", "AAK G01",
+        )
+
+        self.assertEqual(facts["operating_costs"][0]["type"], "hoa_fee")
+        self.assertEqual(facts["operating_costs"][0]["amount"], 2515)
+        self.assertEqual(facts["operating_costs"][0]["currency"], "MXN")
+        self.assertEqual(facts["operating_costs"][0]["period"], "month")
+        self.assertIn("$2,515 MXN per Month", facts["operating_costs"][0]["source_quote"])
+
     def test_classifies_magia_unit_level_sale_as_resale_with_two_source_quotes(self):
         text = (
             "Departamento en Venta en Condominio Magia – Playa del Carmen\n"

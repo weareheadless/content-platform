@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import db, drive, extract_info, job_service, operations_service, scanner_service
-from mcp_server import webflow_service, wix_service
+from mcp_server import investment_analysis_service, webflow_service, wix_service
 
 
 class OperationsDbTest(unittest.TestCase):
@@ -237,13 +237,65 @@ class OperationsDbTest(unittest.TestCase):
         with mock.patch.object(
             worker.sync, "sync_development",
             return_value={"price_range": 1, "description": 1},
-        ) as sync_run:
+        ) as sync_run, mock.patch.object(
+            worker.webflow_service, "run_investment_analysis_stage",
+            return_value={"status": "succeeded", "research_sources": 2},
+        ) as analysis_run:
             result = worker.run_once()
 
         self.assertEqual(result["status"], "succeeded")
         self.assertTrue(sync_run.call_args.kwargs["force_price"])
         self.assertTrue(sync_run.call_args.kwargs["force_full"])
+        analysis_run.assert_called_once_with("alpha", force=True)
+        self.assertEqual(result["progress"]["investment_analysis"]["research_sources"], 2)
         self.assertEqual(db.get_job(queued["job"]["id"])["status"], "succeeded")
+
+    def test_investment_analysis_cache_reuses_only_researched_briefs(self):
+        self.add_ready_dev()
+        generated = {
+            "investment_thesis_html": "<div>researched thesis</div>",
+            "investment_summary_html": "<div>researched summary</div>",
+            "research_sources": [],
+            "city_research": {"sources": [{"public_url": "https://research.example/source"}]},
+            "rating": "Conditional / Further Underwriting",
+        }
+        first_generator = mock.Mock(return_value=generated)
+        first = investment_analysis_service.get_or_generate(
+            dev_slug="alpha", fingerprint="source-v1",
+            generate=first_generator, force=True,
+        )
+        generator = mock.Mock(return_value=generated)
+        second = investment_analysis_service.get_or_generate(
+            dev_slug="alpha", fingerprint="source-v1",
+            generate=generator,
+        )
+
+        self.assertEqual(first, generated)
+        self.assertEqual(second, generated)
+        first_generator.assert_called_once()
+        generator.assert_not_called()
+        self.assertEqual(
+            db.get_investment_analysis_cache("alpha", "source-v1")["status"],
+            "succeeded",
+        )
+
+    def test_investment_analysis_cache_rejects_source_only_fallback(self):
+        self.add_ready_dev()
+        source_only = {
+            "source_only": True,
+            "investment_thesis_html": "<div>source-only fallback</div>",
+            "investment_summary_html": "<div>source-only</div>",
+        }
+        with self.assertRaisesRegex(
+            investment_analysis_service.InvestmentAnalysisError,
+            "source-only fallback",
+        ):
+            investment_analysis_service.get_or_generate(
+                dev_slug="alpha", fingerprint="source-v2",
+                generate=lambda: source_only, force=True,
+            )
+        cached = db.get_investment_analysis_cache("alpha", "source-v2")
+        self.assertEqual(cached["status"], "failed")
 
     def test_pipeline_state_uses_effective_draft_validation(self):
         dev = self.add_ready_dev()

@@ -45,6 +45,13 @@ ingest = job_service.enqueue(
 # Wait for ingest["id"] to succeed before extraction.
 ```
 
+Initial ingest keeps enough source images for the listing gallery (30 images
+plus a document allowance by default). For an explicit legacy backfill whose
+folder exceeds that budget, pass `progress={"max_files":120,"max_images":60}`
+through `job_service.enqueue` with a new idempotency key. The gallery curation
+then selects up to 30 source-backed images; it excludes construction and
+non-property images.
+
 Keep an operator-provided unit price and its provenance separate from a
 project-wide extracted “from” price. Never substitute one for the other without
 evidence that they describe the same unit.
@@ -55,7 +62,12 @@ For a requested full extraction, use MCP Operations **Source documents → Force
 extraction**. This calls `operations_service.queue_extraction(slug)` and queues a
 durable `extract` job with `force_full` and `force_price`. The job worker runs
 `sync.sync_development`; it refreshes catalog extraction and the MCP draft, but
-does not publish anything.
+does not publish anything. Before the `extract` job can succeed, it also runs
+the existing research-backed investment brief generator through the
+`complete_listing_from_mcp.py --analysis-only` stage and caches the result for
+the exact extracted source fingerprint. A missing research brief, empty output,
+or the source-only fallback fails the extraction job; fix the research/model
+failure and rerun it rather than treating a source summary as a thesis.
 
 ```python
 from mcp_server import db, operations_service
@@ -76,7 +88,14 @@ For a standard operator request to publish, use MCP Operations **Publish listing
 or the equivalent service call below. The durable `publish_listing` job validates
 and publishes the MCP snapshot, runs `webflow_service.run_property_listing_pipeline`,
 publishes and verifies the Webflow item, and then queues the downstream
-`sync_wix_listing` job. That Wix job runs the automated Wix copy and media mapping.
+`sync_wix_listing` job. Before any Webflow CMS write, the Webflow pipeline checks
+the matching researched investment brief; it regenerates only if the cache is
+missing or does not match the current source. A missing/empty brief or the
+source-only fallback is not publishable analysis; failure stops the pipeline
+before Webflow staging/publication. The remaining Webflow stages are
+`create_listing_from_mcp.py`, `sync_webflow_price_docs.py`, and
+`complete_listing_from_mcp.py`. That Wix job runs automated Wix copy and media
+mapping.
 
 ```python
 from mcp_server import db, operations_service
@@ -119,7 +138,16 @@ For sale listings, only propagate `Resale`/`Presale` when supported by source
 evidence. Unknown type stays unknown; do not default it to `Presale`. If Wix
 copy-generation prompts or mappings change, bump the `writer_version` used in
 `wix_content._source_hash`, then restart `mcp_jobs` before running publication so
-cached copy is regenerated.
+cached copy is regenerated. If the researched investment brief generator or
+its prompt changes, bump `investment_analysis_service.WRITER_VERSION` so the
+source-fingerprinted brief is regenerated.
+
+Wix gallery mapping keeps the final three selected photos in
+`mediaGalleryBottom` and sends all preceding selected photos to `mediagallery`.
+Thus a 10-photo listing maps to 7 + 3; a 30-photo listing maps to 27 + 3. The
+main Wix image uses the first curated photo. Wix may remain a draft; its CMS
+publish status must be verified from Wix readback rather than inferred from a
+successful sync response.
 
 ## GitHub updates
 

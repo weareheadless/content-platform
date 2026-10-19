@@ -1111,11 +1111,19 @@ def property_listing_pipeline_block_reason(
 def _run_property_listing_stage(script_name: str, dev_slug: str,
                                 *, mcp_payload: dict | None = None,
                                 force_full: bool = False,
+                                analysis_only: bool = False,
+                                force_analysis: bool = False,
                                 refresh_images: bool = False,
                                 dry_run: bool = False) -> None:
     """Run one proven full-pipeline script in an isolated process."""
     script = Path(__file__).resolve().parent.parent / "scripts" / script_name
-    command = [sys.executable, str(script), "--dev", dev_slug, "--no-publish"]
+    command = [sys.executable, str(script), "--dev", dev_slug]
+    if analysis_only:
+        command.append("--analysis-only")
+    else:
+        command.append("--no-publish")
+    if force_analysis:
+        command.append("--force-analysis")
     if force_full and script_name == "create_listing_from_mcp.py":
         command.append("--force-full")
     if refresh_images and script_name == "create_listing_from_mcp.py":
@@ -1144,6 +1152,23 @@ def _run_property_listing_stage(script_name: str, dev_slug: str,
     if result.returncode:
         detail = output[-2000:] if output else f"exit code {result.returncode}"
         raise RuntimeError(f"{script_name} failed for {dev_slug}: {detail}")
+
+
+def run_investment_analysis_stage(dev_slug: str, *,
+                                  mcp_payload: dict | None = None,
+                                  force: bool = True) -> dict:
+    """Generate/review a researched investment brief without writing to Webflow."""
+    _run_property_listing_stage(
+        "complete_listing_from_mcp.py", dev_slug, mcp_payload=mcp_payload,
+        analysis_only=True, force_analysis=force,
+    )
+    from . import investment_analysis_service
+
+    status = investment_analysis_service.latest_status(dev_slug)
+    if not status or status.get("status") != "succeeded":
+        reason = (status or {}).get("error") or "investment analysis did not produce a successful result"
+        raise RuntimeError(reason)
+    return status
 
 
 def _mark_property_pipeline_error(dev_slug: str, error: str) -> None:
@@ -1213,10 +1238,19 @@ def run_property_listing_pipeline(
             "status": "planned_update" if existing else "planned_create",
             "item_id": existing.get("id") if existing else None,
             "changed": list(fields),
-            "pipeline": [stage.removesuffix(".py") for stage in PROPERTY_LISTING_PIPELINE_STAGES],
+            "pipeline": ["investment_analysis"] + [
+                stage.removesuffix(".py") for stage in PROPERTY_LISTING_PIPELINE_STAGES
+            ],
             "published": False,
             "full_republish": bool(force_full),
         }
+
+    # Run the research/brief generator before any Webflow CMS write. The final
+    # completion stage consumes this exact-source cached result and blocks if it
+    # is missing, source-only, or otherwise not a qualified researched brief.
+    investment_analysis = run_investment_analysis_stage(
+        dev_slug, mcp_payload=mcp_payload, force=force_full,
+    )
 
     before_fields = (existing or {}).get("fieldData") or {}
     try:
@@ -1265,7 +1299,10 @@ def run_property_listing_pipeline(
         "status": "updated" if existing else "created",
         "item_id": final_item["id"],
         "changed": changed,
-        "pipeline": [stage.removesuffix(".py") for stage in PROPERTY_LISTING_PIPELINE_STAGES],
+        "pipeline": ["investment_analysis"] + [
+            stage.removesuffix(".py") for stage in PROPERTY_LISTING_PIPELINE_STAGES
+        ],
+        "investment_analysis": investment_analysis,
         "published": False,
         "full_republish": bool(force_full),
         "draft": bool(final_item.get("isDraft")),

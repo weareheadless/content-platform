@@ -835,6 +835,44 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertEqual(brief.GEMINI_SEARCH_MODEL,
                          complete_listing_from_mcp.rc.mcp_config.GEMINI_SEARCH_MODEL)
 
+    def test_investment_writer_city_research_register_is_compacted_but_preserved(self):
+        brief = complete_listing_from_mcp.rc._gib
+        sources = [
+            {
+                "title": f"Research {index}", "publisher": "Publisher",
+                "published_at": "2026-10-01", "source_quality": "Search grounding",
+                "relevance_note": f"Fact {index}",
+                "public_url": f"https://grounding.example/{index}/" + ("x" * 500),
+            }
+            for index in range(43)
+        ]
+        with mock.patch.object(
+            brief, "_mcp_original_load_city_research",
+            return_value={"city_name": "Tulum", "sources": sources},
+        ):
+            compacted = complete_listing_from_mcp.rc._compact_city_research("Tulum")
+
+        self.assertEqual(len(compacted["sources"]), 8)
+        self.assertEqual(len(compacted["sources_full"]), 43)
+        self.assertNotIn("public_url", compacted["sources"][0])
+        self.assertEqual(compacted["sources_full"][0]["public_url"], sources[0]["public_url"])
+
+    def test_long_investment_brief_uses_local_json_validation_not_provider_json_mode(self):
+        brief = complete_listing_from_mcp.rc._gib
+        with mock.patch.object(
+            brief, "_mcp_original_call_deepseek_text", return_value="{}",
+        ) as call:
+            brief.call_deepseek_text(
+                "TEMPLATE FOR ANALYSIS_HTML", max_tokens=8000, json_mode=True,
+            )
+            brief.call_deepseek_text(
+                "Extract this developer profile as JSON", max_tokens=1000,
+                json_mode=True,
+            )
+
+        self.assertFalse(call.call_args_list[0].kwargs["json_mode"])
+        self.assertTrue(call.call_args_list[1].kwargs["json_mode"])
+
     def test_investment_analysis_does_not_invent_typology_when_surface_is_missing(self):
         with mock.patch.object(
             complete_listing_from_mcp.rc._gib,

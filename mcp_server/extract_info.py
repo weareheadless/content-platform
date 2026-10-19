@@ -861,8 +861,10 @@ def _listing_type_facts(text: str) -> dict:
 _INTERIOR_AREA_LABEL_RE = re.compile(
     r"(?im)^\s*(?:construction(?:\s+size)?|built(?:\s+area)?|"
     r"interior(?:\s+area)?|unit(?:\s+interior)?\s+area|"
-    r"construcci[oó]n|superficie(?:\s+de)?\s+(?:construcci[oó]n|construida|interior))"
-    r"\s*[:\-]\s*([\d.,]+)\s*(?:m\s*(?:2|²)|sqm|square\s+met(?:er|re)s?|metros\s+cuadrados)\b"
+    r"construcci[oó]n|superficie(?:\s+de)?\s+(?:construcci[oó]n|construida|interior)|"
+    r"squ(?:a)?re\s+met(?:er|re)s?)"
+    r"\s*[:\-]\s*([\d.,]+)\s*(?:m\s*(?:2|²)|sqm|"
+    r"square\s+met(?:er|re)s?|metros\s+cuadrados)\b"
 )
 _INTERIOR_AREA_POSTFIX_RE = re.compile(
     r"(?i)([\d.,]+)\s*m\s*(?:2|²)\s+(?:of\s+)?"
@@ -903,7 +905,9 @@ _LOT_AREA_FT_SPACED_RE = re.compile(
 _BEDROOM_TOKEN_RE = re.compile(
     r"(?i)(\d+)\s*[- ]?\s*(?:bedrooms?|bed|rec[aá]maras?|dormitorios?)\b"
 )
-_BATHROOM_COUNT_RE = re.compile(r"(?i)(\d+(?:[.,]\d+)?)\s*(?:full\s*)?bathrooms?\b")
+_BATHROOM_COUNT_RE = re.compile(
+    r"(?i)(\d+(?:[.,]\d+)?)\s*[- ]?\s*(?:full\s*)?bathrooms?\b"
+)
 _BATHROOM_LABEL_RE = re.compile(r"(?i)\bbathrooms?\s*[:\-]\s*(\d+(?:[.,]\d+)?)\b")
 _GARAGE_COUNT_RE = re.compile(
     r"(?i)(\d+)\s*[- ]?\s*(?:car|vehicle)?\s*(?:garage|garages|cochera|cocheras)\b"
@@ -930,11 +934,18 @@ def _extract_operating_costs(text: str) -> list[dict]:
     for cost_type, label in _COST_FIELDS.items():
         pattern = re.compile(
             rf"(?i)\b(?P<label>{label})\b[^\n.;|·]{{0,35}}?"
-            rf"(?P<currency>USD|US\$|MXN|CAD|EUR|€)\s*"
-            rf"(?P<amount>[\d,]+(?:\.\d+)?)\s*(?:/|per\s*)"
+            rf"(?:(?P<prefix_currency>USD|US\$|MXN|CAD|EUR|GBP|€|\$|£)\s*)?"
+            rf"(?P<amount>[\d,]+(?:\.\d+)?)\s*"
+            rf"(?P<suffix_currency>USD|US\$|MXN|CAD|EUR|GBP|€)?\s*"
+            rf"(?:/|per\s*)"
             rf"(?P<period>yr|year|month|mo)\b"
         )
         for match in pattern.finditer(text or ""):
+            raw_currency = match.group("suffix_currency") or match.group("prefix_currency")
+            if not raw_currency or raw_currency in {"$", "£", "€"}:
+                # A symbol without a currency suffix is ambiguous (notably `$`
+                # across USD/MXN/CAD); never label it by geographic guess.
+                continue
             try:
                 amount = float(match.group("amount").replace(",", ""))
             except (TypeError, ValueError):
@@ -951,7 +962,7 @@ def _extract_operating_costs(text: str) -> list[dict]:
             results.append({
                 "type": cost_type,
                 "amount": amount,
-                "currency": match.group("currency").upper().replace("US$", "USD").replace("€", "EUR"),
+                "currency": raw_currency.upper().replace("US$", "USD").replace("€", "EUR"),
                 "period": period,
                 "approximate": bool(re.search(r"approx(?:imate)?|estimated|aprox|estimad", context)),
                 "source_quote": " ".join(match.group(0).split()),

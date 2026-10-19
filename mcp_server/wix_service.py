@@ -480,7 +480,7 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
     documents = db.get_documents(dev["slug"])
     by_name = {str(doc.get("drive_name") or ""): doc for doc in documents if doc.get("local_path")}
     result = []
-    for index, image in enumerate(images[:13]):
+    for index, image in enumerate(images[:config.LISTING_GALLERY_IMAGE_LIMIT]):
         name = str(image.get("name") or "").strip()
         url = str(image.get("url") or "").strip()
         source_doc = by_name.get(name)
@@ -514,6 +514,19 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
             "settings": {},
         })
     return result
+
+
+def _split_wix_gallery(gallery: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Reserve the final three selected photos for Wix's lower gallery field.
+
+    This mirrors the legacy Wix gallery layout: with ten photos the primary
+    gallery receives seven and the bottom gallery receives three; with thirty,
+    it receives twenty-seven and the bottom gallery still receives three.
+    Short galleries of three or fewer remain wholly in the primary field.
+    """
+    if len(gallery) <= 3:
+        return list(gallery), []
+    return list(gallery[:-3]), list(gallery[-3:])
 
 
 def _item_id(data: dict) -> str | None:
@@ -658,9 +671,10 @@ def sync_development(dev_slug: str, *, confirmation: str,
     headers = _headers()
     gallery = _gallery_items(dev, payload, headers)
     if gallery:
+        gallery_top, gallery_bottom = _split_wix_gallery(gallery)
         fields[WIX_FIELD_BY_KEY["main_image"]] = gallery[0]["src"]
-        fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery[:10]
-        fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery[10:13]
+        fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery_top
+        fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery_bottom
 
     stored = db.get_wix_link(dev_slug)
     item = None

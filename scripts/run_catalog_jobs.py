@@ -102,6 +102,13 @@ def _run_initial_ingest(job: dict, *, remap: bool = False) -> dict:
     requested = _job_progress(job)
     max_files = requested.get("max_files")
     max_images = requested.get("max_images")
+    if max_images is None:
+        max_images = min(120, max(
+            config.MAX_IMAGES_PER_DEV, config.LISTING_GALLERY_IMAGE_LIMIT,
+        ))
+    if max_files is None:
+        # Preserve the key-document budget in addition to the listing gallery.
+        max_files = min(120, max(config.MAX_FILES_PER_DEV, int(max_images) + 10))
     try:
         max_files = int(max_files) if max_files is not None else None
         max_images = int(max_images) if max_images is not None else None
@@ -198,8 +205,12 @@ def _run_extract(job: dict) -> dict:
     stats = sync.sync_development(
         dev, force_price=force_price, force_full=force_full,
     )
+    investment_analysis = webflow_service.run_investment_analysis_stage(
+        dev["slug"], force=True,
+    )
     return _with_progress(
         job, stage="extract_complete", extraction=stats,
+        investment_analysis=investment_analysis,
         force_price=force_price, force_full=force_full,
     )
 

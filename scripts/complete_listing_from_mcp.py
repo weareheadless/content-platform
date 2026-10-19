@@ -46,6 +46,7 @@ from dotenv import load_dotenv
 
 from mcp_server import catalog, config, currency as cur, db, developer, normalize, price_sqm, publication_snapshot  # noqa: E402
 from mcp_server import extract_info  # noqa: E402
+from mcp_server import investment_analysis_service  # noqa: E402
 from mcp_server import webflow_service  # noqa: E402
 from mcp_server.html_utils import normalize_markdown_bold  # noqa: E402
 
@@ -276,22 +277,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Complete an existing Property Listings item")
     parser.add_argument("--dev", required=True, help="MCP dev slug (e.g. zonna)")
     parser.add_argument("--dry-run", action="store_true", help="Report only, no writes")
+    parser.add_argument(
+        "--analysis-only", action="store_true",
+        help="Generate and cache the researched investment brief without Webflow writes",
+    )
+    parser.add_argument(
+        "--force-analysis", action="store_true",
+        help="Regenerate the research-backed brief even when an exact-source cache exists",
+    )
     publish_group = parser.add_mutually_exclusive_group()
     publish_group.add_argument("--confirm-publish", action="store_true",
                                help="Confirm readiness and publish the updated listing")
     publish_group.add_argument("--no-publish", action="store_true",
                                help="Keep the listing staged; supporting reference data stays live")
     args = parser.parse_args()
+    if args.analysis_only and (args.dry_run or args.confirm_publish or args.no_publish):
+        parser.error("--analysis-only cannot be combined with Webflow write-mode flags")
     snapshot = publication_snapshot.load_payload()
 
     site_id = os.getenv("WEBFLOW_SITE_ID")
     lcid = os.getenv("WEBFLOW_PROPERTY_COLLECTION_ID") or config.WEBFLOW_PROPERTY_COLLECTION_ID
     pcid = os.getenv("WEBFLOW_PRICES_COLLECTION_ID")
     dcid = os.getenv("WEBFLOW_DOCS_COLLECTION_ID")
-    if not all([site_id, lcid, pcid, dcid, os.getenv("WEBFLOW_API_KEY")]):
+    if not args.analysis_only and not all([site_id, lcid, pcid, dcid, os.getenv("WEBFLOW_API_KEY")]):
         log.error("Missing WEBFLOW_* env vars")
         sys.exit(1)
-    if not args.dry_run and not (args.confirm_publish or args.no_publish):
+    if not (args.dry_run or args.analysis_only) and not (args.confirm_publish or args.no_publish):
         log.error("Pass --no-publish for a staged write or --confirm-publish to publish")
         sys.exit(1)
 
@@ -318,31 +329,36 @@ def main() -> None:
             sys.exit(1)
 
     # ── Find the listing item ────────────────────────────────────────────
-    listing_items = fetch_all_items(lcid)
-    listing, match_error = webflow_service._property_item_match(
-        dev, listing_items, db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION),
-    )
-    if match_error:
-        log.error(f"Cannot complete listing: {match_error}")
-        sys.exit(1)
-    if not listing:
-        log.error(f"No listing found for slug {dev_slug}. Run create_listing_from_mcp.py first.")
-        sys.exit(1)
-    if listing.get("isArchived") or (listing.get("isDraft") and not args.no_publish):
-        log.error("Refusing to update an archived or draft listing without --no-publish")
-        sys.exit(1)
-    listing_id = listing["id"]
-
-    if not args.dry_run:
-        try:
-            webflow_service.link_existing(
-                slug, webflow_service.PROPERTY_COLLECTION, lcid, listing_id,
-                match_method="explicit_update", actor="complete_listing_from_mcp",
-            )
-        except ValueError as exc:
-            log.error(f"Could not persist the Webflow link; refusing update: {exc}")
+    if args.analysis_only:
+        listing = None
+        listing_id = None
+        cur_fd = {}
+    else:
+        listing_items = fetch_all_items(lcid)
+        listing, match_error = webflow_service._property_item_match(
+            dev, listing_items, db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION),
+        )
+        if match_error:
+            log.error(f"Cannot complete listing: {match_error}")
             sys.exit(1)
-    cur_fd = listing.get("fieldData") or {}
+        if not listing:
+            log.error(f"No listing found for slug {dev_slug}. Run create_listing_from_mcp.py first.")
+            sys.exit(1)
+        if listing.get("isArchived") or (listing.get("isDraft") and not args.no_publish):
+            log.error("Refusing to update an archived or draft listing without --no-publish")
+            sys.exit(1)
+        listing_id = listing["id"]
+
+        if not args.dry_run:
+            try:
+                webflow_service.link_existing(
+                    slug, webflow_service.PROPERTY_COLLECTION, lcid, listing_id,
+                    match_method="explicit_update", actor="complete_listing_from_mcp",
+                )
+            except ValueError as exc:
+                log.error(f"Could not persist the Webflow link; refusing update: {exc}")
+                sys.exit(1)
+        cur_fd = listing.get("fieldData") or {}
 
     docs = publication_snapshot.filter_documents(
         db.get_documents(slug), snapshot, "documents",
@@ -417,23 +433,24 @@ def main() -> None:
     # exists. Reapply its deterministic core fields and references here so a
     # full pipeline repairs older/partial listings instead of only enriching
     # their analysis content.
-    psqm_slug = (listing_builder.ensure_price_sqm_field(
-        lcid, allow_create=not args.dry_run,
-    ) if psqm_rows else None)
-    target.update(listing_builder.build_core_listing_fields(
-        dev, structured, psqm_rows, psqm_slug=psqm_slug,
-        clear_missing=True,
-        source_documents=(
-            publication_snapshot.document_entries(snapshot, "price_list")
-            + publication_snapshot.document_entries(snapshot, "brochure")
-            if snapshot is not None else None
-        ),
-    ))
-    target.update(listing_builder.resolve_reference_fields(
-        dev, psqm_rows, listing_builder.webflow_reference_session(),
-        structured=structured,
-    ))
-    target.update(developer.clear_legacy_marketer_developer(dev, cur_fd))
+    if not args.analysis_only:
+        psqm_slug = (listing_builder.ensure_price_sqm_field(
+            lcid, allow_create=not args.dry_run,
+        ) if psqm_rows else None)
+        target.update(listing_builder.build_core_listing_fields(
+            dev, structured, psqm_rows, psqm_slug=psqm_slug,
+            clear_missing=True,
+            source_documents=(
+                publication_snapshot.document_entries(snapshot, "price_list")
+                + publication_snapshot.document_entries(snapshot, "brochure")
+                if snapshot is not None else None
+            ),
+        ))
+        target.update(listing_builder.resolve_reference_fields(
+            dev, psqm_rows, listing_builder.webflow_reference_session(),
+            structured=structured,
+        ))
+        target.update(developer.clear_legacy_marketer_developer(dev, cur_fd))
 
     # Unit surface range prefers per-unit price/sqm rows and falls back to an
     # explicitly documented interior area from the brochure.
@@ -464,42 +481,81 @@ def main() -> None:
     )
     listing_type_evidence = structured.get("listing_type_evidence") or []
     listing_type_evidence = listing_type_evidence[0] if listing_type_evidence else {}
-    ia = rc.investment_analysis(
-        dev["name"], dev.get("location") or "Riviera Maya",
-        dev.get("property_type") or "Condominium",
-        price_display, pmin_usd if parsed["min"] else None,
-        structured.get("unit_types") or "",
-        amenities,
-        structured.get("description") or "",
-        structured.get("developer_name") or developer.explicit_developer_name(dev),
-        dev.get("delivery"),
-        location_features=[dev.get("zone") or dev.get("location") or ""],
-         price_usd_max=pmax_usd if parsed["min"] else None,
-         psqm_rows=psqm_rows,
-         surface_m2=(structured.get("size_m2_min")
-                     if structured.get("size_m2_min") == structured.get("size_m2_max")
-                     else None),
-         lot_area_m2=(structured.get("lot_area_m2_min")
-                      if structured.get("lot_area_m2_min") == structured.get("lot_area_m2_max")
+    analysis_context = {
+        "dev": dev,
+        "structured": structured,
+        "psqm_rows": psqm_rows,
+        "documents": docs,
+        "amenities": amenities,
+        "listing_type": listing_type,
+        "price_display": price_display,
+        "price_usd_min": pmin_usd if parsed["min"] else None,
+        "price_usd_max": pmax_usd if parsed["min"] else None,
+        "developer_name": structured.get("developer_name") or developer.explicit_developer_name(dev),
+        "developer_profile_paths": profile_sources,
+        "listing_type_source_quote": listing_type_evidence.get("source_quote"),
+        "listing_type_supporting_quote": listing_type_evidence.get("supporting_quote"),
+        "city_research": rc._gib.load_city_research(
+            dev.get("location") or "Riviera Maya",
+        ),
+    }
+    analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_context)
+
+    def generate_investment_analysis():
+        return rc.investment_analysis(
+            dev["name"], dev.get("location") or "Riviera Maya",
+            dev.get("property_type") or "Condominium",
+            price_display, pmin_usd if parsed["min"] else None,
+            structured.get("unit_types") or "",
+            amenities,
+            structured.get("description") or "",
+            structured.get("developer_name") or developer.explicit_developer_name(dev),
+            dev.get("delivery"),
+            location_features=[dev.get("zone") or dev.get("location") or ""],
+            price_usd_max=pmax_usd if parsed["min"] else None,
+            psqm_rows=psqm_rows,
+            surface_m2=(structured.get("size_m2_min")
+                        if structured.get("size_m2_min") == structured.get("size_m2_max")
+                        else None),
+            lot_area_m2=(structured.get("lot_area_m2_min")
+                         if structured.get("lot_area_m2_min") == structured.get("lot_area_m2_max")
+                         else None),
+            bedrooms=(structured.get("bedrooms_min")
+                      if structured.get("bedrooms_min") == structured.get("bedrooms_max")
                       else None),
-          bedrooms=(structured.get("bedrooms_min")
-                    if structured.get("bedrooms_min") == structured.get("bedrooms_max")
-                    else None),
-          bathrooms=structured.get("bathrooms"),
-          garage_spaces=structured.get("garage_spaces"),
-          listing_type=listing_type,
-          listing_type_source_quote=listing_type_evidence.get("source_quote"),
-          listing_type_supporting_quote=listing_type_evidence.get("supporting_quote"),
-         operating_costs=structured.get("operating_costs") or [],
-         investment_metrics=structured.get("investment_metrics") or [],
-         zone=dev.get("zone"),
-        developer_profile_path=dev_profile_path,
-        developer_profile_paths=profile_sources,
-        total_units=structured.get("total_units"),
-        total_units_source=structured.get("total_units_source"),
-        completed_projects=structured.get("completed_projects") or [],
-        developer_experience_years=structured.get("developer_experience_years"),
+            bathrooms=structured.get("bathrooms"),
+            garage_spaces=structured.get("garage_spaces"),
+            listing_type=listing_type,
+            listing_type_source_quote=listing_type_evidence.get("source_quote"),
+            listing_type_supporting_quote=listing_type_evidence.get("supporting_quote"),
+            operating_costs=structured.get("operating_costs") or [],
+            investment_metrics=structured.get("investment_metrics") or [],
+            zone=dev.get("zone"),
+            developer_profile_path=dev_profile_path,
+            developer_profile_paths=profile_sources,
+            total_units=structured.get("total_units"),
+            total_units_source=structured.get("total_units_source"),
+            completed_projects=structured.get("completed_projects") or [],
+            developer_experience_years=structured.get("developer_experience_years"),
+        )
+
+    ia = investment_analysis_service.get_or_generate(
+        dev_slug=slug, fingerprint=analysis_fingerprint,
+        generate=generate_investment_analysis,
+        force=args.force_analysis,
     )
+    if args.analysis_only:
+        latest = db.get_investment_analysis_cache(slug, analysis_fingerprint) or {}
+        result = latest.get("result") or {}
+        research_sources = result.get("research_sources") or []
+        city_sources = ((result.get("city_research") or {}).get("sources") or [])
+        log.info(
+            "Researched investment analysis ready: source_hash=%s, "
+            "listing_sources=%d, city_sources=%d, rating=%s",
+            analysis_fingerprint, len(research_sources), len(city_sources),
+            result.get("rating"),
+        )
+        return
     verified_developer = ia.get("verified_developer_name")
     if verified_developer:
         target["developer"] = verified_developer

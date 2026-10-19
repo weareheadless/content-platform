@@ -742,7 +742,9 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     rental_listing = listing_type == "Rental"
     resale_listing = listing_type == "Resale"
     gallery = classifier.select_gallery_images(
-        gallery_candidates, limit=13 if rental_listing else 10,
+        gallery_candidates,
+        limit=(config.LISTING_GALLERY_IMAGE_LIMIT if resale_listing
+               else 13 if rental_listing else 10),
         fill_to_limit=rental_listing or resale_listing,
         rental=rental_listing,
         interior_first=resale_listing,
@@ -1276,7 +1278,10 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         override = manual_fact_overrides.get(field)
         if override and override.get("value") is not None:
             return override["value"]
-        for preferred_type in ("brochure", "price_list", "availability_map"):
+        for preferred_type in (
+            "brochure", "price_list", "availability_map",
+            "technical_specs", "master_plan",
+        ):
             for extraction in extractions:
                 data = extraction.get("data") or {}
                 if _extraction_type(extraction) == preferred_type and data.get(field) is not None:
@@ -1345,6 +1350,56 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         # descriptive fallback, but deliberately do not take their
         # development-wide "from" price as the unit's current asking price.
         description = secondary_descriptions[0]["description"]
+    elif any(_extraction_type(e) in {"technical_specs", "master_plan"}
+             for e in extractions):
+        # Some full extractions successfully recover the typed unit facts but
+        # return an empty prose description. Keep readiness grounded by
+        # composing a short factual summary from those same document-backed
+        # fields instead of silently dropping the listing description. Never
+        # promote a project-wide "from" price from this secondary source.
+        dev = db.get_development(slug) or {}
+        summary_parts = []
+        configuration = []
+        if bedrooms_min is not None:
+            configuration.append(
+                f"{bedrooms_min} bedroom" + ("s" if bedrooms_min != 1 else "")
+            )
+        if bathrooms is not None:
+            configuration.append(
+                f"{bathrooms:g} bathroom" + ("s" if bathrooms != 1 else "")
+            )
+        property_label = str(dev.get("property_type") or "residential unit").strip().lower()
+        if configuration:
+            summary_parts.append(
+                f"The source documents a {' and '.join(configuration)} {property_label}"
+            )
+        elif unit_types:
+            summary_parts.append(f"The source documents {unit_types} {property_label}")
+        elif property_label:
+            summary_parts.append(f"The source documents a {property_label}")
+        if size_m2_min is not None and summary_parts:
+            area = (f"{size_m2_min:g} m²" if size_m2_max in (None, size_m2_min)
+                    else f"{size_m2_min:g}–{size_m2_max:g} m²")
+            summary_parts[0] += f" offering {area} of interior space"
+        if summary_parts:
+            summary_parts[0] += "."
+        if total_units:
+            summary_parts.append(
+                f"The development is documented as containing {int(total_units)} units."
+            )
+        location_parts = [str(value).strip() for value in (
+            dev.get("zone"), dev.get("location"),
+        ) if value]
+        if location_parts:
+            summary_parts.append("The listed location is " + ", ".join(location_parts) + ".")
+        if any("furnish" in str(item).casefold() for item in amenities):
+            summary_parts.append("The source describes the unit as furnished.")
+        if any(item.get("value") == "Resale" for item in listing_type_observations):
+            summary_parts.append(
+                "The listing source classifies the specific unit as for sale and turnkey ready."
+            )
+        if summary_parts:
+            description = " ".join(summary_parts)
     if description and manual_fact_overrides:
         description = str(description)
 

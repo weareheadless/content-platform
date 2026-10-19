@@ -67,6 +67,65 @@ def _mcp_text_completion(prompt: str, max_tokens: int = 1024,
 import intelligence.generate_investment_brief as _gib  # noqa: E402
 _gib.GEMINI_SEARCH_MODEL = mcp_config.GEMINI_SEARCH_MODEL
 
+if not hasattr(_gib, "_mcp_original_call_deepseek_text"):
+    _gib._mcp_original_call_deepseek_text = _gib.call_deepseek_text
+
+
+def _mcp_brief_text_completion(prompt: str, max_tokens: int = 5000,
+                               json_mode: bool = False) -> str:
+    """Avoid empty JSON-mode replies for the long HTML-rich investment memo.
+
+    The Entrim model route returns `{}` with `response_format=json_object` for
+    the full investment memo prompt, despite completing successfully. The
+    generator already validates and repairs its JSON envelope locally, so use
+    unconstrained generation for those long brief/repair prompts only.
+    """
+    is_brief_prompt = any(marker in prompt for marker in (
+        "TEMPLATE FOR ANALYSIS_HTML", "The previous valid JSON draft omitted",
+        "Re-encode the following investment-brief response",
+    ))
+    return _gib._mcp_original_call_deepseek_text(
+        prompt, max_tokens=max_tokens,
+        json_mode=bool(json_mode and not is_brief_prompt),
+    )
+
+
+_gib.call_deepseek_text = _mcp_brief_text_completion
+
+
+def _compact_city_research(city: str, data_dir=None) -> dict:
+    """Keep the writer prompt grounded without injecting dozens of long URLs.
+
+    The complete city research register is retained in `sources_full` for the
+    analysis artifact. The brief writer receives a short evidence register with
+    publisher/date/claim metadata; grounded listing-level Search sources remain
+    in its separate, stricter evidence block.
+    """
+    original = _gib._mcp_original_load_city_research
+    result = original(city, data_dir=data_dir)
+    if not isinstance(result, dict):
+        return {}
+    sources = result.get("sources") or []
+    if len(sources) <= 8:
+        return result
+    compact = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        compact.append({
+            key: source.get(key)
+            for key in ("title", "publisher", "published_at", "source_quality", "relevance_note")
+            if source.get(key) not in (None, "")
+        })
+        if len(compact) >= 8:
+            break
+    return {**result, "sources_full": sources, "sources": compact}
+
+
+if not hasattr(_gib, "_mcp_original_load_city_research"):
+    _gib._mcp_original_load_city_research = _gib.load_city_research
+_gib.load_city_research = _compact_city_research
+
 import pipeline.geospatial_agent as _ga  # noqa: E402
 _ga.call_llm_with_retry = _mcp_text_completion
 
@@ -524,6 +583,9 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
         "developer_name": result.get("developer_name"),
         "verified_developer_name": verified_developer_name,
         "delivery_date": result.get("delivery_date"),
+        "research_sources": result.get("research_sources") or [],
+        "city_research": result.get("city_research") or {},
+        "generation_mode": "researched_brief",
     }
 
 

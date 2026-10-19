@@ -201,6 +201,9 @@ IMAGE_WEBP_QUALITY = int(os.getenv("MCP_IMAGE_WEBP_QUALITY", "80"))
 MAX_FILES_PER_DEV = int(os.getenv("MCP_MAX_FILES_PER_DEV", "20"))
 # Max gallery images per development (subset of MAX_FILES_PER_DEV).
 MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "12"))
+# Keep enough source photos for the public gallery and Wix's separate lower
+# gallery placement; intake can still use a smaller general-purpose image cap.
+LISTING_GALLERY_IMAGE_LIMIT = int(os.getenv("MCP_LISTING_GALLERY_IMAGE_LIMIT", "30"))
 # Max "other" (unclassified) documents per development (subset of budget).
 MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
 # Max documents of each key type per development (e.g. 2 brochures, 2 price

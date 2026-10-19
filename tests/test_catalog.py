@@ -71,6 +71,29 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertEqual([image["name"] for image in payload["construction_updates"]],
                          ["construction.jpg"])
 
+    def test_resale_gallery_carries_up_to_thirty_curated_photos_for_wix(self):
+        docs = [
+            {
+                **_doc("other", f"photo-{index}.jpg", f"/s/x/images/other/{index}.webp"),
+                "mime_type": "image/jpeg", "is_real_estate": 1,
+            }
+            for index in range(30)
+        ]
+        with mock.patch.object(catalog.db, "get_documents", return_value=docs), \
+             mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=[]), \
+             mock.patch.object(catalog, "_build_structured", return_value={"listing_type": "Resale"}), \
+             mock.patch.object(catalog.classifier, "select_gallery_images",
+                               side_effect=lambda images, limit, **_kwargs: images[:limit]) as select, \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda path, lead_id=None: f"url:{path}"
+            payload = catalog.build_payload(
+                {"slug": "unit", "name": "Unit", "status": "Resale"},
+                include_published=False,
+            )
+
+        self.assertEqual(select.call_args.kwargs["limit"], 30)
+        self.assertEqual(len(payload["gallery"]), 30)
+
     def test_total_documents_excludes_gallery_images(self):
         """stats.total_documents counts documents, not gallery images."""
         docs = [
@@ -350,6 +373,51 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
         self.assertIsNone(structured["price_range"])
         self.assertEqual(structured["listing_type"], "Resale")
         self.assertTrue(structured["listing_type_evidence"])
+
+    def test_empty_technical_description_falls_back_to_typed_source_facts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "unit-specs.txt"
+            text_path.write_text(
+                "Unit For Sale: G1 Ground Floor\n"
+                "The 1-bedroom, 1-bathroom condo offers 68 m² of interior area.\n"
+                "Fully furnished and equipped; turnkey ready.\n"
+                "HOA: MXN 2,515 per month\n",
+                encoding="utf-8",
+            )
+            technical = {
+                "doc_type": "technical_specs", "drive_name": "Unit specs.pdf",
+                "drive_file_id": "unit-specs", "local_path": "/docs/unit.pdf",
+                "text_path": str(text_path), "publicly_shareable": 1,
+            }
+            extraction = {
+                "doc_type": "technical_specs", "drive_file_id": "unit-specs",
+                "data": {
+                    "price_range": "from 3,400,000 MXN", "currency": "MXN",
+                    "description": "", "unit_types": "1 Bedroom",
+                    "size_m2_min": 68, "size_m2_max": 68,
+                    "bedrooms_min": 1, "bedrooms_max": 1, "bathrooms": 1,
+                    "total_units": 30, "amenities": ["furnished"],
+                    "listing_type": "Resale",
+                    "listing_type_basis": "unit_for_sale_ready_for_occupancy",
+                    "listing_type_source_quote": "Unit For Sale",
+                    "listing_type_supporting_quote": "turnkey ready",
+                },
+            }
+            with mock.patch.object(
+                catalog.db, "get_development",
+                return_value={"name": "AAK G01", "location": "Tulum",
+                              "zone": "Region 15", "property_type": "Condo"},
+            ), mock.patch.object(
+                catalog.extract_info, "get_extractions_for_dev", return_value=[extraction],
+            ):
+                structured = catalog._build_structured("aak-g01", [technical])
+
+        self.assertIn("1 bedroom and 1 bathroom condo", structured["description"])
+        self.assertIn("68 m² of interior space", structured["description"])
+        self.assertIn("30 units", structured["description"])
+        self.assertIn("Region 15, Tulum", structured["description"])
+        self.assertIn("furnished", structured["description"])
+        self.assertIsNone(structured["price_range"])
 
 
 if __name__ == "__main__":
