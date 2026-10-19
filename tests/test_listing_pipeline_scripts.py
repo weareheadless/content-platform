@@ -652,7 +652,7 @@ class ListingPipelineScriptTest(unittest.TestCase):
 
         self.assertNotIn("THE AGENCY", "\n".join(prompts))
 
-    def test_resale_introduction_uses_verified_type_and_avoids_market_claims(self):
+    def test_resale_overview_stays_property_focused_and_uses_neutral_locality_context(self):
         prompts = []
 
         def fake_llm(prompt, max_tokens=1024, json_mode=False):
@@ -664,36 +664,89 @@ class ListingPipelineScriptTest(unittest.TestCase):
             return "<p>Section</p>"
 
         with mock.patch.object(create_listing_from_mcp, "_llm", side_effect=fake_llm), \
+             mock.patch.object(create_listing_from_mcp.db, "get_documents", return_value=[]), \
              mock.patch.object(
-                 create_listing_from_mcp, "city_market_overview_context",
+                 create_listing_from_mcp, "descriptive_locality_context",
                  return_value=(
-                     "The Playa del Carmen city brief describes Gonzalo Guerrero as a "
-                     "consolidated area near the beach and Quinta Avenida. Citywide "
-                     "signals are mixed, with softer sales and prices alongside tourism growth. "
-                     "For this resale, the flexible layout and parking may suit owner-occupiers "
-                     "or buyers considering rental use."
+                     "Gonzalo Guerrero is a residential neighborhood near the beach and Quinta Avenida. "
+                     "Its streets connect the town's central area with the coastal corridor."
                  ),
              ):
             sections = create_listing_from_mcp.generate_html_sections(
                 {"name": "Magia 102G", "property_type": "Condo",
                  "location": "Playa del Carmen", "status": "Resale"},
-                {"listing_type": "Resale", "size_m2_min": 118,
+                {"listing_type": "Resale", "amenities": [], "size_m2_min": 118,
                  "size_m2_max": 118, "bedrooms_min": 2, "bedrooms_max": 3,
                  "description": (
                      "A 118 m² apartment with 2 bedrooms convertible to 3, 2 bathrooms, "
-                     "a 9.8 m² balcony, 10 m² storage, 2 parking spaces, two pools, and a gym."
+                     "a 9.8 m² balcony and 10 m² storage."
                  )},
             )
 
         introduction = sections["introduction_html"]
         self.assertIn("2 bedrooms convertible to 3", introduction)
         self.assertIn("Gonzalo Guerrero", introduction)
-        self.assertIn("Citywide signals are mixed", introduction)
-        self.assertIn("For this resale", introduction)
-        self.assertNotIn("consistent occupancy", introduction)
-        self.assertNotIn("tenant retention", introduction)
-        self.assertNotIn("long-term value appreciation", introduction)
+        self.assertNotIn("city brief", introduction.casefold())
+        self.assertNotIn("investment", introduction.casefold())
+        self.assertNotIn("rental", introduction.casefold())
+        self.assertNotIn("price", introduction.casefold())
+        self.assertNotIn("tourism", introduction.casefold())
         self.assertEqual(len(prompts), 2)  # Vision + amenities; no generative intro call.
+
+    def test_descriptive_locality_context_filters_market_and_investment_claims(self):
+        research = {
+            "city_name": "Tulum",
+            "neighborhood_analysis": {
+                "Region 15": (
+                    "Region 15 is a planned residential zone with medium-density zoning. "
+                    "The residential area has lower prices than Aldea Zama. "
+                    "It is an affordable entry point with lower prices and growing rental demand. "
+                    "Infrastructure is still being built out, and services can vary by street."
+                ),
+            },
+        }
+        with mock.patch.object(
+            create_listing_from_mcp.Path, "read_text", return_value=json.dumps(research),
+        ):
+            context = create_listing_from_mcp.descriptive_locality_context({
+                "location": "Tulum", "zone": "Region 15",
+            })
+
+        self.assertIn("planned residential zone", context)
+        self.assertIn("services can vary by street", context)
+        self.assertNotIn("entry point", context)
+        self.assertNotIn("lower prices", context)
+        self.assertNotIn("rental demand", context)
+
+    def test_overview_keeps_only_source_verified_amenities_without_repeating_pdf_copy(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "specs.txt"
+            source_path.write_text(
+                "Fully furnished and equipped. Unit For Sale, turnkey ready.",
+                encoding="utf-8",
+            )
+            document = {
+                "drive_name": "Specs.pdf", "doc_type": "technical_specs",
+                "text_path": str(source_path), "publicly_shareable": 1,
+            }
+            with mock.patch.object(
+                create_listing_from_mcp.db, "get_documents", return_value=[document],
+            ), mock.patch.object(
+                create_listing_from_mcp.catalog, "effective_document_type",
+                return_value="technical_specs",
+            ), mock.patch.object(
+                create_listing_from_mcp, "descriptive_locality_context", return_value="",
+            ):
+                overview = create_listing_from_mcp.source_grounded_listing_introduction(
+                    {"slug": "unit", "name": "Unit", "property_type": "Condo"},
+                    {"description": "A fully furnished 1-bedroom condo.",
+                     "amenities": ["furnished", "spa"]},
+                    listing_type="Resale",
+                )
+
+        self.assertIn("A fully furnished 1-bedroom condo.", overview)
+        self.assertNotIn("Source-documented amenities", overview)
+        self.assertNotIn("spa", overview.casefold())
 
     def test_generated_html_converts_markdown_bold(self):
         self.assertEqual(

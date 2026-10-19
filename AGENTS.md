@@ -128,6 +128,12 @@ Do not hand-write or patch listing copy, pick replacement photos, or call
 content or media is wrong, correct its source data or generator, invalidate its
 cache as appropriate, then republish through this pipeline.
 
+The listing **Overview** describes the specific property's source-backed
+configuration, location, and verified amenities. It may add brief, neutral,
+neighborhood-level facts, but not citywide market, pricing, rental-demand, yield,
+appreciation, or buyer/investment claims; those belong in the researched
+investment brief and dedicated neighborhood section.
+
 Always verify the Wix child job: a successful Webflow parent does not by itself
 prove Wix ran. If the parent succeeds without a Wix child, treat it as an
 orchestration failure. Check parent progress and worker freshness; do not patch

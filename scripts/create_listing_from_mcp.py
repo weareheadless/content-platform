@@ -519,25 +519,60 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
 
 def source_grounded_listing_introduction(dev: dict, structured: dict, *,
                                          listing_type: str) -> str:
-    """Pair the source description with concise, city-brief market context."""
+    """Write a property overview; investment analysis belongs in its own section."""
     h = html.escape
     description = str((structured or {}).get("description") or "").strip()
     if not description:
         description = canonical_listing_summary(dev, structured or {})
-    context = city_market_overview_context(dev, listing_type=listing_type)
-    if not context:
-        # Keep the asset overview useful if its city research file is absent;
-        # the Investment Thesis section carries the detailed underwriting.
-        context = (
-            f"This is a {listing_type.casefold()} listing. Its room configuration and "
-            "documented parking/storage may suit an owner-occupier or a buyer evaluating rental use."
+    paragraphs = [f"<p>{h(description)}</p>"]
+    locality = descriptive_locality_context(dev)
+    if locality:
+        paragraphs.append(f"<p>{h(locality)}</p>")
+    amenities = verified_overview_amenities(dev, structured or {})
+    description_lower = description.casefold()
+    amenities = [
+        amenity for amenity in amenities
+        if not any(
+            str(synonym).casefold() in description_lower
+            for synonym in normalize.AMENITY_SYNONYMS.get(amenity, [amenity])
         )
-    return f"<p>{h(description)}</p><p>{h(context)}</p>"
+    ]
+    if amenities:
+        labels = ", ".join(str(item).replace("_", " ") for item in amenities)
+        paragraphs.append(f"<p>Source-documented amenities: {h(labels)}.</p>")
+    return "".join(paragraphs)
 
 
-def city_market_overview_context(dev: dict, *,
-                                listing_type: str | None = None) -> str:
-    """Summarize the matching neighborhood and mixed city signals from its brief."""
+def verified_overview_amenities(dev: dict, structured: dict) -> list[str]:
+    """Keep only amenities supported by this listing's shareable source text."""
+    source_parts = []
+    slug = str(dev.get("slug") or "")
+    for document in db.get_documents(slug):
+        if not document.get("publicly_shareable", 1) or document.get("relevance") == "mismatch":
+            continue
+        if catalog.effective_document_type(slug, document) not in {
+            "brochure", "price_list", "availability_map", "technical_specs", "master_plan",
+        }:
+            continue
+        text_path = document.get("text_path")
+        if not text_path or not Path(text_path).is_file():
+            continue
+        try:
+            source_parts.append(extract_info.public_document_text(
+                Path(text_path).read_text(encoding="utf-8", errors="ignore"),
+            ))
+        except OSError:
+            continue
+    if not source_parts:
+        return []
+    amenities = structured.get("amenities") or []
+    if isinstance(amenities, str):
+        amenities = [item.strip() for item in amenities.split(",") if item.strip()]
+    return extract_info.verify_amenities(amenities, "\n".join(source_parts))
+
+
+def descriptive_locality_context(dev: dict) -> str:
+    """Use short, neutral neighborhood facts, not investment analysis."""
     city = str(dev.get("location") or "").strip()
     zone = str(dev.get("zone") or "").strip()
     if not city:
@@ -557,52 +592,30 @@ def city_market_overview_context(dev: dict, *,
          if zone and str(name).casefold() == zone.casefold() and str(text).strip()),
         "",
     )
-    if ("consolidated" in neighborhood.casefold()
-            and "near the beach" in neighborhood.casefold()
-            and "quinta avenida" in neighborhood.casefold()):
-        neighborhood = "a consolidated area near the beach and Quinta Avenida"
-    deep_context = str(research.get("deep_market_context") or "").casefold()
-    has_growth_context = any(term in deep_context for term in (
-        "tourism", "population growth", "economic growth",
-    ))
-    has_softening_context = any(term in deep_context for term in (
-        "softening", "sales declining", "sales decline", "prices beginning to soften",
-    ))
-    generated_at = str(research.get("generated_at") or "")[:10]
-    if generated_at:
-        try:
-            brief_date = datetime.fromisoformat(generated_at).strftime("%-d %B %Y")
-        except ValueError:
-            brief_date = generated_at
-    else:
-        brief_date = ""
+    if not neighborhood:
+        return ""
 
-    parts = []
-    if neighborhood:
-        parts.append(
-            f"The {city} city brief describes {zone} as {neighborhood.rstrip('.')}"
-        )
-    citywide = []
-    if has_growth_context:
-        citywide.append("tourism and population growth")
-    if has_softening_context:
-        citywide.append("recent reports of softer sales and prices")
-    if citywide:
-        date_text = f" (brief dated {brief_date})" if brief_date else ""
-        parts.append(
-            f"Citywide signals{date_text} are mixed: " + " alongside ".join(citywide)
-        )
-    normalized_type = (
-        extract_info.normalize_listing_type(listing_type)
-        or extract_info.normalize_listing_type(dev.get("status"))
+    investment_terms = re.compile(
+        r"(?i)\b(?:market|prices?|pricing|investment|investor|rental|rent|"
+        r"yield|ROI|return|appreciat\w*|demand|occupancy|tourism|population|"
+        r"entry point|affordable|hotspot|luxury|scarce|scarcity|supply|"
+        r"buyer|resale|presale|premium|outperform|growth)\b"
     )
-    if normalized_type == "Resale":
-        parts.append(
-            "For this resale, the flexible layout, parking and storage may suit "
-            "owner-occupiers or buyers considering rental use; compare the asking "
-            "price with current nearby resales before judging value"
-        )
-    return ". ".join(part.rstrip(" .") for part in parts) + ("." if parts else "")
+    locality_terms = re.compile(
+        r"(?i)\b(?:residential|zone|zoning|infrastructure|services|"
+        r"jungle|density|built out|street|corridor)\b"
+    )
+    safe_sentences = []
+    for sentence in re.split(r"(?<=[.!?])\s+", neighborhood):
+        sentence = " ".join(sentence.split()).strip(" .")
+        if not sentence or len(sentence) > 260:
+            continue
+        if investment_terms.search(sentence) or not locality_terms.search(sentence):
+            continue
+        safe_sentences.append(sentence)
+        if len(safe_sentences) >= 2:
+            break
+    return ". ".join(safe_sentences) + ("." if safe_sentences else "")
 
 
 def _writing_guide() -> str:
