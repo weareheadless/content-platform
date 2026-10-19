@@ -120,3 +120,14 @@ evidence. Unknown type stays unknown; do not default it to `Presale`. If Wix
 copy-generation prompts or mappings change, bump the `writer_version` used in
 `wix_content._source_hash`, then restart `mcp_jobs` before running publication so
 cached copy is regenerated.
+
+## GitHub updates
+
+This environment authenticates to GitHub over SSH; the `gh` executable is not
+required. Use the repository's configured SSH remote (`git@github.com:...`) with
+Git. Before a commit/push, inspect status, the full intended diff, and recent
+history; stage only the requested files and never include `.env`, credentials,
+catalog databases, or generated data. If `git remote -v` is empty, do not guess a
+repository or push to a neighboring project. Ask for the canonical MCP SSH URL
+or have the operator configure it, then push the intended branch and verify the
+remote commit.
