@@ -2277,6 +2277,23 @@ def get_wix_media_cache(dev_slug: str, source_key: str, *, site_id: str) -> dict
     return result
 
 
+def list_wix_media_cache(dev_slug: str, *, site_id: str) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM wix_media_cache
+           WHERE site_id=? AND dev_slug=? ORDER BY source_key""",
+        (site_id, dev_slug),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["file"] = json.loads(item.pop("file_json"))
+        except (TypeError, ValueError):
+            item["file"] = {}
+        result.append(item)
+    return result
+
+
 def save_wix_media_cache(dev_slug: str, source_key: str, *, site_id: str,
                          wix_image_uri: str, file_data: dict) -> dict:
     if not all((dev_slug, source_key, site_id, wix_image_uri)):

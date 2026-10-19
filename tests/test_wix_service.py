@@ -216,6 +216,125 @@ class WixFieldMappingTest(unittest.TestCase):
 
 
 class WixSyncWorkflowTest(unittest.TestCase):
+    def test_unit_media_folder_uses_existing_parent_project_name(self):
+        dev = {"slug": "aak-g01", "name": "AAK G01"}
+        with mock.patch.object(
+            wix_service.db, "get_development", return_value={"slug": "aak", "name": "AAK"},
+        ) as get_dev:
+            folder_name = wix_service._wix_media_folder_name(dev)
+
+        self.assertEqual(folder_name, "AAK")
+        get_dev.assert_called_once_with("aak")
+
+    def test_media_folder_is_created_under_root_when_absent(self):
+        dev = {"slug": "aak-g01", "name": "AAK G01"}
+        with mock.patch.object(
+            wix_service.db, "get_development", return_value={"slug": "aak", "name": "AAK"},
+        ), mock.patch.object(wix_service, "_request", side_effect=[
+            {"folders": []},
+            {"folder": {"id": "aak-folder-id", "displayName": "AAK",
+                        "parentFolderId": "media-root"}},
+        ]) as request:
+            folder_id = wix_service._ensure_wix_media_folder(dev, {"Authorization": "test"})
+
+        self.assertEqual(folder_id, "aak-folder-id")
+        self.assertTrue(request.call_args_list[0].args[1].endswith("/folders/search"))
+        self.assertEqual(
+            request.call_args_list[1].kwargs["json"],
+            {"displayName": "AAK", "parentFolderId": "media-root"},
+        )
+
+    def test_cached_media_is_moved_to_project_folder_with_update_file_descriptor(self):
+        headers = {"Authorization": "test"}
+        original = {"id": "wix-file-id", "parentFolderId": "media-root", "displayName": "Photo"}
+        with mock.patch.object(wix_service, "_request", return_value={
+            "file": {"id": "wix-file-id", "parentFolderId": "aak-folder-id"},
+        }) as request:
+            updated = wix_service._move_wix_media_file(original, "aak-folder-id", headers)
+
+        self.assertEqual(updated["parentFolderId"], "aak-folder-id")
+        self.assertTrue(request.call_args.args[1].endswith("/files/update-file-descriptor"))
+        self.assertEqual(request.call_args.kwargs["json"]["fieldMask"], "parentFolderId")
+
+    def test_all_cached_project_media_is_moved_even_if_not_in_current_gallery(self):
+        cached = [{
+            "source_key": f"drive-{index}",
+            "wix_image_uri": f"wix:image://file-{index}",
+            "file": {"id": f"file-{index}", "parentFolderId": "media-root"},
+        } for index in range(2)]
+        with mock.patch.object(wix_service.db, "list_wix_media_cache", return_value=cached), \
+             mock.patch.object(wix_service.db, "save_wix_media_cache") as save_cache, \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 {"file": {"id": "file-0", "parentFolderId": "aak-folder-id"}},
+                 {"file": {"id": "file-1", "parentFolderId": "aak-folder-id"}},
+             ]) as request:
+            moved = wix_service._move_cached_project_media(
+                "aak-g01", "aak-folder-id", {"Authorization": "test"},
+            )
+
+        self.assertEqual(moved, 2)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(save_cache.call_count, 2)
+
+    def test_new_gallery_media_imports_directly_to_project_folder_and_keeps_alt_description(self):
+        dev = {"slug": "aak-g01", "name": "AAK G01"}
+        payload = {"gallery": [{
+            "name": "IMG_1.jpg", "url": "https://static.example/img-1.jpg",
+            "caption": "Furnished living room",
+        }]}
+        document = {"drive_name": "IMG_1.jpg", "drive_file_id": "drive-file-1",
+                    "local_path": "/storage/IMG_1.webp"}
+        with mock.patch.object(wix_service, "_ensure_wix_media_folder",
+                               return_value="aak-folder-id"), \
+             mock.patch.object(wix_service.db, "list_wix_media_cache", return_value=[]), \
+             mock.patch.object(wix_service.db, "get_documents", return_value=[document]), \
+             mock.patch.object(wix_service.db, "get_wix_media_cache", return_value=None), \
+             mock.patch.object(wix_service.db, "save_wix_media_cache") as save_cache, \
+             mock.patch.object(wix_service, "_request", return_value={"file": {
+                 "id": "wix-file-1.jpg", "url": "https://static.wixstatic.com/media/file.jpg",
+                 "displayName": "Furnished living room", "parentFolderId": "aak-folder-id",
+                 "media": {"width": 1200, "height": 800},
+             }}) as request:
+            result = wix_service._gallery_items(dev, payload, {"Authorization": "test"})
+
+        self.assertEqual(request.call_args.kwargs["json"]["parentFolderId"], "aak-folder-id")
+        self.assertIsNone(result[0]["title"])
+        self.assertEqual(result[0]["description"], "Furnished living room")
+        self.assertEqual(result[0]["alt"], "Furnished living room")
+        save_cache.assert_called_once()
+
+    def test_cached_gallery_media_is_moved_and_cache_kept_in_project_folder(self):
+        dev = {"slug": "aak-g01", "name": "AAK G01"}
+        payload = {"gallery": [{
+            "name": "IMG_1.jpg", "url": "https://static.example/img-1.jpg",
+            "caption": "Furnished living room",
+        }]}
+        document = {"drive_name": "IMG_1.jpg", "drive_file_id": "drive-file-1",
+                    "local_path": "/storage/IMG_1.webp"}
+        cached_file = {"id": "wix-file-1.jpg", "parentFolderId": "media-root"}
+        with mock.patch.object(wix_service, "_ensure_wix_media_folder",
+                               return_value="aak-folder-id"), \
+             mock.patch.object(wix_service.db, "list_wix_media_cache", return_value=[]), \
+             mock.patch.object(wix_service.db, "get_documents", return_value=[document]), \
+             mock.patch.object(wix_service.db, "get_wix_media_cache", return_value={
+                 "wix_image_uri": "wix:image://v1/wix-file-1.jpg/aak-g01-1.webp",
+                 "file": cached_file,
+             }), \
+             mock.patch.object(wix_service.db, "save_wix_media_cache") as save_cache, \
+             mock.patch.object(wix_service, "_request", return_value={"file": {
+                 "id": "wix-file-1.jpg", "parentFolderId": "aak-folder-id",
+             }}) as request:
+            result = wix_service._gallery_items(dev, payload, {"Authorization": "test"})
+
+        self.assertTrue(request.call_args.args[1].endswith("/files/update-file-descriptor"))
+        self.assertEqual(request.call_args.kwargs["json"]["file"]["parentFolderId"],
+                         "aak-folder-id")
+        self.assertEqual(result[0]["title"], None)
+        self.assertEqual(result[0]["description"], "Furnished living room")
+        save_cache.assert_called_once()
+        self.assertEqual(save_cache.call_args.kwargs["file_data"]["parentFolderId"],
+                         "aak-folder-id")
+
     def test_wix_sync_reserves_final_three_selected_photos_for_bottom_gallery(self):
         dev = {
             "slug": "gallery-rental", "name": "Gallery Listing", "location": "Tulum",
@@ -237,7 +356,7 @@ class WixSyncWorkflowTest(unittest.TestCase):
                     "documents": {"primary": [], "secondary": []},
                 }
                 gallery_items = [{
-                    "type": "image", "src": f"wix:image://photo-{index}",
+                    "type": "image", "src": f"wix:image://photo-{index}", "title": None,
                     "description": f"Photo {index}", "alt": f"Photo {index}",
                 } for index in range(image_count)]
                 with mock.patch.object(wix_service.config, "WIX_SYNC_ENABLED", True), \
@@ -275,6 +394,12 @@ class WixSyncWorkflowTest(unittest.TestCase):
                 item_fields = request.call_args_list[1].kwargs["json"]["dataItem"]["data"]
                 self.assertEqual(len(item_fields["mediagallery"]), expected_top)
                 self.assertEqual(len(item_fields["mediaGalleryBottom"]), 3)
+                self.assertTrue(all(item.get("title") is None
+                                    for item in item_fields["mediagallery"]
+                                    + item_fields["mediaGalleryBottom"]))
+                self.assertTrue(all(item.get("description") and item.get("alt")
+                                    for item in item_fields["mediagallery"]
+                                    + item_fields["mediaGalleryBottom"]))
                 self.assertEqual(
                     [item["src"] for item in item_fields["mediaGalleryBottom"]],
                     [f"wix:image://photo-{index}" for index in range(image_count - 3, image_count)],

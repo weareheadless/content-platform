@@ -147,7 +147,11 @@ Wix gallery mapping keeps the final three selected photos in
 Thus a 10-photo listing maps to 7 + 3; a 30-photo listing maps to 27 + 3. The
 main Wix image uses the first curated photo. Wix may remain a draft; its CMS
 publish status must be verified from Wix readback rather than inferred from a
-successful sync response.
+successful sync response. Media assets are stored in the Wix Media Manager
+folder for the verified parent project (AAK G01 uses `AAK`); existing cached
+files are moved there through Wix's media-file update API. Gallery image titles
+stay blank, while source-backed description/alt metadata and the listing's SEO
+meta description are preserved.
 
 ## GitHub updates
 

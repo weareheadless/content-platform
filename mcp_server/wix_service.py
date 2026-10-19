@@ -475,8 +475,113 @@ def _image_uri(file_data: dict, title: str) -> str:
     return f"wix:image://v1/{system_filename}/{safe_title}#originWidth={width}&originHeight={height}"
 
 
+def _wix_media_folder_name(dev: dict) -> str:
+    """Use a verified/known parent project name for unit media when available."""
+    explicit = str(dev.get("wix_media_folder_name") or "").strip()
+    if explicit:
+        return explicit[:1000]
+    name = str(dev.get("name") or dev.get("slug") or "").strip()
+    slug_parts = str(dev.get("slug") or "").split("-")
+    # AAK G01 is a separate MCP unit, but its media belongs in the existing AAK
+    # project folder. Resolve only an actual MCP parent whose name is a leading
+    # word-boundary prefix of the unit name; otherwise use the development name.
+    for end in range(len(slug_parts) - 1, 0, -1):
+        parent = db.get_development("-".join(slug_parts[:end]))
+        parent_name = str((parent or {}).get("name") or "").strip()
+        if parent_name and name.casefold().startswith(parent_name.casefold() + " "):
+            return parent_name[:1000]
+    if not name:
+        raise WixSyncError("a development name is required to create its Wix media folder")
+    return name[:1000]
+
+
+def _ensure_wix_media_folder(dev: dict, headers: dict) -> str:
+    """Find or create one project folder under the site's Media Manager root."""
+    folder_name = _wix_media_folder_name(dev)
+    response = _request(
+        requests.post,
+        f"{config.WIX_API_BASE}/site-media/v1/folders/search",
+        headers=headers,
+        json={"rootFolder": "MEDIA_ROOT", "search": folder_name,
+              "paging": {"limit": 100}},
+    )
+    matches = [
+        folder for folder in (response.get("folders") or [])
+        if str(folder.get("displayName") or "").strip().casefold() == folder_name.casefold()
+        and str(folder.get("parentFolderId") or "media-root") == "media-root"
+        and str(folder.get("state") or "OK").upper() != "DELETED"
+    ]
+    if len(matches) > 1:
+        raise WixSyncError(
+            f"multiple root Media Manager folders are named {folder_name!r}; review Wix folders"
+        )
+    if matches:
+        folder_id = matches[0].get("id") or matches[0].get("_id")
+        if folder_id:
+            return str(folder_id)
+
+    created = _request(
+        requests.post,
+        f"{config.WIX_API_BASE}/site-media/v1/folders",
+        headers=headers,
+        json={"displayName": folder_name, "parentFolderId": "media-root"},
+    )
+    folder = created.get("folder") or {}
+    folder_id = folder.get("id") or folder.get("_id")
+    if not folder_id:
+        raise WixSyncError("Wix accepted the media-folder request without returning a folder ID")
+    if str(folder.get("displayName") or folder_name).strip().casefold() != folder_name.casefold():
+        raise WixSyncError("Wix returned an unexpected Media Manager folder name")
+    return str(folder_id)
+
+
+def _move_wix_media_file(file_data: dict, folder_id: str, headers: dict) -> dict:
+    """Move cached Media Manager files into the selected project folder."""
+    if str(file_data.get("parentFolderId") or "media-root") == folder_id:
+        return file_data
+    file_id = file_data.get("id") or file_data.get("_id")
+    if not file_id:
+        raise WixSyncError("cached Wix media has no file ID and cannot be moved to its project folder")
+    response = _request(
+        requests.patch,
+        f"{config.WIX_API_BASE}/site-media/v1/files/update-file-descriptor",
+        headers=headers,
+        json={
+            "file": {"id": str(file_id), "parentFolderId": folder_id},
+            "fieldMask": "parentFolderId",
+        },
+    )
+    updated = response.get("file") or {}
+    if str(updated.get("parentFolderId") or "") != folder_id:
+        raise WixSyncError("Wix did not verify the media file's project-folder move")
+    return {**file_data, **updated}
+
+
+def _move_cached_project_media(dev_slug: str, folder_id: str, headers: dict) -> int:
+    """Organize both selected and legacy cached listing photos under the project."""
+    moved_count = 0
+    for cached in db.list_wix_media_cache(dev_slug, site_id=config.WIX_SITE_ID):
+        file_data = cached.get("file") or {}
+        moved = _move_wix_media_file(file_data, folder_id, headers)
+        if moved == file_data:
+            continue
+        db.save_wix_media_cache(
+            dev_slug, cached["source_key"], site_id=config.WIX_SITE_ID,
+            wix_image_uri=cached["wix_image_uri"], file_data=moved,
+        )
+        moved_count += 1
+    return moved_count
+
+
 def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
     images = payload.get("gallery") or []
+    if not images:
+        return []
+    folder_id = _ensure_wix_media_folder(dev, headers)
+    # Older syncs imported photos into media-root. Move every cached asset for
+    # this development, not just today's curated selection, so the project
+    # folder remains the durable home for the listing's complete photo set.
+    _move_cached_project_media(dev["slug"], folder_id, headers)
     documents = db.get_documents(dev["slug"])
     by_name = {str(doc.get("drive_name") or ""): doc for doc in documents if doc.get("local_path")}
     result = []
@@ -489,14 +594,21 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
             continue
         cached = db.get_wix_media_cache(dev["slug"], source_key, site_id=config.WIX_SITE_ID)
         if cached:
-            image_uri, file_data = cached["wix_image_uri"], cached["file"]
+            image_uri = cached["wix_image_uri"]
+            file_data = _move_wix_media_file(cached["file"], folder_id, headers)
+            if file_data != cached["file"]:
+                db.save_wix_media_cache(
+                    dev["slug"], source_key, site_id=config.WIX_SITE_ID,
+                    wix_image_uri=image_uri, file_data=file_data,
+                )
         else:
             alt = str(image.get("caption") or name or f"{dev['name']} photo")
             response = _request(
                 requests.post,
                 f"{config.WIX_API_BASE}/site-media/v1/files/import",
                 headers=headers,
-                json={"url": url, "displayName": alt[:100], "parentFolderId": "media-root", "private": False},
+                json={"url": url, "displayName": alt[:100],
+                      "parentFolderId": folder_id, "private": False},
             )
             file_data = response.get("file") or {}
             if not file_data:
@@ -508,7 +620,7 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
             )
         alt = str(image.get("caption") or name or f"{dev['name']} photo")
         result.append({
-            "type": "image", "src": image_uri, "title": "",
+            "type": "image", "src": image_uri, "title": None,
             "description": alt, "alt": alt,
             "slug": re.sub(r"[^a-zA-Z0-9]+", "-", f"{dev['slug']}-{index + 1}").strip("-").lower(),
             "settings": {},
