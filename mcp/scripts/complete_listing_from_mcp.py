@@ -10,15 +10,17 @@ basic create path left empty:
                         links the listing's `prices` reference
    * Source documents -> links `listing-documentation` to the freshest docs
                          item containing the MCP's supported source files
-  * BEDROOMS         -> bedrooms-min / bedrooms-max from price/sqm unit types
+  * BEDROOMS         -> bedrooms-min / bedrooms-max from price/sqm rows, with
+                        brochure-derived typed bedroom bounds as a fallback
   * AI RATING        -> analyst-rating (PlainText) + investment-tag (Option)
   * FINANCING PLANS  -> financing-plans switch = True + financing-plans-html
   * FINANCIAL ANALYSIS tab -> investment-thesis + investment-summary-html
   * LISTING UPDATE   -> publication date
 
-Google Maps coords, surface (m2), units available, and sales velocity are NOT
-filled here — the MCP has no such data (surface/velocity need per-unit
-inventory). Those stay as "—" / "Units Available", which is expected.
+Google Maps coords, units available, and sales velocity are NOT filled here —
+the MCP has no such data (velocity needs per-unit inventory). When the source
+brochure explicitly identifies interior construction area, the typed surface
+range is now populated; balcony/storage areas are not treated as interior area.
 
 Usage:
   python scripts/complete_listing_from_mcp.py --dev zonna --dry-run
@@ -26,6 +28,7 @@ Usage:
   python scripts/complete_listing_from_mcp.py --dev zonna --confirm-publish
 """
 import argparse
+import html
 import json
 import logging
 import os
@@ -43,6 +46,7 @@ from dotenv import load_dotenv
 
 from mcp_server import catalog, config, currency as cur, db, developer, normalize, price_sqm, publication_snapshot  # noqa: E402
 from mcp_server import extract_info  # noqa: E402
+from mcp_server import investment_analysis_service  # noqa: E402
 from mcp_server import webflow_service  # noqa: E402
 from mcp_server.html_utils import normalize_markdown_bold  # noqa: E402
 
@@ -52,7 +56,14 @@ db.init_db()
 load_dotenv("/MCP/.env")
 load_dotenv("/REAIupdate/.env", override=True)
 
+# Reused SEO, Webflow, and neighborhood components are maintained in this
+# sibling checkout; the durable MCP worker starts with /MCP as its cwd.
+_REAI_ROOT = Path(os.getenv("REAI_ROOT") or "/REAIupdate")
+if _REAI_ROOT.is_dir() and str(_REAI_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REAI_ROOT))
+
 from webflow import webflow_sync as ws  # noqa: E402
+from mcp_server import brochure_html  # noqa: E402
 from mcp_server import extractor as mcp_extractor  # noqa: E402
 import reuse_components as rc  # noqa: E402
 import create_listing_from_mcp as listing_builder  # noqa: E402
@@ -267,22 +278,46 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Complete an existing Property Listings item")
     parser.add_argument("--dev", required=True, help="MCP dev slug (e.g. zonna)")
     parser.add_argument("--dry-run", action="store_true", help="Report only, no writes")
+    parser.add_argument(
+        "--analysis-only", action="store_true",
+        help="Generate and cache the researched investment brief without Webflow writes",
+    )
+    parser.add_argument(
+        "--force-analysis", action="store_true",
+        help="Regenerate the research-backed brief even when an exact-source cache exists",
+    )
+    parser.add_argument(
+        "--refresh-neighborhood", action="store_true",
+        help="Regenerate only the neighborhood/POI section on the existing listing",
+    )
+    parser.add_argument(
+        "--refresh-brochure", action="store_true",
+        help="Reformat existing Overview, amenities, and neighborhood rich text",
+    )
     publish_group = parser.add_mutually_exclusive_group()
     publish_group.add_argument("--confirm-publish", action="store_true",
                                help="Confirm readiness and publish the updated listing")
     publish_group.add_argument("--no-publish", action="store_true",
                                help="Keep the listing staged; supporting reference data stays live")
     args = parser.parse_args()
+    if args.analysis_only and (args.dry_run or args.confirm_publish or args.no_publish):
+        parser.error("--analysis-only cannot be combined with Webflow write-mode flags")
+    if args.analysis_only and args.refresh_neighborhood:
+        parser.error("--analysis-only cannot be combined with --refresh-neighborhood")
+    if args.analysis_only and args.refresh_brochure:
+        parser.error("--analysis-only cannot be combined with --refresh-brochure")
+    if args.refresh_neighborhood and args.refresh_brochure:
+        parser.error("--refresh-neighborhood cannot be combined with --refresh-brochure")
     snapshot = publication_snapshot.load_payload()
 
     site_id = os.getenv("WEBFLOW_SITE_ID")
     lcid = os.getenv("WEBFLOW_PROPERTY_COLLECTION_ID") or config.WEBFLOW_PROPERTY_COLLECTION_ID
     pcid = os.getenv("WEBFLOW_PRICES_COLLECTION_ID")
     dcid = os.getenv("WEBFLOW_DOCS_COLLECTION_ID")
-    if not all([site_id, lcid, pcid, dcid, os.getenv("WEBFLOW_API_KEY")]):
+    if not args.analysis_only and not all([site_id, lcid, pcid, dcid, os.getenv("WEBFLOW_API_KEY")]):
         log.error("Missing WEBFLOW_* env vars")
         sys.exit(1)
-    if not args.dry_run and not (args.confirm_publish or args.no_publish):
+    if not (args.dry_run or args.analysis_only) and not (args.confirm_publish or args.no_publish):
         log.error("Pass --no-publish for a staged write or --confirm-publish to publish")
         sys.exit(1)
 
@@ -309,31 +344,122 @@ def main() -> None:
             sys.exit(1)
 
     # ── Find the listing item ────────────────────────────────────────────
-    listing_items = fetch_all_items(lcid)
-    listing, match_error = webflow_service._property_item_match(
-        dev, listing_items, db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION),
-    )
-    if match_error:
-        log.error(f"Cannot complete listing: {match_error}")
-        sys.exit(1)
-    if not listing:
-        log.error(f"No listing found for slug {dev_slug}. Run create_listing_from_mcp.py first.")
-        sys.exit(1)
-    if listing.get("isArchived") or (listing.get("isDraft") and not args.no_publish):
-        log.error("Refusing to update an archived or draft listing without --no-publish")
-        sys.exit(1)
-    listing_id = listing["id"]
-
-    if not args.dry_run:
-        try:
-            webflow_service.link_existing(
-                slug, webflow_service.PROPERTY_COLLECTION, lcid, listing_id,
-                match_method="explicit_update", actor="complete_listing_from_mcp",
-            )
-        except ValueError as exc:
-            log.error(f"Could not persist the Webflow link; refusing update: {exc}")
+    if args.analysis_only:
+        listing = None
+        listing_id = None
+        cur_fd = {}
+    else:
+        listing_items = fetch_all_items(lcid)
+        listing, match_error = webflow_service._property_item_match(
+            dev, listing_items, db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION),
+        )
+        if match_error:
+            log.error(f"Cannot complete listing: {match_error}")
             sys.exit(1)
-    cur_fd = listing.get("fieldData") or {}
+        if not listing:
+            log.error(f"No listing found for slug {dev_slug}. Run create_listing_from_mcp.py first.")
+            sys.exit(1)
+        if listing.get("isArchived") or (listing.get("isDraft") and not args.no_publish):
+            log.error("Refusing to update an archived or draft listing without --no-publish")
+            sys.exit(1)
+        listing_id = listing["id"]
+
+        if not args.dry_run:
+            try:
+                webflow_service.link_existing(
+                    slug, webflow_service.PROPERTY_COLLECTION, lcid, listing_id,
+                    match_method="explicit_update", actor="complete_listing_from_mcp",
+                )
+            except ValueError as exc:
+                log.error(f"Could not persist the Webflow link; refusing update: {exc}")
+                sys.exit(1)
+        cur_fd = listing.get("fieldData") or {}
+
+    if args.refresh_brochure:
+        formatters = {
+            "introduction": lambda value: brochure_html.format_overview_html(value),
+            "vision-and-land": lambda value: brochure_html.format_amenities_html(
+                value, title="Vision & Land", kicker="Vision",
+            ),
+            "wellness-and-recreation-html": lambda value: brochure_html.format_amenities_html(
+                value, title="Wellness & Recreation",
+            ),
+            "services-and-comfort-html": lambda value: brochure_html.format_amenities_html(
+                value, title="Services & Comfort",
+            ),
+            "amenities": lambda value: brochure_html.format_amenities_html(
+                value, title="Social & Entertainment",
+            ),
+            "neighborhood-html": lambda value: brochure_html.format_neighborhood_html(value),
+        }
+        changes = {}
+        for field, formatter in formatters.items():
+            current = cur_fd.get(field)
+            if not isinstance(current, str) or not current.strip():
+                continue
+            formatted = formatter(current)
+            if formatted and formatted != current:
+                changes[field] = formatted
+        if args.dry_run:
+            log.info("DRY RUN - would reformat: %s", ", ".join(sorted(changes)) or "nothing")
+            return
+        if changes:
+            pr = _with_retry(
+                requests.patch,
+                f"{API_BASE}/collections/{lcid}/items/{listing_id}",
+                headers=_headers(),
+                json={"fieldData": changes},
+                timeout=30,
+            )
+            _require_success(pr, "brochure format patch")
+            log.info("Reformatted listing fields: %s", ", ".join(sorted(changes)))
+        else:
+            log.info("Brochure sections are already formatted")
+        if args.confirm_publish:
+            pub = _with_retry(
+                requests.post, f"{API_BASE}/collections/{lcid}/items/publish",
+                headers=_headers(), json={"itemIds": [listing_id]}, timeout=30,
+            )
+            _require_success(pub, "listing publish")
+            log.info(f"Published {dev['name']} ({dev_slug})")
+        return
+
+    if args.refresh_neighborhood:
+        if not dev.get("gmaps_lat") or not dev.get("gmaps_lng"):
+            log.error("Neighborhood refresh requires verified Google Maps coordinates")
+            sys.exit(1)
+        neighborhood = rc.neighborhood_html(
+            dev["name"], (dev["gmaps_lat"], dev["gmaps_lng"]),
+            dev.get("location") or "Riviera Maya",
+            dev.get("property_type") or "Condominium",
+            api_cache={},
+        )
+        if not neighborhood or len(neighborhood) <= 100:
+            log.error("Neighborhood generation returned no usable content")
+            sys.exit(1)
+        if args.dry_run:
+            log.info("DRY RUN - would refresh neighborhood-html (%d chars)", len(neighborhood))
+            return
+        if cur_fd.get("neighborhood-html") == neighborhood:
+            log.info("Neighborhood section is unchanged")
+        else:
+            pr = _with_retry(
+                requests.patch,
+                f"{API_BASE}/collections/{lcid}/items/{listing_id}",
+                headers=_headers(),
+                json={"fieldData": {"neighborhood-html": neighborhood}},
+                timeout=30,
+            )
+            _require_success(pr, "neighborhood patch")
+            log.info("Patched neighborhood-html")
+        if args.confirm_publish:
+            pub = _with_retry(
+                requests.post, f"{API_BASE}/collections/{lcid}/items/publish",
+                headers=_headers(), json={"itemIds": [listing_id]}, timeout=30,
+            )
+            _require_success(pub, "listing publish")
+            log.info(f"Published {dev['name']} ({dev_slug})")
+        return
 
     docs = publication_snapshot.filter_documents(
         db.get_documents(slug), snapshot, "documents",
@@ -352,8 +478,8 @@ def main() -> None:
         text_path = document.get("text_path")
         if text_path and Path(text_path).exists():
             try:
-                fact_text.append(Path(text_path).read_text(
-                    encoding="utf-8", errors="ignore",
+                fact_text.append(extract_info.public_document_text(
+                    Path(text_path).read_text(encoding="utf-8", errors="ignore"),
                 ))
             except OSError:
                 pass
@@ -408,34 +534,38 @@ def main() -> None:
     # exists. Reapply its deterministic core fields and references here so a
     # full pipeline repairs older/partial listings instead of only enriching
     # their analysis content.
-    psqm_slug = (listing_builder.ensure_price_sqm_field(
-        lcid, allow_create=not args.dry_run,
-    ) if psqm_rows else None)
-    target.update(listing_builder.build_core_listing_fields(
-        dev, structured, psqm_rows, psqm_slug=psqm_slug,
-        source_documents=(
-            publication_snapshot.document_entries(snapshot, "price_list")
-            + publication_snapshot.document_entries(snapshot, "brochure")
-            if snapshot is not None else None
-        ),
-    ))
-    target.update(listing_builder.resolve_reference_fields(
-        dev, psqm_rows, listing_builder.webflow_reference_session(),
-    ))
-    target.update(developer.clear_legacy_marketer_developer(dev, cur_fd))
+    if not args.analysis_only:
+        psqm_slug = (listing_builder.ensure_price_sqm_field(
+            lcid, allow_create=not args.dry_run,
+        ) if psqm_rows else None)
+        target.update(listing_builder.build_core_listing_fields(
+            dev, structured, psqm_rows, psqm_slug=psqm_slug,
+            clear_missing=True,
+            source_documents=(
+                publication_snapshot.document_entries(snapshot, "price_list")
+                + publication_snapshot.document_entries(snapshot, "brochure")
+                if snapshot is not None else None
+            ),
+        ))
+        target.update(listing_builder.resolve_reference_fields(
+            dev, psqm_rows, listing_builder.webflow_reference_session(),
+            structured=structured,
+        ))
+        target.update(developer.clear_legacy_marketer_developer(dev, cur_fd))
 
-    # Unit surface range is already normalized to square meters in MCP.
-    size_range = price_sqm.latest_size_range(psqm_rows)
+    # Unit surface range prefers per-unit price/sqm rows and falls back to an
+    # explicitly documented interior area from the brochure.
+    size_range = listing_builder.listing_size_range(structured, psqm_rows)
     if size_range["min"] is not None:
         target["size-m2-min-2"] = size_range["min"]
         target["size-m2-max-2"] = size_range["max"]
 
-    # BEDROOMS (min/max) from price/sqm unit types
-    beds = _bed_cols(price_sqm.merge_rows(psqm_rows))
-    beds = sorted(set(beds))
-    if beds:
-        target["bedrooms-min"] = beds[0]
-        target["bedrooms-max"] = beds[-1]
+    # A listing-level fact (especially a reviewed owner override) must not be
+    # widened by unrelated per-typology price rows.
+    bedroom_range = listing_builder.listing_bedroom_range(structured, psqm_rows)
+    if bedroom_range["min"] is not None:
+        target["bedrooms-min"] = bedroom_range["min"]
+        target["bedrooms-max"] = bedroom_range["max"]
 
     # FINANCIAL ANALYSIS tab — ORIGINAL investment-brief script (verbatim)
     # Developer credibility: pass the dev's own developer-profile doc (relevance
@@ -443,26 +573,90 @@ def main() -> None:
     # (e.g. an unrelated developer's portfolio) are excluded.
     profile_sources = _developer_profile_sources(slug, docs)
     dev_profile_path = profile_sources[0] if profile_sources else None
-    ia = rc.investment_analysis(
-        dev["name"], dev.get("location") or "Riviera Maya",
-        dev.get("property_type") or "Condominium",
-        price_display, pmin_usd if parsed["min"] else None,
-        structured.get("unit_types") or "",
-        amenities,
-        structured.get("description") or "",
-        structured.get("developer_name") or developer.explicit_developer_name(dev),
-        dev.get("delivery"),
-        location_features=[dev.get("zone") or dev.get("location") or ""],
-        price_usd_max=pmax_usd if parsed["min"] else None,
-        psqm_rows=psqm_rows,
-        zone=dev.get("zone"),
-        developer_profile_path=dev_profile_path,
-        developer_profile_paths=profile_sources,
-        total_units=structured.get("total_units"),
-        total_units_source=structured.get("total_units_source"),
-        completed_projects=structured.get("completed_projects") or [],
-        developer_experience_years=structured.get("developer_experience_years"),
+    canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
+    listing_type = (
+        canonical_listing_type
+        if canonical_listing_type in {"Resale", "Presale", "Rental"}
+        else structured.get("listing_type") or canonical_listing_type
+        or dev.get("status") or "UNKNOWN"
     )
+    listing_type_evidence = structured.get("listing_type_evidence") or []
+    listing_type_evidence = listing_type_evidence[0] if listing_type_evidence else {}
+    analysis_context = {
+        "dev": dev,
+        "structured": structured,
+        "psqm_rows": psqm_rows,
+        "documents": docs,
+        "amenities": amenities,
+        "listing_type": listing_type,
+        "price_display": price_display,
+        "price_usd_min": pmin_usd if parsed["min"] else None,
+        "price_usd_max": pmax_usd if parsed["min"] else None,
+        "developer_name": structured.get("developer_name") or developer.explicit_developer_name(dev),
+        "developer_profile_paths": profile_sources,
+        "listing_type_source_quote": listing_type_evidence.get("source_quote"),
+        "listing_type_supporting_quote": listing_type_evidence.get("supporting_quote"),
+        "city_research": rc._gib.load_city_research(
+            dev.get("location") or "Riviera Maya",
+        ),
+    }
+    analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_context)
+
+    def generate_investment_analysis():
+        return rc.investment_analysis(
+            dev["name"], dev.get("location") or "Riviera Maya",
+            dev.get("property_type") or "Condominium",
+            price_display, pmin_usd if parsed["min"] else None,
+            structured.get("unit_types") or "",
+            amenities,
+            structured.get("description") or "",
+            structured.get("developer_name") or developer.explicit_developer_name(dev),
+            dev.get("delivery"),
+            location_features=[dev.get("zone") or dev.get("location") or ""],
+            price_usd_max=pmax_usd if parsed["min"] else None,
+            psqm_rows=psqm_rows,
+            surface_m2=(structured.get("size_m2_min")
+                        if structured.get("size_m2_min") == structured.get("size_m2_max")
+                        else None),
+            lot_area_m2=(structured.get("lot_area_m2_min")
+                         if structured.get("lot_area_m2_min") == structured.get("lot_area_m2_max")
+                         else None),
+            bedrooms=(structured.get("bedrooms_min")
+                      if structured.get("bedrooms_min") == structured.get("bedrooms_max")
+                      else None),
+            bathrooms=structured.get("bathrooms"),
+            garage_spaces=structured.get("garage_spaces"),
+            listing_type=listing_type,
+            listing_type_source_quote=listing_type_evidence.get("source_quote"),
+            listing_type_supporting_quote=listing_type_evidence.get("supporting_quote"),
+            operating_costs=structured.get("operating_costs") or [],
+            investment_metrics=structured.get("investment_metrics") or [],
+            zone=dev.get("zone"),
+            developer_profile_path=dev_profile_path,
+            developer_profile_paths=profile_sources,
+            total_units=structured.get("total_units"),
+            total_units_source=structured.get("total_units_source"),
+            completed_projects=structured.get("completed_projects") or [],
+            developer_experience_years=structured.get("developer_experience_years"),
+        )
+
+    ia = investment_analysis_service.get_or_generate(
+        dev_slug=slug, fingerprint=analysis_fingerprint,
+        generate=generate_investment_analysis,
+        force=args.force_analysis,
+    )
+    if args.analysis_only:
+        latest = db.get_investment_analysis_cache(slug, analysis_fingerprint) or {}
+        result = latest.get("result") or {}
+        research_sources = result.get("research_sources") or []
+        city_sources = ((result.get("city_research") or {}).get("sources") or [])
+        log.info(
+            "Researched investment analysis ready: source_hash=%s, "
+            "listing_sources=%d, city_sources=%d, rating=%s",
+            analysis_fingerprint, len(research_sources), len(city_sources),
+            result.get("rating"),
+        )
+        return
     verified_developer = ia.get("verified_developer_name")
     if verified_developer:
         target["developer"] = verified_developer
@@ -471,36 +665,48 @@ def main() -> None:
     if ia.get("investment_summary_html"):
         target["investment-summary-html"] = ia["investment_summary_html"]
 
-    # AI RATING — from the ORIGINAL brief's rating tier (objective, data-driven).
-    if ia.get("rating"):
+    # Do not imply a financial rating when the source only provides asset facts.
+    if ia.get("source_only"):
+        target["analyst-rating"] = "Source facts only"
+        target["investment-tag"] = None
+    elif ia.get("rating"):
         target["analyst-rating"] = ia["rating"]
     else:
         rating = pick_analyst_rating(dev, structured, price_display)
         target["analyst-rating"] = rating
 
     # INVESTMENT TAG (Option field)
-    tag_name = pick_investment_tag(dev, structured, price_display)
-    tag_id = INVESTMENT_TAG_OPTIONS.get(tag_name)
-    if tag_id:
-        target["investment-tag"] = tag_id
+    if not ia.get("source_only"):
+        tag_name = pick_investment_tag(dev, structured, price_display)
+        tag_id = INVESTMENT_TAG_OPTIONS.get(tag_name)
+        if tag_id:
+            target["investment-tag"] = tag_id
 
     # FINANCING PLANS
     if structured.get("financing_plan"):
         target["financing-plans"] = True
         target["financing-plans-html"] = financing_plans_html(dev, structured)
 
-    # Closing cost simulator (original module-level function) — uses the SAME
-    # typologies as the brief and calculator (all bedrooms, consistent).
+    # Closing-cost display: use a real extracted typology or the listing's
+    # explicitly documented built area/bedroom count. Never substitute the old
+    # generic 80 m² / 2-bedroom placeholder.
     try:
         units = rc.build_typology_units(psqm_rows)
         if units:
             cc = rc.closing_costs_html(units, 1.0, dev.get("location") or "Playa del Carmen")
             if cc:
                 target["closing-costs-html"] = cc
-        elif parsed["min"]:
+        elif parsed["min"] and structured.get("size_m2_min") is not None:
+            surface = float(structured["size_m2_min"])
+            beds = structured.get("bedrooms_min")
+            model = f"{int(beds)}-Bedroom Villa ({surface:g} m²)" if beds is not None \
+                and str(dev.get("property_type") or "").casefold() == "villa" \
+                else f"{int(beds)}-Bedroom ({surface:g} m²)" if beds is not None \
+                else f"{surface:g} m² unit"
             cc = rc.closing_costs_html(
                 [{"pricing_options": [{"price": pmin_usd}],
-                  "currency": "USD", "total_m2": 80, "bedrooms": 2,
+                  "currency": "USD", "total_m2": surface, "bedrooms": beds,
+                  "model": model,
                   "_representative_typology": True,
                   "_pricing_source": "price_range"}],
                 1.0, dev.get("location") or "Playa del Carmen")
@@ -509,36 +715,16 @@ def main() -> None:
     except Exception as e:
         log.warning(f"closing costs failed: {e}")
 
-    # HOA fee estimation (original prompt + formatter) — the "HOA Fees
-    # ESTIMATION" section in the Prices tab.
-    hoa_data = None
-    try:
-        hoa_html = rc.hoa_estimation_html(
-             dev["name"], dev.get("location") or "Riviera Maya",
-             dev.get("property_type") or "Condominium", price_display,
-             amenities, total_units=structured.get("total_units"))
-        if hoa_html:
-            target["hoa-estimation-html-2"] = hoa_html
-            # Parse back for the calculator's carrying-cost math.
-            m = re.search(r"\$(\d+) - \$(\d+)", hoa_html)
-            if m:
-                hoa_data = {"estimated_hoa_low_usd": int(m.group(1)),
-                            "estimated_hoa_high_usd": int(m.group(2))}
-    except Exception as e:
-        log.warning(f"HOA estimation failed: {e}")
+    # Operating costs are source-first. Without a documented figure, state the
+    # gap instead of publishing a guessed monthly HOA range.
+    operating_costs = structured.get("operating_costs") or []
+    target["hoa-estimation-html-2"] = rc.documented_operating_costs_html(operating_costs)
 
-    # 5-Year Outlook Investment Calculator (extracted from ListingGenerator) —
-    # consistent typologies (all bedrooms, full unit prices), HOA-aware.
-    try:
-        typologies = [{"name": rc._psqm_label(u["model"]),
-                       "starting_price_usd": u["pricing_options"][0]["price"]}
-                      for u in rc.build_typology_units(psqm_rows)]
-        if typologies:
-            calc = rc.create_investment_calculator_html(typologies, hoa_data)
-            if calc:
-                target["investment-calculator-html"] = calc
-    except Exception as e:
-        log.warning(f"calculator failed: {e}")
+    # The legacy rental calculator embeds unsupported $250/night, 65% occupancy,
+    # 25% management, carrying-cost and five-year growth assumptions. Until
+    # those inputs are source-backed and independently represented, do not
+    # publish a return calculator; explicitly clear any stale generated one.
+    target["investment-calculator-html"] = None
 
     # Neighborhood / POI (original geospatial agent).
     if dev.get("gmaps_lat") and dev.get("gmaps_lng"):

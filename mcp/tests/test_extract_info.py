@@ -89,6 +89,108 @@ class LooksLikeRealTextTest(unittest.TestCase):
 
 
 class SourceFactsTest(unittest.TestCase):
+    def test_interior_area_extracts_misspelled_square_meters_source_label(self):
+        text = "Squre Meters: 68 m2\nUnit Type: 1BR 1 BA"
+
+        facts = extract_info.extract_document_facts(text, "AAK G01")
+
+        self.assertEqual(facts["size_m2_min"], 68)
+        self.assertEqual(facts["size_m2_max"], 68)
+        self.assertEqual(facts["size_m2_source_quote"], "Squre Meters: 68 m2")
+
+    def test_bathroom_count_extracts_hyphenated_unit_description(self):
+        facts = extract_info.extract_document_facts(
+            "The unit is a 1-bedroom, 1-bathroom condo with 68 m² interior area.",
+            "AAK G01",
+        )
+
+        self.assertEqual(facts["bedrooms_min"], 1)
+        self.assertEqual(facts["bathrooms"], 1)
+
+    def test_operating_costs_accept_currency_suffix_after_dollar_amount(self):
+        facts = extract_info.extract_document_facts(
+            "HOA: $2,515 MXN per Month", "AAK G01",
+        )
+
+        self.assertEqual(facts["operating_costs"][0]["type"], "hoa_fee")
+        self.assertEqual(facts["operating_costs"][0]["amount"], 2515)
+        self.assertEqual(facts["operating_costs"][0]["currency"], "MXN")
+        self.assertEqual(facts["operating_costs"][0]["period"], "month")
+        self.assertIn("$2,515 MXN per Month", facts["operating_costs"][0]["source_quote"])
+
+    def test_classifies_magia_unit_level_sale_as_resale_with_two_source_quotes(self):
+        text = (
+            "Departamento en Venta en Condominio Magia – Playa del Carmen\n"
+            "Precio: $319,000 USD\nConstrucción: 118 m²\n"
+            "Unidad lista para uso habitacional, renta vacacional o largo plazo."
+        )
+
+        facts = extract_info.extract_document_facts(text, "Magia 102G")
+
+        self.assertEqual(facts["listing_type"], "Resale")
+        self.assertEqual(
+            facts["listing_type_basis"], "unit_for_sale_ready_for_occupancy",
+        )
+        self.assertIn(facts["listing_type_source_quote"], text)
+        self.assertIn(facts["listing_type_supporting_quote"], text)
+
+    def test_explicit_presale_wins_over_ready_inventory_context(self):
+        facts = extract_info.extract_document_facts(
+            "Preventa de departamento en Playa del Carmen. Entrega 2028.",
+            "Example",
+        )
+
+        self.assertEqual(facts["listing_type"], "Presale")
+        self.assertEqual(facts["listing_type_basis"], "explicit_presale_term")
+
+    def test_for_sale_without_resale_or_ready_evidence_stays_unclassified(self):
+        facts = extract_info.extract_document_facts(
+            "Apartment for sale in Playa del Carmen, 2 bedrooms and 2 bathrooms.",
+            "Example",
+        )
+
+        self.assertIsNone(facts["listing_type"])
+        self.assertEqual(
+            facts["listing_type_basis"], "insufficient_source_evidence",
+        )
+
+    def test_conflicting_explicit_terms_stay_unclassified(self):
+        facts = extract_info.extract_document_facts(
+            "Resale or presale units available in Playa del Carmen.", "Example",
+        )
+
+        self.assertIsNone(facts["listing_type"])
+        self.assertTrue(facts["listing_type_conflict"])
+        self.assertEqual(
+            facts["listing_type_basis"], "conflicting_source_signals",
+        )
+
+    def test_normalizes_presale_before_resale_and_does_not_infer_from_delivery(self):
+        self.assertEqual(extract_info.normalize_listing_type("Pre-sale"), "Presale")
+        self.assertEqual(extract_info.normalize_listing_type("Resale"), "Resale")
+        self.assertIsNone(extract_info.normalize_listing_type("Inmediata"))
+
+    def test_document_extraction_overrides_model_type_with_verified_source_result(self):
+        text = (
+            "Departamento en Venta en Condominio Magia. "
+            "Unidad lista para uso habitacional. Construction Size: 118 m². "
+            "The bright apartment includes bedrooms and bathrooms in Playa del Carmen."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "magia.txt"
+            path.write_text(text, encoding="utf-8")
+            with mock.patch.object(extract_info, "_call_llm_json", return_value={
+                "listing_type": "Presale", "description": "Source summary",
+                "amenities": [], "confidence": 0.9,
+            }):
+                result = extract_info.extract_document_info(
+                    "Magia 102G", {"doc_type": "brochure", "text_path": str(path)},
+                )
+
+        self.assertEqual(result["listing_type"], "Resale")
+        self.assertEqual(result["listing_type_basis"], "unit_for_sale_ready_for_occupancy")
+        self.assertTrue(result["listing_type_checked"])
+
     def test_extracts_developer_total_and_completed_projects(self):
         text = (
             "The 5th project of Namus, one of the market top performers, "
@@ -124,6 +226,103 @@ class SourceFactsTest(unittest.TestCase):
         self.assertIn('"total_units": null', extract_info.EXTRACT_PROMPT)
         self.assertIn('"developer_experience_years": null', extract_info.EXTRACT_PROMPT)
         self.assertNotIn('"total_units": 33', extract_info.EXTRACT_PROMPT)
+
+    def test_extracts_typed_unit_area_and_convertible_bedroom_bounds(self):
+        text = (
+            "Construction Size: 118 m² (1,270 sq ft)\n"
+            "Bedrooms: 2 (with option for a 3rd)\n"
+            "Balcony: 9.8 m²\nStorage: 10 m²"
+        )
+        facts = extract_info.extract_document_facts(text, "Magia 102G")
+        self.assertEqual(facts["size_m2_min"], 118.0)
+        self.assertEqual(facts["size_m2_max"], 118.0)
+        self.assertEqual(facts["bedrooms_min"], 2)
+        self.assertEqual(facts["bedrooms_max"], 3)
+
+    def test_extracts_hyphenated_bedroom_typology(self):
+        self.assertEqual(extract_info.bedroom_values("5-Bedroom Villa"), [5])
+
+    def test_extracts_half_bathrooms(self):
+        facts = extract_info.extract_document_facts(
+            "350 m² built area; 500 m² lot; 5 bedrooms; 4.5 bathrooms.", "Villa",
+        )
+        self.assertEqual(facts["bathrooms"], 4.5)
+
+    def test_extracts_documented_operating_costs_with_currency_period_and_approximation(self):
+        facts = extract_info.extract_document_facts(
+            "Approx. operating costs — HOA USD 380/yr · Property tax USD 400/yr · Water USD 50/mo.",
+            "Ikebana Villa",
+        )
+        costs = {item["type"]: item for item in facts["operating_costs"]}
+        self.assertEqual(costs["hoa_fee"]["amount"], 380)
+        self.assertEqual(costs["hoa_fee"]["currency"], "USD")
+        self.assertEqual(costs["hoa_fee"]["period"], "year")
+        self.assertTrue(costs["hoa_fee"]["approximate"])
+        self.assertEqual(costs["property_tax"]["amount"], 400)
+        self.assertTrue(costs["property_tax"]["approximate"])
+        self.assertEqual(costs["water"]["period"], "month")
+        self.assertTrue(costs["water"]["approximate"])
+
+    def test_numeric_investment_metrics_require_verbatim_source_quotes(self):
+        text = "Owner scenario: target rental yield 5.2% based on 40% occupancy."
+        items = [
+            {"metric": "gross_yield", "value": "5.2%",
+             "source_quote": "target rental yield 5.2% based on 40% occupancy"},
+            {"metric": "gross_yield", "value": "8%",
+             "source_quote": "estimated gross yield 8%"},
+        ]
+        verified = extract_info._verify_quoted_items(
+            items, text, required_keys=("metric", "value"),
+        )
+        self.assertEqual(len(verified), 1)
+        self.assertEqual(verified[0]["value"], "5.2%")
+
+    def test_broker_only_appendix_costs_are_not_publicly_extracted(self):
+        facts = extract_info.extract_document_facts(
+            "Approx. operating costs: HOA USD 380/yr.\n"
+            "INFORMACION PARA BROKERS (No para Listado)\n"
+            "HOA $12,000 MXN mensuales; Comision 6%.",
+            "Condominio Magia",
+        )
+        self.assertEqual(len(facts["operating_costs"]), 1)
+        self.assertEqual(facts["operating_costs"][0]["amount"], 380)
+        self.assertEqual(facts["operating_costs"][0]["period"], "year")
+
+    def test_does_not_mistake_balcony_or_storage_area_for_interior_surface(self):
+        facts = extract_info.extract_document_facts(
+            "Private balcony: 9.8 m². Private storage: 10 m².", "Magia",
+        )
+        self.assertNotIn("size_m2_min", facts)
+        self.assertNotIn("size_m2_max", facts)
+
+    def test_converts_only_labeled_built_square_feet_not_lot_area(self):
+        facts = extract_info.extract_document_facts(
+            "3,875\nF T ² B U I LT\n6,082\nF T ² L O T\n"
+            "5 BEDROOMS 5 BATHROOMS", "Villa",
+        )
+        self.assertAlmostEqual(facts["size_m2_min"], 360.0, places=1)
+        self.assertAlmostEqual(facts["size_m2_max"], 360.0, places=1)
+        self.assertAlmostEqual(facts["lot_area_m2_min"], 565.04, places=2)
+        self.assertAlmostEqual(facts["lot_area_m2_max"], 565.04, places=2)
+        self.assertEqual(facts["bathrooms"], 5)
+
+    def test_extraction_result_gets_dimensions_even_if_model_only_returns_unit_types(self):
+        text = ("Construction Size: 118 m². Bedrooms: 2 (with option for a 3rd). "
+                "Condominio Magia is a condo in Playa del Carmen with a private balcony.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text(text, encoding="utf-8")
+            doc = {"doc_type": "brochure", "text_path": str(path)}
+            result = {
+                "price_range": "from 319,000 USD", "currency": "USD",
+                "unit_types": "2 Bedrooms (convertible to 3)",
+                "amenities": [], "confidence": 0.9,
+            }
+            with mock.patch.object(extract_info, "_call_llm_json", return_value=result):
+                extracted = extract_info.extract_document_info("Magia 102G", doc)
+        self.assertEqual(extracted["size_m2_min"], 118.0)
+        self.assertEqual(extracted["bedrooms_min"], 2)
+        self.assertEqual(extracted["bedrooms_max"], 3)
 
 
 class CallLlmJsonBudgetTest(unittest.TestCase):

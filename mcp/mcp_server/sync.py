@@ -207,7 +207,7 @@ def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
     no_financing_plan marker), this returns False so smart re-extract stops
     re-sending API requests for devs that genuinely have no payment plan.
     """
-    docs = db.get_documents(slug)
+    docs = [doc for doc in db.get_documents(slug) if doc.get("publicly_shareable", 1)]
     for d in docs:
         if d.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
             continue
@@ -260,6 +260,23 @@ def needs_delivery(dev: dict) -> bool:
     """
     raw = (dev.get("delivery") or "").strip()
     return not _looks_like_delivery(raw)
+
+
+_LISTING_TYPE_SOURCE_TYPES = {"brochure", "price_list", "availability_map"}
+
+
+def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
+    """Check whether a primary source still needs a resale/presale pass."""
+    for doc in docs if docs is not None else db.get_documents(dev.get("slug")):
+        if doc.get("doc_type") not in _LISTING_TYPE_SOURCE_TYPES or not _doc_readable(doc):
+            continue
+        extraction = extract_info.get_extraction(dev["slug"], doc.get("drive_file_id"))
+        data = (extraction or {}).get("data") or {}
+        fingerprint = doc.get("md5") or doc.get("modified_time")
+        if (not data.get("listing_type_checked")
+                or (fingerprint and data.get("listing_type_source_fingerprint") != fingerprint)):
+            return True
+    return False
 
 
 # ── Shared store helpers ───────────────────────────────────────────────────
@@ -369,6 +386,65 @@ def _apply_delivery(dev: dict, result: dict) -> bool:
     db.update_development_delivery(dev["slug"], *normalize.parse_delivery(raw))
     log.info(f"[{dev['slug']}] delivery set: {raw}")
     return True
+
+
+def _apply_listing_type(dev: dict, listing_type: str | None,
+                        evidence: list[dict] | None = None) -> bool:
+    """Fill a generic/missing canonical type from a unanimous source result.
+
+    Existing specific Resale/Presale/Rental values remain authoritative. A
+    conflicting source result is recorded for review in the event stream, not
+    used to silently flip the canonical listing.
+    """
+    normalized = extract_info.normalize_listing_type(listing_type)
+    if normalized not in {"Resale", "Presale"}:
+        return False
+    current = extract_info.normalize_listing_type(dev.get("status"))
+    if current in {"Resale", "Presale", "Rental"}:
+        if current != normalized:
+            db.record_change_event(
+                "listing_type_source_conflict", "warning", "extraction",
+                f"Source listing type conflicts with canonical type for {dev['slug']}",
+                dev_slug=dev["slug"],
+                details={"canonical": current, "source": normalized,
+                         "evidence": evidence or []},
+                dedupe_key=f"listing_type_conflict:{dev['slug']}:{current}:{normalized}",
+            )
+        return False
+    if not db.update_development_fields(
+        dev["slug"], {"status": normalized}, allow_empty=False,
+    ):
+        return False
+    db.record_change_event(
+        "listing_type_extracted", "info", "extraction",
+        f"Source documents classified {dev['slug']} as {normalized}",
+        dev_slug=dev["slug"],
+        details={"listing_type": normalized, "evidence": evidence or []},
+        dedupe_key=f"listing_type_extracted:{dev['slug']}:{normalized}",
+    )
+    log.info(f"[{dev['slug']}] listing type set from source: {normalized}")
+    return True
+
+
+def _do_listing_type_extraction(dev: dict, doc: dict) -> dict:
+    """Persist source-rule listing classification without a full LLM pass."""
+    slug = dev["slug"]
+    existing = extract_info.get_extraction(slug, doc.get("drive_file_id"))
+    data = dict((existing or {}).get("data") or {})
+    text_path = doc.get("text_path")
+    text = ""
+    if text_path and Path(text_path).is_file():
+        text = Path(text_path).read_text(encoding="utf-8", errors="ignore")
+    data.update(extract_info._listing_type_facts(text))
+    data["listing_type_checked"] = True
+    data["listing_type_source_fingerprint"] = (
+        doc.get("md5") or doc.get("modified_time")
+    )
+    extract_info.store_extraction(
+        slug, doc["drive_file_id"], doc.get("doc_type"), data,
+        (existing or {}).get("model") or "source_rules",
+    )
+    return data
 
 
 # ── Fill helpers (the actual work) ─────────────────────────────────────────
@@ -518,6 +594,9 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
         dev.get("name") or slug, doc_dict,
     )
     if result:
+        result["listing_type_source_fingerprint"] = (
+            doc.get("md5") or doc.get("modified_time")
+        )
         # Negative markers — the full-doc pass just READ this doc, so if the
         # model found no financing plan and no amenities, record it. Without
         # these, gap detection re-sends the same doc to the LLM on every smart
@@ -555,7 +634,8 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
 
 def sync_development(dev: dict, dry_run: bool = False,
                      force_price: bool = False,
-                     force_full: bool = False) -> dict:
+                     force_full: bool = False,
+                     image_caption_limit: int | None = None) -> dict:
     """Check EVERY field for one development and fill what's missing.
 
     Steps:
@@ -582,8 +662,9 @@ def sync_development(dev: dict, dry_run: bool = False,
         dev = fresh
 
     stats = {"price_range": 0, "price_sqm": 0, "amenities": 0,
-             "description": 0, "delivery": 0, "financing_plan": 0, "captions": 0}
-    docs = db.get_documents(slug)
+             "description": 0, "delivery": 0, "listing_type": 0,
+             "financing_plan": 0, "captions": 0}
+    docs = [doc for doc in db.get_documents(slug) if doc.get("publicly_shareable", 1)]
     if not docs:
         return stats
 
@@ -603,8 +684,10 @@ def sync_development(dev: dict, dry_run: bool = False,
             doc["doc_type"] = refined_type
 
     want_delivery = needs_delivery(dev)
+    want_listing_type = needs_listing_type(dev, docs)
     want_financing = needs_financing_plan(dev["slug"])
     delivery_tried = False
+    listing_type_tried = False
     financing_tried = False
 
     for doc in docs:
@@ -668,11 +751,32 @@ def sync_development(dev: dict, dry_run: bool = False,
                     if not needs_financing_plan(dev["slug"], {}):
                         stats["financing_plan"] += 1
 
+        if (want_listing_type and not listing_type_tried
+                and doc_type in _LISTING_TYPE_SOURCE_TYPES and _doc_readable(doc)):
+            if dry_run:
+                log.info(f"[{slug}] WOULD classify listing type: {doc.get('drive_name')}")
+            else:
+                result = _do_listing_type_extraction(dev, doc)
+                if result.get("listing_type"):
+                    stats["listing_type"] += 1
+            listing_type_tried = True
+
         time.sleep(DELAY)
+
+    if not dry_run and (want_listing_type or force_full):
+        current_dev = db.get_development(slug) or dev
+        structured = catalog._build_structured(slug, db.get_documents(slug))
+        if _apply_listing_type(
+            current_dev, structured.get("listing_type"),
+            structured.get("listing_type_evidence") or [],
+        ):
+            stats["listing_type"] = max(1, stats["listing_type"])
 
     # ── Image captions + category (once per dev, capped) ──
     if not dry_run:
-        n = image_caption.caption_development_images(slug)
+        n = (image_caption.caption_development_images(slug)
+             if image_caption_limit is None else
+             image_caption.caption_development_images(slug, max_images=image_caption_limit))
         if n > 0:
             stats["captions"] += n
             log.info(f"[{slug}] captioned {n} images")
@@ -706,7 +810,8 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
     """
     db.init_db()
     totals = {"price_range": 0, "price_sqm": 0, "amenities": 0,
-              "description": 0, "delivery": 0, "financing_plan": 0, "captions": 0}
+              "description": 0, "delivery": 0, "listing_type": 0,
+              "financing_plan": 0, "captions": 0}
 
     if dev_slug:
         dev = db.get_development(dev_slug)
@@ -733,7 +838,7 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
             s = sync_development(dev, dry_run=dry_run, force_price=force_price,
                                  force_full=force_full)
             for k in totals:
-                totals[k] += s[k]
+                totals[k] += s.get(k, 0)
             # Reconcile only explicitly linked Webflow items. The linked MCP
             # record is updated here; the scanner queues the durable automatic
             # Property Listing update for items that already passed their first

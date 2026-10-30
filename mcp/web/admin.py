@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import catalog, config, db  # noqa: E402
 from mcp_server import development_service, job_service, mapping_service  # noqa: E402
-from mcp_server import operations_service, price_trends, scanner_report, validation, webflow_service  # noqa: E402
+from mcp_server import operations_service, price_trends, scanner_report, validation, webflow_service, wix_service  # noqa: E402
 
 
 app = FastAPI(title="MCP Admin")
@@ -68,7 +68,7 @@ def _ops_http_error(exc: Exception) -> HTTPException:
                 "blockers": exc.blockers,
             },
         )
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ValueError, wix_service.WixSyncError)):
         return HTTPException(status_code=400, detail=str(exc))
     return HTTPException(status_code=500, detail="Operations request failed")
 
@@ -978,7 +978,10 @@ def ops_summary_api() -> dict:
 @app.get("/operations", response_class=HTMLResponse)
 def operations_page(request: Request) -> HTMLResponse:
     _ops_init()
-    return HTMLResponse(_env.get_template("operations.html").render(request=request))
+    return HTMLResponse(_env.get_template("operations.html").render(
+        request=request, error=request.query_params.get("error"),
+        notice=request.query_params.get("notice"),
+    ))
 
 
 @app.get("/operations/{slug}", response_class=HTMLResponse)
@@ -1049,6 +1052,24 @@ async def ops_development_location_patch_api(request: Request, slug: str) -> dic
     except Exception as exc:
         raise _ops_http_error(exc) from exc
     return operations_service.envelope(result)
+
+
+@app.patch("/api/ops/developments/{slug}/source-facts")
+async def ops_development_source_facts_patch_api(request: Request, slug: str) -> dict:
+    """Save explicit owner/operator facts while retaining source-document evidence."""
+    _ops_init()
+    payload = await _json_body(request)
+    try:
+        return operations_service.envelope(
+            operations_service.save_source_fact_overrides(
+                slug, payload.get("facts") or {},
+                source_label=payload.get("source_label") or "",
+                source_quote=payload.get("source_quote") or "",
+                actor=payload.get("actor") or "local-admin",
+            )
+        )
+    except Exception as exc:
+        raise _ops_http_error(exc) from exc
 
 
 @app.get("/api/ops/developments/{slug}/timeline")
@@ -1321,6 +1342,23 @@ async def ops_development_documents_patch_api(request: Request, slug: str) -> di
     return operations_service.envelope(result)
 
 
+@app.patch("/api/ops/developments/{slug}/documents/{drive_file_id}/visibility")
+async def ops_document_visibility_api(request: Request, slug: str,
+                                      drive_file_id: str) -> dict:
+    _ops_init()
+    payload = await _json_body(request)
+    try:
+        return operations_service.envelope(
+            operations_service.set_document_public_visibility(
+                slug, drive_file_id,
+                publicly_shareable=payload.get("publicly_shareable"),
+                actor=payload.get("actor") or "local-admin",
+            )
+        )
+    except Exception as exc:
+        raise _ops_http_error(exc) from exc
+
+
 @app.post("/api/ops/developments/{slug}/documents/extract")
 async def ops_development_documents_extract_api(request: Request, slug: str) -> JSONResponse:
     _ops_init()
@@ -1506,16 +1544,44 @@ async def ops_publish_listing_api(request: Request, slug: str) -> JSONResponse:
     return JSONResponse(operations_service.envelope(result), status_code=202)
 
 
+@app.get("/api/ops/developments/{slug}/wix-preview")
+def ops_wix_preview_api(slug: str) -> dict:
+    _ops_init()
+    try:
+        return operations_service.envelope(wix_service.preview(slug))
+    except Exception as exc:
+        raise _ops_http_error(exc) from exc
+
+
+@app.post("/api/ops/developments/{slug}/wix-sync")
+async def ops_wix_sync_api(request: Request, slug: str) -> JSONResponse:
+    _ops_init()
+    payload = await _json_body(request)
+    try:
+        job = job_service.enqueue(
+            "sync_wix_listing", slug, requested_by=payload.get("actor") or "local-admin",
+            progress={"confirmation": payload.get("confirmation")},
+            idempotency_key=f"wix-sync:{slug}",
+        )
+        return JSONResponse(operations_service.envelope({"status": job["status"], "job": job}), status_code=202)
+    except Exception as exc:
+        raise _ops_http_error(exc) from exc
+
+
 @app.post("/candidate")
 async def create_candidate_form(request: Request):
     _init()
     values = _form_values(await request.body())
     try:
-        development_service.create_candidate(
+        result = development_service.create_candidate(
             values.get("name", ""), values.get("drive_url", ""),
             slug=values.get("slug") or None, actor="local-admin",
         )
-        return RedirectResponse("/operations?notice=Candidate%20created", status_code=303)
+        message = "Drive source candidate created" if result.get("created") else "Existing manual intake reopened"
+        return RedirectResponse(
+            f"/dev/{result['development']['slug']}?notice={quote(message)}&return_to=%2Foperations",
+            status_code=303,
+        )
     except (TypeError, ValueError, RuntimeError) as exc:
         return _redirect_error("/operations", exc)
 

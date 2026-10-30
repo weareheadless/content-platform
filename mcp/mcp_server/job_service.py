@@ -26,6 +26,9 @@ def enqueue(job_type: str, dev_slug: str | None = None, *,
             if active:
                 return active
             from . import webflow_service
+            if (progress or {}).get("images_only") is True and (progress or {}).get("publish") is True:
+                if (progress or {}).get("confirmation") != f"refresh-images:{dev_slug}":
+                    raise ValueError("image refresh publication confirmation is required")
             reason = webflow_service.property_listing_pipeline_block_reason(dev_slug)
             if reason:
                 raise ValueError(f"Property Listing pipeline is blocked: {reason}")
@@ -35,9 +38,25 @@ def enqueue(job_type: str, dev_slug: str | None = None, *,
                 raise ValueError("Webflow publication confirmation is required")
         if job_type == "publish_listing":
             confirmation = (progress or {}).get("confirmation")
-            prefix = "full-republish:" if (progress or {}).get("full_republish") else "publish-listing:"
+            prefix = (
+                "refresh-brochure:" if (progress or {}).get("refresh_brochure") else
+                "refresh-neighborhood:" if (progress or {}).get("refresh_neighborhood") else
+                "refresh-overview:" if (progress or {}).get("refresh_overview") else
+                "full-republish:" if (progress or {}).get("full_republish") else
+                "publish-listing:"
+            )
             if confirmation != f"{prefix}{dev_slug}":
                 raise ValueError("listing publication confirmation is required")
+        if job_type == "sync_wix_listing":
+            from . import wix_service
+            if (progress or {}).get("confirmation") != wix_service.confirmation_token(dev_slug):
+                raise ValueError("Wix sync confirmation is required")
+            blockers = wix_service.sync_blockers(dev_slug)
+            if blockers:
+                raise ValueError("Wix sync is blocked: " + "; ".join(blockers))
+            active = db.get_active_job(job_type, dev_slug)
+            if active:
+                return active
     return db.enqueue_job(
         job_type, dev_slug, requested_by=requested_by, progress=progress,
         idempotency_key=idempotency_key,

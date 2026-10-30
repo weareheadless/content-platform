@@ -89,7 +89,7 @@ DOC_TYPES = [
 ]
 
 # ── LLM (cheap text extraction) ────────────────────────────────────────────
-LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+LLM_TEXT_MODEL = os.getenv("MCP_LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 # Output token budget for the text LLM (structured extraction). The code
 # retries with 2x/4x this budget on finish_reason='length', so this is the
 # floor, not a hard cap. 2000 is the proven value for fact-dense summaries.
@@ -99,7 +99,7 @@ LLM_MAX_TOKENS = int(os.getenv("MCP_LLM_MAX_TOKENS", "2000"))
 # which made extractions get rejected. We keep the doc prefix PLUS windows
 # around amenity keywords instead of the whole document.
 LLM_MAX_INPUT_CHARS = int(os.getenv("MCP_LLM_MAX_INPUT_CHARS", "4000"))
-# Disable chain-of-thought (thinking) for the text model. DeepSeek-V4-Flash
+# Disable chain-of-thought (thinking) for the text model. DeepSeek-V4.1-Flash
 # is a reasoning model that spends its entire output budget on
 # reasoning_content BEFORE emitting the JSON answer. On long/table-heavy
 # price lists this caused finish='length' with empty content, slow responses
@@ -142,7 +142,12 @@ else:
 if TEXT_PROVIDER == "entrim":
     TEXT_API_KEY = ENTRIM_API_KEY
     TEXT_BASE_URL = ENTRIM_BASE_URL
-    TEXT_MODEL_ACTUAL = "deepseek-ai/DeepSeek-V4-Flash"
+    # Entrim renamed DeepSeek-V4-Flash -> DeepSeek-V4.1-Flash (the old id now
+    # returns HTTP 400 "Invalid model name"). Overridable via env so a future
+    # rename does not require a code change.
+    TEXT_MODEL_ACTUAL = os.getenv(
+        "MCP_ENTRIM_TEXT_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash"
+    )
 else:
     TEXT_API_KEY = OPENROUTER_API_KEY
     TEXT_BASE_URL = OPENROUTER_BASE_URL
@@ -151,8 +156,8 @@ else:
 # ── OCR / text extraction ──────────────────────────────────────────────────
 # OCR engine: "zerox" (OpenRouter vision model) or "none".
 OCR_ENGINE = os.getenv("MCP_OCR_ENGINE", "zerox")
-# Vision model used by Zerox OCR (OpenRouter: qwen/qwen3.7-plus; Entrim: Qwen/Qwen3.6-27B).
-OCR_VISION_MODEL = os.getenv("MCP_OCR_VISION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen3.7-plus")
+# Vision model used by Zerox OCR (OpenRouter: qwen/qwen3.7-plus; Entrim: Qwen/Qwen3.8-27B).
+OCR_VISION_MODEL = os.getenv("MCP_OCR_VISION_MODEL", "Qwen/Qwen3.8-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen3.7-plus")
 # DPI for rendering PDF pages before OCR (higher = better tables, more tokens).
 OCR_DPI = int(os.getenv("MCP_OCR_DPI", "300"))
 # Max pages to OCR per document (cost control).
@@ -201,6 +206,9 @@ IMAGE_WEBP_QUALITY = int(os.getenv("MCP_IMAGE_WEBP_QUALITY", "80"))
 MAX_FILES_PER_DEV = int(os.getenv("MCP_MAX_FILES_PER_DEV", "20"))
 # Max gallery images per development (subset of MAX_FILES_PER_DEV).
 MAX_IMAGES_PER_DEV = int(os.getenv("MCP_MAX_IMAGES_PER_DEV", "12"))
+# Keep enough source photos for the public gallery and Wix's separate lower
+# gallery placement; intake can still use a smaller general-purpose image cap.
+LISTING_GALLERY_IMAGE_LIMIT = int(os.getenv("MCP_LISTING_GALLERY_IMAGE_LIMIT", "30"))
 # Max "other" (unclassified) documents per development (subset of budget).
 MAX_OTHER_DOCS_PER_DEV = int(os.getenv("MCP_MAX_OTHER_DOCS_PER_DEV", "3"))
 # Max documents of each key type per development (e.g. 2 brochures, 2 price
@@ -221,7 +229,7 @@ IMAGE_CAPTION_ENABLED = os.getenv("MCP_IMAGE_CAPTION_ENABLED", "true").lower() =
 # Max gallery images to caption per development (cost control).
 IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
 # Output token budget for caption/classify calls. The Entrim vision model
-# (Qwen3.6-27B) is a reasoning model that burns its output budget on
+# (Qwen3.8-27B) is a reasoning model that burns its output budget on
 # chain-of-thought BEFORE emitting the JSON — with a small budget (200-2000)
 # it hits finish='length' with EMPTY content (this is why captions were
 # silently broken before). 8000 gives it room to reason AND return the JSON,
@@ -230,7 +238,7 @@ IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
 # finish='length' as a safety net.
 IMAGE_CAPTION_MAX_TOKENS = int(os.getenv("MCP_IMAGE_CAPTION_MAX_TOKENS", "8000"))
 # Vision model used for captioning (same as OCR).
-IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.6-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
+IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.8-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
 
 # Max PDF pages the full-document vision extractor renders for the model.
 # Many project brochures are long decks (20-30+ pages) where the real content
@@ -293,6 +301,37 @@ LINK_SECRET = os.getenv("MCP_LINK_SECRET", "dev-secret-change-me")
 # ── Logging ────────────────────────────────────────────────────────────────
 LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "INFO")
 
+# ── Explicit legacy-site bridge (Wix) ───────────────────────────────────────
+# Use the legacy Wix site/API settings for compatibility, while allowing MCP-
+# specific overrides. Sync remains an explicit operator action (preview +
+# confirmation) even when the existing credentials are present.
+WIX_API_KEY = os.getenv("MCP_WIX_API_KEY") or os.getenv("WIX_API_KEY", "")
+WIX_SITE_ID = os.getenv("MCP_WIX_SITE_ID") or os.getenv("WIX_SITE_ID", "")
+WIX_COLLECTION_ID = os.getenv("MCP_WIX_COLLECTION_ID") or os.getenv("WIX_COLLECTION_ID", "Recipes")
+WIX_SYNC_ENABLED = os.getenv(
+    "MCP_WIX_SYNC_ENABLED", "true" if WIX_API_KEY and WIX_SITE_ID else "false",
+).lower() == "true"
+WIX_API_BASE = os.getenv("WIX_API_BASE", "https://www.wixapis.com").rstrip("/")
+WIX_SITE_BASE_URL = os.getenv("WIX_SITE_BASE_URL", "https://www.susimacdonald.com").rstrip("/")
+
+# Wix Multilingual: the site serves English as the primary locale and Spanish
+# under /es. Spanish listing copy is written as `es` translation content for the
+# same CMS item; disabling this leaves /es pages falling back to English.
+WIX_SPANISH_LOCALE = os.getenv("MCP_WIX_SPANISH_LOCALE", "es")
+WIX_SPANISH_ENABLED = os.getenv(
+    "MCP_WIX_SPANISH_ENABLED",
+    "true" if WIX_API_KEY and WIX_SITE_ID else "false",
+).lower() == "true"
+# Mark written Spanish fields as ready to publish so the /es pages serve them.
+# Set false to stage copy in the Translation Manager for human review instead.
+WIX_SPANISH_PUBLISH = os.getenv("MCP_WIX_SPANISH_PUBLISH", "true").lower() == "true"
+
+# A sale listing whose source never states presale/resale/rental is treated as a
+# presale: Wix copy must not be blocked on a missing label, and an unclassified
+# new development is a presale by house convention. Set to "unknown" to keep the
+# old behaviour of refusing to write copy without a source-backed type.
+DEFAULT_LISTING_TYPE = os.getenv("MCP_DEFAULT_LISTING_TYPE", "Presale").strip()
+
 # ── Pulse wire (MCP-native development feed) ───────────────────────────────
 # Turns catalog change_events into Pulse "development wire" cards. Disabled by
 # default; the generator is safe to run any time because it is watermark-based
@@ -304,6 +343,19 @@ WIRE_MAX_DEVS_PER_RUN = int(os.getenv("MCP_WIRE_MAX_DEVS_PER_RUN", "6"))
 WIRE_MAX_DOCS_PER_DEV = int(os.getenv("MCP_WIRE_MAX_DOCS_PER_DEV", "2"))
 WIRE_MAX_TEXT_CHARS = int(os.getenv("MCP_WIRE_MAX_TEXT_CHARS", "3000"))
 WIRE_MAX_TOKENS = int(os.getenv("MCP_WIRE_MAX_TOKENS", "900"))
+# Alert when an unresolved wire event sits behind the completion watermark for
+# longer than the generation cadence. Delivery reuses the explicitly opted-in
+# MCP lead-email recipients unless dedicated monitoring recipients are set.
+WIRE_HEALTH_ALERT_AFTER_HOURS = int(os.getenv("MCP_WIRE_HEALTH_ALERT_AFTER_HOURS", "1"))
+WIRE_HEALTH_EMAIL_RECIPIENTS = os.getenv(
+    "MCP_WIRE_HEALTH_EMAIL_RECIPIENTS",
+    os.getenv("MCP_LEAD_EMAIL_RECIPIENTS", os.getenv("RECIPIENT_EMAIL", "")),
+)
+WIRE_HEALTH_EMAIL_ENABLED = os.getenv(
+    "MCP_WIRE_HEALTH_EMAIL_ENABLED",
+    "true" if WIRE_HEALTH_EMAIL_RECIPIENTS else "false",
+).lower() == "true"
+WIRE_HEALTH_ALERT_SIGNATURE_KEY = "wire_health_alert_signature"
 # Generated wire images are copied here and served from WIRE_IMAGE_BASE_URL.
 WIRE_IMAGE_DIR = Path(os.getenv("MCP_WIRE_IMAGE_DIR", "/mnt/storage/reai_images_webp/wire"))
 WIRE_IMAGE_BASE_URL = os.getenv(

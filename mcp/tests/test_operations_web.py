@@ -20,13 +20,15 @@ class OperationsWebTest(unittest.TestCase):
         with mock.patch.object(admin, "_ops_init"):
             response = self.client.get("/operations")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("Keep the catalog moving.", response.text)
+        self.assertIn("Clear the easy work first.", response.text)
         self.assertIn("Pipeline inventory", response.text)
         self.assertIn(">Action</th>", response.text)
         self.assertIn(">Quick actions</h2>", response.text)
         self.assertIn("Actions today", response.text)
         self.assertIn('id="ops-quick-dialog"', response.text)
         self.assertIn("/operations.js", response.text)
+        self.assertIn('id="manual-drive-intake"', response.text)
+        self.assertIn('name="drive_url"', response.text)
 
     def test_legacy_dashboard_redirects_to_operations(self):
         response = self.client.get(
@@ -53,7 +55,31 @@ class OperationsWebTest(unittest.TestCase):
         self.assertIn("Document categories", response.text)
         self.assertIn("Force extraction", response.text)
         self.assertIn("does not enqueue a job", response.text)
+        self.assertIn("Susie Macdonald Wix sync", response.text)
+        self.assertIn('id="wix-preview"', response.text)
         self.assertIn("/operations-detail.js", response.text)
+
+    def test_manual_candidate_form_creates_candidate_and_redirects_to_review(self):
+        created = {"development": {"slug": "manual-villas"}, "created": True}
+        with mock.patch.object(admin, "_init"), \
+             mock.patch.object(admin.development_service, "create_candidate", return_value=created) as create:
+            response = self.client.post(
+                "/candidate",
+                data={
+                    "name": "Manual Villas",
+                    "drive_url": "https://drive.google.com/drive/folders/Abcdefghijk_1234567890",
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(
+            response.headers["location"],
+            "/dev/manual-villas?notice=Drive%20source%20candidate%20created&return_to=%2Foperations",
+        )
+        create.assert_called_once_with(
+            "Manual Villas", "https://drive.google.com/drive/folders/Abcdefghijk_1234567890",
+            slug=None, actor="local-admin",
+        )
 
     def test_operations_detail_preserves_filtered_inventory_return_path(self):
         with mock.patch.object(admin, "_ops_init"), \
@@ -106,6 +132,35 @@ class OperationsWebTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["match_state"], "ambiguous")
 
+    def test_wix_preview_endpoint_is_read_only_and_returns_fields(self):
+        preview = {
+            "dev_slug": "alpha", "can_sync": False,
+            "blockers": ["WIX_COLLECTION_ID is not configured"],
+            "fields": {"title": "Alpha"},
+        }
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.wix_service, "preview", return_value=preview) as build_preview:
+            response = self.client.get("/api/ops/developments/alpha/wix-preview")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["fields"]["title"], "Alpha")
+        build_preview.assert_called_once_with("alpha")
+
+    def test_wix_sync_endpoint_requires_confirmation_and_queues_job(self):
+        job = {"id": 74, "status": "queued", "job_type": "sync_wix_listing"}
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.job_service, "enqueue", return_value=job) as enqueue:
+            response = self.client.post(
+                "/api/ops/developments/alpha/wix-sync",
+                json={"confirmation": "sync-wix:alpha"},
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["job"]["id"], 74)
+        enqueue.assert_called_once_with(
+            "sync_wix_listing", "alpha", requested_by="local-admin",
+            progress={"confirmation": "sync-wix:alpha"},
+            idempotency_key="wix-sync:alpha",
+        )
+
     def test_document_review_endpoint_exposes_category_options(self):
         review = {
             "documents": [{"drive_file_id": "payment-plan", "doc_type": "price_list"}],
@@ -140,6 +195,22 @@ class OperationsWebTest(unittest.TestCase):
         save.assert_called_once_with(
             "alpha", [{"drive_file_id": "payment-plan", "doc_type": "financing_plan"}],
             actor="local-admin",
+        )
+
+    def test_document_visibility_endpoint_forwards_explicit_boolean(self):
+        result = {"document": {"drive_file_id": "tax-file", "publicly_shareable": False}}
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "set_document_public_visibility", return_value=result,
+             ) as set_visibility:
+            response = self.client.patch(
+                "/api/ops/developments/alpha/documents/tax-file/visibility",
+                json={"publicly_shareable": False, "actor": "local-admin"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["document"]["publicly_shareable"])
+        set_visibility.assert_called_once_with(
+            "alpha", "tax-file", publicly_shareable=False, actor="local-admin",
         )
 
     def test_document_extraction_endpoint_queues_forced_run(self):

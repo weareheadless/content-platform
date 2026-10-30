@@ -84,6 +84,125 @@ class NeedsDeliveryTest(unittest.TestCase):
         self.assertFalse(sync.needs_delivery({"delivery": "2027-06-01"}))
 
 
+class ListingTypeSyncTest(_WithTempDb):
+    def test_source_classification_fills_generic_canonical_type(self):
+        slug = "test-dev"
+        self._insert_dev(slug)
+        text = (
+            "Departamento en Venta en Condominio Example. "
+            "Unidad lista para uso habitacional. "
+            "This is a bright two-bedroom apartment with assigned parking."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text(text, encoding="utf-8")
+            self._insert_doc(slug, "brochure", "brochure", text_path=str(path))
+            model_result = {
+                "price_range": None, "currency": "unknown", "unit_types": None,
+                "amenities": [], "description": "A source-backed unit description.",
+                "delivery": "Inmediata", "financing_plan": None, "confidence": 0.9,
+            }
+            with mock.patch.object(
+                extract_info, "_call_llm_json", return_value=model_result,
+            ), mock.patch.object(
+                sync.image_caption, "caption_development_images", return_value=0,
+            ):
+                stats = sync.sync_development(db.get_development(slug))
+
+        self.assertEqual(stats["listing_type"], 1)
+        self.assertEqual(db.get_development(slug)["status"], "Resale")
+        extraction = extract_info.get_extraction(slug, "brochure")
+        self.assertEqual(extraction["data"]["listing_type"], "Resale")
+        self.assertTrue(extraction["data"]["listing_type_checked"])
+
+    def test_source_classification_does_not_overwrite_specific_canonical_type(self):
+        self._insert_dev()
+        db.update_development_fields("test-dev", {"status": "Resale"})
+
+        changed = sync._apply_listing_type(
+            db.get_development("test-dev"), "Presale",
+            [{"source_quote": "Preventa"}],
+        )
+
+        self.assertFalse(changed)
+        self.assertEqual(db.get_development("test-dev")["status"], "Resale")
+        events = db.list_change_events(dev_slug="test-dev", limit=10)
+        self.assertIn("listing_type_source_conflict", {
+            event.get("event_type") for event in events
+        })
+
+    def test_listing_type_backfill_does_not_call_full_llm_extractor(self):
+        slug = "test-dev"
+        self._insert_dev(slug, delivery="Inmediata")
+        db.update_development_fields(slug, {"status": "Resale"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text(
+                "Departamento en Venta en Condominio Example. "
+                "Unidad lista para uso habitacional. Bright two-bedroom apartment.",
+                encoding="utf-8",
+            )
+            self._insert_doc(slug, "brochure", "brochure", text_path=str(path))
+            extract_info.store_extraction(
+                slug, "brochure", "brochure",
+                {"amenities": ["pool"], "description": "A sufficiently long source description.",
+                 "financing_plan": "20% down, balance on delivery", "delivery": "Inmediata"},
+                "test",
+            )
+            with mock.patch.object(sync, "_do_llm_extraction") as full, mock.patch.object(
+                sync.image_caption, "caption_development_images", return_value=0,
+            ):
+                stats = sync.sync_development(db.get_development(slug))
+
+        full.assert_not_called()
+        self.assertEqual(stats["listing_type"], 1)
+        self.assertEqual(
+            extract_info.get_extraction(slug, "brochure")["data"]["listing_type"],
+            "Resale",
+        )
+        self.assertTrue(
+            extract_info.get_extraction(slug, "brochure")["data"]["listing_type_checked"],
+        )
+
+    def test_unknown_listing_type_is_only_rechecked_until_source_was_read(self):
+        self._insert_dev()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text("Apartment for sale; type not stated.", encoding="utf-8")
+            self._insert_doc("test-dev", "brochure", "brochure", text_path=str(path))
+            dev = db.get_development("test-dev")
+            docs = db.get_documents("test-dev")
+
+            self.assertTrue(sync.needs_listing_type(dev, docs))
+            extract_info.store_extraction(
+                "test-dev", "brochure", "brochure",
+                {"listing_type": None, "listing_type_checked": True,
+                 "listing_type_source_fingerprint": "abc"}, "test",
+            )
+            self.assertFalse(sync.needs_listing_type(dev, docs))
+
+    def test_specific_canonical_type_does_not_skip_first_source_extraction(self):
+        self._insert_dev()
+        db.update_development_fields("test-dev", {"status": "Resale"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text(
+                "Departamento en Venta en Condominio Example. "
+                "Unidad lista para uso habitacional.", encoding="utf-8",
+            )
+            self._insert_doc("test-dev", "brochure", "brochure", text_path=str(path))
+            dev = db.get_development("test-dev")
+            docs = db.get_documents("test-dev")
+
+            self.assertTrue(sync.needs_listing_type(dev, docs))
+            extract_info.store_extraction(
+                "test-dev", "brochure", "brochure",
+                {"listing_type": "Resale", "listing_type_checked": True,
+                 "listing_type_source_fingerprint": "abc"}, "test",
+            )
+            self.assertFalse(sync.needs_listing_type(dev, docs))
+
+
 class StoreExtractionClassificationTest(_WithTempDb):
     def test_payment_only_price_list_is_persisted_as_financing_plan(self):
         slug = "test-dev"
@@ -493,9 +612,11 @@ class SyncDevelopmentTest(_WithTempDb):
 
     def test_no_delivery_needed_skips_full_doc(self):
         # When delivery, amenities, description AND financing_plan are all
-        # present, the full-doc extraction is skipped entirely.
+        # present, and the sale type is already canonical, the full-doc
+        # extraction is skipped entirely.
         slug = "test-dev"
         self._insert_dev(delivery="may-2026")
+        db.update_development_fields(slug, {"status": "Resale"})
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp) / "brochure.txt"
             tp.write_text("A brochure with lots of text.", encoding="utf-8")
@@ -504,7 +625,9 @@ class SyncDevelopmentTest(_WithTempDb):
             extract_info.store_extraction(
                 slug, "fid1", "brochure",
                 {"amenities": ["pool"], "description": "A long enough description",
-                 "financing_plan": "20% down, 36 monthly payments"},
+                 "financing_plan": "20% down, 36 monthly payments",
+                 "listing_type_checked": True,
+                 "listing_type_source_fingerprint": "abc"},
                 "test")
             with mock.patch.object(sync, "_do_llm_extraction") as m, \
                  mock.patch.object(sync.image_caption, "caption_development_images",

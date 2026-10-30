@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db  # noqa: E402
+from mcp_server import config, db, change_events  # noqa: E402
 from mcp_server import drive, classifier, compressor, extractor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import extract_info, normalize, sync  # noqa: E402
@@ -91,6 +91,9 @@ def _structure_plan(slug: str, files: list[dict]) -> dict:
                     f for f in files
                     if "/" not in (f.get("path") or "").strip("/")
                 ],
+                "parent_files": structure_classifier.parent_content_files(
+                    files, slug, cached["sub_developments"],
+                ),
                 "flagged": [],
                 "main_documents": [],
                 "fallback": cached.get("fallback", False),
@@ -103,6 +106,9 @@ def _structure_plan(slug: str, files: list[dict]) -> dict:
         fingerprint,
         {"sub_developments": plan.get("sub_developments") or [],
          "fallback": bool(plan.get("fallback"))},
+    )
+    plan["parent_files"] = structure_classifier.parent_content_files(
+        files, slug, plan.get("sub_developments") or [],
     )
     return plan
 
@@ -138,7 +144,7 @@ def recompute_delivery_statuses() -> int:
     return updated
 
 
-def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict]) -> None:
+def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict]) -> bool:
     """Process a detected sub-development (a separate property inside a
     developer/aggregate folder).
 
@@ -149,9 +155,25 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
     """
     name = sub.get("name") or ""
     path = sub.get("path") or ""
+    should_create, reason = structure_classifier.should_create_sub_development(
+        parent_slug, sub,
+    )
+    if not should_create:
+        # A named but incomplete folder is often just the parent's document
+        # organizer (e.g. "SHANGRI-LA PROYECTO COMPLETO"). Its files must flow
+        # through the parent scanner instead of disappearing when root_files
+        # is empty. A known/existing child is handled by its own mapped scan.
+        if (reason.startswith("matches known") or reason.startswith("already exists")
+                or reason.startswith("slug '")):
+            log.info(f"[{parent_slug}] sub-folder '{name}' already belongs to a known development; not re-ingesting under parent")
+            return True
+        log.info(f"[{parent_slug}] treating non-development sub-folder '{name}' as parent content: {reason}")
+        return False
+
     slug = structure_classifier.create_sub_development(parent_slug, sub)
     if slug is None:
-        return
+        existing = db.get_development_by_name(name)
+        return bool(existing)
     # Candidate creation is deliberately separated from ingestion. The worker
     # owns initial-ingest jobs so a scanner pass cannot publish or make a new
     # development public as a side effect of structure discovery.
@@ -160,6 +182,7 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
                        progress={"parent_slug": parent_slug, "folder_path": path})
     except Exception:
         log.exception(f"[{parent_slug}] could not queue initial ingest for {slug}")
+    return True
 
 
 def _crawl_sub_files(slug: str, files: list[dict]) -> int:
@@ -243,17 +266,31 @@ def _crawl_sub_files(slug: str, files: list[dict]) -> int:
     return count
 
 
-def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) -> int:
-    """Process new/changed files for one development. Returns count."""
+def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
+                      run_id: int | None = None,
+                      return_details: bool = False) -> int | dict:
+    """Ingest new/changed files and return the number actually persisted.
+
+    Change events are emitted only after ``upsert_document`` succeeds. This is
+    important: the wire generator must never advance past an event for a file
+    that was only observed in Drive but was not ingested.
+    """
     slug = dev["slug"]
+    stats = {"processed": 0, "added": 0, "changed": 0, "failed": 0,
+             "images_added": 0, "price_lists_added": 0,
+             "price_lists_changed": 0, "subdevelopments_queued": 0}
+
+    def output():
+        return dict(stats) if return_details else stats["processed"]
+
     folder_id = dev.get("drive_folder_id")
     if not folder_id:
-        return 0
+        return output()
 
     snapshot = snapshot or drive.list_folder_snapshot(folder_id)
     if snapshot.status != "complete":
         log.warning(f"[{slug}] skipping incomplete Drive snapshot ({snapshot.status})")
-        return 0
+        return output()
     files = snapshot.files
 
     # ── Sub-development detection ─────────────────────────────────────────
@@ -267,11 +304,12 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) ->
         log.info(f"[{slug}] Detected {len(plan['sub_developments'])} sub-developments: "
                  f"{[s.get('name') for s in plan['sub_developments']]}")
         for sub in plan["sub_developments"]:
-            _process_sub_development(slug, sub, files)
-        files = plan.get("root_files") or []
+            if _process_sub_development(slug, sub, files):
+                stats["subdevelopments_queued"] += 1
+        files = plan.get("parent_files") or plan.get("root_files") or []
         if not files:
-            log.info(f"[{slug}] No root-level files for parent; only sub-developments processed")
-            return 0
+            log.info(f"[{slug}] No parent files remain; eligible complete sub-developments were routed separately")
+            return output()
 
     files = classifier.classify_documents(files)
     files = [f for f in files if f.get("doc_type") != "skip"]
@@ -294,14 +332,14 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) ->
     from collections import defaultdict
     folder_vision_count: dict[str, int] = defaultdict(int)
 
-    new_count = 0
+    processed_count = 0
     for f in files:
         file_id = f["id"]
         existing = db.get_document_by_drive_id(slug, file_id)
-        if not change_detection.file_needs_processing(existing, f):
-            continue  # unchanged
         if existing and existing.get("doc_type_override"):
             f["doc_type"] = existing["doc_type_override"]
+        if not change_detection.file_needs_processing(existing, f):
+            continue  # unchanged
 
         mime = f.get("mimeType", "")
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
@@ -315,8 +353,14 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) ->
 
         local_dir = config.STORAGE_DIR / slug / subdir / f.get("doc_type", "other")
         local_path = local_dir / f"{file_id}{ext}"
-        result = drive.download_file(f, local_path)
+        try:
+            result = drive.download_file(f, local_path)
+        except Exception:
+            stats["failed"] += 1
+            log.exception(f"[{slug}] download failed for {f.get('name')}")
+            continue
         if result is None:
+            stats["failed"] += 1
             log.warning(f"[{slug}] download failed for {file_id}")
             continue
 
@@ -413,7 +457,6 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) ->
             "is_real_estate": is_real_estate if mime in drive.IMAGE_MIMES else 1,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
-        new_count += 1
 
         # Phase 2: re-run structured extraction when a primary doc
         # (price_list / brochure) is new or changed, so price ranges update
@@ -459,9 +502,31 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None) ->
                 force_sqm=True,
             )
 
+        updated_document = db.get_document_by_drive_id(slug, file_id)
+        if not updated_document:
+            stats["failed"] += 1
+            log.error("[%s] file %s was downloaded but not persisted in documents", slug, file_id)
+            continue
+        change_events.record_ingested_file(
+            slug, f, updated_document, previous=existing, run_id=run_id,
+        )
+        processed_count += 1
+        if existing is None:
+            stats["added"] += 1
+            if str(updated_document.get("mime_type") or "").startswith("image/"):
+                stats["images_added"] += 1
+            if updated_document.get("doc_type") == "price_list":
+                stats["price_lists_added"] += 1
+        else:
+            stats["changed"] += 1
+            if (existing.get("doc_type") == "price_list"
+                    or updated_document.get("doc_type") == "price_list"):
+                stats["price_lists_changed"] += 1
+
         time.sleep(config.DOWNLOAD_DELAY)
 
-    return new_count
+    stats["processed"] = processed_count
+    return output()
 
 
 def remove_stale_documents(
@@ -576,7 +641,7 @@ def run_cycle() -> dict:
                         log.info(f"[{dev['slug']}] sync: {synced}")
                 except Exception as e:
                     log.exception(f"[{dev['slug']}] sync failed: {e}")
-            if persisted_dev is not None and scan_state is not None:
+            if persisted_dev is not None and scan_state is not None and (n or r):
                 scan_service.mark_ingestion_complete(dev["slug"])
                 # Keep the linked MCP item current. If this development has
                 # already completed its first Property Listing publication,

@@ -76,6 +76,33 @@ def _parse_price_range(price_range: str) -> tuple[float | None, float | None]:
     return parsed["min"], parsed["max"]
 
 
+def _filter_private_source_files(slug: str, payload: dict) -> dict:
+    """Remove operator-marked private files from current and pinned payloads."""
+    private_names = {
+        str(doc.get("drive_name") or "")
+        for doc in db.get_documents(slug)
+        if not doc.get("publicly_shareable", 1) and doc.get("drive_name")
+    }
+    if not private_names:
+        return payload
+    documents = payload.get("documents")
+    if isinstance(documents, dict):
+        for key, entries in documents.items():
+            if isinstance(entries, list):
+                documents[key] = [
+                    entry for entry in entries
+                    if str(entry.get("name") or "") not in private_names
+                ]
+    for key in ("gallery", "construction_updates", "videos"):
+        entries = payload.get(key)
+        if isinstance(entries, list):
+            payload[key] = [
+                entry for entry in entries
+                if str(entry.get("name") or "") not in private_names
+            ]
+    return payload
+
+
 def search_by_criteria(location: str | None = None, max_price: float | None = None,
                        min_price: float | None = None, bedrooms: int | None = None,
                        amenities: list[str] | None = None,
@@ -567,7 +594,7 @@ def freshest_document(slug: str, doc_type: str) -> dict | None:
     """
     docs = []
     for doc in db.get_documents(slug):
-        if not doc.get("local_path"):
+        if not doc.get("local_path") or not doc.get("publicly_shareable", 1):
             continue
         effective_type = effective_document_type(slug, doc)
         if effective_type == doc_type:
@@ -589,10 +616,11 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         try:
             published = db.get_latest_publication_revision(dev["slug"], "mcp")
             if published and isinstance(published.get("payload"), dict):
-                return {
+                payload = {
                     key: value for key, value in published["payload"].items()
                     if key != "_source_manifest"
                 }
+                return _filter_private_source_files(dev["slug"], payload)
         except Exception:
             # The publication tables are additive; a legacy process may call
             # the catalog before the migration has run.
@@ -601,6 +629,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     docs = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         for doc in db.get_documents(slug)
+        if doc.get("publicly_shareable", 1)
     ]
 
     # Split documents vs images vs videos.
@@ -668,10 +697,21 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                 "modified": d.get("modified_time"),
             })
 
+    # Build structured source facts before gallery selection so a documented
+    # resale can use the unit-listing image policy even when the canonical
+    # status field is blank or a generic "Development" label.
+    structured = _build_structured(slug, documents)
+    canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
+    listing_type = (
+        canonical_listing_type
+        if canonical_listing_type in {"Resale", "Presale", "Rental"}
+        else structured.get("listing_type") or canonical_listing_type
+    )
+
     # Image gallery — split marketing images from construction-progress shots.
     # Construction images keep their timestamps so users can see the
     # development's evolution over time.
-    gallery = []
+    gallery_candidates = []
     construction_updates = []
     for d in images:
         # Skip images the vision classifier flagged as NOT real estate (a
@@ -688,13 +728,31 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                 "category": d.get("caption_category"),
                 "timestamp": _construction_timestamp(d),
             })
-        elif is_marketing_image(d) and len(gallery) < 8:
-            gallery.append({
+        elif is_marketing_image(d):
+            gallery_candidates.append({
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
                 "caption": d.get("caption"),
                 "category": d.get("caption_category"),
+                "caption_category": d.get("caption_category"),
+                "fresh_tag": d.get("fresh_tag"),
+                "is_real_estate": d.get("is_real_estate", 1),
+                "path": d.get("drive_path"),
             })
+    rental_listing = listing_type == "Rental"
+    resale_listing = listing_type == "Resale"
+    gallery = classifier.select_gallery_images(
+        gallery_candidates,
+        limit=(config.LISTING_GALLERY_IMAGE_LIMIT if resale_listing
+               else 13 if rental_listing else 10),
+        fill_to_limit=rental_listing or resale_listing,
+        rental=rental_listing,
+        interior_first=resale_listing,
+    )
+    # Internal ranking metadata is not part of the public MCP payload.
+    gallery = [{key: value for key, value in image.items()
+                if key not in {"caption_category", "fresh_tag", "is_real_estate", "path"}}
+               for image in gallery]
     # Sort construction updates by timestamp (oldest first = evolution timeline).
     construction_updates.sort(key=lambda x: x.get("timestamp") or "")
 
@@ -710,9 +768,6 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
 
     # Basic info from extracted text (if present).
     basic_info = _extract_basic_info(documents)
-
-    # Structured extraction results (clean JSON from the cheap LLM).
-    structured = _build_structured(slug, documents)
 
     # Representative price/sqm per unit type (from the dedicated price_sqm
     # table — merged by source-document recency, newest source wins).
@@ -730,6 +785,14 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     except Exception:
         pass
 
+    if size_range["min"] is None and structured.get("size_m2_min") is not None:
+        # Unit-level price/sqm data wins when present; otherwise use the
+        # explicitly labeled interior area from the source brochure.
+        size_range = {
+            "min": structured.get("size_m2_min"),
+            "max": structured.get("size_m2_max") or structured.get("size_m2_min"),
+        }
+
     public_developer = (
         developer.explicit_developer_name(dev)
         or structured.get("developer_name")
@@ -744,7 +807,8 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "delivery_status": dev.get("delivery_status"),
             "zone": dev.get("zone"),
             "developer": public_developer,
-            "status": dev.get("status"),
+            "status": listing_type or dev.get("status"),
+            "listing_type": listing_type,
             "last_verified": dev.get("last_verified"),
             "summary": dev.get("summary"),
             "price_range": dev.get("price_range"),
@@ -753,6 +817,8 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         "price_per_sqm": {"values": price_per_sqm, "currency": psqm_currency},
         "size_m2_min": size_range["min"],
         "size_m2_max": size_range["max"],
+        "lot_area_m2_min": structured.get("lot_area_m2_min"),
+        "lot_area_m2_max": structured.get("lot_area_m2_max"),
         "documents": {
             "primary": primary_docs,
             "secondary": secondary_docs,
@@ -771,6 +837,24 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     }
 
 
+def _reconcile_bedroom_bounds(minimum, maximum, *sources):
+    """Expand extracted bounds with explicitly typed/range bedroom values.
+
+    A document can say "2 & 3 Bedroom Residences" while the extraction model
+    returns 3 for both bedrooms_min and bedrooms_max. The typed range is
+    authoritative evidence and must widen, not be ignored.
+    """
+    values = set()
+    for source in sources:
+        values.update(extract_info.bedroom_values(source))
+    if not values:
+        return minimum, maximum
+    low, high = min(values), max(values)
+    minimum = low if minimum is None else min(int(minimum), low)
+    maximum = high if maximum is None else max(int(maximum), high)
+    return minimum, maximum
+
+
 def _build_structured(slug: str, documents: list[dict]) -> dict:
     """Merge lightweight extraction results into a clean per-development view.
 
@@ -779,6 +863,8 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "price_range": str | None,     # e.g. "2,000,000 - 2,500,000 MXN"
         "currency": str | None,
         "unit_types": str | None,      # e.g. "1 Bedroom"
+        "size_m2_min/max": float | None, # interior unit area (not balcony/storage)
+        "bedrooms_min/max": int | None, # documented unit configurations
         "description": str | None,     # document summary
         "developer_name": str | None,  # explicit source-document identity
         "total_units": int | None,     # development-wide total, not availability
@@ -796,10 +882,21 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     documents = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         if doc.get("doc_type") == "price_list" else doc
-        for doc in documents
+        for doc in documents if doc.get("publicly_shareable", 1)
     ]
 
     extractions = extract_info.get_extractions_for_dev(slug)
+    visible_file_ids = {
+        str(doc.get("drive_file_id")) for doc in documents if doc.get("drive_file_id")
+    }
+    # A document can be reclassified or hidden after it was already extracted.
+    # Do not let its stale extraction survive that review and leak into public
+    # structured facts (notably internal investor studies/price sheets).
+    extractions = [
+        extraction for extraction in extractions
+        if not extraction.get("drive_file_id")
+        or str(extraction.get("drive_file_id")) in visible_file_ids
+    ]
     if not extractions:
         # Deterministic facts can still be recovered from local source text;
         # keep the structured result useful even when LLM extraction failed.
@@ -867,11 +964,36 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         e["data"] for e in extractions
         if _extraction_type(e) in {"technical_specs", "master_plan"}
     ]
+    secondary_descriptions = [
+        e["data"] for e in extractions
+        if _extraction_type(e) in {"technical_specs", "master_plan"}
+        and e["data"].get("description")
+    ]
 
     # Some older extractions predate the explicit identity/unit fields. Recover
     # those facts from the same local source text so existing developments do
     # not lose facts that are already present in their brochure.
     fact_text_parts = []
+    listing_type_observations = []
+    source_listing_type_conflicts = []
+    dimension_fields = (
+        "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+        "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
+    )
+    source_quotes = {
+        "size_m2_min": "size_m2_source_quote",
+        "size_m2_max": "size_m2_source_quote",
+        "lot_area_m2_min": "lot_area_m2_source_quote",
+        "lot_area_m2_max": "lot_area_m2_source_quote",
+        "bedrooms_min": "bedrooms_source_quote",
+        "bedrooms_max": "bedrooms_source_quote",
+        "bathrooms": "bathrooms_source_quote",
+        "garage_spaces": "garage_spaces_source_quote",
+    }
+    dimension_evidence = []
+    document_text_by_id = {}
+    operating_costs = []
+    investment_metrics = []
     for document in documents:
         if (document.get("doc_type") not in DOC_TYPES
                 or document.get("relevance") == "mismatch"):
@@ -879,9 +1001,65 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         text_path = document.get("text_path")
         if text_path and Path(text_path).exists():
             try:
-                fact_text_parts.append(
+                source_text = extract_info.public_document_text(
                     Path(text_path).read_text(encoding="utf-8", errors="ignore")
                 )
+                fact_text_parts.append(source_text)
+                if document.get("drive_file_id"):
+                    document_text_by_id[str(document["drive_file_id"])] = source_text
+                source_facts = extract_info.extract_document_facts(
+                    source_text, slug.replace("-", " "),
+                )
+                # Primary listing materials can determine the listing type.
+                # A technical-spec sheet may do so only when it explicitly
+                # pairs a singular unit-for-sale heading with a ready/turnkey
+                # statement; a generic mention of another project's sale
+                # status is not evidence about this unit.
+                primary_listing_types = {
+                    "brochure", "price_list", "availability_map",
+                }
+                ready_unit_spec = (
+                    document.get("doc_type") == "technical_specs"
+                    and source_facts.get("listing_type_basis")
+                    == "unit_for_sale_ready_for_occupancy"
+                )
+                if ((document.get("doc_type") in primary_listing_types or ready_unit_spec)
+                        and source_facts.get("listing_type")):
+                    listing_type_observations.append({
+                        "value": source_facts["listing_type"],
+                        "basis": source_facts.get("listing_type_basis"),
+                        "source_kind": "document",
+                        "source_document": document.get("drive_name"),
+                        "source_id": document.get("drive_file_id"),
+                        "source_quote": source_facts.get("listing_type_source_quote"),
+                        "supporting_quote": source_facts.get("listing_type_supporting_quote"),
+                    })
+                elif (document.get("doc_type") in primary_listing_types
+                      and source_facts.get("listing_type_conflict")):
+                    source_listing_type_conflicts.append({
+                        "source_kind": "document",
+                        "source_document": document.get("drive_name"),
+                        "source_id": document.get("drive_file_id"),
+                        "presale_quote": source_facts.get("listing_type_source_quote"),
+                        "resale_quote": source_facts.get("listing_type_supporting_quote"),
+                    })
+                for field in dimension_fields:
+                    value = source_facts.get(field)
+                    if value is None:
+                        continue
+                    dimension_evidence.append({
+                        "field": field, "value": value,
+                        "source_kind": "document",
+                        "source_document": document.get("drive_name"),
+                        "source_id": document.get("drive_file_id"),
+                        "source_quote": source_facts.get(source_quotes[field]),
+                    })
+                for cost in source_facts.get("operating_costs") or []:
+                    operating_costs.append({
+                        **cost, "source_kind": "document",
+                        "source_document": document.get("drive_name"),
+                        "source_id": document.get("drive_file_id"),
+                    })
             except OSError:
                 pass
     fact_text_parts.extend(
@@ -892,6 +1070,140 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     document_facts = extract_info.extract_document_facts(
         "\n".join(fact_text_parts), slug.replace("-", " "),
     )
+    document_names = {
+        str(doc.get("drive_file_id")): doc.get("drive_name")
+        for doc in documents if doc.get("drive_file_id")
+    }
+    for extraction in extractions:
+        data = extraction.get("data") or {}
+        file_id = str(extraction.get("drive_file_id") or "")
+        listing_type_value = extract_info.normalize_listing_type(
+            data.get("listing_type") if isinstance(data, dict) else None,
+        )
+        source_text = document_text_by_id.get(file_id)
+        extraction_type = _extraction_type(extraction)
+        ready_unit_spec = (
+            extraction_type == "technical_specs"
+            and data.get("listing_type_basis")
+            == "unit_for_sale_ready_for_occupancy"
+        )
+        if (listing_type_value in {"Resale", "Presale"}
+                and source_text
+                and (extraction_type in {
+                    "brochure", "price_list", "availability_map",
+                } or ready_unit_spec)):
+            normalized_source = " ".join(source_text.split()).casefold()
+            quote = " ".join(str(data.get("listing_type_source_quote") or "").split())
+            support = " ".join(str(data.get("listing_type_supporting_quote") or "").split())
+            basis = str(data.get("listing_type_basis") or "")
+            quotes_verified = bool(quote) and quote.casefold() in normalized_source
+            if basis == "unit_for_sale_ready_for_occupancy":
+                quotes_verified = (
+                    quotes_verified and bool(support)
+                    and support.casefold() in normalized_source
+                )
+            if quotes_verified:
+                observation = {
+                    "value": listing_type_value,
+                    "basis": basis,
+                    "source_kind": "extraction",
+                    "source_document": document_names.get(file_id),
+                    "source_id": file_id,
+                    "source_quote": quote,
+                    "supporting_quote": support or None,
+                }
+                if not any(
+                    item.get("source_id") == file_id
+                    and item.get("value") == listing_type_value
+                    for item in listing_type_observations
+                ):
+                    listing_type_observations.append(observation)
+        for field in dimension_fields:
+            value = data.get(field) if isinstance(data, dict) else None
+            if value is None:
+                continue
+            # Source text may have yielded the same deterministic fact. Avoid
+            # duplicating an identical observation from the same document.
+            duplicate = any(
+                item.get("field") == field and item.get("source_id") == file_id
+                and str(item.get("value")) == str(value)
+                for item in dimension_evidence
+            )
+            if not duplicate:
+                dimension_evidence.append({
+                    "field": field, "value": value, "source_kind": "extraction",
+                    "source_document": document_names.get(file_id),
+                    "source_id": file_id or None,
+                    "source_quote": data.get(source_quotes[field]) if isinstance(data, dict) else None,
+                })
+        for field, destination in (("operating_costs", operating_costs),
+                                  ("investment_metrics", investment_metrics)):
+            source_text = document_text_by_id.get(file_id)
+            if not source_text:
+                continue
+            normalized_source = " ".join(str(source_text).split()).casefold()
+            items = (data.get(field) or []) if isinstance(data, dict) else []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                quote = " ".join(str(item.get("source_quote") or "").split())
+                if not quote or quote.casefold() not in normalized_source:
+                    continue
+                with_source = {
+                    **item,
+                    "source_kind": "extraction",
+                    "source_document": document_names.get(file_id),
+                    "source_id": file_id,
+                    "source_quote": quote,
+                }
+                if with_source not in destination:
+                    destination.append(with_source)
+    manual_fact_overrides = db.get_development_fact_overrides(slug)
+    for field, override in manual_fact_overrides.items():
+        dimension_evidence.append({
+            "field": field, "value": override.get("value"),
+            "source_kind": "manual_override",
+            "source_document": override.get("source_label"),
+            "source_id": None,
+            "source_quote": override.get("source_quote"),
+            "updated_at": override.get("updated_at"),
+        })
+
+    dimension_conflicts = []
+    for field in dimension_fields:
+        observations = [item for item in dimension_evidence
+                        if item.get("field") == field and item.get("value") is not None]
+        values = []
+        for item in observations:
+            value = item.get("value")
+            if not any(str(value) == str(existing) for existing in values):
+                values.append(value)
+        if len(values) > 1:
+            dimension_conflicts.append({"field": field, "observations": observations})
+
+    def _dedupe_by_source(items: list[dict], identifying_fields: tuple[str, ...]) -> list[dict]:
+        unique = []
+        seen = set()
+        for item in items:
+            key = tuple(item.get(field) for field in identifying_fields)
+            if key not in seen:
+                seen.add(key)
+                unique.append(item)
+        return unique
+
+    operating_costs = _dedupe_by_source(
+        operating_costs, ("source_id", "type", "amount", "currency", "period"),
+    )
+    investment_metrics = _dedupe_by_source(
+        investment_metrics, ("source_id", "metric", "value", "source_quote"),
+    )
+    operating_cost_conflicts = []
+    for cost_type in sorted({str(item.get("type") or "") for item in operating_costs}):
+        observations = [item for item in operating_costs if item.get("type") == cost_type]
+        values = {(item.get("amount"), item.get("currency"), item.get("period"))
+                  for item in observations}
+        if len(values) > 1:
+            operating_cost_conflicts.append({"type": cost_type, "observations": observations})
 
     def _first_fact(field: str):
         for extraction in extractions:
@@ -977,6 +1289,62 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     elif price_list and price_list.get("unit_types"):
         unit_types = price_list["unit_types"]
 
+    # Preserve explicitly extracted dimensions as typed listing facts. A
+    # brochure can describe one resale unit without containing the per-unit
+    # price table that feeds the separate price/sqm projection.
+    def _dimension_fact(field: str):
+        override = manual_fact_overrides.get(field)
+        if override and override.get("value") is not None:
+            return override["value"]
+        for preferred_type in (
+            "brochure", "price_list", "availability_map",
+            "technical_specs", "master_plan",
+        ):
+            for extraction in extractions:
+                data = extraction.get("data") or {}
+                if _extraction_type(extraction) == preferred_type and data.get(field) is not None:
+                    return data[field]
+        return document_facts.get(field)
+
+    size_m2_min = price_sqm._coerce_size(_dimension_fact("size_m2_min"))
+    size_m2_max = price_sqm._coerce_size(_dimension_fact("size_m2_max"))
+    if size_m2_min is None and size_m2_max is not None:
+        size_m2_min = size_m2_max
+    if size_m2_max is None and size_m2_min is not None:
+        size_m2_max = size_m2_min
+
+    lot_area_m2_min = price_sqm._coerce_size(_dimension_fact("lot_area_m2_min"))
+    lot_area_m2_max = price_sqm._coerce_size(_dimension_fact("lot_area_m2_max"))
+    if lot_area_m2_min is None and lot_area_m2_max is not None:
+        lot_area_m2_min = lot_area_m2_max
+    if lot_area_m2_max is None and lot_area_m2_min is not None:
+        lot_area_m2_max = lot_area_m2_min
+
+    def _bedroom_count(value):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if 0 <= number <= 20 else None
+
+    def _bathroom_count(value):
+        try:
+            number = float(str(value).replace(",", "."))
+        except (TypeError, ValueError):
+            return None
+        if not 0 < number <= 30 or round(number * 2) != number * 2:
+            return None
+        return int(number) if number.is_integer() else number
+
+    bedrooms_min = _bedroom_count(_dimension_fact("bedrooms_min"))
+    bedrooms_max = _bedroom_count(_dimension_fact("bedrooms_max"))
+    bathrooms = _bathroom_count(_dimension_fact("bathrooms"))
+    garage_spaces = _bedroom_count(_dimension_fact("garage_spaces"))
+    bedrooms_min, bedrooms_max = _reconcile_bedroom_bounds(
+        bedrooms_min, bedrooms_max, unit_types,
+        document_facts.get("bedrooms_source_quote"),
+    )
+
     # Amenities prefer primary listing documents, then fall back to explicit
     # shared features documented in technical specs or a master plan.
     amenity_sources = [
@@ -993,6 +1361,124 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         description = brochure["description"]
     elif price_list and price_list.get("description"):
         description = price_list["description"]
+    elif secondary_descriptions:
+        # Technical specifications and master plans can carry the only
+        # unit-specific description (e.g. a condo spec sheet). Use that as a
+        # descriptive fallback, but deliberately do not take their
+        # development-wide "from" price as the unit's current asking price.
+        description = secondary_descriptions[0]["description"]
+    elif any(_extraction_type(e) in {"technical_specs", "master_plan"}
+             for e in extractions):
+        # Some full extractions successfully recover the typed unit facts but
+        # return an empty prose description. Keep readiness grounded by
+        # composing a short factual summary from those same document-backed
+        # fields instead of silently dropping the listing description. Never
+        # promote a project-wide "from" price from this secondary source.
+        dev = db.get_development(slug) or {}
+        summary_parts = []
+        configuration = []
+        if bedrooms_min is not None:
+            configuration.append(
+                f"{bedrooms_min} bedroom" + ("s" if bedrooms_min != 1 else "")
+            )
+        if bathrooms is not None:
+            configuration.append(
+                f"{bathrooms:g} bathroom" + ("s" if bathrooms != 1 else "")
+            )
+        property_label = str(dev.get("property_type") or "residential unit").strip().lower()
+        if configuration:
+            summary_parts.append(
+                f"The source documents a {' and '.join(configuration)} {property_label}"
+            )
+        elif unit_types:
+            summary_parts.append(f"The source documents {unit_types} {property_label}")
+        elif property_label:
+            summary_parts.append(f"The source documents a {property_label}")
+        if size_m2_min is not None and summary_parts:
+            area = (f"{size_m2_min:g} m²" if size_m2_max in (None, size_m2_min)
+                    else f"{size_m2_min:g}–{size_m2_max:g} m²")
+            summary_parts[0] += f" offering {area} of interior space"
+        if summary_parts:
+            summary_parts[0] += "."
+        if total_units:
+            summary_parts.append(
+                f"The development is documented as containing {int(total_units)} units."
+            )
+        location_parts = [str(value).strip() for value in (
+            dev.get("zone"), dev.get("location"),
+        ) if value]
+        if location_parts:
+            summary_parts.append("The listed location is " + ", ".join(location_parts) + ".")
+        if any("furnish" in str(item).casefold() for item in amenities):
+            summary_parts.append("The source describes the unit as furnished.")
+        if any(item.get("value") == "Resale" for item in listing_type_observations):
+            summary_parts.append(
+                "The listing source classifies the specific unit as for sale and turnkey ready."
+            )
+        if summary_parts:
+            description = " ".join(summary_parts)
+    if description and manual_fact_overrides:
+        description = str(description)
+
+        def _fmt_measure(value) -> str:
+            try:
+                numeric = float(value)
+                return str(int(numeric)) if numeric.is_integer() else f"{numeric:g}"
+            except (TypeError, ValueError):
+                return str(value)
+
+        if manual_fact_overrides.get("size_m2_min") and size_m2_min is not None:
+            built_text = f"{_fmt_measure(size_m2_min)} m² built area"
+            description = re.sub(
+                r"(?i)\b[\d,.]+\s*(?:sq\.?\s*ft\.?|ft\s*(?:2|²)|m\s*(?:2|²))\s*"
+                r"(?:of\s+)?(?:built|constructed|construction)(?:\s+area)?\b",
+                built_text, description,
+            )
+        if manual_fact_overrides.get("lot_area_m2_min") and lot_area_m2_min is not None:
+            lot_text = f"{_fmt_measure(lot_area_m2_min)} m² lot"
+            description = re.sub(
+                r"(?i)\b[\d,.]+\s*(?:sq\.?\s*ft\.?|ft\s*(?:2|²)|m\s*(?:2|²))\s*"
+                r"(?:private\s+)?(?:lot|land|plot|terrain)(?:\s+area)?\b",
+                lot_text, description,
+            )
+        if manual_fact_overrides.get("bedrooms_min") and bedrooms_min is not None:
+            def _replace_bedroom_label(match):
+                return f"{bedrooms_min}-bedroom" if "-" in match.group(0) else f"{bedrooms_min} bedrooms"
+            description = re.sub(
+                r"(?i)\b\d+\s*[- ]?\s*bed(?:room)?s?\b",
+                _replace_bedroom_label, description,
+            )
+        if manual_fact_overrides.get("bathrooms") and bathrooms is not None:
+            def _replace_bathroom_label(match):
+                return f"{bathrooms:g}-bathroom" if "-" in match.group(0) else f"{bathrooms:g} bathrooms"
+            description = re.sub(
+                r"(?i)\b\d+(?:[.,]\d+)?\s*[- ]?\s*(?:full\s*)?bathrooms?\b",
+                _replace_bathroom_label, description,
+            )
+        if manual_fact_overrides.get("garage_spaces") and garage_spaces is not None:
+            description = re.sub(
+                r"(?i)\b\d+\s*[- ]?\s*(?:car|vehicle)?\s*garage\b",
+                f"{garage_spaces}-car garage", description, count=1,
+            )
+        applied_facts = []
+        if manual_fact_overrides.get("size_m2_min") and size_m2_min is not None:
+            applied_facts.append(f"{_fmt_measure(size_m2_min)} m² built area")
+        if manual_fact_overrides.get("lot_area_m2_min") and lot_area_m2_min is not None:
+            applied_facts.append(f"{_fmt_measure(lot_area_m2_min)} m² lot area")
+        if manual_fact_overrides.get("bedrooms_min") and bedrooms_min is not None:
+            applied_facts.append(f"{bedrooms_min} bedrooms")
+        if manual_fact_overrides.get("bathrooms") and bathrooms is not None:
+            applied_facts.append(f"{_fmt_measure(bathrooms)} bathrooms")
+        if manual_fact_overrides.get("garage_spaces") and garage_spaces is not None:
+            applied_facts.append(f"{garage_spaces}-car garage")
+        if applied_facts:
+            source_label = next(
+                (manual_fact_overrides[field].get("source_label")
+                 for field in manual_fact_overrides
+                 if manual_fact_overrides[field].get("source_label")),
+                "owner-provided reference",
+            )
+            description += f" Owner-provided reference ({source_label}): " + ", ".join(applied_facts) + "."
 
     # Region/neighborhood (from brochure, fall back to price_list).
     region = None
@@ -1019,16 +1505,46 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     confidences = [e["data"].get("confidence") for e in extractions
                    if e["data"].get("confidence") is not None]
     confidence = min(confidences) if confidences else None
+    listing_type_values = {
+        item.get("value") for item in listing_type_observations
+        if item.get("value") in {"Resale", "Presale"}
+    }
+    listing_type = next(iter(listing_type_values)) if len(listing_type_values) == 1 else None
+    listing_type_conflicts = list(source_listing_type_conflicts)
+    if len(listing_type_values) > 1:
+        listing_type_conflicts.extend(listing_type_observations)
+    listing_type_evidence = (
+        [item for item in listing_type_observations
+         if item.get("value") == listing_type]
+        if listing_type else []
+    )
 
     return {
         "price_range": price_range,
         "currency": currency,
         "unit_types": unit_types,
+        "size_m2_min": size_m2_min,
+        "size_m2_max": size_m2_max,
+        "lot_area_m2_min": lot_area_m2_min,
+        "lot_area_m2_max": lot_area_m2_max,
+        "bedrooms_min": bedrooms_min,
+        "bedrooms_max": bedrooms_max,
+        "bathrooms": bathrooms,
+        "garage_spaces": garage_spaces,
+        "operating_costs": operating_costs,
+        "operating_cost_conflicts": operating_cost_conflicts,
+        "investment_metrics": investment_metrics,
+        "fact_evidence": dimension_evidence,
+        "fact_conflicts": dimension_conflicts,
+        "manual_fact_overrides": manual_fact_overrides,
         "developer_name": developer_name,
         "total_units": total_units,
         "total_units_source": total_units_source,
         "completed_projects": completed_projects,
         "developer_experience_years": experience_years,
+        "listing_type": listing_type,
+        "listing_type_evidence": listing_type_evidence,
+        "listing_type_conflicts": listing_type_conflicts,
         "amenities": amenities,
         "region": region,
         "description": description,

@@ -69,6 +69,16 @@ class ScoreImageTest(unittest.TestCase):
         f = _file("inauguration_party.jpg", "image/jpeg", "other")
         self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
 
+    def test_whatsapp_property_image_names_are_reviewed_but_chat_exports_stay_skipped(self):
+        self.assertEqual(
+            classifier.classify_file("WhatsApp Image 2026-10-07.jpg", "", "image/jpeg"),
+            "other",
+        )
+        self.assertEqual(
+            classifier.classify_file("WhatsApp Chat Screenshot.png", "", "image/png"),
+            "skip",
+        )
+
     def test_logo_excluded(self):
         f = _file("logo_empresa.png", "image/png", "other")
         self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_EXCLUDED)
@@ -100,7 +110,174 @@ class ScoreImageTest(unittest.TestCase):
         self.assertEqual(classifier.score_image(f), classifier.IMAGE_SCORE_HIGH)
 
 
+class GalleryCurationTest(unittest.TestCase):
+    def test_vision_captions_prevent_bathrooms_from_dominating_magia_gallery(self):
+        images = [
+            {"name": "IMG_9127.jpg", "category": "showroom",
+             "caption": "Modern bedroom with blue accent wall and marble bathroom"},
+            {"name": "IMG_9128.jpg", "category": "interior",
+             "caption": "Bathroom with marble walls and vessel sink"},
+            {"name": "IMG_9129.jpg", "category": "interior",
+             "caption": "Bathroom with marble walls and glass shower enclosure"},
+            {"name": "IMG_9130.jpg", "category": "interior",
+             "caption": "Bathroom vanity with view into bedroom with large windows"},
+            {"name": "IMG_9131.jpg", "category": "showroom",
+             "caption": "Bright bedroom with large windows and white furniture"},
+            {"name": "IMG_9132.jpg", "category": "interior",
+             "caption": "Hallway with large mirror reflecting a bedroom and blue wall"},
+            {"name": "IMG_9137.jpg", "category": "amenity",
+             "caption": "Gym with cardio equipment overlooking a pool area"},
+            {"name": "IMG_9138.jpg", "category": "amenity",
+             "caption": "Indoor gym with treadmills and weight machines"},
+            {"name": "IMG_9139.jpg", "category": "amenity",
+             "caption": "Swimming pool area with lounge chairs and palm trees"},
+            {"name": "IMG_9140.jpg", "category": "amenity",
+             "caption": "Swimming pool with lounge chairs and umbrellas at resort"},
+            {"name": "IMG_9141.jpg", "category": "amenity",
+             "caption": "Outdoor lounge seating on grassy garden area"},
+            {"name": "IMG_9142.jpg", "category": "amenity",
+             "caption": "Swimming pool with lounge chairs and pergola at resort"},
+        ]
+
+        selected = classifier.select_gallery_images(images, limit=8)
+        names = [image["name"] for image in selected]
+
+        self.assertIn("IMG_9139.jpg", names)
+        self.assertIn("IMG_9141.jpg", names)
+        self.assertIn("IMG_9131.jpg", names)
+        self.assertIn("IMG_9137.jpg", names)
+        self.assertEqual(sum(
+            classifier.gallery_image_assessment(image)["scene"] == "bathroom"
+            for image in selected
+        ), 1)
+        self.assertLessEqual(sum(
+            classifier.gallery_image_assessment(image)["scene"] == "pool"
+            for image in selected
+        ), 2)
+        self.assertEqual(names, [image["name"] for image in
+                                 classifier.select_gallery_images(images, limit=8)])
+
+    def test_gallery_curation_filters_non_real_estate_and_construction(self):
+        images = [
+            {"name": "pool.jpg", "category": "amenity", "caption": "Pool with palm trees"},
+            {"name": "event.jpg", "category": "other", "caption": "Real estate community event",
+             "is_real_estate": 0},
+            {"name": "construction.jpg", "category": "exterior", "caption": "Building exterior",
+             "fresh_tag": "construction"},
+        ]
+        self.assertEqual(
+            [image["name"] for image in classifier.select_gallery_images(images)],
+            ["pool.jpg"],
+        )
+
+    def test_gallery_assessment_prefers_captioned_scenes_over_bathroom_filename_keywords(self):
+        bathroom = {"name": "bathroom_01.jpg", "category": "interior",
+                    "caption": "Bathroom vanity and shower"}
+        pool = {"name": "IMG_001.jpg", "category": "amenity",
+                "caption": "Swimming pool with garden and lounge chairs"}
+
+        self.assertGreater(
+            classifier.gallery_image_assessment(pool)["score"],
+            classifier.gallery_image_assessment(bathroom)["score"],
+        )
+
+    def test_rental_gallery_prioritizes_unit_interiors_and_fills_available_slots(self):
+        images = [
+            {"name": "pool-1.jpg", "category": "amenity", "caption": "Rooftop swimming pool"},
+            {"name": "bedroom.jpg", "category": "showroom", "caption": "Bright furnished bedroom with King bed"},
+            {"name": "living.jpg", "category": "interior", "caption": "Studio living and dining area"},
+            {"name": "kitchen.jpg", "category": "interior", "caption": "Modern kitchenette with cabinets"},
+            {"name": "balcony.jpg", "category": "exterior", "caption": "Balcony with ocean view"},
+            {"name": "facade-1.jpg", "category": "exterior", "caption": "Residential building exterior"},
+            {"name": "facade-2.jpg", "category": "exterior", "caption": "Apartment building facade with greenery"},
+            {"name": "terrace-1.jpg", "category": "amenity", "caption": "Rooftop terrace with lounge chairs"},
+            {"name": "terrace-2.jpg", "category": "amenity", "caption": "Private terrace with plunge pool and greenery"},
+            {"name": "pool-2.jpg", "category": "amenity", "caption": "Rooftop pool with ocean view"},
+        ]
+
+        selected = classifier.select_gallery_images(
+            images, limit=10, fill_to_limit=True, rental=True,
+        )
+        names = [image["name"] for image in selected]
+        self.assertEqual(len(selected), 10)
+        self.assertLess(names.index("bedroom.jpg"), names.index("pool-1.jpg"))
+        self.assertLess(names.index("living.jpg"), names.index("pool-1.jpg"))
+        self.assertLessEqual(sum(
+            classifier.gallery_image_assessment(image, rental=True)["scene"] == "pool"
+            for image in selected
+        ), 2)
+
+    def test_resale_gallery_puts_unit_interiors_before_at_most_two_outdoor_scenes(self):
+        images = [
+            {"name": "bedroom-1.jpg", "category": "interior", "caption": "Primary bedroom with large windows"},
+            {"name": "bedroom-2.jpg", "category": "interior", "caption": "Second bedroom with wardrobe"},
+            {"name": "living.jpg", "category": "interior", "caption": "Living room connected to dining area"},
+            {"name": "kitchen.jpg", "category": "interior", "caption": "Kitchen with stone counter"},
+            {"name": "bathroom.jpg", "category": "interior", "caption": "Bathroom with walk-in shower"},
+            {"name": "hallway.jpg", "category": "interior", "caption": "Entry hallway with storage"},
+            {"name": "room.jpg", "category": "interior", "caption": "Bright apartment interior with natural light"},
+            {"name": "model.jpg", "category": "showroom", "caption": "Furnished model unit with living area"},
+            {"name": "storage.jpg", "category": "interior", "caption": "Small storage closet with wooden shelves and cleaning tools"},
+            {"name": "pool.jpg", "category": "amenity", "caption": "Swimming pool with lounge chairs"},
+            {"name": "garden.jpg", "category": "amenity", "caption": "Garden lounge with palm trees"},
+            {"name": "facade.jpg", "category": "exterior", "caption": "Condominium building exterior"},
+        ]
+
+        selected = classifier.select_gallery_images(
+            images, limit=10, fill_to_limit=True, interior_first=True,
+        )
+
+        self.assertEqual(len(selected), 10)
+        self.assertNotIn("storage.jpg", {image["name"] for image in selected})
+        self.assertTrue(all(
+            classifier.gallery_image_assessment(image, interior_first=True)["family"] == "interior"
+            for image in selected[:7]
+        ))
+        self.assertTrue(all(
+            classifier.gallery_image_assessment(image, interior_first=True)["family"] != "interior"
+            for image in selected[7:]
+        ))
+
+    def test_rental_selector_can_promote_balcony_views_as_a_distinct_scene(self):
+        image = {"name": "view.jpg", "category": "exterior",
+                 "caption": "Balcony view overlooking town and ocean"}
+        assessment = classifier.gallery_image_assessment(image, rental=True)
+        self.assertEqual(assessment["scene"], "balcony")
+        self.assertEqual(assessment["family"], "exterior")
+
+    def test_rental_selector_uses_a_full_studio_view_as_the_gallery_hero(self):
+        images = [
+            {"name": "bedroom.jpg", "category": "showroom",
+             "caption": "Furnished bedroom with wooden cabinetry and TV"},
+            {"name": "pool.jpg", "category": "amenity",
+             "caption": "Rooftop pool with city view"},
+            {"name": "studio-wide.jpg", "category": "interior",
+             "caption": "Furnished studio interior with bed, dining table, and kitchenette"},
+        ]
+        selected = classifier.select_gallery_images(images, limit=3, rental=True)
+        self.assertEqual(selected[0]["name"], "studio-wide.jpg")
+
+    def test_gallery_fill_does_not_reintroduce_duplicate_captions(self):
+        images = [
+            {"name": "bedroom.jpg", "category": "interior", "caption": "Studio bedroom with bed"},
+            {"name": "pool-1.jpg", "category": "amenity", "caption": "Rooftop pool with ocean view"},
+            {"name": "pool-copy.jpg", "category": "amenity", "caption": "Rooftop pool with ocean view"},
+            {"name": "kitchen.jpg", "category": "interior", "caption": "Studio kitchenette with dining table"},
+        ]
+        selected = classifier.select_gallery_images(
+            images, limit=6, fill_to_limit=True, rental=True,
+        )
+        captions = [image["caption"] for image in selected]
+        self.assertEqual(captions.count("Rooftop pool with ocean view"), 1)
+
+
 class SelectFilesForDownloadTest(unittest.TestCase):
+    def test_spanish_price_list_in_pesos(self):
+        self.assertEqual(
+            classifier.classify_file("LISTA EN PESOS OCTUBRE 2025.pdf", "", "application/pdf"),
+            "price_list",
+        )
+
     def test_prioritizes_key_docs(self):
         files = [
             _file("photo1.jpg", "image/jpeg", "other"),
@@ -174,6 +351,39 @@ class SelectFilesForDownloadTest(unittest.TestCase):
         # showroom should be first (gold mine), then pool (medium), then defaults.
         self.assertEqual(images[0]["name"], "showroom_model.jpg")
         self.assertEqual(images[1]["name"], "pool_amenities.jpg")
+
+    def test_rental_image_candidates_deduplicate_copies_across_drive_subfolders(self):
+        files = [
+            {**_file("bedroom.jpg", "image/jpeg", "other", "Unit 501"),
+             "md5Checksum": "same-photo"},
+            {**_file("bedroom-copy.jpg", "image/jpeg", "other", "Unit PB001"),
+             "md5Checksum": "same-photo"},
+            {**_file("kitchen.jpg", "image/jpeg", "other", "Unit PB001"),
+             "md5Checksum": "kitchen-photo"},
+        ]
+        selected = classifier.select_files_for_download(
+            files, max_files=20, max_images=10, max_other=3,
+            deduplicate_images=True,
+        )
+        self.assertEqual({file["name"] for file in selected}, {"bedroom.jpg", "kitchen.jpg"})
+
+    def test_download_candidate_pool_balances_filename_scenes_before_vision_review(self):
+        files = [
+            *[_file(f"bathroom_{i:02}.jpg", "image/jpeg", "other", "Photos")
+              for i in range(8)],
+            _file("bedroom_main.jpg", "image/jpeg", "other", "Photos"),
+            _file("pool_garden.jpg", "image/jpeg", "other", "Photos"),
+            _file("living_room.jpg", "image/jpeg", "other", "Photos"),
+        ]
+        selected = classifier.select_files_for_download(
+            files, max_files=20, max_images=8, max_other=3,
+        )
+        images = [file["name"] for file in selected if file["mimeType"].startswith("image/")]
+
+        self.assertEqual(len(images), 8)
+        self.assertIn("pool_garden.jpg", images)
+        self.assertIn("bedroom_main.jpg", images)
+        self.assertIn("living_room.jpg", images)
 
     def test_construction_images_included_not_excluded(self):
         """Construction progress images are included (not excluded anymore)."""

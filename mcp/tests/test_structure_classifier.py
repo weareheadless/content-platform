@@ -160,6 +160,28 @@ class SharedSubDevelopmentTest(unittest.TestCase):
         should, _ = structure_classifier.should_create_sub_development("parent", sub)
         self.assertFalse(should)
 
+    def test_incomplete_folder_files_fall_back_to_parent(self):
+        files = [
+            _f("root brochure.pdf", "root brochure.pdf"),
+            _f("BIODIGESTOR-FICHA TECNICA.pdf", "SHANGRI-LA PROYECTO COMPLETO/BIODIGESTOR-FICHA TECNICA.pdf"),
+            _f("LISTA EN PESOS.pdf", "SHANGRI-LA PROYECTO COMPLETO/LISTA EN PESOS.pdf"),
+            _f("obra_2026.jpg", "SHANGRI-LA PROYECTO COMPLETO/obra_2026.jpg", "image/jpeg"),
+        ]
+        sub = {
+            "name": "SHANGRI-LA PROYECTO COMPLETO",
+            "path": "SHANGRI-LA PROYECTO COMPLETO",
+            "is_complete": False,
+            "matches_known": None,
+        }
+        parent_files = structure_classifier.parent_content_files(
+            files, "shangri-la-villas", [sub],
+        )
+        self.assertEqual(
+            {file["name"] for file in parent_files},
+            {"root brochure.pdf", "BIODIGESTOR-FICHA TECNICA.pdf",
+             "LISTA EN PESOS.pdf", "obra_2026.jpg"},
+        )
+
     def test_skips_known_development(self):
         sub = {"name": "Hideaways", "path": "HIDEAWAYS",
                "is_complete": True, "matches_known": "hideaways"}

@@ -18,10 +18,12 @@ uses Gemini only for its bounded Google Search pass; its final writing also
 uses the MCP text route.
 """
 import json
+import html
 import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 log = logging.getLogger("reuse_components")
@@ -37,6 +39,7 @@ load_dotenv("/REAIupdate/.env", override=True)
 
 import os as _os
 from mcp_server import config as mcp_config  # noqa: E402
+from mcp_server import brochure_html  # noqa: E402
 from mcp_server import developer as developer_identity  # noqa: E402
 from mcp_server import extractor as mcp_extractor  # noqa: E402
 
@@ -66,6 +69,65 @@ def _mcp_text_completion(prompt: str, max_tokens: int = 1024,
 import intelligence.generate_investment_brief as _gib  # noqa: E402
 _gib.GEMINI_SEARCH_MODEL = mcp_config.GEMINI_SEARCH_MODEL
 
+if not hasattr(_gib, "_mcp_original_call_deepseek_text"):
+    _gib._mcp_original_call_deepseek_text = _gib.call_deepseek_text
+
+
+def _mcp_brief_text_completion(prompt: str, max_tokens: int = 5000,
+                               json_mode: bool = False) -> str:
+    """Avoid empty JSON-mode replies for the long HTML-rich investment memo.
+
+    The Entrim model route returns `{}` with `response_format=json_object` for
+    the full investment memo prompt, despite completing successfully. The
+    generator already validates and repairs its JSON envelope locally, so use
+    unconstrained generation for those long brief/repair prompts only.
+    """
+    is_brief_prompt = any(marker in prompt for marker in (
+        "TEMPLATE FOR ANALYSIS_HTML", "The previous valid JSON draft omitted",
+        "Re-encode the following investment-brief response",
+    ))
+    return _gib._mcp_original_call_deepseek_text(
+        prompt, max_tokens=max_tokens,
+        json_mode=bool(json_mode and not is_brief_prompt),
+    )
+
+
+_gib.call_deepseek_text = _mcp_brief_text_completion
+
+
+def _compact_city_research(city: str, data_dir=None) -> dict:
+    """Keep the writer prompt grounded without injecting dozens of long URLs.
+
+    The complete city research register is retained in `sources_full` for the
+    analysis artifact. The brief writer receives a short evidence register with
+    publisher/date/claim metadata; grounded listing-level Search sources remain
+    in its separate, stricter evidence block.
+    """
+    original = _gib._mcp_original_load_city_research
+    result = original(city, data_dir=data_dir)
+    if not isinstance(result, dict):
+        return {}
+    sources = result.get("sources") or []
+    if len(sources) <= 8:
+        return result
+    compact = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        compact.append({
+            key: source.get(key)
+            for key in ("title", "publisher", "published_at", "source_quality", "relevance_note")
+            if source.get(key) not in (None, "")
+        })
+        if len(compact) >= 8:
+            break
+    return {**result, "sources_full": sources, "sources": compact}
+
+
+if not hasattr(_gib, "_mcp_original_load_city_research"):
+    _gib._mcp_original_load_city_research = _gib.load_city_research
+_gib.load_city_research = _compact_city_research
+
 import pipeline.geospatial_agent as _ga  # noqa: E402
 _ga.call_llm_with_retry = _mcp_text_completion
 
@@ -89,15 +151,23 @@ def _calculate_annual_carrying_costs(price_usd: float, avg_monthly_hoa_usd: floa
     return price_usd * 0.0025 + avg_monthly_hoa_usd * 12 + 600.00
 
 
-def create_investment_calculator_html(typologies: list[dict], hoa_data: dict | None) -> str:
+def create_investment_calculator_html(
+    typologies: list[dict], hoa_data: dict | None, *,
+    allow_market_estimate: bool = False,
+) -> str:
     """5-Year Outlook Investment Calculator — extracted from ListingGenerator.
 
     Args:
         typologies: [{"name": str, "starting_price_usd": float}, ...]
         hoa_data: optional {"estimated_hoa_low_usd": int, "estimated_hoa_high_usd": int}
 
-    Returns HTML (same visual/JS as the original heavy pipeline).
+    Returns HTML (same visual/JS as the original heavy pipeline). The legacy
+    version has generic nightly-rate, occupancy, management-fee, tax and
+    carrying-cost defaults, so it is suppressed unless an explicit caller opts
+    into a market-estimate scenario.
     """
+    if not allow_market_estimate:
+        return ""
     avg_monthly_hoa = 0
     if hoa_data and isinstance(hoa_data, dict):
         low = hoa_data.get("estimated_hoa_low_usd", 0)
@@ -277,7 +347,9 @@ def verified_amenities(docs: list[dict], amenities: list[str]) -> list[str]:
         if tp:
             p = _P(tp)
             if p.exists():
-                text += "\n" + p.read_text(errors="ignore")
+                text += "\n" + _ei.public_document_text(
+                    p.read_text(errors="ignore"),
+                )
     if not text:
         return amenities or []
     return _ei.verify_amenities(amenities or [], text)
@@ -301,11 +373,52 @@ def closing_costs_html(units: list[dict], exchange_rate: float, city: str) -> st
 
 
 # ── HOA fee estimation (original prompt + formatter) ────────────────────
+def documented_operating_costs_html(costs: list[dict] | None) -> str:
+    """Render source-quoted costs; never turn missing values into estimates."""
+    costs = [item for item in (costs or []) if isinstance(item, dict)]
+    if not costs:
+        return (
+            '<div><h3>Operating Costs</h3><p>No HOA or operating-cost amount was found '
+            'in the shareable source documents. No numeric estimate is published; '
+            'confirm current costs with the property administration.</p></div>'
+        )
+    rows = []
+    for item in costs:
+        cost_type = str(item.get("type") or "Operating cost").replace("_", " ").title()
+        amount = item.get("amount")
+        currency = str(item.get("currency") or "")
+        period = str(item.get("period") or "period not stated").replace("_", " ")
+        approximate = " (approximate, per source)" if item.get("approximate") else ""
+        source = item.get("source_document")
+        quote = item.get("source_quote")
+        note = f" — {html.escape(str(source))}" if source else ""
+        evidence = f"<br><small>Source quote: {html.escape(str(quote))}</small>" if quote else ""
+        rows.append(
+            f"<li><strong>{html.escape(cost_type)}:</strong> {html.escape(currency)} "
+            f"{html.escape(str(amount))} per {html.escape(period)}{approximate}{note}{evidence}</li>"
+        )
+    return (
+        '<div><h3>Operating Costs (Source-Reported)</h3><ul>'
+        + "".join(rows)
+        + "</ul><p>Source-reported costs are not independently verified; confirm them with the association/administrator.</p></div>"
+    )
+
+
 def hoa_estimation_html(dev_name: str, city: str, property_type: str,
                         price_usd_range_display: str, amenities: list[str],
-                        total_units: int | None) -> str:
+                        total_units: int | None,
+                        operating_costs: list[dict] | None = None,
+                        *, allow_estimate: bool = False) -> str:
     """Run the ORIGINAL HOA estimation: prompt_estimate_hoa_fees →
     create_hoa_estimation_html. Returns "" if the LLM output is unusable."""
+    if operating_costs:
+        return documented_operating_costs_html(operating_costs)
+    if not allow_estimate:
+        return documented_operating_costs_html([])
+    if total_units is None:
+        # Unit count is a material input to an HOA estimate; do not substitute
+        # the former hard-coded 40-unit assumption.
+        return documented_operating_costs_html([])
     from lib import prompts as _prompts
     try:
         prompt = _prompts.prompt_estimate_hoa_fees.format(
@@ -313,8 +426,7 @@ def hoa_estimation_html(dev_name: str, city: str, property_type: str,
             city_name=city,
             property_type=property_type,
             price_usd_range_display=price_usd_range_display or "N/A",
-            # Do not infer total inventory from the number of amenities.
-            total_units=total_units or 40,
+            total_units=total_units,
             property_amenities_json=json.dumps(amenities or []),
         )
     except Exception as e:
@@ -342,31 +454,60 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
                         unit_types: str, amenities: list[str], description: str,
                         developer_name: str | None, delivery: str | None,
                         location_features: list[str] | None = None,
-                        price_usd_max: float | None = None,
-                         psqm_rows: list[dict] | None = None,
+                          price_usd_max: float | None = None,
+                          psqm_rows: list[dict] | None = None,
+                          surface_m2: float | None = None,
+                          bedrooms: int | None = None,
+                          bathrooms: float | None = None,
+                          garage_spaces: int | None = None,
+                          listing_type: str = "DEVELOPMENT",
                          zone: str | None = None,
                          developer_profile_path: str | None = None,
                          developer_profile_paths: list[str] | None = None,
                          total_units: int | None = None,
                          total_units_source: str | None = None,
                          completed_projects: list[str] | None = None,
-                         developer_experience_years: int | None = None) -> dict:
+                          developer_experience_years: int | None = None,
+                          lot_area_m2: float | None = None,
+                          operating_costs: list[dict] | None = None,
+                          investment_metrics: list[dict] | None = None,
+                          listing_type_source_quote: str | None = None,
+                          listing_type_supporting_quote: str | None = None,
+                           allow_market_estimate: bool = True) -> dict:
     """Run the investment-brief generator with MCP provider routing.
 
     This calls `intelligence/generate_investment_brief.generate_investment_brief`
     with MCP-derived data. Gemini is limited to the compact Search pass; text
     extraction and final writing use the configured Entrim DeepSeek route.
     """
+    # Restore qualitative underwriting by default; numeric returns require evidence.
+    if not allow_market_estimate:
+        return source_only_investment_analysis(
+            dev_name, city, property_type, price_usd_range_display,
+            price_usd_min, unit_types, description, delivery,
+            surface_m2=surface_m2, lot_area_m2=lot_area_m2,
+            bedrooms=bedrooms, bathrooms=bathrooms,
+            garage_spaces=garage_spaces,
+            operating_costs=operating_costs or [],
+            developer_name=developer_name, investment_metrics=investment_metrics or [],
+            listing_type=listing_type,
+            listing_type_source_quote=listing_type_source_quote,
+            listing_type_supporting_quote=listing_type_supporting_quote,
+        )
+
     gib = _gib
     gib.GEMINI_SEARCH_MODEL = mcp_config.GEMINI_SEARCH_MODEL
 
-    # price/sqm bedroom types for valuation. MCP gives price-per-m2 directly,
-    # so the helper creates pricing references with typical sizes. They are not
-    # unit-level availability data.
+    # Price/sqm bedroom types for valuation. When only a single explicit unit
+    # price/size is available (e.g. a resale villa), use those actual values for
+    # the representative row. Never substitute a generic 80 m² / 2-bedroom
+    # unit: that fabricated denominator previously produced false USD/m² and
+    # investment copy for brochure-only listings.
     unit_prices = build_typology_units(psqm_rows)
-    if price_usd_min and not unit_prices:
+    if price_usd_min and not unit_prices and surface_m2 is not None:
         unit_prices = [{"pricing_options": [{"price": price_usd_min}],
-                        "currency": "USD", "total_m2": 80, "bedrooms": 2,
+                        "currency": "USD", "total_m2": surface_m2,
+                        "bedrooms": bedrooms,
                         "_representative_typology": True,
                         "_pricing_source": "price_range"}]
 
@@ -379,7 +520,7 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
     payload = {
         "development_name": dev_name,
         "city": city,
-        "listing_type": "DEVELOPMENT",
+        "listing_type": listing_type,
         "delivery_status_text": delivery or "",
         "delivery_date": delivery or "",
         "sold_percentage": None,
@@ -389,7 +530,13 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
          "total_units": total_units,
          "total_units_source": total_units_source,
          "completed_projects": completed_projects or [],
-         "developer_experience_years": developer_experience_years,
+        "developer_experience_years": developer_experience_years,
+        "operating_costs": operating_costs or [],
+        "investment_metrics": investment_metrics or [],
+        "asset_facts": {"surface_m2": surface_m2, "lot_area_m2": lot_area_m2,
+                        "bedrooms": bedrooms, "bathrooms": bathrooms,
+                        "garage_spaces": garage_spaces, "unit_types": unit_types,
+                        "amenities": amenities, "description": description},
          "project_description": description or "",
          "location_features": location_features or ([zone] if zone else [city]),
         "developer_name": developer_name,
@@ -413,10 +560,22 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
     )
 
     if not result:
-        return {"investment_thesis_html": "", "investment_summary_html": "",
-                "rating": None, "rating_score": None,
-                "developer_name": None, "verified_developer_name": verified_developer_name,
-                "delivery_date": None}
+        # A failed Search or writer call must never fall through to a generic
+        # rating in the completion script. Keep the type-aware source facts
+        # and clearly state that market returns were not established.
+        return source_only_investment_analysis(
+            dev_name, city, property_type, price_usd_range_display,
+            price_usd_min, unit_types, description, delivery,
+            surface_m2=surface_m2, lot_area_m2=lot_area_m2,
+            bedrooms=bedrooms, bathrooms=bathrooms,
+            garage_spaces=garage_spaces,
+            operating_costs=operating_costs or [],
+            developer_name=developer_name,
+            investment_metrics=investment_metrics or [],
+            listing_type=listing_type,
+            listing_type_source_quote=listing_type_source_quote,
+            listing_type_supporting_quote=listing_type_supporting_quote,
+        )
 
     return {
         "investment_thesis_html": result.get("html") or "",
@@ -426,10 +585,199 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
         "developer_name": result.get("developer_name"),
         "verified_developer_name": verified_developer_name,
         "delivery_date": result.get("delivery_date"),
+        "research_sources": result.get("research_sources") or [],
+        "city_research": result.get("city_research") or {},
+        "generation_mode": "researched_brief",
+    }
+
+
+def source_only_investment_analysis(
+    dev_name: str, city: str, property_type: str, price_display: str,
+    price_usd_min: float | None, unit_types: str, description: str,
+    delivery: str | None, *, surface_m2: float | None,
+    lot_area_m2: float | None, bedrooms: int | None,
+    bathrooms: float | None = None, garage_spaces: int | None = None,
+    operating_costs: list[dict], developer_name: str | None = None,
+    investment_metrics: list[dict] | None = None,
+    listing_type: str | None = None,
+    listing_type_source_quote: str | None = None,
+    listing_type_supporting_quote: str | None = None,
+) -> dict:
+    """Build a conservative investment section using only structured facts."""
+    h = html.escape
+    facts = []
+    if price_display:
+        facts.append(f"Asking price: {h(price_display)}")
+    if surface_m2 is not None:
+        facts.append(f"Built area: {surface_m2:g} m²")
+    if lot_area_m2 is not None:
+        facts.append(f"Lot area: {lot_area_m2:g} m²")
+    if bedrooms is not None:
+        facts.append(f"Bedrooms: {int(bedrooms)}")
+    if bathrooms is not None:
+        facts.append(f"Bathrooms: {bathrooms:g}")
+    if garage_spaces is not None:
+        facts.append(f"Garage spaces: {int(garage_spaces)}")
+    if unit_types:
+        facts.append(f"Unit configuration: {h(unit_types)}")
+    if delivery:
+        facts.append(f"Delivery/availability: {h(delivery)}")
+    if developer_name:
+        facts.append(f"Developer stated in source: {h(developer_name)}")
+    normalized_type = str(listing_type or "").strip().casefold()
+    if normalized_type in {"resale", "re-sale", "re sale"}:
+        type_label = "Resale / existing-unit listing"
+        type_context = (
+            "This is treated as a resale of a specific existing unit, not a new-development "
+            "sales-velocity case. Verify title, physical condition, condominium records, and "
+            "operating costs as due-diligence items; none is presented here as a known defect."
+        )
+    elif normalized_type in {"presale", "pre-sale", "pre sale", "preventa", "pre venta"}:
+        type_label = "Presale / development listing"
+        type_context = (
+            "This is treated as a presale/development listing. Verify contract protections, "
+            "payment schedule, construction status, and delivery commitments before estimating returns."
+        )
+    elif normalized_type == "development":
+        type_label = "Development listing; presale/resale subtype not established"
+        type_context = (
+            "The supplied evidence does not establish a more specific presale or resale subtype. "
+            "No delivery-stage or secondary-market assumption is made."
+        )
+    else:
+        type_label = "Presale/resale type not established"
+        type_context = (
+            "The supplied evidence does not establish whether this is a presale or resale. "
+            "No development-stage or secondary-market assumption is made."
+        )
+    facts.append(f"Listing type: {h(type_label)}")
+    type_quotes = [quote for quote in (
+        listing_type_source_quote, listing_type_supporting_quote,
+    ) if str(quote or "").strip()]
+    type_evidence = (
+        " Source classification evidence: "
+        + "; ".join(f'“{h(str(quote).strip())}”' for quote in type_quotes)
+        + "."
+        if type_quotes else ""
+    )
+    source_costs = []
+    for cost in operating_costs:
+        if not isinstance(cost, dict) or not cost.get("source_quote"):
+            continue
+        label = str(cost.get("type") or "Operating cost").replace("_", " ")
+        amount = cost.get("amount")
+        currency_code = str(cost.get("currency") or "")
+        period = str(cost.get("period") or "").replace("_", " ")
+        source_costs.append(
+            f"{h(label.title())}: {h(currency_code)} {amount} per {h(period)}"
+            + (" (approximate, per source)" if cost.get("approximate") else "")
+        )
+    ppb = None
+    if price_usd_min and surface_m2:
+        ppb = price_usd_min / surface_m2
+    source_paragraph = (
+        "The following is a source-based asset summary, not an investment recommendation. "
+        + type_context + type_evidence + " The listing source identifies this property as "
+        f"{h(property_type or 'property')} in {h(city or 'the stated location')}. "
+        + (h(description) if description else "No detailed property description was extracted.")
+    )
+    derived = (
+        f"The asking price divided by the documented built area is approximately "
+        f"USD {ppb:,.0f}/m²; this is arithmetic from the supplied price and area, not a market comparison."
+        if ppb is not None else ""
+    )
+    source_metrics = []
+    for item in investment_metrics or []:
+        if not isinstance(item, dict) or not item.get("source_quote"):
+            continue
+        metric = str(item.get("metric") or "Investment metric").replace("_", " ").title()
+        source_metrics.append(
+            f"<li><strong>{h(metric)}:</strong> {h(str(item.get('value') or ''))} "
+            f"<small>(source quote: {h(str(item['source_quote']))})</small></li>"
+        )
+    financial_gap = (
+        "No quantified return estimate is produced from these figures; they are reported "
+        "as stated in the source and are not an independent forecast."
+        if source_metrics else
+        "The supplied source documents contain no explicit rental history, occupancy, "
+        "yield, or ROI figures. No numeric income, yield, appreciation, or ROI estimate "
+        "is presented; obtain verified operating data before modeling returns."
+    )
+    if facts:
+        fact_list = "<ul>" + "".join(f"<li>{item}</li>" for item in facts) + "</ul>"
+    else:
+        fact_list = ""
+    cost_html = (
+        "<h4>Source-listed operating costs</h4><ul>"
+        + "".join(f"<li>{item}</li>" for item in source_costs)
+        + "</ul>"
+        if source_costs else ""
+    )
+    metric_html = (
+        "<h4>Source-Reported Investment Metrics</h4><ul>"
+        + "".join(source_metrics) + "</ul>"
+        if source_metrics else ""
+    )
+    thesis = (
+        "<div><h3>Source-Based Asset Summary</h3>"
+        f"<p>{source_paragraph}</p>"
+        + (f"<p>{h(derived)}</p>" if derived else "")
+        + fact_list + cost_html + metric_html + f"<p>{h(financial_gap)}</p></div>"
+    )
+    summary = (
+        "<div><p>Source facts only — " + h(type_label) + ": "
+        + "; ".join(facts[:6])
+        + ".</p><p>No source-verified ROI or rental-yield figure is available; none is estimated.</p></div>"
+    )
+    return {
+        "investment_thesis_html": thesis,
+        "investment_summary_html": summary,
+        "rating": "Source facts only",
+        "rating_score": None,
+        "developer_name": developer_name,
+        "verified_developer_name": developer_name,
+        "delivery_date": delivery,
+        "source_only": True,
+        "listing_type": type_label,
     }
 
 
 # ── 4. Neighborhood / POI (reused as-is) ────────────────────────────────
+_GEOSPATIAL_CACHE_PATH = Path(REAI_ROOT) / "data" / "geospatial_api_cache.json"
+_GEOSPATIAL_CACHE_MAX_AGE_SECONDS = 90 * 24 * 60 * 60
+
+
+def _load_geospatial_cache() -> dict:
+    """Load the 90-day Google Places/Distance cache shared by every listing."""
+    try:
+        path = _GEOSPATIAL_CACHE_PATH
+        if not path.is_file():
+            return {}
+        if time.time() - path.stat().st_mtime > _GEOSPATIAL_CACHE_MAX_AGE_SECONDS:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        log.warning("Could not read the neighborhood API cache", exc_info=True)
+        return {}
+
+
+def _save_geospatial_cache(cache: dict) -> None:
+    if not cache:
+        return
+    try:
+        path = _GEOSPATIAL_CACHE_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(cache, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    except OSError:
+        log.warning("Could not persist the neighborhood API cache", exc_info=True)
+
+
 def neighborhood_html(development_name: str, coords: tuple[float, float],
                       city: str, property_type: str, headline: str = "The Location",
                       api_cache: dict | None = None) -> str:
@@ -440,18 +788,24 @@ def neighborhood_html(development_name: str, coords: tuple[float, float],
                             "city": city, "property_type": property_type})
     style = ("Write a concise, factual neighborhood narrative for the Riviera Maya: "
              "2-3 short paragraphs with a short POI list.")
+    cache = _load_geospatial_cache()
+    if api_cache:
+        cache.update(api_cache)
     try:
-        return discover_and_write_neighborhood_section(
+        result = discover_and_write_neighborhood_section(
             strategic_positioning_statement=strategic,
             development_name=development_name,
             property_coords=coords,
             dynamic_writing_style=style,
             headline=headline,
-            api_cache=api_cache or {},
+            api_cache=cache,
         )
+        return brochure_html.format_neighborhood_html(result)
     except Exception as e:
         log.warning(f"neighborhood gen failed: {e}")
         return "<p>Neighborhood information is currently being updated.</p>"
+    finally:
+        _save_geospatial_cache(cache)
 
 
 # ── 5. Related properties (Qdrant-free via MCP catalog) ─────────────────
