@@ -11,14 +11,27 @@ import time
 import io
 import sys
 from dotenv import load_dotenv
-from qdrant_client import QdrantClient, models
+from typing import Any
+try:
+    from qdrant_client import QdrantClient, models
+except ImportError:  # Qdrant is not needed by the MCP Webflow CMS stages.
+    QdrantClient = Any
+    models = None
 from PIL import Image
 from pathlib import Path
 import re
 import json
 from collections import defaultdict
 from urllib.parse import urlparse
-from slugify import slugify
+try:
+    from slugify import slugify
+except ImportError:  # Keep the MCP worker independent of optional Qdrant-era extras.
+    import unicodedata
+
+    def slugify(value):
+        text = unicodedata.normalize("NFKD", str(value or ""))
+        text = text.encode("ascii", "ignore").decode("ascii").lower()
+        return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", text)).strip("-")
 from datetime import datetime, timezone
 # Amenity enrichment now uses OpenRouter via the shared LLM utils
 
@@ -62,7 +75,7 @@ NUM_SQUARE_IMAGES = 5
 
 # ── OpenRouter configuration ────────────────────────────────────────
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 if not OPENROUTER_API_KEY:
     logging.warning("OPENROUTER_API_KEY not set. Amenity enrichment will be skipped.")
 

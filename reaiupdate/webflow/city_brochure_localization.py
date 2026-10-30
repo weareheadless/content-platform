@@ -99,15 +99,47 @@ def translate_html_fields(
                     register(field, tag, attribute, value)
 
     translations: list[str] = []
+
+    def translate_complete_batch(batch: list[str]) -> list[str]:
+        """Retry incomplete model JSON with smaller deterministic sub-batches."""
+        failure: Exception | None = None
+        try:
+            translated = translate_batch(batch)
+            if (not isinstance(translated, Sequence)
+                    or isinstance(translated, (str, bytes))
+                    or len(translated) != len(batch)):
+                raise CityBrochureLocalizationError(
+                    "translator returned a different number of strings than requested"
+                )
+            if any(not isinstance(value, str) or not value.strip() for value in translated):
+                raise CityBrochureLocalizationError(
+                    "translator returned an empty or non-text translation"
+                )
+            return [value.strip() for value in translated]
+        except Exception as exc:
+            failure = exc
+
+        # Gemini sometimes truncates a valid JSON translation batch or omits a
+        # key. Retry only those response-shape failures; do not multiply API
+        # calls for transport/authentication failures or arbitrary exceptions.
+        text = str(failure or "").casefold()
+        retryable = (
+            isinstance(failure, CityBrochureLocalizationError)
+            or (type(failure).__name__ == "GeminiResearchError"
+                and any(token in text for token in (
+                    "omitted text key", "invalid research json", "no json object",
+                )))
+        )
+        if not retryable or len(batch) <= 1:
+            assert failure is not None
+            raise failure
+        middle = len(batch) // 2
+        return (translate_complete_batch(batch[:middle])
+                + translate_complete_batch(batch[middle:]))
+
     for start in range(0, len(unique_text), batch_size):
         batch = unique_text[start : start + batch_size]
-        translated = translate_batch(batch)
-        if not isinstance(translated, Sequence) or isinstance(translated, (str, bytes)) or len(translated) != len(batch):
-            raise CityBrochureLocalizationError("translator returned a different number of strings than requested")
-        for value in translated:
-            if not isinstance(value, str) or not value.strip():
-                raise CityBrochureLocalizationError("translator returned an empty or non-text translation")
-            translations.append(value.strip())
+        translations.extend(translate_complete_batch(batch))
 
     # Restore text in their original contexts. Attribute destinations such as
     # href/src are never collected, and data-ci-no-translate source titles stay

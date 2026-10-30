@@ -127,10 +127,10 @@ PULSE_DB = "/MCP/data/mcp_catalog.db"
 _pulse_cache: dict = {}
 _pulse_cache_lock = threading.Lock()
 
-# Pulse wire source. "qdrant" (default) keeps the legacy news_processor feed;
-# "mcp" serves mcp_server.wire from the catalog (wire_items). Flip only after
-# comparing /api/wire against /api/news/feed. Rollback = set back + restart.
-WIRE_SOURCE = os.getenv("WIRE_SOURCE", "qdrant").strip().lower()
+# Pulse is MCP-catalog-backed after the Qdrant migration. Keep an explicit
+# WIRE_SOURCE=qdrant override only for rollback; new deployments must not
+# silently fall back to stale legacy news when the environment variable is absent.
+WIRE_SOURCE = os.getenv("WIRE_SOURCE", "mcp").strip().lower()
 
 # Legacy Qdrant admin endpoints (/api/listings/*, /api/orchestrator/*) are
 # retired now that the MCP admin owns catalog editing. Set

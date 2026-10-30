@@ -5,10 +5,10 @@ The Cities CMS collection is the source of truth for the city list. For each
 city this job fetches current Property Listings rows, builds a fresh MCP
 context, runs grounded Gemini/Google Search research, and writes the package,
 plan, and generated HTML page. With ``--stage-locales`` it renders the page,
-translates the rendered HTML, and stages ``html-content`` into both existing
-Cities CMS locale variants. It never publishes an item or the site. A research,
-freshness, rendering, or translation failure never falls back to an older
-packet or silently reuses English as Spanish.
+translates the rendered HTML, then stages, publishes, and verifies that City's
+existing English and Spanish CMS variants. It never publishes the whole site.
+A research, freshness, rendering, or translation failure never falls back to
+an older packet or silently reuses English as Spanish.
 """
 from __future__ import annotations
 
@@ -19,7 +19,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
+import tempfile
 import time
 import unicodedata
 from typing import Any
@@ -57,6 +59,10 @@ from REAIupdate.webflow.city_research_gemini import (  # noqa: E402
     research_city_market,
     translate_text_batch_to_spanish,
 )
+from REAIupdate.webflow.wix_city_guides import (  # noqa: E402
+    REQUIRED_CITIES,
+    sync_existing_city_guide,
+)
 
 
 WEBFLOW_API_BASE_URL = "https://api.webflow.com/v2"
@@ -70,6 +76,11 @@ LISTINGS_COLLECTION_ENV = "WEBFLOW_PROPERTY_LISTINGS_COLLECTION_ID"
 COLLECTIONS_COLLECTION_ID = "69f2705abe4293dbfe91e75b"
 COLLECTIONS_URL_BASE = "https://www.casamigo.net/collections"
 COLLECTIONS_URL_BASE_ES = "https://www.casamigo.net/es/collections"
+MAX_LISTING_AGE_DAYS = 30
+
+
+class CityRefreshBlocked(RuntimeError):
+    """A city failed a release gate and must not replace its last good package."""
 
 
 def _slug(value: str) -> str:
@@ -84,6 +95,96 @@ def _write_json(path: Path, value: Any) -> None:
         json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _exception_details(exc: BaseException) -> dict[str, str]:
+    return {"name": type(exc).__name__, "message": str(exc)}
+
+
+def _max_listing_age_days(value: str) -> int:
+    try:
+        days = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("listing max age must be an integer from 1 to 30") from exc
+    if not 1 <= days <= MAX_LISTING_AGE_DAYS:
+        raise argparse.ArgumentTypeError("listing max age may be tightened but cannot exceed 30 days")
+    return days
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _listing_freshness(
+    package: Mapping[str, Any],
+    *,
+    listing_count: int,
+    max_age_days: int,
+    now: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Summarize the listing gate and fail closed if a selected row is stale."""
+    selection = package.get("selection") if isinstance(package.get("selection"), Mapping) else {}
+    policy = selection.get("policy") if isinstance(selection.get("policy"), Mapping) else {}
+    effective_guard = int(policy.get("max_age_days") or max_age_days)
+    issues: list[str] = []
+    if effective_guard > MAX_LISTING_AGE_DAYS:
+        issues.append(f"listing freshness guard exceeds {MAX_LISTING_AGE_DAYS} days")
+
+    reference = _parse_timestamp(now)
+    selected = [row for row in package.get("shortlist") or [] if isinstance(row, Mapping)]
+    selected_ages: list[tuple[str, float]] = []
+    if listing_count > 0 and not selected:
+        issues.append("no fresh Property Listings were eligible for the city shortlist")
+    for row in selected:
+        updated = _parse_timestamp(row.get("last_updated"))
+        listing_id = str(row.get("property_listing_id") or row.get("property_slug") or "unknown")
+        if updated is None:
+            issues.append(f"selected listing {listing_id} has no valid freshness timestamp")
+            continue
+        age_days = (reference - updated).total_seconds() / 86400 if reference else 0.0
+        selected_ages.append((str(row.get("last_updated")), age_days))
+        if age_days > effective_guard:
+            issues.append(f"selected listing {listing_id} is {age_days:.1f} days old (limit {effective_guard})")
+        elif age_days < -1:
+            issues.append(f"selected listing {listing_id} has a future freshness timestamp")
+
+    rejected_reasons: dict[str, int] = {}
+    for row in selection.get("rejected") or []:
+        if not isinstance(row, Mapping):
+            continue
+        for reason in row.get("reasons") or []:
+            if isinstance(reason, Mapping) and reason.get("code"):
+                code = str(reason["code"])
+                rejected_reasons[code] = rejected_reasons.get(code, 0) + 1
+
+    freshness = {
+        "city_snapshot_state": (package.get("freshness") or {}).get("state") if isinstance(package.get("freshness"), Mapping) else None,
+        "listing_guard_days": effective_guard,
+        "listing_input_count": listing_count,
+        "listing_eligible_count": selection.get("eligible_count"),
+        "listing_rejected_count": selection.get("rejected_count"),
+        "listing_rejected_freshness_expired": rejected_reasons.get("freshness_expired", 0),
+        "listing_rejected_freshness_missing": rejected_reasons.get("freshness_missing", 0),
+        "listing_rejected_freshness_future": rejected_reasons.get("freshness_future", 0),
+        "selected_count": len(selected),
+        "oldest_selected_updated_at": min((value for value, _age in selected_ages), default=None),
+        "oldest_selected_age_days": round(max((age for _value, age in selected_ages), default=0.0), 2) if selected_ages else None,
+        "listing_gate_passed": not issues,
+        "listing_gate_issues": issues,
+    }
+    return freshness, issues
 
 
 def _read_json(path: Path) -> Any:
@@ -348,7 +449,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stage-locales",
         action="store_true",
-        help="Stage the full generated City html-content in existing English and Spanish CMS variants; never publish",
+        help="Stage, publish, and verify each publication-ready City in its existing English and Spanish CMS variants (never publish the site)",
     )
     parser.add_argument(
         "--html-backup-dir",
@@ -365,7 +466,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--now", help="Shared UTC timestamp for the complete weekly run")
     parser.add_argument("--min-items", type=int, default=6)
     parser.add_argument("--max-items", type=int, default=8)
-    parser.add_argument("--max-age-days", type=int, default=30)
+    parser.add_argument(
+        "--max-age-days",
+        type=_max_listing_age_days,
+        default=MAX_LISTING_AGE_DAYS,
+        help="Property Listing freshness limit in days (default 30; may be tightened, never raised)",
+    )
     parser.add_argument("--max-per-neighborhood", type=int, default=2)
     parser.add_argument("--fail-fast", action="store_true")
     parser.add_argument(
@@ -416,6 +522,12 @@ def _refresh_city(
             "status": "blocked",
             "publication_ready": False,
             "error": "no Property Listings matched the Cities item reference; existing package retained",
+            "freshness": {
+                "listing_guard_days": args.max_age_days,
+                "listing_input_count": 0,
+                "listing_gate_passed": False,
+                "listing_gate_issues": ["no city-matched Property Listings were available"],
+            },
             "city_page_staging": {"state": "blocked", "published": False},
         }
     _write_json(listings_path, city_listings)
@@ -460,209 +572,467 @@ def _refresh_city(
         )
     _write_json(research_path, research)
 
-    refresh_args = [
-        "--mcp-city",
-        name,
-        "--city-item-id",
-        item_id,
-        "--research",
-        str(research_path),
-        "--related-collections",
-        str(related_path),
-        "--listings",
-        str(listings_path),
-        "--schema",
-        str(schema_path),
-        "--output",
-        str(package_path),
-        "--plan-output",
-        str(plan_path),
-        "--field-payload-output",
-        str(field_payload_path),
-        "--view-all-url",
-        DEFAULT_VIEW_ALL_URL,
-        "--view-all-url-scope",
-        "unfiltered",
-        "--view-all-url-verified",
-        "--allow-reduced-shortlist",
-        "--listing-url-base",
-        DEFAULT_LISTING_URL_BASE,
-        "--page-template",
-        str(args.page_template),
-        "--page-output",
-        str(page_output),
-        "--trigger",
-        "scheduled",
-        "--min-items",
-        str(args.min_items),
-        "--max-items",
-        str(args.max_items),
-        "--max-age-days",
-        str(args.max_age_days),
-        "--max-per-neighborhood",
-        str(args.max_per_neighborhood),
-        "--news-days",
-        str(args.news_days),
-        "--now",
-        run_now,
-        "--fail-on-blocked",
-    ]
-    exit_code = refresh_city_main(refresh_args)
-    plan = _read_json(plan_path) if plan_path.exists() else {}
-    result = {
-        "city": name,
-        "slug": slug,
-        "city_item_id": item_id,
-        "listing_count": len(city_listings),
-        "related_collection_count": len(related_guides),
-        "research_path": str(research_path),
-        "research_status": research.get("research_status"),
-        "research_source_count": research.get("source_count"),
-        "research_grounding_source_count": research.get("grounding_source_count"),
-        "package_path": str(package_path),
-        "page_output": str(page_output),
-        "refresh_exit_code": exit_code,
-        "publication_ready": bool((plan.get("validation") or {}).get("publication_ready")),
-        "page_generation": (plan.get("page_generation") or {}).get("state", "not_requested"),
-        "shortlist_count": (plan.get("shortlist") or {}).get("count", 0),
-        "shortlist_state": plan.get("shortlist_state"),
-        "eligible_count": plan.get("eligible_count"),
-    }
-    if exit_code != 0 or not result["publication_ready"]:
-        result["city_page_staging"] = {"state": "blocked", "published": False}
-        return result
-
-    if args.stage_locales:
-        if not api_key or not primary_cms_locale_id or not spanish_cms_locale_id:
-            raise RuntimeError("localized CMS staging was requested without both primary and Spanish CMS locale IDs")
-        result["city_page_staging"] = stage_city_html_locales(
-            city=name,
-            city_item_id=item_id,
-            page_path=page_output,
-            collection_id=cities_collection_id,
-            primary_cms_locale_id=primary_cms_locale_id,
-            spanish_cms_locale_id=spanish_cms_locale_id,
-            api_key=api_key,
-            session=staging_session,
-            backup_root=args.html_backup_dir,
-            translator=lambda values: translate_text_batch_to_spanish(
-                values,
-                model=args.research_model,
-            ),
+    with tempfile.TemporaryDirectory(prefix=f".{slug}-city-brochure-", dir=data_dir) as temporary_dir:
+        temporary_root = Path(temporary_dir)
+        temporary_package_path = temporary_root / package_path.name
+        temporary_plan_path = temporary_root / plan_path.name
+        temporary_field_payload_path = temporary_root / field_payload_path.name
+        refresh_args = [
+            "--mcp-city",
+            name,
+            "--city-item-id",
+            item_id,
+            "--research",
+            str(research_path),
+            "--related-collections",
+            str(related_path),
+            "--listings",
+            str(listings_path),
+            "--schema",
+            str(schema_path),
+            "--output",
+            str(temporary_package_path),
+            "--plan-output",
+            str(temporary_plan_path),
+            "--field-payload-output",
+            str(temporary_field_payload_path),
+            "--view-all-url",
+            DEFAULT_VIEW_ALL_URL,
+            "--view-all-url-scope",
+            "unfiltered",
+            "--view-all-url-verified",
+            "--allow-reduced-shortlist",
+            "--listing-url-base",
+            DEFAULT_LISTING_URL_BASE,
+            "--page-template",
+            str(args.page_template),
+            "--page-output",
+            str(page_output),
+            "--trigger",
+            "scheduled",
+            "--min-items",
+            str(args.min_items),
+            "--max-items",
+            str(args.max_items),
+            "--max-age-days",
+            str(args.max_age_days),
+            "--max-per-neighborhood",
+            str(args.max_per_neighborhood),
+            "--news-days",
+            str(args.news_days),
+            "--now",
+            run_now,
+            "--fail-on-blocked",
+        ]
+        try:
+            exit_code = refresh_city_main(refresh_args)
+        except (Exception, SystemExit) as exc:
+            aborted_plan = _read_json(temporary_plan_path) if temporary_plan_path.exists() else {}
+            if aborted_plan:
+                aborted_plan["weekly_status"] = "blocked" if isinstance(exc, SystemExit) else "failed"
+                _write_json(plan_path, aborted_plan)
+                try:
+                    exc.city_observability = {  # type: ignore[attr-defined]
+                        "publication_ready": False,
+                        "freshness": aborted_plan.get("freshness") or {
+                            "listing_guard_days": args.max_age_days,
+                            "listing_input_count": len(city_listings),
+                            "listing_gate_passed": False,
+                        },
+                        "shortlist_count": (aborted_plan.get("shortlist") or {}).get("count", 0),
+                        "eligible_count": aborted_plan.get("eligible_count"),
+                        "page_generation": (aborted_plan.get("page_generation") or {}).get("state", "blocked"),
+                        "city_page_staging": {"state": "blocked", "published": False},
+                    }
+                except Exception:
+                    pass
+            raise
+        plan = _read_json(temporary_plan_path) if temporary_plan_path.exists() else {}
+        package = _read_json(temporary_package_path) if temporary_package_path.exists() else {}
+        publication_ready = bool((plan.get("validation") or {}).get("publication_ready"))
+        freshness = (
+            _listing_freshness(
+                package,
+                listing_count=len(city_listings),
+                max_age_days=args.max_age_days,
+                now=run_now,
+            )[0]
+            if package
+            else dict(plan.get("freshness") or {
+                "listing_guard_days": args.max_age_days,
+                "listing_input_count": len(city_listings),
+                "listing_gate_passed": False,
+            })
         )
-        plan["mode"] = "staged_full_page_locales"
-        plan["webflow_write_performed"] = True
-        plan["webflow_stage_performed"] = True
-        plan["webflow_publish_performed"] = False
-        plan["city_page_staging"] = result["city_page_staging"]
-        plan["next_action"] = "review the staged English and Spanish html-content variants; publication remains separate"
+        result = {
+            "city": name,
+            "slug": slug,
+            "city_item_id": item_id,
+            "listing_count": len(city_listings),
+            "related_collection_count": len(related_guides),
+            "research_path": str(research_path),
+            "research_status": research.get("research_status"),
+            "research_source_count": research.get("source_count"),
+            "research_grounding_source_count": research.get("grounding_source_count"),
+            "package_path": str(package_path),
+            "page_output": str(page_output),
+            "refresh_exit_code": exit_code,
+            "publication_ready": publication_ready,
+            "page_generation": (plan.get("page_generation") or {}).get("state", "not_requested"),
+            "shortlist_count": (plan.get("shortlist") or {}).get("count", 0),
+            "shortlist_state": plan.get("shortlist_state"),
+            "eligible_count": plan.get("eligible_count"),
+            "freshness": freshness,
+        }
+        if exit_code != 0 or not publication_ready:
+            result["status"] = "blocked"
+            result["error"] = "; ".join(
+                str(issue.get("message") or issue.get("code") or "")
+                for issue in (plan.get("validation") or {}).get("issues", [])
+                if isinstance(issue, Mapping)
+            ) or f"city refresh release gate blocked (exit code {exit_code})"
+            result["city_page_staging"] = {"state": "blocked", "published": False}
+            if plan:
+                plan["weekly_status"] = "blocked"
+                plan["freshness"] = freshness
+                _write_json(plan_path, plan)
+            return result
+
+        _freshness, freshness_issues = _listing_freshness(
+            package,
+            listing_count=len(city_listings),
+            max_age_days=args.max_age_days,
+            now=run_now,
+        )
+        if freshness_issues:
+            result.update(
+                {
+                    "status": "blocked",
+                    "publication_ready": False,
+                    "error": "; ".join(freshness_issues),
+                    "city_page_staging": {"state": "blocked", "published": False},
+                }
+            )
+            plan["weekly_status"] = "blocked"
+            plan["freshness"] = freshness
+            _write_json(plan_path, plan)
+            return result
+
+        if args.stage_locales:
+            if not api_key or not primary_cms_locale_id or not spanish_cms_locale_id:
+                raise RuntimeError("localized CMS publication was requested without both primary and Spanish CMS locale IDs")
+            try:
+                result["city_page_staging"] = stage_city_html_locales(
+                    city=name,
+                    city_item_id=item_id,
+                    page_path=page_output,
+                    collection_id=cities_collection_id,
+                    primary_cms_locale_id=primary_cms_locale_id,
+                    spanish_cms_locale_id=spanish_cms_locale_id,
+                    api_key=api_key,
+                    session=staging_session,
+                    backup_root=args.html_backup_dir,
+                    translator=lambda values: translate_text_batch_to_spanish(
+                        values,
+                        model=args.research_model,
+                    ),
+                    publish=True,
+                )
+            except Exception as exc:
+                try:
+                    exc.city_observability = {  # type: ignore[attr-defined]
+                        "freshness": freshness,
+                        "publication_ready": True,
+                        "city_page_staging": {"state": "failed", "published": False},
+                    }
+                except Exception:
+                    pass
+                raise
+            plan["mode"] = "published_full_page_locales"
+            plan["webflow_write_performed"] = True
+            plan["webflow_stage_performed"] = True
+            plan["webflow_publish_performed"] = True
+            plan["city_page_staging"] = result["city_page_staging"]
+            plan["freshness"] = freshness
+            plan["weekly_status"] = "published"
+            plan["next_action"] = "English and Spanish City CMS variants were published and live read-back verified"
+            result["status"] = "published"
+        else:
+            result["city_page_staging"] = {"state": "not_requested", "published": False}
+            plan["freshness"] = freshness
+            plan["weekly_status"] = "succeeded"
+            result["status"] = "succeeded"
+
+        # Keep the durable package as the last operation: blocked, failed, or
+        # unverified CMS updates leave the previous successful package intact.
         _write_json(plan_path, plan)
-    else:
-        result["city_page_staging"] = {"state": "not_requested", "published": False}
-    return result
+        if temporary_field_payload_path.exists():
+            os.replace(temporary_field_payload_path, field_payload_path)
+        if not temporary_package_path.exists():
+            raise RuntimeError("publication-ready city refresh did not produce a package")
+        os.replace(temporary_package_path, package_path)
+        if args.stage_locales and name in REQUIRED_CITIES:
+            try:
+                result["wix_city_guide_sync"] = sync_existing_city_guide(
+                    name, research, dry_run=False,
+                )
+            except Exception as exc:
+                # Webflow already passed its publish/read-back gate. Keep the
+                # durable city result and report Wix as an independent retry.
+                result["wix_city_guide_sync"] = {
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        else:
+            result["wix_city_guide_sync"] = {
+                "status": "skipped_not_requested",
+            }
+        return result
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    api_key = os.getenv("WEBFLOW_API_KEY")
-    cities_collection_id = os.getenv(CITY_COLLECTION_ENV)
-    listings_collection_id = os.getenv(LISTINGS_COLLECTION_ENV)
-    if not api_key or not cities_collection_id or not listings_collection_id:
-        raise SystemExit(
-            "WEBFLOW_API_KEY, WEBFLOW_CITIES_COLLECTION_ID, and "
-            "WEBFLOW_PROPERTY_LISTINGS_COLLECTION_ID are required"
+    run_now = args.now or _utc_timestamp()
+    started_at = _utc_timestamp()
+    summary_path = args.run_summary_output or args.data_dir / "city_brochure_weekly_run.json"
+    requested_names = [str(value).strip() for value in args.city or [] if str(value).strip()]
+    summary: dict[str, Any] = {
+        "generated_at": run_now,
+        "started_at": started_at,
+        "completed_at": None,
+        "completed": False,
+        "completion_status": "running",
+        "mode": "fresh_grounded_weekly_research",
+        "publication_mode": "live_locales" if args.stage_locales else "staged_locales",
+        "city_selection": "explicit" if requested_names else "all_defined_cities",
+        "cities_requested": requested_names,
+        "cities_processed": 0,
+        "archived_cities_skipped": 0,
+        "results": [
+            {
+                "city": name,
+                "slug": _slug(name),
+                "city_item_id": None,
+                "status": "not_started",
+                "started_at": None,
+                "completed_at": None,
+                "publication_ready": False,
+                "freshness": {"listing_guard_days": args.max_age_days, "listing_gate_passed": None},
+            }
+            for name in requested_names
+        ],
+        "run_error": None,
+    }
+
+    def finish() -> int:
+        summary["completed_at"] = _utc_timestamp()
+        summary["completed"] = True
+        results = summary.get("results") or []
+        summary["cities_processed"] = sum(1 for row in results if row.get("started_at"))
+        summary["failed"] = [row for row in results if row.get("status") == "failed"]
+        summary["blocked"] = [row for row in results if row.get("status") == "blocked"]
+        summary["not_started"] = [row for row in results if row.get("status") == "not_started"]
+        summary["wix_city_guide_sync_failed"] = [
+            row for row in results
+            if (row.get("wix_city_guide_sync") or {}).get("status")
+            in {"failed", "ambiguous"}
+        ]
+        summary["wix_city_guide_sync_skipped"] = [
+            row for row in results
+            if (row.get("wix_city_guide_sync") or {}).get("status") == "skipped_not_found"
+        ]
+        summary["status_counts"] = {
+            status: sum(1 for row in results if row.get("status") == status)
+            for status in ("published", "succeeded", "blocked", "failed", "not_started")
+        }
+        if summary.get("run_error"):
+            summary["completion_status"] = "failed"
+        elif (summary["failed"] or summary["blocked"] or summary["not_started"]
+              or summary["wix_city_guide_sync_failed"]):
+            summary["completion_status"] = "partial"
+        else:
+            summary["completion_status"] = "success"
+        _write_json(summary_path, summary)
+        print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True), flush=True)
+        return 2 if (summary.get("run_error") or summary["failed"] or summary["blocked"]
+                     or summary["wix_city_guide_sync_failed"]) else 0
+
+    def handle_termination(signum, _frame) -> None:
+        raise SystemExit(f"weekly city refresh interrupted by signal {signum}")
+
+    def emit_city_event(result: Mapping[str, Any]) -> None:
+        print(
+            json.dumps(
+                {
+                    "event": "city_brochure_city",
+                    "city": result.get("city"),
+                    "status": result.get("status"),
+                    "started_at": result.get("started_at"),
+                    "completed_at": result.get("completed_at"),
+                    "publication_ready": result.get("publication_ready"),
+                    "freshness": result.get("freshness"),
+                    "error": result.get("error"),
+                    "exception": result.get("exception"),
+                    "wix_city_guide_sync": result.get("wix_city_guide_sync"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            flush=True,
         )
 
-    run_now = args.now or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    source = WebflowCmsSource(requests.Session(), api_key)
-    site_data = source.get_site(SITE_ID)
-    locales = site_data.get("locales") if isinstance(site_data.get("locales"), Mapping) else {}
-    primary = locales.get("primary") if isinstance(locales, Mapping) else {}
-    primary_cms_locale_id = str((primary or {}).get("cmsLocaleId") or "").strip()
-    spanish_cms_locale_id = next(
-        (
-            str(locale.get("cmsLocaleId") or "").strip()
-            for locale in (locales.get("secondary") or [])
-            if isinstance(locale, Mapping)
-            and str(locale.get("tag") or "").lower().startswith("es")
-            and locale.get("cmsLocaleId")
-        ),
-        None,
-    )
-    if args.stage_locales and (not primary_cms_locale_id or not spanish_cms_locale_id):
-        raise SystemExit("--stage-locales requires both primary and Spanish CMS locale IDs")
-    city_collection = source.get_collection(cities_collection_id)
-    schema_path = args.data_dir / "cities_schema_mcp.json"
-    _write_json(schema_path, city_collection)
-    city_items = source.list_items(cities_collection_id)
-    archived_city_count = sum(1 for item in city_items if item.get("isArchived") is True)
-    city_rows = _city_rows(city_items)
-    listing_items = source.list_items(listings_collection_id)
-    collections_items = (
-        source.list_items(COLLECTIONS_COLLECTION_ID, [primary_cms_locale_id, spanish_cms_locale_id])
-        if primary_cms_locale_id and spanish_cms_locale_id
-        else []
-    )
+    _write_json(summary_path, summary)
+    run_stage = "configuration"
+    signal.signal(signal.SIGTERM, handle_termination)
+    signal.signal(signal.SIGINT, handle_termination)
+    try:
+        if args.max_age_days > MAX_LISTING_AGE_DAYS:
+            raise SystemExit(f"listing freshness limit cannot exceed {MAX_LISTING_AGE_DAYS} days")
+        api_key = os.getenv("WEBFLOW_API_KEY")
+        cities_collection_id = os.getenv(CITY_COLLECTION_ENV)
+        listings_collection_id = os.getenv(LISTINGS_COLLECTION_ENV)
+        if not api_key or not cities_collection_id or not listings_collection_id:
+            raise SystemExit(
+                "WEBFLOW_API_KEY, WEBFLOW_CITIES_COLLECTION_ID, and "
+                "WEBFLOW_PROPERTY_LISTINGS_COLLECTION_ID are required"
+            )
 
-    requested = {str(value).strip().casefold() for value in args.city or [] if str(value).strip()}
-    if requested:
-        selected = [
-            row
-            for row in city_rows
-            if str(row["name"]).casefold() in requested or str(row["slug"]).casefold() in requested
-        ]
-        missing = sorted(requested - {str(row["name"]).casefold() for row in selected} - {str(row["slug"]).casefold() for row in selected})
-        if missing:
-            raise SystemExit(f"defined Webflow cities not found: {', '.join(missing)}")
-    else:
-        selected = city_rows
+        run_stage = "webflow_preflight"
+        source = WebflowCmsSource(requests.Session(), api_key)
+        site_data = source.get_site(SITE_ID)
+        locales = site_data.get("locales") if isinstance(site_data.get("locales"), Mapping) else {}
+        primary = locales.get("primary") if isinstance(locales, Mapping) else {}
+        primary_cms_locale_id = str((primary or {}).get("cmsLocaleId") or "").strip()
+        spanish_cms_locale_id = next(
+            (
+                str(locale.get("cmsLocaleId") or "").strip()
+                for locale in (locales.get("secondary") or [])
+                if isinstance(locale, Mapping)
+                and str(locale.get("tag") or "").lower().startswith("es")
+                and locale.get("cmsLocaleId")
+            ),
+            None,
+        )
+        if args.stage_locales and (not primary_cms_locale_id or not spanish_cms_locale_id):
+            raise SystemExit("--stage-locales requires both primary and Spanish CMS locale IDs")
+        city_collection = source.get_collection(cities_collection_id)
+        schema_path = args.data_dir / "cities_schema_mcp.json"
+        _write_json(schema_path, city_collection)
+        city_items = source.list_items(cities_collection_id)
+        archived_city_count = sum(1 for item in city_items if item.get("isArchived") is True)
+        city_rows = _city_rows(city_items)
+        if not city_rows:
+            raise RuntimeError("Cities CMS collection returned no active city items")
 
-    results: list[dict[str, Any]] = []
-    for city in selected:
-        try:
-            results.append(_refresh_city(
-                source,
-                city,
-                listing_items,
-                schema_path,
-                args,
-                run_now,
-                cities_collection_id=cities_collection_id,
-                collections_items=collections_items,
-                primary_cms_locale_id=primary_cms_locale_id,
-                spanish_cms_locale_id=spanish_cms_locale_id,
-                staging_session=source.session,
-                api_key=api_key,
-            ))
-        except Exception as exc:  # keep all-city runs auditable and continue to the next city
-            result = {
-                "city": city["name"],
-                "slug": city["slug"],
-                "city_item_id": city["id"],
-                "status": "failed",
-                "error": str(exc),
+        requested = {value.casefold() for value in requested_names}
+        if requested:
+            selected = [
+                row
+                for row in city_rows
+                if str(row["name"]).casefold() in requested or str(row["slug"]).casefold() in requested
+            ]
+            missing = sorted(
+                requested
+                - {str(row["name"]).casefold() for row in selected}
+                - {str(row["slug"]).casefold() for row in selected}
+            )
+            if missing:
+                raise SystemExit(f"defined Webflow cities not found: {', '.join(missing)}")
+        else:
+            selected = city_rows
+        if not selected:
+            raise RuntimeError("weekly city selection is empty; refusing a false-success run")
+
+        summary["cities_requested"] = [row["name"] for row in selected]
+        summary["archived_cities_skipped"] = archived_city_count
+        summary["results"] = [
+            {
+                "city": row["name"],
+                "slug": row["slug"],
+                "city_item_id": row["id"],
+                "status": "not_started",
+                "started_at": None,
+                "completed_at": None,
+                "publication_ready": False,
+                "freshness": {"listing_guard_days": args.max_age_days, "listing_gate_passed": None},
             }
-            results.append(result)
-            if args.fail_fast:
+            for row in selected
+        ]
+        _write_json(summary_path, summary)
+
+        run_stage = "listing_fetch"
+        listing_items = source.list_items(listings_collection_id)
+        collections_items = (
+            source.list_items(COLLECTIONS_COLLECTION_ID, [primary_cms_locale_id, spanish_cms_locale_id])
+            if primary_cms_locale_id and spanish_cms_locale_id
+            else []
+        )
+
+        run_stage = "city_processing"
+        for index, city in enumerate(selected):
+            city_result = summary["results"][index]
+            city_result["started_at"] = _utc_timestamp()
+            city_result["status"] = "running"
+            emit_city_event(city_result)
+            try:
+                refreshed = _refresh_city(
+                    source,
+                    city,
+                    listing_items,
+                    schema_path,
+                    args,
+                    run_now,
+                    cities_collection_id=cities_collection_id,
+                    collections_items=collections_items,
+                    primary_cms_locale_id=primary_cms_locale_id,
+                    spanish_cms_locale_id=spanish_cms_locale_id,
+                    staging_session=source.session,
+                    api_key=api_key,
+                )
+            except (Exception, SystemExit) as exc:
+                city_result.update(getattr(exc, "city_observability", {}) or {})
+                city_result.update(
+                    {
+                        "status": "blocked" if isinstance(exc, (SystemExit, CityRefreshBlocked)) else "failed",
+                        "error": str(exc),
+                        "exception": _exception_details(exc),
+                        "publication_ready": bool(city_result.get("publication_ready", False)),
+                        "city_page_staging": city_result.get("city_page_staging") or {"state": "blocked", "published": False},
+                    }
+                )
+            else:
+                city_result.update(refreshed)
+                if city_result.get("status") in (None, "running"):
+                    if city_result.get("city_page_staging", {}).get("published_item"):
+                        city_result["status"] = "published"
+                    elif city_result.get("publication_ready"):
+                        city_result["status"] = "succeeded"
+                    else:
+                        city_result["status"] = "blocked"
+            city_result["completed_at"] = _utc_timestamp()
+            emit_city_event(city_result)
+            _write_json(summary_path, summary)
+            if args.fail_fast and city_result["status"] in {"blocked", "failed"}:
                 break
 
-    summary_path = args.run_summary_output or args.data_dir / "city_brochure_weekly_run.json"
-    summary = {
-        "generated_at": run_now,
-        "mode": "fresh_grounded_weekly_research",
-        "cities_requested": [row["name"] for row in selected],
-        "cities_processed": len(results),
-        "archived_cities_skipped": archived_city_count,
-        "results": results,
-        "failed": [row for row in results if row.get("status") == "failed"],
-        "blocked": [
-            row for row in results
-            if row.get("status") != "failed" and not row.get("publication_ready")
-        ],
-    }
-    _write_json(summary_path, summary)
-    print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
-    return 2 if summary["failed"] or summary["blocked"] else 0
+        return finish()
+    except BaseException as exc:
+        summary["run_error"] = {**_exception_details(exc), "stage": run_stage}
+        summary["error"] = str(exc)
+        for result in summary.get("results") or []:
+            if result.get("status") == "running":
+                result.update(
+                    {
+                        "status": "failed",
+                        "error": str(exc),
+                        "exception": _exception_details(exc),
+                        "completed_at": _utc_timestamp(),
+                    }
+                )
+        result_code = finish()
+        if isinstance(exc, GeneratorExit):
+            raise
+        return result_code
 
 
 if __name__ == "__main__":

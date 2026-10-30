@@ -10,9 +10,6 @@ from typing import Dict, List, Any, Optional
 from urllib.parse import quote 
 
 from dotenv import load_dotenv
-from qdrant_client import QdrantClient
-from qdrant_client.http import models
-import google.generativeai as genai
 
 # Load environment variables
 load_dotenv()
@@ -77,16 +74,31 @@ FIELD_MAPPING = {
 # CLASS: GEMINI REWRITER
 # ==========================================
 class GeminiRewriter:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, model_name: str | None = None,
+                 base_url: str = "https://openrouter.ai/api/v1",
+                 extra_body: Dict | None = None):
         from openai import OpenAI
-        self.client = OpenAI(api_key=api_key, base_url="https://openrouter.ai/api/v1")
-        self.model_name = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.model_name = model_name or os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+        self.extra_body = extra_body
         
         self.style_guide = """
         ROLE: Senior Real Estate Investment Analyst & Luxury Lifestyle Editor.
         TONE: Professional, authoritative, insightful, and inviting.
         AVOID: "Steinbeck" poetry, flowery adjectives ("tapestry", "nestled"), and AI fluff.
         FOCUS: Actionable insights, specific architectural details, and accurate data.
+        FACTUALITY: Treat the supplied source as the complete evidence. Do not add
+        facilities, market comparisons, rental demand, appreciation, yield, risk,
+        or construction details unless explicitly supported by the source. Never
+        embellish a category ("pool" must not become "rooftop infinity pool").
+        Do not imply a renovation or conversion is approved or straightforward.
+        Do not upgrade "controlled access" to "gated community", "security" to
+        "surveillance/security personnel", or maintenance to a guaranteed outcome.
+        Do not add qualifiers such as efficient, premium, spacious, or high-demand
+        unless those exact claims appear in the source.
+        When MCP provides a section explicitly labelled "Owner-provided reference
+        (highest-priority reviewed source)", use those corrected facts over conflicting
+        measurements in older brochure text; never repeat both values as if consistent.
         
         CRITICAL FORMATTING RULES:
         1. **OUTPUT HTML TAGS ONLY**: Use <p>, <ul>, <li>, <h2>, <strong>.
@@ -100,6 +112,7 @@ class GeminiRewriter:
                 model=self.model_name,
                 messages=[{"role": "user", "content": prompt}],
                 timeout=120,
+                **({"extra_body": self.extra_body} if self.extra_body else {}),
             )
             clean_text = (completion.choices[0].message.content or "").strip()
             
@@ -144,9 +157,13 @@ class GeminiRewriter:
         TASK: Write a concise introduction (Maximum 80 words) for "{dev_name}" in {city}.
         REQUIREMENTS:
         - **CENTER ALIGNMENT**: Wrap output in <div style="text-align: center;">.
-        - **H2 HEADER**: Create a catchy phrase.
+        - **H2 HEADER**: Use a specific, factual heading; avoid generic lifestyle claims.
         - Body: Use <p> tags. 
         - **CONSTRAINT**: Maximum 3 sentences. Keep it punchy.
+        - Use only claims stated in SOURCE DATA. Do not embellish amenities or imply
+          rental returns, neighborhood demand, appreciation, or renovation approval.
+        - Do not turn "controlled access" into "gated" or "security" into
+          "surveillance". Do not add unsupported adjectives or facility details.
         SOURCE DATA: {summary}
         """
         result = self._generate(prompt)
@@ -158,6 +175,19 @@ class GeminiRewriter:
         prompt = f"""
         TASK: Write a professional SEO Meta Description for "{dev_name}" in {city}.
         REQUIREMENTS: Plain text, max 155 chars, professional tone.
+        SOURCE DATA: {summary}
+        """
+        return self._generate(prompt)
+
+    def generate_seo_title(self, dev_name: str, city: str, summary: str,
+                           property_type: str = "") -> str:
+        prompt = f"""
+        TASK: Write a search-optimized page title for "{dev_name}" in {city}.
+        REQUIREMENTS: Plain text, maximum 60 characters. Include the place and
+        property type or a distinctive verified attribute when it fits. Avoid
+        generic luxury claims and do not invent facts.
+        PROPERTY TYPE: {property_type or "not stated"}
+        SOURCE DATA: {summary}
         """
         return self._generate(prompt)
 
@@ -167,18 +197,22 @@ class GeminiRewriter:
         {self.style_guide}
         {context}
         
-        TASK: Write a detailed market and property analysis (Maximum 180 words) for "{dev_name}" in {city}.
+        TASK: Write a detailed property description (Maximum 180 words) for "{dev_name}" in {city}.
         REQUIREMENTS:
         - Header: Include a DESCRIPTIVE HTML <h2> heading.
         - Body: Use <p> tags.
-        - Content: Provide specific insights on location, design, and infrastructure.
+        - Content: Include only specific facts stated in SOURCE DATA. Use detailed unit,
+          area, layout, parking, storage, balcony, amenities and location facts when present.
+        - Do not calculate price per square meter, compare against other inventory, or
+          describe a neighborhood as high-demand/high-growth unless exact source evidence
+          supports that claim. No invented design, infrastructure, or renovation details.
         - **CONSTRAINT**: Focus on architecture and location. Do NOT list amenities here.
         - START DIRECTLY WITH HTML.
         SOURCE DATA: {details}
         """
         return self._generate(prompt)
 
-    def generate_specs_and_roi(self, dev_name: str, amenities: List[str], specs_summary: str, size_range: str, roi_info: str, listing_type: str) -> str:
+    def generate_specs_and_roi(self, dev_name: str, amenities: List[str], specs_summary: str, size_range: str, roi_info: str, listing_type: str, source_facts: str = "", lot_area_range: str = "") -> str:
         context = self._get_type_context(listing_type)
         
         prompt = f"""
@@ -198,24 +232,33 @@ class GeminiRewriter:
           3. **Use HTML Tags**: Do NOT use asterisks (**). Use <strong> for bolding.
           4. **EMOJI RULE**: Use standard, relevant emojis for categories (e.g., 🏊 for Wellness, 👮 for Security).
           
-          **REQUIRED FORMAT EXAMPLE:**
-          <li>🏊 <strong>Wellness:</strong> Infinity pool, spa, and yoga deck.</li>
-          <li>👮 <strong>Security:</strong> 24/7 guard and gated access.</li>
+           **REQUIRED FORMAT EXAMPLE:**
+           <li>🏊 <strong>Wellness:</strong> Pool (use only source-supported detail).</li>
+           <li>👮 <strong>Security:</strong> Security (include hours/access only if sourced).</li>
         
         - Source: {', '.join(amenities)}
+        - Exact source evidence: {source_facts}
+        - Do not expand a generic amenity into a more specific facility. Omit amenities
+          whose details are not present in the source text.
         
         SECTION 2: Asset Specifications
         - H2 Title: "Asset Specifications: {listing_type} in {dev_name}"
         - Format: HTML <ul> list with <li> items.
         - Bullet 1: Surface Area: "{size_range}". (Condition: If this value is empty, do NOT create this bullet point).
+        - Lot Area: "{lot_area_range}". Include as a separate bullet only when explicitly supplied; never merge it with built surface.
         - Bullet 2: Typologies & Pricing: {specs_summary}
         - Bullet 3: Call to Action: "Contact us for detailed inventory and pricing lists."
         
         SECTION 3: Investment Analysis & Market Potential
         - H2 Title: "Investment Analysis & Market Potential"
         - Format: Use exactly two separate <p> paragraphs.
+        - Do not print "SECTION 1", "SECTION 2", or "SECTION 3" as visible labels;
+          use the requested section headings only.
         - Source Data: "{roi_info}"
-        - Instruction: Synthesize the source data. IF RESALE: Focus on rental potential. IF PRESALE: Focus on capital appreciation.
+        - Instruction: Summarize only documented investment-relevant facts. For resale,
+          mention ready-to-use/rental use only if the source explicitly says so. For presale,
+          do not predict appreciation. If no market, rental, yield, or ROI facts are given,
+          state that the source does not provide quantified return or demand data. Do not infer.
         """
         return self._generate(prompt)
 
@@ -356,6 +399,11 @@ def format_specs_for_prompt(unit_prices: List[Dict], price_string: str) -> str:
 # MAIN
 # ==========================================
 def main():
+    # Keep source-specific dependencies in the Qdrant CLI path. MCP imports the
+    # writer to reuse its content generation with a different source adapter.
+    from qdrant_client import QdrantClient
+    from qdrant_client.http import models
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--development", required=True)
     args = parser.parse_args()

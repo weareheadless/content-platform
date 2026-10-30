@@ -31,10 +31,10 @@
 10. [Files to Create / Modify](#10-files-to-create--modify)
 
 **Appendices:**
-- [A: Task Queue vs Audit Log](#appendix-a-task-[REDACTED])
+- [A: Task Queue vs Audit Log](#appendix-a-task-queue-vs-audit-log--separation-of-concerns)
 - [B: Cron Scheduling](#appendix-b-cron-scheduling)
 - [C: Glossary](#appendix-c-glossary)
-- [D: Task Retention & Cleanup](#appendix-d-task-[REDACTED])
+- [D: Task Retention & Cleanup](#appendix-d-task-retention--cleanup-policy)
 - [E: news_alerts.jsonl Migration](#appendix-e-news_alertsjsonl--task-queue-migration)
 - [F: basetotal Snapshot Format](#appendix-f-basetotal-snapshot-format)
 - [G: UI Polling Strategy](#appendix-g-ui-polling-strategy)

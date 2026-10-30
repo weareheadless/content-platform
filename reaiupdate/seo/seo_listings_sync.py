@@ -35,7 +35,12 @@ import math
 import urllib.parse
 import random
 
-from qdrant_client import QdrantClient, models
+from typing import Any
+try:
+    from qdrant_client import QdrantClient, models
+except ImportError:  # Source-only MCP listing completion does not query Qdrant.
+    QdrantClient = Any
+    models = None
 from bs4 import BeautifulSoup
 # --- Utility Imports from this project ---
 from lib.llm_utils import get_embedding, call_llm_with_retry
@@ -77,8 +82,8 @@ if not logger.handlers:
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
 # LLM_TEXT_MODEL: primary model; falls back to legacy TOGETHER_LLM_MODEL for backward compat
-LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL") or os.getenv("TOGETHER_LLM_MODEL", "deepseek/deepseek-v4-flash")
-LLM_SECONDARY_MODEL = os.getenv("GEMINI_PRO_MODEL", "deepseek/deepseek-v4-flash")
+LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL") or os.getenv("TOGETHER_LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+LLM_SECONDARY_MODEL = os.getenv("GEMINI_PRO_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 OPENAI_EMBEDDING_MODEL_GUIDE = "text-embedding-ada-002"
 GOOGLE_GEOCODING_API_KEY = os.getenv("GOOGLE_GEOCODING_API_KEY")
 
@@ -3418,4 +3423,3 @@ if __name__ == '__main__':
     parser.add_argument('--development', type=str, default=None, help="Process a single development.")
     parser.add_argument('--limit', type=int, default=None, help="Limit the number of developments.")
     main(parser.parse_args())
-

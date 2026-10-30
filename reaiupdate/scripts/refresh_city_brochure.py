@@ -328,6 +328,44 @@ def _load_previous_shortlist(
     return None, "none"
 
 
+def _plan_freshness(package: Mapping[str, Any]) -> dict[str, Any]:
+    """Expose the listing freshness gate in compact scheduled-run diagnostics."""
+    selection = package.get("selection") if isinstance(package.get("selection"), Mapping) else {}
+    policy = selection.get("policy") if isinstance(selection.get("policy"), Mapping) else {}
+    rejected_reasons: dict[str, int] = {}
+    for rejected in selection.get("rejected") or []:
+        if not isinstance(rejected, Mapping):
+            continue
+        for reason in rejected.get("reasons") or []:
+            if isinstance(reason, Mapping) and reason.get("code"):
+                code = str(reason["code"])
+                rejected_reasons[code] = rejected_reasons.get(code, 0) + 1
+    selected_timestamps = [
+        str(item.get("last_updated"))
+        for item in package.get("shortlist") or []
+        if isinstance(item, Mapping) and item.get("last_updated")
+    ]
+    return {
+        "city_snapshot_state": (package.get("freshness") or {}).get("state")
+        if isinstance(package.get("freshness"), Mapping)
+        else None,
+        "listing_guard_days": policy.get("max_age_days"),
+        "listing_input_count": int(selection.get("eligible_count") or 0)
+        + int(selection.get("rejected_count") or 0),
+        "listing_eligible_count": selection.get("eligible_count"),
+        "listing_rejected_count": selection.get("rejected_count"),
+        "listing_rejected_freshness_expired": rejected_reasons.get("freshness_expired", 0),
+        "listing_rejected_freshness_missing": rejected_reasons.get("freshness_missing", 0),
+        "listing_rejected_freshness_future": rejected_reasons.get("freshness_future", 0),
+        "selected_count": len(package.get("shortlist") or []),
+        "oldest_selected_updated_at": min(selected_timestamps, default=None),
+        "listing_gate_passed": bool(package.get("shortlist")) and not any(
+            not isinstance(item, Mapping) or not item.get("last_updated")
+            for item in package.get("shortlist") or []
+        ),
+    }
+
+
 def _plan(
     package: dict[str, Any],
     *,
@@ -361,6 +399,7 @@ def _plan(
         },
         "shortlist_state": package.get("shortlist_state"),
         "eligible_count": (package.get("selection") or {}).get("eligible_count"),
+        "freshness": _plan_freshness(package),
         "validation": validation,
         "schema_resolution": {
             "provided": bool(args.schema),
@@ -435,7 +474,30 @@ def _run(args: argparse.Namespace, payload: dict[str, Any], city: str) -> int:
         news_days=args.news_days,
         related_collections=related_collections,
     )
-    _fail_closed_on_empty_shortlist(listings, package, city=city)
+    try:
+        _fail_closed_on_empty_shortlist(listings, package, city=city)
+    except SystemExit as exc:
+        # Preserve the release-gate diagnosis for the weekly monitor without
+        # writing the candidate package over the last successful one.
+        if args.plan_output:
+            _write_json(
+                args.plan_output,
+                {
+                    "mode": "blocked",
+                    "city": city,
+                    "city_item_id": city_item_id,
+                    "weekly_status": "blocked",
+                    "error": str(exc),
+                    "validation": package.get("validation") or {},
+                    "publication_ready": False,
+                    "shortlist": {"count": len(package.get("shortlist") or [])},
+                    "shortlist_state": package.get("shortlist_state"),
+                    "eligible_count": (package.get("selection") or {}).get("eligible_count"),
+                    "freshness": _plan_freshness(package),
+                    "page_generation": {"state": "blocked", "reason": str(exc)},
+                },
+            )
+        raise
 
     field_payload: dict[str, Any] | None = None
     schema_error: str | None = None

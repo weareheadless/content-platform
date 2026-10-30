@@ -252,7 +252,7 @@ def process_development_data(args):
         sys.exit(1)
 
     # LLM calls now route through OpenRouter via core/services.call_llm_with_retry
-    logging.info("Using OpenRouter for all LLM calls (model=%s).", os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash"))
+    logging.info("Using OpenRouter for all LLM calls (model=%s).", os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017"))
 
     # --- Qdrant Connection ---
     try:

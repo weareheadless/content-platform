@@ -186,6 +186,52 @@ class BrochureReadingTest(unittest.TestCase):
                              cms.locator(selector).first.evaluate(read_style, properties), selector)
         cms.close()
 
+    def test_decision_read_spans_full_width_above_side_by_side_bull_bear_cases(self):
+        layout = self.browser.new_page(viewport={"width": 1440, "height": 900})
+        layout.set_content(
+            f"<style>{CSS.read_text()}</style>"
+            '<main class="ci-generated-city-html"><section class="ci-brief-grid">'
+            '<article class="ci-thesis-card" id="decision"><div class="ci-thesis-copy" id="market-thesis">'
+            '<div class="ci-prose"><p id="decision-copy">Decision text should use the full black card width.</p>'
+            '</div></div></article>'
+            '<div class="ci-brief-points"><article class="ci-brief-point" id="bull">Bull case</article>'
+            '<article class="ci-brief-point" id="bear">Bear case</article></div>'
+            '</section></main>'
+        )
+        decision = layout.locator("#decision").bounding_box()
+        prose = layout.locator("#market-thesis .ci-prose").bounding_box()
+        decision_copy = layout.locator("#decision-copy").bounding_box()
+        bull = layout.locator("#bull").bounding_box()
+        bear = layout.locator("#bear").bounding_box()
+        self.assertAlmostEqual(decision["x"], bull["x"], delta=1)
+        self.assertAlmostEqual(decision["width"], layout.locator(".ci-brief-grid").bounding_box()["width"], delta=1)
+        content_width = layout.locator("#decision").evaluate(
+            "el => el.clientWidth - parseFloat(getComputedStyle(el).paddingLeft) - "
+            "parseFloat(getComputedStyle(el).paddingRight)"
+        )
+        self.assertAlmostEqual(prose["width"], content_width, delta=1)
+        self.assertEqual(layout.locator("#decision-copy").evaluate("el => getComputedStyle(el).maxWidth"), "none")
+        self.assertAlmostEqual(decision_copy["width"], content_width, delta=1)
+        self.assertAlmostEqual(bull["y"], bear["y"], delta=1)
+        self.assertGreater(bear["x"], bull["x"])
+
+        layout.set_viewport_size({"width": 390, "height": 844})
+        bull_mobile = layout.locator("#bull").bounding_box()
+        bear_mobile = layout.locator("#bear").bounding_box()
+        decision_mobile = layout.locator("#decision").bounding_box()
+        prose_mobile = layout.locator("#market-thesis .ci-prose").bounding_box()
+        copy_mobile = layout.locator("#decision-copy").bounding_box()
+        content_mobile = layout.locator("#decision").evaluate(
+            "el => el.clientWidth - parseFloat(getComputedStyle(el).paddingLeft) - "
+            "parseFloat(getComputedStyle(el).paddingRight)"
+        )
+        self.assertAlmostEqual(prose_mobile["width"], content_mobile, delta=1)
+        self.assertAlmostEqual(copy_mobile["width"], content_mobile, delta=1)
+        self.assertAlmostEqual(decision_mobile["width"], layout.locator(".ci-brief-grid").bounding_box()["width"], delta=1)
+        self.assertAlmostEqual(bull_mobile["x"], bear_mobile["x"], delta=1)
+        self.assertGreater(bear_mobile["y"], bull_mobile["y"])
+        layout.close()
+
     def test_reading_styles_match_and_mobile_does_not_clip(self):
         pattern = r"/\* BEGIN CITY READING LAYER.*?/\* END CITY READING LAYER \*/"
         self.assertEqual(re.search(pattern, TEMPLATE.read_text(), re.S).group(),

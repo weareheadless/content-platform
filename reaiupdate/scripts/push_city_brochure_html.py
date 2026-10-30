@@ -5,7 +5,8 @@ The Cities template owns the navbar and footer. This integration extracts the
 hydrated middle ``<main>`` from the reviewed local page, stages it into the
 matching English and Spanish Cities CMS variants, and verifies both staged
 values. Staging is the default; an explicit ``--publish-item`` publishes only
-those CMS variants and never publishes the whole Webflow site.
+those CMS variants, verifies both live values, and never publishes the whole
+Webflow site.
 """
 from __future__ import annotations
 
@@ -245,12 +246,14 @@ def stage_city_html_locales(
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     translator=translate_text_batch_to_spanish,
     include_archived: bool = False,
+    publish: bool = False,
 ) -> dict[str, Any]:
     """Render and stage the generated City page into the existing EN/ES CMS variants.
 
     The English page shell is rendered once, translated for Spanish while
     preserving its markup and link destinations, then read back from both CMS
-    locale variants. This function never publishes an item or the site.
+    locale variants. When ``publish`` is true, only this City item's existing
+    English and Spanish locale variants are published and verified live.
     """
     resolved_api_key = api_key or os.getenv("WEBFLOW_API_KEY")
     if not resolved_api_key:
@@ -277,8 +280,10 @@ def stage_city_html_locales(
 
     client = session or requests.Session()
     item_path = f"/collections/{collection_id}/items/{quote(city_item_id, safe='')}"
+    item_live_path = item_path + "/live"
     locale_ids = {"en": primary_cms_locale_id, "es": spanish_cms_locale_id}
     before: dict[str, dict[str, Any]] = {}
+    before_live: dict[str, dict[str, Any]] = {}
     for locale, locale_id in locale_ids.items():
         item = _request(client, resolved_api_key, "GET", item_path, params={"cmsLocaleId": locale_id})
         fields = item.get("fieldData") if isinstance(item.get("fieldData"), dict) else {}
@@ -288,6 +293,39 @@ def stage_city_html_locales(
         if item.get("isArchived") and not include_archived:
             raise RuntimeError(f"Cities locale item {city_item_id}/{locale} is archived")
         before[locale] = {"item": item, "html": fields.get("html-content")}
+        if publish:
+            live = _request(
+                client, resolved_api_key, "GET", item_live_path,
+                params={"cmsLocaleId": locale_id},
+            )
+            live_fields = live.get("fieldData") if isinstance(live.get("fieldData"), dict) else {}
+            live_name = str(live_fields.get("name") or "").strip()
+            if live_name.casefold() != city.casefold():
+                raise RuntimeError(
+                    f"live Cities locale item {city_item_id}/{locale} is {live_name!r}, not {city!r}"
+                )
+            if live.get("isArchived") and not include_archived:
+                raise RuntimeError(f"live Cities locale item {city_item_id}/{locale} is archived")
+            before_live[locale] = {"item": live, "html": live_fields.get("html-content")}
+
+    if publish:
+        # Webflow publishes a CMS item/locale, not one field. Avoid accidentally
+        # publishing unrelated editor changes that were already staged.
+        other_pending: dict[str, list[str]] = {}
+        for locale in locale_ids:
+            draft_fields = before[locale]["item"].get("fieldData") or {}
+            live_fields = before_live[locale]["item"].get("fieldData") or {}
+            changed = sorted(
+                key for key in set(draft_fields) | set(live_fields)
+                if key != "html-content" and draft_fields.get(key) != live_fields.get(key)
+            )
+            if changed:
+                other_pending[locale] = changed
+        if other_pending:
+            raise RuntimeError(
+                "refusing City publication because unrelated locale fields have "
+                f"unpublished changes: {other_pending}"
+            )
 
     backup_root.mkdir(parents=True, exist_ok=True)
     slug = _slug(city)
@@ -306,6 +344,7 @@ def stage_city_html_locales(
                         "locale": locale,
                         "cms_locale_id": locale_ids[locale],
                         "html_content": before[locale]["html"],
+                        "live_html_content": before_live.get(locale, {}).get("html"),
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -317,6 +356,7 @@ def stage_city_html_locales(
 
     patched: list[str] = []
     staged: dict[str, Any] = {}
+    publish_attempted = False
     try:
         for locale in ("en", "es"):
             locale_id = locale_ids[locale]
@@ -348,30 +388,136 @@ def stage_city_html_locales(
                 "html_sha256": hashlib.sha256(contents[locale].encode("utf-8")).hexdigest(),
                 "last_updated": verification.get("lastUpdated"),
             }
-    except Exception as exc:
-        rollback_errors: list[str] = []
-        for locale in reversed(patched):
-            try:
-                _request(
+
+        if publish:
+            publish_attempted = True
+            _request(
+                client,
+                resolved_api_key,
+                "POST",
+                f"/collections/{collection_id}/items/publish",
+                json={"items": [{"id": city_item_id, "cmsLocaleIds": [primary_cms_locale_id, spanish_cms_locale_id]}]},
+            )
+            for locale, locale_id in locale_ids.items():
+                live = _request(
                     client,
                     resolved_api_key,
-                    "PATCH",
-                    item_path,
-                    json={"cmsLocaleId": locale_ids[locale], "fieldData": {"html-content": before[locale]["html"]}},
+                    "GET",
+                    item_live_path,
+                    params={"cmsLocaleId": locale_id},
                 )
-            except Exception as rollback_exc:
-                rollback_errors.append(f"{locale}: {rollback_exc}")
+                live_html = (live.get("fieldData") or {}).get("html-content")
+                live_hash = hashlib.sha256(str(live_html or "").encode("utf-8")).hexdigest()
+                if live_hash != staged[locale]["html_sha256"]:
+                    raise RuntimeError(f"published {locale} City html-content did not match the staged version")
+                staged[locale]["live_verified"] = True
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        if publish_attempted:
+            live_restore_staged = True
+            # Restore the previously live HTML first, publish that known
+            # state, then restore any pre-existing draft-only HTML edits.
+            for locale in reversed(patched):
+                try:
+                    old_live_html = before_live[locale]["html"]
+                    _request(
+                        client,
+                        resolved_api_key,
+                        "PATCH",
+                        item_path,
+                        json={"cmsLocaleId": locale_ids[locale],
+                              "fieldData": {"html-content": old_live_html}},
+                    )
+                    restored = _request(
+                        client,
+                        resolved_api_key,
+                        "GET",
+                        item_path,
+                        params={"cmsLocaleId": locale_ids[locale]},
+                    )
+                    if (restored.get("fieldData") or {}).get("html-content") != old_live_html:
+                        raise RuntimeError(f"{locale} live HTML rollback staging did not verify")
+                except Exception as rollback_exc:
+                    live_restore_staged = False
+                    rollback_errors.append(f"{locale} live rollback staging: {rollback_exc}")
+            if live_restore_staged:
+                try:
+                    _request(
+                        client,
+                        resolved_api_key,
+                        "POST",
+                        f"/collections/{collection_id}/items/publish",
+                        json={"items": [{"id": city_item_id, "cmsLocaleIds": [primary_cms_locale_id, spanish_cms_locale_id]}]},
+                    )
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"live publication rollback: {rollback_exc}")
+                else:
+                    for locale, locale_id in locale_ids.items():
+                        try:
+                            live = _request(
+                                client,
+                                resolved_api_key,
+                                "GET",
+                                item_live_path,
+                                params={"cmsLocaleId": locale_id},
+                            )
+                            live_html = (live.get("fieldData") or {}).get("html-content")
+                            if live_html != before_live[locale]["html"]:
+                                raise RuntimeError(f"{locale} live html-content rollback did not verify")
+                        except Exception as rollback_exc:
+                            rollback_errors.append(f"{locale} live verification rollback: {rollback_exc}")
+            # If the old draft contained intentional HTML edits not yet live,
+            # put those draft values back after the old live version is restored.
+            for locale in reversed(patched):
+                if before[locale]["html"] == before_live[locale]["html"]:
+                    continue
+                try:
+                    _request(
+                        client, resolved_api_key, "PATCH", item_path,
+                        json={"cmsLocaleId": locale_ids[locale],
+                              "fieldData": {"html-content": before[locale]["html"]}},
+                    )
+                    restored = _request(
+                        client, resolved_api_key, "GET", item_path,
+                        params={"cmsLocaleId": locale_ids[locale]},
+                    )
+                    if (restored.get("fieldData") or {}).get("html-content") != before[locale]["html"]:
+                        raise RuntimeError(f"{locale} previous draft HTML did not verify")
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"{locale} previous draft: {rollback_exc}")
+        else:
+            for locale in reversed(patched):
+                try:
+                    _request(
+                        client,
+                        resolved_api_key,
+                        "PATCH",
+                        item_path,
+                        json={"cmsLocaleId": locale_ids[locale], "fieldData": {"html-content": before[locale]["html"]}},
+                    )
+                    restored = _request(
+                        client,
+                        resolved_api_key,
+                        "GET",
+                        item_path,
+                        params={"cmsLocaleId": locale_ids[locale]},
+                    )
+                    if (restored.get("fieldData") or {}).get("html-content") != before[locale]["html"]:
+                        raise RuntimeError(f"{locale} staged html-content rollback did not verify")
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"{locale}: {rollback_exc}")
         suffix = f"; rollback errors: {rollback_errors}" if rollback_errors else "; staged variants were restored"
         raise RuntimeError(f"City page locale staging failed: {exc}{suffix}") from exc
 
     return {
         "city": rendered_city,
         "city_item_id": city_item_id,
-        "status": "staged",
+        "status": "published" if publish else "staged",
         "locales": staged,
         "backup_paths": backup_paths,
-        "published_item": False,
+        "published_item": publish,
         "site_published": False,
+        "published_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z") if publish else None,
     }
 
 
@@ -385,7 +531,7 @@ def _parse_args() -> argparse.Namespace:
         help="Generated local city page; defaults to /CASAMIGO/personal/<slug>.html",
     )
     parser.add_argument("--backup-dir", type=Path, default=DEFAULT_BACKUP_ROOT)
-    parser.add_argument("--publish-item", action="store_true", help="Publish the two staged City CMS locale variants (never publishes the site)")
+    parser.add_argument("--publish-item", action="store_true", help="Publish and verify the two staged City CMS locale variants (never publishes the site)")
     parser.add_argument("--no-publish", action="store_true", help="Compatibility flag; staging is now the default")
     parser.add_argument(
         "--include-archived",
@@ -432,29 +578,8 @@ def main() -> int:
         session=session,
         backup_root=args.backup_dir,
         include_archived=args.include_archived,
+        publish=args.publish_item and not args.no_publish,
     )
-
-    published = False
-    if args.publish_item and not args.no_publish:
-        item_path = f"/collections/{CITIES_COLLECTION_ID}/items/publish"
-        _request(
-            session,
-            api_key,
-            "POST",
-            item_path,
-            json={"items": [{"id": args.city_item_id, "cmsLocaleIds": [primary_id, spanish_id]}]},
-        )
-        item_base = f"/collections/{CITIES_COLLECTION_ID}/items/{quote(args.city_item_id, safe='')}/live"
-        for locale_id, language in ((primary_id, "en"), (spanish_id, "es")):
-            live = _request(session, api_key, "GET", item_base, params={"cmsLocaleId": locale_id})
-            live_html = (live.get("fieldData") or {}).get("html-content")
-            live_hash = hashlib.sha256(str(live_html or "").encode("utf-8")).hexdigest()
-            expected_hash = staged["locales"][language]["html_sha256"]
-            if live_hash != expected_hash:
-                raise RuntimeError(f"published {language} City html-content did not match the staged version")
-        published = True
-    staged["published_item"] = published
-    staged["site_published"] = False
     print(json.dumps(staged, ensure_ascii=False, indent=2))
     return 0
 

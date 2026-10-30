@@ -55,6 +55,29 @@ class CityBrochureHtmlMigrationTest(unittest.TestCase):
         self.assertIn(f'href="{source_url}"', output)
         self.assertNotIn("<dialog", output)
 
+    def test_translation_retries_omitted_gemini_keys_with_smaller_batches(self):
+        calls = []
+
+        class GeminiResearchError(RuntimeError):
+            pass
+
+        def translator(values):
+            calls.append(list(values))
+            if len(values) > 1:
+                raise GeminiResearchError("Spanish City Brief translation omitted text key 1")
+            return [f"ES {values[0]}"]
+
+        translated = migration.translate_html_fields(
+            {"html-content": "<p>Alpha</p><p>Bravo</p><p>Charlie</p>"},
+            translator,
+        )
+
+        self.assertIn("ES Alpha", translated["html-content"])
+        self.assertIn("ES Bravo", translated["html-content"])
+        self.assertIn("ES Charlie", translated["html-content"])
+        self.assertGreater(len(calls), 1)
+        self.assertTrue(all(len(batch) == 1 for batch in calls[-2:]))
+
     def test_stage_preflights_and_verifies_both_locale_variants_without_publishing(self):
         state = {"en-cms": "old English", "es-cms": "Español anterior"}
         calls: list[tuple[str, str, str | None]] = []
@@ -113,6 +136,159 @@ class CityBrochureHtmlMigrationTest(unittest.TestCase):
         self.assertEqual([method for method, _, _ in calls].count("PATCH"), 2)
         self.assertFalse(any(method == "POST" for method, _, _ in calls))
         self.assertTrue(all("cities-collection" in path for _, path, _ in calls))
+
+    def test_publish_stages_and_verifies_only_the_existing_city_locale_variants(self):
+        draft = {"en-cms": "old English", "es-cms": "Español anterior"}
+        live = dict(draft)
+        calls: list[tuple[str, str, dict]] = []
+
+        def fake_request(_session, _api_key, method, path, **kwargs):
+            calls.append((method, path, kwargs))
+            locale = (kwargs.get("params") or {}).get("cmsLocaleId")
+            if method == "GET":
+                source = live if path.endswith("/live") else draft
+                return {
+                    "id": "city-1",
+                    "isArchived": False,
+                    "lastUpdated": f"{locale}-updated",
+                    "fieldData": {"name": "Cancún", "html-content": source[locale]},
+                }
+            if method == "PATCH":
+                body = kwargs["json"]
+                draft[body["cmsLocaleId"]] = body["fieldData"]["html-content"]
+                return {"id": "city-1"}
+            if method == "POST":
+                for locale_id in kwargs["json"]["items"][0]["cmsLocaleIds"]:
+                    live[locale_id] = draft[locale_id]
+                return {"publishedItemIds": ["city-1"]}
+            raise AssertionError(f"unexpected Webflow method {method}")
+
+        rendered = (
+            "Cancún",
+            "<main><h1>Cancún</h1><p>Current market overview</p></main>",
+            {"shortlist": []},
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            migration, "_render_middle", return_value=rendered
+        ), patch.object(migration, "_request", side_effect=fake_request):
+            result = migration.stage_city_html_locales(
+                city="Cancún",
+                city_item_id="city-1",
+                page_path=Path(directory) / "cancun.html",
+                collection_id="cities-collection",
+                primary_cms_locale_id="en-cms",
+                spanish_cms_locale_id="es-cms",
+                api_key="test-only",
+                session=object(),
+                backup_root=Path(directory) / "backups",
+                translator=lambda values: [f"ES {value}" for value in values],
+                publish=True,
+            )
+
+        self.assertEqual(result["status"], "published")
+        self.assertTrue(result["published_item"])
+        self.assertFalse(result["site_published"])
+        self.assertTrue(all(result["locales"][locale]["live_verified"] for locale in ("en", "es")))
+        self.assertEqual(live, draft)
+        publish_calls = [call for call in calls if call[0] == "POST"]
+        self.assertEqual(len(publish_calls), 1)
+        self.assertEqual(publish_calls[0][1], "/collections/cities-collection/items/publish")
+        self.assertEqual(
+            publish_calls[0][2]["json"],
+            {"items": [{"id": "city-1", "cmsLocaleIds": ["en-cms", "es-cms"]}]},
+        )
+        self.assertEqual(sum(method == "GET" and path.endswith("/live") for method, path, _ in calls), 4)
+
+    def test_failed_live_readback_restores_staged_and_live_locale_content(self):
+        original = {"en-cms": "old English", "es-cms": "Español anterior"}
+        draft = dict(original)
+        live = dict(original)
+        publish_count = 0
+
+        def fake_request(_session, _api_key, method, path, **kwargs):
+            nonlocal publish_count
+            locale = (kwargs.get("params") or {}).get("cmsLocaleId")
+            if method == "GET":
+                source = live if path.endswith("/live") else draft
+                return {
+                    "id": "city-1",
+                    "isArchived": False,
+                    "fieldData": {"name": "Cancún", "html-content": source[locale]},
+                }
+            if method == "PATCH":
+                body = kwargs["json"]
+                draft[body["cmsLocaleId"]] = body["fieldData"]["html-content"]
+                return {"id": "city-1"}
+            if method == "POST":
+                publish_count += 1
+                locale_ids = kwargs["json"]["items"][0]["cmsLocaleIds"]
+                # Simulate a partial live publish on the first call. The retry
+                # after rollback publishes the restored content for both locales.
+                for locale_id in locale_ids if publish_count > 1 else locale_ids[:1]:
+                    live[locale_id] = draft[locale_id]
+                return {"publishedItemIds": ["city-1"]}
+            raise AssertionError(f"unexpected Webflow method {method}")
+
+        rendered = ("Cancún", "<main><p>New overview</p></main>", {"shortlist": []})
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            migration, "_render_middle", return_value=rendered
+        ), patch.object(migration, "_request", side_effect=fake_request):
+            with self.assertRaisesRegex(RuntimeError, "staged variants were restored"):
+                migration.stage_city_html_locales(
+                    city="Cancún",
+                    city_item_id="city-1",
+                    page_path=Path(directory) / "cancun.html",
+                    primary_cms_locale_id="en-cms",
+                    spanish_cms_locale_id="es-cms",
+                    api_key="test-only",
+                    session=object(),
+                    backup_root=Path(directory) / "backups",
+                    translator=lambda values: [f"ES {value}" for value in values],
+                    publish=True,
+                )
+
+        self.assertEqual(draft, original)
+        self.assertEqual(live, original)
+        self.assertEqual(publish_count, 2)
+
+    def test_publish_refuses_to_publish_unrelated_staged_cms_fields(self):
+        draft = {
+            "en-cms": {"name": "Cancún", "html-content": "old English", "seo-title": "draft title"},
+            "es-cms": {"name": "Cancún", "html-content": "Español anterior", "seo-title": "título borrador"},
+        }
+        live = {
+            "en-cms": {"name": "Cancún", "html-content": "old English", "seo-title": "live title"},
+            "es-cms": {"name": "Cancún", "html-content": "Español anterior", "seo-title": "título live"},
+        }
+        writes = []
+
+        def fake_request(_session, _api_key, method, path, **kwargs):
+            locale = (kwargs.get("params") or {}).get("cmsLocaleId")
+            if method == "GET":
+                source = live if path.endswith("/live") else draft
+                return {"id": "city-1", "isArchived": False, "fieldData": source[locale]}
+            writes.append((method, path, kwargs))
+            raise AssertionError("publication must stop before any write")
+
+        rendered = ("Cancún", "<main><p>Current market overview</p></main>", {"shortlist": []})
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            migration, "_render_middle", return_value=rendered
+        ), patch.object(migration, "_request", side_effect=fake_request):
+            with self.assertRaisesRegex(RuntimeError, "unpublished changes"):
+                migration.stage_city_html_locales(
+                    city="Cancún",
+                    city_item_id="city-1",
+                    page_path=Path(directory) / "cancun.html",
+                    primary_cms_locale_id="en-cms",
+                    spanish_cms_locale_id="es-cms",
+                    api_key="test-only",
+                    session=object(),
+                    backup_root=Path(directory) / "backups",
+                    translator=lambda values: [f"ES {value}" for value in values],
+                    publish=True,
+                )
+
+        self.assertEqual(writes, [])
 
     def test_failed_second_locale_readback_restores_both_prior_values(self):
         original = {"en-cms": "old English", "es-cms": "Español anterior"}
