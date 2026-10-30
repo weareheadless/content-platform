@@ -15,7 +15,9 @@ import json
 import re
 from pathlib import Path
 
-from . import catalog, config, db, extract_info, rental_listing
+from bs4 import BeautifulSoup
+
+from . import catalog, config, currency, db, extract_info, rental_listing
 
 
 class WixContentError(RuntimeError):
@@ -47,6 +49,116 @@ def legacy_field_mapping() -> dict:
     return dict(_legacy_writer_module().FIELD_MAPPING)
 
 
+_MXN_AMOUNT_RE = re.compile(
+    r"(?i)(?:MX\$|\$)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:MXN|pesos?)\b"
+)
+
+
+def _round_usd(value: float) -> int:
+    if value >= 100_000:
+        step = 1_000
+    elif value >= 10_000:
+        step = 100
+    else:
+        step = 10
+    return int(round(value / step) * step)
+
+
+def _price_numbers(value: str) -> list[float]:
+    numbers = []
+    for match in re.finditer(r"\d[\d,]*(?:\.\d+)?", value or ""):
+        try:
+            numbers.append(float(match.group(0).replace(",", "")))
+        except ValueError:
+            continue
+    return numbers
+
+
+def _declared_price_currency(value: str, declared: str | None = None) -> str:
+    text = str(value or "").upper()
+    if "USD" in text or "US$" in text:
+        return "USD"
+    if "MXN" in text or "MX$" in text:
+        return "MXN"
+    code = str(declared or "").upper()
+    return code if code in currency.SUPPORTED else ""
+
+
+def usd_price_display(structured: dict) -> str | None:
+    """Return the listed sale price in USD, converting MXN at the cached rate.
+
+    Source prices are kept in the Wix listing in USD. When the source only has
+    an MXN range, convert with the shared USD-based rate cache and round to a
+    readable increment. Unknown currencies are never guessed.
+    """
+    structured = structured or {}
+    explicit_usd = str(structured.get("price_usd_range_display") or "").strip()
+    if (explicit_usd
+            and _declared_price_currency(explicit_usd, structured.get("currency")) == "USD"):
+        return explicit_usd if "USD" in explicit_usd.upper() else f"{explicit_usd} USD"
+    source = str(structured.get("price_range") or "").strip()
+    if not source:
+        return None
+    code = _declared_price_currency(source, structured.get("currency"))
+    if code == "USD":
+        return source if "USD" in source.upper() else f"{source} USD"
+    if code != "MXN":
+        return source
+    numbers = _price_numbers(source)
+    if not numbers:
+        return source
+    converted = []
+    for number in numbers[:2]:
+        value = currency.convert(number, "MXN", "USD")
+        if value is None:
+            return source
+        converted.append(_round_usd(value))
+    prefix = "From " if re.search(r"(?i)\b(?:from|desde|starting at)\b", source) else ""
+    if len(converted) == 1:
+        body = f"${converted[0]:,}"
+    else:
+        body = f"${converted[0]:,} - ${converted[1]:,}"
+    return f"{prefix}{body} USD"
+
+
+def _convert_mxn_mentions(value: str) -> str:
+    """Convert explicit MXN amounts in source prose so the writer never sees MXN."""
+    def replace(match):
+        try:
+            amount = float(match.group(1).replace(",", ""))
+        except ValueError:
+            return match.group(0)
+        usd = currency.convert(amount, "MXN", "USD")
+        if usd is None:
+            return match.group(0)
+        return f"${_round_usd(usd):,} USD"
+
+    return _MXN_AMOUNT_RE.sub(replace, value or "")
+
+
+def add_paragraph_spacing(value: str) -> str:
+    """Insert a blank paragraph between adjacent content paragraphs.
+
+    Wix strips inline margins from imported rich text, so rely on an explicit
+    spacer paragraph (which Wix preserves) instead of CSS.
+    """
+    if not value:
+        return value
+    soup = BeautifulSoup(value, "html.parser")
+    for paragraph in list(soup.find_all("p")):
+        if not paragraph.get_text(strip=True) and not paragraph.find("img"):
+            continue
+        sibling = paragraph.find_next_sibling()
+        if sibling is None or sibling.name != "p":
+            continue
+        if not sibling.get_text(strip=True) and not sibling.find("img"):
+            continue
+        spacer = soup.new_tag("p")
+        spacer.string = "\u00a0"
+        paragraph.insert_after(spacer)
+    return str(soup)
+
+
 def _source_text(dev: dict, payload: dict) -> str:
     """Build detailed, public-safe prose input from current MCP document rows."""
     pieces = []
@@ -56,7 +168,8 @@ def _source_text(dev: dict, payload: dict) -> str:
     rent_display = rental_listing.format_monthly_rent(structured.get("rental_price")) if rental else None
     price_value = (
         rent_display if rental
-        else structured.get("price_range") or development.get("price_range")
+        else (usd_price_display(structured)
+              or structured.get("price_range") or development.get("price_range"))
     )
     for label, value in (
         ("Catalog description", structured.get("description")),
@@ -137,7 +250,14 @@ def _source_text(dev: dict, payload: dict) -> str:
     # brochures without silently passing tax/private or unrelated records.
     for _modified, name, text in sorted(eligible, reverse=True):
         pieces.append(f"Public source document ({name}):\n{text[:10000]}")
-    return "\n\n".join(pieces)[:24000]
+    text = "\n\n".join(pieces)[:24000]
+    if not rental:
+        original_price = str(structured.get("price_range") or "").strip()
+        usd_price = usd_price_display(structured)
+        if original_price and usd_price and original_price != usd_price:
+            text = text.replace(original_price, usd_price)
+        text = _convert_mxn_mentions(text)
+    return text
 
 
 def legacy_source_payload(dev: dict, payload: dict) -> dict:
@@ -178,7 +298,8 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
     rental_price = structured.get("rental_price") if rental else None
     price_display = (
         rental_listing.format_monthly_rent(rental_price)
-        if rental else structured.get("price_range") or development.get("price_range")
+        if rental else (usd_price_display(structured)
+                        or structured.get("price_range") or development.get("price_range"))
     )
     documents = db.get_documents(dev["slug"])
     display_name = (
@@ -203,11 +324,17 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
             "category": str(doc.get("caption_category") or "photo"),
             "caption": caption,
         })
+    summary = structured.get("description") or development.get("summary") or ""
+    if not rental:
+        original_price = str(structured.get("price_range") or "").strip()
+        if original_price and price_display and original_price != price_display:
+            summary = summary.replace(original_price, price_display)
+        summary = _convert_mxn_mentions(summary)
     return {
         "development_name": display_name,
         "city": dev.get("location") or development.get("location") or "",
         "region": dev.get("zone") or development.get("zone") or structured.get("region") or "",
-        "summary": structured.get("description") or development.get("summary") or "",
+        "summary": summary,
         "details": details,
         "amenities_list": structured.get("amenities") or [],
         "investment_highlights": structured.get("investment_highlights"),
@@ -260,7 +387,7 @@ def _source_hash(dev: dict, payload: dict) -> str:
     details = _source_text(dev, payload)
     rental = is_rental_listing(dev, payload.get("structured") or {})
     material = {
-        "writer_version": "legacy-wix-writer-v38",
+        "writer_version": "legacy-wix-writer-v40",
         "name": dev.get("name"), "location": dev.get("location"),
         "zone": dev.get("zone"), "status": dev.get("status"),
         "property_type": dev.get("property_type"),
@@ -620,11 +747,37 @@ def _new_rental_writer():
             listing_type, source_facts="", lot_area_range="",
         ):
             if str(listing_type or "").strip().casefold() != "rental":
-                return super().generate_specs_and_roi(
-                    dev_name, amenities, specs_summary, size_range, roi_info,
-                    listing_type, source_facts=source_facts,
-                    lot_area_range=lot_area_range,
-                )
+                return self._generate(f"""
+                {self.style_guide}
+                {self._get_type_context(listing_type)}
+
+                TASK: Write a 2-part factual property section for "{dev_name}".
+
+                **CURRENCY RULE:** The pricing provided is ALREADY in USD. Use it exactly as written. Do not convert.
+
+                SECTION 1: Amenities
+                - H2 Title: "Turnkey Amenities for [Creative Title]"
+                - Format: HTML <ul> list with <li> items.
+                - Group related items into categories (Wellness, Social, Services).
+                - Use a MAXIMUM of 6-8 bullet points total.
+                - Do NOT use asterisks (**). Use <strong> for bolding.
+                - Use standard, relevant emojis for categories (e.g., 🏊 for Wellness, 👮 for Security).
+                - Source: {', '.join(amenities)}
+                - Exact source evidence: {source_facts}
+                - Do not expand a generic amenity into a more specific facility. Omit amenities
+                  whose details are not present in the source text.
+
+                SECTION 2: Asset Specifications
+                - H2 Title: "Asset Specifications: {listing_type} in {dev_name}"
+                - Format: HTML <ul> list with <li> items.
+                - Bullet 1: Surface Area: "{size_range}". (Condition: If this value is empty, do NOT create this bullet point).
+                - Lot Area: "{lot_area_range}". Include as a separate bullet only when explicitly supplied; never merge it with built surface.
+                - Bullet 2: Typologies & Pricing: {specs_summary}
+                - Bullet 3: Call to Action: "Contact us for detailed inventory and pricing lists."
+                - Do NOT include an investment analysis, ROI, yield, rental-demand,
+                  appreciation, or market-potential section. That content belongs to a
+                  different site and must not appear in this Wix listing.
+                """)
             return self._generate(f"""
                 {self.style_guide}
                 {self._get_type_context(listing_type)}
@@ -1566,6 +1719,28 @@ def _seo_meta(dev: dict, source: dict) -> str:
     return value[:155].rstrip(" ,;.") + "."
 
 
+def strip_investment_analysis_html(value: str) -> str:
+    """Remove investment/ROI analysis sections from Wix marketing copy.
+
+    The researched investment thesis belongs to CasaMigo (Webflow), not the Wix
+    listing. The legacy writer always emits an "Investment Analysis & Market
+    Potential" block, so strip any such section even if a model still returns it.
+    """
+    if not value:
+        return value
+    pattern = re.compile(
+        r"(?is)<h[1-4]\b[^>]*>\s*(?:"
+        r"investment\s+analysis(?:\s*(?:&(?:amp;)?|and)\s*market\s+potential)?|"
+        r"market\s+potential|"
+        r"rental\s+and\s+roi\s+evidence|"
+        r"source-reported\s+rental\s*/\s*roi\s+metrics|"
+        r"investment\s+highlights|"
+        r"roi(?:\s+evidence)?"
+        r")\s*</h[1-4]>.*?(?=<h[1-4]\b|$)"
+    )
+    return pattern.sub("", value)
+
+
 def generate_legacy_content(dev: dict, payload: dict) -> dict:
     """Run the original writer's methods over MCP-normalized source data."""
     source = legacy_source_payload(dev, payload)
@@ -1576,10 +1751,11 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
         raise WixContentError(
             "No shareable source text is available for detailed Wix copy; refusing to invent listing content"
         )
-    listing_type = str(source.get("listing_type") or "").strip()
+    listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
     if listing_type not in {"Resale", "Presale"}:
         raise WixContentError(
-            "Source-backed Resale/Presale classification is required; refusing to assume Presale"
+            "Only sale listings can be written to Wix; this listing is "
+            f"{listing_type or 'unclassified'}"
         )
     amenities = source["amenities_list"]
     roi = source["investment_highlights"] or (
@@ -1634,9 +1810,15 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
     if not all(str(value or "").strip() for value in (intro, seo_title, meta, long_desc, specs_html)):
         raise WixContentError("Original Wix writer returned empty copy; refusing a shallow replacement")
 
-    intro = _clean_html(intro, centered=True)
-    long_desc = _clean_html(long_desc)
-    specs_html = _clean_html(specs_html)
+    intro = _convert_mxn_mentions(add_paragraph_spacing(
+        strip_investment_analysis_html(_clean_html(intro, centered=True))
+    ))
+    long_desc = _convert_mxn_mentions(add_paragraph_spacing(
+        strip_investment_analysis_html(_clean_html(long_desc))
+    ))
+    specs_html = _convert_mxn_mentions(
+        strip_investment_analysis_html(_clean_html(specs_html))
+    )
     fact_structured = dict(payload.get("structured") or {})
     for key in (
         "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",

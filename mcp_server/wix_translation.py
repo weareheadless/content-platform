@@ -1,0 +1,662 @@
+# -*- coding: utf-8 -*-
+"""Spanish (es) copy for the Wix Listings collection.
+
+Wix Multilingual keeps per-locale copy as *translation content* keyed by
+``(schemaId, entityId, locale)``, where ``entityId`` is the CMS item id. The
+English listing stays the primary locale; this module regenerates the same
+source-grounded copy in Spanish and writes it as ``es`` translation content so
+the bilingual site does not fall back to English on /es pages.
+
+Nothing here invents facts: Spanish copy is generated from the same
+``wix_content.legacy_source_payload`` the English writer consumes, and the
+typed, language-neutral values (area, bedrooms, price) are carried over from the
+English field set instead of being re-derived.
+"""
+from __future__ import annotations
+
+import html
+import logging
+import re
+
+import requests
+
+from . import config, db, extract_info, extractor, rental_listing, wix_content
+
+log = logging.getLogger(__name__)
+
+
+class WixTranslationError(RuntimeError):
+    """A safe, operator-displayable Spanish translation failure."""
+
+
+LOCALE = "es"
+WRITER_VERSION = "wix-es-writer-v1"
+SCHEMA_ENTITY_TYPE = "Recipes"
+
+# Wix shows the primary-locale value for any field we leave untranslated, so only
+# values that actually change language are mapped. Vocabulary follows the copy
+# already published on the site (Preventa / Reventa / Renta, LUJO).
+LISTING_TYPE_LABELS = {
+    "presale": "Preventa", "pre-sale": "Preventa", "pre sale": "Preventa",
+    "preventa": "Preventa",
+    "resale": "Reventa", "re-sale": "Reventa", "re sale": "Reventa",
+    "reventa": "Reventa",
+    "rental": "Renta", "rent": "Renta", "renta": "Renta",
+}
+CATEGORY_LABELS = {"luxury": "LUJO", "lujo": "LUJO"}
+PROPERTY_TYPE_LABELS = {
+    "condo": "Departamento", "apartment": "Departamento",
+    "departamento": "Departamento",
+    "house": "Casa", "casa": "Casa", "villa": "Villa",
+    "townhouse": "Casa adosada", "penthouse": "Penthouse",
+    "studio": "Estudio", "lot": "Terreno", "land": "Terreno",
+}
+
+# Fields whose Spanish value differs from the English item. Everything else
+# (url, image, videoUrl, _id, city/zone names) is left to the primary locale.
+TRANSLATED_FIELDS = (
+    "title", "title1", "title2", "title12",
+    "shortDescription", "shortDescription1", "metaDescription",
+    "introduction2", "introduction22",
+    "type", "bed", "bath", "price", "priceRange",
+    "category", "availability", "priceDetail",
+)
+
+STYLE_GUIDE = """\
+ROL: Analista senior de bienes raíces y editor de estilo de vida de lujo.
+IDIOMA: Español neutro de México. Escribe todo en español. Conserva sin traducir
+nombres propios, nombres de desarrollos, colonias, calles, marcas y amenidades que
+sean nombres registrados.
+TONO: Profesional, directo e informativo. Evita poesía, adjetivos floridos y
+relleno de IA.
+FACTUALIDAD: La fuente entregada es toda la evidencia. No agregues instalaciones,
+comparaciones de mercado, demanda de renta, plusvalía, rendimientos, riesgos ni
+detalles de construcción que no estén explícitos en la fuente. Nunca amplíes una
+categoría ("alberca" no debe convertirse en "alberca infinita en azotea"). No
+conviertas "acceso controlado" en "fraccionamiento cerrado", ni "seguridad" en
+"vigilancia o personal de seguridad". No agregues calificativos como eficiente,
+premium, amplio o muy demandado si no aparecen en la fuente.
+Cuando la fuente incluya una sección marcada como "Owner-provided reference
+(highest-priority reviewed source)", usa esos datos corregidos por encima de
+mediciones contradictorias de folletos anteriores; nunca repitas ambos valores.
+FORMATO: SOLO etiquetas HTML <p>, <ul>, <li>, <h2>, <strong>. Sin markdown, sin
+bloques de código y sin estilos en línea.
+No describas la fuente, la disponibilidad de datos ni tu proceso: escribe
+únicamente el contenido del listado. Si un dato no está en la fuente, omítelo
+sin comentarlo."""
+
+
+# ── HTTP ───────────────────────────────────────────────────────────────────
+
+def _headers() -> dict:
+    if not config.WIX_API_KEY or not config.WIX_SITE_ID:
+        raise WixTranslationError("Wix translation sync is not configured")
+    return {
+        "Authorization": config.WIX_API_KEY,
+        "wix-site-id": config.WIX_SITE_ID,
+        "Content-Type": "application/json",
+    }
+
+
+def _request(method, url: str, **kwargs) -> dict:
+    try:
+        response = method(url, headers=_headers(), timeout=30, **kwargs)
+    except requests.RequestException as exc:
+        raise WixTranslationError(
+            f"Wix translation request failed ({exc.__class__.__name__})"
+        ) from exc
+    if response.status_code >= 400:
+        # Wix error bodies can carry account details; report the status only.
+        raise WixTranslationError(
+            f"Wix translation API returned HTTP {response.status_code}"
+        )
+    try:
+        return response.json() if response.content else {}
+    except (TypeError, ValueError) as exc:
+        raise WixTranslationError("Wix returned an unreadable response") from exc
+
+
+_SCHEMA_CACHE: dict[str, str] = {}
+
+
+def listings_schema_id() -> str:
+    """Return the translation schema GUID for the Wix Listings collection."""
+    cached = _SCHEMA_CACHE.get("Recipes")
+    if cached:
+        return cached
+    payload = _request(
+        requests.get,
+        f"{config.WIX_API_BASE}/translation-schema/v1/schemas/site",
+        params={"entityType": SCHEMA_ENTITY_TYPE, "paging.limit": 50},
+    )
+    schemas = [
+        schema for schema in payload.get("schemas") or []
+        if (schema.get("key") or {}).get("entityType") == SCHEMA_ENTITY_TYPE
+    ]
+    site_scoped = [
+        schema for schema in schemas
+        if (schema.get("key") or {}).get("scope") == "SITE"
+    ]
+    for schema in site_scoped + schemas:
+        schema_id = str(schema.get("id") or "").strip()
+        if schema_id:
+            _SCHEMA_CACHE["Recipes"] = schema_id
+            return schema_id
+    raise WixTranslationError(
+        "The Listings collection is not in the Wix Translation Manager; "
+        "add it under CMS > Manage translations before syncing Spanish"
+    )
+
+
+def existing_content(item_id: str) -> dict | None:
+    """Return the current ``es`` translation content for one CMS item."""
+    payload = _request(
+        requests.post,
+        f"{config.WIX_API_BASE}/translation-content/v1/contents/query",
+        json={"query": {
+            "filter": {
+                "schemaId": listings_schema_id(),
+                "entityId": item_id,
+                "locale": LOCALE,
+            },
+            "cursorPaging": {"limit": 1},
+        }},
+    )
+    contents = payload.get("contents") or []
+    return contents[0] if contents else None
+
+
+def write_content(item_id: str, fields: dict, *, publish: bool | None = None) -> dict:
+    """Create or update the ``es`` translation content for one CMS item.
+
+    ``publish`` marks each field as ready to publish. Wix serves marked fields on
+    the /es pages; unmarked content stays in the Translation Manager only.
+    """
+    publish = config.WIX_SPANISH_PUBLISH if publish is None else publish
+    entries = {
+        key: ({"textValue": value, "published": True} if publish
+              else {"textValue": value})
+        for key, value in fields.items()
+        if isinstance(value, str) and value.strip()
+    }
+    if not entries:
+        raise WixTranslationError("no translatable Spanish fields were produced")
+    schema_id = listings_schema_id()
+    if existing_content(item_id) is None:
+        payload = _request(
+            requests.post,
+            f"{config.WIX_API_BASE}/translation-content/v1/contents",
+            json={"content": {
+                "schemaId": schema_id,
+                "entityId": item_id,
+                "locale": LOCALE,
+                "fields": entries,
+            }},
+        )
+        return payload.get("content") or {}
+    _request(
+        requests.post,
+        f"{config.WIX_API_BASE}/translation-content/v1/bulk/contents/update-by-key",
+        json={"contents": [{"content": {
+            "schemaId": schema_id,
+            "entityId": item_id,
+            "locale": LOCALE,
+            "fields": entries,
+        }}]},
+    )
+    return existing_content(item_id) or {}
+
+
+# ── copy generation ────────────────────────────────────────────────────────
+
+def _generate(prompt: str, *, max_tokens: int = 1200) -> str:
+    """Generate Spanish HTML/plain copy from the configured text model."""
+    content, _finish = extractor.chat_completion(
+        messages=[{"role": "user", "content": prompt}],
+        model=config.TEXT_MODEL_ACTUAL,
+        max_tokens=max_tokens,
+        api_key=config.TEXT_API_KEY,
+        base_url=config.TEXT_BASE_URL,
+        extra_body=(
+            {"thinking": {"type": "disabled"}}
+            if config.TEXT_DISABLE_THINKING else None
+        ),
+    )
+    return (content or "").strip()
+
+
+def _type_context(listing_type: str) -> str:
+    if str(listing_type).strip().lower() in {"resale", "reventa"}:
+        return ("CONTEXTO: Es una propiedad de REVENTA (lista para habitar). "
+                "Enfócate en la habitabilidad inmediata y el valor consolidado.")
+    return ("CONTEXTO: Es una PREVENTA / DESARROLLO NUEVO. Enfócate en la "
+            "oportunidad de compra sin predecir plusvalía.")
+
+
+def _num(value) -> str | None:
+    """Render a typed numeric fact, tolerating values stored as strings."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return text
+    return f"{number:g}"
+
+
+def _range(low, high, suffix: str = " m²") -> str | None:
+    low_text, high_text = _num(low), _num(high)
+    if low_text is None and high_text is None:
+        return None
+    if low_text is None:
+        return f"{high_text}{suffix}"
+    if high_text is None or high_text == low_text:
+        return f"{low_text}{suffix}"
+    return f"{low_text}{suffix} - {high_text}{suffix}"
+
+
+def _spanish_intro(name: str, city: str, summary: str, listing_type: str) -> str:
+    prompt = f"""{STYLE_GUIDE}
+{_type_context(listing_type)}
+
+TAREA: Escribe una introducción breve (máximo 80 palabras) para "{name}" en {city}.
+REQUISITOS:
+- Alineación centrada: envuelve la salida en <div style="text-align: center;">.
+- Usa un <h2> específico y factual; evita frases genéricas de estilo de vida.
+- Cuerpo en etiquetas <p>, máximo 3 oraciones.
+- Usa únicamente datos afirmados en DATOS FUENTE. No inventes amenidades ni
+  sugieras retornos de renta, demanda de la zona, plusvalía o aprobación de obras.
+DATOS FUENTE: {summary}"""
+    value = _generate(prompt, max_tokens=600)
+    if value and "<div" not in value:
+        return f'<div style="text-align: center;">{value}</div>'
+    return value
+
+
+def _spanish_description(name: str, city: str, details: str,
+                         listing_type: str) -> str:
+    prompt = f"""{STYLE_GUIDE}
+{_type_context(listing_type)}
+
+TAREA: Escribe una descripción detallada (máximo 180 palabras) para "{name}" en {city}.
+REQUISITOS:
+- Encabezado <h2> descriptivo en HTML.
+- Cuerpo en etiquetas <p>.
+- Incluye solo hechos específicos de DATOS FUENTE: tipologías, superficies,
+  distribución, estacionamiento, bodega, balcón, amenidades y ubicación cuando existan.
+- No calcules precio por metro cuadrado, no compares con otro inventario y no
+  describas la zona como de alta demanda o alto crecimiento sin evidencia textual.
+- NO enlistes amenidades en esta sección; se presentan aparte.
+- Comienza directamente con HTML.
+DATOS FUENTE: {details}"""
+    return _generate(prompt, max_tokens=1400)
+
+
+def _spanish_amenities(name: str, amenities: list[str], source_facts: str) -> str:
+    prompt = f"""{STYLE_GUIDE}
+
+TAREA: Escribe la sección de amenidades de "{name}" en español.
+REQUISITOS:
+- Título <h2> que empiece con "Amenidades" y continúe con un descriptor factual.
+- Lista HTML <ul> con <li>; agrupa conceptos relacionados (Bienestar, Social,
+  Servicios) y usa como máximo 6-8 viñetas.
+- Usa <strong> para el nombre de cada grupo y un emoji estándar por grupo.
+- Usa solo amenidades presentes en la fuente; omite las que no tengan detalle
+  suficiente y no amplíes una amenidad genérica a una instalación más específica.
+- No incluyas superficies, precios ni sección de especificaciones: se agregan aparte.
+AMENIDADES: {', '.join(amenities) if amenities else 'ninguna declarada'}
+EVIDENCIA TEXTUAL: {source_facts}"""
+    return _generate(prompt, max_tokens=900)
+
+
+def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> str:
+    """Build the specifications block from typed facts, in Spanish.
+
+    Deterministic on purpose: the English path patches an LLM-written section
+    with typed facts, so building it directly avoids a second place where the
+    facts could drift from the English listing.
+    """
+    facts: list[str] = []
+    built = _range(source.get("size_m2_min"), source.get("size_m2_max"))
+    if built:
+        facts.append(f"<li><strong>Área construida:</strong> {html.escape(built)}</li>")
+    lot = _range(source.get("lot_area_m2_min"), source.get("lot_area_m2_max"))
+    if lot:
+        facts.append(f"<li><strong>Área de terreno:</strong> {html.escape(lot)}</li>")
+    unit_types = str(source.get("unit_types") or "").strip()
+    if re.search(r"(?i)\bstudios?\b", unit_types):
+        facts.append("<li><strong>Distribución:</strong> Estudio</li>")
+    else:
+        bedrooms = _spanish_bedrooms(source)
+        if bedrooms:
+            facts.append(
+                f"<li><strong>Recámaras:</strong> {html.escape(bedrooms)}</li>"
+            )
+    for label, key, singular, plural in (
+        ("Baños", "bathrooms", "baño", "baños"),
+        ("Estacionamientos", "garage_spaces", "estacionamiento", "estacionamientos"),
+    ):
+        rendered = _spanish_count(source.get(key), singular, plural)
+        if rendered:
+            facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
+    if unit_types:
+        typologies = f"<li><strong>Tipologías:</strong> {html.escape(unit_types)}</li>"
+        if price:
+            typologies = (f"<li><strong>Tipologías y precios:</strong> "
+                          f"{html.escape(unit_types)}. {html.escape(price)}</li>")
+        facts.append(typologies)
+    elif price:
+        facts.append(f"<li><strong>Precio:</strong> {html.escape(price)}</li>")
+    if not facts:
+        return ""
+    facts.append(
+        "<li><strong>Siguiente paso:</strong> Contáctanos para conocer el "
+        "inventario y los precios actualizados.</li>"
+    )
+    return ("<h2>Especificaciones del inmueble</h2><ul>"
+            + "".join(facts) + "</ul>")
+
+
+def _spanish_bedrooms(source: dict) -> str | None:
+    """Spanish bedroom phrase, e.g. ``1 recámara`` / ``2-3 recámaras``."""
+    label = wix_content._seo_bedroom_label(
+        str(source.get("unit_types") or ""),
+        source.get("bedrooms_min"), source.get("bedrooms_max"),
+    )
+    if not label:
+        return None
+    numbers = label.replace(" BR", "")
+    plural = "-" in numbers or numbers not in {"1", "1.0"}
+    return f"{numbers} {'recámaras' if plural else 'recámara'}"
+
+
+def _spanish_count(value, singular: str, plural: str) -> str | None:
+    rendered = _num(value)
+    if rendered is None:
+        return None
+    return f"{rendered} {singular if rendered in {'1', '1.0'} else plural}"
+
+
+def _spanish_seo_title(source: dict, dev: dict) -> str:
+    name = str(source.get("development_name") or "").strip()
+    city = str(source.get("city") or "").strip()
+    beds = _spanish_bedrooms(source)
+    kind = PROPERTY_TYPE_LABELS.get(
+        str(dev.get("property_type") or "").strip().casefold(), "",
+    )
+    if kind and beds:
+        middle = f"{kind} de {beds}"
+    else:
+        middle = kind or beds or ""
+    place = f"en {city}" if city else ""
+    tail = " ".join(part for part in (middle, place) if part)
+    candidate = f"{name} | {tail}".strip(" |") if tail else name
+    if len(candidate) <= 60:
+        return candidate
+    tail = " ".join(part for part in (kind, place) if part)
+    candidate = f"{name} | {tail}".strip(" |") if tail else name
+    if len(candidate) <= 60:
+        return candidate
+    return candidate[:60].rstrip(" -|,")
+
+
+def _spanish_seo_meta(source: dict, dev: dict, price: str | None) -> str:
+    name = str(source.get("development_name") or "").strip()
+    city = str(source.get("city") or "").strip()
+    kind = PROPERTY_TYPE_LABELS.get(
+        str(dev.get("property_type") or "").strip().casefold(), "departamento",
+    ).lower()
+    status = LISTING_TYPE_LABELS.get(
+        str(source.get("listing_type") or "").strip().casefold(), "",
+    ).lower()
+    status_phrase = f"en {status}" if status else ""
+    opening = " ".join(
+        part for part in (f"{name},", kind, status_phrase,
+                          f"en {city}" if city else "") if part
+    )
+    facts: list[str] = []
+    built = _num(source.get("size_m2_min"))
+    if built is not None:
+        facts.append(f"{built} m² construidos")
+    lot = _num(source.get("lot_area_m2_min"))
+    if lot is not None:
+        facts.append(f"{lot} m² de terreno")
+    beds = _spanish_bedrooms(source)
+    if beds:
+        facts.append(beds)
+    bathrooms = _spanish_count(source.get("bathrooms"), "baño", "baños")
+    if bathrooms:
+        facts.append(bathrooms)
+    parking = _spanish_count(
+        source.get("garage_spaces"), "estacionamiento", "estacionamientos",
+    )
+    if parking:
+        facts.append(parking)
+    value = f"{opening}: {', '.join(facts)}" if facts else opening
+    if price:
+        value = f"{value}. {price}"
+    value += "."
+    if len(value) <= 155:
+        return value
+    for drop in ("estacionamientos", "baños", "de terreno"):
+        if len(value) <= 155:
+            break
+        facts = [fact for fact in facts if drop not in fact]
+        value = f"{opening}: {', '.join(facts)}" if facts else opening
+        if price:
+            value = f"{value}. {price}"
+        value += "."
+    return value[:155].rstrip(" ,;.") + "."
+
+
+def generate_spanish_content(dev: dict, payload: dict) -> dict:
+    """Generate the Spanish copy for one listing from MCP source data."""
+    source = wix_content.legacy_source_payload(dev, payload)
+    name, city = source["development_name"], source["city"]
+    summary = source["summary"] or source["details"]
+    details = source["details"] or summary
+    if not str(details).strip():
+        raise WixTranslationError(
+            "No shareable source text is available for Spanish copy; "
+            "refusing to invent listing content"
+        )
+    listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
+    if listing_type not in {"Resale", "Presale", "Rental"}:
+        raise WixTranslationError(
+            "Only sale or rental listings can be translated; this listing is "
+            f"{listing_type or 'unclassified'}"
+        )
+
+    rental = wix_content.is_rental_listing(dev, payload.get("structured") or {})
+    structured = payload.get("structured") or {}
+    development = payload.get("development") or {}
+    if rental:
+        price = rental_listing.format_monthly_rent(structured.get("rental_price"))
+        price = f"Renta mensual: {price}" if price else None
+    else:
+        # Mirror build_fields so the Spanish price matches the English item.
+        price = str(
+            wix_content.usd_price_display(structured)
+            or structured.get("price_range")
+            or development.get("price_range")
+            or ""
+        ).strip() or None
+        if price:
+            price = re.sub(r"(?i)^from\s+", "Desde ", price)
+
+    intro = wix_content._convert_mxn_mentions(wix_content.add_paragraph_spacing(
+        wix_content.strip_investment_analysis_html(
+            wix_content._clean_html(
+                _spanish_intro(name, city, summary, listing_type), centered=True,
+            )
+        )
+    ))
+    description = wix_content._convert_mxn_mentions(wix_content.add_paragraph_spacing(
+        wix_content.strip_investment_analysis_html(
+            wix_content._clean_html(
+                _spanish_description(name, city, details, listing_type),
+            )
+        )
+    ))
+    amenities = wix_content._convert_mxn_mentions(
+        wix_content.strip_investment_analysis_html(
+            wix_content._clean_html(
+                _spanish_amenities(name, source.get("amenities_list") or [], details),
+            )
+        )
+    )
+    if not all(str(value or "").strip() for value in (intro, description, amenities)):
+        raise WixTranslationError(
+            "Spanish writer returned empty copy; refusing a shallow translation"
+        )
+    specs = _spanish_specs_section(source, payload, price)
+    if specs:
+        amenities = f"{amenities}{specs}"
+
+    return {
+        "seo_title": _spanish_seo_title(source, dev),
+        "meta_description": _spanish_seo_meta(source, dev, price),
+        "intro_html": intro,
+        "description_html": description,
+        "amenities_html": amenities,
+        "price_display": price,
+        "source_hash": source["source_hash"],
+        "writer_version": WRITER_VERSION,
+    }
+
+
+def get_or_generate(dev: dict, payload: dict, *,
+                    generated: dict | None = None) -> dict:
+    """Return cached Spanish copy, generating it when the source changed."""
+    generated = (
+        generated if isinstance(generated, dict)
+        else wix_content.get_or_generate(dev, payload)
+    )
+    cached = generated.get("es")
+    if isinstance(cached, dict) and cached.get("writer_version") == WRITER_VERSION:
+        return cached
+    content = generate_spanish_content(dev, payload)
+    merged = dict(generated)
+    merged["es"] = content
+    db.save_wix_content_cache(
+        dev["slug"],
+        generated.get("source_hash") or wix_content._source_hash(dev, payload),
+        merged,
+    )
+    return content
+
+
+# ── field mapping ──────────────────────────────────────────────────────────
+
+def _spanish_listing_type(value) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    return LISTING_TYPE_LABELS.get(text.casefold(), text)
+
+
+def _spanish_category(value) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    return CATEGORY_LABELS.get(text.casefold(), text)
+
+
+def _spanish_price(value) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    return re.sub(r"(?i)^from\s+", "Desde ", text)
+
+
+def translation_fields(fields: dict, generated: dict, *,
+                       source: dict | None = None) -> dict[str, str]:
+    """Map the English Wix field set to Spanish translation-content values.
+
+    ``fields`` is the English CMS payload keyed by Wix field name, so typed,
+    language-neutral values (bedrooms, price, area) are carried across unchanged
+    instead of being recomputed and risking a mismatch with the English item.
+    """
+    generated = generated or {}
+    source = source or {}
+    english = {key: value for key, value in (fields or {}).items()
+               if isinstance(value, str)}
+    spanish: dict[str, str] = {}
+
+    name = english.get("title")
+    if name:
+        spanish["title"] = name
+        spanish["title1"] = (
+            f'<p class="font_8"><strong>{html.escape(name)}</strong></p>'
+        )
+    location = str(source.get("city") or "").strip()
+    if name:
+        spanish["title12"] = f"{name} - {location}" if location else name
+    if generated.get("seo_title"):
+        spanish["title2"] = generated["seo_title"]
+    if generated.get("intro_html"):
+        spanish["shortDescription"] = generated["intro_html"]
+    if generated.get("meta_description"):
+        spanish["shortDescription1"] = generated["meta_description"]
+        spanish["metaDescription"] = generated["meta_description"]
+    if generated.get("description_html"):
+        spanish["introduction2"] = generated["description_html"]
+    if generated.get("amenities_html"):
+        spanish["introduction22"] = generated["amenities_html"]
+
+    listing_type = _spanish_listing_type(english.get("type"))
+    if listing_type:
+        spanish["type"] = listing_type
+    bedrooms = english.get("bed")
+    if bedrooms:
+        spanish["bed"] = "Estudio" if bedrooms.strip().casefold() == "studio" else bedrooms
+    if english.get("bath"):
+        spanish["bath"] = english["bath"]
+    price = _spanish_price(english.get("price") or generated.get("price_display"))
+    if price:
+        spanish["price"] = price
+        spanish["priceRange"] = price
+    category = _spanish_category(english.get("category"))
+    if category:
+        spanish["category"] = category
+    for key in ("availability", "priceDetail"):
+        if english.get(key):
+            spanish[key] = english[key]
+    return {key: value for key, value in spanish.items() if str(value).strip()}
+
+
+def sync_translation(dev: dict, payload: dict, item_id: str, *,
+                     fields: dict | None = None,
+                     content: dict | None = None) -> dict:
+    """Write the Spanish translation content for one Wix CMS item."""
+    if not item_id:
+        raise WixTranslationError("a Wix item id is required for translation")
+    content = content if isinstance(content, dict) else get_or_generate(dev, payload)
+    if fields is None:
+        from . import wix_service  # local import: wix_service imports this module
+        english = wix_content.get_or_generate(dev, payload)
+        fields = wix_service.build_fields(
+            dev, payload, copy_source_pdfs=True, generated_content=english,
+        )
+    source = wix_content.legacy_source_payload(dev, payload)
+    values = translation_fields(fields, content, source=source)
+    if not values:
+        raise WixTranslationError("no Spanish fields were mapped for this listing")
+    stored = write_content(item_id, values)
+    verified = (stored.get("fields") or {})
+    missing = [key for key in values if not (verified.get(key) or {}).get("textValue")]
+    if missing:
+        raise WixTranslationError(
+            "Wix did not store the Spanish copy for: " + ", ".join(sorted(missing))
+        )
+    return {
+        "status": "succeeded",
+        "locale": LOCALE,
+        "content_id": stored.get("id"),
+        "publish_status": stored.get("publishStatus"),
+        "fields_written": len(values),
+        "fields": sorted(values),
+    }

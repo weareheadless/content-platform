@@ -1111,6 +1111,9 @@ def property_listing_pipeline_block_reason(
 def _run_property_listing_stage(script_name: str, dev_slug: str,
                                 *, mcp_payload: dict | None = None,
                                 force_full: bool = False,
+                                refresh_overview: bool = False,
+                                refresh_neighborhood: bool = False,
+                                refresh_brochure: bool = False,
                                 analysis_only: bool = False,
                                 force_analysis: bool = False,
                                 refresh_images: bool = False,
@@ -1126,6 +1129,12 @@ def _run_property_listing_stage(script_name: str, dev_slug: str,
         command.append("--force-analysis")
     if force_full and script_name == "create_listing_from_mcp.py":
         command.append("--force-full")
+    if refresh_overview and script_name == "create_listing_from_mcp.py":
+        command.append("--refresh-overview")
+    if refresh_neighborhood and script_name == "complete_listing_from_mcp.py":
+        command.append("--refresh-neighborhood")
+    if refresh_brochure and script_name == "complete_listing_from_mcp.py":
+        command.append("--refresh-brochure")
     if refresh_images and script_name == "create_listing_from_mcp.py":
         command.append("--refresh-images")
     if dry_run:
@@ -1188,6 +1197,8 @@ def _mark_property_pipeline_error(dev_slug: str, error: str) -> None:
 def run_property_listing_pipeline(
     dev_slug: str, *, dry_run: bool = False, actor: str = "admin",
     mcp_payload: dict | None = None, force_full: bool = False,
+    refresh_overview: bool = False, refresh_neighborhood: bool = False,
+    refresh_brochure: bool = False,
 ) -> dict:
     """Create or complete a Property Listing through the full proven pipeline.
 
@@ -1198,7 +1209,17 @@ def run_property_listing_pipeline(
 
     ``force_full`` is reserved for an explicit full republish and forces the
     creator to regenerate its rich sections even when an item already exists.
+    ``refresh_overview`` updates only the source-grounded Overview on an
+    existing sale listing; it does not refresh images or other rich sections.
     """
+    if force_full and refresh_overview:
+        raise ValueError("overview-only refresh cannot be combined with full republish")
+    if force_full and refresh_neighborhood:
+        raise ValueError("neighborhood-only refresh cannot be combined with full republish")
+    if refresh_overview and refresh_neighborhood:
+        raise ValueError("only one section can be refreshed at a time")
+    if refresh_brochure and (refresh_overview or refresh_neighborhood or force_full):
+        raise ValueError("brochure formatting cannot be combined with another refresh")
     dev = db.get_development(dev_slug)
     if not dev:
         raise ValueError(f"unknown development: {dev_slug}")
@@ -1228,8 +1249,49 @@ def run_property_listing_pipeline(
     existing, match_error = _property_item_match(identity_dev, items, link)
     if match_error:
         return {"dev_slug": dev_slug, "status": "ambiguous", "reason": match_error}
+    if refresh_overview and not existing:
+        return {
+            "dev_slug": dev_slug, "status": "blocked",
+            "reason": "an existing Property Listing is required for an Overview-only refresh",
+        }
+    if refresh_neighborhood and not existing:
+        return {
+            "dev_slug": dev_slug, "status": "blocked",
+            "reason": "an existing Property Listing is required for a neighborhood-only refresh",
+        }
+    if refresh_brochure and not existing:
+        return {
+            "dev_slug": dev_slug, "status": "blocked",
+            "reason": "an existing Property Listing is required for brochure formatting",
+        }
 
     if dry_run:
+        if refresh_overview:
+            return {
+                "dev_slug": dev_slug, "status": "planned_update",
+                "item_id": existing.get("id"), "changed": ["introduction"],
+                "pipeline": ["refresh_overview"], "published": False,
+                "overview_refresh": True,
+            }
+        if refresh_neighborhood:
+            return {
+                "dev_slug": dev_slug, "status": "planned_update",
+                "item_id": existing.get("id"), "changed": ["neighborhood-html"],
+                "pipeline": ["refresh_neighborhood"], "published": False,
+                "neighborhood_refresh": True,
+            }
+        if refresh_brochure:
+            return {
+                "dev_slug": dev_slug, "status": "planned_update",
+                "item_id": existing.get("id"),
+                "changed": [
+                    "introduction", "vision-and-land",
+                    "wellness-and-recreation-html", "services-and-comfort-html",
+                    "amenities", "neighborhood-html",
+                ],
+                "pipeline": ["refresh_brochure"], "published": False,
+                "brochure_refresh": True,
+            }
         fields = property_listing_fields(
             dev, structured=structured, mcp_payload=mcp_payload,
         )
@@ -1248,16 +1310,47 @@ def run_property_listing_pipeline(
     # Run the research/brief generator before any Webflow CMS write. The final
     # completion stage consumes this exact-source cached result and blocks if it
     # is missing, source-only, or otherwise not a qualified researched brief.
-    investment_analysis = run_investment_analysis_stage(
-        dev_slug, mcp_payload=mcp_payload, force=force_full,
-    )
-
     before_fields = (existing or {}).get("fieldData") or {}
     try:
-        for stage in PROPERTY_LISTING_PIPELINE_STAGES:
+        if refresh_overview:
             _run_property_listing_stage(
-                stage, dev_slug, mcp_payload=mcp_payload, force_full=force_full,
+                "create_listing_from_mcp.py", dev_slug,
+                mcp_payload=mcp_payload, refresh_overview=True,
             )
+            investment_analysis = {
+                "status": "skipped", "reason": "overview-only refresh",
+            }
+            pipeline_stages = ["refresh_overview"]
+        elif refresh_neighborhood:
+            _run_property_listing_stage(
+                "complete_listing_from_mcp.py", dev_slug,
+                mcp_payload=mcp_payload, refresh_neighborhood=True,
+            )
+            investment_analysis = {
+                "status": "skipped", "reason": "neighborhood-only refresh",
+            }
+            pipeline_stages = ["refresh_neighborhood"]
+        elif refresh_brochure:
+            _run_property_listing_stage(
+                "complete_listing_from_mcp.py", dev_slug,
+                mcp_payload=mcp_payload, refresh_brochure=True,
+            )
+            investment_analysis = {
+                "status": "skipped", "reason": "brochure formatting only",
+            }
+            pipeline_stages = ["refresh_brochure"]
+        else:
+            investment_analysis = run_investment_analysis_stage(
+                dev_slug, mcp_payload=mcp_payload, force=force_full,
+            )
+            for stage in PROPERTY_LISTING_PIPELINE_STAGES:
+                _run_property_listing_stage(
+                    stage, dev_slug, mcp_payload=mcp_payload,
+                    force_full=force_full,
+                )
+            pipeline_stages = ["investment_analysis"] + [
+                stage.removesuffix(".py") for stage in PROPERTY_LISTING_PIPELINE_STAGES
+            ]
     except Exception as exc:
         _mark_property_pipeline_error(dev_slug, str(exc))
         raise
@@ -1299,12 +1392,13 @@ def run_property_listing_pipeline(
         "status": "updated" if existing else "created",
         "item_id": final_item["id"],
         "changed": changed,
-        "pipeline": ["investment_analysis"] + [
-            stage.removesuffix(".py") for stage in PROPERTY_LISTING_PIPELINE_STAGES
-        ],
+        "pipeline": pipeline_stages,
         "investment_analysis": investment_analysis,
         "published": False,
         "full_republish": bool(force_full),
+        "overview_refresh": bool(refresh_overview),
+        "neighborhood_refresh": bool(refresh_neighborhood),
+        "brochure_refresh": bool(refresh_brochure),
         "draft": bool(final_item.get("isDraft")),
         "link": webflow_link,
         "verification": verification,

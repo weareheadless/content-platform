@@ -837,6 +837,24 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     }
 
 
+def _reconcile_bedroom_bounds(minimum, maximum, *sources):
+    """Expand extracted bounds with explicitly typed/range bedroom values.
+
+    A document can say "2 & 3 Bedroom Residences" while the extraction model
+    returns 3 for both bedrooms_min and bedrooms_max. The typed range is
+    authoritative evidence and must widen, not be ignored.
+    """
+    values = set()
+    for source in sources:
+        values.update(extract_info.bedroom_values(source))
+    if not values:
+        return minimum, maximum
+    low, high = min(values), max(values)
+    minimum = low if minimum is None else min(int(minimum), low)
+    maximum = high if maximum is None else max(int(maximum), high)
+    return minimum, maximum
+
+
 def _build_structured(slug: str, documents: list[dict]) -> dict:
     """Merge lightweight extraction results into a clean per-development view.
 
@@ -1322,11 +1340,10 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     bedrooms_max = _bedroom_count(_dimension_fact("bedrooms_max"))
     bathrooms = _bathroom_count(_dimension_fact("bathrooms"))
     garage_spaces = _bedroom_count(_dimension_fact("garage_spaces"))
-    typed_bedrooms = extract_info.bedroom_values(unit_types)
-    if bedrooms_min is None and typed_bedrooms:
-        bedrooms_min = min(typed_bedrooms)
-    if bedrooms_max is None and typed_bedrooms:
-        bedrooms_max = max(typed_bedrooms)
+    bedrooms_min, bedrooms_max = _reconcile_bedroom_bounds(
+        bedrooms_min, bedrooms_max, unit_types,
+        document_facts.get("bedrooms_source_quote"),
+    )
 
     # Amenities prefer primary listing documents, then fall back to explicit
     # shared features documented in technical specs or a master plan.

@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 log = logging.getLogger("reuse_components")
@@ -38,6 +39,7 @@ load_dotenv("/REAIupdate/.env", override=True)
 
 import os as _os
 from mcp_server import config as mcp_config  # noqa: E402
+from mcp_server import brochure_html  # noqa: E402
 from mcp_server import developer as developer_identity  # noqa: E402
 from mcp_server import extractor as mcp_extractor  # noqa: E402
 
@@ -741,6 +743,41 @@ def source_only_investment_analysis(
 
 
 # ── 4. Neighborhood / POI (reused as-is) ────────────────────────────────
+_GEOSPATIAL_CACHE_PATH = Path(REAI_ROOT) / "data" / "geospatial_api_cache.json"
+_GEOSPATIAL_CACHE_MAX_AGE_SECONDS = 90 * 24 * 60 * 60
+
+
+def _load_geospatial_cache() -> dict:
+    """Load the 90-day Google Places/Distance cache shared by every listing."""
+    try:
+        path = _GEOSPATIAL_CACHE_PATH
+        if not path.is_file():
+            return {}
+        if time.time() - path.stat().st_mtime > _GEOSPATIAL_CACHE_MAX_AGE_SECONDS:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        log.warning("Could not read the neighborhood API cache", exc_info=True)
+        return {}
+
+
+def _save_geospatial_cache(cache: dict) -> None:
+    if not cache:
+        return
+    try:
+        path = _GEOSPATIAL_CACHE_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(cache, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    except OSError:
+        log.warning("Could not persist the neighborhood API cache", exc_info=True)
+
+
 def neighborhood_html(development_name: str, coords: tuple[float, float],
                       city: str, property_type: str, headline: str = "The Location",
                       api_cache: dict | None = None) -> str:
@@ -751,18 +788,24 @@ def neighborhood_html(development_name: str, coords: tuple[float, float],
                             "city": city, "property_type": property_type})
     style = ("Write a concise, factual neighborhood narrative for the Riviera Maya: "
              "2-3 short paragraphs with a short POI list.")
+    cache = _load_geospatial_cache()
+    if api_cache:
+        cache.update(api_cache)
     try:
-        return discover_and_write_neighborhood_section(
+        result = discover_and_write_neighborhood_section(
             strategic_positioning_statement=strategic,
             development_name=development_name,
             property_coords=coords,
             dynamic_writing_style=style,
             headline=headline,
-            api_cache=api_cache or {},
+            api_cache=cache,
         )
+        return brochure_html.format_neighborhood_html(result)
     except Exception as e:
         log.warning(f"neighborhood gen failed: {e}")
         return "<p>Neighborhood information is currently being updated.</p>"
+    finally:
+        _save_geospatial_cache(cache)
 
 
 # ── 5. Related properties (Qdrant-free via MCP catalog) ─────────────────

@@ -126,21 +126,37 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
                 wix_content.generate_legacy_content(dev, {"structured": {}})
         legacy.assert_not_called()
 
-    def test_sale_copy_refuses_to_assume_presale_without_source_classification(self):
+    def test_sale_copy_defaults_an_unclassified_listing_to_presale(self):
         dev = {"slug": "unknown-sale", "name": "Unknown Sale", "location": "Tulum"}
         source = {
             "development_name": "Unknown Sale", "city": "Tulum",
             "summary": "Source-backed details", "details": "Source-backed details",
-            "listing_type": None,
+            "listing_type": None, "amenities_list": [], "source_hash": "h",
+            "price_usd_range_display": None, "unit_prices": [], "unit_types": "",
+            "investment_highlights": None, "size_m2_min": None, "size_m2_max": None,
+            "lot_area_m2_min": None, "lot_area_m2_max": None, "property_url": None,
         }
+        seen = []
+
+        class FakeRewriter:
+            def __init__(self, **kwargs):
+                pass
+
+            def generate_intro_html(self, name, city, summary, listing_type):
+                seen.append(listing_type)
+                return "<p>intro</p>"
+
+            def generate_long_description(self, *args):
+                return "<p>description</p>"
+
+            def generate_specs_and_roi(self, *args, **kwargs):
+                return "<p>specs</p>"
+
         with mock.patch.object(wix_content, "legacy_source_payload", return_value=source), \
              mock.patch.object(wix_content, "_legacy_writer_module") as legacy:
-            with self.assertRaisesRegex(
-                wix_content.WixContentError,
-                "Source-backed Resale/Presale classification is required",
-            ):
-                wix_content.generate_legacy_content(dev, {"structured": {}})
-        legacy.assert_not_called()
+            legacy.return_value.GeminiRewriter = FakeRewriter
+            wix_content.generate_legacy_content(dev, {"structured": {}})
+        self.assertEqual(seen, ["Presale"])
 
     def test_sale_context_does_not_assume_investment_or_resale_value(self):
         resale = wix_content._sale_type_context("Resale")
@@ -270,6 +286,44 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
         )
         self.assertLess(result.index("USD 380 per year"), result.index("Investment Analysis"))
         self.assertLess(result.index("No numeric return estimate is presented"), result.index("Investment Analysis"))
+
+
+    def test_mxn_price_is_converted_to_usd_for_wix(self):
+        with mock.patch.object(
+            wix_content.currency, "convert",
+            side_effect=lambda amount, frm, to: amount / 20,
+        ):
+            self.assertEqual(
+                wix_content.usd_price_display({
+                    "price_range": "1,000,000 - 2,000,000 MXN",
+                    "currency": "MXN",
+                }),
+                "$50,000 - $100,000 USD",
+            )
+        self.assertEqual(
+            wix_content.usd_price_display({"price_range": "500,000 USD", "currency": "USD"}),
+            "500,000 USD",
+        )
+
+    def test_adjacent_paragraphs_get_a_blank_spacer(self):
+        rendered = wix_content.add_paragraph_spacing(
+            "<h2>Heading</h2><p>One.</p><p>Two.</p><p>Three.</p>"
+        )
+        self.assertEqual(rendered.count("<p>"), 5)
+        self.assertIn("\u00a0", rendered)
+
+    def test_investment_analysis_sections_are_stripped_from_wix_copy(self):
+        html = (
+            "<h2>Asset Specifications</h2><ul><li>Built Area: 65 m²</li></ul>"
+            "<h2>Rental and ROI Evidence</h2><p>No verified ROI.</p>"
+            "<h2>Investment Analysis &amp; Market Potential</h2><p>Analysis text.</p>"
+            "<h2>Location</h2><p>Playa del Carmen.</p>"
+        )
+        rendered = wix_content.strip_investment_analysis_html(html)
+        self.assertIn("Asset Specifications", rendered)
+        self.assertIn("Location", rendered)
+        self.assertNotIn("ROI", rendered)
+        self.assertNotIn("Investment Analysis", rendered)
 
 
 if __name__ == "__main__":

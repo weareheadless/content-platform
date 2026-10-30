@@ -58,7 +58,7 @@ from dotenv import load_dotenv
 # site env AFTER the import to guarantee we target the live Property Listings
 # collection.
 from mcp_server import catalog, config, currency as cur, db, developer, extract_info, normalize, price_sqm  # noqa: E402
-from mcp_server import publication_snapshot, webflow_service  # noqa: E402
+from mcp_server import brochure_html, publication_snapshot, webflow_service  # noqa: E402
 from mcp_server.html_utils import (  # noqa: E402
     normalize_markdown_bold, unescape_html_entities,
 )
@@ -486,8 +486,10 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
         # Sale-type introductions stay deterministic and evidence-based. The
         # former generic investor prompt invented occupancy, tenant-retention,
         # appreciation, and market-value conclusions from amenities alone.
-        out["introduction_html"] = source_grounded_listing_introduction(
-            dev, structured, listing_type=listing_type,
+        out["introduction_html"] = brochure_html.format_overview_html(
+            source_grounded_listing_introduction(
+                dev, structured, listing_type=listing_type,
+            ),
         )
     else:
         try:
@@ -497,19 +499,28 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
             log.warning(f"intro gen failed: {e}")
     try:
         raw = _llm(prompts.prompt_section_vision_from_arguments_html.format(**common), 2048)
-        out["vision_and_concept_html"] = _wrap_html(raw, "Vision and Concept")
+        out["vision_and_concept_html"] = brochure_html.format_amenities_html(
+            _wrap_html(raw, "Vision and Concept"),
+            title="Vision & Land", kicker="Vision",
+        )
     except Exception as e:
         log.warning(f"vision gen failed: {e}")
     try:
         raw = _llm(prompts.prompt_section_amenities_categorized.format(**common), 2048,
                    json_mode=True)
         data = json.loads(raw) if raw else {}
-        out["wellness_and_recreation_html"] = _wrap_html(
-            data.get("wellness_and_recreation_html", ""), "Wellness")
-        out["services_and_comfort_html"] = _wrap_html(
-            data.get("services_and_comfort_html", ""), "Services")
-        out["social_and_entertainment_html"] = _wrap_html(
-            data.get("social_and_entertainment_html", ""), "Social")
+        out["wellness_and_recreation_html"] = brochure_html.format_amenities_html(
+            _wrap_html(data.get("wellness_and_recreation_html", ""), "Wellness"),
+            title="Wellness & Recreation",
+        )
+        out["services_and_comfort_html"] = brochure_html.format_amenities_html(
+            _wrap_html(data.get("services_and_comfort_html", ""), "Services"),
+            title="Services & Comfort",
+        )
+        out["social_and_entertainment_html"] = brochure_html.format_amenities_html(
+            _wrap_html(data.get("social_and_entertainment_html", ""), "Social"),
+            title="Social & Entertainment",
+        )
     except Exception as e:
         log.warning(f"amenities gen failed: {e}")
 
@@ -517,34 +528,495 @@ def generate_html_sections(dev: dict, structured: dict) -> dict:
     return out
 
 
+_OVERVIEW_ALLOWED_TAGS = {"h2", "h3", "h4", "p", "ul", "ol", "li", "strong", "em", "br"}
+_OVERVIEW_FORBIDDEN = re.compile(
+    r"(?i)\b(?:investment|investor|roi|yield|appreciat\w*|rental|"
+    r"occupancy|market|buyer|demand|price|pricing|growth|"
+    r"luxury|exclusive|beautiful|serene|perfect|ideal|prime|sought[- ]after|unique|"
+    r"the source|evidence|documents?|pdf)\b"
+)
+_OVERVIEW_BAD_SENTENCE = (
+    re.compile(r"(?i)\bdesign language\b"),
+    re.compile(r"(?i)\bconsistent with the surrounding environment\b"),
+    re.compile(r"(?i)\bonly verified amenity\b"),
+    re.compile(r"(?i)\b(?:the source|per the listing source|evidence|documents?|pdf)\b"),
+    re.compile(r"(?i)\bcomprises? \d+ units total\b"),
+    re.compile(r"(?i)\b(?:suited for|perfect for|ideal for|great for)\b"),
+)
+
+
+def _overview_square_feet(source_text: str) -> str | None:
+    match = re.search(
+        r"(?i)(\d[\d,]*)[ \t]*(?:sq\.?[ \t]*ft\.?|ft²|square[ \t]+feet)\b",
+        source_text or "",
+    )
+    return match.group(1).replace(",", "") if match else None
+
+
+def _overview_hoa(structured: dict) -> str | None:
+    for cost in structured.get("operating_costs") or []:
+        if not isinstance(cost, dict):
+            continue
+        if str(cost.get("type") or "").casefold() not in {
+            "hoa", "hoa_fee", "maintenance", "maintenance_fee",
+        }:
+            continue
+        amount = cost.get("amount")
+        if amount in (None, ""):
+            continue
+        try:
+            numeric = float(amount)
+            amount_text = (
+                f"{numeric:,.0f}" if numeric.is_integer() else f"{numeric:,.2f}"
+            )
+        except (TypeError, ValueError):
+            amount_text = str(amount)
+        currency = str(cost.get("currency") or "").upper()
+        period = str(cost.get("period") or "").casefold()
+        period_text = (
+            " per month" if period in {"month", "monthly", "mes", "mensual"}
+            else f" per {period}" if period else ""
+        )
+        return f"{currency} {amount_text}{period_text}".strip()
+    return None
+
+
+def _overview_unit_id(source_text: str) -> str | None:
+    match = re.search(
+        r"(?im)^\s*(?:unit\s+for\s+sale|unidad\s+en\s+venta)\s*:\s*"
+        r"([a-z0-9-]+)", source_text or "",
+    )
+    return match.group(1).upper() if match else None
+
+
+def _overview_development_name(dev: dict, structured: dict, source_text: str) -> str:
+    for value in (structured.get("description"), source_text):
+        match = re.search(
+            r"(?i)\b([A-Z][A-Za-z0-9'’&.\-]*(?:\s+[A-Z][A-Za-z0-9'’&.\-]*){0,4})"
+            r"\s+is\s+an?\s+\d+-unit",
+            str(value or ""),
+        )
+        if match:
+            return match.group(1).strip()
+    name = str(dev.get("name") or "").strip()
+    # "AAK G01" names the unit, not the development; do not repeat it as both.
+    return re.sub(r"\s+[A-Z]?\d+[A-Z]?$", "", name).strip() or "Property"
+
+
+def _overview_fact_rows(dev: dict, structured: dict, source_text: str) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    unit_id = _overview_unit_id(source_text)
+    if unit_id:
+        rows.append(("Unit identifier", unit_id))
+    if re.search(r"(?i)\bground[- ]floor\b|\bplanta baja\b", source_text or ""):
+        rows.append(("Floor", "Ground floor"))
+
+    bedrooms = structured.get("bedrooms_max") or structured.get("bedrooms_min")
+    if bedrooms is not None:
+        try:
+            value = int(bedrooms)
+            rows.append(("Bedrooms", str(value)))
+        except (TypeError, ValueError):
+            pass
+    bathrooms = structured.get("bathrooms")
+    if bathrooms in (None, ""):
+        bathrooms = structured.get("bathrooms_max") or structured.get("bathrooms_min")
+    if bathrooms is not None:
+        try:
+            value = float(bathrooms)
+            rows.append(("Bathrooms", str(int(value)) if value.is_integer() else f"{value:g}"))
+        except (TypeError, ValueError):
+            pass
+
+    area = structured.get("size_m2_max") or structured.get("size_m2_min")
+    if area is not None:
+        try:
+            numeric = float(area)
+            area_text = f"{numeric:g} m²"
+            square_feet = _overview_square_feet(source_text)
+            if square_feet:
+                area_text += f" ({square_feet} sq ft)"
+            rows.append(("Interior area", area_text))
+        except (TypeError, ValueError):
+            pass
+
+    if re.search(
+        r"(?i)fully\s+furnished\s*(?:and|&)\s*equipped|"
+        r"totalmente\s+amueblado\s+y\s+equipado", source_text or "",
+    ):
+        rows.append(("Furnishing", "Fully furnished and equipped"))
+    elif "furnished" in {
+        str(item).casefold() for item in (structured.get("amenities") or [])
+    }:
+        rows.append(("Furnishing", "Furnished"))
+
+    delivery_parts = []
+    if re.search(r"(?i)turnkey|turn\s*key|llave en mano", source_text or ""):
+        delivery_parts.append("Turnkey ready")
+    if str(dev.get("delivery") or "").strip().casefold() in {
+        "inmediata", "immediate", "immediate delivery", "ready",
+    }:
+        delivery_parts.append("immediate delivery")
+    if delivery_parts:
+        rows.append(("Delivery", "; ".join(delivery_parts)))
+
+    total_units = structured.get("total_units")
+    if total_units is None:
+        match = re.search(
+            r"(?im)^\s*total\s+units\s+in\s+project\s*:\s*(\d+)\b", source_text or "",
+        )
+        total_units = int(match.group(1)) if match else None
+    if total_units is not None:
+        rows.append(("Development size", f"{int(total_units)} units"))
+
+    hoa = _overview_hoa(structured)
+    if hoa:
+        rows.append(("HOA", hoa))
+    return rows
+
+
+def _overview_location_text(dev: dict, locality: str) -> str:
+    location = ", ".join(str(value).strip() for value in (
+        dev.get("zone"), dev.get("location"),
+    ) if value)
+    return " ".join(part for part in (location + "." if location else "", locality) if part)
+
+
+def _sanitize_overview_html(value: str) -> str:
+    value = str(value or "").strip()
+    value = value.replace("```html", "").replace("```", "").strip()
+    value = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", value)
+
+    def replace_tag(match):
+        closing, tag = match.group(1), match.group(2).lower()
+        if tag not in _OVERVIEW_ALLOWED_TAGS:
+            return ""
+        if tag == "br":
+            return "<br>"
+        return f"</{tag}>" if closing else f"<{tag}>"
+
+    return re.sub(
+        r"(?is)<\s*(/?)\s*([a-z0-9]+)(?:\s[^>]*)?\s*/?>", replace_tag, value,
+    ).strip()
+
+
+def _clean_overview_paragraphs(value: str) -> str:
+    def clean(match):
+        sentences = re.split(r"(?<=[.!?])\s+", match.group(2))
+        kept = [
+            sentence for sentence in sentences
+            if sentence.strip() and not any(
+                pattern.search(sentence) for pattern in _OVERVIEW_BAD_SENTENCE
+            )
+        ]
+        return match.group(1) + " ".join(kept) + match.group(3)
+
+    value = re.sub(r"(?is)(<p\b[^>]*>)(.*?)(</p>)", clean, value)
+    return re.sub(r"(?is)<p>\s*</p>", "", value)
+
+
+def _overview_text(value: str) -> str:
+    return " ".join(
+        html.unescape(re.sub(r"(?is)<[^>]+>", " ", value or "")).split()
+    )
+
+
+def _overview_facts_html(rows: list[tuple[str, str]]) -> str:
+    items = "".join(
+        f"<li><strong>{html.escape(label)}:</strong> {html.escape(value)}</li>"
+        for label, value in rows
+    )
+    return f"<h3>Property facts</h3><ul>{items}</ul>"
+
+
+def llm_property_overview(dev: dict, structured: dict, *, listing_type: str,
+                          source_text: str, locality: str) -> str | None:
+    """Write detailed, source-grounded Overview copy; return None on any doubt."""
+    rows = _overview_fact_rows(dev, structured, source_text)
+    if len(rows) < 3:
+        return None
+    source_excerpt = str(source_text or "")[:7000]
+    # Spanish duplicates add no new facts and tend to make the writer repeat itself.
+    source_excerpt = source_excerpt.split("Estado:")[0]
+    if not source_excerpt.strip():
+        return None
+
+    development = _overview_development_name(dev, structured, source_text)
+    unit_id = _overview_unit_id(source_text) or str(dev.get("name") or "the unit")
+    unit_label = unit_id or str(dev.get("name") or "The unit")
+    hoa = _overview_hoa(structured)
+    amenities = verified_overview_amenities(dev, structured, source_text=source_text)
+    evidence = {
+        "unit": unit_id,
+        "development": development,
+        "listing_type": listing_type,
+        "property_type": dev.get("property_type"),
+        "location": ", ".join(str(value).strip() for value in (
+            dev.get("zone"), dev.get("location"),
+        ) if value),
+        "facts": [{"label": label, "value": value} for label, value in rows],
+        "verified_amenities": amenities,
+        "hoa": hoa,
+        "locality_context": locality,
+    }
+    prompt = f"""You are a senior real-estate editor writing the Overview section of a property listing page. The reader wants a complete, specific, objective picture of the property. Do not pad, repeat, or add sales language.
+
+EVIDENCE (authoritative facts):
+{json.dumps(evidence, ensure_ascii=False, indent=2)}
+
+SOURCE EXCERPTS (public listing documents; use only facts stated here):
+{source_excerpt}
+
+TASK
+Write 400-550 words of HTML with this structure:
+<h2>{unit_label} at {development}</h2>
+<p>One opening paragraph: unit identity, development, configuration, interior size, floor, furnishing, delivery status, and development scale. Do not describe the neighborhood or zoning here.</p>
+<h3>Unit and layout</h3>
+<p>Ground-floor access, indoor-outdoor connection, interior configuration, and turnkey condition. Include the source's specific descriptions of the living space and natural aesthetic.</p>
+<h3>Development and amenities</h3>
+<p>30-unit development, jungle setting, scale, and verified amenities. State the HOA fee. If the only verified amenity is furnishing, write exactly "No shared amenities are documented for the development." Do not invent amenities.</p>
+<h3>Property facts</h3>
+<ul>One bullet per verified fact from EVIDENCE.facts.</ul>
+<h3>Location</h3>
+<p>Region 15 zoning and neighborhood context, then beach and town proximity.</p>
+
+WRITING RULES
+- Use only facts in the evidence or source excerpts. Omit anything not supported.
+- Descriptive words used by the source (for example "boutique" or "jungle setting") may appear once. Do not add new hype adjectives.
+- Use the unit identifier exactly as "{unit_id}" (never G01 style).
+- Do not describe Region 15 or the neighborhood in the opening paragraph or Unit section; put all location detail only in the Location section.
+- Do not repeat a sentence or fact across prose sections. The Property facts list may summarize hard numbers already stated.
+- Use "immediate delivery" or "ready for immediate use", never "immediate occupancy" or "immediate availability".
+- Do not infer lifestyle benefits. Never write "suited for", "perfect for", "ideal for", or "great for".
+- Do not mention list price, price reductions, price per square meter, or pricing commentary. Price is displayed separately.
+- Do not mention investment, investor, ROI, yield, appreciation, rental income, rental demand, occupancy, market, buyer-fit, resale/presale opportunity, or growth.
+- Never write "the source", "evidence", "documents", "PDF", or a document filename.
+- Every sentence must add a specific fact. No filler.
+- HTML only: h2, h3, p, ul, li, strong, em, br. No markdown, styles, or links.
+- Return only the HTML.
+"""
+    raw = _llm(prompt, max_tokens=1800)
+    if not raw:
+        return None
+    value = _sanitize_overview_html(raw)
+    value = re.sub(r"\bG0+1\b", "G1", value)
+    value = re.sub(
+        r"(?i)\bimmediate (?:availability|occupancy)\b",
+        "immediate delivery", value,
+    )
+    value = _clean_overview_paragraphs(value)
+    text = _overview_text(value)
+    if len(re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ0-9]+", text)) < 120:
+        return None
+    if not re.search(r"(?is)<h2\b", value):
+        return None
+    if len(re.findall(r"(?is)<h3\b", value)) < 2:
+        return None
+    if _OVERVIEW_FORBIDDEN.search(text):
+        return None
+    if re.search(r"(?i)\b(?:suited for|perfect for|ideal for|great for)\b", text):
+        return None
+
+    facts_html = _overview_facts_html(rows)
+    facts_pattern = re.compile(
+        r"(?is)<h3[^>]*>\s*Property facts\s*</h3>\s*<ul\b[^>]*>.*?</ul>"
+    )
+    if facts_pattern.search(value):
+        value = facts_pattern.sub(facts_html, value, count=1)
+    else:
+        value += facts_html
+
+    location_text = _overview_location_text(dev, locality)
+    if location_text and not re.search(
+        r"(?is)<h3[^>]*>\s*Location\s*</h3>", value,
+    ):
+        value += f"<h3>Location</h3><p>{html.escape(location_text)}</p>"
+    return value.strip()
+
+
 def source_grounded_listing_introduction(dev: dict, structured: dict, *,
                                          listing_type: str) -> str:
-    """Write a property overview; investment analysis belongs in its own section."""
+    """Prefer a source-grounded LLM overview; fall back to deterministic copy."""
+    source_text = overview_source_text(dev)
+    locality = descriptive_locality_context(dev)
+    generated = llm_property_overview(
+        dev, structured or {}, listing_type=listing_type,
+        source_text=source_text, locality=locality,
+    )
+    if generated:
+        return generated
+    return _deterministic_property_overview(
+        dev, structured, listing_type=listing_type,
+        source_text=source_text, locality=locality,
+    )
+
+
+def _deterministic_property_overview(dev: dict, structured: dict, *,
+                                     listing_type: str,
+                                     source_text: str | None = None,
+                                     locality: str | None = None) -> str:
+    """Fallback overview built only from structured facts and extracted text."""
     h = html.escape
     description = str((structured or {}).get("description") or "").strip()
     if not description:
         description = canonical_listing_summary(dev, structured or {})
-    paragraphs = [f"<p>{h(description)}</p>"]
-    locality = descriptive_locality_context(dev)
-    if locality:
-        paragraphs.append(f"<p>{h(locality)}</p>")
-    amenities = verified_overview_amenities(dev, structured or {})
+    description = property_overview_description(description)
+    if not description:
+        description = canonical_listing_summary(dev, structured or {})
     description_lower = description.casefold()
-    amenities = [
-        amenity for amenity in amenities
+    if source_text is None:
+        source_text = overview_source_text(dev)
+    if locality is None:
+        locality = descriptive_locality_context(dev)
+    details = []
+
+    unit_match = re.search(
+        r"(?im)^\s*(?:unit\s+for\s+sale|unidad\s+en\s+venta)\s*:\s*"
+        r"([a-z0-9-]+)", source_text,
+    )
+    unit_id = unit_match.group(1).upper() if unit_match else None
+    if unit_id and unit_id.casefold() not in description_lower:
+        details.append(f"Unit identifier: {unit_id}.")
+
+    floor_is_ground = bool(re.search(r"(?i)\bground[- ]floor\b|\bplanta baja\b", source_text))
+    if floor_is_ground and not re.search(r"(?i)\bground[- ]floor\b|\bplanta baja\b", description):
+        details.append("Floor: ground floor.")
+
+    square_feet = re.search(
+        r"(?im)^\s*square\s+feet\s*:\s*([\d,]+)\s*(?:sq\.?\s*ft\.?|ft²)",
+        source_text,
+    )
+    if square_feet:
+        value = square_feet.group(1).replace(",", "")
+        metric_area = re.search(
+            r"(?i)(\d[\d,]*(?:\.\d+)?)\s*(?:m²|m2|sqm|square\s+met(?:er|re)s?)",
+            description,
+        )
+        if metric_area and value not in description:
+            end = metric_area.end()
+            description = f"{description[:end]} ({value} sq ft){description[end:]}"
+        elif not metric_area and value not in description:
+            details.append(f"Area: {value} sq ft.")
+
+    unit_count = structured.get("total_units")
+    if unit_count is None:
+        unit_count_match = re.search(
+            r"(?im)^\s*total\s+units\s+in\s+project\s*:\s*(\d+)\b", source_text,
+        )
+        unit_count = int(unit_count_match.group(1)) if unit_count_match else None
+    if unit_count is not None and str(unit_count) not in description:
+        details.append(f"Development size: {int(unit_count)} units.")
+
+    equipped = bool(re.search(
+        r"(?i)fully\s+furnished\s*(?:and|&)\s*equipped|"
+        r"totalmente\s+amueblado\s+y\s+equipado", source_text,
+    ))
+    if equipped and not re.search(r"(?i)\bequipped\b|\nequipado\b", description):
+        furnished_turnkey = re.compile(
+            r"(?i)\bfully\s+furnished\s+(?:and|,)\s+turnkey\s+ready\b"
+        )
+        if furnished_turnkey.search(description):
+            description = furnished_turnkey.sub(
+                "fully furnished, equipped, and turnkey ready", description, count=1,
+            )
+        elif re.search(r"(?i)\bfully\s+furnished\b", description):
+            description = re.sub(
+                r"(?i)\bfully\s+furnished\b", "fully furnished and equipped",
+                description, count=1,
+            )
+        else:
+            details.append("Furnishing: fully furnished and equipped.")
+
+    indoor_outdoor = bool(re.search(r"(?i)indoor\s*[-–]\s*outdoor", source_text))
+    if indoor_outdoor and not re.search(r"(?i)indoor\s*[-–]\s*outdoor", description):
+        details.append(
+            "The layout is described as providing easy access and an indoor–outdoor connection."
+        )
+
+    source_text_flat = " ".join(source_text.split())
+    proximity = any(
+        re.search(r"(?i)\bminutes?\b", sentence)
+        and re.search(r"(?i)\b(?:beach|playa)\b", sentence)
+        and re.search(r"(?i)\b(?:town|centro|pueblo)\b", sentence)
+        for sentence in re.split(r"[.]+", source_text_flat)
+    )
+    if proximity and not re.search(r"(?i)minutes? from (?:the )?beach", description):
+        details.append("The beach and town are described as minutes away.")
+    if (
+        re.search(r"(?i)immediate\s+use|uso\s+inmediato", source_text)
+        and not re.search(
+            r"(?i)immediate\s+use|uso\s+inmediato|turnkey|ready\s+for\s+use",
+            description,
+        )
+    ):
+        details.append("Ready for immediate use.")
+
+    description_lower = description.casefold()
+    verified_amenities = verified_overview_amenities(
+        dev, structured or {}, source_text=source_text,
+    )
+    described_amenities = [
+        amenity for amenity in verified_amenities
         if not any(
             str(synonym).casefold() in description_lower
             for synonym in normalize.AMENITY_SYNONYMS.get(amenity, [amenity])
         )
     ]
-    if amenities:
-        labels = ", ".join(str(item).replace("_", " ") for item in amenities)
-        paragraphs.append(f"<p>Source-documented amenities: {h(labels)}.</p>")
+    if described_amenities:
+        details.append(
+            "Additional source-verified amenities: "
+            + ", ".join(str(item).replace("_", " ") for item in described_amenities) + "."
+        )
+
+    paragraphs = [f"<h3>{h(str(dev.get('name') or 'Property'))} Overview</h3>",
+                  f"<p>{h(description)}</p>"]
+    if details:
+        paragraphs.append(
+            "<h4>Documented unit and development details</h4><ul>"
+            + "".join(f"<li>{h(detail)}</li>" for detail in details)
+            + "</ul>"
+        )
+    location = ", ".join(str(value).strip() for value in (
+        dev.get("zone"), dev.get("location"),
+    ) if value)
+    location_details = []
+    if location and location.casefold() not in description_lower:
+        location_details.append(location + ".")
+    if locality:
+        location_details.append(locality)
+    if location_details:
+        paragraphs.append(
+            "<h4>Location</h4><p>" + h(" ".join(location_details)) + "</p>"
+        )
     return "".join(paragraphs)
 
 
-def verified_overview_amenities(dev: dict, structured: dict) -> list[str]:
-    """Keep only amenities supported by this listing's shareable source text."""
+def property_overview_description(value: str) -> str:
+    """Keep property prose while removing market/investment and sales claims."""
+    excluded = re.compile(
+        r"(?i)\b(?:investment|investor|ROI|yield|appreciat\w*|market|price|"
+        r"pricing|rental|rent|occupancy|demand|return|buyer|sale opportunity)\b"
+    )
+    status_phrases = re.compile(r"(?i)\b(?:for sale|resale|pre[- ]?sale|presale)\b")
+    sentences = [
+        " ".join(sentence.split()).strip()
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", str(value or ""))
+    ]
+    kept = [
+        status_phrases.sub("", sentence).strip()
+        for sentence in sentences
+        if sentence and not excluded.search(sentence)
+    ]
+    description = " ".join(" ".join(sentence.split()) for sentence in kept if sentence).strip()
+    description = re.sub(
+        r"(?i)\b(?:boutique|exclusive|stylish|beautifully\s+designed|beautiful|luxury)\b",
+        "", description,
+    )
+    return " ".join(description.split())
+
+
+def overview_source_text(dev: dict) -> str:
+    """Read only public, listing-specific documents used to substantiate overview facts."""
     source_parts = []
     slug = str(dev.get("slug") or "")
     for document in db.get_documents(slug):
@@ -563,12 +1035,20 @@ def verified_overview_amenities(dev: dict, structured: dict) -> list[str]:
             ))
         except OSError:
             continue
-    if not source_parts:
+    return "\n".join(source_parts)
+
+
+def verified_overview_amenities(dev: dict, structured: dict,
+                                source_text: str | None = None) -> list[str]:
+    """Keep only amenities supported by this listing's shareable source text."""
+    if source_text is None:
+        source_text = overview_source_text(dev)
+    if not source_text:
         return []
     amenities = structured.get("amenities") or []
     if isinstance(amenities, str):
         amenities = [item.strip() for item in amenities.split(",") if item.strip()]
-    return extract_info.verify_amenities(amenities, "\n".join(source_parts))
+    return extract_info.verify_amenities(amenities, source_text)
 
 
 def descriptive_locality_context(dev: dict) -> str:
@@ -608,6 +1088,11 @@ def descriptive_locality_context(dev: dict) -> str:
     safe_sentences = []
     for sentence in re.split(r"(?<=[.!?])\s+", neighborhood):
         sentence = " ".join(sentence.split()).strip(" .")
+        sentence = re.sub(
+            r"(?i)^(?:however|nevertheless|but)[,;:]?\s+", "", sentence,
+        )
+        if sentence:
+            sentence = sentence[0].upper() + sentence[1:]
         if not sentence or len(sentence) > 260:
             continue
         if investment_terms.search(sentence) or not locality_terms.search(sentence):
@@ -1020,6 +1505,8 @@ def main() -> None:
                         help="Do not upload gallery images")
     parser.add_argument("--force-full", action="store_true",
                         help="Regenerate all rich listing sections on an existing item")
+    parser.add_argument("--refresh-overview", action="store_true",
+                        help="Refresh only the source-grounded Overview on an existing sale listing")
     parser.add_argument("--refresh-images", action="store_true",
                         help="Replace only the existing listing gallery with the curated image set")
     publish_group = parser.add_mutually_exclusive_group()
@@ -1044,6 +1531,9 @@ def main() -> None:
     if args.refresh_images and args.skip_images:
         log.error("--refresh-images cannot be combined with --skip-images")
         sys.exit(1)
+    if args.refresh_overview and (args.force_full or args.refresh_images):
+        log.error("--refresh-overview cannot be combined with full or image refresh")
+        sys.exit(1)
 
     dev = db.get_development(args.dev) or db.get_development_by_name(args.dev)
     if not dev:
@@ -1066,6 +1556,9 @@ def main() -> None:
     )
     if match_error:
         log.error(f"Cannot create listing: {match_error}")
+        sys.exit(1)
+    if args.refresh_overview and not existing:
+        log.error("--refresh-overview requires an existing Property Listing")
         sys.exit(1)
     if existing:
         existing_fields = existing.get("fieldData") or {}
@@ -1104,6 +1597,9 @@ def main() -> None:
                     )
             log.info("Image-only refresh updated %d managed image fields", len(changed))
             return
+        if args.refresh_overview and args.dry_run:
+            log.info("DRY RUN - would refresh only the source-grounded Overview")
+            return
 
         structured = publication_snapshot.structured(
             snapshot, catalog._build_structured(slug, existing_docs),
@@ -1111,24 +1607,42 @@ def main() -> None:
         psqm_rows = publication_snapshot.price_sqm_rows(
             snapshot, db.get_price_sqm_for_dev(slug),
         )
-        psqm_slug = (ensure_price_sqm_field(lcid, allow_create=not args.dry_run)
-                     if psqm_rows else None)
-        changed = build_core_listing_fields(
-            dev, structured, psqm_rows, psqm_slug=psqm_slug,
-            clear_missing=True,
-            source_documents=(
-                publication_snapshot.document_entries(snapshot, "price_list")
-                + publication_snapshot.document_entries(snapshot, "brochure")
-                if snapshot is not None else None
-            ),
-        )
-        if "developer" not in changed:
-            changed.update(developer.clear_legacy_marketer_developer(
-                dev, existing_fields,
+        if args.refresh_overview:
+            listing_type = extract_info.normalize_listing_type(dev.get("status"))
+            if listing_type not in {"Resale", "Presale"}:
+                listing_type = extract_info.normalize_listing_type(
+                    structured.get("listing_type"),
+                )
+            if listing_type not in {"Resale", "Presale"}:
+                log.error("--refresh-overview is supported only for sale listings")
+                sys.exit(1)
+            changed = {
+                "introduction": brochure_html.format_overview_html(
+                    source_grounded_listing_introduction(
+                        dev, structured, listing_type=listing_type,
+                    ),
+                ),
+            }
+        else:
+            psqm_slug = (ensure_price_sqm_field(lcid, allow_create=not args.dry_run)
+                         if psqm_rows else None)
+            changed = build_core_listing_fields(
+                dev, structured, psqm_rows, psqm_slug=psqm_slug,
+                clear_missing=True,
+                source_documents=(
+                    publication_snapshot.document_entries(snapshot, "price_list")
+                    + publication_snapshot.document_entries(snapshot, "brochure")
+                    if snapshot is not None else None
+                ),
+            )
+            if "developer" not in changed:
+                changed.update(developer.clear_legacy_marketer_developer(
+                    dev, existing_fields,
+                ))
+            changed.update(resolve_reference_fields(
+                dev, psqm_rows, webflow_reference_session(), structured=structured,
             ))
-        changed.update(resolve_reference_fields(
-            dev, psqm_rows, webflow_reference_session(), structured=structured,
-        ))
+
         missing_generated = {
             "introduction": "introduction_html",
             "vision-and-land": "vision_and_concept_html",
@@ -1146,10 +1660,10 @@ def main() -> None:
             )
             for field in ("introduction", "investment-summary-html")
         }
-        needs_generated = args.force_full or any(
+        needs_generated = not args.refresh_overview and (args.force_full or any(
                 not existing_fields.get(field) or legacy_fallback.get(field, False)
                 for field in missing_generated
-        )
+        ))
         if not args.dry_run and needs_generated:
             generated = generate_html_sections(dev, structured)
             for field, source in missing_generated.items():
@@ -1159,7 +1673,7 @@ def main() -> None:
                         and generated.get(source)):
                     changed[field] = generated[source]
 
-        if (not args.skip_images
+        if (not args.refresh_overview and not args.skip_images
                 and (args.force_full or stale_image_fields
                      or _image_fields_need_repair(existing_fields, selected_images))):
             if args.dry_run:

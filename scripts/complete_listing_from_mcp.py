@@ -63,6 +63,7 @@ if _REAI_ROOT.is_dir() and str(_REAI_ROOT) not in sys.path:
     sys.path.insert(0, str(_REAI_ROOT))
 
 from webflow import webflow_sync as ws  # noqa: E402
+from mcp_server import brochure_html  # noqa: E402
 from mcp_server import extractor as mcp_extractor  # noqa: E402
 import reuse_components as rc  # noqa: E402
 import create_listing_from_mcp as listing_builder  # noqa: E402
@@ -285,6 +286,14 @@ def main() -> None:
         "--force-analysis", action="store_true",
         help="Regenerate the research-backed brief even when an exact-source cache exists",
     )
+    parser.add_argument(
+        "--refresh-neighborhood", action="store_true",
+        help="Regenerate only the neighborhood/POI section on the existing listing",
+    )
+    parser.add_argument(
+        "--refresh-brochure", action="store_true",
+        help="Reformat existing Overview, amenities, and neighborhood rich text",
+    )
     publish_group = parser.add_mutually_exclusive_group()
     publish_group.add_argument("--confirm-publish", action="store_true",
                                help="Confirm readiness and publish the updated listing")
@@ -293,6 +302,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.analysis_only and (args.dry_run or args.confirm_publish or args.no_publish):
         parser.error("--analysis-only cannot be combined with Webflow write-mode flags")
+    if args.analysis_only and args.refresh_neighborhood:
+        parser.error("--analysis-only cannot be combined with --refresh-neighborhood")
+    if args.analysis_only and args.refresh_brochure:
+        parser.error("--analysis-only cannot be combined with --refresh-brochure")
+    if args.refresh_neighborhood and args.refresh_brochure:
+        parser.error("--refresh-neighborhood cannot be combined with --refresh-brochure")
     snapshot = publication_snapshot.load_payload()
 
     site_id = os.getenv("WEBFLOW_SITE_ID")
@@ -359,6 +374,92 @@ def main() -> None:
                 log.error(f"Could not persist the Webflow link; refusing update: {exc}")
                 sys.exit(1)
         cur_fd = listing.get("fieldData") or {}
+
+    if args.refresh_brochure:
+        formatters = {
+            "introduction": lambda value: brochure_html.format_overview_html(value),
+            "vision-and-land": lambda value: brochure_html.format_amenities_html(
+                value, title="Vision & Land", kicker="Vision",
+            ),
+            "wellness-and-recreation-html": lambda value: brochure_html.format_amenities_html(
+                value, title="Wellness & Recreation",
+            ),
+            "services-and-comfort-html": lambda value: brochure_html.format_amenities_html(
+                value, title="Services & Comfort",
+            ),
+            "amenities": lambda value: brochure_html.format_amenities_html(
+                value, title="Social & Entertainment",
+            ),
+            "neighborhood-html": lambda value: brochure_html.format_neighborhood_html(value),
+        }
+        changes = {}
+        for field, formatter in formatters.items():
+            current = cur_fd.get(field)
+            if not isinstance(current, str) or not current.strip():
+                continue
+            formatted = formatter(current)
+            if formatted and formatted != current:
+                changes[field] = formatted
+        if args.dry_run:
+            log.info("DRY RUN - would reformat: %s", ", ".join(sorted(changes)) or "nothing")
+            return
+        if changes:
+            pr = _with_retry(
+                requests.patch,
+                f"{API_BASE}/collections/{lcid}/items/{listing_id}",
+                headers=_headers(),
+                json={"fieldData": changes},
+                timeout=30,
+            )
+            _require_success(pr, "brochure format patch")
+            log.info("Reformatted listing fields: %s", ", ".join(sorted(changes)))
+        else:
+            log.info("Brochure sections are already formatted")
+        if args.confirm_publish:
+            pub = _with_retry(
+                requests.post, f"{API_BASE}/collections/{lcid}/items/publish",
+                headers=_headers(), json={"itemIds": [listing_id]}, timeout=30,
+            )
+            _require_success(pub, "listing publish")
+            log.info(f"Published {dev['name']} ({dev_slug})")
+        return
+
+    if args.refresh_neighborhood:
+        if not dev.get("gmaps_lat") or not dev.get("gmaps_lng"):
+            log.error("Neighborhood refresh requires verified Google Maps coordinates")
+            sys.exit(1)
+        neighborhood = rc.neighborhood_html(
+            dev["name"], (dev["gmaps_lat"], dev["gmaps_lng"]),
+            dev.get("location") or "Riviera Maya",
+            dev.get("property_type") or "Condominium",
+            api_cache={},
+        )
+        if not neighborhood or len(neighborhood) <= 100:
+            log.error("Neighborhood generation returned no usable content")
+            sys.exit(1)
+        if args.dry_run:
+            log.info("DRY RUN - would refresh neighborhood-html (%d chars)", len(neighborhood))
+            return
+        if cur_fd.get("neighborhood-html") == neighborhood:
+            log.info("Neighborhood section is unchanged")
+        else:
+            pr = _with_retry(
+                requests.patch,
+                f"{API_BASE}/collections/{lcid}/items/{listing_id}",
+                headers=_headers(),
+                json={"fieldData": {"neighborhood-html": neighborhood}},
+                timeout=30,
+            )
+            _require_success(pr, "neighborhood patch")
+            log.info("Patched neighborhood-html")
+        if args.confirm_publish:
+            pub = _with_retry(
+                requests.post, f"{API_BASE}/collections/{lcid}/items/publish",
+                headers=_headers(), json={"itemIds": [listing_id]}, timeout=30,
+            )
+            _require_success(pub, "listing publish")
+            log.info(f"Published {dev['name']} ({dev_slug})")
+        return
 
     docs = publication_snapshot.filter_documents(
         db.get_documents(slug), snapshot, "documents",

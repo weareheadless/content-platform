@@ -691,7 +691,9 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertNotIn("rental", introduction.casefold())
         self.assertNotIn("price", introduction.casefold())
         self.assertNotIn("tourism", introduction.casefold())
-        self.assertEqual(len(prompts), 2)  # Vision + amenities; no generative intro call.
+        # The overview falls back before the LLM when too few facts are available,
+        # so this path only calls the vision and amenities writers.
+        self.assertEqual(len(prompts), 2)
 
     def test_descriptive_locality_context_filters_market_and_investment_claims(self):
         research = {
@@ -701,7 +703,7 @@ class ListingPipelineScriptTest(unittest.TestCase):
                     "Region 15 is a planned residential zone with medium-density zoning. "
                     "The residential area has lower prices than Aldea Zama. "
                     "It is an affordable entry point with lower prices and growing rental demand. "
-                    "Infrastructure is still being built out, and services can vary by street."
+                    "However, infrastructure is still being built out, and services can vary by street."
                 ),
             },
         }
@@ -714,6 +716,7 @@ class ListingPipelineScriptTest(unittest.TestCase):
 
         self.assertIn("planned residential zone", context)
         self.assertIn("services can vary by street", context)
+        self.assertNotIn("However", context)
         self.assertNotIn("entry point", context)
         self.assertNotIn("lower prices", context)
         self.assertNotIn("rental demand", context)
@@ -736,6 +739,8 @@ class ListingPipelineScriptTest(unittest.TestCase):
                 return_value="technical_specs",
             ), mock.patch.object(
                 create_listing_from_mcp, "descriptive_locality_context", return_value="",
+            ), mock.patch.object(
+                create_listing_from_mcp, "_llm", return_value=None,
             ):
                 overview = create_listing_from_mcp.source_grounded_listing_introduction(
                     {"slug": "unit", "name": "Unit", "property_type": "Condo"},
@@ -744,9 +749,203 @@ class ListingPipelineScriptTest(unittest.TestCase):
                     listing_type="Resale",
                 )
 
-        self.assertIn("A fully furnished 1-bedroom condo.", overview)
+        self.assertIn("A fully furnished and equipped 1-bedroom condo.", overview)
         self.assertNotIn("Source-documented amenities", overview)
-        self.assertNotIn("spa", overview.casefold())
+        self.assertNotRegex(overview.casefold(), r"\bspa\b")
+
+    def test_overview_removes_investment_claims_but_keeps_property_description(self):
+        overview = create_listing_from_mcp.property_overview_description(
+            "A furnished 1-bedroom condo with 68 m². This is an investment opportunity "
+            "with strong rental demand and appreciation. Unit for sale (G1) is the "
+            "ground-floor condo, turnkey ready."
+        )
+
+        self.assertIn("A furnished 1-bedroom condo with 68 m².", overview)
+        self.assertIn("Unit (G1) is the ground-floor condo, turnkey ready.", overview)
+        self.assertNotIn("investment", overview.casefold())
+        self.assertNotIn("rental", overview.casefold())
+        self.assertNotIn("appreciation", overview.casefold())
+        self.assertNotIn("for sale", overview.casefold())
+
+    def test_overview_adds_source_facts_without_repeating_description(self):
+        source = (
+            "Unit For Sale: G1\n"
+            "Floor: Ground Floor\n"
+            "Square Feet: 732 sq ft\n"
+            "Total Units in Project: 30\n"
+            "Fully furnished and equipped.\n"
+            "Ground floor has easy access and an indoor-outdoor connection.\n"
+            "The beach and town are 5 minutes away. Ready for immediate use."
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "specs.txt"
+            source_path.write_text(source, encoding="utf-8")
+            document = {
+                "drive_name": "Specs.pdf", "doc_type": "technical_specs",
+                "text_path": str(source_path), "publicly_shareable": 1,
+            }
+            with mock.patch.object(
+                create_listing_from_mcp.db, "get_documents", return_value=[document],
+            ), mock.patch.object(
+                create_listing_from_mcp.catalog, "effective_document_type",
+                return_value="technical_specs",
+            ), mock.patch.object(
+                create_listing_from_mcp, "descriptive_locality_context", return_value="",
+            ), mock.patch.object(
+                create_listing_from_mcp, "_llm", return_value=None,
+            ):
+                overview = create_listing_from_mcp.source_grounded_listing_introduction(
+                    {"slug": "unit", "name": "Unit G1", "property_type": "Condo"},
+                    {
+                        "description": (
+                            "A 30-unit development. Ground-floor unit G1 has 1 bedroom, "
+                            "1 bathroom and 68 m² of interior space, fully furnished "
+                            "and turnkey ready."
+                        ),
+                        "amenities": ["furnished", "spa"],
+                    },
+                    listing_type="Resale",
+                )
+
+        self.assertIn("68 m² (732 sq ft)", overview)
+        self.assertIn("fully furnished, equipped, and turnkey ready", overview)
+        self.assertIn("easy access and an indoor–outdoor connection", overview)
+        self.assertIn("beach and town are described as minutes away", overview)
+        self.assertNotIn("immediate use", overview.casefold())
+        self.assertNotIn("Development size", overview)
+        self.assertNotRegex(overview.casefold(), r"\bspa\b")
+
+    def test_overview_uses_llm_copy_and_replaces_the_fact_list_with_source_values(self):
+        source = (
+            "Unit For Sale: G1\n"
+            "Floor: Ground Floor\n"
+            "Square Feet: 732 sq ft\n"
+            "Total Units in Project: 30\n"
+            "Fully furnished and equipped.\n"
+            "HOA: $2,515 MXN per Month\n"
+            "The beach and town are 5 minutes away. Ready for immediate use."
+        )
+        generated = (
+            "<h2>AAK G1 at Aak Condo Tulum</h2>"
+            "<p>G1 is a ground-floor one-bedroom condo at Aak Condo Tulum, a 30-unit "
+            "development in Region 15, Tulum. The unit has 68 m² of interior space "
+            "and is fully furnished and equipped.</p>"
+            "<h3>Unit and layout</h3>"
+            "<p>The ground-floor layout has direct access and an indoor-outdoor "
+            "connection. The unit is turnkey ready for immediate use. The interior "
+            "is arranged as a single bedroom and a single bathroom, with the living "
+            "space oriented toward the outdoor area. The finishes and furniture are "
+            "included in the delivery.</p>"
+            "<h3>Development and amenities</h3>"
+            "<p>Aak Condo Tulum is a 30-unit development with a jungle setting. "
+            "The development scale keeps the residential setting low-density and "
+            "places the unit within a small community. No shared amenities are "
+            "documented for the development. The monthly HOA fee is MXN 2,515.</p>"
+            "<h3>Property facts</h3><ul><li>stale fact</li></ul>"
+            "<h3>Location</h3><p>Region 15 is a planned residential zone minutes "
+            "from the beach and town.</p>"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "specs.txt"
+            source_path.write_text(source, encoding="utf-8")
+            document = {
+                "drive_name": "Specs.pdf", "doc_type": "technical_specs",
+                "text_path": str(source_path), "publicly_shareable": 1,
+            }
+            prompts = []
+
+            def fake_llm(prompt, max_tokens=1024, json_mode=False):
+                prompts.append(prompt)
+                return generated
+
+            with mock.patch.object(
+                create_listing_from_mcp.db, "get_documents", return_value=[document],
+            ), mock.patch.object(
+                create_listing_from_mcp.catalog, "effective_document_type",
+                return_value="technical_specs",
+            ), mock.patch.object(
+                create_listing_from_mcp, "descriptive_locality_context",
+                return_value="Region 15 is a planned residential zone.",
+            ), mock.patch.object(
+                create_listing_from_mcp, "_llm", side_effect=fake_llm,
+            ):
+                overview = create_listing_from_mcp.source_grounded_listing_introduction(
+                    {"slug": "unit", "name": "AAK G1", "property_type": "Condo",
+                     "location": "Tulum", "zone": "Region 15", "status": "Resale"},
+                    {
+                        "description": "A 30-unit development.",
+                        "amenities": ["furnished"],
+                        "bedrooms_max": 1, "bathrooms": 1,
+                        "size_m2_max": 68, "total_units": 30,
+                        "operating_costs": [{
+                            "type": "hoa", "amount": 2515, "currency": "MXN",
+                            "period": "month",
+                        }],
+                    },
+                    listing_type="Resale",
+                )
+
+        self.assertIn("G1 at Aak Condo Tulum", overview)
+        self.assertIn("interior space", overview)
+        self.assertIn("No shared amenities are documented", overview)
+        self.assertIn("Interior area:", overview)
+        self.assertIn("68 m² (732 sq ft)", overview)
+        self.assertIn("HOA:", overview)
+        self.assertIn("MXN 2,515 per month", overview)
+        self.assertNotIn("stale fact", overview)
+        self.assertNotIn("investment", overview.casefold())
+        self.assertNotIn("rental", overview.casefold())
+        self.assertNotIn("price", overview.casefold())
+        self.assertTrue(prompts)
+        self.assertIn("Do not mention list price", prompts[0])
+        self.assertIn("Property facts", prompts[0])
+
+    def test_overview_rejects_llm_copy_with_investment_language(self):
+        source = (
+            "Unit For Sale: G1\nFloor: Ground Floor\nSquare Feet: 732 sq ft\n"
+            "Fully furnished and equipped. HOA: $2,515 MXN per Month."
+        )
+        generated = (
+            "<h2>AAK G1</h2>"
+            "<p>G1 is a ground-floor condo with 68 m² of interior space and a "
+            "strong investment opportunity with rental demand and appreciation.</p>"
+            "<h3>Unit and layout</h3><p>Fully furnished and equipped.</p>"
+            "<h3>Development and amenities</h3><p>HOA MXN 2,515 per month.</p>"
+            "<h3>Location</h3><p>Region 15, minutes from the beach and town.</p>"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "specs.txt"
+            source_path.write_text(source, encoding="utf-8")
+            document = {
+                "drive_name": "Specs.pdf", "doc_type": "technical_specs",
+                "text_path": str(source_path), "publicly_shareable": 1,
+            }
+            with mock.patch.object(
+                create_listing_from_mcp.db, "get_documents", return_value=[document],
+            ), mock.patch.object(
+                create_listing_from_mcp.catalog, "effective_document_type",
+                return_value="technical_specs",
+            ), mock.patch.object(
+                create_listing_from_mcp, "descriptive_locality_context", return_value="",
+            ), mock.patch.object(
+                create_listing_from_mcp, "_llm", return_value=generated,
+            ):
+                overview = create_listing_from_mcp.source_grounded_listing_introduction(
+                    {"slug": "unit", "name": "Unit G1", "property_type": "Condo",
+                     "status": "Resale"},
+                    {
+                        "description": "A fully furnished 1-bedroom condo.",
+                        "amenities": ["furnished"],
+                        "bedrooms_max": 1, "bathrooms": 1,
+                        "size_m2_max": 68,
+                    },
+                    listing_type="Resale",
+                )
+
+        self.assertIn("Unit G1 Overview", overview)
+        self.assertNotIn("investment", overview.casefold())
+        self.assertNotIn("rental", overview.casefold())
+        self.assertNotIn("appreciation", overview.casefold())
 
     def test_generated_html_converts_markdown_bold(self):
         self.assertEqual(
@@ -1152,7 +1351,8 @@ class ListingPipelineScriptTest(unittest.TestCase):
         search.assert_called_once_with()
         tool.assert_called_once_with(google_search=search.return_value)
         config.assert_called_once_with(
-            tools=[search_tool], temperature=0.0, max_output_tokens=1600,
+            tools=[search_tool], temperature=0.0,
+            max_output_tokens=brief.GEMINI_SEARCH_MAX_OUTPUT_TOKENS,
             response_mime_type="text/plain",
         )
         self.assertEqual(client.models.calls[0]["model"], brief.GEMINI_SEARCH_MODEL)
@@ -1565,6 +1765,26 @@ class ListingPipelineScriptTest(unittest.TestCase):
         self.assertIn("Departamento en Venta", result["investment_thesis_html"])
         self.assertIn("not a market comparison", result["investment_thesis_html"])
         self.assertNotIn("project rejection", result["investment_thesis_html"].casefold())
+
+
+    def test_search_project_entries_accept_objects_not_only_strings(self):
+        brief = complete_listing_from_mcp.rc._gib
+        self.assertEqual(
+            brief._project_names(
+                [{"name": "Project A"}, {"project": "Project B"}, "Project C", {}]
+            ),
+            ["Project A", "Project B", "Project C"],
+        )
+
+    def test_nested_template_panel_keeps_required_section_label(self):
+        brief = complete_listing_from_mcp.rc._gib
+        html = (
+            '<li><span>💰</span><div><strong>Financial Logic</strong> '
+            "The annual return is 8%.</div></li>"
+        )
+        rendered = brief._sanitize_unbacked_returns(html, [])
+        self.assertIn("Financial Logic", rendered)
+        self.assertNotIn("8%", rendered)
 
 
 if __name__ == "__main__":

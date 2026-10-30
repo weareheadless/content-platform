@@ -976,7 +976,8 @@ class OperationsDbTest(unittest.TestCase):
             "property_listing_pipeline_block_reason", return_value=None,
         ):
             queued = operations_service.publish_listing(
-                dev["slug"], confirmation="publish-listing:alpha", actor="test",
+                dev["slug"], confirmation="refresh-overview:alpha", actor="test",
+                refresh_overview=True, sync_wix=False,
             )
 
         class Response:
@@ -1017,20 +1018,21 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(db.get_job(queued["job"]["id"])["status"], "succeeded")
         self.assertFalse(pipeline.call_args.kwargs["force_full"])
+        self.assertTrue(pipeline.call_args.kwargs["refresh_overview"])
         self.assertEqual(
             publish_requests.call_args_list[0].args[1],
             f"{operations_service.webflow_service.webflow.API_BASE}/collections/docs/items/publish",
         )
         self.assertEqual(result["progress"]["stage"], "complete")
-        self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 2)
+        self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 1)
         self.assertIsNotNone(db.get_latest_publication_revision("alpha", "mcp"))
         self.assertIsNotNone(db.get_latest_publication_revision("alpha", "webflow"))
         wix_jobs = [j for j in db.list_jobs(dev_slug="alpha")
                     if j["job_type"] == "sync_wix_listing"]
-        self.assertEqual(len(wix_jobs), 1)
+        self.assertEqual(wix_jobs, [])
         self.assertEqual(
-            db._decode_json(wix_jobs[0]["progress_json"])["trigger"],
-            "webflow_publication",
+            result["progress"]["webflow_publication"]["wix_sync"]["status"],
+            "skipped",
         )
         self.assertEqual(
             {event["stage"] for event in db.get_job_events(queued["job"]["id"])},

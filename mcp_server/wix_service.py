@@ -9,15 +9,20 @@ from __future__ import annotations
 
 import html
 import hashlib
+import logging
+import os
 import re
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 import requests
 
-from . import catalog, config, db, rental_listing, wix_content
+from . import catalog, config, db, extract_info, links, rental_listing, wix_content, wix_translation
+
+log = logging.getLogger(__name__)
 
 _LEGACY_FIELD_MAPPING = wix_content.legacy_field_mapping()
 WIX_FIELD_BY_KEY = {
@@ -233,7 +238,12 @@ def build_fields(dev: dict, payload: dict | None = None, *,
             structured.get("rental_price"),
         ) or ""
     else:
-        price_range = str(structured.get("price_range") or development.get("price_range") or "").strip()
+        price_range = str(
+            wix_content.usd_price_display(structured)
+            or structured.get("price_range")
+            or development.get("price_range")
+            or ""
+        ).strip()
     if price_range:
         fields[WIX_FIELD_BY_KEY["price"]] = price_range
         fields[WIX_FIELD_BY_KEY["price_range"]] = price_range
@@ -251,8 +261,11 @@ def build_fields(dev: dict, payload: dict | None = None, *,
         raw_type = raw_status if raw_status.casefold() in {
             "resale", "re-sale", "presale", "pre-sale", "pre sale", "rental", "rent",
         } else None
-    if raw_type:
-        fields[WIX_FIELD_BY_KEY["listing_type"]] = str(raw_type).strip()
+    # A listing with no presale/resale/rental category is a presale by house
+    # convention, so the CMS item always carries a usable type.
+    resolved_type = extract_info.resolve_listing_type(raw_type)
+    if resolved_type:
+        fields[WIX_FIELD_BY_KEY["listing_type"]] = resolved_type
 
     housing_type = dev.get("property_type") or development.get("property_type")
     if not housing_type and rental:
@@ -350,8 +363,9 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     ):
         if fact_structured.get(key) is None and payload.get(key) is not None:
             fact_structured[key] = payload[key]
+    # Investment/ROI analysis belongs to CasaMigo, not the Wix listing.
     amenities_html = wix_content.ensure_property_fact_bullets(
-        amenities_html, fact_structured, include_financial=not rental,
+        amenities_html, fact_structured, include_financial=False,
     )
     if amenities_html:
         fields[WIX_FIELD_BY_KEY["amenities_html"]] = amenities_html
@@ -395,8 +409,25 @@ def preview(dev_slug: str) -> dict:
     if not dev:
         raise ValueError(f"unknown development: {dev_slug}")
     payload = _rental_payload(dev, catalog.build_payload(dev))
+    _inherit_webflow_listing_type(dev, payload)
     generated_content = wix_content.get_or_generate(dev, payload)
     fields = build_fields(dev, payload, generated_content=generated_content)
+    spanish_preview = None
+    if config.WIX_SPANISH_ENABLED:
+        try:
+            spanish_content = wix_translation.get_or_generate(
+                dev, payload, generated=generated_content,
+            )
+            spanish_preview = {
+                "locale": config.WIX_SPANISH_LOCALE,
+                "fields": wix_translation.translation_fields(
+                    fields, spanish_content,
+                    source=wix_content.legacy_source_payload(dev, payload),
+                ),
+            }
+        except wix_translation.WixTranslationError as exc:
+            spanish_preview = {"locale": config.WIX_SPANISH_LOCALE,
+                               "error": str(exc)}
     link = db.get_wix_link(dev_slug)
     return {
         "dev_slug": dev_slug,
@@ -413,6 +444,7 @@ def preview(dev_slug: str) -> dict:
         "last_sync_error": link.get("last_sync_error") if link else None,
         "field_count": len(fields),
         "fields": fields,
+        "spanish": spanish_preview,
         "content_generation": "legacy_writer_mcp_source_adapter",
         "media_images_available": len(payload.get("gallery") or []),
         "document_links_available": sum(
@@ -473,6 +505,86 @@ def _image_uri(file_data: dict, title: str) -> str:
         extension = str(system_filename).rsplit(".", 1)[-1]
         safe_title += f".{extension}"
     return f"wix:image://v1/{system_filename}/{safe_title}#originWidth={width}&originHeight={height}"
+
+
+def _fresh_media_url(image: dict, source_doc: dict | None) -> str:
+    """Build a source URL that Wix can fetch right now.
+
+    Payload gallery URLs are signed with a 24-hour expiry. Jobs may reuse a
+    pinned payload days later, so importing its URL produces a failed media
+    file (HTTP 410) and a broken image. Prefer a freshly signed URL for the
+    local file; only fall back to the payload URL while its signature is valid.
+    """
+    local_path = str((source_doc or {}).get("local_path") or "").strip()
+    if local_path:
+        signed = links.make_document_url(local_path)
+        if signed.startswith("http"):
+            return signed
+    url = str((image or {}).get("url") or "").strip()
+    if not url:
+        return ""
+    expiry = re.search(r"[?&]exp=(\d+)", url)
+    if expiry and int(expiry.group(1)) <= time.time() + 60:
+        return ""
+    return url
+
+
+def _wait_for_wix_media(file_id: str, headers: dict,
+                        timeout_seconds: int = 90) -> dict:
+    """Wait until Wix has fetched and processed an imported image."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        response = _request(
+            requests.get,
+            f"{config.WIX_API_BASE}/site-media/v1/files/{file_id}",
+            headers=headers,
+        )
+        file_data = response.get("file") or {}
+        status = str(file_data.get("operationStatus") or "").upper()
+        try:
+            size = int(file_data.get("sizeInBytes") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if status in {"READY", "COMPLETED"} and size > 0:
+            return file_data
+        if status in {"FAILED", "ERROR"}:
+            raise WixSyncError(
+                "Wix could not fetch or process a listing photo; refusing to write a broken image"
+            )
+        if time.monotonic() >= deadline:
+            raise WixSyncError(
+                "Wix did not finish importing a listing photo in time; refusing to write a broken image"
+            )
+        time.sleep(2)
+
+
+def _import_wix_media(url: str, alt: str, folder_id: str,
+                      headers: dict, *, attempts: int = 3) -> dict:
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        response = _request(
+            requests.post,
+            f"{config.WIX_API_BASE}/site-media/v1/files/import",
+            headers=headers,
+            json={"url": url, "displayName": alt[:100],
+                  "parentFolderId": folder_id, "private": False},
+        )
+        file_data = response.get("file") or {}
+        file_id = str(file_data.get("id") or "")
+        if not file_data or not file_id:
+            raise WixSyncError("Wix media import did not return a file")
+        try:
+            return _wait_for_wix_media(file_id, headers)
+        except WixSyncError as exc:
+            last_error = exc
+            log.warning(
+                "Wix media import attempt %d/%d failed for %r", attempt, attempts, alt,
+            )
+            if attempt < attempts:
+                time.sleep(3)
+    raise WixSyncError(
+        f"Wix could not import listing photo {alt!r} after {attempts} attempts: {last_error}"
+    )
 
 
 def _wix_media_folder_name(dev: dict) -> str:
@@ -562,6 +674,8 @@ def _move_cached_project_media(dev_slug: str, folder_id: str, headers: dict) -> 
     moved_count = 0
     for cached in db.list_wix_media_cache(dev_slug, site_id=config.WIX_SITE_ID):
         file_data = cached.get("file") or {}
+        if str(file_data.get("operationStatus") or "").upper() == "FAILED":
+            continue
         moved = _move_wix_media_file(file_data, folder_id, headers)
         if moved == file_data:
             continue
@@ -592,35 +706,44 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
         source_key = str((source_doc or {}).get("drive_file_id") or (source_doc or {}).get("local_path") or "")
         if not url or not source_key:
             continue
+        alt = str(image.get("caption") or name or f"{dev['name']} photo")
         cached = db.get_wix_media_cache(dev["slug"], source_key, site_id=config.WIX_SITE_ID)
-        if cached:
-            image_uri = cached["wix_image_uri"]
-            file_data = _move_wix_media_file(cached["file"], folder_id, headers)
-            if file_data != cached["file"]:
-                db.save_wix_media_cache(
-                    dev["slug"], source_key, site_id=config.WIX_SITE_ID,
-                    wix_image_uri=image_uri, file_data=file_data,
+        file_data = {}
+        image_uri = ""
+        if cached and (cached.get("file") or {}).get("id"):
+            try:
+                file_data = _wait_for_wix_media(
+                    str(cached["file"]["id"]), headers, timeout_seconds=20,
                 )
-        else:
-            alt = str(image.get("caption") or name or f"{dev['name']} photo")
-            response = _request(
-                requests.post,
-                f"{config.WIX_API_BASE}/site-media/v1/files/import",
-                headers=headers,
-                json={"url": url, "displayName": alt[:100],
-                      "parentFolderId": folder_id, "private": False},
-            )
-            file_data = response.get("file") or {}
-            if not file_data:
-                raise WixSyncError("Wix media import did not return a file")
+                image_uri = str(cached.get("wix_image_uri") or "")
+            except WixSyncError:
+                log.warning(
+                    "Discarding failed cached Wix media for %s (%s)", dev["slug"], name,
+                )
+                cached = None
+        if not cached or not image_uri:
+            source_url = _fresh_media_url(image, source_doc)
+            if not source_url:
+                log.warning(
+                    "Skipping Wix photo %s for %s: source URL expired and no local file is available",
+                    name, dev["slug"],
+                )
+                continue
+            file_data = _import_wix_media(source_url, alt, folder_id, headers)
             image_uri = _image_uri(file_data, f"{dev['slug']}-{index + 1}")
             db.save_wix_media_cache(
                 dev["slug"], source_key, site_id=config.WIX_SITE_ID,
                 wix_image_uri=image_uri, file_data=file_data,
             )
-        alt = str(image.get("caption") or name or f"{dev['name']} photo")
+        else:
+            moved = _move_wix_media_file(file_data, folder_id, headers)
+            if moved != file_data:
+                db.save_wix_media_cache(
+                    dev["slug"], source_key, site_id=config.WIX_SITE_ID,
+                    wix_image_uri=image_uri, file_data=moved,
+                )
         result.append({
-            "type": "image", "src": image_uri, "title": None,
+            "type": "image", "src": image_uri, "title": "",
             "description": alt, "alt": alt,
             "slug": re.sub(r"[^a-zA-Z0-9]+", "-", f"{dev['slug']}-{index + 1}").strip("-").lower(),
             "settings": {},
@@ -762,6 +885,62 @@ def _find_item_by_id(item_id: str, headers: dict) -> dict | None:
     return None
 
 
+def _webflow_listing_type(dev: dict) -> str | None:
+    """Read the operator-approved listing type from the linked Webflow listing.
+
+    The MCP source documents do not always state whether a sale is presale or
+    resale. When the same development already has a verified Webflow Property
+    Listing with a listing_type reference, that value is authoritative: it was
+    reviewed when the listing was published. Never invent a type here.
+    """
+    slug = dev.get("slug")
+    if not slug:
+        return None
+    link = db.get_webflow_link(slug, "property_listings")
+    if not link or link.get("link_state") != "verified" or not link.get("item_id"):
+        return None
+    try:
+        from . import extract_info, webflow, webflow_service
+
+        response = requests.get(
+            f"{webflow.API_BASE}/collections/{config.WEBFLOW_PROPERTY_COLLECTION_ID}"
+            f"/items/{quote(link['item_id'], safe='')}",
+            headers=webflow._headers(), timeout=30,
+        )
+        response.raise_for_status()
+        field_data = response.json().get("fieldData") or {}
+        type_id = webflow_service._reference_id(field_data.get("listing-type"))
+        if not type_id:
+            return None
+        types_collection = os.getenv("WEBFLOW_LISTING_TYPES_COLLECTION_ID")
+        if not types_collection:
+            return None
+        type_names = {}
+        for item in webflow_service._fetch_collection_items(types_collection):
+            name = (item.get("fieldData") or {}).get("name")
+            if item.get("id") and name:
+                type_names[item["id"]] = name
+        return extract_info.normalize_listing_type(type_names.get(type_id))
+    except Exception:
+        log.warning("Could not read Webflow listing type for %s", slug, exc_info=True)
+        return None
+
+
+def _inherit_webflow_listing_type(dev: dict, payload: dict) -> str | None:
+    """Fill an unclassified sale from the verified Webflow listing, if any."""
+    structured = payload.get("structured") or {}
+    if structured.get("listing_type"):
+        return structured["listing_type"]
+    if wix_content.is_rental_listing(dev, structured):
+        return "Rental"
+    listing_type = _webflow_listing_type(dev)
+    if listing_type in {"Resale", "Presale"}:
+        structured["listing_type"] = listing_type
+        payload["structured"] = structured
+        log.info("Inherited Webflow listing type %s for %s", listing_type, dev.get("slug"))
+    return listing_type
+
+
 def sync_development(dev_slug: str, *, confirmation: str,
                      payload_override: dict | None = None,
                      generated_content_override: dict | None = None) -> dict:
@@ -774,12 +953,20 @@ def sync_development(dev_slug: str, *, confirmation: str,
     dev = db.get_development(dev_slug)
     payload = payload_override if isinstance(payload_override, dict) else catalog.build_payload(dev)
     payload = _rental_payload(dev, payload)
+    _inherit_webflow_listing_type(dev, payload)
     generated_content = (
         generated_content_override if isinstance(generated_content_override, dict)
         else wix_content.get_or_generate(dev, payload)
     )
     fields = build_fields(dev, payload, copy_source_pdfs=True,
                           generated_content=generated_content)
+    # Spanish copy is generated before the CMS write so a writer failure aborts
+    # the sync instead of leaving an English-only item live on a bilingual site.
+    spanish_content = None
+    if config.WIX_SPANISH_ENABLED:
+        spanish_content = wix_translation.get_or_generate(
+            dev, payload, generated=generated_content,
+        )
     headers = _headers()
     gallery = _gallery_items(dev, payload, headers)
     if gallery:
@@ -879,6 +1066,19 @@ def sync_development(dev_slug: str, *, confirmation: str,
         last_sync_status="draft_saved" if is_draft else "succeeded",
         last_sync_error=None, last_synced_at=now,
     )
+    spanish = None
+    if spanish_content is not None:
+        # The English item is already live, so a Spanish write failure is
+        # reported on the result instead of failing an otherwise complete sync.
+        try:
+            spanish = wix_translation.sync_translation(
+                dev, payload, item_id, fields=fields, content=spanish_content,
+            )
+        except wix_translation.WixTranslationError as exc:
+            log.warning("Spanish Wix copy was not written for %s: %s", dev_slug, exc)
+            spanish = {"status": "failed", "locale": config.WIX_SPANISH_LOCALE,
+                       "error": str(exc)}
     return {"status": "succeeded", "action": action, "item_id": item_id,
             "published": not is_draft, "draft": is_draft,
-            "fields_written": len(fields), "images_imported_or_reused": len(gallery)}
+            "fields_written": len(fields), "images_imported_or_reused": len(gallery),
+            "spanish": spanish}

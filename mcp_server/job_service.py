@@ -38,7 +38,13 @@ def enqueue(job_type: str, dev_slug: str | None = None, *,
                 raise ValueError("Webflow publication confirmation is required")
         if job_type == "publish_listing":
             confirmation = (progress or {}).get("confirmation")
-            prefix = "full-republish:" if (progress or {}).get("full_republish") else "publish-listing:"
+            prefix = (
+                "refresh-brochure:" if (progress or {}).get("refresh_brochure") else
+                "refresh-neighborhood:" if (progress or {}).get("refresh_neighborhood") else
+                "refresh-overview:" if (progress or {}).get("refresh_overview") else
+                "full-republish:" if (progress or {}).get("full_republish") else
+                "publish-listing:"
+            )
             if confirmation != f"{prefix}{dev_slug}":
                 raise ValueError("listing publication confirmation is required")
         if job_type == "sync_wix_listing":

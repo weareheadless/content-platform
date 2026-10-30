@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 from html.parser import HTMLParser
 from pathlib import Path
@@ -32,6 +33,12 @@ LISTING_PUBLICATION_JOB = "publish_listing"
 AUTOMATIC_LISTING_UPDATE_JOB = "auto_update_listing"
 LISTING_PUBLICATION_CONFIRMATION_PREFIX = "publish-listing:"
 FULL_REPUBLISH_CONFIRMATION_PREFIX = "full-republish:"
+OVERVIEW_REFRESH_CONFIRMATION_PREFIX = "refresh-overview:"
+NEIGHBORHOOD_REFRESH_CONFIRMATION_PREFIX = "refresh-neighborhood:"
+BROCHURE_REFRESH_CONFIRMATION_PREFIX = "refresh-brochure:"
+# Bump when source_grounded_listing_introduction changes so an approved
+# Overview refresh is not deduplicated against output from an earlier writer.
+OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
 _AUTO_LINK_ITEMS_TTL_SECONDS = 30.0
@@ -1446,8 +1453,19 @@ def _stale_projection_slugs(conn) -> list[str]:
     return [row[0] for row in rows if row[0]]
 
 
+_INIT_LOCK = threading.Lock()
+
+
 def initialize() -> None:
     """Initialize the additive projection once for the application process."""
+    # Single-flight: every /operations request calls this, so without a lock a
+    # stale projection turns each concurrent request into its own full
+    # rebuild of all developments, saturating the worker thread pool.
+    with _INIT_LOCK:
+        _initialize_locked()
+
+
+def _initialize_locked() -> None:
     config.ensure_dirs()
     db.init_db()
     conn = db.get_conn()
@@ -2117,11 +2135,28 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
 
 
 def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
-                    actor: str = "admin", full_republish: bool = False) -> dict:
+                    actor: str = "admin", full_republish: bool = False,
+                    refresh_overview: bool = False,
+                    refresh_neighborhood: bool = False,
+                    refresh_brochure: bool = False,
+                    sync_wix: bool = True) -> dict:
     """Queue the explicit MCP-to-Webflow publication workflow."""
     _dev(dev_slug)
-    prefix = (FULL_REPUBLISH_CONFIRMATION_PREFIX if full_republish
-              else LISTING_PUBLICATION_CONFIRMATION_PREFIX)
+    if full_republish and refresh_overview:
+        raise ValueError("overview-only refresh cannot be combined with full republish")
+    if full_republish and refresh_neighborhood:
+        raise ValueError("neighborhood-only refresh cannot be combined with full republish")
+    if refresh_overview and refresh_neighborhood:
+        raise ValueError("only one section can be refreshed at a time")
+    if refresh_brochure and (refresh_overview or refresh_neighborhood or full_republish):
+        raise ValueError("brochure formatting cannot be combined with another refresh")
+    prefix = (
+        BROCHURE_REFRESH_CONFIRMATION_PREFIX if refresh_brochure else
+        NEIGHBORHOOD_REFRESH_CONFIRMATION_PREFIX if refresh_neighborhood else
+        OVERVIEW_REFRESH_CONFIRMATION_PREFIX if refresh_overview else
+        FULL_REPUBLISH_CONFIRMATION_PREFIX if full_republish else
+        LISTING_PUBLICATION_CONFIRMATION_PREFIX
+    )
     expected = f"{prefix}{dev_slug}"
     if confirmation != expected:
         raise ValueError("listing publication confirmation is required")
@@ -2146,17 +2181,27 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
         "confirmation": confirmation,
         "stage": "queued",
         "full_republish": bool(full_republish),
+        "refresh_overview": bool(refresh_overview),
+        "refresh_neighborhood": bool(refresh_neighborhood),
+        "refresh_brochure": bool(refresh_brochure),
+        "sync_wix": bool(sync_wix),
         "mcp_draft_id": draft["id"],
         "mcp_revision": draft["revision"],
         "mcp_content_hash": draft["content_hash"],
         "checkpoints": {},
     }
+    publication_mode = (
+        "brochure" if refresh_brochure else
+        "neighborhood" if refresh_neighborhood else
+        f"overview-v{OVERVIEW_REFRESH_WRITER_VERSION}" if refresh_overview else
+        "full" if full_republish else "normal"
+    )
     job = job_service.enqueue(
         LISTING_PUBLICATION_JOB, dev_slug, requested_by=actor,
         progress=progress,
         idempotency_key=(
-            f"{LISTING_PUBLICATION_JOB}:{dev_slug}:"
-            f"{'full' if full_republish else 'normal'}:"
+            f"{LISTING_PUBLICATION_JOB}:{dev_slug}:{publication_mode}:"
+            f"{'wix' if sync_wix else 'webflow-only'}:"
             f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"
         ),
     )
@@ -2319,6 +2364,9 @@ def complete_listing_publication(job: dict) -> dict:
             dev_slug, actor=job.get("requested_by") or "worker",
             mcp_payload=mcp_draft.get("effective_payload") or {},
             force_full=bool(progress.get("full_republish")),
+            refresh_overview=bool(progress.get("refresh_overview")),
+            refresh_neighborhood=bool(progress.get("refresh_neighborhood")),
+            refresh_brochure=bool(progress.get("refresh_brochure")),
         )
         if result.get("status") == "ambiguous":
             _publication_review(
@@ -2381,7 +2429,9 @@ def complete_listing_publication(job: dict) -> dict:
     if webflow_draft is None:
         webflow_draft = materialize_webflow_draft(
             dev_slug, mcp_draft, actor=job.get("requested_by") or "worker",
-            force_new=bool(progress.get("full_republish")),
+            force_new=bool(
+                progress.get("full_republish") or progress.get("refresh_overview")
+            ),
         )
         progress.update({
             "webflow_draft_id": webflow_draft["id"],
@@ -2518,8 +2568,6 @@ def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict)
     are reported in the publication result, but do not roll back or fail a
     Webflow publication that has already been verified live.
     """
-    from . import wix_content, wix_service
-
     dev_slug = job.get("dev_slug")
     revision_id = publication_revision.get("id")
     if not dev_slug or not revision_id:
@@ -2528,8 +2576,17 @@ def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict)
             "reason": "verified Webflow publication revision is unavailable",
         }
 
-    dev = _dev(dev_slug)
     progress = db._decode_json(job.get("progress_json")) or {}
+    if progress.get("sync_wix") is False:
+        return {
+            "status": "skipped",
+            "reason": "Wix synchronization was explicitly disabled for this publication",
+            "publication_revision_id": revision_id,
+        }
+
+    from . import wix_content, wix_service
+
+    dev = _dev(dev_slug)
     mcp_draft = None
     if progress.get("mcp_draft_id") is not None:
         mcp_draft = db.get_publication_draft(

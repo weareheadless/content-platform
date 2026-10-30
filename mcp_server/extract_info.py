@@ -807,6 +807,20 @@ def normalize_listing_type(value: object) -> str | None:
     return None
 
 
+def resolve_listing_type(value: object) -> str | None:
+    """Return the listing type used for copy, defaulting to presale.
+
+    Operators treat a listing with no presale/rental/resale category as a
+    presale. Anything the source does state is preserved; only an unclassified
+    value (or the non-sale "Development" label) falls back to the default.
+    """
+    normalized = normalize_listing_type(value)
+    if normalized in {"Presale", "Resale", "Rental"}:
+        return normalized
+    default = normalize_listing_type(config.DEFAULT_LISTING_TYPE)
+    return default if default in {"Presale", "Resale", "Rental"} else normalized
+
+
 def _listing_type_facts(text: str) -> dict:
     """Classify only source-supported presale/resale language and retain quotes."""
     text = public_document_text(text)
@@ -906,11 +920,16 @@ _BEDROOM_TOKEN_RE = re.compile(
     r"(?i)(\d+)\s*[- ]?\s*(?:bedrooms?|bed|rec[aá]maras?|dormitorios?)\b"
 )
 _BATHROOM_COUNT_RE = re.compile(
-    r"(?i)(\d+(?:[.,]\d+)?)\s*[- ]?\s*(?:full\s*)?bathrooms?\b"
+    # Same fix as _GARAGE_COUNT_RE: anchor and bound the leading digit run so
+    # the engine cannot backtrack across every digit position in a long doc.
+    r"(?i)\b(\d{1,2}(?:[.,]\d+)?)\s*[- ]?\s*(?:full\s*)?bathrooms?\b"
 )
 _BATHROOM_LABEL_RE = re.compile(r"(?i)\bbathrooms?\s*[:\-]\s*(\d+(?:[.,]\d+)?)\b")
 _GARAGE_COUNT_RE = re.compile(
-    r"(?i)(\d+)\s*[- ]?\s*(?:car|vehicle)?\s*(?:garage|garages|cochera|cocheras)\b"
+    # Anchor the digit run and cap it at two digits. The previous `(\d+)`
+    # with floating `\s*` groups backtracked catastrophically on long
+    # brochures (31s on a single 97KB PDF), stalling the operations rebuild.
+    r"(?i)\b(\d{1,2})\s*[- ]?\s*(?:car|vehicle)?\s*(?:garage|garages|cochera|cocheras)\b"
 )
 _GARAGE_LABEL_RE = re.compile(
     r"(?i)(?:garage|cochera)\s*[:\-]\s*(\d+)\s*(?:cars?|coches?|autos?)?\b"
@@ -1012,9 +1031,23 @@ def _area_number(value: str) -> float | None:
 
 
 def bedroom_values(unit_types: str | None) -> list[int]:
-    """Return documented bedroom counts, including explicitly convertible options."""
+    """Return documented bedroom counts, including explicit lists and ranges."""
     text = str(unit_types or "")
     values = {int(value) for value in _BEDROOM_TOKEN_RE.findall(text)}
+    # "2 & 3 Bedroom Residences", "1, 2 and 3 Bedrooms", and "2-3 bedrooms"
+    # are ranges, not just the last number before the bedroom keyword.
+    for match in re.finditer(
+        r"(?i)(studio|\d+(?:\s*(?:,|&|/|and|or|-|to)\s*\d+)*)"
+        r"\s*[- ]?\s*(?:bedrooms?|bed|rec[aá]maras?|dormitorios?)\b",
+        text,
+    ):
+        token = match.group(1).casefold()
+        if token.startswith("studio"):
+            values.add(0)
+        else:
+            values.update(int(number) for number in re.findall(r"\d+", token))
+    if re.search(r"(?i)\bstudios?\b", text):
+        values.add(0)
     labeled = re.search(
         r"(?i)(?:bedrooms?|rec[aá]maras?|dormitorios?)\s*[:\-]\s*(\d+)", text,
     )

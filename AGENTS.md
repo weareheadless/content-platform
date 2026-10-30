@@ -121,6 +121,31 @@ For an explicitly requested complete rebuild of all rich sections, use
 `full_republish=True` with confirmation `full-republish:<slug>`. Do not use this
 as a shortcut around source validation.
 
+For an explicitly requested Overview-only correction on an existing sale or
+presale listing, use the durable `publish_listing` workflow with
+`refresh_overview=True`, confirmation `refresh-overview:<slug>`, and
+`sync_wix=False` when Wix must not be updated. This runs the source-grounded
+Overview stage only, then publishes and verifies the Webflow item; it does not
+regenerate the investment brief, other rich sections, or gallery, and it does
+not enqueue a Wix child job. Do not use `full_republish=True` for this narrow
+correction.
+
+For an explicitly requested neighborhood/POI correction, use the durable
+`publish_listing` workflow with `refresh_neighborhood=True`, confirmation
+`refresh-neighborhood:<slug>`, and `sync_wix=False` when Wix must not be
+updated. It regenerates only the Webflow neighborhood section. Neighborhood
+lookups intentionally use one Google Text Search per phase (doorstep and wider
+neighborhood) plus one Distance Matrix call per phase, with a shared 90-day
+cache at `/REAIupdate/data/geospatial_api_cache.json`. Do not replace this with
+per-keyword fan-out without accounting for catalog-wide API cost.
+
+For an explicitly requested brochure-style presentation refresh, use the
+durable `publish_listing` workflow with `refresh_brochure=True`, confirmation
+`refresh-brochure:<slug>`, and `sync_wix=False` when Wix must not be updated.
+It reformats the existing Overview, Vision, amenities, and neighborhood HTML
+with the shared `mcp_server.brochure_html` templates; it does not regenerate
+copy, media, pricing, or investment analysis.
+
 Copy, CMS fields, and gallery/media are generated and selected by the pipeline.
 Do not hand-write or patch listing copy, pick replacement photos, or call
 `mcpctl webflow create`, `complete_listing_from_mcp.py`, or
@@ -142,8 +167,12 @@ and should not be duplicated. After worker-code changes, restart the existing
 worker (`pm2 restart mcp_jobs`) when no job is active so it loads the current
 implementation.
 
-For sale listings, only propagate `Resale`/`Presale` when supported by source
-evidence. Unknown type stays unknown; do not default it to `Presale`. If Wix
+For sale listings, propagate `Resale`/`Presale` when the source supports it. A
+listing with no presale/resale/rental category is treated as a `Presale` by
+house convention (`MCP_DEFAULT_LISTING_TYPE`, resolved by
+`extract_info.resolve_listing_type`), so Wix copy and the CMS `type` field are
+never blocked on a missing label; this matches the Webflow listing pipeline,
+which already falls back to `Presale` for an unclassified sale. If Wix
 copy-generation prompts or mappings change, bump the `writer_version` used in
 `wix_content._source_hash`, then restart `mcp_jobs` before running publication so
 cached copy is regenerated. If the researched investment brief generator or
@@ -158,8 +187,24 @@ publish status must be verified from Wix readback rather than inferred from a
 successful sync response. Media assets are stored in the Wix Media Manager
 folder for the verified parent project (AAK G01 uses `AAK`); existing cached
 files are moved there through Wix's media-file update API. Gallery image titles
-stay blank, while source-backed description/alt metadata and the listing's SEO
-meta description are preserved.
+must be an empty string (not `null`, which breaks manual gallery editing in
+Wix), while source-backed description/alt metadata and the listing's SEO meta
+description are preserved.
+
+The Wix site is bilingual: English is the primary locale and Spanish is served
+under `/es`. Every Wix sync also writes `es` translation content for the same
+CMS item through `mcp_server.wix_translation` (schema `Recipes`, locale `es`),
+regenerating the copy from the same MCP source the English copy uses rather than
+translating the English HTML. Spanish is generated before the CMS write so a
+writer failure aborts the sync instead of leaving an English-only item live; a
+translation-content write failure is reported on the sync result instead of
+failing an otherwise complete English publish. Do not hand-write Spanish copy or
+create a second CMS item per locale — Wix resolves `es` pages from translation
+content, and untranslated fields fall back to English. Existing listings without
+Spanish are backfilled with
+`scripts/backfill_wix_spanish.py` (`--dry-run`, `--dev`, `--limit`, `--force`);
+items with no MCP source are reported as unmapped and left untouched. Bump
+`wix_translation.WRITER_VERSION` when the Spanish prompts change.
 
 ## Rental listings: separate Wix-only pipeline
 
@@ -208,3 +253,17 @@ catalog databases, or generated data. If `git remote -v` is empty, do not guess 
 repository or push to a neighboring project. Ask for the canonical MCP SSH URL
 or have the operator configure it, then push the intended branch and verify the
 remote commit.
+
+## Rental listing repopulation from Google Drive
+
+- One-input rental workflow: `python3 scripts/create_rental_listing_from_drive.py '<drive-folder-url>' [--google-maps-url '<maps-url>']`.
+- The Drive folder must already have a current `development_drive_mappings` row for the rental slug. Resolve it from `developments.drive_url` / `drive_folder_id`, never guess a folder ID.
+- Default text provider may fail with `Invalid model name passed in model=deepseek-ai/DeepSeek-V4-Flash`. For this site use:
+  ```bash
+  export MCP_TEXT_PROVIDER=openrouter
+  export MCP_LLM_TEXT_MODEL=google/gemini-3.1-flash-lite
+  ```
+- The script writes the Wix listing through `wix_service.sync_development`, including galleries, address/map pin, units and copy. It may publish the Wix item.
+- The Drive source is authoritative for monthly rent. If the approved public price differs from the source document, update the Drive source or add a verified override before rerunning; otherwise a later run will overwrite the manual correction.
+- After running, verify the Wix item's routing fields, gallery, address, and both English/Spanish detail URLs. Do not use partial `PUT` for corrections.
+

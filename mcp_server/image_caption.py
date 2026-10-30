@@ -84,7 +84,7 @@ CLASSIFY_IMAGE_PROMPT = (
 def _vision_json(messages: list) -> dict | None:
     """Call the vision model for a small JSON answer, with budget escalation.
 
-    The Entrim vision model (Qwen3.6-27B) is a reasoning model that burns its
+    The Entrim vision model (Qwen3.8-27B) is a reasoning model that burns its
     output budget on chain-of-thought — with a small max_tokens it hits
     finish='length' with EMPTY content (the JSON never appears). We use a high
     floor (IMAGE_CAPTION_MAX_TOKENS, 8000 by default) and escalate 2x on

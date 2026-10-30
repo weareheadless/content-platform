@@ -561,6 +561,29 @@ class WebflowLinkSafetyTest(_CatalogDbTest):
         patch_request.assert_not_called()
 
 
+class CatalogBedroomReconciliationTest(unittest.TestCase):
+    def test_typed_range_widens_collapsed_extraction_bounds(self):
+        self.assertEqual(
+            catalog._reconcile_bedroom_bounds(
+                3, 3, "2 & 3 Bedroom Residences",
+                "2 & 3 Bedroom Residences with area relaxation",
+            ),
+            (2, 3),
+        )
+
+    def test_typed_range_fills_missing_bounds(self):
+        self.assertEqual(
+            catalog._reconcile_bedroom_bounds(None, None, "1, 2 and 3 Bedrooms"),
+            (1, 3),
+        )
+
+    def test_no_typed_range_preserves_extraction(self):
+        self.assertEqual(
+            catalog._reconcile_bedroom_bounds(2, 2, None, None),
+            (2, 2),
+        )
+
+
 class PropertyListingSyncTest(_CatalogDbTest):
     def test_rich_text_converts_markdown_bold_without_allowing_raw_html(self):
         self.assertEqual(
@@ -773,6 +796,144 @@ class PropertyListingSyncTest(_CatalogDbTest):
                 webflow_service.run_property_listing_pipeline("alpha")
 
         webflow_stage.assert_not_called()
+
+    def test_overview_refresh_runs_only_the_overview_stage(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[item], [item]]), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"amenities": [], "description": "A home"}), \
+             mock.patch.object(
+                 webflow_service.subprocess, "run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as stage, \
+             mock.patch.object(webflow_service, "run_investment_analysis_stage") as analysis, \
+             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output",
+                               return_value={"verified": True}):
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_overview=True,
+            )
+
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["overview_refresh"])
+        self.assertEqual(result["pipeline"], ["refresh_overview"])
+        self.assertEqual(stage.call_count, 1)
+        command = stage.call_args.args[0]
+        self.assertTrue(command[1].endswith("create_listing_from_mcp.py"))
+        self.assertIn("--refresh-overview", command)
+        self.assertIn("--no-publish", command)
+        self.assertNotIn("--force-full", command)
+        self.assertNotIn("--refresh-images", command)
+        analysis.assert_not_called()
+
+    def test_neighborhood_refresh_runs_only_the_completion_stage(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[item], [item]]), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"amenities": [], "description": "A home"}), \
+             mock.patch.object(
+                 webflow_service.subprocess, "run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as stage, \
+             mock.patch.object(webflow_service, "run_investment_analysis_stage") as analysis, \
+             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output",
+                               return_value={"verified": True}):
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_neighborhood=True,
+            )
+
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["neighborhood_refresh"])
+        self.assertEqual(result["pipeline"], ["refresh_neighborhood"])
+        self.assertEqual(stage.call_count, 1)
+        command = stage.call_args.args[0]
+        self.assertTrue(command[1].endswith("complete_listing_from_mcp.py"))
+        self.assertIn("--refresh-neighborhood", command)
+        self.assertIn("--no-publish", command)
+        self.assertNotIn("--force-full", command)
+        analysis.assert_not_called()
+
+    def test_brochure_refresh_runs_only_the_completion_stage(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[item], [item]]), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"amenities": [], "description": "A home"}), \
+             mock.patch.object(
+                 webflow_service.subprocess, "run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as stage, \
+             mock.patch.object(webflow_service, "run_investment_analysis_stage") as analysis, \
+             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output",
+                               return_value={"verified": True}):
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_brochure=True,
+            )
+
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["brochure_refresh"])
+        self.assertEqual(result["pipeline"], ["refresh_brochure"])
+        self.assertEqual(stage.call_count, 1)
+        command = stage.call_args.args[0]
+        self.assertTrue(command[1].endswith("complete_listing_from_mcp.py"))
+        self.assertIn("--refresh-brochure", command)
+        self.assertIn("--no-publish", command)
+        self.assertNotIn("--force-full", command)
+        analysis.assert_not_called()
+
+    def test_overview_refresh_dry_run_is_scoped_to_the_introduction(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", return_value=[item]), \
+             mock.patch.object(webflow_service, "_run_property_listing_stage") as stage:
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_overview=True, dry_run=True,
+            )
+
+        self.assertEqual(result["status"], "planned_update")
+        self.assertEqual(result["changed"], ["introduction"])
+        stage.assert_not_called()
 
     def test_full_property_pipeline_verifier_rejects_missing_documentation(self):
         self.full_ready_dev()
