@@ -1,5 +1,10 @@
 # Migration notes
 
+> **Historical record of the 2026-10-06 snapshot.** The repository has since
+> been renamed to `content-platform` and the branches were restructured; read
+> [`docs/repo-layout-2026-10-30.md`](docs/repo-layout-2026-10-30.md) for the
+> current state. The exclusions and the rotation checklist below still apply.
+
 This repository was created on **2026-10-06** as a *source-only snapshot* of the
 two live systems. It has a fresh Git history — the original `/MCP` and
 `/REAIupdate` Git repositories (and their possibly secret-containing history)

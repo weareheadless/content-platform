@@ -1,6 +1,13 @@
-# Casamigo monorepo
+# Content platform
 
-Source snapshot of the two production systems behind casamigo.net:
+The systems that publish to two destinations — **Casamigo** (the Webflow site)
+and **Wix** — plus the operations glue. This repository is not a website.
+
+> Renamed from `casamigo` on **2026-10-30**: "Casamigo" is a destination, not
+> this repo. See [`docs/repo-layout-2026-10-30.md`](docs/repo-layout-2026-10-30.md)
+> for the rename, the branch model, and the ordered follow-up work.
+
+The two production systems:
 
 | Dir | System | Role |
 |---|---|---|
@@ -22,6 +29,7 @@ docs/CSS-CDN-PLAN.md           # Phase 4 design: assets → Cloudflare CDN
 ops/status.sh         # print live PM2 + cron state (compare to OPERATIONS.md)
 ops/pm2-live-2026-10-06.tsv    # PM2 snapshot at migration start
 ops/archive/          # crontab backup + archive manifests (rollback paths)
+docs/repo-layout-2026-10-30.md # rename, branch model, follow-up
 MIGRATION-NOTES.md    # what was excluded and why; pending secret rotation
 ```
 
@@ -42,3 +50,22 @@ MIGRATION-NOTES.md    # what was excluded and why; pending secret rotation
 - MCP storage: `/mnt/storage/mcp_storage/`
 - PM2 processes: `mcp_scanner`, `mcp_jobs`, `mcp_server`, `mcp_landing`, `mcp_admin`, `news_processor`, `admin_app`, `city_brochures_weekly_refresh`
 - Crontab (`admin`): BaseTotal sync, price monitor, market ticker, deal widget, exchange rates, market data, weekly report
+
+## Branches
+
+| Branch | Contents | Use |
+|---|---|---|
+| `main` | Monorepo layout (`mcp/`, `ops/`, `reaiupdate/`) | Canonical |
+| `feat/monorepo-mcp-layout` | `main` + current MCP under `mcp/` | Merge into `main` |
+| `feat/wix-rental-drive-import` | Flat `/MCP` tree | **Frozen — never merge** |
+
+The frozen branch is the `/MCP` working directory committed as if it were the
+whole repository. Merging it into `main` would move every MCP file to the repo
+root.
+
+## Host checkouts
+
+`/MCP` and `/REAIupdate` on the host are still **independent git repositories**,
+not checkouts of this one. Making them checkouts of `main` is tracked as a
+separate task; the runtime coupling that makes it non-trivial (PM2 `cwd`,
+`PYTHONPATH`, the shared venv, data paths) is listed there.
