@@ -460,6 +460,58 @@ class CityIntelligencePackageTest(unittest.TestCase):
                 model="fake-model",
             )
 
+    def test_spanish_translation_retries_transient_provider_errors(self):
+        class FlakyModels:
+            def __init__(self, failures):
+                self.failures = failures
+                self.calls = 0
+
+            def generate_content(self, *, model, contents, config):
+                self.calls += 1
+                if self.calls <= self.failures:
+                    raise RuntimeError(
+                        "503 UNAVAILABLE. {'error': {'code': 503, "
+                        "'message': 'This model is currently experiencing high demand.'}}"
+                    )
+                payload = json.loads(contents.split("JSON:\n", 1)[1])
+                return type(
+                    "Response", (),
+                    {"text": json.dumps({key: f"ES: {value}" for key, value in payload.items()})},
+                )()
+
+        models = FlakyModels(2)
+        fake_client = type("Client", (), {"models": models})()
+        with patch("REAIupdate.webflow.city_research_gemini.time.sleep") as sleep:
+            translated = translate_text_batch_to_spanish(
+                ["Recent city news"],
+                client=fake_client,
+                model="fake-model",
+            )
+        self.assertEqual(translated, ["ES: Recent city news"])
+        self.assertEqual(models.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_spanish_translation_fails_fast_on_permanent_errors(self):
+        class FailingModels:
+            def __init__(self):
+                self.calls = 0
+
+            def generate_content(self, *, model, contents, config):
+                self.calls += 1
+                raise RuntimeError("API key not valid. Please pass a valid API key.")
+
+        models = FailingModels()
+        fake_client = type("Client", (), {"models": models})()
+        with patch("REAIupdate.webflow.city_research_gemini.time.sleep") as sleep:
+            with self.assertRaises(GeminiResearchError):
+                translate_text_batch_to_spanish(
+                    ["Recent city news"],
+                    client=fake_client,
+                    model="fake-model",
+                )
+        self.assertEqual(models.calls, 1)
+        self.assertEqual(sleep.call_count, 0)
+
     def test_promote_grounded_news_reads_nested_packet_sources(self):
         redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/article"
         direct = "https://example.local/news/public-works"

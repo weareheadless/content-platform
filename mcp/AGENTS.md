@@ -254,6 +254,21 @@ repository or push to a neighboring project. Ask for the canonical MCP SSH URL
 or have the operator configure it, then push the intended branch and verify the
 remote commit.
 
+## Repository layout
+
+The repository is `weareheadless/content-platform` (renamed from `casamigo` on
+2026-10-30 — "Casamigo" is the Webflow destination, not the repo). It holds the
+systems that publish to two destinations: Casamigo (Webflow) and Wix.
+
+`main` uses the monorepo layout (`mcp/`, `ops/`, `reaiupdate/`). This `/MCP`
+checkout still tracks the older flat branch `feat/wix-rental-drive-import`,
+which has the MCP files at the repository root: **that branch must never be
+merged into `main`**, because it would move every MCP file. The canonical
+monorepo branch is `feat/monorepo-mcp-layout`.
+
+Read `docs/repo-layout-2026-10-30.md` in the repository before moving files
+between `mcp/` and `reaiupdate/`.
+
 ## Rental listing repopulation from Google Drive
 
 - One-input rental workflow: `python3 scripts/create_rental_listing_from_drive.py '<drive-folder-url>' [--google-maps-url '<maps-url>']`.

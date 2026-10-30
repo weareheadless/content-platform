@@ -44,7 +44,8 @@ status=0
     research_status=0
     "${PROJECT_ROOT}/reai-venv/bin/python" scripts/refresh_city_brochures_weekly.py \
         --city Akumal --city Bacalar --city Cozumel --city "Puerto Aventuras" \
-        --city "Puerto Morelos" --city Tulum --city "Playa del Carmen" --stage-locales || research_status=$?
+        --city "Puerto Morelos" --city Tulum --city "Playa del Carmen" \
+        --city "Cancún" --stage-locales || research_status=$?
     if [[ "${research_status}" -ne 0 ]]; then
         status="${research_status}"
         printf '%s - fresh city research failed with status %s\n' "$(date --iso-8601=seconds)" "${research_status}"

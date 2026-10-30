@@ -19,6 +19,12 @@ qa/
 *.sqlite3
 *.jsonl
 
+# Symlinked runtime directories inside the live checkouts
+mcp/logs
+mcp/storage
+reai-venv/
+.continue/
+
 # Python
 __pycache__/
 *.pyc

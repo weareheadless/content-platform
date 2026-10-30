@@ -75,7 +75,7 @@ def test_home_market_desk_exposes_buyer_fields_not_partial_inventory_claims():
     assert all(item["url"].startswith("https://www.casamigo.net/") for item in city["listings"])
 
 
-def test_home_market_desk_suppresses_stale_or_failed_city_shortlists():
+def test_home_market_desk_suppresses_a_stale_city_shortlist():
     packages = {
         "playa-del-carmen": _package(),
         "puerto-morelos": _package("Puerto Morelos", "puerto-morelos", "2026-09-10T00:00:00Z"),
@@ -92,6 +92,34 @@ def test_home_market_desk_suppresses_stale_or_failed_city_shortlists():
     assert playa["listings"]
     assert puerto["brief_status"] == "refresh_failed"
     assert puerto["listings"] == []
+
+
+def test_home_market_desk_keeps_a_fresh_shortlist_when_the_latest_run_failed():
+    """A failed Monday must not blank a city whose package is still usable."""
+    result = build_home_market_desk(
+        {"playa-del-carmen": _package()},
+        {"failed": [{"slug": "playa-del-carmen", "status": "failed"}]},
+        {"coverage": {}, "metrics": []},
+        now="2026-09-25T00:00:00Z",
+    )
+    city = result["cities"][0]
+    # The package is four days old and grounded, so the city is current even
+    # though the latest run's summary records a failure for it.
+    assert city["brief_status"] == "current"
+    assert [item["name"] for item in city["listings"]] == ["Casa Centro"]
+
+
+def test_home_market_desk_tolerates_one_missed_weekly_run():
+    result = build_home_market_desk(
+        {"playa-del-carmen": _package(as_of="2026-09-14T00:00:00Z")},
+        {"results": [{"slug": "playa-del-carmen", "publication_ready": True}]},
+        {"coverage": {}, "metrics": []},
+        now="2026-09-25T00:00:00Z",
+    )
+    city = result["cities"][0]
+    assert city["age_days"] == 11
+    assert city["brief_status"] == "current"
+    assert city["listings"]
 
 
 def test_home_market_desk_can_fill_brochure_layout_with_four_valid_developments():
