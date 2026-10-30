@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from mcp_server import db, development_service, job_service, mapping_service
+from mcp_server import catalog, db, development_service, job_service, mapping_service
 from mcp_server import scan_service, source_service, webflow_service
 from mcp_server.drive import DriveSnapshot
 
@@ -137,6 +137,104 @@ class LifecycleAndMappingTest(_CatalogDbTest):
         self.assertEqual(db.get_drive_scan_state("alpha")["source_health"], "never_scanned")
 
 
+class ManualDevelopmentIntakeTest(_CatalogDbTest):
+    def test_manual_drive_intake_is_protected_and_idempotent(self):
+        folder_id = "Abcdefghijk_1234567890"
+        url = f"https://drive.google.com/drive/folders/{folder_id}?usp=sharing"
+        first = development_service.create_candidate("Manual Tulum Project", url, actor="test")
+        db.init_db()
+        second = development_service.create_candidate("Manual Tulum Project", url, actor="test")
+
+        self.assertTrue(first["created"])
+        self.assertFalse(second["created"])
+        self.assertEqual(first["development"]["lifecycle_state"], "candidate")
+        self.assertEqual(first["development"]["seed_policy"], "protected")
+        self.assertEqual(first["development"]["canonical_source"], "manual")
+        self.assertEqual(first["development"]["drive_url"],
+                         f"https://drive.google.com/drive/folders/{folder_id}")
+        self.assertIsNone(first["development"]["drive_folder_id"])
+        self.assertEqual(first["mapping"]["mapping_state"], "proposed")
+        self.assertEqual(first["job"]["job_type"], "verify_mapping")
+        self.assertEqual(second["job"]["id"], first["job"]["id"])
+        self.assertEqual(len(db.list_drive_mappings(first["development"]["slug"])), 1)
+        self.assertEqual(len(db.list_jobs(dev_slug=first["development"]["slug"])), 1)
+
+    def test_manual_drive_intake_rejects_non_folder_urls_without_writes(self):
+        invalid = [
+            "https://drive.google.com/file/d/Abcdefghijk_1234567890/view",
+            "https://example.com/drive/folders/Abcdefghijk_1234567890",
+            "https://drive.google.com/drive/folders/short",
+        ]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                development_service.create_candidate("Manual Project", value)
+        self.assertEqual(db.list_developments(limit=100), [])
+        self.assertEqual(db.list_drive_mappings(), [])
+
+    def test_manual_drive_intake_blocks_another_candidate_claiming_same_folder(self):
+        folder_id = "Abcdefghijk_1234567890"
+        url = f"https://drive.google.com/drive/folders/{folder_id}"
+        development_service.create_candidate("Manual Project A", url)
+        with self.assertRaisesRegex(ValueError, "already claimed"):
+            development_service.create_candidate("Manual Project B", url)
+        self.assertIsNone(db.get_development("manual-project-b"))
+
+    def test_manual_drive_intake_blocks_legacy_development_folder_ownership(self):
+        folder_id = "Abcdefghijk_1234567890"
+        self.add_dev("legacy", name="Legacy Project", drive_folder_id=folder_id)
+        with self.assertRaisesRegex(ValueError, "already assigned"):
+            development_service.create_candidate(
+                "Manual Project", f"https://drive.google.com/drive/folders/{folder_id}",
+            )
+        self.assertIsNone(db.get_development("manual-project"))
+
+
+class WixPersistenceTest(_CatalogDbTest):
+    def test_wix_links_and_media_cache_are_idempotent(self):
+        self.add_dev("alpha")
+        db.save_wix_link(
+            "alpha", site_id="site", collection_id="collection", item_id="item-1",
+            last_sync_status="succeeded", last_synced_at="2026-10-08T00:00:00+00:00",
+        )
+        db.save_wix_link(
+            "alpha", site_id="site", collection_id="collection", item_id="item-1",
+            last_sync_status="succeeded", last_synced_at="2026-10-08T00:01:00+00:00",
+        )
+        self.assertEqual(db.get_wix_link("alpha")["item_id"], "item-1")
+        self.assertEqual(db.get_wix_link("alpha")["last_synced_at"], "2026-10-08T00:01:00+00:00")
+
+        db.save_wix_media_cache(
+            "alpha", "drive-file-1", site_id="site",
+            wix_image_uri="wix:image://v1/file.jpg/file.jpg#originWidth=10&originHeight=10",
+            file_data={"id": "file.jpg", "url": "https://static.wixstatic.com/media/file.jpg"},
+        )
+        cached = db.get_wix_media_cache("alpha", "drive-file-1", site_id="site")
+        self.assertEqual(cached["file"]["id"], "file.jpg")
+        self.assertEqual(cached["wix_image_uri"],
+                         "wix:image://v1/file.jpg/file.jpg#originWidth=10&originHeight=10")
+
+
+class PublicDocumentVisibilityTest(_CatalogDbTest):
+    def test_private_source_document_is_omitted_from_public_catalog_payload(self):
+        dev = self.add_dev("alpha", lifecycle_state="active")
+        for file_id, name in (("public", "Public brochure.pdf"), ("private", "Tax receipt.pdf")):
+            db.upsert_document({
+                "dev_slug": "alpha", "drive_file_id": file_id, "drive_name": name,
+                "doc_type": "other", "mime_type": "application/pdf",
+                "local_path": f"/tmp/{file_id}.pdf",
+            })
+        self.assertTrue(db.set_document_public_visibility("alpha", "private", False))
+        with mock.patch("mcp_server.catalog.links.make_document_url",
+                        side_effect=lambda path, lead_id=None: f"https://static.test/{Path(path).name}"):
+            payload = catalog.build_payload(dev, include_published=False)
+        self.assertEqual(
+            [item["name"] for item in payload["documents"]["other"]],
+            ["Public brochure.pdf"],
+        )
+        rows = {doc["drive_file_id"]: doc for doc in db.get_documents("alpha")}
+        self.assertEqual(rows["private"]["publicly_shareable"], 0)
+
+
 class ScanHealthTest(_CatalogDbTest):
     def test_structure_state_is_persisted_with_scan_state(self):
         self.add_dev("alpha")
@@ -204,6 +302,67 @@ class JobServiceTest(_CatalogDbTest):
         self.assertEqual(second["id"], first["id"])
         self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 1)
 
+    def test_wix_sync_requires_confirmation_and_runs_as_a_durable_job(self):
+        self.add_dev("alpha")
+        token = "sync-wix:alpha"
+        with mock.patch("mcp_server.wix_service.sync_blockers", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "confirmation is required"):
+                job_service.enqueue("sync_wix_listing", "alpha")
+            job = job_service.enqueue(
+                "sync_wix_listing", "alpha", requested_by="test",
+                progress={"confirmation": token}, idempotency_key="wix-sync:alpha",
+            )
+            duplicate = job_service.enqueue(
+                "sync_wix_listing", "alpha", requested_by="test",
+                progress={"confirmation": token}, idempotency_key="wix-sync:alpha",
+            )
+        self.assertEqual(duplicate["id"], job["id"])
+        with mock.patch.object(
+            run_catalog_jobs.wix_service, "sync_development",
+            return_value={"status": "succeeded", "action": "created", "item_id": "wix-1"},
+        ) as sync:
+            result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
+        sync.assert_called_once_with("alpha", confirmation=token)
+
+    def test_property_listing_image_refresh_uses_image_only_path(self):
+        self.add_dev("alpha")
+        job = {
+            "id": 99, "dev_slug": "alpha", "requested_by": "test",
+            "job_type": "property_listing_pipeline",
+            "progress_json": json.dumps({"images_only": True}),
+        }
+        with mock.patch.object(
+            run_catalog_jobs.webflow_service, "refresh_property_listing_images",
+            return_value={"status": "updated", "changed": ["slider-images"]},
+        ) as refresh:
+            result = run_catalog_jobs._run_property_listing_pipeline(job)
+
+        self.assertEqual(result["property_listing"]["status"], "updated")
+        self.assertEqual(result["stage"], "property_listing_images_complete")
+        refresh.assert_called_once_with(
+            "alpha", actor="test", publish=False, confirmation=None,
+        )
+
+    def test_property_listing_image_refresh_publish_requires_slug_confirmation(self):
+        self.add_dev("alpha")
+        with mock.patch.object(
+            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
+        ):
+            with self.assertRaisesRegex(ValueError, "image refresh publication confirmation"):
+                job_service.enqueue(
+                    "property_listing_pipeline", "alpha", requested_by="test",
+                    progress={"images_only": True, "publish": True},
+                )
+            job = job_service.enqueue(
+                "property_listing_pipeline", "alpha", requested_by="test",
+                progress={"images_only": True, "publish": True,
+                          "confirmation": "refresh-images:alpha"},
+                idempotency_key="refresh-images:alpha",
+            )
+        self.assertEqual(job["status"], "queued")
+
     def test_jobs_are_queued_claimed_and_retryable(self):
         self.add_dev("alpha")
         job = job_service.enqueue("verify_mapping", "alpha", requested_by="test")
@@ -245,6 +404,8 @@ class JobServiceTest(_CatalogDbTest):
             result = run_catalog_jobs.run_once()
         self.assertEqual(result["status"], "succeeded")
         self.assertIs(process.call_args.kwargs["snapshot"], snapshot)
+        self.assertEqual(process.call_args.kwargs["max_images"], 30)
+        self.assertGreaterEqual(process.call_args.kwargs["max_files"], 40)
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
 
     def test_worker_rejects_publish_without_confirmation(self):
@@ -306,6 +467,24 @@ class JobServiceTest(_CatalogDbTest):
             result["progress"]["property_listing"], pipeline_result,
         )
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
+
+    def test_worker_forwards_explicit_force_full_to_property_pipeline(self):
+        self.add_dev("alpha")
+        with mock.patch.object(
+            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
+        ):
+            job = job_service.enqueue(
+                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
+                "alpha", requested_by="test", progress={"force_full": True},
+            )
+        with mock.patch.object(
+            run_catalog_jobs.webflow_service,
+            "run_property_listing_pipeline",
+            return_value={"dev_slug": "alpha", "status": "updated", "published": False},
+        ) as pipeline:
+            result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        pipeline.assert_called_once_with("alpha", actor="test", force_full=True)
 
 
 class WebflowLinkSafetyTest(_CatalogDbTest):
@@ -382,6 +561,29 @@ class WebflowLinkSafetyTest(_CatalogDbTest):
         patch_request.assert_not_called()
 
 
+class CatalogBedroomReconciliationTest(unittest.TestCase):
+    def test_typed_range_widens_collapsed_extraction_bounds(self):
+        self.assertEqual(
+            catalog._reconcile_bedroom_bounds(
+                3, 3, "2 & 3 Bedroom Residences",
+                "2 & 3 Bedroom Residences with area relaxation",
+            ),
+            (2, 3),
+        )
+
+    def test_typed_range_fills_missing_bounds(self):
+        self.assertEqual(
+            catalog._reconcile_bedroom_bounds(None, None, "1, 2 and 3 Bedrooms"),
+            (1, 3),
+        )
+
+    def test_no_typed_range_preserves_extraction(self):
+        self.assertEqual(
+            catalog._reconcile_bedroom_bounds(2, 2, None, None),
+            (2, 2),
+        )
+
+
 class PropertyListingSyncTest(_CatalogDbTest):
     def test_rich_text_converts_markdown_bold_without_allowing_raw_html(self):
         self.assertEqual(
@@ -424,6 +626,22 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertNotIn("developer", fields)
         self.assertEqual(fields["size-m2-min-2"], 68)
         self.assertEqual(fields["size-m2-max-2"], 92)
+
+    def test_property_listing_fields_fall_back_to_brochure_dimensions(self):
+        dev = self.ready_dev()
+        fields = webflow_service.property_listing_fields(
+            dev,
+            structured={
+                "amenities": [], "description": "5-bedroom villa",
+                "size_m2_min": 360, "size_m2_max": 360,
+                "bedrooms_min": 5, "bedrooms_max": 5,
+            },
+            field_map=self.field_map(),
+        )
+        self.assertEqual(fields["size-m2-min-2"], 360)
+        self.assertEqual(fields["size-m2-max-2"], 360)
+        self.assertEqual(fields["bedrooms-min"], 5)
+        self.assertEqual(fields["bedrooms-max"], 5)
 
     def test_property_listing_fields_leave_pipeline_owned_rich_content_untouched(self):
         dev = self.ready_dev()
@@ -556,6 +774,167 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertIn("Drive source is not verified", result["reason"])
         run.assert_not_called()
 
+    def test_full_property_pipeline_stops_before_webflow_writes_if_brief_fails(self):
+        self.full_ready_dev()
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.dict(webflow_service.os.environ, {
+                 "WEBFLOW_SITE_ID": "site",
+                 "WEBFLOW_PRICES_COLLECTION_ID": "prices",
+                 "WEBFLOW_DOCS_COLLECTION_ID": "docs",
+             }, clear=False), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"price_range": "2,000,000 MXN",
+                                             "amenities": ["pool"],
+                                             "description": "A home"}), \
+             mock.patch.object(webflow_service, "_fetch_property_items", return_value=[]), \
+             mock.patch.object(
+                 webflow_service, "run_investment_analysis_stage",
+                 side_effect=RuntimeError("researched investment brief unavailable"),
+             ), \
+             mock.patch.object(webflow_service.subprocess, "run") as webflow_stage:
+            with self.assertRaisesRegex(RuntimeError, "researched investment brief"):
+                webflow_service.run_property_listing_pipeline("alpha")
+
+        webflow_stage.assert_not_called()
+
+    def test_overview_refresh_runs_only_the_overview_stage(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[item], [item]]), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"amenities": [], "description": "A home"}), \
+             mock.patch.object(
+                 webflow_service.subprocess, "run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as stage, \
+             mock.patch.object(webflow_service, "run_investment_analysis_stage") as analysis, \
+             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output",
+                               return_value={"verified": True}):
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_overview=True,
+            )
+
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["overview_refresh"])
+        self.assertEqual(result["pipeline"], ["refresh_overview"])
+        self.assertEqual(stage.call_count, 1)
+        command = stage.call_args.args[0]
+        self.assertTrue(command[1].endswith("create_listing_from_mcp.py"))
+        self.assertIn("--refresh-overview", command)
+        self.assertIn("--no-publish", command)
+        self.assertNotIn("--force-full", command)
+        self.assertNotIn("--refresh-images", command)
+        analysis.assert_not_called()
+
+    def test_neighborhood_refresh_runs_only_the_completion_stage(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[item], [item]]), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"amenities": [], "description": "A home"}), \
+             mock.patch.object(
+                 webflow_service.subprocess, "run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as stage, \
+             mock.patch.object(webflow_service, "run_investment_analysis_stage") as analysis, \
+             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output",
+                               return_value={"verified": True}):
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_neighborhood=True,
+            )
+
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["neighborhood_refresh"])
+        self.assertEqual(result["pipeline"], ["refresh_neighborhood"])
+        self.assertEqual(stage.call_count, 1)
+        command = stage.call_args.args[0]
+        self.assertTrue(command[1].endswith("complete_listing_from_mcp.py"))
+        self.assertIn("--refresh-neighborhood", command)
+        self.assertIn("--no-publish", command)
+        self.assertNotIn("--force-full", command)
+        analysis.assert_not_called()
+
+    def test_brochure_refresh_runs_only_the_completion_stage(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[item], [item]]), \
+             mock.patch.object(webflow_service.catalog, "_build_structured",
+                               return_value={"amenities": [], "description": "A home"}), \
+             mock.patch.object(
+                 webflow_service.subprocess, "run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as stage, \
+             mock.patch.object(webflow_service, "run_investment_analysis_stage") as analysis, \
+             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output",
+                               return_value={"verified": True}):
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_brochure=True,
+            )
+
+        self.assertEqual(result["status"], "updated")
+        self.assertTrue(result["brochure_refresh"])
+        self.assertEqual(result["pipeline"], ["refresh_brochure"])
+        self.assertEqual(stage.call_count, 1)
+        command = stage.call_args.args[0]
+        self.assertTrue(command[1].endswith("complete_listing_from_mcp.py"))
+        self.assertIn("--refresh-brochure", command)
+        self.assertIn("--no-publish", command)
+        self.assertNotIn("--force-full", command)
+        analysis.assert_not_called()
+
+    def test_overview_refresh_dry_run_is_scoped_to_the_introduction(self):
+        dev = self.full_ready_dev()
+        db.save_webflow_link(
+            "alpha", webflow_service.PROPERTY_COLLECTION,
+            "property-collection", "property-1", link_state="verified",
+            verified_by="test",
+        )
+        item = {
+            "id": "property-1", "isArchived": False,
+            "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+        }
+        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
+             mock.patch.object(webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
+             mock.patch.object(webflow_service, "_fetch_property_items", return_value=[item]), \
+             mock.patch.object(webflow_service, "_run_property_listing_stage") as stage:
+            result = webflow_service.run_property_listing_pipeline(
+                dev["slug"], refresh_overview=True, dry_run=True,
+            )
+
+        self.assertEqual(result["status"], "planned_update")
+        self.assertEqual(result["changed"], ["introduction"])
+        stage.assert_not_called()
+
     def test_full_property_pipeline_verifier_rejects_missing_documentation(self):
         self.full_ready_dev()
         with mock.patch.dict(webflow_service.os.environ, {
@@ -677,11 +1056,15 @@ class PropertyListingSyncTest(_CatalogDbTest):
                                              "description": "A home"}), \
              mock.patch.object(webflow_service, "_fetch_property_items",
                                 side_effect=items), \
-             mock.patch.object(webflow_service,
-                               "_verify_property_listing_pipeline_output",
-                               return_value={"image_count": 0}), \
+              mock.patch.object(webflow_service,
+                                "_verify_property_listing_pipeline_output",
+                                return_value={"image_count": 0}), \
+             mock.patch(
+                 "mcp_server.investment_analysis_service.latest_status",
+                 return_value={"status": "succeeded", "research_sources": 2},
+             ), \
              mock.patch.object(webflow_service.subprocess, "run",
-                                return_value=completed) as run:
+                                 return_value=completed) as run:
             result = webflow_service.run_property_listing_pipeline("alpha", actor="test")
 
         self.assertEqual(result["status"], "created")
@@ -689,9 +1072,17 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertFalse(result["published"])
         self.assertTrue(result["draft"])
         self.assertEqual(result["verification"], {"image_count": 0})
-        self.assertEqual(run.call_count, 3)
-        for call in run.call_args_list:
+        self.assertEqual(run.call_count, 4)
+        analysis_command = run.call_args_list[0].args[0]
+        self.assertIn("--analysis-only", analysis_command)
+        self.assertNotIn("--force-analysis", analysis_command)
+        for call in run.call_args_list[1:]:
             self.assertEqual(call.args[0][-3:], ["--dev", "alpha", "--no-publish"])
+        self.assertEqual(
+            result["pipeline"],
+            ["investment_analysis", "create_listing_from_mcp",
+             "sync_webflow_price_docs", "complete_listing_from_mcp"],
+        )
         self.assertEqual(
             db.get_webflow_link("alpha", webflow_service.PROPERTY_COLLECTION)["item_id"],
             "property-1",
@@ -706,9 +1097,16 @@ class PropertyListingSyncTest(_CatalogDbTest):
             webflow_service._run_property_listing_stage(
                 "sync_webflow_price_docs.py", "alpha", force_full=True,
             )
+            webflow_service._run_property_listing_stage(
+                "complete_listing_from_mcp.py", "alpha",
+                analysis_only=True, force_analysis=True,
+            )
 
         self.assertIn("--force-full", run.call_args_list[0].args[0])
         self.assertNotIn("--force-full", run.call_args_list[1].args[0])
+        self.assertIn("--analysis-only", run.call_args_list[2].args[0])
+        self.assertIn("--force-analysis", run.call_args_list[2].args[0])
+        self.assertNotIn("--no-publish", run.call_args_list[2].args[0])
 
     def test_full_property_pipeline_passes_pinned_payload_to_each_stage(self):
         self.full_ready_dev()
@@ -727,15 +1125,19 @@ class PropertyListingSyncTest(_CatalogDbTest):
                  "WEBFLOW_PRICES_COLLECTION_ID": "prices",
                  "WEBFLOW_DOCS_COLLECTION_ID": "docs",
              }, clear=False), \
-             mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[], [{
-                 "id": "property-1", "isArchived": False, "isDraft": True,
-                 "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
-             }]]), \
-             mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output", return_value={}), \
-             mock.patch.object(webflow_service.subprocess, "run", return_value=completed) as run:
-            webflow_service.run_property_listing_pipeline("alpha", mcp_payload=payload)
+              mock.patch.object(webflow_service, "_fetch_property_items", side_effect=[[], [{
+                  "id": "property-1", "isArchived": False, "isDraft": True,
+                  "fieldData": {"name": "Alpha", "slug": "alpha-tulum"},
+              }]]), \
+              mock.patch.object(webflow_service, "_verify_property_listing_pipeline_output", return_value={}), \
+              mock.patch(
+                  "mcp_server.investment_analysis_service.latest_status",
+                  return_value={"status": "succeeded", "research_sources": 2},
+              ), \
+              mock.patch.object(webflow_service.subprocess, "run", return_value=completed) as run:
+             webflow_service.run_property_listing_pipeline("alpha", mcp_payload=payload)
 
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 4)
         for call in run.call_args_list:
             self.assertEqual(
                 json.loads(call.kwargs["env"]["MCP_PUBLICATION_PAYLOAD_JSON"]),

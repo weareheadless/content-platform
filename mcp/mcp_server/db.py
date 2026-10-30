@@ -45,7 +45,7 @@ JOB_TYPES = {
     "verify_mapping", "initial_ingest", "remap_and_reingest", "extract",
     "validate_ready", "sync_webflow_status", "publish_webflow",
     "publish_mcp", "publish_listing", "auto_update_listing",
-    "property_listing_pipeline", "archive_development",
+    "property_listing_pipeline", "sync_wix_listing", "archive_development",
     "full_drive_audit",
 }
 SCANNER_STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}
@@ -176,6 +176,7 @@ def init_db() -> None:
             text_chars      INTEGER,
             ocr_engine      TEXT,
             extracted_at    TEXT,
+            publicly_shareable INTEGER NOT NULL DEFAULT 1,
             created_at      TEXT NOT NULL,
             UNIQUE(dev_slug, drive_file_id)
         );
@@ -207,6 +208,20 @@ def init_db() -> None:
             PRIMARY KEY (dev_slug, drive_file_id)
         );
         CREATE INDEX IF NOT EXISTS idx_extracted_dev ON extracted(dev_slug);
+
+        CREATE TABLE IF NOT EXISTS development_fact_overrides (
+            dev_slug       TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            field_name     TEXT NOT NULL,
+            value_json     TEXT NOT NULL,
+            source_label   TEXT NOT NULL,
+            source_quote   TEXT NOT NULL,
+            actor          TEXT,
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, field_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fact_overrides_dev
+            ON development_fact_overrides(dev_slug);
 
         CREATE TABLE IF NOT EXISTS crawl_state (
             dev_slug    TEXT PRIMARY KEY,
@@ -672,8 +687,9 @@ def init_db() -> None:
             published_at      TEXT NOT NULL,
             created_at        TEXT NOT NULL
         );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_wire_items_event
-            ON wire_items(source_event_id) WHERE source_event_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_wire_items_event_category
+            ON wire_items(source_event_id, category) WHERE source_event_id IS NOT NULL;
+        DROP INDEX IF EXISTS idx_wire_items_event;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_wire_items_point
             ON wire_items(source_point_id) WHERE source_point_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_wire_items_published
@@ -682,6 +698,71 @@ def init_db() -> None:
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        -- Per-event generation state lets the global cursor remain a contiguous
+        -- completion watermark without making one transient event block every
+        -- later development. `blocked` rows are retried; `processed` and
+        -- `excluded` rows are terminal and retain their auditable reason.
+        CREATE TABLE IF NOT EXISTS wire_event_outcomes (
+            event_id                    INTEGER PRIMARY KEY REFERENCES change_events(id) ON DELETE CASCADE,
+            dev_slug                    TEXT,
+            status                      TEXT NOT NULL,
+            reason                      TEXT,
+            details_json                TEXT,
+            attempts                    INTEGER NOT NULL DEFAULT 1,
+            last_blocked_reason         TEXT,
+            last_blocked_details_json   TEXT,
+            created_at                  TEXT NOT NULL,
+            updated_at                  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_wire_event_outcomes_status
+            ON wire_event_outcomes(status, event_id);
+
+        -- Explicitly linked Wix items and imported media. Wix is a separate
+        -- publication target from Webflow; these records never imply that an
+        -- item was published or approved on either platform.
+        CREATE TABLE IF NOT EXISTS wix_links (
+            dev_slug          TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,
+            site_id           TEXT NOT NULL,
+            collection_id     TEXT NOT NULL,
+            item_id           TEXT NOT NULL,
+            link_state        TEXT NOT NULL DEFAULT 'linked',
+            last_sync_status  TEXT,
+            last_sync_error   TEXT,
+            last_synced_at    TEXT,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_wix_links_remote_item
+            ON wix_links(site_id, collection_id, item_id);
+        CREATE TABLE IF NOT EXISTS wix_media_cache (
+            site_id       TEXT NOT NULL,
+            dev_slug      TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            source_key    TEXT NOT NULL,
+            wix_image_uri TEXT NOT NULL,
+            file_json     TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL,
+            PRIMARY KEY (site_id, dev_slug, source_key)
+        );
+        CREATE TABLE IF NOT EXISTS wix_content_cache (
+            dev_slug        TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,
+            source_hash     TEXT NOT NULL,
+            content_json    TEXT NOT NULL,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS investment_analysis_cache (
+            dev_slug        TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            source_hash     TEXT NOT NULL,
+            status          TEXT NOT NULL,
+            result_json     TEXT,
+            error           TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, source_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_investment_analysis_cache_latest
+            ON investment_analysis_cache(dev_slug, updated_at DESC);
 
         -- Market analytics formerly kept in Qdrant collections
         -- (city_investment_briefs / market_trends_history / listing market_stats).
@@ -912,6 +993,8 @@ def init_db() -> None:
         conn.execute("ALTER TABLE developments ADD COLUMN gmaps_lng REAL")
     if "gmaps_formatted_address" not in dcols:
         conn.execute("ALTER TABLE developments ADD COLUMN gmaps_formatted_address TEXT")
+    if "gmaps_url" not in dcols:
+        conn.execute("ALTER TABLE developments ADD COLUMN gmaps_url TEXT")
     if "gmaps_updated_at" not in dcols:
         conn.execute("ALTER TABLE developments ADD COLUMN gmaps_updated_at TEXT")
 
@@ -998,6 +1081,10 @@ def init_db() -> None:
     # Operator-selected document categories must survive future scanner runs.
     if "doc_type_override" not in doccols:
         conn.execute("ALTER TABLE documents ADD COLUMN doc_type_override TEXT")
+    if "publicly_shareable" not in doccols:
+        conn.execute(
+            "ALTER TABLE documents ADD COLUMN publicly_shareable INTEGER NOT NULL DEFAULT 1"
+        )
 
     # Phase 3: general column on price_sqm / price_sqm_history for unit
     # types without bedroom labels (e.g. unit codes like A-12, B-11).
@@ -1044,6 +1131,10 @@ def init_db() -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_jobs_publish_listing_active "
         "ON pipeline_jobs(dev_slug, job_type) "
         "WHERE job_type = 'publish_listing' AND status IN ('queued', 'running')"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_idempotency "
+        "ON pipeline_jobs(idempotency_key, id DESC)"
     )
     conn.commit()
 
@@ -1141,7 +1232,7 @@ _CANONICAL_DEVELOPMENT_FIELDS = {
     "name", "location", "property_type", "delivery", "zone", "marketer",
     "summary", "price_range", "unit_configs", "status", "last_verified",
     "delivery_date", "delivery_status", "gmaps_lat", "gmaps_lng",
-    "gmaps_formatted_address", "gmaps_updated_at", "canonical_source",
+    "gmaps_formatted_address", "gmaps_url", "gmaps_updated_at", "canonical_source",
     "data_state", "archive_reason", "archived_at", "lifecycle_state",
     "seed_policy",
 }
@@ -1168,6 +1259,62 @@ def update_development_fields(slug: str, fields: dict,
     )
     get_conn().commit()
     return cur.rowcount > 0
+
+
+def get_development_fact_overrides(slug: str) -> dict:
+    """Return explicit operator/owner fact overrides with their provenance."""
+    rows = get_conn().execute(
+        """SELECT field_name, value_json, source_label, source_quote, actor,
+                  created_at, updated_at
+           FROM development_fact_overrides WHERE dev_slug=?""",
+        (slug,),
+    ).fetchall()
+    result = {}
+    for row in rows:
+        item = dict(row)
+        try:
+            item["value"] = json.loads(item.pop("value_json"))
+        except (TypeError, ValueError):
+            item["value"] = None
+        result[item.pop("field_name")] = item
+    return result
+
+
+def save_development_fact_overrides(dev_slug: str, facts: dict, *,
+                                    source_label: str, source_quote: str,
+                                    actor: str | None = None) -> dict:
+    """Persist explicitly reviewed source facts, preserving their provenance."""
+    if not dev_slug or not get_development(dev_slug):
+        raise ValueError("development does not exist")
+    if not isinstance(facts, dict) or not facts:
+        raise ValueError("at least one fact override is required")
+    if not str(source_label or "").strip() or not str(source_quote or "").strip():
+        raise ValueError("source label and exact source quote are required")
+    allowed = {
+        "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+        "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
+    }
+    unknown = set(facts) - allowed
+    if unknown:
+        raise ValueError(f"unsupported fact override(s): {', '.join(sorted(unknown))}")
+    now = _now()
+    with transaction() as conn:
+        for field_name, value in facts.items():
+            conn.execute(
+                """INSERT INTO development_fact_overrides
+                   (dev_slug, field_name, value_json, source_label, source_quote,
+                    actor, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(dev_slug, field_name) DO UPDATE SET
+                     value_json=excluded.value_json,
+                     source_label=excluded.source_label,
+                     source_quote=excluded.source_quote,
+                     actor=excluded.actor,
+                     updated_at=excluded.updated_at""",
+                (dev_slug, field_name, json.dumps(value, ensure_ascii=False),
+                 str(source_label).strip(), str(source_quote).strip(), actor, now, now),
+            )
+    return get_development_fact_overrides(dev_slug)
 
 
 def archive_development_record(slug: str, reason: str,
@@ -1220,20 +1367,20 @@ def delete_development(slug: str) -> bool:
 
 
 def set_development_gmaps(slug: str, lat: float, lng: float,
-                          formatted_address: str | None = None) -> None:
-    """Store human-backfilled Google Maps coordinates for a development.
+                          formatted_address: str | None = None,
+                          map_url: str | None = None) -> None:
+    """Store human-confirmed Google Maps coordinates and optional pin URL.
 
-    Never called automatically — only via `scripts/backfill_gmaps.py` (or an
-    admin action). Coords live in the MCP catalog and are reused by the lean
-    Webflow sync.
+    Coordinates live in the MCP catalog and are reused by Wix and Webflow.
     """
     conn = get_conn()
     conn.execute(
         """UPDATE developments SET
              gmaps_lat = ?, gmaps_lng = ?, gmaps_formatted_address = ?,
+             gmaps_url = COALESCE(?, gmaps_url),
              gmaps_updated_at = ?, updated_at = ?
            WHERE slug = ?""",
-        (lat, lng, formatted_address, _now(), _now(), slug),
+        (lat, lng, formatted_address, map_url, _now(), _now(), slug),
     )
     conn.commit()
 
@@ -1244,7 +1391,7 @@ def clear_development_gmaps(slug: str) -> None:
     conn.execute(
         """UPDATE developments SET
              gmaps_lat = NULL, gmaps_lng = NULL, gmaps_formatted_address = NULL,
-             gmaps_updated_at = NULL, updated_at = ?
+             gmaps_url = NULL, gmaps_updated_at = NULL, updated_at = ?
            WHERE slug = ?""",
         (_now(), slug),
     )
@@ -2076,6 +2223,196 @@ def unlink_webflow_link(dev_slug: str, collection_kind: str) -> bool:
     return set_webflow_link_state(dev_slug, collection_kind, "unlinked")
 
 
+# ── Wix publication links ──────────────────────────────────────────────────
+
+def get_wix_link(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM wix_links WHERE dev_slug=?", (dev_slug,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def save_wix_link(dev_slug: str, *, site_id: str, collection_id: str,
+                  item_id: str, link_state: str = "linked",
+                  last_sync_status: str | None = None,
+                  last_sync_error: str | None = None,
+                  last_synced_at: str | None = None) -> dict:
+    if not all((dev_slug, site_id, collection_id, item_id)):
+        raise ValueError("development, Wix site, collection, and item IDs are required")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO wix_links
+               (dev_slug, site_id, collection_id, item_id, link_state,
+                last_sync_status, last_sync_error, last_synced_at, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 site_id=excluded.site_id, collection_id=excluded.collection_id,
+                 item_id=excluded.item_id, link_state=excluded.link_state,
+                 last_sync_status=excluded.last_sync_status,
+                 last_sync_error=excluded.last_sync_error,
+                 last_synced_at=excluded.last_synced_at, updated_at=excluded.updated_at""",
+            (dev_slug, site_id, collection_id, item_id, link_state,
+             last_sync_status, last_sync_error, last_synced_at, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM wix_links WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+    return dict(row)
+
+
+def get_wix_media_cache(dev_slug: str, source_key: str, *, site_id: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM wix_media_cache
+           WHERE site_id=? AND dev_slug=? AND source_key=?""",
+        (site_id, dev_slug, source_key),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    try:
+        result["file"] = json.loads(result.pop("file_json"))
+    except (TypeError, ValueError):
+        result["file"] = {}
+    return result
+
+
+def list_wix_media_cache(dev_slug: str, *, site_id: str) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM wix_media_cache
+           WHERE site_id=? AND dev_slug=? ORDER BY source_key""",
+        (site_id, dev_slug),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["file"] = json.loads(item.pop("file_json"))
+        except (TypeError, ValueError):
+            item["file"] = {}
+        result.append(item)
+    return result
+
+
+def save_wix_media_cache(dev_slug: str, source_key: str, *, site_id: str,
+                         wix_image_uri: str, file_data: dict) -> dict:
+    if not all((dev_slug, source_key, site_id, wix_image_uri)):
+        raise ValueError("development, source, site, and Wix media URI are required")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO wix_media_cache
+               (site_id, dev_slug, source_key, wix_image_uri, file_json, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(site_id, dev_slug, source_key) DO UPDATE SET
+                 wix_image_uri=excluded.wix_image_uri, file_json=excluded.file_json,
+                 updated_at=excluded.updated_at""",
+            (site_id, dev_slug, source_key, wix_image_uri,
+             json.dumps(file_data, sort_keys=True), now, now),
+        )
+        row = conn.execute(
+            """SELECT * FROM wix_media_cache
+               WHERE site_id=? AND dev_slug=? AND source_key=?""",
+            (site_id, dev_slug, source_key),
+        ).fetchone()
+    result = dict(row)
+    result["file"] = json.loads(result.pop("file_json"))
+    return result
+
+
+def get_wix_content_cache(dev_slug: str, source_hash: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT content_json FROM wix_content_cache WHERE dev_slug=? AND source_hash=?",
+        (dev_slug, source_hash),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        value = json.loads(row["content_json"])
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def save_wix_content_cache(dev_slug: str, source_hash: str, content: dict) -> None:
+    if not dev_slug or not source_hash or not isinstance(content, dict):
+        raise ValueError("development, source hash, and generated Wix content are required")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO wix_content_cache
+               (dev_slug, source_hash, content_json, created_at, updated_at)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 source_hash=excluded.source_hash,
+                 content_json=excluded.content_json,
+                 updated_at=excluded.updated_at""",
+            (dev_slug, source_hash, json.dumps(content, sort_keys=True), now, now),
+        )
+
+
+def get_investment_analysis_cache(dev_slug: str, source_hash: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM investment_analysis_cache
+           WHERE dev_slug=? AND source_hash=?""",
+        (dev_slug, source_hash),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    try:
+        result["result"] = json.loads(result.pop("result_json")) \
+            if result.get("result_json") else None
+    except (TypeError, ValueError):
+        result["result"] = None
+        result.pop("result_json", None)
+    return result
+
+
+def get_latest_investment_analysis_cache(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM investment_analysis_cache
+           WHERE dev_slug=? ORDER BY updated_at DESC LIMIT 1""",
+        (dev_slug,),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    try:
+        result["result"] = json.loads(result.pop("result_json")) \
+            if result.get("result_json") else None
+    except (TypeError, ValueError):
+        result["result"] = None
+        result.pop("result_json", None)
+    return result
+
+
+def save_investment_analysis_cache(dev_slug: str, source_hash: str, *,
+                                   status: str, result: dict | None = None,
+                                   error: str | None = None) -> dict:
+    if not dev_slug or not source_hash:
+        raise ValueError("development and source hash are required")
+    if status not in {"succeeded", "failed"}:
+        raise ValueError("investment analysis status must be succeeded or failed")
+    if status == "succeeded" and not isinstance(result, dict):
+        raise ValueError("successful investment analysis requires a result")
+    now = _now()
+    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True) \
+        if result is not None else None
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO investment_analysis_cache
+                   (dev_slug, source_hash, status, result_json, error, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(dev_slug, source_hash) DO UPDATE SET
+                   status=excluded.status, result_json=excluded.result_json,
+                   error=excluded.error, updated_at=excluded.updated_at""",
+            (dev_slug, source_hash, status, encoded, (error or "")[:1000] or None,
+             now, now),
+        )
+    return get_investment_analysis_cache(dev_slug, source_hash) or {}
+
+
 # ── Pipeline jobs ─────────────────────────────────────────────────────────
 
 def enqueue_job(job_type: str, dev_slug: str | None = None, *,
@@ -2086,7 +2423,7 @@ def enqueue_job(job_type: str, dev_slug: str | None = None, *,
     now = _now()
     progress_json = json.dumps(progress, sort_keys=True) if progress is not None else None
     with transaction() as conn:
-        if job_type in {"property_listing_pipeline", "publish_listing", "auto_update_listing"} and dev_slug:
+        if job_type in {"property_listing_pipeline", "publish_listing", "auto_update_listing", "sync_wix_listing"} and dev_slug:
             existing = conn.execute(
                 """SELECT * FROM pipeline_jobs
                    WHERE dev_slug=? AND job_type=?
@@ -2138,6 +2475,15 @@ def get_active_job(job_type: str, dev_slug: str) -> dict | None:
 def get_job(job_id: int) -> dict | None:
     row = get_conn().execute(
         "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_job_by_idempotency_key(idempotency_key: str) -> dict | None:
+    """Return the latest job for a durable idempotency key, regardless of status."""
+    row = get_conn().execute(
+        "SELECT * FROM pipeline_jobs WHERE idempotency_key=? ORDER BY id DESC LIMIT 1",
+        (idempotency_key,),
     ).fetchone()
     return dict(row) if row else None
 
@@ -2453,6 +2799,38 @@ def get_documents(dev_slug: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def find_mappings_by_folder(folder_id: str, *, exclude_slug: str | None = None,
+                           include_retired: bool = False) -> list[dict]:
+    """Find proposed/verified ownership claims before creating a manual intake."""
+    clauses = ["folder_id = ?"]
+    values: list[object] = [folder_id]
+    if not include_retired:
+        clauses.append("mapping_state != 'retired'")
+    if exclude_slug is not None:
+        clauses.append("dev_slug != ?")
+        values.append(exclude_slug)
+    rows = get_conn().execute(
+        f"""SELECT * FROM development_drive_mappings
+            WHERE {' AND '.join(clauses)} ORDER BY revision DESC, id DESC""",
+        values,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def find_developments_by_drive_folder(folder_id: str, *,
+                                      exclude_slug: str | None = None) -> list[dict]:
+    clauses = ["drive_folder_id = ?"]
+    values: list[object] = [folder_id]
+    if exclude_slug is not None:
+        clauses.append("slug != ?")
+        values.append(exclude_slug)
+    rows = get_conn().execute(
+        f"SELECT slug, name, lifecycle_state FROM developments WHERE {' AND '.join(clauses)}",
+        values,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def get_document_by_drive_id(dev_slug: str, drive_file_id: str) -> dict | None:
     row = get_conn().execute(
         "SELECT * FROM documents WHERE dev_slug = ? AND drive_file_id = ?",
@@ -2468,6 +2846,19 @@ def update_document_type(dev_slug: str, drive_file_id: str, doc_type: str) -> bo
               SET doc_type = COALESCE(doc_type_override, ?)
             WHERE dev_slug = ? AND drive_file_id = ?""",
         (doc_type, dev_slug, drive_file_id),
+    )
+    get_conn().commit()
+    return cur.rowcount > 0
+
+
+def set_document_public_visibility(dev_slug: str, drive_file_id: str,
+                                   publicly_shareable: bool) -> bool:
+    """Hide or restore one source file in public MCP/listing projections."""
+    if not isinstance(publicly_shareable, bool):
+        raise ValueError("publicly_shareable must be a boolean")
+    cur = get_conn().execute(
+        "UPDATE documents SET publicly_shareable=? WHERE dev_slug=? AND drive_file_id=?",
+        (1 if publicly_shareable else 0, dev_slug, drive_file_id),
     )
     get_conn().commit()
     return cur.rowcount > 0
@@ -3332,6 +3723,108 @@ def set_wire_state(key: str, value: str) -> None:
         )
 
 
+WIRE_EVENT_TERMINAL_STATUSES = {"processed", "excluded"}
+WIRE_EVENT_OUTCOME_STATUSES = WIRE_EVENT_TERMINAL_STATUSES | {"blocked"}
+
+
+def set_wire_event_outcome(event_id: int, dev_slug: str | None, status: str, *,
+                           reason: str | None = None,
+                           details: dict | None = None) -> None:
+    """Persist the latest per-event result while retaining the last block reason."""
+    if status not in WIRE_EVENT_OUTCOME_STATUSES:
+        raise ValueError(f"invalid wire event outcome status: {status!r}")
+    now = _now()
+    encoded = json.dumps(details, ensure_ascii=False, sort_keys=True) if details is not None else None
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO wire_event_outcomes
+                   (event_id, dev_slug, status, reason, details_json, attempts,
+                    last_blocked_reason, last_blocked_details_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 1,
+                       CASE WHEN ?='blocked' THEN ? ELSE NULL END,
+                       CASE WHEN ?='blocked' THEN ? ELSE NULL END, ?, ?)
+               ON CONFLICT(event_id) DO UPDATE SET
+                   dev_slug=excluded.dev_slug,
+                   status=excluded.status,
+                   reason=excluded.reason,
+                   details_json=excluded.details_json,
+                   attempts=wire_event_outcomes.attempts + 1,
+                   last_blocked_reason=CASE WHEN excluded.status='blocked'
+                       THEN excluded.reason ELSE wire_event_outcomes.last_blocked_reason END,
+                   last_blocked_details_json=CASE WHEN excluded.status='blocked'
+                       THEN excluded.details_json ELSE wire_event_outcomes.last_blocked_details_json END,
+                   updated_at=excluded.updated_at""",
+            (int(event_id), dev_slug, status, reason, encoded,
+             status, reason, status, encoded, now, now),
+        )
+
+
+def get_wire_event_outcome(event_id: int) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM wire_event_outcomes WHERE event_id=?", (int(event_id),)
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["details"] = _decode_json(result.pop("details_json", None))
+    result["last_blocked_details"] = _decode_json(
+        result.pop("last_blocked_details_json", None)
+    )
+    return result
+
+
+def list_pending_wire_events(*, after_id: int = 0,
+                             dev_slug: str | None = None,
+                             limit: int = 500) -> list[dict]:
+    """List unhandled events plus retryable blocks; fresh work comes first."""
+    clauses = [
+        "e.id > ?",
+        "(o.event_id IS NULL OR o.status NOT IN ('processed', 'excluded'))",
+    ]
+    values: list[object] = [max(0, int(after_id))]
+    if dev_slug:
+        clauses.append("e.dev_slug=?")
+        values.append(dev_slug)
+    rows = get_conn().execute(
+        f"""SELECT e.*, o.status AS wire_outcome_status
+            FROM change_events AS e
+            LEFT JOIN wire_event_outcomes AS o ON o.event_id=e.id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY CASE WHEN o.event_id IS NULL THEN 0 ELSE 1 END, e.id
+            LIMIT ?""",
+        (*values, max(1, min(int(limit), 500))),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["details"] = _decode_json(item.pop("details_json", None))
+        result.append(item)
+    return result
+
+
+def advance_wire_event_cursor(current: int = 0) -> int:
+    """Return the highest contiguous event ID with a terminal outcome.
+
+    The wire cursor remains a global completion watermark. A later event may
+    already have a terminal per-event outcome while an earlier event is
+    blocked; the cursor only crosses that gap once the earlier event resolves.
+    """
+    cursor = max(0, int(current))
+    conn = get_conn()
+    first_pending = conn.execute(
+        """SELECT MIN(e.id)
+             FROM change_events AS e
+             LEFT JOIN wire_event_outcomes AS o ON o.event_id=e.id
+            WHERE e.id > ?
+              AND (o.event_id IS NULL OR o.status NOT IN ('processed', 'excluded'))""",
+        (cursor,),
+    ).fetchone()[0]
+    if first_pending is not None:
+        return max(cursor, int(first_pending) - 1)
+    latest = conn.execute("SELECT COALESCE(MAX(id), 0) FROM change_events").fetchone()[0]
+    return max(cursor, int(latest or 0))
+
+
 def insert_wire_item(item: dict) -> bool:
     """Insert one wire item; returns False when the source identity exists."""
     required = ("source", "published_at", "category")
@@ -3409,6 +3902,32 @@ def wire_items_missing_pdf(*, source: str = "mcp_generator",
         (source, max(1, min(int(limit), 1000))),
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def wire_items_missing_gallery(*, source: str = "mcp_generator",
+                               limit: int = 500) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM wire_items
+           WHERE source=? AND (gallery_json IS NULL OR gallery_json='' OR gallery_json='[]')
+           ORDER BY id DESC LIMIT ?""",
+        (source, max(1, min(int(limit), 1000))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def update_wire_item_gallery(item_id: int, gallery: list[dict], *,
+                             main_image: str | None = None,
+                             image_alt: str | None = None) -> bool:
+    encoded = json.dumps(gallery, ensure_ascii=False) if gallery else None
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE wire_items SET gallery_json=?,
+                      main_image=COALESCE(?, main_image),
+                      image_alt=COALESCE(?, image_alt)
+               WHERE id=?""",
+            (encoded, main_image, image_alt, item_id),
+        )
+    return cur.rowcount > 0
 
 
 def update_wire_item_pdf(item_id: int, pdf_url: str) -> bool:

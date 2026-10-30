@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>Operations / MCP</title>
-  <link rel="stylesheet" href="/admin.css?v=20261003-auto-webflow">
+  <link rel="stylesheet" href="/admin.css?v=20261008-manual-wix">
 </head>
 <body class="operations-body">
 <main class="shell operations-shell">
@@ -26,7 +26,7 @@
     </div>
   </header>
 
-  <p id="ops-notice" class="notice" role="status" aria-live="polite" hidden></p>
+  <p id="ops-notice" class="notice{% if error %} error{% elif notice %} success{% endif %}" role="status" aria-live="polite"{% if not error and not notice %} hidden{% endif %}>{{ error or notice or '' }}</p>
 
   <section class="focus-deck" aria-labelledby="focus-heading">
     <div class="focus-deck-copy">
@@ -51,6 +51,19 @@
     <button class="focus-metric is-attention" type="button" data-filter="needs_attention">
       <span>Needs attention</span><strong id="metric-needs-attention">--</strong><small>first-publish or auto-update blockers</small>
     </button>
+  </section>
+
+  <section id="manual-drive-intake" class="ops-panel manual-intake-panel" aria-labelledby="manual-intake-heading">
+    <div class="ops-panel-head compact-head">
+      <div><p class="section-kicker">Manual source</p><h2 id="manual-intake-heading">Add a development outside BaseTotal</h2></div>
+    </div>
+    <p class="hint">Paste an existing Google Drive folder URL. This creates a protected candidate and queues source verification; it does not publish to either website.</p>
+    <form method="post" action="/candidate" class="admin-form manual-intake-form">
+      <label>Development name<input name="name" required maxlength="160" placeholder="Development name"></label>
+      <label>Google Drive folder URL<input name="drive_url" type="url" required maxlength="1000" placeholder="https://drive.google.com/drive/folders/…" autocomplete="off"></label>
+      <label>Slug <span class="optional">optional</span><input name="slug" maxlength="160" placeholder="generated-from-name"></label>
+      <button class="button" type="submit">Add candidate</button>
+    </form>
   </section>
 
   <details class="ops-advanced-filters">

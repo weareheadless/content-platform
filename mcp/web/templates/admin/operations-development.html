@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>{{ slug }} / Operations</title>
-  <link rel="stylesheet" href="/admin.css">
+  <link rel="stylesheet" href="/admin.css?v=20261008-manual-wix">
 </head>
 <body class="operations-body">
 <main class="shell operations-shell ops-detail-shell" data-dev-slug="{{ slug }}" data-return-to="{{ return_to }}">
@@ -170,6 +170,21 @@
     </section>
   </div>
 
+  <section class="ops-panel wix-sync-panel" aria-labelledby="wix-sync-heading">
+    <div class="ops-panel-head compact-head">
+      <div><p class="section-kicker">Second website</p><h2 id="wix-sync-heading">Susie Macdonald Wix sync</h2></div>
+      <span id="wix-sync-state" class="status-chip">Preview required</span>
+    </div>
+    <p class="hint">Review the exact MCP-to-Wix field payload first. Sync is a separate, confirmed action and does not publish or alter the Webflow listing.</p>
+    <div class="draft-actions">
+      <button id="wix-preview" class="button secondary" type="button">Preview Wix fields</button>
+      <button id="wix-sync" class="button sync-button" type="button" disabled>Sync to Wix</button>
+    </div>
+    <p id="wix-sync-meta" class="hint wix-sync-meta">No Wix preview loaded.</p>
+    <div id="wix-sync-blockers" class="validation-list" role="status"></div>
+    <details class="payload-details"><summary>Wix field payload</summary><pre id="wix-sync-payload" class="payload-preview">Preview to inspect mapped fields.</pre></details>
+  </section>
+
   <section class="ops-panel timeline-panel" aria-labelledby="timeline-heading">
     <div class="ops-panel-head compact-head">
       <div><p class="section-kicker">Audit trail</p><h2 id="timeline-heading">Timeline</h2></div>
@@ -178,6 +193,6 @@
     <div id="detail-timeline" class="detail-timeline"><p class="ops-empty">No events yet.</p></div>
   </section>
 </main>
-<script src="/operations-detail.js?v=20260907-2"></script>
+<script src="/operations-detail.js?v=20261008-wix-publish"></script>
 </body>
 </html>

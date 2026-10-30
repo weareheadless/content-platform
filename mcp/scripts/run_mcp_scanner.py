@@ -40,6 +40,10 @@ def main() -> None:
     next_scheduled = 0.0
     while True:
         try:
+            # A killed/restarted worker can leave a scanner run marked running.
+            # Recover expired heartbeats on every poll so the next cycle can
+            # start instead of waiting forever on a dead worker's lease.
+            db.recover_stale_scanner_runs()
             active = db.get_active_scanner_run()
             now = time.time()
             if active and active.get("status") == "queued":

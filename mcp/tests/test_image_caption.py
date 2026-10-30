@@ -79,6 +79,27 @@ class IsRealEstateImageTest(unittest.TestCase):
                 {"caption": caption, "category": "interior", "is_real_estate": True}),
                 caption)
 
+    def test_clear_room_caption_overrides_false_vision_flag(self):
+        for category, caption in (
+            ("showroom", "Staged bathroom with black vessel sink and backlit mirror"),
+            ("showroom", "Staged bedroom with woven lamp and open shower niche"),
+            ("interior", "Finished bedroom with adjacent toilet alcove and kitchenette"),
+        ):
+            self.assertTrue(image_caption.is_real_estate_image({
+                "caption": caption, "category": category, "is_real_estate": False,
+            }), caption)
+
+    def test_stage_and_dj_substrings_do_not_false_flag_property_captions(self):
+        self.assertFalse(image_caption._caption_is_non_real_estate(
+            "Staged bathroom with sink and mirror"
+        ))
+        self.assertFalse(image_caption._caption_is_non_real_estate(
+            "Finished bedroom adjacent to kitchenette"
+        ))
+        self.assertTrue(image_caption._caption_is_non_real_estate(
+            "Speaker on stage at a crowded event"
+        ))
+
 
 class CaptionDevelopmentImagesTest(unittest.TestCase):
     """caption_development_images must classify (not just caption) and FLAG
@@ -133,6 +154,26 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
         # Real-estate image is NOT flagged.
         upre.assert_not_called()
         fbi.assert_not_called()
+
+    def test_restores_a_room_photo_misflagged_non_real_estate(self):
+        slug = "test-dev"
+        doc = {
+            **self._img_doc("bath-1", "IMG_9150.jpg", "Staged bathroom with black vessel sink"),
+            "caption_category": "showroom", "is_real_estate": 0,
+        }
+        updated = {**doc, "is_real_estate": 1}
+        with mock.patch.object(image_caption, "config") as mcfg, \
+             mock.patch.object(image_caption.db, "get_documents", side_effect=[[doc], [updated]]), \
+             mock.patch.object(image_caption.db, "update_document_real_estate") as update_real_estate, \
+             mock.patch.object(image_caption, "classify_image") as classify, \
+             mock.patch.object(image_caption, "find_better_images") as fallback:
+            mcfg.IMAGE_CAPTION_ENABLED = True
+            mcfg.IMAGE_CAPTION_MAX = 10
+            count = image_caption.caption_development_images(slug)
+        self.assertEqual(count, 0)
+        update_real_estate.assert_called_once_with(slug, "bath-1", True)
+        classify.assert_not_called()
+        fallback.assert_not_called()
 
 
 class FindBetterImagesTest(unittest.TestCase):

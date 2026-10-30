@@ -330,6 +330,7 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
         return {
             "sub_developments": sub_developments,
             "root_files": root_files,
+            "parent_files": parent_content_files(files, parent_slug, sub_developments),
             "flagged": flagged,
             "main_documents": main_documents,
             "fallback": False,
@@ -341,6 +342,7 @@ def resolve_sub_developments(files: list[dict], parent_slug: str) -> dict:
     return {
         "sub_developments": det_subs,
         "root_files": root_files,
+        "parent_files": parent_content_files(files, parent_slug, det_subs),
         "flagged": [],
         "main_documents": [],
         "fallback": not det_subs,
@@ -401,6 +403,41 @@ def should_create_sub_development(parent_slug: str, sub: dict) -> tuple[bool, st
     if db.get_development(slug):
         return False, f"slug '{slug}' already exists"
     return True, ""
+
+
+def parent_content_files(files: list[dict], parent_slug: str,
+                         sub_developments: list[dict]) -> list[dict]:
+    """Return files owned by the parent, including incomplete content folders.
+
+    Structure models can identify a folder as a possible child without enough
+    evidence to create a new development. Those files are still source material
+    and must be ingested under the parent. Only complete new children and
+    children that already have their own known development are excluded.
+    """
+    result = [
+        file for file in files
+        if "/" not in (file.get("path") or "").strip("/")
+    ]
+    for sub in sub_developments or []:
+        should_create, reason = should_create_sub_development(parent_slug, sub)
+        if should_create or reason.startswith("matches known") \
+                or reason.startswith("already exists") or reason.startswith("slug '"):
+            continue
+        path = (sub.get("path") or sub.get("name") or "").strip("/")
+        if not path:
+            continue
+        prefix = path + "/"
+        result.extend(
+            file for file in files
+            if (file.get("path") or "").strip("/") == path
+            or (file.get("path") or "").strip("/").startswith(prefix)
+        )
+
+    unique = {}
+    for file in result:
+        key = file.get("id") or (file.get("path"), file.get("name"))
+        unique[key] = file
+    return list(unique.values())
 
 
 def create_sub_development(parent_slug: str, sub: dict) -> str | None:

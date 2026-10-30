@@ -33,6 +33,15 @@ def file_needs_processing(existing: Mapping[str, Any] | None,
     if existing is None:
         return True
 
+    # Reclassify unchanged Drive files when the filename/folder classifier has
+    # improved (e.g. a Spanish price-list token was added). Manual overrides
+    # are applied by the caller before this comparison, so they do not trigger
+    # repeated downloads.
+    old_type = _text(existing.get("doc_type"))
+    new_type = _text(current.get("doc_type"))
+    if old_type and new_type and old_type != new_type:
+        return True
+
     old_md5 = _text(existing.get("md5"))
     new_md5 = _text(current.get("md5Checksum") or current.get("md5"))
     if old_md5 and new_md5:

@@ -71,6 +71,29 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertEqual([image["name"] for image in payload["construction_updates"]],
                          ["construction.jpg"])
 
+    def test_resale_gallery_carries_up_to_thirty_curated_photos_for_wix(self):
+        docs = [
+            {
+                **_doc("other", f"photo-{index}.jpg", f"/s/x/images/other/{index}.webp"),
+                "mime_type": "image/jpeg", "is_real_estate": 1,
+            }
+            for index in range(30)
+        ]
+        with mock.patch.object(catalog.db, "get_documents", return_value=docs), \
+             mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=[]), \
+             mock.patch.object(catalog, "_build_structured", return_value={"listing_type": "Resale"}), \
+             mock.patch.object(catalog.classifier, "select_gallery_images",
+                               side_effect=lambda images, limit, **_kwargs: images[:limit]) as select, \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda path, lead_id=None: f"url:{path}"
+            payload = catalog.build_payload(
+                {"slug": "unit", "name": "Unit", "status": "Resale"},
+                include_published=False,
+            )
+
+        self.assertEqual(select.call_args.kwargs["limit"], 30)
+        self.assertEqual(len(payload["gallery"]), 30)
+
     def test_total_documents_excludes_gallery_images(self):
         """stats.total_documents counts documents, not gallery images."""
         docs = [
@@ -79,6 +102,134 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         ]
         payload = self._payload(docs)
         self.assertEqual(payload["stats"]["total_documents"], 1)
+
+    def test_brochure_dimensions_and_convertible_bedrooms_become_typed_payload_fields(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "brochure.txt"
+            text_path.write_text(
+                "Construction Size: 118 m²\n"
+                "Bedrooms: 2 (with option for a 3rd)\n"
+                "Bathrooms: 5\n"
+                "Balcony: 9.8 m²\nStorage: 10 m²\n"
+                "Approx operating costs — HOA USD 380/yr · Property tax USD 400/yr · Water USD 50/mo.",
+                encoding="utf-8",
+            )
+            doc = {
+                **_doc("brochure", "Magia brochure.pdf", "/tmp/magia.pdf"),
+                "text_path": str(text_path),
+                "publicly_shareable": 1,
+            }
+            extraction = {
+                "drive_file_id": doc["drive_file_id"],
+                "doc_type": "brochure",
+                "data": {
+                    "price_range": "from 319,000 USD", "currency": "USD",
+                    "unit_types": "2 Bedrooms (convertible to 3)",
+                    "description": "A 118 m² condo with two bedrooms.",
+                    "amenities": [], "confidence": 0.9,
+                },
+            }
+            with mock.patch.object(catalog.db, "get_documents", return_value=[doc]), \
+                 mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=[]), \
+                 mock.patch.object(catalog.extract_info, "get_extractions_for_dev", return_value=[extraction]), \
+                 mock.patch.object(catalog, "links") as mlinks:
+                mlinks.make_document_url.return_value = "https://static.example/brochure.pdf"
+                payload = catalog.build_payload(
+                    {"slug": "magia-102g", "name": "Magia 102G", "location": "Playa del Carmen"},
+                    include_published=False,
+                )
+
+        self.assertEqual(payload["structured"]["size_m2_min"], 118.0)
+        self.assertEqual(payload["structured"]["size_m2_max"], 118.0)
+        self.assertEqual(payload["structured"]["bedrooms_min"], 2)
+        self.assertEqual(payload["structured"]["bedrooms_max"], 3)
+        self.assertEqual(payload["structured"]["bathrooms"], 5)
+        self.assertEqual(payload["size_m2_min"], 118.0)
+        self.assertEqual(payload["size_m2_max"], 118.0)
+        costs = {item["type"]: item for item in payload["structured"]["operating_costs"]}
+        self.assertEqual(costs["hoa_fee"]["amount"], 380)
+        self.assertEqual(costs["hoa_fee"]["period"], "year")
+
+    def test_hidden_document_extraction_does_not_leak_into_public_structured_facts(self):
+        public = {**_doc("brochure", "Public.pdf", "/tmp/public.pdf"),
+                  "drive_file_id": "public", "publicly_shareable": 1}
+        hidden = {**_doc("brochure", "Internal investor.pdf", "/tmp/internal.pdf"),
+                  "drive_file_id": "hidden", "publicly_shareable": 0}
+        extractions = [
+            {"doc_type": "brochure", "drive_file_id": "public",
+             "data": {"unit_types": "5-Bedroom Villa", "size_m2_min": 360,
+                      "size_m2_max": 360, "price_range": "from 1,250,000 USD"}},
+            {"doc_type": "brochure", "drive_file_id": "hidden",
+             "data": {"unit_types": "2 Bedrooms", "size_m2_min": 80,
+                      "size_m2_max": 80, "lot_area_m2_min": 500,
+                      "lot_area_m2_max": 500, "price_range": "from 900,000 USD"}},
+        ]
+        with mock.patch.object(catalog.extract_info, "get_extractions_for_dev", return_value=extractions):
+            structured = catalog._build_structured("villa", [public, hidden])
+        self.assertEqual(structured["price_range"], "from 1,250,000 USD")
+        self.assertEqual(structured["unit_types"], "5-Bedroom Villa")
+        self.assertEqual(structured["size_m2_min"], 360)
+        self.assertIsNone(structured["lot_area_m2_min"])
+
+    def test_manual_owner_facts_override_but_preserve_document_conflicts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "villa.txt"
+            text_path.write_text(
+                "Built area: 360 m²\nLot size: 565.03 m²\n"
+                "5 bedrooms and 5 bathrooms",
+                encoding="utf-8",
+            )
+            doc = {
+                **_doc("brochure", "Villa.pdf", "/tmp/villa.pdf"),
+                "text_path": str(text_path), "publicly_shareable": 1,
+            }
+            extraction = {
+                "drive_file_id": doc["drive_file_id"], "doc_type": "brochure",
+                "data": {
+                    "price_range": "from 1,250,000 USD", "currency": "USD",
+                    "unit_types": "5-Bedroom Villa", "size_m2_min": 360,
+                    "size_m2_max": 360, "lot_area_m2_min": 565.03,
+                    "lot_area_m2_max": 565.03, "bedrooms_min": 5,
+                    "bedrooms_max": 5, "bathrooms": 5,
+                    "description": "The villa has 360 m² built area on a 565.03 m² lot, "
+                                   "with 5 bedrooms and 5 bathrooms.",
+                    "amenities": [], "confidence": 0.9,
+                },
+            }
+            overrides = {
+                "size_m2_min": {"value": 350, "source_label": "Owner reference",
+                                 "source_quote": "350 m2 built"},
+                "size_m2_max": {"value": 350, "source_label": "Owner reference",
+                                 "source_quote": "350 m2 built"},
+                "lot_area_m2_min": {"value": 500, "source_label": "Owner reference",
+                                    "source_quote": "500 m2 land"},
+                "lot_area_m2_max": {"value": 500, "source_label": "Owner reference",
+                                    "source_quote": "500 m2 land"},
+                "bathrooms": {"value": 4.5, "source_label": "Owner reference",
+                              "source_quote": "4.5 bathrooms"},
+            }
+            with mock.patch.object(catalog.extract_info, "get_extractions_for_dev", return_value=[extraction]), \
+                 mock.patch.object(catalog.db, "get_development_fact_overrides", return_value=overrides):
+                structured = catalog._build_structured("villa", [doc])
+
+        self.assertEqual(structured["size_m2_min"], 350)
+        self.assertEqual(structured["lot_area_m2_min"], 500)
+        self.assertEqual(structured["bedrooms_min"], 5)
+        self.assertEqual(structured["bathrooms"], 4.5)
+        conflicts = {item["field"] for item in structured["fact_conflicts"]}
+        self.assertIn("size_m2_min", conflicts)
+        self.assertIn("lot_area_m2_min", conflicts)
+        self.assertIn("bathrooms", conflicts)
+        override_sources = [item for item in structured["fact_evidence"]
+                            if item.get("source_kind") == "manual_override"]
+        self.assertTrue(override_sources)
+        quotes = {item["field"]: item.get("source_quote") for item in override_sources}
+        self.assertEqual(quotes["size_m2_min"], "350 m2 built")
+        self.assertEqual(quotes["lot_area_m2_min"], "500 m2 land")
+        self.assertEqual(quotes["bathrooms"], "4.5 bathrooms")
+        self.assertIn("350 m² built area", structured["description"])
+        self.assertIn("500 m² lot", structured["description"])
+        self.assertNotIn("360 m² built area", structured["description"])
 
     def test_video_tour_pdf_is_a_document_but_video_file_is_a_video(self):
         docs = [
@@ -181,23 +332,92 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
         self.assertEqual(structured["financing_plan"], "30/70")
 
     def test_structured_data_uses_explicit_technical_spec_amenities(self):
-        technical = {
-            "doc_type": "technical_specs", "drive_name": "Architectural plan.pdf",
-            "drive_file_id": "technical", "local_path": "/docs/plan.pdf",
-            "modified_time": "2026-08-07T21:52:18.000Z",
-        }
-        extractions = [{
-            "doc_type": "technical_specs", "drive_file_id": "technical",
-            "data": {"amenities": ["pool", "gym"]},
-        }]
-        with mock.patch.object(
-            catalog.extract_info,
-            "get_extractions_for_dev",
-            return_value=extractions,
-        ):
-            structured = catalog._build_structured("musa-del-puerto", [technical])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "technical-specs.txt"
+            text_path.write_text(
+                "Unit For Sale: G1 Ground Floor\n"
+                "Fully furnished and equipped; turnkey ready.\n",
+                encoding="utf-8",
+            )
+            technical = {
+                "doc_type": "technical_specs", "drive_name": "Unit specs.pdf",
+                "drive_file_id": "technical", "local_path": "/docs/plan.pdf",
+                "text_path": str(text_path), "modified_time": "2026-08-07T21:52:18.000Z",
+            }
+            extractions = [{
+                "doc_type": "technical_specs", "drive_file_id": "technical",
+                "data": {
+                    "amenities": ["pool", "gym"],
+                    "description": "A one-bedroom condo with 68 m² of interior space.",
+                    "price_range": "from 3,400,000 MXN",
+                    "listing_type": "Resale",
+                    "listing_type_basis": "unit_for_sale_ready_for_occupancy",
+                    "listing_type_source_quote": "Unit For Sale",
+                    "listing_type_supporting_quote": "turnkey ready",
+                },
+            }]
+            with mock.patch.object(
+                catalog.extract_info,
+                "get_extractions_for_dev",
+                return_value=extractions,
+            ):
+                structured = catalog._build_structured("musa-del-puerto", [technical])
 
         self.assertEqual(structured["amenities"], ["pool", "gym"])
+        self.assertEqual(
+            structured["description"],
+            "A one-bedroom condo with 68 m² of interior space.",
+        )
+        # A project-wide starting price in technical specifications is not
+        # promoted to the current asking price of a particular unit.
+        self.assertIsNone(structured["price_range"])
+        self.assertEqual(structured["listing_type"], "Resale")
+        self.assertTrue(structured["listing_type_evidence"])
+
+    def test_empty_technical_description_falls_back_to_typed_source_facts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "unit-specs.txt"
+            text_path.write_text(
+                "Unit For Sale: G1 Ground Floor\n"
+                "The 1-bedroom, 1-bathroom condo offers 68 m² of interior area.\n"
+                "Fully furnished and equipped; turnkey ready.\n"
+                "HOA: MXN 2,515 per month\n",
+                encoding="utf-8",
+            )
+            technical = {
+                "doc_type": "technical_specs", "drive_name": "Unit specs.pdf",
+                "drive_file_id": "unit-specs", "local_path": "/docs/unit.pdf",
+                "text_path": str(text_path), "publicly_shareable": 1,
+            }
+            extraction = {
+                "doc_type": "technical_specs", "drive_file_id": "unit-specs",
+                "data": {
+                    "price_range": "from 3,400,000 MXN", "currency": "MXN",
+                    "description": "", "unit_types": "1 Bedroom",
+                    "size_m2_min": 68, "size_m2_max": 68,
+                    "bedrooms_min": 1, "bedrooms_max": 1, "bathrooms": 1,
+                    "total_units": 30, "amenities": ["furnished"],
+                    "listing_type": "Resale",
+                    "listing_type_basis": "unit_for_sale_ready_for_occupancy",
+                    "listing_type_source_quote": "Unit For Sale",
+                    "listing_type_supporting_quote": "turnkey ready",
+                },
+            }
+            with mock.patch.object(
+                catalog.db, "get_development",
+                return_value={"name": "AAK G01", "location": "Tulum",
+                              "zone": "Region 15", "property_type": "Condo"},
+            ), mock.patch.object(
+                catalog.extract_info, "get_extractions_for_dev", return_value=[extraction],
+            ):
+                structured = catalog._build_structured("aak-g01", [technical])
+
+        self.assertIn("1 bedroom and 1 bathroom condo", structured["description"])
+        self.assertIn("68 m² of interior space", structured["description"])
+        self.assertIn("30 units", structured["description"])
+        self.assertIn("Region 15, Tulum", structured["description"])
+        self.assertIn("furnished", structured["description"])
+        self.assertIsNone(structured["price_range"])
 
 
 if __name__ == "__main__":

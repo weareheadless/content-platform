@@ -333,10 +333,42 @@
        if (doc.signals?.has_financing_plan) signals.push("financing evidence");
        if (!doc.has_text && doc.has_local_file) signals.push("file only");
        source.appendChild(make("small", "document-signals", signals.length ? signals.join(" / ") : doc.extraction_status === "not_run" ? "Eligible extraction has not run" : "No extraction signals"));
-      if (doc.effective_type !== doc.doc_type && !doc.doc_type_override) {
-        source.appendChild(make("small", "document-suggestion", `Automatic suggestion: ${documentCategoryLabel(doc.effective_type)}`));
-      }
-      item.appendChild(source);
+       if (doc.effective_type !== doc.doc_type && !doc.doc_type_override) {
+         source.appendChild(make("small", "document-suggestion", `Automatic suggestion: ${documentCategoryLabel(doc.effective_type)}`));
+       }
+       const visibility = make("label", "document-visibility");
+       const visibilityToggle = document.createElement("input");
+       visibilityToggle.type = "checkbox";
+       visibilityToggle.checked = doc.publicly_shareable !== false;
+       visibilityToggle.setAttribute("aria-label", `Share ${doc.drive_name || id} in public listing data`);
+       visibilityToggle.addEventListener("change", async () => {
+         const nextVisibility = visibilityToggle.checked;
+         if (nextVisibility && !window.confirm(`Make ${doc.drive_name || id} available in public catalog/listing data?`)) {
+           visibilityToggle.checked = false;
+           return;
+         }
+         visibilityToggle.disabled = true;
+         try {
+           await request(`/api/ops/developments/${encodeURIComponent(slug)}/documents/${encodeURIComponent(id)}/visibility`, {
+             method: "PATCH",
+             body: JSON.stringify({ publicly_shareable: nextVisibility, actor: "local-admin" }),
+           });
+           doc.publicly_shareable = nextVisibility;
+           showNotice(nextVisibility
+             ? "Source file is included in public catalog/listing data."
+             : "Source file is hidden from public catalog/listing data; public projections now omit it.");
+           await Promise.allSettled([loadDocuments(), loadState(), loadDraft("mcp")]);
+         } catch (error) {
+           visibilityToggle.checked = !nextVisibility;
+           showNotice(error.message, "error");
+         } finally {
+           visibilityToggle.disabled = false;
+         }
+       });
+       visibility.appendChild(visibilityToggle);
+       visibility.appendChild(document.createTextNode(" Share in public listing data"));
+       source.appendChild(visibility);
+       item.appendChild(source);
 
       const category = make("div", "document-category");
       const categoryLabel = make("label", "document-category-label", "Catalog category");
@@ -616,6 +648,9 @@
     }
     const selectedCount = imageReview.filter((image) => image.selected).length;
     const selectedImages = imageReview.filter((image) => image.selected);
+    const recommendedImages = imageReview
+      .filter((image) => image.recommended && image.usable)
+      .sort((left, right) => (left.recommendation_rank || 999) - (right.recommendation_rank || 999));
     if (currentState) {
       currentState.selected_images_count = selectedCount;
       $("#detail-images").textContent = `${currentState.usable_images_count || 0} usable`;
@@ -633,8 +668,25 @@
     const head = make("div", "image-review-summary");
     head.appendChild(make("span", "", `${selectedCount} selected / ${imageReview.filter((image) => image.usable).length} usable / ${imageReview.length} discovered`));
     head.appendChild(make("small", "", selectedCount >= 8
-      ? "Gallery full. Use Include to swap an included image."
-      : "Use the arrows to set order. The first selected image is primary."));
+      ? "Gallery full. Use Include to swap an included image. The first selected image is primary."
+      : "Suggested order uses vision captions and scene diversity; use arrows to set the primary photo."));
+    if (recommendedImages.length) {
+      const useSuggested = make("button", "button secondary small-button", "Use suggested gallery");
+      useSuggested.type = "button";
+      const selectedIds = selectedImages.map((image) => image.id).join("|");
+      const recommendedIds = recommendedImages.map((image) => image.id).join("|");
+      useSuggested.disabled = selectedIds === recommendedIds;
+      useSuggested.title = "Replace the current selection with the vision-caption-ranked, scene-diverse recommendation.";
+      useSuggested.addEventListener("click", () => commitImageReview(() => {
+        const suggestedIds = new Set(recommendedImages.map((image) => image.id));
+        imageReview.forEach((image) => { image.selected = suggestedIds.has(image.id); });
+        imageReview = [
+          ...recommendedImages,
+          ...imageReview.filter((image) => !suggestedIds.has(image.id)),
+        ];
+      }));
+      head.appendChild(useSuggested);
+    }
     container.appendChild(head);
     imageReview.forEach((image) => {
       const item = make("article", `image-review-item ${image.selected ? "is-selected" : image.usable ? "is-available" : "is-rejected"}`.trim());
@@ -654,9 +706,17 @@
       const title = make("div", "image-review-title");
       title.appendChild(make("strong", "", image.name || image.id));
       if (image.primary) title.appendChild(make("span", "primary-label", "Primary"));
+      if (image.recommended) {
+        const badge = make("span", "recommendation-label", `Suggested ${image.recommendation_rank || ""}`.trim());
+        badge.title = image.recommendation_reason || "Ranked by vision-caption scene diversity.";
+        title.appendChild(badge);
+      }
       if (!image.usable) title.appendChild(make("span", "rejection-label", "Rejected"));
       body.appendChild(title);
       if (image.rejection_reason) body.appendChild(make("small", "image-rejection", image.rejection_reason));
+      else if (image.recommended && image.recommendation_reason) {
+        body.appendChild(make("small", "image-recommendation", image.recommendation_reason));
+      }
       const captionLabel = make("label", "image-caption");
       captionLabel.appendChild(make("span", "", "Public caption"));
       const caption = make("input");
@@ -1364,6 +1424,70 @@
     }
   }
 
+  let wixPreview = null;
+
+  function renderWixBlockers(blockers) {
+    const target = $("#wix-sync-blockers");
+    clear(target);
+    (blockers || []).forEach((message) => target.appendChild(make("p", "validation-item is-blocked", message)));
+  }
+
+  async function loadWixPreview() {
+    const button = $("#wix-preview");
+    const syncButton = $("#wix-sync");
+    if (button) { button.disabled = true; button.textContent = "Loading preview…"; }
+    if (syncButton) syncButton.disabled = true;
+    try {
+      const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/wix-preview`);
+      wixPreview = payload;
+      $("#wix-sync-payload").textContent = JSON.stringify(payload.fields || {}, null, 2);
+      const prior = payload.last_sync_status
+        ? ` Previous attempt: ${payload.last_sync_status}${payload.last_sync_error ? ` — ${payload.last_sync_error}` : ""}.`
+        : "";
+      $("#wix-sync-meta").textContent = `${payload.field_count || 0} mapped fields; ${payload.media_images_available || 0} source images available.${payload.action === "update" ? ` Linked Wix item ${payload.linked_item_id}.` : " A Wix match will be resolved safely at sync time."}${prior}`;
+      $("#wix-sync-state").textContent = payload.last_sync_status === "publish_blocked"
+        ? "Wix publish blocked"
+        : payload.can_sync ? `Ready to ${payload.action}` : "Blocked";
+      renderWixBlockers(payload.blockers || []);
+      if (syncButton) syncButton.disabled = !payload.can_sync;
+      if (payload.can_sync) {
+        showNotice("Wix payload preview loaded. Review it before queuing the separate Wix write.");
+      } else {
+        showNotice((payload.blockers || []).join("; ") || "Wix sync is not ready.", "error");
+      }
+    } catch (error) {
+      wixPreview = null;
+      $("#wix-sync-meta").textContent = error.message;
+      renderWixBlockers([error.message]);
+      showNotice(error.message, "error");
+    } finally {
+      if (button) { button.disabled = false; button.textContent = "Refresh Wix preview"; }
+    }
+  }
+
+  async function queueWixSync() {
+    if (!wixPreview || !wixPreview.can_sync) {
+      showNotice("Load a ready Wix preview before syncing.", "error");
+      return;
+    }
+    if (!window.confirm(`Queue ${wixPreview.action} for ${wixPreview.development_name} on Susie Macdonald Wix? This writes to Wix immediately when the job runs.`)) return;
+    const button = $("#wix-sync");
+    button.disabled = true;
+    button.textContent = "Queueing…";
+    try {
+      const result = await request(`/api/ops/developments/${encodeURIComponent(slug)}/wix-sync`, {
+        method: "POST",
+        body: JSON.stringify({ confirmation: `sync-wix:${slug}`, actor: "local-admin" }),
+      });
+      showNotice(`Wix sync queued as job #${result.job?.id || "?"}.`);
+      await Promise.allSettled([loadTimeline(), loadWixPreview()]);
+    } catch (error) {
+      showNotice(error.message, "error");
+      button.disabled = false;
+      button.textContent = "Sync to Wix";
+    }
+  }
+
   async function decideWebflowCandidate(candidate, decision) {
     const action = decision === "distinct" ? "mark this listing as distinct" : "restore this listing for review";
     if (!window.confirm(`Confirm: ${action}?`)) return;
@@ -1487,6 +1611,8 @@
   $("#webflow-stage")?.addEventListener("click", stageWebflowListing);
   $("#publish-listing")?.addEventListener("click", publishListing);
   $("#full-republish-listing")?.addEventListener("click", fullRepublishListing);
+  $("#wix-preview")?.addEventListener("click", loadWixPreview);
+  $("#wix-sync")?.addEventListener("click", queueWixSync);
   $("#ops-google-search-form")?.addEventListener("submit", searchLocation);
   $("#ops-map-url-form")?.addEventListener("submit", parseLocationUrl);
   $("#ops-location-form")?.addEventListener("submit", saveLocation);

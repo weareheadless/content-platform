@@ -406,6 +406,16 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
 .ops-panel-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 15px; padding: 18px 19px 14px; }
 .compact-head { align-items: center; padding-bottom: 12px; }
 .ops-panel-head h2 { margin: 0; }
+.manual-intake-panel .hint, .wix-sync-panel > .hint, .wix-sync-panel > .draft-actions,
+.wix-sync-panel > .validation-list, .wix-sync-panel > .payload-details,
+.wix-sync-panel > .wix-sync-meta { margin-left: 19px; margin-right: 19px; }
+.manual-intake-panel .hint { margin-top: 0; margin-bottom: 13px; }
+.manual-intake-form { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(280px, 2fr) minmax(160px, 1fr) auto; align-items: end; gap: 10px; max-width: none; margin: 0 19px 18px; }
+.manual-intake-form .button { justify-self: start; }
+.wix-sync-panel > .hint { margin-top: 0; margin-bottom: 12px; }
+.wix-sync-panel > .draft-actions { margin-bottom: 12px; }
+.wix-sync-panel > .validation-list { margin-top: 0; }
+.wix-sync-panel > .payload-details { margin-bottom: 18px; }
 .section-kicker { margin: 0 0 4px; color: var(--accent); font-size: .62rem; font-weight: 850; letter-spacing: .14em; text-transform: uppercase; }
 .ops-count { color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; }
 .ops-table-wrap { overflow-x: auto; border-top: 1px solid var(--line); }
@@ -600,7 +610,7 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
 .image-editor-head strong, .image-review-summary span { font-size: .72rem; }
 .image-editor-head small, .image-review-summary small { color: var(--muted); font-size: .65rem; }
 .image-review { display: grid; gap: 7px; padding: 8px; }
-.image-review-summary { margin: -8px -8px 0; padding: 9px 11px; }
+.image-review-summary { margin: -8px -8px 0; padding: 9px 11px; flex-wrap: wrap; }
 .image-review-item { display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; gap: 9px; align-items: center; padding: 7px; border: 1px solid var(--line); border-radius: 7px; background: #fffdf8; }
 .image-review-item.is-selected { border-color: #a7d8c7; background: #fbfdf9; }
 .image-review-item.is-rejected { border-color: #ead1c8; background: #fffaf7; }
@@ -610,10 +620,12 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
 .image-review-body { display: grid; min-width: 0; gap: 4px; }
 .image-review-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .image-review-title strong { overflow: hidden; font-size: .7rem; text-overflow: ellipsis; white-space: nowrap; }
-.primary-label, .rejection-label { flex: 0 0 auto; border-radius: 99px; padding: 3px 6px; font-size: .55rem; font-weight: 850; letter-spacing: .06em; text-transform: uppercase; }
+.primary-label, .rejection-label, .recommendation-label { flex: 0 0 auto; border-radius: 99px; padding: 3px 6px; font-size: .55rem; font-weight: 850; letter-spacing: .06em; text-transform: uppercase; }
 .primary-label { background: var(--ready-bg); color: var(--ready); }
 .rejection-label { background: var(--warn-bg); color: var(--warn); }
+.recommendation-label { background: #e8eef8; color: #38547d; }
 .image-rejection { color: var(--warn); font-size: .64rem; line-height: 1.25; }
+.image-recommendation { color: var(--muted); font-size: .62rem; line-height: 1.25; }
 .image-caption { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .62rem; }
 .image-caption span { flex: 0 0 auto; }
 .image-caption input { min-width: 0; padding: 6px 7px; font-size: .66rem; }
@@ -736,6 +748,8 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
   .ops-rail { grid-template-columns: 1fr; }
   .ops-rail .ops-panel:last-child { grid-column: auto; }
   .ops-secondary-desk { grid-column: auto; }
+  .manual-intake-form { grid-template-columns: 1fr; }
+  .manual-intake-form .button { justify-self: stretch; }
   .ops-jobs { grid-template-columns: 1fr; }
   .quick-location-content { padding: 15px; }
   .quick-location-actions { justify-content: stretch; }

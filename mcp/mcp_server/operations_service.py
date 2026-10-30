@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import socket
+import threading
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -31,8 +33,17 @@ LISTING_PUBLICATION_JOB = "publish_listing"
 AUTOMATIC_LISTING_UPDATE_JOB = "auto_update_listing"
 LISTING_PUBLICATION_CONFIRMATION_PREFIX = "publish-listing:"
 FULL_REPUBLISH_CONFIRMATION_PREFIX = "full-republish:"
+OVERVIEW_REFRESH_CONFIRMATION_PREFIX = "refresh-overview:"
+NEIGHBORHOOD_REFRESH_CONFIRMATION_PREFIX = "refresh-neighborhood:"
+BROCHURE_REFRESH_CONFIRMATION_PREFIX = "refresh-brochure:"
+# Bump when source_grounded_listing_introduction changes so an approved
+# Overview refresh is not deduplicated against output from an earlier writer.
+OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
+_AUTO_LINK_ITEMS_TTL_SECONDS = 30.0
+_AUTO_LINK_ITEMS_AT = 0.0
+_AUTO_LINK_ITEMS: list[dict] = []
 SOURCE_EVENTS = {
     "source_changes_available", "file_added", "file_changed", "file_removed",
     "images_added", "price_list_added", "price_list_changed",
@@ -207,7 +218,7 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
         {
             key: doc.get(key)
             for key in ("drive_file_id", "drive_name", "doc_type", "md5",
-                        "modified_time", "size_bytes")
+                        "modified_time", "size_bytes", "publicly_shareable")
             if doc.get(key) is not None
         }
         for doc in (
@@ -620,6 +631,7 @@ def _image_candidate_data(dev_slug: str) -> list[dict]:
         _gallery_key(item): (index, item)
         for index, item in enumerate(generated_gallery)
     }
+    recommended_keys = set(generated_by_key)
 
     candidates = []
     for source_order, doc in enumerate(db.get_documents(dev_slug)):
@@ -646,6 +658,18 @@ def _image_candidate_data(dev_slug: str) -> list[dict]:
 
         selected_item = current_match[1] if current_match else None
         generated_item = generated_match[1] if generated_match else None
+        assessment = catalog.classifier.gallery_image_assessment({
+            "name": doc.get("drive_name"),
+            "path": doc.get("drive_path"),
+            "caption": (
+                selected_item["caption"] if selected_item and "caption" in selected_item
+                else doc.get("caption")
+            ),
+            "category": (
+                selected_item["category"] if selected_item and "category" in selected_item
+                else doc.get("caption_category")
+            ),
+        })
         candidates.append({
             "id": str(doc.get("drive_file_id") or ""),
             "name": doc.get("drive_name") or Path(path).name,
@@ -661,13 +685,18 @@ def _image_candidate_data(dev_slug: str) -> list[dict]:
             "usable": reason is None,
             "rejection_reason": reason,
             "selected": bool(selected_item) and reason is None,
+            "recommended": key in recommended_keys and reason is None,
+            "recommendation_rank": generated_match[0] + 1 if generated_match and reason is None else None,
+            "recommendation_reason": assessment.get("reason") if reason is None else None,
             "_selected_order": current_match[0] if current_match and reason is None else None,
             "_source_order": source_order,
             "_generated_order": generated_match[0] if generated_item else None,
         })
     candidates.sort(key=lambda item: (
         0 if item["selected"] else 1,
-        item["_selected_order"] if item["selected"] else item["_source_order"],
+        item["_selected_order"] if item["selected"]
+        else item["_generated_order"] if item["_generated_order"] is not None
+        else item["_source_order"],
     ))
     selected_seen = False
     for item in candidates:
@@ -685,6 +714,8 @@ def get_mcp_image_review(dev_slug: str) -> dict:
         "selected_count": sum(1 for item in public if item["selected"]),
         "usable_count": sum(1 for item in public if item["usable"]),
         "discovered_count": len(public),
+        "recommended_count": sum(1 for item in public if item.get("recommended")),
+        "selection_method": "vision_caption_scene_diversity",
     }
 
 
@@ -738,6 +769,7 @@ def document_review(dev_slug: str) -> dict:
             "doc_type": stored_type,
             "effective_type": effective_type,
             "doc_type_override": doc.get("doc_type_override"),
+            "publicly_shareable": bool(doc.get("publicly_shareable", 1)),
             "category_source": (
                 "manual" if doc.get("doc_type_override")
                 else "detected" if effective_type != stored_type
@@ -833,6 +865,29 @@ def set_document_categories(dev_slug: str, changes: list[dict], *, actor: str = 
     review = document_review(dev_slug)
     return {"documents": review["documents"], "category_options": review["category_options"],
             "counts": review["counts"], "updated": updated, "draft": draft}
+
+
+def set_document_public_visibility(dev_slug: str, drive_file_id: str, *,
+                                   publicly_shareable: bool,
+                                   actor: str = "admin") -> dict:
+    """Hide or restore one source file in public catalog/listing payloads."""
+    dev = _dev(dev_slug)
+    document = db.get_document_by_drive_id(dev_slug, drive_file_id)
+    if not document:
+        raise ValueError(f"document not found: {drive_file_id or 'missing id'}")
+    if not isinstance(publicly_shareable, bool):
+        raise ValueError("publicly_shareable must be a boolean")
+    db.set_document_public_visibility(dev_slug, drive_file_id, publicly_shareable)
+    db.record_change_event(
+        "document_public_visibility_changed", "info", "operations",
+        f"Public document visibility updated for {dev.get('name') or dev_slug}",
+        dev_slug=dev_slug,
+        details={"actor": actor, "drive_file_id": drive_file_id,
+                 "drive_name": document.get("drive_name"),
+                 "publicly_shareable": publicly_shareable},
+    )
+    draft = generate_mcp_draft(dev_slug, actor=actor)
+    return {"document": db.get_document_by_drive_id(dev_slug, drive_file_id), "draft": draft}
 
 
 def queue_extraction(dev_slug: str, *, actor: str = "admin") -> dict:
@@ -1029,8 +1084,8 @@ def save_mcp_gallery(dev_slug: str, *, revision: int, images: list,
     """Persist a source-backed gallery selection as an MCP draft override."""
     if not isinstance(images, list):
         raise ValueError("images must be a list")
-    if len(images) > 8:
-        raise ValueError("no more than 8 marketing images may be selected")
+    if len(images) > 10:
+        raise ValueError("no more than 10 marketing images may be selected")
 
     candidates = _image_candidate_data(dev_slug)
     by_id = {item["id"]: item for item in candidates if item["id"]}
@@ -1398,8 +1453,19 @@ def _stale_projection_slugs(conn) -> list[str]:
     return [row[0] for row in rows if row[0]]
 
 
+_INIT_LOCK = threading.Lock()
+
+
 def initialize() -> None:
     """Initialize the additive projection once for the application process."""
+    # Single-flight: every /operations request calls this, so without a lock a
+    # stale projection turns each concurrent request into its own full
+    # rebuild of all developments, saturating the worker thread pool.
+    with _INIT_LOCK:
+        _initialize_locked()
+
+
+def _initialize_locked() -> None:
     config.ensure_dirs()
     db.init_db()
     conn = db.get_conn()
@@ -1509,6 +1575,59 @@ def save_location(dev_slug: str, latitude, longitude, address: str | None = None
     )
     rebuild_pipeline_state(dev_slug)
     return {"location": get_location(dev_slug), "state": get_state(dev_slug)}
+
+
+def save_source_fact_overrides(dev_slug: str, facts: dict, *, source_label: str,
+                               source_quote: str, actor: str = "admin") -> dict:
+    """Record explicit owner/operator facts without destroying document evidence."""
+    _dev(dev_slug)
+    if not isinstance(facts, dict) or not facts:
+        raise ValueError("at least one fact override is required")
+    numeric_fields = {
+        "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+        "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
+    }
+    unknown = set(facts) - numeric_fields
+    if unknown:
+        raise ValueError(f"unsupported source fact(s): {', '.join(sorted(unknown))}")
+    normalized = {}
+    for field, value in facts.items():
+        if isinstance(value, bool):
+            raise ValueError(f"{field} must be a number")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be a number") from exc
+        if field in {"bedrooms_min", "bedrooms_max", "garage_spaces"}:
+            if not number.is_integer() or not 0 <= number <= 20:
+                raise ValueError(f"{field} must be a whole number between 0 and 20")
+            normalized[field] = int(number)
+        elif field == "bathrooms":
+            if not 0 < number <= 30 or round(number * 2) != number * 2:
+                raise ValueError("bathrooms must be a positive number in half-bath increments")
+            normalized[field] = int(number) if number.is_integer() else number
+        else:
+            if not 0 < number <= 100_000:
+                raise ValueError(f"{field} must be between 0 and 100000 m²")
+            normalized[field] = number
+    for lo, hi in (("size_m2_min", "size_m2_max"),
+                   ("lot_area_m2_min", "lot_area_m2_max"),
+                   ("bedrooms_min", "bedrooms_max")):
+        if lo in normalized and hi in normalized and normalized[lo] > normalized[hi]:
+            raise ValueError(f"{lo} cannot exceed {hi}")
+    overrides = db.save_development_fact_overrides(
+        dev_slug, normalized, source_label=source_label,
+        source_quote=source_quote, actor=actor,
+    )
+    db.record_change_event(
+        "source_fact_override_saved", "info", "operations",
+        f"Owner/operator fact overrides saved for {_dev(dev_slug).get('name') or dev_slug}",
+        dev_slug=dev_slug,
+        details={"actor": actor, "fields": sorted(normalized), "source_label": source_label},
+    )
+    structured = catalog._build_structured(dev_slug, db.get_documents(dev_slug))
+    rebuild_pipeline_state(dev_slug)
+    return {"fact_overrides": overrides, "structured": structured}
 
 
 def webflow_match_data(dev_slug: str, *, limit: int = 10) -> dict:
@@ -1849,6 +1968,52 @@ def retry_job(job_id: int) -> dict:
     return job_detail(job_id)
 
 
+def _auto_link_property_items() -> list[dict]:
+    """Reuse the expensive full listing read during a scanner update burst."""
+    global _AUTO_LINK_ITEMS_AT, _AUTO_LINK_ITEMS
+    now = time.monotonic()
+    if now - _AUTO_LINK_ITEMS_AT < _AUTO_LINK_ITEMS_TTL_SECONDS:
+        return _AUTO_LINK_ITEMS
+    items = webflow_service._fetch_property_items()
+    _AUTO_LINK_ITEMS = items
+    _AUTO_LINK_ITEMS_AT = now
+    return items
+
+
+def _recover_exact_published_property_link(dev_slug: str, *, actor: str) -> tuple[dict | None, str | None]:
+    """Recover a lost migration link only for one exact, already-live listing."""
+    dev = _dev(dev_slug)
+    items = _auto_link_property_items()
+    item, match_error = webflow_service._property_item_match(dev, items, None)
+    if match_error:
+        return None, match_error
+    if not item:
+        return None, "no unique exact Property Listing slug/name match"
+    if item.get("isArchived") or item.get("isDraft") or not item.get("lastPublished"):
+        return None, "exact Property Listing exists but has not been published"
+
+    fields = item.get("fieldData") or {}
+    expected_slug = webflow_service.webflow.public_slug(dev)
+    match_method = (
+        "scanner_exact_slug"
+        if fields.get("slug") in {expected_slug, dev_slug}
+        else "scanner_exact_name"
+    )
+    link = webflow_service.link_existing(
+        dev_slug, webflow_service.PROPERTY_COLLECTION,
+        webflow_service.config.WEBFLOW_PROPERTY_COLLECTION_ID,
+        item["id"], match_method=match_method, actor=actor,
+    )
+    db.record_change_event(
+        "property_listing_link_recovered", "info", "scanner",
+        f"Recovered exact Property Listing link for {dev_slug}",
+        dev_slug=dev_slug,
+        details={"item_id": item["id"], "match_method": match_method},
+        dedupe_key=f"property_listing_link_recovered:{dev_slug}:{item['id']}",
+    )
+    return link, None
+
+
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> dict:
     """Queue a source-driven update for an already-live Property Listing.
 
@@ -1861,8 +2026,36 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
         return {"status": "disabled", "dev_slug": dev_slug}
 
     link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    if not link or link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
-        return {"status": "unlinked", "dev_slug": dev_slug}
+    if not link:
+        # Migration-era catalogs can lack the local link row even when the
+        # exact, already-live Property Listing is present. Recover only a
+        # unique slug/name identity; ambiguous candidates remain review-gated.
+        try:
+            link, match_error = _recover_exact_published_property_link(
+                dev_slug, actor=actor,
+            )
+        except Exception as exc:
+            return {
+                "status": "review_required", "dev_slug": dev_slug,
+                "reason": str(exc),
+            }
+        if not link:
+            status = (
+                "first_publish_required"
+                if match_error and "not been published" in match_error
+                else "review_required"
+                if match_error and "no unique exact" not in match_error
+                else "unlinked"
+            )
+            return {
+                "status": status, "dev_slug": dev_slug,
+                "reason": match_error,
+            }
+    elif link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
+        return {
+            "status": "review_required", "dev_slug": dev_slug,
+            "reason": f"Property Listing link state is {link.get('link_state')}",
+        }
     if not _property_listing_has_been_published(dev_slug, link):
         return {"status": "first_publish_required", "dev_slug": dev_slug}
     if not db.get_documents(dev_slug):
@@ -1942,11 +2135,28 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
 
 
 def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
-                    actor: str = "admin", full_republish: bool = False) -> dict:
+                    actor: str = "admin", full_republish: bool = False,
+                    refresh_overview: bool = False,
+                    refresh_neighborhood: bool = False,
+                    refresh_brochure: bool = False,
+                    sync_wix: bool = True) -> dict:
     """Queue the explicit MCP-to-Webflow publication workflow."""
     _dev(dev_slug)
-    prefix = (FULL_REPUBLISH_CONFIRMATION_PREFIX if full_republish
-              else LISTING_PUBLICATION_CONFIRMATION_PREFIX)
+    if full_republish and refresh_overview:
+        raise ValueError("overview-only refresh cannot be combined with full republish")
+    if full_republish and refresh_neighborhood:
+        raise ValueError("neighborhood-only refresh cannot be combined with full republish")
+    if refresh_overview and refresh_neighborhood:
+        raise ValueError("only one section can be refreshed at a time")
+    if refresh_brochure and (refresh_overview or refresh_neighborhood or full_republish):
+        raise ValueError("brochure formatting cannot be combined with another refresh")
+    prefix = (
+        BROCHURE_REFRESH_CONFIRMATION_PREFIX if refresh_brochure else
+        NEIGHBORHOOD_REFRESH_CONFIRMATION_PREFIX if refresh_neighborhood else
+        OVERVIEW_REFRESH_CONFIRMATION_PREFIX if refresh_overview else
+        FULL_REPUBLISH_CONFIRMATION_PREFIX if full_republish else
+        LISTING_PUBLICATION_CONFIRMATION_PREFIX
+    )
     expected = f"{prefix}{dev_slug}"
     if confirmation != expected:
         raise ValueError("listing publication confirmation is required")
@@ -1971,17 +2181,27 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
         "confirmation": confirmation,
         "stage": "queued",
         "full_republish": bool(full_republish),
+        "refresh_overview": bool(refresh_overview),
+        "refresh_neighborhood": bool(refresh_neighborhood),
+        "refresh_brochure": bool(refresh_brochure),
+        "sync_wix": bool(sync_wix),
         "mcp_draft_id": draft["id"],
         "mcp_revision": draft["revision"],
         "mcp_content_hash": draft["content_hash"],
         "checkpoints": {},
     }
+    publication_mode = (
+        "brochure" if refresh_brochure else
+        "neighborhood" if refresh_neighborhood else
+        f"overview-v{OVERVIEW_REFRESH_WRITER_VERSION}" if refresh_overview else
+        "full" if full_republish else "normal"
+    )
     job = job_service.enqueue(
         LISTING_PUBLICATION_JOB, dev_slug, requested_by=actor,
         progress=progress,
         idempotency_key=(
-            f"{LISTING_PUBLICATION_JOB}:{dev_slug}:"
-            f"{'full' if full_republish else 'normal'}:"
+            f"{LISTING_PUBLICATION_JOB}:{dev_slug}:{publication_mode}:"
+            f"{'wix' if sync_wix else 'webflow-only'}:"
             f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"
         ),
     )
@@ -2144,6 +2364,9 @@ def complete_listing_publication(job: dict) -> dict:
             dev_slug, actor=job.get("requested_by") or "worker",
             mcp_payload=mcp_draft.get("effective_payload") or {},
             force_full=bool(progress.get("full_republish")),
+            refresh_overview=bool(progress.get("refresh_overview")),
+            refresh_neighborhood=bool(progress.get("refresh_neighborhood")),
+            refresh_brochure=bool(progress.get("refresh_brochure")),
         )
         if result.get("status") == "ambiguous":
             _publication_review(
@@ -2206,7 +2429,9 @@ def complete_listing_publication(job: dict) -> dict:
     if webflow_draft is None:
         webflow_draft = materialize_webflow_draft(
             dev_slug, mcp_draft, actor=job.get("requested_by") or "worker",
-            force_new=bool(progress.get("full_republish")),
+            force_new=bool(
+                progress.get("full_republish") or progress.get("refresh_overview")
+            ),
         )
         progress.update({
             "webflow_draft_id": webflow_draft["id"],
@@ -2336,6 +2561,100 @@ def complete_mcp_publication(job: dict) -> dict:
     return {"publication_revision": revision, "draft_revision": draft["revision"]}
 
 
+def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict) -> dict:
+    """Queue one Wix upsert for each verified, non-rental Webflow publication.
+
+    Wix is a downstream integration: configuration or source-readiness blockers
+    are reported in the publication result, but do not roll back or fail a
+    Webflow publication that has already been verified live.
+    """
+    dev_slug = job.get("dev_slug")
+    revision_id = publication_revision.get("id")
+    if not dev_slug or not revision_id:
+        return {
+            "status": "not_queued",
+            "reason": "verified Webflow publication revision is unavailable",
+        }
+
+    progress = db._decode_json(job.get("progress_json")) or {}
+    if progress.get("sync_wix") is False:
+        return {
+            "status": "skipped",
+            "reason": "Wix synchronization was explicitly disabled for this publication",
+            "publication_revision_id": revision_id,
+        }
+
+    from . import wix_content, wix_service
+
+    dev = _dev(dev_slug)
+    mcp_draft = None
+    if progress.get("mcp_draft_id") is not None:
+        mcp_draft = db.get_publication_draft(
+            dev_slug, "mcp", draft_id=progress["mcp_draft_id"],
+        )
+    if not mcp_draft:
+        mcp_draft = db.get_publication_draft(dev_slug, "mcp")
+    mcp_payload = (mcp_draft or {}).get("effective_payload") or {}
+    source_dev = {**dev, **(mcp_payload.get("development") or {})}
+    structured = mcp_payload.get("structured") or {}
+    if wix_content.is_rental_listing(source_dev, structured):
+        return {
+            "status": "skipped",
+            "reason": "rental listings are not automatically synchronized to Wix",
+            "publication_revision_id": revision_id,
+        }
+
+    idempotency_key = f"wix-after-webflow:{dev_slug}:{revision_id}"
+    prior = db.get_job_by_idempotency_key(idempotency_key)
+    if prior and prior.get("status") in {"queued", "running", "succeeded"}:
+        return {
+            "status": f"already_{prior['status']}",
+            "job_id": prior.get("id"),
+            "publication_revision_id": revision_id,
+        }
+
+    confirmation = wix_service.confirmation_token(dev_slug)
+    try:
+        wix_job = job_service.enqueue(
+            "sync_wix_listing", dev_slug,
+            requested_by=job.get("requested_by") or "webflow-publication",
+            progress={
+                "confirmation": confirmation,
+                "trigger": "webflow_publication",
+                "webflow_publication_revision_id": revision_id,
+                "webflow_item_id": publication_revision.get("remote_item_id"),
+            },
+            idempotency_key=idempotency_key,
+        )
+    except ValueError as exc:
+        return {
+            "status": "blocked",
+            "reason": str(exc)[:500],
+            "publication_revision_id": revision_id,
+        }
+
+    status = (
+        "already_active"
+        if wix_job.get("idempotency_key") != idempotency_key
+        else "queued"
+        if wix_job.get("status") == "queued"
+        else wix_job.get("status") or "queued"
+    )
+    if status == "queued":
+        db.record_change_event(
+            "wix_sync_queued", "info", "operations",
+            f"Wix sync queued after Webflow publication for {dev_slug}",
+            dev_slug=dev_slug, job_id=wix_job.get("id"),
+            details={"webflow_publication_revision_id": revision_id},
+            dedupe_key=f"wix_after_webflow:{dev_slug}:{revision_id}",
+        )
+    return {
+        "status": status,
+        "job_id": wix_job.get("id"),
+        "publication_revision_id": revision_id,
+    }
+
+
 def complete_webflow_publication(job: dict) -> dict:
     progress = db._decode_json(job.get("progress_json")) or {}
     dev_slug = job["dev_slug"]
@@ -2348,11 +2667,14 @@ def complete_webflow_publication(job: dict) -> dict:
     )
     if existing:
         db.update_publication_draft_status(draft["id"], "published")
+        wix_sync = _queue_wix_sync_after_webflow_publish(job, existing)
+        rebuild_pipeline_state(dev_slug)
         return {
             "publication_revision": existing,
             "draft_revision": draft["revision"],
             "item_id": existing.get("remote_item_id"),
             "already_published": True,
+            "wix_sync": wix_sync,
         }
     link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
     if not link or link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
@@ -2416,5 +2738,11 @@ def complete_webflow_publication(job: dict) -> dict:
         dev_slug=dev_slug, job_id=job["id"], details={"revision": draft["revision"], "item_id": item_id},
         dedupe_key=f"webflow_published:{dev_slug}:{draft['revision']}",
     )
+    wix_sync = _queue_wix_sync_after_webflow_publish(job, revision)
     rebuild_pipeline_state(dev_slug)
-    return {"publication_revision": revision, "draft_revision": draft["revision"], "item_id": item_id}
+    return {
+        "publication_revision": revision,
+        "draft_revision": draft["revision"],
+        "item_id": item_id,
+        "wix_sync": wix_sync,
+    }

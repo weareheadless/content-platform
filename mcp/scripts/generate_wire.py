@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from mcp_server import config, db, wire  # noqa: E402
+from mcp_server import config, db, wire, wire_health  # noqa: E402
 
 
 def main() -> None:
@@ -34,8 +34,9 @@ def main() -> None:
                         help="Plan only: no LLM calls, no writes, no cursor move")
     parser.add_argument("--backfill-qdrant", action="store_true",
                         help="Copy legacy Qdrant development_events into wire_items")
-    parser.add_argument("--repair-docs", action="store_true",
-                        help="Attach source PDFs to generated items missing pdf_url")
+    parser.add_argument("--repair-docs", "--repair-media", action="store_true",
+                        dest="repair_docs",
+                        help="Repair missing source PDFs, listing links, and photo galleries")
     parser.add_argument("--max-items", type=int, help="Backfill cap (safety valve)")
     parser.add_argument("--print-feed", action="store_true",
                         help="Print the public wire payload and exit")
@@ -70,6 +71,16 @@ def main() -> None:
     else:
         result = wire.generate_pending(max_devs=args.limit, only_dev=args.dev,
                                        dry_run=args.dry_run)
+        if not args.dry_run:
+            try:
+                result["wire_health"] = wire_health.check_and_alert()
+            except Exception as exc:
+                # Health reporting must not retroactively fail a generation
+                # batch that may already have safely published cards.
+                result["wire_health"] = {
+                    "status": "monitor_error",
+                    "error": type(exc).__name__,
+                }
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
 
 

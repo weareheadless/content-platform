@@ -1,0 +1,330 @@
+"""MCP-source adapter and legacy Wix copy workflow tests."""
+import unittest
+from unittest import mock
+
+from mcp_server import wix_content
+
+
+class WixLegacySourceAdapterTest(unittest.TestCase):
+    def test_adapter_maps_mcp_catalog_to_legacy_inputs_and_excludes_private_documents(self):
+        dev = {
+            "slug": "magia-102g", "name": "Magia 102G",
+            "location": "Playa del Carmen", "zone": "Gonzalo Guerrero",
+            "property_type": "Condo", "status": "Resale",
+        }
+        payload = {
+            "development": {"location": "Playa del Carmen", "zone": "Gonzalo Guerrero"},
+            "structured": {
+                "description": "118 m², two bedrooms convertible to three.",
+                "unit_types": "2 Bedrooms (convertible to 3)",
+                "price_range": "from 319,000 USD",
+                "amenities": ["pool", "gym", "parking"],
+            },
+            "price_per_sqm": {"values": {"price_2_bed": 319000}},
+            "size_m2_min": 118, "size_m2_max": 118,
+            "gallery": [{"name": "pool.jpg", "url": "https://img.example/pool.jpg", "caption": "Pool"}],
+        }
+        documents = [
+            {"drive_name": "Brochure.pdf", "doc_type": "brochure", "publicly_shareable": 1,
+             "text_path": "/tmp/public-brochure.txt", "modified_time": "2026-01-01"},
+            {"drive_name": "Predial.pdf", "doc_type": "other", "publicly_shareable": 0,
+             "text_path": "/tmp/private-tax.txt", "modified_time": "2026-02-01"},
+            {"drive_name": "Other development.pdf", "doc_type": "brochure", "publicly_shareable": 1,
+             "relevance": "mismatch", "text_path": "/tmp/mismatch.txt", "modified_time": "2026-03-01"},
+        ]
+        def exists(path):
+            return str(path) == "/tmp/public-brochure.txt"
+        def read_text(path, **_kwargs):
+            return ("Construction: 118 m²\nPublic brochure: 9.8 m² balcony and two parking spaces.\n"
+                    "INFORMACION PARA BROKERS\nCommission 6%; predial details")
+        with mock.patch.object(wix_content.db, "get_documents", return_value=documents), \
+             mock.patch.object(wix_content.Path, "is_file", exists), \
+             mock.patch.object(wix_content.Path, "read_text", read_text), \
+             mock.patch.object(wix_content, "_casamigo_property_url", return_value="https://www.casamigo.net/property/magia-102g"):
+            normalized = wix_content.legacy_source_payload(dev, payload)
+
+        self.assertEqual(normalized["city"], "Playa del Carmen")
+        self.assertEqual(normalized["region"], "Gonzalo Guerrero")
+        self.assertIn("Public brochure", normalized["details"])
+        self.assertIn("9.8 m² balcony", normalized["details"])
+        self.assertNotIn("Commission", normalized["details"])
+        self.assertEqual(normalized["size_m2_min"], 118.0)
+        self.assertEqual(normalized["size_m2_max"], 118.0)
+        self.assertNotIn("Predial", normalized["details"])
+        self.assertNotIn("Other development", normalized["details"])
+        self.assertEqual(normalized["price_usd_range_display"], "from 319,000 USD")
+        self.assertEqual(normalized["images"][0]["alt_text"], "Pool")
+        self.assertEqual(normalized["property_url"], "https://www.casamigo.net/property/magia-102g")
+
+    def test_legacy_copy_generation_runs_separate_detailed_editorial_passes(self):
+        dev = {"slug": "magia-102g", "name": "Magia 102G", "location": "Playa del Carmen",
+               "property_type": "Condo", "status": "Resale"}
+        payload = {"structured": {
+            "description": "118 m² condo; two bedrooms convertible to three.",
+            "unit_types": "2 Bedrooms (convertible to 3)",
+            "lot_area_m2_min": 150, "lot_area_m2_max": 150,
+            "amenities": ["pool", "gym", "parking"],
+            "price_range": "from 319,000 USD",
+        }, "size_m2_min": 118, "size_m2_max": 118}
+        answers = [
+            '<h2>Flexible Playa del Carmen living</h2><p>Two bedrooms convert to three.</p>',
+            'Magia 102G | 2-Bed Condo in Playa del Carmen',
+            '118 m² condo with two bedrooms convertible to three in Playa del Carmen.',
+            '<h2>Design and location</h2><p>118 m² with a 9.8 m² balcony.</p>',
+            '<h2>Turnkey Amenities</h2><ul><li>🏊 <strong>Wellness:</strong> Pool and gym.</li></ul><h2>Asset Specifications</h2><ul><li>118 m²</li></ul><h2>Investment Analysis & Market Potential</h2><p>Resale details.</p><p>Verify rental demand.</p>',
+        ]
+        legacy_module = mock.Mock()
+        rewriter = legacy_module.GeminiRewriter.return_value
+        rewriter.generate_intro_html.return_value = answers[0]
+        rewriter.generate_seo_title.return_value = answers[1]
+        rewriter.generate_seo_meta.return_value = answers[2]
+        rewriter.generate_long_description.return_value = answers[3]
+        rewriter.generate_specs_and_roi.return_value = answers[4]
+        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+             mock.patch.object(wix_content, "_casamigo_property_url", return_value="https://www.casamigo.net/property/magia-102g"), \
+             mock.patch.object(wix_content, "_legacy_writer_module", return_value=legacy_module):
+            result = wix_content.generate_legacy_content(dev, payload)
+
+        legacy_module.GeminiRewriter.assert_called_once()
+        rewriter.generate_intro_html.assert_called_once()
+        self.assertIn("existing residential unit currently offered for sale",
+                      rewriter._get_type_context("Resale"))
+        self.assertNotIn(
+            "Focus on immediate livability and established value",
+            rewriter._get_type_context("Resale"),
+        )
+        self.assertIn("118 m² condo", rewriter.generate_long_description.call_args.args[2])
+        self.assertIn("2 Bedrooms (convertible to 3)", rewriter.generate_specs_and_roi.call_args.args[2])
+        self.assertIn('style="text-align: center;"', result["intro_html"])
+        self.assertIn('style="margin-bottom: 16px;"', result["description_html"])
+        self.assertIn("118 m²", result["amenities_html"])
+        self.assertIn("Lot Area:</strong> 150 m²", result["amenities_html"])
+        self.assertIn("<h2 style=", result["amenities_html"])
+        self.assertNotIn("<p style=\"margin-bottom: 16px;\">SECTION", result["amenities_html"])
+        self.assertIn("casamigo.net/property/magia-102g", result["amenities_html"])
+        self.assertEqual(result["seo_title"], "Magia 102G | 2-3 BR Condo in Playa del Carmen")
+        self.assertLessEqual(len(result["meta_description"]), 155)
+
+    def test_preview_copy_cache_reuses_exact_content_for_sync(self):
+        dev = {"slug": "alpha", "name": "Alpha", "location": "Tulum"}
+        payload = {"structured": {"description": "Facts"}}
+        content = {"seo_title": "Alpha | Tulum", "source_hash": "hash"}
+        with mock.patch.object(wix_content, "_source_hash", return_value="hash"), \
+             mock.patch.object(wix_content.db, "get_wix_content_cache", return_value=content) as get_cache, \
+             mock.patch.object(wix_content, "generate_legacy_content") as generate:
+            result = wix_content.get_or_generate(dev, payload)
+        self.assertIs(result, content)
+        get_cache.assert_called_once_with("alpha", "hash")
+        generate.assert_not_called()
+
+    def test_no_shareable_source_fails_instead_of_generating_filler(self):
+        dev = {"slug": "alpha", "name": "Alpha", "location": "Tulum"}
+        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+             mock.patch.object(wix_content, "_casamigo_property_url", return_value=None), \
+             mock.patch.object(wix_content, "_legacy_writer_module") as legacy:
+            with self.assertRaisesRegex(wix_content.WixContentError, "No shareable source text"):
+                wix_content.generate_legacy_content(dev, {"structured": {}})
+        legacy.assert_not_called()
+
+    def test_sale_copy_defaults_an_unclassified_listing_to_presale(self):
+        dev = {"slug": "unknown-sale", "name": "Unknown Sale", "location": "Tulum"}
+        source = {
+            "development_name": "Unknown Sale", "city": "Tulum",
+            "summary": "Source-backed details", "details": "Source-backed details",
+            "listing_type": None, "amenities_list": [], "source_hash": "h",
+            "price_usd_range_display": None, "unit_prices": [], "unit_types": "",
+            "investment_highlights": None, "size_m2_min": None, "size_m2_max": None,
+            "lot_area_m2_min": None, "lot_area_m2_max": None, "property_url": None,
+        }
+        seen = []
+
+        class FakeRewriter:
+            def __init__(self, **kwargs):
+                pass
+
+            def generate_intro_html(self, name, city, summary, listing_type):
+                seen.append(listing_type)
+                return "<p>intro</p>"
+
+            def generate_long_description(self, *args):
+                return "<p>description</p>"
+
+            def generate_specs_and_roi(self, *args, **kwargs):
+                return "<p>specs</p>"
+
+        with mock.patch.object(wix_content, "legacy_source_payload", return_value=source), \
+             mock.patch.object(wix_content, "_legacy_writer_module") as legacy:
+            legacy.return_value.GeminiRewriter = FakeRewriter
+            wix_content.generate_legacy_content(dev, {"structured": {}})
+        self.assertEqual(seen, ["Presale"])
+
+    def test_sale_context_does_not_assume_investment_or_resale_value(self):
+        resale = wix_content._sale_type_context("Resale")
+        presale = wix_content._sale_type_context("Presale")
+        self.assertIn("Do not call it an investment opportunity", resale)
+        self.assertIn("do not imply", resale)
+        self.assertIn("Do not claim current occupancy", presale)
+
+    def test_seo_fields_are_deterministic_and_limited_to_verified_facts(self):
+        dev = {"name": "Magia 102G", "property_type": "Condo"}
+        source = {
+            "development_name": "Magia 102G", "city": "Playa del Carmen",
+            "listing_type": "Resale", "size_m2_min": 118.0,
+            "unit_types": "2 Bedrooms (convertible to 3)",
+            "details": ("Construction: 118 m²\nBedrooms: 2 (with option to 3)\n"
+                        "Bathrooms: 2 full bathrooms\n9.8 m² private balcony\n"
+                        "Parking: 2 assigned spaces\n10 m² private storage\n"
+                        "Two swimming pools\nFully equipped gym\n24-hour security"),
+        }
+        title = wix_content._seo_title(dev, source)
+        meta = wix_content._seo_meta(dev, source)
+        self.assertEqual(title, "Magia 102G | 2-3 BR Condo in Playa del Carmen")
+        self.assertLessEqual(len(title), 60)
+        self.assertLessEqual(len(meta), 155)
+        self.assertIn("2 pools", meta)
+        self.assertIn("24-hour security", meta)
+        self.assertNotIn("resort-style", meta.lower())
+
+    def test_seo_prefers_typed_override_facts_over_conflicting_prose(self):
+        dev = {"name": "Ikebana Boulevard", "property_type": "Villa"}
+        source = {
+            "development_name": "Ikebana Boulevard", "city": "Playa del Carmen",
+            "listing_type": "Resale", "size_m2_min": 350,
+            "lot_area_m2_min": 500, "bedrooms_min": 5, "bedrooms_max": 5,
+            "bathrooms": 4.5, "garage_spaces": 4,
+            "unit_types": "2 Bedrooms, 5 Bedrooms",
+            "details": "The brochure says 3,875 sq ft built and 5 bathrooms.",
+        }
+
+        title = wix_content._seo_title(dev, source)
+        meta = wix_content._seo_meta(dev, source)
+
+        self.assertIn("5 BR", title)
+        self.assertIn("350 m² built", meta)
+        self.assertIn("500 m² lot", meta)
+        self.assertIn("4.5BA", meta)
+        self.assertIn("4 parking", meta)
+        self.assertNotIn(", 5BA", meta)
+
+    def test_wix_specs_replace_old_area_and_bathroom_rows_with_typed_values(self):
+        original = (
+            "<h2>Asset Specifications</h2><ul>"
+            "<li><strong>Built Area:</strong> 360 m²</li>"
+            "<li><strong>Lot Area:</strong> 565 m²</li>"
+            "<li><strong>Bathrooms:</strong> 5</li><li>Private garden</li></ul>"
+        )
+        updated = wix_content.ensure_property_fact_bullets(original, {
+            "size_m2_min": 350, "size_m2_max": 350,
+            "lot_area_m2_min": 500, "lot_area_m2_max": 500,
+            "bedrooms_min": 5, "bedrooms_max": 5,
+            "bathrooms": 4.5, "garage_spaces": 4,
+        })
+
+        self.assertIn("Built Area:</strong> 350 m²", updated)
+        self.assertIn("Lot Area:</strong> 500 m²", updated)
+        self.assertIn("Bathrooms:</strong> 4.5", updated)
+        self.assertIn("Bedrooms:</strong> 5", updated)
+        self.assertIn("Private garden", updated)
+        self.assertNotIn("360 m²", updated)
+        self.assertNotIn("565 m²", updated)
+        self.assertNotIn("Bathrooms:</strong> 5", updated)
+
+    def test_wix_financial_section_reports_source_periods_and_suppresses_roi_estimate(self):
+        result = wix_content.ensure_property_fact_bullets(
+            "<h2>Amenities</h2><ul><li>Pool</li></ul>",
+            {
+                "operating_costs": [
+                    {"type": "hoa_fee", "amount": 380, "currency": "USD",
+                     "period": "year", "approximate": True,
+                     "source_quote": "HOA USD 380/yr"},
+                    {"type": "water", "amount": 50, "currency": "USD",
+                     "period": "month", "approximate": True,
+                     "source_quote": "Water USD 50/mo"},
+                ],
+                "investment_metrics": [],
+            },
+        )
+
+        self.assertIn("USD 380 per year", result)
+        self.assertIn("HOA USD 380/yr", result)
+        self.assertIn("USD 50 per month", result)
+        self.assertIn("No numeric return estimate is presented", result)
+        self.assertNotIn("800", result)
+        self.assertNotIn("65%", result)
+
+    def test_wix_financial_conflicts_are_shown_as_conflicts_not_collapsed(self):
+        result = wix_content.append_source_financial_evidence("", {
+            "operating_costs": [
+                {"type": "hoa_fee", "amount": 380, "currency": "USD",
+                 "period": "year", "source_quote": "HOA USD 380/yr"},
+                {"type": "hoa_fee", "amount": 450, "currency": "USD",
+                 "period": "year", "source_quote": "HOA USD 450/yr"},
+            ],
+            "operating_cost_conflicts": [{
+                "type": "hoa_fee", "observations": [
+                    {"type": "hoa_fee", "amount": 380, "currency": "USD",
+                     "period": "year", "source_quote": "HOA USD 380/yr"},
+                    {"type": "hoa_fee", "amount": 450, "currency": "USD",
+                     "period": "year", "source_quote": "HOA USD 450/yr"},
+                ],
+            }],
+            "investment_metrics": [],
+        })
+        self.assertIn("Conflicting Operating Cost Sources", result)
+        self.assertIn("USD 380 per year", result)
+        self.assertIn("USD 450 per year", result)
+        self.assertIn("Source documents disagree", result)
+
+    def test_wix_source_financial_facts_precede_long_investment_prose(self):
+        result = wix_content.append_source_financial_evidence(
+            "<h2>Investment Analysis &amp; Market Potential</h2>" + "<p>long prose</p>" * 50,
+            {"operating_costs": [{
+                "type": "hoa_fee", "amount": 380, "currency": "USD",
+                "period": "year", "approximate": True,
+                "source_quote": "HOA USD 380/yr",
+            }], "investment_metrics": []},
+        )
+        self.assertLess(result.index("USD 380 per year"), result.index("Investment Analysis"))
+        self.assertLess(result.index("No numeric return estimate is presented"), result.index("Investment Analysis"))
+
+
+    def test_mxn_price_is_converted_to_usd_for_wix(self):
+        with mock.patch.object(
+            wix_content.currency, "convert",
+            side_effect=lambda amount, frm, to: amount / 20,
+        ):
+            self.assertEqual(
+                wix_content.usd_price_display({
+                    "price_range": "1,000,000 - 2,000,000 MXN",
+                    "currency": "MXN",
+                }),
+                "$50,000 - $100,000 USD",
+            )
+        self.assertEqual(
+            wix_content.usd_price_display({"price_range": "500,000 USD", "currency": "USD"}),
+            "500,000 USD",
+        )
+
+    def test_adjacent_paragraphs_get_a_blank_spacer(self):
+        rendered = wix_content.add_paragraph_spacing(
+            "<h2>Heading</h2><p>One.</p><p>Two.</p><p>Three.</p>"
+        )
+        self.assertEqual(rendered.count("<p>"), 5)
+        self.assertIn("\u00a0", rendered)
+
+    def test_investment_analysis_sections_are_stripped_from_wix_copy(self):
+        html = (
+            "<h2>Asset Specifications</h2><ul><li>Built Area: 65 m²</li></ul>"
+            "<h2>Rental and ROI Evidence</h2><p>No verified ROI.</p>"
+            "<h2>Investment Analysis &amp; Market Potential</h2><p>Analysis text.</p>"
+            "<h2>Location</h2><p>Playa del Carmen.</p>"
+        )
+        rendered = wix_content.strip_investment_analysis_html(html)
+        self.assertIn("Asset Specifications", rendered)
+        self.assertIn("Location", rendered)
+        self.assertNotIn("ROI", rendered)
+        self.assertNotIn("Investment Analysis", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()
