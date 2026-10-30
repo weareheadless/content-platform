@@ -17,7 +17,7 @@ HOME_CITIES = (
     ("Cozumel", "cozumel"),
     ("Bacalar", "bacalar"),
 )
-MAX_BRIEF_AGE_DAYS = 10
+MAX_BRIEF_AGE_DAYS = 14
 
 
 def _time(value: Any) -> datetime | None:
@@ -144,14 +144,19 @@ def build_home_market_desk(
         age_days = max(0, (reference - as_of).days) if as_of else None
         research_status = str(research.get("research_status") or manifest.get("status") or "missing")
         publication_ready = bool(validation.get("publication_ready", run.get("publication_ready", False)))
-        if slug in failed or run.get("status") == "failed":
-            status = "refresh_failed"
-        elif age_days is None or age_days > MAX_BRIEF_AGE_DAYS:
-            status = "stale"
-        elif research_status != "grounded" or not publication_ready:
-            status = "unverified"
-        else:
+        # Status describes the package, not the last run's exit code: a targeted
+        # recovery writes a fresh package without rewriting the weekly summary,
+        # and a run can fail after a city was already published.
+        fresh = age_days is not None and age_days <= MAX_BRIEF_AGE_DAYS
+        usable = fresh and research_status == "grounded" and publication_ready
+        if usable:
             status = "current"
+        elif slug in failed or run.get("status") == "failed":
+            status = "refresh_failed"
+        elif not fresh:
+            status = "stale"
+        else:
+            status = "unverified"
 
         city_pulse = []
         for metric in pulse_metrics:
@@ -191,8 +196,10 @@ def build_home_market_desk(
             if len(neighborhoods) >= 3:
                 break
 
+        # Two weekly runs (14 days) of slack: one missed Monday must not hide a
+        # city that still has a grounded, published package.
         listings = []
-        if status == "current":
+        if usable:
             for item in package.get("shortlist") or []:
                 if isinstance(item, Mapping) and (safe := _listing(item)):
                     listings.append(safe)

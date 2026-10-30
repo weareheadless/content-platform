@@ -15,6 +15,11 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# The scheduled wrapper sets PYTHONPATH=/REAIupdate, but this script also imports
+# the `REAIupdate.*` packages (Wix city guides), which resolve only when the
+# repository's parent directory is importable.
+if str(REPO_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT.parent))
 DEFAULT_SUMMARY = REPO_ROOT / "data" / "city_brochure_weekly_run.json"
 DEFAULT_LOG_DIR = REPO_ROOT / "data" / "logs"
 DEFAULT_MAX_AGE_HOURS = 180
@@ -44,16 +49,15 @@ def _read_json(path: Path) -> dict | None:
 
 
 def _merge_completed_recoveries(summary_path: Path, summary: dict) -> dict:
-    """Reconcile an interrupted all-city attempt with same-root recovery runs.
+    """Reconcile a failed or interrupted attempt with same-root recovery runs.
 
-    The weekly wrapper can be interrupted after publishing several cities. A
-    later operator recovery often runs only the remaining cities. Keep the
-    original summary file immutable, but let health checks combine those
-    completed city outcomes instead of claiming already-recovered cities were
-    never started.
+    The weekly wrapper can be interrupted after publishing several cities, and a
+    city can fail for a transient reason and be republished by a targeted rerun
+    (which writes `city_brochure_recovery_*.json` rather than overwriting the
+    weekly summary). Keep the original summary file immutable, but let health
+    checks combine those completed city outcomes instead of reporting recovered
+    cities as failed or never started.
     """
-    if summary.get("city_selection") != "all_defined_cities":
-        return summary
     expected = [
         str(row.get("city") or row.get("slug") or "").strip()
         for row in summary.get("results") or [] if isinstance(row, dict)
@@ -266,6 +270,47 @@ def inspect_health(
                 continue
             if row.get("status") not in {"updated", "unchanged"} or row.get("verified") is not True:
                 issues.append(f"{row.get('city')}: Wix City Guide {row.get('status') or 'unverified'}")
+
+    # The public homepage renders HOME_CITIES straight from these package files
+    # and hides a city's shortlist once its package passes the desk's freshness
+    # window. A city that is absent from the weekly selection, or whose run
+    # failed, therefore goes silently blank on the homepage.
+    from REAIupdate.webflow.home_market_desk import HOME_CITIES, MAX_BRIEF_AGE_DAYS
+    selected_slugs = {
+        str(row.get("slug") or "")
+        for row in summary.get("results") or []
+        if isinstance(row, dict)
+    }
+    # A targeted rerun writes `city_brochure_recovery_*.json` instead of
+    # overwriting the weekly summary, so count recoveries completed after it.
+    main_completed = _timestamp(summary.get("completed_at"))
+    for recovery_path in sorted(summary_path.parent.glob("city_brochure_recovery_*.json")):
+        recovery = _read_json(recovery_path)
+        if not recovery or recovery.get("completed") is not True:
+            continue
+        recovery_completed = _timestamp(recovery.get("completed_at"))
+        if main_completed and recovery_completed and recovery_completed < main_completed:
+            continue
+        for row in recovery.get("results") or []:
+            if isinstance(row, dict) and row.get("slug"):
+                selected_slugs.add(str(row["slug"]))
+    for name, slug in HOME_CITIES:
+        if slug not in selected_slugs:
+            issues.append(f"{name}: homepage city is missing from the weekly run selection")
+        package = _read_json(summary_path.parent / f"{slug}_city_brochure_package.json")
+        if package is None:
+            issues.append(f"{name}: homepage city package is missing")
+            continue
+        as_of = _timestamp(package.get("as_of"))
+        if as_of is None:
+            issues.append(f"{name}: homepage city package has no valid as_of timestamp")
+            continue
+        age_days = (now - as_of).total_seconds() / 86400
+        if age_days > MAX_BRIEF_AGE_DAYS:
+            issues.append(
+                f"{name}: homepage city brief is {age_days:.1f} days old "
+                f"(limit {MAX_BRIEF_AGE_DAYS}); its shortlist is hidden"
+            )
 
     return {
         "status": "alert" if issues else "healthy",

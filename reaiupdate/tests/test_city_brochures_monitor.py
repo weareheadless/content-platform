@@ -35,11 +35,30 @@ class CityBrochureMonitorTest(unittest.TestCase):
 
     def _summary(self, root: Path, *, completed_at="2026-10-12T08:00:00Z",
                  completion_status="success", completed=True, package_age_seconds=0):
-        package = root / "city-package.json"
-        package.write_text("{}\n", encoding="utf-8")
-        timestamp = datetime(2026, 10, 15, 9, tzinfo=timezone.utc).timestamp() - package_age_seconds
         import os
-        os.utime(package, (timestamp, timestamp))
+        from REAIupdate.webflow.home_market_desk import HOME_CITIES
+
+        # The monitor checks the homepage contract too: every featured city must
+        # be in the weekly selection and must have a package inside the desk's
+        # freshness window. Bacalar stays first so status assertions keep their
+        # original target.
+        ordered = [("Bacalar", "bacalar")] + [
+            (city, slug) for city, slug in HOME_CITIES if slug != "bacalar"
+        ]
+        timestamp = datetime(2026, 10, 15, 9, tzinfo=timezone.utc).timestamp() - package_age_seconds
+        results = []
+        for city, slug in ordered:
+            package = root / f"{slug}_city_brochure_package.json"
+            package.write_text(json.dumps({"as_of": "2026-10-12T07:30:00Z"}), encoding="utf-8")
+            os.utime(package, (timestamp, timestamp))
+            results.append({
+                "city": city,
+                "slug": slug,
+                "status": "published" if completion_status == "success" else "blocked",
+                "package_path": str(package),
+                "city_page_staging": {"published_item": True},
+                "error": None if completion_status == "success" else "freshness gate",
+            })
         summary = {
             "generated_at": "2026-10-12T07:30:00Z",
             "started_at": "2026-10-12T07:30:00Z",
@@ -47,14 +66,7 @@ class CityBrochureMonitorTest(unittest.TestCase):
             "completed": completed,
             "completion_status": completion_status,
             "publication_mode": "live_locales",
-            "results": [{
-                "city": "Bacalar",
-                "slug": "bacalar",
-                "status": "published" if completion_status == "success" else "blocked",
-                "package_path": str(package),
-                "city_page_staging": {"published_item": True},
-                "error": None if completion_status == "success" else "freshness gate",
-            }],
+            "results": results,
         }
         summary_path = root / "weekly-summary.json"
         summary_path.write_text(json.dumps(summary), encoding="utf-8")
@@ -71,6 +83,70 @@ class CityBrochureMonitorTest(unittest.TestCase):
             )
         self.assertEqual(report["status"], "healthy")
         self.assertEqual(report["issues"], [])
+
+    def test_homepage_city_past_the_freshness_window_alerts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = self._summary(root)
+            (root / "cancun_city_brochure_package.json").write_text(
+                json.dumps({"as_of": "2026-09-30T07:30:00Z"}), encoding="utf-8",
+            )
+            report = monitor.inspect_health(
+                summary_path,
+                lock_path=root / "lock",
+                now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
+            )
+        self.assertEqual(report["status"], "alert")
+        self.assertTrue(any("Cancún" in issue and "shortlist is hidden" in issue
+                            for issue in report["issues"]))
+
+    def test_homepage_city_missing_from_the_weekly_selection_alerts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = self._summary(root)
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            summary["results"] = [row for row in summary["results"] if row["slug"] != "cancun"]
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            report = monitor.inspect_health(
+                summary_path,
+                lock_path=root / "lock",
+                now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
+            )
+        self.assertEqual(report["status"], "alert")
+        self.assertTrue(any("Cancún" in issue and "missing from the weekly run selection" in issue
+                            for issue in report["issues"]))
+
+    def test_targeted_recovery_counts_as_coverage_of_a_homepage_city(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = self._summary(root)
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            summary["results"] = [row for row in summary["results"] if row["slug"] != "cancun"]
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            (root / "city_brochure_recovery_2026-10-15.json").write_text(
+                json.dumps({
+                    "city_selection": "explicit",
+                    "started_at": "2026-10-15T08:30:00Z",
+                    "completed_at": "2026-10-15T09:30:00Z",
+                    "completed": True,
+                    "completion_status": "success",
+                    "results": [{
+                        "city": "Cancún",
+                        "slug": "cancun",
+                        "status": "published",
+                        "completed_at": "2026-10-15T09:20:00Z",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            report = monitor.inspect_health(
+                summary_path,
+                lock_path=root / "lock",
+                now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
+            )
+        self.assertFalse(any("missing from the weekly run selection" in issue
+                             for issue in report["issues"]))
+        self.assertEqual(report["status"], "healthy")
 
     def test_missing_and_stale_summaries_alert(self):
         with tempfile.TemporaryDirectory() as directory:

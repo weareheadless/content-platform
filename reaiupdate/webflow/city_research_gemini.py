@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Iterable, Mapping
 from urllib.request import Request, urlopen
 from urllib.parse import urlsplit, urlunsplit
@@ -432,6 +433,44 @@ def _parse_json_object(value: Any) -> dict[str, Any]:
     return dict(parsed)
 
 
+# A Spanish translation failure aborts the whole City refresh, so a provider
+# capacity spike (Gemini 503 UNAVAILABLE / 429 RESOURCE_EXHAUSTED) must be
+# retried here instead of being treated as a content failure.
+TRANSLATION_ATTEMPTS = max(1, int(os.getenv("CITY_BRIEF_TRANSLATION_ATTEMPTS", "4") or 4))
+_TRANSIENT_MODEL_ERROR_TOKENS = (
+    "unavailable",
+    "resource_exhausted",
+    "resourceexhausted",
+    "deadline_exceeded",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "too many requests",
+    "overloaded",
+    "temporarily",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "connection error",
+    " 429",
+    " 500",
+    " 502",
+    " 503",
+    " 504",
+)
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _is_transient_model_error(exc: BaseException) -> bool:
+    """True for provider-side capacity or transport errors that are worth retrying."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in _TRANSIENT_STATUS_CODES:
+        return True
+    text = f" {str(exc).casefold()} "
+    return any(token in text for token in _TRANSIENT_MODEL_ERROR_TOKENS)
+
+
 def translate_text_batch_to_spanish(
     values: list[str],
     *,
@@ -475,20 +514,30 @@ Rules:
 JSON:
 {json.dumps(inputs, ensure_ascii=False)}
 """.strip()
-    try:
-        response = client.models.generate_content(
-            model=model or DEFAULT_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0,
-            ),
-        )
-        translated = _parse_json_object(_value(response, "text"))
-    except GeminiResearchError:
-        raise
-    except Exception as exc:
-        raise GeminiResearchError(f"Spanish City Brief translation failed: {exc}") from exc
+    last_error: Exception | None = None
+    for attempt in range(TRANSLATION_ATTEMPTS):
+        try:
+            response = client.models.generate_content(
+                model=model or DEFAULT_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0,
+                ),
+            )
+            translated = _parse_json_object(_value(response, "text"))
+            break
+        except GeminiResearchError:
+            # A response-shape failure is retried by the caller with smaller
+            # sub-batches; it is not a provider capacity problem.
+            raise
+        except Exception as exc:
+            last_error = exc
+            if attempt + 1 >= TRANSLATION_ATTEMPTS or not _is_transient_model_error(exc):
+                raise GeminiResearchError(f"Spanish City Brief translation failed: {exc}") from exc
+            time.sleep(min(20, 2 ** (attempt + 1)))
+    else:  # pragma: no cover - the loop raises on its final attempt
+        raise GeminiResearchError(f"Spanish City Brief translation failed: {last_error}") from last_error
 
     result = []
     for key in inputs:
