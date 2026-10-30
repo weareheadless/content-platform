@@ -1384,7 +1384,7 @@
 :is(.ci-shell, .ci-generated-city-html) .ci-stat:first-child { border-left: 0; }
 :is(.ci-shell, .ci-generated-city-html) .ci-stat :is(span, small) { font-size: .78rem; line-height: 1.55; display: block; color: var(--ci-muted); }
 :is(.ci-shell, .ci-generated-city-html) .ci-stat strong { display: block; font-family: var(--ci-sans); font-weight: 750; font-size: clamp(2rem, 3.4vw, 3rem); line-height: 1.02; letter-spacing: -.05em; font-variant-numeric: tabular-nums; margin-block: .6rem; }
-:is(.ci-shell, .ci-generated-city-html) .ci-brief-grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 1.5rem; align-items: start; }
+:is(.ci-shell, .ci-generated-city-html) .ci-brief-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; align-items: start; }
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-card { background: var(--ci-black); color: var(--ci-paper); padding: 2rem; border: 6px solid var(--ci-soft); border-radius: 2rem; box-shadow: inset 0 1px 0 #ffffff26; }
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-card .ci-eyebrow { color: var(--ci-orange); }
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-copy { font-size: 1rem; letter-spacing: 0; line-height: 1.75; max-width: none; }
@@ -1392,7 +1392,7 @@
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-fact { border-left: 2px solid var(--ci-orange); padding-left: .85rem; }
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-fact span { display: block; color: #ffffffa6; font-size: .75rem; line-height: 1.5; }
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-fact strong { display: block; color: var(--ci-paper); font: 750 .95rem/1.6 var(--ci-sans); }
-:is(.ci-shell, .ci-generated-city-html) .ci-brief-points { display: grid; gap: 1rem; }
+:is(.ci-shell, .ci-generated-city-html) .ci-brief-points { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
 :is(.ci-shell, .ci-generated-city-html) .ci-brief-point { padding: 1.5rem; border-radius: 1.5rem; }
 :is(.ci-shell, .ci-generated-city-html) .ci-brief-point--tailwind { background: var(--ci-green-soft); border: 1px solid var(--ci-green); }
 :is(.ci-shell, .ci-generated-city-html) .ci-brief-point--headwind { background: var(--ci-red-soft); border: 1px solid var(--ci-red); }
@@ -1470,6 +1470,9 @@
 :is(.ci-shell, .ci-generated-city-html) .ci-prose { color: var(--ci-ink); }
 :is(.ci-shell, .ci-generated-city-html) .ci-thesis-card .ci-prose { color: rgba(255, 255, 255, .72); }
 :is(.ci-shell, .ci-generated-city-html) .ci-prose p { margin: 0 0 .9rem; max-width: 74ch; }
+:is(.ci-shell, .ci-generated-city-html) .ci-thesis-card .ci-prose p { max-width: none; width: 100%; }
+#market-thesis .ci-prose { max-width: none !important; width: 100% !important; }
+#market-thesis .ci-prose p { max-width: none !important; width: 100%; }
 :is(.ci-shell, .ci-generated-city-html) .ci-prose p:last-child { margin-bottom: 0; }
 :is(.ci-shell, .ci-generated-city-html) .ci-focus-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem 2.5rem; }
 :is(.ci-shell, .ci-generated-city-html) .ci-bar-row { border-top: 2px solid var(--ci-black); padding-top: 1rem; min-width: 0; }
@@ -1563,7 +1566,7 @@
 :is(.ci-shell, .ci-generated-city-html) .ci-focus-card__points li { font-size: .88rem; line-height: 1.6; margin: 0 0 .4rem; }
 @media (max-width: 767px) {
   :is(.ci-shell, .ci-generated-city-html) .ci-section { padding-block: 3rem; }
-  :is(.ci-shell, .ci-generated-city-html) :is(.ci-hero, .ci-section-heading, .ci-brief-grid, .ci-thesis-detail-grid, .ci-history-slots, .ci-quick-stats, .ci-listing-grid, .ci-updates-grid, .ci-focus-grid, .ci-ranges, .ci-ledger__list) { display: grid; grid-template-columns: 1fr; gap: 1.25rem; }
+  :is(.ci-shell, .ci-generated-city-html) :is(.ci-hero, .ci-section-heading, .ci-brief-grid, .ci-brief-points, .ci-thesis-detail-grid, .ci-history-slots, .ci-quick-stats, .ci-listing-grid, .ci-updates-grid, .ci-focus-grid, .ci-ranges, .ci-ledger__list) { display: grid; grid-template-columns: 1fr; gap: 1.25rem; }
   :is(.ci-shell, .ci-generated-city-html) .ci-hero { padding: 3rem 0; }
   :is(.ci-shell, .ci-generated-city-html) .ci-thesis-detail:first-child { grid-column: auto; }
   :is(.ci-shell, .ci-generated-city-html) .ci-history-slot { border-right: 0; border-bottom: 1px solid var(--ci-line); }

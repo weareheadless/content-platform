@@ -2,7 +2,7 @@
 lib/llm_utils.py — Unified LLM interface via OpenRouter.
 
 All LLM calls across the codebase route through this module.
-- Text generation → deepseek/deepseek-v4-flash (or $LLM_TEXT_MODEL)
+- Text generation → deepseek/deepseek-v4.1-flash-1017 (or $LLM_TEXT_MODEL)
 - Vision/multimodal → qwen/qwen3.7-plus       (or $LLM_VISION_MODEL)
 - Embeddings → Together.ai or OpenAI (unchanged)
 """
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # ── Configuration ─────────────────────────────────────────────────────────
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 VISION_MODEL = os.getenv("LLM_VISION_MODEL", "qwen/qwen3.7-plus")
 TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")

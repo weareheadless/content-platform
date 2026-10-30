@@ -10,7 +10,7 @@ API. It functions as a self-contained system for:
 1.  Performing cost-effective, high-efficiency geocoding.
 2.  Discovering relevant points of interest (POIs) using "Field Masks" to
     reduce API costs.
-3.  Leveraging a persistent, 30-day cache for all API calls, including
+3.  Leveraging a persistent, 90-day cache for all API calls, including
     "Nearby Search," to eliminate redundant requests.
 4.  Curating POIs based on hyper-local significance.
 5.  Enriching the final, curated POI list with travel times.
@@ -43,7 +43,23 @@ GOOGLE_GEOCODING_API_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 GOOGLE_PLACES_API_URL = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
 GOOGLE_PLACE_DETAILS_URL = "https://maps.googleapis.com/maps/api/place/details/json"
 GOOGLE_DISTANCE_MATRIX_URL = "https://maps.googleapis.com/maps/api/distancematrix/json"
-TOGETHER_LLM_MODEL = os.getenv("TOGETHER_LLM_MODEL", "deepseek/deepseek-v4-flash")
+TOGETHER_LLM_MODEL = os.getenv("TOGETHER_LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+
+# Keep one Places Text Search per phase. Google treats a long OR-joined string
+# as one literal query; a compact space-separated query returns a better mix
+# without adding API calls for the ~100-development catalog.
+DOORSTEP_RADIUS_KM = 1.0
+NEIGHBORHOOD_RADIUS_KM = 3.0
+DOORSTEP_QUERY = "restaurant cafe bakery bar"
+NEIGHBORHOOD_QUERY = "supermarket spa gym park cenote restaurant cafe bar"
+# One conditional fallback keeps a nature POI in the section when the compact
+# neighborhood query is ranked entirely toward food/fitness. It is only called
+# when the first neighborhood result has no park/cenote/beach.
+NATURE_QUERY = "park"
+NATURE_POI_TYPES = {"park", "cenote", "beach", "tourist_attraction", "natural_feature"}
+EXCLUDED_POI_TYPES = {
+    "lodging", "real_estate_agency", "travel_agency", "storage", "car_rental",
+}
 
 
 # --- Low-Level API Functions ---
@@ -304,7 +320,7 @@ def _find_nearby_places_by_keyword(latitude: float, longitude: float, keyword: s
     
     # --- COST OPTIMIZATION 2: Persistent Caching ---
     # The cache key now includes all parameters. Since `api_cache` is a persistent
-    # disk cache, if this exact search is performed again within 30 days, the result
+    # disk cache, if this exact search is performed again within 90 days, the result
     # will be served from disk, avoiding a new API call entirely.
     cache_key = f"nearby_keyword_{keyword}_{radius}_{location_str}_{fields_to_request}"
     
@@ -423,6 +439,11 @@ def _calculate_poi_score(place: dict, center_lat: float, center_lng: float) -> f
     return final_score
 
 
+def _is_excluded_poi(place: dict) -> bool:
+    place_types = {str(value).casefold() for value in (place.get("types") or [])}
+    return bool(place_types & EXCLUDED_POI_TYPES)
+
+
 def run_geospatial_agent_v2(property_coords: tuple[float, float], api_key: str, quota_manager: BaseQuotaManager, api_cache: dict) -> dict:
     """
     REVISED V3.4 - Hyper-Local First Discovery Agent
@@ -439,17 +460,18 @@ def run_geospatial_agent_v2(property_coords: tuple[float, float], api_key: str, 
     
     # --- Phase 1: Secure the "Doorstep Experience" (Non-Negotiable) ---
     logging.info("Phase 1: Dedicated search for hyper-local 'Doorstep' gems.")
-    DOORSTEP_RADIUS_KM = 0.6
-    DOORSTEP_KEYWORDS = ["cafe", "bakery", "restaurant", "bar", "boutique", "artisan", "convenience store", "juice bar"]
     doorstep_candidates = []
     doorstep_place_ids = set()
 
-    combined_query_doorstep = " OR ".join([f'"{k}"' for k in DOORSTEP_KEYWORDS])
-    places_found_doorstep = _find_nearby_places_by_text_query(lat, lng, combined_query_doorstep, int(DOORSTEP_RADIUS_KM * 1000), api_key, quota_manager, api_cache)
+    places_found_doorstep = _find_nearby_places_by_text_query(
+        lat, lng, DOORSTEP_QUERY, int(DOORSTEP_RADIUS_KM * 1000),
+        api_key, quota_manager, api_cache,
+    )
 
     for place in places_found_doorstep:
         place_id = place.get('place_id')
-        if place_id in doorstep_place_ids: continue
+        if place_id in doorstep_place_ids or _is_excluded_poi(place):
+            continue
 
         place_loc = place.get('geometry', {}).get('location', {})
         if 'lat' in place_loc and 'lng' in place_loc:
@@ -466,26 +488,44 @@ def run_geospatial_agent_v2(property_coords: tuple[float, float], api_key: str, 
 
     # --- Phase 2: Find "Neighborhood" Context ---
     logging.info("Phase 2: Wider search for 'Neighborhood' context.")
-    NEIGHBORHOOD_RADIUS_KM = 3.0
-    NEIGHBORHOOD_KEYWORDS = ["supermarket", "park", "gym", "spa", "tourist_attraction", "beach", "cenote", "archaeological_site"]
     neighborhood_candidates = []
     # Exclude IDs we already found to avoid duplication
     processed_place_ids = set(p['place_id'] for p in curated_doorstep_pois)
 
-    combined_query_neighborhood = " OR ".join([f'"{k}"' for k in NEIGHBORHOOD_KEYWORDS])
-    places_found_neighborhood = _find_nearby_places_by_text_query(lat, lng, combined_query_neighborhood, int(NEIGHBORHOOD_RADIUS_KM * 1000), api_key, quota_manager, api_cache)
+    places_found_neighborhood = _find_nearby_places_by_text_query(
+        lat, lng, NEIGHBORHOOD_QUERY, int(NEIGHBORHOOD_RADIUS_KM * 1000),
+        api_key, quota_manager, api_cache,
+    )
 
-    for place in places_found_neighborhood:
-        place_id = place.get('place_id')
-        if place_id in processed_place_ids: continue
+    def collect_neighborhood_candidates(places):
+        for place in places:
+            place_id = place.get('place_id')
+            if place_id in processed_place_ids or _is_excluded_poi(place):
+                continue
 
-        place_loc = place.get('geometry', {}).get('location', {})
-        if 'lat' in place_loc and 'lng' in place_loc:
-            distance_km = haversine_distance(lat, lng, place_loc['lat'], place_loc['lng'])
-            if distance_km <= NEIGHBORHOOD_RADIUS_KM and place.get('rating', 0) >= 4.2 and place.get('user_ratings_total', 0) >= 50:
-                place['relevance_score'] = _calculate_poi_score(place, lat, lng)
-                neighborhood_candidates.append(place)
-                processed_place_ids.add(place_id)
+            place_loc = place.get('geometry', {}).get('location', {})
+            if 'lat' in place_loc and 'lng' in place_loc:
+                distance_km = haversine_distance(lat, lng, place_loc['lat'], place_loc['lng'])
+                if distance_km <= NEIGHBORHOOD_RADIUS_KM and place.get('rating', 0) >= 4.2 and place.get('user_ratings_total', 0) >= 50:
+                    place['relevance_score'] = _calculate_poi_score(place, lat, lng)
+                    neighborhood_candidates.append(place)
+                    processed_place_ids.add(place_id)
+
+    collect_neighborhood_candidates(places_found_neighborhood)
+
+    has_nature = any(
+        NATURE_POI_TYPES.intersection(
+            {str(value).casefold() for value in (place.get('types') or [])},
+        )
+        for place in neighborhood_candidates
+    )
+    if not has_nature:
+        logging.info("No park/cenote/beach in the base neighborhood result; adding one nature search.")
+        places_found_nature = _find_nearby_places_by_text_query(
+            lat, lng, NATURE_QUERY, int(NEIGHBORHOOD_RADIUS_KM * 1000),
+            api_key, quota_manager, api_cache,
+        )
+        collect_neighborhood_candidates(places_found_nature)
 
     # Curate the best neighborhood places to fill the remaining slots
     remaining_slots = max(0, 10 - len(curated_doorstep_pois))

@@ -25,7 +25,7 @@ WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY")
 WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID")
 WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 
 WEBFLOW_API_BASE_URL = "https://api.webflow.com/v2"
 SEO_OPTIMIZED_LISTINGS_COLLECTION = "seo_optimized_listings"
@@ -61,7 +61,7 @@ def call_gemini_with_retry(prompt, max_retries=7):
     return call_llm_with_retry(
         prompt=prompt,
         max_tokens=2048,
-        model=os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash"),
+        model=os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
         max_retries=max_retries,
         delay=2
     )

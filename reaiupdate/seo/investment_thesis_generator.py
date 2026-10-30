@@ -27,8 +27,8 @@ from lib.llm_utils import call_llm_with_retry
 load_dotenv()
 
 # --- Configuration ---
-GEMINI_PRO_MODEL = os.getenv("GEMINI_PRO_MODEL", "deepseek/deepseek-v4-flash")
-TOGETHER_LLM_MODEL = os.getenv("TOGETHER_LLM_MODEL", "deepseek/deepseek-v4-flash")
+GEMINI_PRO_MODEL = os.getenv("GEMINI_PRO_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+TOGETHER_LLM_MODEL = os.getenv("TOGETHER_LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 
 # --- Logging Setup ---
 logger = logging.getLogger(__name__)

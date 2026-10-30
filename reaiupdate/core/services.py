@@ -47,7 +47,7 @@ QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
 SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", 'service-account.json')
 VISION_API_DAILY_LIMIT = int(os.getenv("VISION_API_DAILY_LIMIT", "1000"))
 # AI Models
-GEMINI_LLM_MODEL = os.getenv("GEMINI_LLM_MODEL", "deepseek/deepseek-v4-flash")
+GEMINI_LLM_MODEL = os.getenv("GEMINI_LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5" # Model for 1024-dim embeddings
 
 # File & Collection Names
@@ -289,7 +289,7 @@ def call_llm_with_retry(gemini_model, prompt: str, is_json_output: bool = False,
     return _llm_call(
         prompt=prompt,
         max_tokens=max_tokens,
-        model=os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash"),
+        model=os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
         json_mode=is_json_output,
     )
 
@@ -650,4 +650,3 @@ def validate_normalization_map():
         if key not in VALID_PROPERTY_TYPES:
             raise ValueError(f"Normalization key '{key}' is not in the official VALID_PROPERTY_TYPES list.")
 validate_normalization_map()
-

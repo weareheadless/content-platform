@@ -214,31 +214,60 @@ def development_index() -> dict[str, dict]:
 
 
 def dev_image(dev_slug: str) -> str:
-    """Permanent public image for a development, or '' when none is usable.
+    """First permanent public image for a development, or '' if unavailable."""
+    images = dev_images(dev_slug, limit=1)
+    return images[0] if images else ""
 
-    Order: an existing wire image, then the catalog's local image documents
-    (copied into the public wire-images dir). Signed /mcp/ links are never
-    returned because they expire long before a widget is refreshed.
+
+def dev_images(dev_slug: str, limit: int = 4) -> list[str]:
+    """Return several permanent public development photos for carousel use.
+
+    Prefer real-estate image documents already stored in the catalog; append
+    wire-item photos only when needed. Local images are copied into the public
+    wire-images directory using stable names. Signed /mcp/ URLs are never
+    returned because they expire before scheduled widget refreshes.
     """
+    max_images = max(1, min(int(limit), 12))
+    local_paths = []
+    wire_urls = []
     with connect() as conn:
-        row = conn.execute(
-            """SELECT main_image FROM wire_items
-               WHERE dev_slug=? AND main_image IS NOT NULL AND main_image != ''
-               ORDER BY id DESC LIMIT 1""",
+        wire_rows = conn.execute(
+            """SELECT main_image, gallery_json FROM wire_items
+               WHERE dev_slug=? AND (main_image IS NOT NULL OR gallery_json IS NOT NULL)
+               ORDER BY id DESC LIMIT 12""",
             (dev_slug,),
-        ).fetchone()
-        if row and row["main_image"]:
-            return row["main_image"]
+        ).fetchall()
+        for row in wire_rows:
+            if row["main_image"]:
+                wire_urls.append(str(row["main_image"]))
+            try:
+                gallery = json.loads(row["gallery_json"] or "[]")
+            except (TypeError, ValueError):
+                gallery = []
+            if isinstance(gallery, list):
+                for image in gallery:
+                    if isinstance(image, str):
+                        wire_urls.append(image)
+                    elif isinstance(image, dict):
+                        url = image.get("url") or image.get("src") or image.get("image_url")
+                        if url:
+                            wire_urls.append(str(url))
         docs = conn.execute(
             """SELECT local_path FROM documents
                WHERE dev_slug=? AND mime_type LIKE 'image/%'
                  AND local_path IS NOT NULL AND local_path != ''
+                 AND COALESCE(is_real_estate, 1) = 1
                  AND COALESCE(relevance, '') != 'mismatch'
-               ORDER BY id ASC""",
+               ORDER BY CASE WHEN COALESCE(caption, '') != '' THEN 0 ELSE 1 END,
+                        id ASC""",
             (dev_slug,),
         ).fetchall()
-    for doc in docs:
-        path = _resolve_storage_path(doc["local_path"])
+        local_paths = [str(doc["local_path"]) for doc in docs]
+
+    out = []
+    seen = set()
+    for local_path in local_paths:
+        path = _resolve_storage_path(local_path)
         if not path:
             continue
         try:
@@ -247,10 +276,23 @@ def dev_image(dev_slug: str) -> str:
             target = WIRE_IMAGE_DIR / f"{dev_slug}-{digest}{path.suffix or '.webp'}"
             if not target.exists():
                 shutil.copyfile(path, target)
-            return f"{WIRE_IMAGE_BASE_URL}/{target.name}"
+            url = f"{WIRE_IMAGE_BASE_URL}/{target.name}"
+            if url not in seen:
+                out.append(url)
+                seen.add(url)
+            if len(out) >= max_images:
+                return out
         except OSError:
             continue
-    return ""
+
+    for url in wire_urls:
+        if not url.startswith("https://") or url in seen or "/mcp/" in url:
+            continue
+        out.append(url)
+        seen.add(url)
+        if len(out) >= max_images:
+            break
+    return out
 
 
 def _resolve_storage_path(local_path: str) -> Path | None:

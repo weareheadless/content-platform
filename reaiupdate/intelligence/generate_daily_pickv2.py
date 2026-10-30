@@ -1,14 +1,17 @@
 
 import os
 import json
+import html
 import logging
 import statistics
 import time
 import requests
 import math
 import random
+import re
 import sys
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
@@ -295,6 +298,14 @@ def scan_sql_developments(mxn_rate, history, strategy, benchmarks):
                 continue
             if "max_delta" in strategy["criteria"] and delta_pct > strategy["criteria"]["max_delta"]:
                 continue
+            try:
+                images = sql_source.dev_images(entry.get("slug") or "", limit=4)
+            except Exception as exc:
+                logger.warning("Could not load gallery images for %s: %s", dev_name, exc)
+                images = []
+            if not images:
+                fallback_image = entry.get("image_url") or sql_source.dev_image(entry.get("slug") or "")
+                images = [fallback_image] if fallback_image else []
             candidate = {
                 "unit_price_usd": price_m2 * size_m2 if size_m2 else 0.0,
                 "size_m2": size_m2,
@@ -308,18 +319,244 @@ def scan_sql_developments(mxn_rate, history, strategy, benchmarks):
                 "region": region,
                 "dev_name": dev_name,
                 "prop_summary": "",
-                "images": [image] if (image := (
-                    entry.get("image_url")
-                    or sql_source.dev_image(entry.get("slug") or "")
-                )) else [],
+                "images": images,
                 "webflow_id": webflow_id,
-                "property_url": entry.get("property_url") or "#",
+                "property_url": entry.get("property_url") or "",
             }
             if picked is None or candidate["delta_pct"] < picked["delta_pct"]:
                 picked = candidate
         if picked:
             candidates.append(picked)
     return candidates
+
+
+def canonical_property_url(value):
+    """Return only a canonical Casamigo property detail URL; reject '#'/home."""
+    try:
+        parsed = urlsplit(str(value or "").strip())
+        host = (parsed.hostname or "").lower()
+        match = re.fullmatch(r"/property/([a-z0-9]+(?:-[a-z0-9]+)*)/?", parsed.path, re.I)
+        if parsed.scheme.lower() != "https" or host not in {"casamigo.net", "www.casamigo.net"} or not match:
+            return ""
+        return f"https://www.casamigo.net/property/{match.group(1).lower()}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def property_url_from_slug(slug):
+    slug = str(slug or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        return ""
+    return f"https://www.casamigo.net/property/{slug}"
+
+
+def alpha_image_urls(raw_images):
+    """Return up to four unique HTTPS photos in the order supplied."""
+    urls = []
+    seen = set()
+    for image in raw_images or []:
+        value = None
+        if isinstance(image, dict):
+            srcset = image.get("srcset")
+            if isinstance(srcset, dict):
+                value = srcset.get("800w") or srcset.get("url")
+            value = value or image.get("url") or image.get("src") or image.get("image_url")
+        elif isinstance(image, str):
+            value = image
+        try:
+            url = str(value or "").strip()
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.scheme.lower() != "https" or not parsed.hostname or url in seen:
+            continue
+        seen.add(url)
+        urls.append(url)
+        if len(urls) == 4:
+            break
+    return urls
+
+
+def prepare_alpha_candidate(candidate, listing_item):
+    """Validate all required pick fields and derive its canonical listing URL."""
+    if not isinstance(listing_item, dict) or listing_item.get("isArchived") or listing_item.get("isDraft"):
+        return False
+    fields = listing_item.get("fieldData") or {}
+    # The linked Webflow listing owns the canonical gallery assets. Prefer
+    # those over catalog mirror URLs: Webflow may rewrite mirror URLs to a
+    # different asset filename on CMS writeback, which makes the staged widget
+    # unverifiable (and can silently show a different photo).
+    listing_images = alpha_image_urls(fields.get("slider-images"))
+    if len(listing_images) >= 2:
+        candidate["images"] = listing_images
+    candidate["property_url"] = (
+        canonical_property_url(candidate.get("property_url"))
+        or property_url_from_slug(fields.get("slug"))
+    )
+    candidate["images"] = alpha_image_urls(candidate.get("images"))
+    if not candidate["property_url"] or len(candidate["images"]) < 2:
+        return False
+    required_positive = ("unit_price_usd", "size_m2", "price_m2", "market_m2")
+    if any(safe_float(candidate.get(key)) <= 0 for key in required_positive):
+        return False
+    if not str(candidate.get("dev_name") or "").strip():
+        return False
+    return True
+
+
+def normalize_cms_reference(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return str(value.get("id") or value.get("_id") or "")
+    if isinstance(value, list) and len(value) == 1:
+        return normalize_cms_reference(value[0])
+    return ""
+
+
+def unwrap_cms_item(payload):
+    """Normalize Webflow endpoints that return an item directly or in items[]."""
+    if not isinstance(payload, dict):
+        return {}
+    items = payload.get("items")
+    if isinstance(items, list):
+        return next((item for item in items if isinstance(item, dict)), {})
+    return payload
+
+
+def normalize_html_for_compare(value):
+    return re.sub(r"\s+", " ", html.unescape(html_field_to_string(value))).strip()
+
+
+def html_field_to_string(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ("html", "value", "text", "content"):
+            if key in value:
+                normalized = html_field_to_string(value[key])
+                if normalized:
+                    return normalized
+        return " ".join(html_field_to_string(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return " ".join(html_field_to_string(item) for item in value)
+    return ""
+
+
+def _alpha_slide_sources(fragment):
+    sources = []
+    for slide in re.findall(
+        r'<div\b[^>]*class=["\'][^"\']*\bswiper-slide\b[^"\']*["\'][^>]*>(.*?)</div>',
+        fragment,
+        flags=re.I | re.S,
+    ):
+        match = re.search(r'<img\b[^>]*\bsrc=["\']([^"\']+)', slide, flags=re.I | re.S)
+        if match:
+            sources.append(html.unescape(match.group(1)))
+    return sources
+
+
+def _alpha_image_identity(url):
+    try:
+        filename = urlsplit(html.unescape(str(url or ""))).path.rsplit("/", 1)[-1]
+    except ValueError:
+        return ""
+    # Webflow rewrites approved remote image URLs to its CDN and prefixes the
+    # same filename with an asset ID. Compare that stable filename, not hosts.
+    return re.sub(r"^[0-9a-f]{24,32}_", "", filename, flags=re.I).lower()
+
+
+def _alpha_class_text(fragment, tag, class_name):
+    match = re.search(
+        rf'<{tag}\b[^>]*class=["\'][^"\']*\b{re.escape(class_name)}\b[^"\']*["\'][^>]*>(.*?)</{tag}>',
+        fragment,
+        flags=re.I | re.S,
+    )
+    if not match:
+        return ""
+    text = re.sub(r"<[^>]+>", "", match.group(1))
+    return normalize_html_for_compare(text)
+
+
+def _alpha_cta_href(fragment):
+    match = re.search(
+        r'<a\b(?=[^>]*\bclass=["\'][^"\']*\balpha-cta\b[^"\']*["\'])[^>]*\bhref=["\']([^"\']*)',
+        fragment,
+        flags=re.I | re.S,
+    )
+    return html.unescape(match.group(1)) if match else ""
+
+
+def alpha_html_readback_matches(actual, expected):
+    """Allow harmless RichText whitespace normalization, but verify slider data."""
+    actual = html_field_to_string(actual)
+    expected = html_field_to_string(expected)
+    if not actual or not expected:
+        return False
+    if normalize_html_for_compare(actual) == normalize_html_for_compare(expected):
+        return True
+    expected_slides = _alpha_slide_sources(expected)
+    actual_identities = [_alpha_image_identity(url) for url in _alpha_slide_sources(actual)]
+    expected_identities = [_alpha_image_identity(url) for url in expected_slides]
+    actual_cta = _alpha_cta_href(actual)
+    expected_cta = _alpha_cta_href(expected)
+    return bool(
+        len(expected_slides) >= 2
+        and actual_identities == expected_identities
+        and all(actual_identities)
+        and _alpha_class_text(actual, "h2", "alpha-title") == _alpha_class_text(expected, "h2", "alpha-title")
+        and _alpha_class_text(actual, "div", "alpha-body") == _alpha_class_text(expected, "div", "alpha-body")
+        and actual_cta == expected_cta
+        and actual_cta == canonical_property_url(expected_cta)
+        and "new Swiper" in actual
+        and "swiper-button-next" in actual
+    )
+
+
+def alpha_html_readback_diagnostics(actual, expected):
+    actual_text = html_field_to_string(actual)
+    expected_text = html_field_to_string(expected)
+    actual_sources = _alpha_slide_sources(actual_text)
+    expected_sources = _alpha_slide_sources(expected_text)
+    actual_identities = [_alpha_image_identity(url) for url in actual_sources]
+    expected_identities = [_alpha_image_identity(url) for url in expected_sources]
+    actual_title = _alpha_class_text(actual_text, "h2", "alpha-title")
+    expected_title = _alpha_class_text(expected_text, "h2", "alpha-title")
+    actual_body = _alpha_class_text(actual_text, "div", "alpha-body")
+    expected_body = _alpha_class_text(expected_text, "div", "alpha-body")
+    actual_cta = _alpha_cta_href(actual_text)
+    expected_cta = _alpha_cta_href(expected_text)
+    return {
+        "actual_type": type(actual).__name__,
+        "actual_length": len(actual_text),
+        "expected_length": len(expected_text),
+        "canonical_match": normalize_html_for_compare(actual_text) == normalize_html_for_compare(expected_text),
+        "slide_sources_match": actual_identities == expected_identities,
+        "actual_sources": actual_sources,
+        "expected_sources": expected_sources,
+        "title_match": actual_title == expected_title,
+        "body_match": actual_body == expected_body,
+        "actual_title": actual_title,
+        "expected_title": expected_title,
+        "actual_body": actual_body,
+        "expected_body": expected_body,
+        "cta_match": actual_cta == expected_cta,
+        "actual_cta": actual_cta,
+        "expected_cta": expected_cta,
+        "cta_valid": actual_cta == canonical_property_url(expected_cta),
+        "actual_has_swiper_init": "new Swiper" in actual_text,
+        "expected_has_swiper_init": "new Swiper" in expected_text,
+    }
+
+
+def staged_locale_matches(fields, is_draft, expected):
+    if fields.get("name") != expected.get("name"):
+        return False
+    if normalize_cms_reference(fields.get("listing-reference")) != normalize_cms_reference(expected.get("listing-reference")):
+        return False
+    if not alpha_html_readback_matches(fields.get("custom-html-embed"), expected.get("custom-html-embed")):
+        return False
+    return is_draft in (None, False)
 
 # --- 🛠️ Webflow Core Helpers (Updated for Localization) ---
 
@@ -407,7 +644,17 @@ def force_field_localization():
         for field in fields:
             if field.get('slug') == target_field_slug:
                 field_found = True
-                if not field.get('isLocalized', False):
+                localization_state = field.get('isLocalized')
+                if localization_state is None:
+                    # Webflow's collection schema response omits this property for
+                    # RichText fields. Do not resend a schema PATCH on every run;
+                    # actual locale separation is checked against both item variants.
+                    logger.info(
+                        "ℹ️ Schema API omits isLocalized for '%s'; locale writes will be verified per variant.",
+                        target_field_slug,
+                    )
+                    return False
+                if not localization_state:
                     logger.warning(f"⚠️ Field '{target_field_slug}' is GLOBAL. Fixing now via API...")
                     field['isLocalized'] = True
                     needs_update = True
@@ -424,7 +671,16 @@ def force_field_localization():
             r_patch = requests.patch(url, json=patch_payload, headers=headers)
             log_api_debug(r_patch, "Update Collection Schema")
             r_patch.raise_for_status()
-            logger.info(f"🛠️ SUCCESS: Schema updated. '{target_field_slug}' is now Localized.")
+            verify = requests.get(url, headers=headers)
+            verify.raise_for_status()
+            verified_field = next(
+                (field for field in verify.json().get("fields", []) if field.get("slug") == target_field_slug),
+                {},
+            )
+            if verified_field.get("isLocalized") is not True:
+                logger.error("❌ Webflow did not confirm '%s' as localized.", target_field_slug)
+                return False
+            logger.info(f"🛠️ SUCCESS: Schema updated and verified. '{target_field_slug}' is localized.")
             return True
         
         return False
@@ -463,88 +719,71 @@ def debug_print_collection_state():
         logger.error(f"❌ Failed to fetch debug info: {e}")
     logger.info("------------------------------------------")
 
-# --- 🚀 GLOBAL PUBLISH FIX ---
-
-def get_publish_domains(site_id):
-    """
-    Fetches the custom domains for the site.
-    Required for V2 Global Publish.
-    """
-    url = f"{WEBFLOW_API_BASE_URL}/sites/{site_id}/custom_domains"
-    headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept": "application/json"}
-    
-    try:
-        r = requests.get(url, headers=headers)
-        r.raise_for_status()
-        data = r.json()
-        
-        domains = []
-        if 'customDomains' in data:
-            domains = [d['id'] for d in data['customDomains']]
-        
-        return domains
-    except Exception as e:
-        logger.error(f"❌ Failed to fetch custom domains: {e}")
-        return []
-
-def publish_site(site_id):
-    """
-    Triggers a site-wide publish using Explicit Domain IDs.
-    Fixes the 400 Bad Request error.
-    """
-    if not site_id: return
-    
-    domains = get_publish_domains(site_id)
-    
-    url = f"{WEBFLOW_API_BASE_URL}/sites/{site_id}/publish"
-    headers = {
-        "Authorization": f"Bearer {WEBFLOW_API_KEY}", 
-        "accept": "application/json", 
-        "content-type": "application/json"
-    }
-    
-    # Payload must specify domains OR webflowSubdomain
-    payload = {
-        "publishToWebflowSubdomain": True, # Always publish to staging
-        "customDomains": domains # Publish to live domains found
-    }
-    
-    logger.info(f"🌍 TRIGGERING GLOBAL SITE PUBLISH to {len(domains)} custom domains...")
-    try:
-        r = requests.post(url, json=payload, headers=headers)
-        log_api_debug(r, "Global Site Publish")
-        r.raise_for_status()
-        logger.info("✅ Global Publish Initiated Successfully.")
-    except Exception as e:
-        logger.error(f"❌ Global Publish Failed: {e}")
-
-
 # --- 🛠️ WEBFLOW ITEM LOGIC ---
 
-def check_webflow_listing_active(item_id):
-    if not item_id or not WEBFLOW_LISTINGS_COL_ID: return False
+def fetch_active_webflow_listing(item_id):
+    if not item_id or not WEBFLOW_LISTINGS_COL_ID: return None
     url = f"{WEBFLOW_API_BASE_URL}/collections/{WEBFLOW_LISTINGS_COL_ID}/items/{item_id}"
     headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept": "application/json"}
     try:
         r = requests.get(url, headers=headers)
-        if r.status_code == 404: return False
+        if r.status_code == 404: return None
         r.raise_for_status()
-        data = r.json()
-        item = data.get('items', [{}])[0] if 'items' in data else data
-        if item.get('isArchived', False) or item.get('isDraft', False): return False
-        return True
+        item = unwrap_cms_item(r.json())
+        if item.get('isArchived', False) or item.get('isDraft', False): return None
+        return item
     except:
+        return None
+
+
+def check_webflow_listing_active(item_id):
+    return fetch_active_webflow_listing(item_id) is not None
+
+
+_LISTING_LOCALE_CACHE = {}
+
+
+def webflow_listing_has_locale(item_id, locale_id):
+    """Return True when the referenced listing has a variant in *locale_id*.
+
+    The spotlight's listing-reference is validated against the target locale.
+    Newly added listings may exist only in the primary locale, which makes the
+    localized Alpha Pick fail with "Referenced item not found". Check before
+    selecting a winner so a later locale cannot invalidate the whole run.
+    """
+    if not item_id or not locale_id or not WEBFLOW_LISTINGS_COL_ID:
         return False
+    key = (str(item_id), str(locale_id))
+    if key in _LISTING_LOCALE_CACHE:
+        return _LISTING_LOCALE_CACHE[key]
+    url = f"{WEBFLOW_API_BASE_URL}/collections/{WEBFLOW_LISTINGS_COL_ID}/items/{item_id}"
+    headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept": "application/json"}
+    try:
+        response = requests.get(url, params={"cmsLocaleId": locale_id}, headers=headers, timeout=30)
+        available = response.status_code == 200
+        if response.status_code not in (200, 404):
+            logger.warning(
+                "Could not check locale %s for listing %s: HTTP %s",
+                locale_id, item_id, response.status_code,
+            )
+    except Exception as exc:
+        logger.warning("Could not check locale %s for listing %s: %s", locale_id, item_id, exc)
+        available = False
+    _LISTING_LOCALE_CACHE[key] = available
+    return available
+
 
 def update_webflow_item_content_with_retry(spotlight_id, listing_wf_id, html_content, plain_name, target_cms_locale_id):
     """
-    Patches content and EXPLICITLY forces isDraft: False to ensure the item 
-    is ready for publishing in this locale.
+    Stage one localized CMS item using the current Webflow Data API v2
+    collection-items endpoint, then verify the exact locale-specific values.
     """
     if not target_cms_locale_id: return False
     clean_locale_id = str(target_cms_locale_id).strip()
-    
-    url = f"{WEBFLOW_API_BASE_URL}/collections/{WF_SPOTLIGHT_COLLECTION_ID}/items/{spotlight_id}"
+
+    # Current v2 updates use PATCH /items with an `items` array; the older
+    # per-item route began rejecting the ES update while the run still published both.
+    url = f"{WEBFLOW_API_BASE_URL}/collections/{WF_SPOTLIGHT_COLLECTION_ID}/items"
     headers = {
         "Authorization": f"Bearer {WEBFLOW_API_KEY}",
         "accept": "application/json",
@@ -552,40 +791,114 @@ def update_webflow_item_content_with_retry(spotlight_id, listing_wf_id, html_con
     }
 
     payload = {
-        "cmsLocaleId": clean_locale_id, 
-        "fieldData": {
-            "name": plain_name,
-            "listing-reference": listing_wf_id,
-            "custom-html-embed": html_content
-        },
-        "isDraft": False,
-        "isArchived": False
+        "items": [{
+            "id": spotlight_id,
+            "cmsLocaleId": clean_locale_id,
+            "isDraft": False,
+            "fieldData": {
+                "name": plain_name,
+                "listing-reference": listing_wf_id,
+                "custom-html-embed": html_content,
+            },
+        }]
     }
-    
+
     logger.info(f"📝 Patching Content for Locale: {clean_locale_id}...")
-    
-    max_retries = 3
-    for attempt in range(max_retries):
+
+    max_attempts = 3
+    for attempt in range(max_attempts):
         try:
             r = requests.patch(url, json=payload, headers=headers)
-            
-            if r.status_code in [404, 400]:
-                logger.warning(f"⏳ Attempt {attempt+1}/{max_retries}: Locale node not ready ({r.status_code}). Retrying in 5s...")
-                time.sleep(5)
-                continue
-            
             r.raise_for_status()
-            logger.info(f"✅ Success: Patch applied for {clean_locale_id} (Draft: False)")
-            return True
-            
-        except Exception as e:
-            logger.error(f"❌ Patch Attempt {attempt+1} Failed: {e}")
-            if attempt < max_retries - 1:
-                time.sleep(3)
-            else:
+            check = requests.get(
+                f"{url}/{spotlight_id}",
+                params={"cmsLocaleId": clean_locale_id},
+                headers=headers,
+            )
+            check.raise_for_status()
+            readback = unwrap_cms_item(check.json())
+            fields = readback.get("fieldData") or {}
+            expected = {
+                "name": plain_name,
+                "listing-reference": listing_wf_id,
+                "custom-html-embed": html_content,
+            }
+            if not staged_locale_matches(fields, readback.get("isDraft"), expected):
+                logger.error(
+                    "❌ Staged readback mismatch for locale %s (name=%s, reference=%s, embed=%s, draft=%s).",
+                    clean_locale_id,
+                    fields.get("name") == plain_name,
+                    normalize_cms_reference(fields.get("listing-reference")) == listing_wf_id,
+                    alpha_html_readback_matches(fields.get("custom-html-embed"), html_content),
+                    readback.get("isDraft"),
+                )
+                logger.error(
+                    "Alpha Pick embed diagnostics for locale %s: %s",
+                    clean_locale_id,
+                    alpha_html_readback_diagnostics(fields.get("custom-html-embed"), html_content),
+                )
                 return False
+            logger.info(f"✅ Success: staged and verified locale {clean_locale_id}.")
+            return True
+        except Exception as e:
+            response = getattr(e, "response", None)
+            body = getattr(response, "text", "") if response is not None else ""
+            logger.error(
+                f"❌ Locale {clean_locale_id} stage/verify attempt "
+                f"{attempt + 1}/{max_attempts} failed: {e}; response={body[:1000]}"
+            )
+            if response is not None and 400 <= response.status_code < 500 and response.status_code != 429:
+                return False
+            if attempt < max_attempts - 1:
+                time.sleep(min(2 ** attempt, 5))
 
     return False
+
+
+def verify_staged_locales(item_id, expected_locales):
+    """Re-read every locale after the final patch to catch cross-locale writes."""
+    url = f"{WEBFLOW_API_BASE_URL}/collections/{WF_SPOTLIGHT_COLLECTION_ID}/items/{item_id}"
+    headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept": "application/json"}
+    for locale_id, expected in expected_locales.items():
+        try:
+            response = requests.get(url, params={"cmsLocaleId": locale_id}, headers=headers)
+            response.raise_for_status()
+            item = unwrap_cms_item(response.json())
+            if not staged_locale_matches(item.get("fieldData") or {}, item.get("isDraft"), expected):
+                logger.error("❌ Final staged readback failed for locale %s.", locale_id)
+                return False
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            body = getattr(response, "text", "") if response is not None else ""
+            logger.error("❌ Could not verify staged locale %s: %s; response=%s", locale_id, exc, body[:1000])
+            return False
+    return True
+
+
+def mark_locales_as_draft(item_id, locale_ids):
+    """Keep a partially staged pick out of the next site publish."""
+    url = f"{WEBFLOW_API_BASE_URL}/collections/{WF_SPOTLIGHT_COLLECTION_ID}/items"
+    headers = {
+        "Authorization": f"Bearer {WEBFLOW_API_KEY}",
+        "accept": "application/json",
+        "content-type": "application/json",
+    }
+    payload = {
+        "items": [
+            {"id": item_id, "cmsLocaleId": locale_id, "isDraft": True, "fieldData": {}}
+            for locale_id in locale_ids if locale_id
+        ]
+    }
+    try:
+        response = requests.patch(url, json=payload, headers=headers)
+        response.raise_for_status()
+        logger.warning("🛑 Marked all touched Alpha Pick locales as drafts after incomplete validation.")
+        return True
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        body = getattr(response, "text", "") if response is not None else ""
+        logger.error("❌ Failed to hold partial Alpha Pick drafts: %s; response=%s", exc, body[:1000])
+        return False
 
 def find_or_create_golden_record(target_locales):
     """
@@ -800,7 +1113,8 @@ def scan_listing_units(record, mxn_rate, history, strategy, benchmarks):
             'prop_summary': prop_summary[:800],
             'scarcity_count': scarcity_count,
             'webflow_id': p.get('webflow_item_id'),
-            'property_url': p.get('property_url') or '#'
+            'property_url': p.get('property_url') or '',
+            'images': p.get('images') or [],
         }
         return candidate
 
@@ -867,11 +1181,20 @@ def generate_analyst_content_multilingual(winner):
         result = call_llm_with_retry(prompt=prompt, max_tokens=2048, json_mode=True)
         content = json.loads(result) if result else None
 
-        if isinstance(content, list): content = content[0]
-        if 'en' not in content: content['en'] = default_en
-        if 'es' not in content: content['es'] = default_es
-
-        return content
+        if isinstance(content, list):
+            content = content[0] if content and isinstance(content[0], dict) else {}
+        if not isinstance(content, dict):
+            content = {}
+        normalized = {}
+        for locale, defaults in (("en", default_en), ("es", default_es)):
+            values = content.get(locale)
+            if not isinstance(values, dict):
+                values = {}
+            normalized[locale] = {
+                key: str(values.get(key) or defaults[key]).strip()
+                for key in ("title", "body", "cta")
+            }
+        return normalized
     except Exception as e:
         logger.error(f"❌ OpenRouter Error: {e}")
         return {"en": default_en, "es": default_es}
@@ -901,28 +1224,41 @@ def generate_html_widget(winner, ai_content, lang="en"):
     }
 
     L = labels.get(lang, labels['en'])
-    T = ai_content.get(lang, ai_content['en'])
+    T = (ai_content or {}).get(lang) or (ai_content or {}).get("en") or {}
+    size_text = f"{safe_float(winner.get('size_m2')):.0f} m²"
+    fallback_body = (
+        f"Trading at ${safe_float(winner.get('price_m2')):,.0f}/m² versus the local average "
+        f"of ${safe_float(winner.get('market_m2')):,.0f}/m². {winner.get('u_type') or 'Residential'} "
+        f"typology in {winner.get('city') or 'Riviera Maya'}, {size_text}."
+        if lang != "es"
+        else f"Precio de ${safe_float(winner.get('price_m2')):,.0f}/m² frente al promedio local "
+        f"de ${safe_float(winner.get('market_m2')):,.0f}/m². Tipología {winner.get('u_type') or 'residencial'} "
+        f"en {winner.get('city') or 'Riviera Maya'}, {size_text}."
+    )
+    T = {
+        key: str(T.get(key) or fallback).strip()
+        for key, fallback in {
+            "title": f"{winner.get('dev_name') or 'Development'}: Value Play",
+            "body": fallback_body,
+            "cta": "View Full Analysis" if lang != "es" else "Ver Análisis Completo",
+        }.items()
+    }
 
-    raw_images = winner.get('images', [])
-    image_urls = []
-    for img_obj in raw_images:
-        if isinstance(img_obj, dict):
-            if 'srcset' in img_obj and '800w' in img_obj['srcset']:
-                image_urls.append(img_obj['srcset']['800w'])
-            elif 'url' in img_obj:
-                image_urls.append(img_obj['url'])
-        elif isinstance(img_obj, str):
-            image_urls.append(img_obj)
-    image_urls = image_urls[:4]
-    if not image_urls:
-        # Always-render placeholder (via.placeholder.com is unreliable/blocked).
-        image_urls = ["data:image/svg+xml;utf8,"
-                      "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'>"
-                      "<rect width='100%' height='100%' fill='%2309090b'/>"
-                      "<text x='50%' y='50%' fill='%23ff6314' font-family='sans-serif' "
-                      "font-size='42' text-anchor='middle'>Casamigo</text></svg>"]
+    image_urls = alpha_image_urls(winner.get('images', []))
+    property_url = canonical_property_url(winner.get("property_url"))
+    required_positive = ("unit_price_usd", "size_m2", "price_m2", "market_m2")
+    if not property_url:
+        raise ValueError("Alpha Pick is missing a valid property detail URL")
+    if len(image_urls) < 2:
+        raise ValueError("Alpha Pick needs at least two valid photos to render a slider")
+    if any(safe_float(winner.get(key)) <= 0 for key in required_positive):
+        raise ValueError("Alpha Pick is missing a required price or surface value")
 
-    slides_html = "".join([f'<div class="swiper-slide"><img src="{url}" loading="lazy"></div>' for url in image_urls])
+    slides_html = "".join([
+        f'<div class="swiper-slide"><img src="{html.escape(url, quote=True)}" '
+        f'alt="{html.escape(str(winner.get("dev_name") or "Property photo"), quote=True)}" loading="lazy"></div>'
+        for url in image_urls
+    ])
 
     price_fmt = f"${int(winner['unit_price_usd']):,} USD" if winner.get('unit_price_usd') else "—"
     pm2_fmt = f"${int(winner['price_m2']):,}"
@@ -1040,9 +1376,9 @@ def generate_html_widget(winner, ai_content, lang="en"):
             </div>
             <div class="alpha-content">
                 <div> <!-- Group top content together -->
-                    <div class="alpha-badge">{L['badge']}</div>
-                    <h2 class="alpha-title">{T['title']}</h2>
-                    <div class="alpha-body">{T['body']}</div>
+                    <div class="alpha-badge">{html.escape(L['badge'])}</div>
+                    <h2 class="alpha-title">{html.escape(T['title'])}</h2>
+                    <div class="alpha-body">{html.escape(T['body'])}</div>
                 </div>
                 
                 <div class="data-grid">
@@ -1066,7 +1402,7 @@ def generate_html_widget(winner, ai_content, lang="en"):
                     </div>
                 </div>
                 
-                <a href="{winner['property_url']}" target="_blank" class="alpha-cta">{T['cta']}</a>
+                <a href="{html.escape(property_url, quote=True)}" target="_blank" rel="noopener noreferrer" class="alpha-cta">{html.escape(T['cta'])}</a>
             </div>
         </div>
     </div>
@@ -1088,9 +1424,10 @@ def generate_html_widget(winner, ai_content, lang="en"):
     return html_blob
 
 
-def publish_webflow_items(item_id, locale_ids):
+def publish_webflow_items(item_id, locale_ids, expected_locales):
     """
-    Publishes the item to specific locales.
+    Publish only this CMS item in the requested locales, then verify live
+    readback. Webflow's v2 contract names this field `cmsLocaleIds`.
     """
     url = f"{WEBFLOW_API_BASE_URL}/collections/{WF_SPOTLIGHT_COLLECTION_ID}/items/publish"
     headers = {
@@ -1105,7 +1442,7 @@ def publish_webflow_items(item_id, locale_ids):
         "items": [
             {
                 "id": item_id,
-                "localeIds": clean_locale_ids
+                "cmsLocaleIds": clean_locale_ids
             }
         ]
     }
@@ -1121,11 +1458,39 @@ def publish_webflow_items(item_id, locale_ids):
         if 'errors' in resp and resp['errors']:
             logger.error(f"❌ Publish returned errors: {resp['errors']}")
             return False
-            
-        logger.info(f"✅ Publish Request Accepted (202).")
+
+        logger.info("✅ Locale-specific CMS publish accepted; verifying live variants...")
+        for locale_id in clean_locale_ids:
+            expected = expected_locales.get(locale_id)
+            if not expected:
+                logger.error(f"❌ Missing expected content for locale {locale_id}; refusing to claim publish success.")
+                return False
+            live_url = f"{WEBFLOW_API_BASE_URL}/collections/{WF_SPOTLIGHT_COLLECTION_ID}/items/{item_id}/live"
+            matched = False
+            for attempt in range(6):
+                live = requests.get(
+                    live_url,
+                    params={"cmsLocaleId": locale_id},
+                    headers=headers,
+                )
+                live.raise_for_status()
+                live_item = unwrap_cms_item(live.json())
+                fields = live_item.get("fieldData") or {}
+                matched = staged_locale_matches(fields, live_item.get("isDraft"), expected)
+                if matched:
+                    break
+                if attempt < 5:
+                    time.sleep(2)
+            if not matched:
+                logger.error(f"❌ Published live readback did not match staged locale {locale_id}.")
+                return False
+            logger.info(f"✅ Live CMS readback verified for locale {locale_id}.")
+
         return True
     except Exception as e:
-        logger.error(f"❌ Publish Failed: {e}")
+        response = getattr(e, "response", None)
+        body = getattr(response, "text", "") if response is not None else ""
+        logger.error(f"❌ Locale-specific publish/verification failed: {e}; response={body[:1000]}")
         return False
 
 
@@ -1166,7 +1531,11 @@ def run_daily_pick():
     
     cms_id_primary = locales_map['primary']
     cms_id_secondary = locales_map.get('secondary_es')
-    
+
+    if not cms_id_secondary:
+        logger.error("❌ Critical: Spanish CMS locale is unavailable. Refusing to publish an English-only Alpha Pick.")
+        return
+
     logger.info(f"🌍 Configured Locales - Primary: {cms_id_primary} | Secondary: {cms_id_secondary}")
 
     # --- STRATEGY EXECUTION ---
@@ -1214,9 +1583,20 @@ def run_daily_pick():
         candidates.sort(key=lambda x: calculate_analyst_score(x, active_strategy), reverse=True)
 
         for cand in candidates:
-            if check_webflow_listing_active(cand['webflow_id']):
-                winner = cand
-                break
+            listing_item = fetch_active_webflow_listing(cand.get("webflow_id"))
+            if listing_item and prepare_alpha_candidate(cand, listing_item):
+                if webflow_listing_has_locale(cand.get("webflow_id"), cms_id_secondary):
+                    winner = cand
+                    break
+                logger.info(
+                    "Skipping %s: linked listing has no secondary-locale variant.",
+                    cand.get("dev_name") or "candidate",
+                )
+            else:
+                logger.info(
+                    "Skipping %s: no active listing, canonical property URL, required values, or 2+ valid photos.",
+                    cand.get("dev_name") or "candidate",
+                )
             time.sleep(0.1)
 
         if winner:
@@ -1237,9 +1617,7 @@ def run_daily_pick():
     # WEBFLOW UPDATE LOGIC (FIXED)
     # -----------------------------------------------------------
     
-    target_locales = [cms_id_primary]
-    if cms_id_secondary: 
-        target_locales.append(cms_id_secondary)
+    target_locales = [cms_id_primary, cms_id_secondary]
 
     # 1. FIND OR CREATE (With Cleanup & False Negative Fix)
     spotlight_id, is_newly_created = find_or_create_golden_record(target_locales)
@@ -1257,26 +1635,46 @@ def run_daily_pick():
     # Primary (EN)
     html_en = generate_html_widget(winner, ai_content, lang="en")
     name_en = f"Analyst Pick - {winner['dev_name']}"
-    update_webflow_item_content_with_retry(spotlight_id, winner['webflow_id'], html_en, name_en, cms_id_primary)
+    staged_locales = {
+        cms_id_primary: {
+            "name": name_en,
+            "listing-reference": winner['webflow_id'],
+            "custom-html-embed": html_en,
+        }
+    }
+    if not update_webflow_item_content_with_retry(
+            spotlight_id, winner['webflow_id'], html_en, name_en, cms_id_primary):
+        logger.error("❌ Primary locale staging failed; refusing to publish any locale.")
+        mark_locales_as_draft(spotlight_id, target_locales)
+        return
 
     # Secondary (ES)
-    if cms_id_secondary:
-        logger.info("⏳ Pausing 2s before patching Secondary Locale...")
-        time.sleep(2) 
-        html_es = generate_html_widget(winner, ai_content, lang="es")
-        name_es = f"Selección del Analista - {winner['dev_name']}"
-        update_webflow_item_content_with_retry(spotlight_id, winner['webflow_id'], html_es, name_es, cms_id_secondary)
+    logger.info("⏳ Pausing 2s before patching Secondary Locale...")
+    time.sleep(2)
+    html_es = generate_html_widget(winner, ai_content, lang="es")
+    name_es = f"Selección del Analista - {winner['dev_name']}"
+    if not update_webflow_item_content_with_retry(
+            spotlight_id, winner['webflow_id'], html_es, name_es, cms_id_secondary):
+        logger.error("❌ Spanish locale staging failed; refusing to publish stale or partial content.")
+        mark_locales_as_draft(spotlight_id, target_locales)
+        return
+    staged_locales[cms_id_secondary] = {
+        "name": name_es,
+        "listing-reference": winner['webflow_id'],
+        "custom-html-embed": html_es,
+    }
+
+    if not verify_staged_locales(spotlight_id, staged_locales):
+        logger.error("❌ Locale variants do not contain one complete matching pick; refusing to publish.")
+        mark_locales_as_draft(spotlight_id, target_locales)
+        return
     
     # 3. PUBLISH ITEM (For CMS Cache)
-    # Note: We do NOT publish blindly here, we wait for the Global Publish to handle the heavy lifting
-    # BUT we still do it to ensure the item state is "Published" in the dashboard.
     logger.info("🚀 Publishing Item...")
-    publish_webflow_items(spotlight_id, target_locales)
-
-    # 4. GLOBAL PUBLISH (The FIX for Ghost Content & Staged ES)
-    logger.info("⏳ Waiting 5s before Global Publish...")
-    time.sleep(5)
-    publish_site(site_id)
+    if not publish_webflow_items(spotlight_id, target_locales, staged_locales):
+        logger.error("❌ Locale publish was not fully verified; preserving run history and stopping.")
+        mark_locales_as_draft(spotlight_id, target_locales)
+        return
 
     save_history(history, winner['dev_name'])
     logger.info("🏁 Workflow Complete.")

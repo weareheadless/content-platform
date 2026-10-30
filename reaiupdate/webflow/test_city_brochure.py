@@ -884,6 +884,57 @@ class CityBrochureTest(unittest.TestCase):
             self.assertEqual(second_plan["ledger"]["state"], "unchanged")
             self.assertEqual(second_plan["run_id"], first_plan["run_id"])
 
+    def test_stale_listing_is_rejected_and_last_package_is_retained_with_freshness_diagnostics(self):
+        from ..scripts.refresh_city_brochure import main
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            payload_path = root / "payload.json"
+            research_path = root / "research.json"
+            listings_path = root / "listings.json"
+            ledger_path = root / "ledger.sqlite"
+            plan_path = root / "plan.json"
+            package_path = root / "package.json"
+            payload_path.write_text(json.dumps(_payload()), encoding="utf-8")
+            research_path.write_text(json.dumps(_grounded_research()), encoding="utf-8")
+            listings_path.write_text(
+                json.dumps(
+                    [
+                        _listing(index, neighborhood=("Coco Beach", "Centro", "Colosio")[index % 3], updated="2026-07-01T00:00:00Z")
+                        for index in range(1, 7)
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            package_path.write_text("last-successful-package", encoding="utf-8")
+            args = [
+                "--payload", str(payload_path),
+                "--research", str(research_path),
+                "--listings", str(listings_path),
+                "--ledger-db", str(ledger_path),
+                "--output", str(package_path),
+                "--plan-output", str(plan_path),
+                "--view-all-url-verified",
+                "--min-items", "6",
+                "--max-items", "6",
+                "--as-of", NOW,
+                "--source-cutoff", NOW,
+                "--generated-at", NOW,
+                "--now", NOW,
+            ]
+
+            with self.assertRaises(SystemExit):
+                main(args)
+
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual(package_path.read_text(encoding="utf-8"), "last-successful-package")
+            self.assertFalse(plan["publication_ready"])
+            self.assertEqual(plan["freshness"]["listing_guard_days"], 30)
+            self.assertEqual(plan["freshness"]["listing_rejected_freshness_expired"], 6)
+            self.assertEqual(plan["freshness"]["selected_count"], 0)
+            self.assertFalse(plan["freshness"]["listing_gate_passed"])
+            self.assertEqual(plan["weekly_status"], "blocked")
+
     def test_refresh_cli_reuses_last_successful_shortlist_when_file_is_omitted(self):
         from ..scripts.refresh_city_brochure import main
 

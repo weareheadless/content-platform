@@ -16,8 +16,6 @@ from urllib.parse import urlsplit, urlunsplit
 try:
     from dotenv import load_dotenv
     load_dotenv()
-    from qdrant_client import QdrantClient
-    from qdrant_client.http import models
     from google import genai
     from google.genai import types
     from bs4 import BeautifulSoup 
@@ -25,6 +23,19 @@ except ImportError as e:
     print(f"❌ Missing libraries: {e}")
     print("Please run: pip install qdrant-client google-genai python-dotenv requests beautifulsoup4")
     exit(1)
+
+# MCP's source-facts-only analysis path imports this module for listing-type
+# helpers but does not access Qdrant. Keep Qdrant optional at import time so a
+# Webflow completion job can still produce its conservative brief; the
+# standalone Qdrant-backed CLI reports a clear error if that client is absent.
+try:
+    from qdrant_client import QdrantClient
+    from qdrant_client.http import models
+    _QDRANT_IMPORT_ERROR = None
+except ImportError as exc:
+    QdrantClient = None
+    models = None
+    _QDRANT_IMPORT_ERROR = exc
 
 # Gemini is deliberately kept here instead of routing this workflow through a
 # generic chat provider: Google Search grounding is part of the old brief's
@@ -83,6 +94,13 @@ GEMINI_SEARCH_MODEL = os.getenv(
     "MCP_GEMINI_SEARCH_MODEL",
     os.getenv("GEMINI_SEARCH_MODEL", "gemini-2.5-flash"),
 )
+# Gemini 2.5 Flash is a thinking model and thinking tokens share the output
+# budget. A 1600-token cap let reasoning consume almost everything, so the
+# JSON answer was cut mid-string ("Unterminated string"). Keep thinking ON and
+# give the model room for reasoning + the full evidence object.
+GEMINI_SEARCH_MAX_OUTPUT_TOKENS = int(
+    os.getenv("MCP_GEMINI_SEARCH_MAX_OUTPUT_TOKENS", "8192")
+)
 DEEPSEEK_BRIEF_MAX_TOKENS = int(os.getenv("MCP_BRIEF_MAX_TOKENS", "5000"))
 SEO_OPTIMIZED_LISTINGS_COLLECTION = "seo_optimized_listings"
 
@@ -104,6 +122,11 @@ STANDARD_CARD_STYLE = (
 
 # --- Clients ---
 def get_qdrant_client():
+    if QdrantClient is None:
+        raise RuntimeError(
+            f"qdrant-client is required for the standalone investment-brief CLI: "
+            f"{_QDRANT_IMPORT_ERROR}"
+        )
     if not QDRANT_URL or not QDRANT_API_KEY:
         raise ValueError("QDRANT_URL and QDRANT_API_KEY must be set in .env file.")
     return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
@@ -118,6 +141,53 @@ def get_gemini_client():
     return _gemini_client
 
 
+def _json_object_is_valid(value: str | None) -> bool:
+    """Check the model's JSON envelope before returning it to a caller."""
+    text = re.sub(r"^```json\s*|^```\s*|```$", "", str(value or "").strip(), flags=re.I | re.M)
+    match = re.search(r"\{[\s\S]*\}", text)
+    if not match:
+        return False
+    try:
+        return isinstance(json.loads(match.group(0)), dict)
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse_json_loose(raw_text: str | None) -> dict:
+    """Best-effort parse of a model JSON answer.
+
+    Gemini Search grounding sometimes returns JSON that is *almost* valid: a
+    markdown fence, a trailing comma, a literal newline inside a string, or a
+    short prose preamble. ``json.loads`` rejects all of those, which used to
+    discard the entire evidence pass. Repair the common shapes before giving
+    up, and let the caller retry the model when nothing parses.
+    """
+    text = str(raw_text or "").strip()
+    if not text:
+        return {}
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text).strip()
+
+    candidates: list[str] = []
+    for open_char, close_char in (("{", "}"), ("[", "]")):
+        start, end = text.find(open_char), text.rfind(close_char)
+        if start != -1 and end > start:
+            candidates.append(text[start:end + 1])
+    candidates.append(text)
+
+    for candidate in candidates:
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                value = json.loads(attempt, strict=False)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, list):
+                value = value[0] if value else {}
+            if isinstance(value, dict):
+                return value
+    return {}
+
+
 def call_deepseek_text(prompt: str, max_tokens: int = 5000,
                        json_mode: bool = False) -> str:
     """Write through the MCP text route, never through the Search model."""
@@ -128,20 +198,35 @@ def call_deepseek_text(prompt: str, max_tokens: int = 5000,
         if not mcp_config.TEXT_API_KEY:
             logger.warning("MCP text API key is not configured.")
             return ""
-        content, _finish = mcp_extractor.chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            model=mcp_config.TEXT_MODEL_ACTUAL,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"} if json_mode else None,
-            timeout=240,
-            api_key=mcp_config.TEXT_API_KEY,
-            base_url=mcp_config.TEXT_BASE_URL,
-            extra_body=(
-                {"thinking": {"type": "disabled"}}
-                if mcp_config.TEXT_DISABLE_THINKING else None
-            ),
-        )
-        return content.strip() if content else ""
+        for attempt in range(2):
+            budget = int(max_tokens) * (2 ** attempt)
+            content, finish = mcp_extractor.chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                model=mcp_config.TEXT_MODEL_ACTUAL,
+                max_tokens=budget,
+                response_format={"type": "json_object"} if json_mode else None,
+                timeout=240,
+                api_key=mcp_config.TEXT_API_KEY,
+                base_url=mcp_config.TEXT_BASE_URL,
+                extra_body=(
+                    {"thinking": {"type": "disabled"}}
+                    if mcp_config.TEXT_DISABLE_THINKING else None
+                ),
+            )
+            content = content.strip() if content else ""
+            if content and finish != "length" and (
+                not json_mode or _json_object_is_valid(content)
+            ):
+                return content
+            if attempt == 0 and (finish == "length" or (json_mode and content)):
+                logger.warning(
+                    "Retrying investment writer response (finish=%s, json_valid=%s, tokens=%s)",
+                    finish, _json_object_is_valid(content) if json_mode else None,
+                    budget * 2,
+                )
+                continue
+            return content
+        return ""
     except ImportError:
         # The legacy standalone script does not import the MCP package. Keep
         # it on the same Entrim route instead of silently falling back to
@@ -156,16 +241,27 @@ def call_deepseek_text(prompt: str, max_tokens: int = 5000,
                 api_key=entrim_key,
                 base_url=os.getenv("ENTRIM_BASE_URL", "https://api.entrim.ai/v1"),
             )
-            completion = client.chat.completions.create(
-                model=os.getenv("MCP_TEXT_MODEL", "deepseek-ai/DeepSeek-V4-Flash"),
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=max_tokens,
-                temperature=0.1,
-                response_format={"type": "json_object"} if json_mode else None,
-                timeout=240,
-                extra_body={"thinking": {"type": "disabled"}},
-            )
-            return (completion.choices[0].message.content or "").strip()
+            for attempt in range(2):
+                budget = int(max_tokens) * (2 ** attempt)
+                completion = client.chat.completions.create(
+                    model=os.getenv("MCP_TEXT_MODEL", "deepseek-ai/DeepSeek-V4-Flash"),
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=budget,
+                    temperature=0.1,
+                    response_format={"type": "json_object"} if json_mode else None,
+                    timeout=240,
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+                content = (completion.choices[0].message.content or "").strip()
+                finish = completion.choices[0].finish_reason
+                if content and finish != "length" and (
+                    not json_mode or _json_object_is_valid(content)
+                ):
+                    return content
+                if attempt == 0 and (finish == "length" or (json_mode and content)):
+                    continue
+                return content
+            return ""
         except Exception as exc:
             logger.error("Entrim text API error: %s", exc)
             return ""
@@ -207,7 +303,8 @@ def _is_official_source_url(url: str, source_type: str) -> bool:
     ):
         return False
     if source_type in {"government", "court", "regulatory"}:
-        return host.endswith((".gov", ".gob.mx", ".gov.mx")) or \
+        return host in {"gov", "gob.mx", "gov.mx"} or \
+            host.endswith((".gov", ".gob.mx", ".gov.mx")) or \
             ".gov." in host
     return True
 
@@ -252,6 +349,43 @@ def _source_records(payload: dict | None) -> list[dict]:
     return [record for record in records if isinstance(record, dict)]
 
 
+_GROUNDING_REDIRECT_CACHE: dict[str, str] = {}
+
+
+def _resolve_grounding_redirect(url: str) -> str:
+    """Follow Google's grounding redirect to the real publisher URL.
+
+    Gemini Search grounding cites opaque
+    ``vertexaisearch.cloud.google.com/grounding-api-redirect/...`` links.
+    They are genuine evidence, but the host belongs to Google, so the
+    untrusted/official host checks would reject every source. Resolve the
+    redirect once per URL (cached) and validate the publisher URL instead.
+    Returns "" when the redirect cannot be resolved.
+    """
+    if not url:
+        return ""
+    parsed = urlsplit(url)
+    host = parsed.netloc.lower()
+    is_redirect = ("grounding-api-redirect" in parsed.path
+                   or host.endswith(".google.com"))
+    if not is_redirect:
+        return url
+    if url in _GROUNDING_REDIRECT_CACHE:
+        return _GROUNDING_REDIRECT_CACHE[url]
+    resolved = ""
+    try:
+        response = requests.get(
+            url, timeout=6, allow_redirects=True, stream=True,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        resolved = response.url or ""
+        response.close()
+    except Exception as exc:
+        logger.debug("Could not resolve grounding redirect %.80s: %s", url, exc)
+    _GROUNDING_REDIRECT_CACHE[url] = resolved
+    return resolved
+
+
 def _grounded_sources(records: list[dict], grounding_urls: set[str]) -> list[dict]:
     """Keep source-register entries backed by actual Search grounding."""
     verified = []
@@ -259,8 +393,6 @@ def _grounded_sources(records: list[dict], grounding_urls: set[str]) -> list[dic
         source_type = str(record.get("source_type") or "").strip().lower()
         url = _canonical_url(record.get("url"))
         if source_type not in RESEARCH_SOURCE_TYPES or not url:
-            continue
-        if not _is_official_source_url(url, source_type):
             continue
         if not grounding_urls:
             continue
@@ -270,8 +402,13 @@ def _grounded_sources(records: list[dict], grounding_urls: set[str]) -> list[dic
             for grounded in grounding_urls
         ):
             continue
+        # Validate the real publisher, not Google's redirect host.
+        resolved = _resolve_grounding_redirect(url)
+        check_url = _canonical_url(resolved) or url
+        if not _is_official_source_url(check_url, source_type):
+            continue
         verified.append({
-            "url": record.get("url"),
+            "url": resolved or record.get("url"),
             "source_type": source_type,
             "supports": record.get("supports") or record.get("claim") or "",
         })
@@ -323,10 +460,17 @@ def _sanitize_unverified_adverse_claims(html: str, official_sources: list[dict])
     soup = BeautifulSoup(html, "html.parser")
     candidates = []
     for element in soup.find_all(["p", "li"]):
-        text = element.get_text(" ", strip=True)
+        target = element
+        if element.name == "li":
+            # Preserve the labelled panel inside a template <li>; rewriting the
+            # outer list item would delete the section label.
+            panel = element.find("div")
+            if panel is not None and not panel.find(["p", "li", "div"]):
+                target = panel
+        text = target.get_text(" ", strip=True)
         if _has_adverse_claim(text) and not _adverse_claim_is_supported(
                 text, official_sources):
-            candidates.append(element)
+            candidates.append(target)
 
     # The template's Strength/Risk cells are divs rather than list elements.
     for element in soup.find_all("div"):
@@ -373,6 +517,27 @@ def _usable_developer_name(value: object) -> str | None:
     return name
 
 
+def _project_name(value: object) -> str:
+    """Return a display name for a project entry from payload, PDF or Search.
+
+    Search models occasionally return objects ({"name": ...}) instead of
+    strings. Normalize here so later ", ".join(...) calls cannot fail.
+    """
+    if isinstance(value, dict):
+        for key in ("name", "project", "project_name", "title"):
+            name = str(value.get(key) or "").strip()
+            if name:
+                return name
+        return ""
+    return str(value or "").strip()
+
+
+def _project_names(values: object) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    return [name for name in (_project_name(item) for item in values) if name]
+
+
 def _set_rewritten_element(soup, element, replacement: str) -> None:
     label = element.find("strong", recursive=False)
     label_text = label.get_text(" ", strip=True) if label else ""
@@ -404,10 +569,9 @@ def _sanitize_contradictory_source_claims(
 
     developer_name = str(developer_profile.get("name") or "").strip()
     known_name = developer_name and "unknown" not in developer_name.casefold()
-    completed_projects = [
-        str(project).strip() for project in (developer_profile.get("completed_projects") or [])
-        if str(project).strip()
-    ]
+    completed_projects = _project_names(
+        developer_profile.get("completed_projects") or []
+    )
     reports_prior_projects = bool(
         re.search(
             r"\b(?:fifth|5th|\d+\s*[ºo])\s+project\b",
@@ -536,23 +700,46 @@ JSON schema:
 }}
 """
 
-    try:
-        response = get_gemini_client().models.generate_content(
+    def _run_search(search_prompt: str):
+        result = get_gemini_client().models.generate_content(
             model=GEMINI_SEARCH_MODEL,
-            contents=prompt,
+            contents=search_prompt,
             config=types.GenerateContentConfig(
                 tools=[types.Tool(google_search=types.GoogleSearch())],
                 temperature=0.0,
-                max_output_tokens=1600,
-                response_mime_type="application/json",
+                # Thinking stays ON — the brief relies on it. The budget must
+                # therefore cover the reasoning tokens AND the JSON answer
+                # (~2.5k chars); 1600 cut the answer mid-string.
+                max_output_tokens=GEMINI_SEARCH_MAX_OUTPUT_TOKENS,
+                # Gemini Search tool calls do not reliably support JSON
+                # response mode. The prompt still requires JSON; parse and
+                # validate the returned text below instead of failing the
+                # evidence pass with HTTP 400.
+                response_mime_type="text/plain",
             ),
         )
-        raw_text = (response.text or "").replace("```json", "").replace("```", "").strip()
-        data = json.loads(raw_text) if raw_text else {}
-        if isinstance(data, list):
-            data = data[0] if data else {}
-        if not isinstance(data, dict):
-            data = {}
+        return result, (result.text or "")
+
+    try:
+        response, raw_text = _run_search(prompt)
+        data = _parse_json_loose(raw_text)
+        if not data:
+            logger.warning(
+                "Investment Search pass returned unparseable JSON (%d chars): "
+                "%.400s — retrying once with strict formatting.",
+                len(raw_text.strip()), raw_text.strip(),
+            )
+            strict_prompt = prompt + (
+                "\n\nCRITICAL: Your previous answer was not valid JSON. Return ONE "
+                "compact JSON object on a single line. Escape every newline as \\n, "
+                "use double quotes only, no trailing commas, no markdown fences, "
+                "and no commentary before or after the object."
+            )
+            response, raw_text = _run_search(strict_prompt)
+            data = _parse_json_loose(raw_text)
+        if not data:
+            logger.warning("Investment Search pass JSON still invalid; "
+                           "discarding this evidence pass.")
         grounding_urls = _grounding_urls(response)
         sources = _grounded_sources(_source_records(data), grounding_urls)
         official_sources = [
@@ -965,35 +1152,342 @@ def parse_inventory_data(payload: Dict[str, Any]) -> str:
 # --- Core Logic ---
 def detect_listing_type(payload: Dict[str, Any]) -> str:
     """
-    Determines if the record is a 'Development' or 'Resale'.
+    Resolve the listing subtype without treating missing data as presale.
+
+    MCP records store the canonical type under development.status, while older
+    Qdrant records use the flat listing_type key. Prefer explicit typed fields
+    and keep presale ahead of resale (the word "presale" contains "resale").
     """
-    # 1. PRIMARY: Trust the DB field if it exists
-    raw_type = str(payload.get('listing_type', '')).strip().lower()
-    
-    # 🚨 FIX: Check for 'presale' FIRST, because "presale" contains the word "resale"
-    if 'presale' in raw_type or 'pre-sale' in raw_type or 'development' in raw_type:
-        return "DEVELOPMENT"
+    payload = payload if isinstance(payload, dict) else {}
+    development = payload.get("development")
+    development = development if isinstance(development, dict) else {}
+    structured = payload.get("structured")
+    structured = structured if isinstance(structured, dict) else {}
+    candidates = (
+        payload.get("listing_type"),
+        development.get("listing_type"),
+        structured.get("listing_type"),
+        payload.get("status"),
+        development.get("status"),
+        structured.get("status"),
+    )
 
-    # Only now do we check for resale
-    if 'resale' in raw_type:
-        return "RESALE"
+    has_generic_development_type = False
+    for candidate in candidates:
+        raw_type = str(candidate or "").strip().casefold()
+        if not raw_type:
+            continue
+        if re.search(r"\b(?:pre[\s-]?sale|pre[\s-]?venta|preventa|off[\s-]?plan)\b", raw_type):
+            return "PRESALE"
+        if re.search(r"\b(?:re[\s-]?sale|reventa|second[\s-]?hand|pre[\s-]?owned)\b", raw_type):
+            return "RESALE"
+        if raw_type in {"development", "new development", "new build", "new construction"}:
+            has_generic_development_type = True
 
-    # 2. SECONDARY: Explicit Tags
-    tags = payload.get('tags', [])
-    if isinstance(tags, list) and 'resale' in tags:
-        return "RESALE"
+    tags = payload.get("tags")
+    if isinstance(tags, list):
+        tag_text = " ".join(str(tag or "") for tag in tags).casefold()
+        if re.search(r"\b(?:pre[\s-]?sale|pre[\s-]?venta|preventa)\b", tag_text):
+            return "PRESALE"
+        if re.search(r"\b(?:re[\s-]?sale|reventa)\b", tag_text):
+            return "RESALE"
+    return "DEVELOPMENT" if has_generic_development_type else "UNKNOWN"
 
-    # 3. SAFETY NET: Default to DEVELOPMENT
-    return "DEVELOPMENT"
+def load_city_research(city: str, data_dir: Path | None = None) -> dict:
+    """Read existing city research with its date, source register and gaps."""
+    slug = re.sub(r"[^a-z0-9]+", "-", city.casefold()).strip("-")
+    root = data_dir or Path(__file__).resolve().parents[1] / "data"
+    path = root / f"{slug}_city_research.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if str(data.get("city_name", "")).casefold() != city.casefold():
+            return {}
+        keys = ("city_name", "generated_at", "market_state", "market_thesis",
+                "deep_market_context", "investment_position", "neighborhood_analysis",
+                "tailwinds", "headwinds", "gaps", "sources")
+        return {"local_research_file": str(path),
+                **{key: data[key] for key in keys if key in data}}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _sanitize_unbacked_returns(markup: str, metrics: list[dict]) -> str:
+    """Remove numeric return claims unsupported by quoted listing metrics."""
+    soup = BeautifulSoup(markup, "html.parser")
+    supported = " ".join(str(m.get("value", "")) for m in metrics
+                         if isinstance(m, dict) and m.get("source_quote"))
+    # The memo template nests a labelled panel inside an <li>:
+
+    #     <li><span>emoji</span><div><strong>Financial Logic</strong>…</div></li>
+
+    # Replacing the outer <li> would delete the label and make the required
+    # section disappear. Process only the deepest block so _set_rewritten_element
+    # can preserve its own <strong> label.
+    for element in soup.find_all(["p", "li", "div"]):
+        if element.name != "p" and element.find(["p", "li", "div"]):
+            continue
+        text = element.get_text(" ", strip=True)
+        if re.search(r"\b(yield|roi|return|appreciation|occupancy)\b", text, re.I):
+            percentages = re.findall(r"\d+(?:\.\d+)?\s*%", text)
+            if any(value not in supported for value in percentages):
+                _set_rewritten_element(soup, element,
+                    "Return underwriting requires verified rent, occupancy, and operating costs; no numeric return is established.")
+            elif (re.search(r"\bappreciation\b", text, re.I)
+                  and not re.search(r"\b(?:no|not|without|unverified|unproven)\b[^.!?]{0,50}\bappreciation\b", text, re.I)
+                  and not re.search(r"\bappreciation\b[^.!?]{0,50}\b(?:no|not|without|unverified|unproven)\b", text, re.I)):
+                cleaned = re.sub(
+                    r"[^.!?]*\bappreciation\b[^.!?]*[.!?]?",
+                    "Property-specific appreciation is unverified. ",
+                    text, flags=re.IGNORECASE,
+                )
+                _set_rewritten_element(
+                    soup, element, cleaned,
+                )
+    return str(soup)
+
+
+def _finalize_asset_language(markup: str, entry_basis: str) -> str:
+    """Render entry arithmetic and remove unverified inventory-superiority wording.
+
+    This writer has no matched inventory dataset. Preserve the asset argument
+    and its styling rather than replacing whole panels with disclaimers.
+    """
+    soup = BeautifulSoup(markup, "html.parser")
+    for item in soup.find_all("li"):
+        label = item.find("strong")
+        if label and label.get_text(" ", strip=True).casefold() == "entry basis:":
+            item.clear()
+            item.append(label)
+            item.append(" " + entry_basis)
+    for node in list(soup.find_all(string=True)):
+        if node.parent.name in {"style", "script"}:
+            continue
+        text = str(node)
+        # Without same-building/similar resale comparables, replace—not just
+        # qualify—any automatic fair/discounted/premium price verdict.
+        text = re.sub(
+            r"[^.!?]*\b(?:within a plausible range|fairly priced|fair value|"
+            r"below market|above market|underpriced|overpriced|discounted asking)\b"
+            r"[^.!?]*[.!?]?",
+            "\u00a0Matched resale comparables are needed to assess the asking price; no relative-value conclusion is made. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r",?\s*(?:potentially\s+)?justifying\s+(?:a\s+)?premium[^.!?]*",
+            "; their effect on achievable price is unverified without matched comparables",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b(?:could|may|might)\s+justify\s+(?:a\s+)?premium\b[^.!?]*[.!?]?",
+            "\u00a0Documented features may appeal to buyers, but any price premium is unverified without matched comparables. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bpotentially\s+supporting\s+a\s+premium\s+rental\s+rate\b",
+            "supporting rental positioning, though a rate premium is unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r",?\s*(?:(?:could|may|might)\s+)?(?:potentially\s+)?"
+            r"(?:justify|justifying)\s+(?:a\s+)?rental\s+premium[^.!?]*",
+            "; no rental-rate premium is established without matched rental comparables",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bbut they are not useful to this listing\b",
+            "; their effect on rent or resale pricing is unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bdriving future appreciation\b",
+            "but appreciation for this unit is unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"[^.!?]*(?:could|may|might|will|likely)\s+[^.!?]*\bappreciation\b[^.!?]*[.!?]?",
+            "\u00a0Citywide trends inform context but do not establish this unit's future price path. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"[^.!?]*\b(?:unit|property|apartment|condo)\b[^.!?]*\b(?:not|unconfirmed|unverified)\s+beachfront\b[^.!?]*[.!?]?",
+            "",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bbut\s+(?:(?:they|these amenities)\s+)?(?:are|is)\s+not useful in (?:the )?market\b",
+            "but their effect on rent or resale pricing is unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bbut these are standard features in the market and do not imply a premium without comparable evidence\b",
+            "but their relative effect requires comparison with similar listings",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bsupports strong buyer interest\b",
+            "may broaden potential buyer fit",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b(?:potentially\s+)?differentiating it from smaller units in the area\.\s*"
+            r"However, this is a buyer-fit mechanism, not a claim of differentiation or uniqueness\.?",
+            "may suit buyers seeking more space; relative advantage requires matched listings.",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r",?\s*though a rate premium is unverified if the market holds\b",
+            "; any rental-rate premium remains unverified without unit-level comparables",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bpresents a compelling resale opportunity\b",
+            "is a resale unit for further underwriting",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bmarket data point\b",
+            "asking-price basis",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bthe asset's potential is real\b",
+            "the case remains conditional",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bwith potential for stable occupancy if the condominium is well-managed\b",
+            "; occupancy and net returns require unit-level rental evidence and verified operating costs",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bThe softening market could impact exit liquidity, but the unit's location and features may mitigate this\b",
+            "The softening market could pressure exit liquidity; the effect of this unit's location and features is unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bmay appeal to buyer segment\b",
+            "may appeal to a defined buyer segment",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bThese features serve a specific buyer segment, not a broad market\b",
+            "These features may suit buyers seeking additional space; comparable listings are needed to assess relative advantage",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bThese features are practical but not useful;[^.!?]*[.!?]?",
+            "These features may suit buyers who prioritize space and convenience; "
+            "comparable listings are needed to assess relative appeal. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bare differentiators for (families|buyers|long-term renters|renters)\b",
+            r"may appeal to \1",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bsupports strong rental and resale demand\b",
+            "may appeal to buyers, but unit-level rental performance and resale comparables are unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bthese features\b[^.!?]*\bnot assumed to be "
+            r"(?:rare|scarce|unique)(?:\s+(?:or|and)\s+(?:rare|scarce|unique))*"
+            r"[^.!?]*[.!?]?",
+            "Documented features may broaden buyer fit; their relative value is "
+            "unverified without matched comparables. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bcould serve as a solid core holding\b",
+            "may warrant further consideration",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b(?:could|may|might)\s+attract\s+(?:a\s+)?premium(?:\s+from)?\b",
+            "may appeal to",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"[^.!?]*\b(?:strong|high|consistent|stable)\s+(?:tourist\s+and\s+)?"
+            r"(?:short[- ]term\s+)?rental\s+demand\b[^.!?]*[.!?]?",
+            "\u00a0Citywide tourism context supports rental positioning as a hypothesis; "
+            "unit-level occupancy and ADR remain unverified. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"[^.!?]*\bcould serve as a stable income-generating asset\b[^.!?]*[.!?]?",
+            "\u00a0Rental use remains a scenario to evaluate; no unit-level income evidence is available. ",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b(?:long-term\s+)?appreciation potential\b",
+            "long-term appreciation is unverified",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\bstable demand base\b", "potential demand positioning",
+            text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b(?:could|may|might)\s+generate\s+(?:strong|substantial|high)\s+"
+            r"(?:vacation\s+)?rental\s+income\b[^.!?]*",
+            "Rental income potential remains untested without unit-level operating data.",
+            text, flags=re.IGNORECASE,
+        )
+        # Inventory claims can appear without the word 'rare'. Remove only
+        # the unsupported supply clause, keeping the documented feature logic.
+        text = re.sub(r",?\s*a segment that may be underserved[^.!?]*", "", text, flags=re.I)
+        text = re.sub(r"[^.!?]*\blimited new supply\b[^.!?]*[.!?]?", "", text, flags=re.I)
+        text = re.sub(r"\s+in a market where[^.!?]*\b(?:rare|scarce|unique)\b[^.!?]*",
+                      "", text, flags=re.I)
+        text = re.sub(r"not assumed to be (?:rare|scarce|unique)",
+                      "assessed on buyer utility", text, flags=re.I)
+        text = re.sub(r"\b(?:rare|scarce|unique)\s+(?:opportunity|offering)\b",
+                      "offering", text, flags=re.I)
+        text = re.sub(r"\b(?:rare|scarce|unique)\b", "useful", text, flags=re.I)
+        text = re.sub(r"\b(?:rarity|scarcity)\b", "differentiation", text, flags=re.I)
+        if text != str(node):
+            node.replace_with(text)
+    return str(soup)
+
+
+def _missing_brief_sections(data: dict, listing_type: str) -> list[str]:
+    """Require the original memo's full Bull/Bear structure before publishing."""
+    analysis = BeautifulSoup(str(data.get("analysis_html") or ""), "html.parser")
+    summary = BeautifulSoup(str(data.get("executive_summary_html") or ""), "html.parser")
+    analysis_text = analysis.get_text(" ", strip=True).casefold()
+    summary_text = summary.get_text(" ", strip=True).casefold()
+    required_analysis = [
+        "analyst verdict", "bull case:", "bear case:", "valuation & yield logic",
+        "entry basis:", "rental demand:", "asset differentiation:",
+        "location maturity", "status:",
+    ]
+    risk_heading = (
+        "asset condition & legal" if listing_type == "RESALE"
+        else "developer profile & status" if listing_type in {"PRESALE", "DEVELOPMENT"}
+        else "asset type & status"
+    )
+    required_analysis.append(risk_heading)
+    required_summary = ["asset profile", "financial logic", "location alpha", "risk assessment"]
+    missing = [f"analysis: {section}" for section in required_analysis
+               if section not in analysis_text]
+    missing.extend(f"summary: {section}" for section in required_summary
+                   if section not in summary_text)
+    return missing
+
 
 def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     # 0. Detect Listing Type (Now strict on listing_type field)
     listing_type = detect_listing_type(development_payload)
     is_resale = (listing_type == "RESALE")
+    is_presale = (listing_type == "PRESALE")
+    is_development = (listing_type == "DEVELOPMENT")
 
     # 1. Prepare Data & Handle Developer Extraction
     dev_name = development_payload.get("development_name", "Property")
     city = development_payload.get("city", "Tulum")
+    city_research = load_city_research(city)
     source_description = str(
         development_payload.get("project_description")
         or development_payload.get("description")
@@ -1066,32 +1560,44 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     if is_resale:
         status_instruction = (
             "✅ RESALE / SECONDARY MARKET ASSET detected.\n"
-            "INSTRUCTION: This is a single existing property. Construction Risk is ZERO.\n"
+            "INSTRUCTION: This is a single existing property; do not assume zero risk.\n"
             "IGNORE 'Sales Velocity' or 'Sold Percentage' (it is a single unit, so 0% sold is normal).\n"
             "SCORING: Focus on Location, Price/m2 vs Market, and Turnkey Value/Condition.\n"
-            "REQUIRED OUTPUT: Set 'delivery_date_display' to 'Immediate'."
+            "REQUIRED OUTPUT: Use documented availability only; resale does not establish title readiness."
         )
         is_immediate = True 
-    elif is_immediate:
+    elif is_presale:
+        status_instruction = (
+            "LISTING TYPE IS PRESALE. Assess contract, payment, construction, and delivery evidence. "
+            + (f"Use the supplied delivery date '{q_delivery_date}' as the source baseline."
+               if q_delivery_date else
+               "No source delivery date is established; leave it unknown unless official Search evidence verifies it.")
+        )
+    elif is_development and is_immediate:
         status_instruction = (
             "✅ INTERNAL DATA CONFIRMS: Project is 'Immediate Delivery' (Fully Built).\n"
             "INSTRUCTION: The building exists. Execution/Construction Risk is ZERO.\n"
             "SCORING OVERRIDE: Score Execution Risk 18-20/20.\n"
             "REQUIRED OUTPUT: Set 'delivery_date_display' to 'Immediate'."
         )
-    elif is_future_presale:
+    elif is_development and is_future_presale:
         status_instruction = (
             f"ℹ️ INTERNAL DATA INDICATES PRE-SALE: Status '{q_delivery_text}' / Date '{q_delivery_date}'.\n"
             "INSTRUCTION: Assess 'Execution Risk' normally.\n"
             f"REQUIRED OUTPUT: Use this internal date '{q_delivery_date}' as the baseline for 'delivery_date_display' unless Search proves a delay."
         )
-    else:
+    elif is_development:
         status_instruction = (
             "❓ INTERNAL DATA MISSING/VAGUE: Status is 'Unknown' or 'Upon Request'.\n"
             "INSTRUCTION: Use only the supplied SEARCH EVIDENCE to assess the 'Delivery Date'.\n"
             "   - IF SEARCH EVIDENCE SHOWS COMPLETED: Set 'delivery_date_display' to 'Immediate'.\n"
             "   - IF SEARCH EVIDENCE SHOWS A FUTURE DATE: Set 'delivery_date_display' to 'MM/YYYY'.\n"
             "   - OTHERWISE: keep the date unknown and say that official evidence was unavailable."
+        )
+    else:
+        status_instruction = (
+            "LISTING TYPE IS UNKNOWN. Do not assume resale, presale, completed inventory, or a delivery stage. "
+            "Use only source facts and verified Search evidence; otherwise state that status is unavailable."
         )
 
     # --- DEVELOPER IDENTIFICATION ---
@@ -1111,7 +1617,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
             if supplied_experience is not None
             else source_facts.get("developer_experience_years") or 0
         ),
-        "completed_projects": (
+        "completed_projects": _project_names(
             supplied_projects or source_facts.get("completed_projects") or []
         ),
     }
@@ -1143,7 +1649,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
             profile_projects = pdf_data.get("completed_projects")
             if isinstance(profile_projects, list):
                 for project in profile_projects:
-                    project = str(project or "").strip()
+                    project = _project_name(project)
                     if (project and project not in developer_profile_struct["completed_projects"]):
                         developer_profile_struct["completed_projects"].append(project)
             raw_pdf_years = pdf_data.get("years_of_experience")
@@ -1185,12 +1691,16 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     pps_min_val = val_metrics.get("pps_m2_min", 0)
 
     price_display = format_price(development_payload)
-    sold_raw = development_payload.get('sold_percentage', 0)
+    sold_raw = development_payload.get('sold_percentage')
     
     if is_resale:
         sold_display = "Single Unit Listing" 
+    elif is_presale:
+        sold_display = "Presale / development listing"
+    elif is_development:
+        sold_display = f"{sold_raw}% Sold" if sold_raw is not None else "Sales status unavailable"
     else:
-        sold_display = f"{sold_raw}% Sold" if sold_raw else "Pre-Sale Launch"
+        sold_display = "Sales status unavailable"
     
     inventory_payload = dict(development_payload)
     inventory_payload["total_units"] = source_total_units
@@ -1198,6 +1708,16 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     inventory_context = parse_inventory_data(inventory_payload)
     location_features = development_payload.get('location_features',[])
     location_str = ", ".join(location_features)
+    # Broad asking-price aggregates and other neighborhoods are not unit
+    # comparables. Feed the writer the relevant qualitative city context.
+    writer_city_context = {key: city_research[key] for key in (
+        "city_name", "generated_at", "local_research_file", "market_state",
+        "investment_position", "headwinds", "tailwinds", "gaps", "sources",
+    ) if key in city_research}
+    writer_city_context["neighborhood_analysis"] = {
+        name: text for name, text in city_research.get("neighborhood_analysis", {}).items()
+        if name.casefold() in location_str.casefold()
+    }
 
     # One bounded Gemini call supplies only search evidence. The final brief is
     # written by the configured MCP text model below.
@@ -1208,6 +1728,15 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     search_data = search_result["data"]
     research_sources = search_result["sources"]
     official_search_sources = search_result["official_sources"]
+    if not research_sources and not city_research:
+        # Without grounded retrieval, the writer would be operating from
+        # generic priors rather than research. Leave the listing unchanged so
+        # callers can retain a separate source-facts-only summary.
+        logger.warning(
+            "Skipping investment rating for %s: no grounded Search sources were returned.",
+            dev_name,
+        )
+        return None
 
     if official_search_sources:
         search_name = str(search_data.get("developer_name") or "").strip()
@@ -1220,8 +1749,8 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         search_years = search_data.get("years_of_experience")
         if isinstance(search_years, (int, float)) and search_years > developer_profile_struct["years_of_experience"]:
             developer_profile_struct["years_of_experience"] = int(search_years)
-        search_projects = search_data.get("completed_projects")
-        if isinstance(search_projects, list) and search_projects:
+        search_projects = _project_names(search_data.get("completed_projects"))
+        if search_projects:
             developer_profile_struct["completed_projects"] = search_projects[:8]
 
     if not (is_resale and "Unknown" in developer_profile_struct["name"]):
@@ -1234,7 +1763,10 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         )
 
     visual_data = development_payload.get('visual_intelligence_summary', {})
-    visual_context = f"Style: {', '.join(visual_data.get('identified_styles', []))}. Features: {', '.join(visual_data.get('identified_features',[]))}."
+    visual_context = (
+        f"Style: {', '.join(str(item) for item in (visual_data.get('identified_styles') or []))}. "
+        f"Features: {', '.join(str(item) for item in (visual_data.get('identified_features') or []))}."
+    )
 
     now = datetime.now()
 
@@ -1242,21 +1774,30 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         "developer_name": search_data.get("developer_name") if official_search_sources else "Unknown",
         "developer_summary": search_data.get("developer_summary") if official_search_sources else "No official source verified.",
         "years_of_experience": search_data.get("years_of_experience") if official_search_sources else 0,
-        "completed_projects": search_data.get("completed_projects") if official_search_sources else [],
+        "completed_projects": _project_names(search_data.get("completed_projects")) if official_search_sources else [],
         "market_context": search_data.get("market_context") or "unavailable",
         "rental_context": search_data.get("rental_context") or "unavailable",
         "sources": research_sources,
     }, ensure_ascii=False)
     
     # --- TEMPLATES ---
+    entry_basis_text = f"{pps_m2}. Relative value requires matched comparable evidence."
     if is_resale:
         risk_block_title = "🛡️ Asset Condition & Legal"
-        risk_block_instruction = "[Resale Asset. Focus on building age, condition, and title readiness. Risk is maintenance, not delivery.]"
-        footer_delivery_text = "Ready for Title Transfer"
-    else:
+        risk_block_instruction = (
+            "For this existing unit, reconcile the condominium fee schedule, reserve budget "
+            "and recent assessment minutes with the buyer's holding-cost model; inspect "
+            "physical condition and review title documents before setting an offer."
+        )
+        footer_delivery_text = q_delivery_text or "Availability to verify"
+    elif is_presale or is_development:
         risk_block_title = "🏗️ Developer Profile & Status"
         risk_block_instruction = "[Summary of Developer Reputation. State explicitly if 'Immediate Delivery' or 'Pre-Sale'.]"
         footer_delivery_text = "Check Contract"
+    else:
+        risk_block_title = "📋 Asset Type & Status"
+        risk_block_instruction = "[Listing type is unverified. State the missing evidence; do not assume construction or resale risk.]"
+        footer_delivery_text = "Verify Listing Type"
 
     html_template_strict = f"""
 <div class="report-container">
@@ -1273,17 +1814,17 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
             [GENERATE 2 DISTINCT PARAGRAPHS (<p> tags) analyzing the investment logic. Be sophisticated and data-driven.]
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 13px;">
-             <div style="background: #f0fdf4; padding: 10px; border-radius: 4px; color: #166534;"><strong>Strength:</strong> [Key Asset Strength]</div>
-             <div style="background: #fef2f2; padding: 10px; border-radius: 4px; color: #991b1b;"><strong>Risk:</strong> [Key Risk Factor]</div>
+              <div style="background: #f0fdf4; padding: 10px; border-radius: 4px; color: #166534;"><strong>Bull Case:</strong> [Asset-specific upside mechanism and the conditions needed for it to work]</div>
+              <div style="background: #fef2f2; padding: 10px; border-radius: 4px; color: #991b1b;"><strong>Bear Case:</strong> [Evidence-based counter-thesis and what would invalidate the investment; unknowns are checks, not alleged defects]</div>
         </div>
     </div>
     <div style="margin-bottom: 30px;">
         <h3 style="font-size: 14px; color: #334155; margin-bottom: 15px; font-weight: 700; text-transform: uppercase;">💰 Valuation & Yield Logic</h3>
         <div style="background: #eff6ff; padding: 20px; border-radius: 8px; border: 1px solid #dbeafe;">
             <ul style="padding-left: 20px; margin: 0; color: #1e40af; font-size: 13px; line-height: 1.7;">
-                <li><strong>Entry Basis:</strong>[INSERT PRICE PER M2 (Use "{pps_m2}" or calculate from Price/Size)] - Analyzed as <strong>[Value / Fair / Premium]</strong> for this zone.</li>
+                <li><strong>Entry Basis:</strong> {entry_basis_text}</li>
                 <li><strong>Rental Demand:</strong>[Insert findings on Rental Demand/ADR].</li>
-                <li><strong>Scarcity Factor:</strong>[Mention Inventory Mix or Density].</li>
+                <li><strong>Asset Differentiation:</strong>[Explain how documented layout, parking, storage or amenities serve a buyer segment. Do not infer rarity or supply constraints.]</li>
             </ul>
         </div>
     </div>
@@ -1316,7 +1857,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     <li style="margin-bottom: 14px; font-size: 15px; color: #475569; display: flex; align-items: flex-start;">
         <span style="margin-right: 10px; font-size: 18px;">💎</span>
         <div>
-            <strong style="color: #0f172a; font-weight: 700; display: block; margin-bottom: 2px;">Asset Profile</strong>[Specific Classification, e.g., "Luxury Turnkey - 2 Bed Lock-off".]
+            <strong style="color: #0f172a; font-weight: 700; display: block; margin-bottom: 2px;">Asset Profile</strong>[Documented listing type and configuration only.]
         </div>
     </li>
     <li style="margin-bottom: 14px; font-size: 15px; color: #475569; display: flex; align-items: flex-start;">
@@ -1353,13 +1894,51 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     - **Inventory Mix:** {inventory_context}
     - **Visuals:** {visual_context}
     - **Developer/Origin Intel:** {developer_context_string}
+    - **Documented Asset Facts:** {json.dumps(development_payload.get('asset_facts', {}), ensure_ascii=False)}
+    - **Source-Reported Investment Metrics:** {json.dumps(development_payload.get('investment_metrics', []), ensure_ascii=False)}
+    - **Documented Operating Costs:** {json.dumps(development_payload.get('operating_costs', []), ensure_ascii=False)}
+
+    **EXISTING CITY RESEARCH (dated background, not unit-level evidence):**
+    {json.dumps(writer_city_context, ensure_ascii=False)}
+    Use this actual city and neighborhood research to reason about buyer fit,
+    rental positioning, competing supply and exit liquidity. Attribute dated
+    findings and preserve its gaps. City-wide asking-price snapshots are NOT
+    matched resale comparables, closed-sale evidence or appreciation forecasts.
+    Write a substantive conditional thesis, Bull Case and Bear Case, including
+    what would change the verdict. Do not replace analysis with a checklist.
+    No numeric rent, yield, occupancy, ROI or appreciation forecast unless a
+    quoted listing metric explicitly establishes it; attribute it as source-reported.
+    No automatic premium/value verdict without matched comparable evidence.
+    Retain the supplied Entry Basis text verbatim. Discuss documented features
+    through utility and buyer fit, never through unverified rarity, uniqueness,
+    scarcity or an assumed rental-rate premium. In the Bear Case, explain how
+    competing offerings or actual ownership costs could undermine the thesis;
+    do not allege above-market pricing without comparables.
+    A convertible third bedroom is not a lock-off or separate rental unit.
+    Do not infer independent entrances or subdivision potential.
+    Never convert city MXN benchmarks using an assumed exchange rate. Do not
+    compare city-wide medians to this unit. Do not transfer zoning permissions,
+    infrastructure projects or demand findings from another neighborhood to
+    the subject neighborhood or property. Near the beach at neighborhood
+    level does not establish that this unit is beachfront or directly adjacent.
+    It also does not establish that the unit is NOT beachfront: omit either claim
+    unless the supplied unit evidence states it. Keep prose focused on the asset,
+    not explanations of writing rules or generic investment disclaimers.
+    Rental demand is a positioning hypothesis, never ensured income. Missing
+    records are underwriting gaps, not proof of elevated asset risk. For resale,
+    delivery_date_display must remain unknown unless supplied availability verifies it.
 
     **⚠️ SCORING RULES (ADAPTIVE):**
     
     **IF LISTING TYPE IS 'RESALE':**
-    1. **Zero Execution Risk:** The building is built. Do NOT penalize for "Unknown Developer" if the building is >3 years old or fully established.
-    2. **Ignore Sales Velocity:** The fact that the unit is available (0% sold) is normal for a resale. Do NOT count this as "Market Rejection".
-    3. **High Score Criteria:** Prime location, Turnkey/Furnished included, Price/m2 below market avg, Immediate rental income potential.
+    1. Treat this as an individual unit offering, not development-wide sales inventory. Do not invent sold percentage or sales-velocity conclusions.
+    2. Do not assume zero risk, building age, condition, title readiness, rental readiness, or furnished status from the Resale label alone.
+    3. Discuss condition, title, condominium records, and operating costs only as due-diligence checks unless the supplied evidence verifies a specific fact.
+    4. Compare price/m² with the market only when grounded, comparable evidence is supplied; otherwise state that no comparison was verified.
+
+     **IF LISTING TYPE IS 'PRESALE':**
+     1. Assess contract, payment schedule, construction, developer, and delivery evidence.
+     2. Do not treat a presale as completed or as a resale; apply the source-backed delivery status: {status_instruction}
     
      **IF LISTING TYPE IS 'DEVELOPMENT':**
      1. **Execution Risk is Key:** Vet the developer heavily.
@@ -1367,8 +1946,11 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
      3. **Delivery Date:** {status_instruction}
      4. **Developer Capability:**
         - If completed projects are listed as source-reported, describe them as reported unless the supplied official search evidence verifies them.
-       - A missing official verification is a verification gap, not evidence that the developer has no completed projects. Never write that a named developer is unknown or has no track record when the Asset Data names the developer or reports prior projects.
-        - IF the developer has a proven track record but the specific project date is unknown, classify as "Timing Risk" (Medium), NOT "Scam Risk" (High).
+         - A missing official verification is a verification gap, not evidence that the developer has no completed projects. Never write that a named developer is unknown or has no track record when the Asset Data names the developer or reports prior projects.
+         - IF the developer has a proven track record but the specific project date is unknown, classify as "Timing Risk" (Medium), NOT "Scam Risk" (High).
+
+     **IF LISTING TYPE IS 'UNKNOWN':**
+     Do not infer that the offering is a resale or development/presale. Do not assign delivery-stage or sales-velocity risk based on missing type data; state the evidence gap.
 
      **INVENTORY DATA LIMITATION:**
      Current MCP inventory data contains the development-wide total units and
@@ -1421,8 +2003,8 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         "analysis_html": "STRING (The Investment Thesis HTML)",
         "executive_summary_html": "STRING (The Executive Summary HTML)",
          "metadata": {{
-             "rating_tier": "Blue Chip Asset | High-Yield Opportunity | Speculative Growth | Watchlist / High Risk",
-             "alpha_score": Integer (0-100),
+              "rating_tier": "Qualitative analyst stance; use Conditional / Further Underwriting when evidence is incomplete, rather than equating gaps with High Risk",
+              "alpha_score": "Integer (0-100) only when sufficient comparable and operating evidence exists; otherwise null",
              "delivery_date_display": "String (e.g., 'Immediate' or 'August 2027')",
              "developer_name_final": "String (The verified developer name or 'N/A' for Resale)"
          }},
@@ -1452,7 +2034,9 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     **SCORING LOGIC:**
     - **90-100:** Built, Top Location, Top Developer (or Prime Resale).
     - **80-89:** Strong Pre-sale, Known Developer (or Good Resale Value).
-    - **<70:** High Risk / Unknowns / Overpriced.
+    - Unknowns alone do not establish high risk or overpricing. Use a conditional stance and null score when evidence is insufficient.
+    - Never describe the asking price as premium, discounted, above market or fair without matched comparables. Never claim scarcity, unique features, beachfront or not beachfront without unit-level evidence. Describe location and layout as potential buyer-fit mechanisms.
+    - Replace every template instruction with prose; never echo instructions such as 'do not assign'.
     
     Output ONLY valid JSON. Escape any quotes inside the HTML strings properly.
     """
@@ -1462,7 +2046,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     # Gemini has already supplied the compact Search evidence above. Keep the
     # long HTML/JSON generation on the configured MCP text model instead.
     raw_text = call_deepseek_text(
-        master_prompt, max_tokens=DEEPSEEK_BRIEF_MAX_TOKENS, json_mode=True,
+        master_prompt, max_tokens=max(DEEPSEEK_BRIEF_MAX_TOKENS, 8000), json_mode=True,
     )
 
     try:
@@ -1478,8 +2062,85 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         if match:
             clean_json = match.group(0)
             
-        data = json.loads(clean_json) 
-        
+        try:
+            data = json.loads(clean_json)
+        except json.JSONDecodeError as first_error:
+            # Streaming responses occasionally contain the complete analysis
+            # but malformed JSON escaping around long HTML attributes. Ask the
+            # same writer for a format-only repair rather than falling back to
+            # the brochure summary; preserve the existing prose verbatim.
+            repair_prompt = f"""Re-encode the following investment-brief response as one valid JSON object. Preserve the existing wording and HTML; do not add, remove, summarize, or change any substantive claim. Escape quotes and newlines correctly. Return only JSON with the same keys.
+
+INVALID RESPONSE:
+{raw_text}
+"""
+            repaired = call_deepseek_text(
+                repair_prompt, max_tokens=DEEPSEEK_BRIEF_MAX_TOKENS,
+                json_mode=True,
+            )
+            repaired = (repaired or "").replace("```json", "").replace("```", "").strip()
+            repaired_match = re.search(r"\{[\s\S]*\}", repaired)
+            if repaired_match:
+                repaired = repaired_match.group(0)
+            try:
+                data = json.loads(repaired)
+            except json.JSONDecodeError:
+                logger.error(
+                    "Brief JSON repair failed after %s: %s",
+                    first_error, repaired[:200],
+                )
+                return None
+
+        missing_sections = _missing_brief_sections(data, listing_type)
+        if missing_sections:
+            logger.warning(
+                "Investment writer omitted required memo sections for %s: %s; requesting one completion pass.",
+                dev_name, missing_sections,
+            )
+            completion_prompt = f"""The previous valid JSON draft omitted required sections: {", ".join(missing_sections)}.
+
+Rewrite the memo as a complete output, preserving useful prior analysis and completing every missing section. Do not return a source-only summary.
+
+REQUIRED ANALYSIS SECTIONS: Analyst Verdict with two paragraphs; Bull Case; Bear Case; Valuation & Yield Logic with Entry Basis, Rental Demand and Asset Differentiation; Location Maturity; {risk_block_title}; Status.
+REQUIRED SUMMARY SECTIONS: Asset Profile, Financial Logic, Location Alpha, Risk Assessment.
+
+ASSET DATA:
+{json.dumps(development_payload, ensure_ascii=False)}
+
+DATED CITY RESEARCH:
+{json.dumps(writer_city_context, ensure_ascii=False)}
+
+GROUNDED SEARCH EVIDENCE:
+{search_context}
+
+Keep the original visual structure and concise writing. No unsupported price-premium, rarity, guaranteed demand, or numeric-return claims. Do not replace analysis with disclaimers. Return ONLY a valid JSON object with the original schema: analysis_html, executive_summary_html, metadata, research_sources.
+
+PREVIOUS DRAFT:
+{json.dumps(data, ensure_ascii=False)}
+"""
+            repaired_text = call_deepseek_text(
+                completion_prompt,
+                max_tokens=max(DEEPSEEK_BRIEF_MAX_TOKENS, 8000),
+                json_mode=True,
+            )
+            repaired_text = (repaired_text or "").replace("```json", "").replace("```", "").strip()
+            repaired_match = re.search(r"\{[\s\S]*\}", repaired_text)
+            if repaired_match:
+                repaired_text = repaired_match.group(0)
+            try:
+                repaired_data = json.loads(repaired_text)
+            except (TypeError, ValueError) as exc:
+                logger.error("Investment memo completion JSON invalid: %s", exc)
+                return None
+            still_missing = _missing_brief_sections(repaired_data, listing_type)
+            if still_missing:
+                logger.error(
+                    "Investment memo completion remains incomplete for %s: %s",
+                    dev_name, still_missing,
+                )
+                return None
+            data = repaired_data
+
         final_html = data.get("analysis_html", "")
         summary_html = data.get("executive_summary_html", "")
         metadata = data.get("metadata", {})
@@ -1496,6 +2157,10 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
 
         final_html = _clean_and_validate_html(final_html, "Investment Thesis", apply_wrapper=True)
         summary_html = _clean_and_validate_html(summary_html, "Executive Summary", apply_wrapper=True)
+        final_html = _sanitize_unbacked_returns(final_html, development_payload.get("investment_metrics") or [])
+        summary_html = _sanitize_unbacked_returns(summary_html, development_payload.get("investment_metrics") or [])
+        final_html = _finalize_asset_language(final_html, entry_basis_text)
+        summary_html = _finalize_asset_language(summary_html, entry_basis_text)
         official_adverse_sources = _official_sources(
             research_sources, search_result["grounding_urls"], adverse=True,
         )
@@ -1505,6 +2170,16 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         summary_html, summary_sanitized = _sanitize_unverified_adverse_claims(
             summary_html, official_adverse_sources,
         )
+        if is_resale:
+            # The condition panel is a concrete underwriting task, not an
+            # invitation for allegations or repeated source-policy boilerplate.
+            soup = BeautifulSoup(final_html, "html.parser")
+            for heading in soup.find_all("h4"):
+                if "Asset Condition & Legal" in heading.get_text():
+                    paragraph = heading.find_next_sibling("p")
+                    if paragraph is not None:
+                        _set_rewritten_element(soup, paragraph, risk_block_instruction)
+            final_html = str(soup)
         unit_prices = development_payload.get("unit_prices") or []
         representative_typologies = isinstance(unit_prices, list) and any(
             isinstance(unit, dict) and unit.get("_representative_typology")
@@ -1539,6 +2214,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
             "total_units": source_total_units,
             "total_units_source": source_total_units_source,
             "research_sources": research_sources,
+            "city_research": city_research,
             "unverified_adverse_claims_removed": (
                 thesis_sanitized or summary_sanitized
             ),

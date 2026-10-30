@@ -22,7 +22,7 @@ WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY")
 WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID")
 WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash")
+LLM_TEXT_MODEL = os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 
 WEBFLOW_API_BASE_URL = "https://api.webflow.com/v2"
 SEO_OPTIMIZED_LISTINGS_COLLECTION = "seo_optimized_listings"

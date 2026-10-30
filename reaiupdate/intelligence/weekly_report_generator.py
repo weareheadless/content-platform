@@ -237,7 +237,7 @@ def call_llm_with_retry(prompt: str, temperature: float = 0.3, max_tokens: int =
     text = _llm_call(
         prompt=prompt,
         max_tokens=max_tokens,
-        model=model_name or os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4-flash"),
+        model=model_name or os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
         json_mode=False,
     )
     class DummyResponse:
