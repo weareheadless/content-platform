@@ -8,12 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from REAIupdate.scripts import monitor_city_brochures_weekly as monitor
+from reaiupdate.scripts import monitor_city_brochures_weekly as monitor
 
 
 class CityBrochureMonitorTest(unittest.TestCase):
     def test_independent_regional_failure_or_missing_city_is_not_hidden_by_brief_success(self):
-        from REAIupdate.webflow.wix_city_guides import REQUIRED_CITIES
+        from reaiupdate.webflow.wix_city_guides import REQUIRED_CITIES
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             summary_path = self._summary(root)
@@ -36,7 +36,7 @@ class CityBrochureMonitorTest(unittest.TestCase):
     def _summary(self, root: Path, *, completed_at="2026-10-12T08:00:00Z",
                  completion_status="success", completed=True, package_age_seconds=0):
         import os
-        from REAIupdate.webflow.home_market_desk import HOME_CITIES
+        from reaiupdate.webflow.home_market_desk import HOME_CITIES
 
         # The monitor checks the homepage contract too: every featured city must
         # be in the weekly selection and must have a package inside the desk's

@@ -23,7 +23,7 @@ MCP_ROOT = Path("/MCP")
 if MCP_ROOT.exists() and str(MCP_ROOT) not in sys.path:
     sys.path.insert(0, str(MCP_ROOT))
 
-from REAIupdate.webflow.wix_city_guides import (  # noqa: E402
+from reaiupdate.webflow.wix_city_guides import (  # noqa: E402
     DEFAULT_CITY_GUIDES_COLLECTION_ID,
     REQUIRED_CITIES,
     _city_key,
@@ -31,7 +31,7 @@ from REAIupdate.webflow.wix_city_guides import (  # noqa: E402
     publish_site,
     sync_existing_city_guide,
 )
-from REAIupdate.scripts.monitor_city_brochures_weekly import (  # noqa: E402
+from reaiupdate.scripts.monitor_city_brochures_weekly import (  # noqa: E402
     _merge_completed_recoveries,
     _read_json,
 )

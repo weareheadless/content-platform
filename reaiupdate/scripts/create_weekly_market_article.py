@@ -15,7 +15,7 @@ MCP_ROOT = Path("/MCP")
 if MCP_ROOT.exists() and str(MCP_ROOT) not in sys.path:
     sys.path.insert(0, str(MCP_ROOT))
 
-from REAIupdate.wix_blog.editorial import (  # noqa: E402
+from reaiupdate.wix_blog.editorial import (  # noqa: E402
     DEFAULT_REPORT_PATH,
     WeeklyArticleError,
     run_weekly_article,

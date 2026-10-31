@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from REAIupdate.wix_blog import editorial as article
-from REAIupdate.wix_blog import mcp_sources as article_mcp_sources
+from reaiupdate.wix_blog import editorial as article
+from reaiupdate.wix_blog import mcp_sources as article_mcp_sources
 
 
 def city_research(city: str, now: datetime) -> dict:
