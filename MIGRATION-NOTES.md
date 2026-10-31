@@ -35,12 +35,18 @@ sanitized and their credentials rotated before they can be committed:
 - `reaiupdate/bin/launch_devprocessor.sh`
 - `reaiupdate/bin/launch_webflowsync.sh`
 - `reaiupdate/bin/launch_priceupdater.py`
-- `reaiupdate/scripts/migrate.py`
-- `reaiupdate/scripts/dbfix.py`
+
+`reaiupdate/scripts/migrate.py` and `reaiupdate/scripts/dbfix.py` were on this
+list; both now read their Qdrant and Together credentials from `.env` and are
+tracked. **The credentials they used to embed are still live and still need
+rotating** — sanitising the files does not un-leak them.
 
 ## Rotation checklist (do on the host, not in this repo)
 
 - [ ] Every credential embedded in the files above (Qdrant, Together, etc.).
+- [ ] The Qdrant and Together keys previously hardcoded in
+      `reaiupdate/scripts/{migrate,dbfix}.py` (they were in git history on the
+      old host repositories and in plain text on disk).
 - [ ] Every credential that was printed during the October 2026 investigation
       (PM2 env dumps exposed values for several services).
 - [ ] After rotation, replace embedded secrets with env lookups in the host
