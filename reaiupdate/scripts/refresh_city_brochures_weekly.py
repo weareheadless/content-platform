@@ -40,26 +40,26 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT.parent))
 
-from REAIupdate.scripts.refresh_city_brochure import main as refresh_city_main  # noqa: E402
-from REAIupdate.webflow.city_intelligence_mcp import (  # noqa: E402
+from reaiupdate.scripts.refresh_city_brochure import main as refresh_city_main  # noqa: E402
+from reaiupdate.webflow.city_intelligence_mcp import (  # noqa: E402
     DEFAULT_MCP_DB,
     DEFAULT_NEWS_LOG,
     build_mcp_city_payload,
 )
-from REAIupdate.webflow.city_brochure_localization import translate_html_fields  # noqa: E402
-from REAIupdate.webflow.city_brochure_webflow import (  # noqa: E402
+from reaiupdate.webflow.city_brochure_localization import translate_html_fields  # noqa: E402
+from reaiupdate.webflow.city_brochure_webflow import (  # noqa: E402
     SITE_ID,
 )
-from REAIupdate.scripts.push_city_brochure_html import (  # noqa: E402
+from reaiupdate.scripts.push_city_brochure_html import (  # noqa: E402
     DEFAULT_BACKUP_ROOT,
     stage_city_html_locales,
 )
-from REAIupdate.webflow.city_research_gemini import (  # noqa: E402
+from reaiupdate.webflow.city_research_gemini import (  # noqa: E402
     DEFAULT_MODEL,
     research_city_market,
     translate_text_batch_to_spanish,
 )
-from REAIupdate.webflow.wix_city_guides import (  # noqa: E402
+from reaiupdate.webflow.wix_city_guides import (  # noqa: E402
     REQUIRED_CITIES,
     sync_existing_city_guide,
 )

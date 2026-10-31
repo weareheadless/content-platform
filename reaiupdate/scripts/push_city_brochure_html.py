@@ -30,8 +30,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT.parent))
 
-from REAIupdate.webflow.city_brochure_localization import translate_html_fields  # noqa: E402
-from REAIupdate.webflow.city_research_gemini import translate_text_batch_to_spanish  # noqa: E402
+from reaiupdate.webflow.city_brochure_localization import translate_html_fields  # noqa: E402
+from reaiupdate.webflow.city_research_gemini import translate_text_batch_to_spanish  # noqa: E402
 
 try:
     from dotenv import load_dotenv

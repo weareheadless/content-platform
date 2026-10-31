@@ -481,7 +481,7 @@ class CityIntelligencePackageTest(unittest.TestCase):
 
         models = FlakyModels(2)
         fake_client = type("Client", (), {"models": models})()
-        with patch("REAIupdate.webflow.city_research_gemini.time.sleep") as sleep:
+        with patch("reaiupdate.webflow.city_research_gemini.time.sleep") as sleep:
             translated = translate_text_batch_to_spanish(
                 ["Recent city news"],
                 client=fake_client,
@@ -502,7 +502,7 @@ class CityIntelligencePackageTest(unittest.TestCase):
 
         models = FailingModels()
         fake_client = type("Client", (), {"models": models})()
-        with patch("REAIupdate.webflow.city_research_gemini.time.sleep") as sleep:
+        with patch("reaiupdate.webflow.city_research_gemini.time.sleep") as sleep:
             with self.assertRaises(GeminiResearchError):
                 translate_text_batch_to_spanish(
                     ["Recent city news"],
@@ -531,7 +531,7 @@ class CityIntelligencePackageTest(unittest.TestCase):
             }
         }
         with patch(
-            "REAIupdate.webflow.city_research_gemini._resolve_grounding_url",
+            "reaiupdate.webflow.city_research_gemini._resolve_grounding_url",
             return_value=direct,
         ):
             promoted = _promote_grounded_recent_news(

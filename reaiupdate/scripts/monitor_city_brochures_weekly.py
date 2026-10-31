@@ -15,9 +15,10 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# The scheduled wrapper sets PYTHONPATH=/REAIupdate, but this script also imports
-# the `REAIupdate.*` packages (Wix city guides), which resolve only when the
-# repository's parent directory is importable.
+# The repository root (the parent of this package) must be importable for the
+# `reaiupdate.*` imports below. The scheduled wrapper sets PYTHONPATH to the
+# checkout directory, which already satisfies this; this keeps direct runs and
+# tests working from any cwd.
 if str(REPO_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT.parent))
 DEFAULT_SUMMARY = REPO_ROOT / "data" / "city_brochure_weekly_run.json"
@@ -257,7 +258,7 @@ def inspect_health(
     guide_path = summary_path.parent / "wix_city_guides_weekly_run.json"
     guide_report = _read_json(guide_path)
     if guide_report is not None:
-        from REAIupdate.webflow.wix_city_guides import REQUIRED_CITIES
+        from reaiupdate.webflow.wix_city_guides import REQUIRED_CITIES
         rows = guide_report.get("results") or []
         if [row.get("city") for row in rows if isinstance(row, dict)] != list(REQUIRED_CITIES):
             issues.append("Wix City Guides: weekly report does not cover the exact required eight cities")
@@ -275,7 +276,7 @@ def inspect_health(
     # and hides a city's shortlist once its package passes the desk's freshness
     # window. A city that is absent from the weekly selection, or whose run
     # failed, therefore goes silently blank on the homepage.
-    from REAIupdate.webflow.home_market_desk import HOME_CITIES, MAX_BRIEF_AGE_DAYS
+    from reaiupdate.webflow.home_market_desk import HOME_CITIES, MAX_BRIEF_AGE_DAYS
     selected_slugs = {
         str(row.get("slug") or "")
         for row in summary.get("results") or []

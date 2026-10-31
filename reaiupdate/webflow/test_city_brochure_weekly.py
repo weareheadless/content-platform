@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from REAIupdate.scripts import refresh_city_brochures_weekly as weekly
+from reaiupdate.scripts import refresh_city_brochures_weekly as weekly
 
 
 RUN_NOW = "2026-09-08T00:00:00Z"

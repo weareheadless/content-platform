@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from bs4 import BeautifulSoup
 from . import wix_city_guides as guides
-from REAIupdate.scripts import sync_wix_city_guide as cli
+from reaiupdate.scripts import sync_wix_city_guide as cli
 
 
 def research(city="Tulum"):
