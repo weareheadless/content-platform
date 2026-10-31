@@ -55,17 +55,34 @@ MIGRATION-NOTES.md    # what was excluded and why; pending secret rotation
 
 | Branch | Contents | Use |
 |---|---|---|
-| `main` | Monorepo layout (`mcp/`, `ops/`, `reaiupdate/`) | Canonical |
-| `feat/monorepo-mcp-layout` | `main` + current MCP under `mcp/` | Merge into `main` |
-| `feat/wix-rental-drive-import` | Flat `/MCP` tree | **Frozen — never merge** |
+| `main` | Monorepo layout (`mcp/`, `ops/`, `reaiupdate/`) | Canonical — what the host runs |
+| `feat/wix-rental-drive-import` | Flat `/MCP` tree (legacy shape) | **Frozen — never merge** |
 
-The frozen branch is the `/MCP` working directory committed as if it were the
-whole repository. Merging it into `main` would move every MCP file to the repo
-root.
+The frozen branch is the old `/MCP` working directory committed as if it were
+the whole repository. Merging it into `main` would move every MCP file to the
+repo root. It is no longer checked out anywhere; the host runs `main`.
 
 ## Host checkouts
 
-`/MCP` and `/REAIupdate` on the host are still **independent git repositories**,
-not checkouts of this one. Making them checkouts of `main` is tracked as a
-separate task; the runtime coupling that makes it non-trivial (PM2 `cwd`,
-`PYTHONPATH`, the shared venv, data paths) is listed there.
+## Host checkouts
+
+`/MCP` and `/REAIupdate` are **symlinks into this checkout** (since
+2026-10-30, issue #19):
+
+```
+/srv/content-platform/            git checkout of main
+/srv/content-platform/mcp/        was /MCP
+/srv/content-platform/reaiupdate/ was /REAIupdate
+/MCP          -> /srv/content-platform/mcp
+/REAIupdate   -> /srv/content-platform/reaiupdate
+```
+
+Every absolute path in PM2, cron and the config defaults still resolves, so no
+runtime configuration changed. Git operations happen in `/srv/content-platform`;
+`git status` inside `/MCP` reports the whole repository. Runtime state that is
+not in git (`data/`, `reai-venv/`, `.env`, credentials) lives inside those two
+directories and is ignored by `.gitignore`.
+
+The pre-migration directories are kept at `/MCP.pre-migration` and
+`/REAIupdate.pre-migration` for rollback (`/tmp/opencode/rollback-checkout.sh`).
+

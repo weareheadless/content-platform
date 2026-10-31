@@ -260,11 +260,26 @@ The repository is `weareheadless/content-platform` (renamed from `casamigo` on
 2026-10-30 — "Casamigo" is the Webflow destination, not the repo). It holds the
 systems that publish to two destinations: Casamigo (Webflow) and Wix.
 
-`main` uses the monorepo layout (`mcp/`, `ops/`, `reaiupdate/`). This `/MCP`
-checkout still tracks the older flat branch `feat/wix-rental-drive-import`,
-which has the MCP files at the repository root: **that branch must never be
-merged into `main`**, because it would move every MCP file. The canonical
-monorepo branch is `feat/monorepo-mcp-layout`.
+`main` uses the monorepo layout (`mcp/`, `ops/`, `reaiupdate/`) and **is what
+runs on the host**: `/MCP` and `/REAIupdate` are symlinks into the checkout at
+`/srv/content-platform` (issue #19). Commit and push from `/srv/content-platform`;
+`git status` inside `/MCP` reports the whole repository.
+
+The old flat branch `feat/wix-rental-drive-import` has the MCP files at the
+repository root and **must never be merged into `main`** — it would move every
+MCP file. Nothing tracks it any more.
+
+`reaiupdate/` is imported as the package `reaiupdate` (renamed from the old
+`REAIupdate` import name, which only worked because the directory was
+`/REAIupdate`). Its tests run with the repository root on the path:
+
+```bash
+cd /srv/content-platform
+PYTHONPATH=/srv/content-platform /REAIupdate/reai-venv/bin/python -m unittest \
+  reaiupdate.webflow.test_city_brochure_weekly reaiupdate.tests.test_city_brochures_monitor
+```
+
+The MCP tests are unchanged: `cd /MCP && PYTHONPATH=/MCP:/MCP/tests python -m unittest discover -s tests`.
 
 Read `docs/repo-layout-2026-10-30.md` in the repository before moving files
 between `mcp/` and `reaiupdate/`.
