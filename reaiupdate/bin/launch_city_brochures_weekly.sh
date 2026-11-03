@@ -37,6 +37,10 @@ if ! /usr/bin/flock -w "${MARKET_DATA_WAIT_SECONDS:-10800}" "${MARKET_DATA_LOCK_
 fi
 
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+# Grounded research provider for the weekly refresh. DeepSeek returns canonical
+# source URLs and does not fail on Gemini capacity spikes (503), which skipped
+# this chain twice in October.
+export CITY_RESEARCH_PROVIDER="${CITY_RESEARCH_PROVIDER:-deepseek}"
 
 status=0
 {
@@ -62,22 +66,29 @@ status=0
         status="${guide_status}"
     fi
 
-    # Only after fresh research succeeds, run the Susi-repo Wix Blog workflow.
-    # It stores the full preview in REAI data for relevance review; it never
-    # saves a Wix draft or publishes. Live writes remain manual and explicit.
+    # Susi Wix Blog: research the week's topic, write and fact-check the English
+    # edition, write the Spanish edition from the same evidence, and publish
+    # both. Two correction rounds absorb citation repairs without resampling
+    # whole drafts.
     article_status=0
     if [[ "${research_status}" -ne 0 ]]; then
         article_status="${research_status}"
-        printf '%s - Wix Blog preview skipped because fresh city research failed\n' "$(date --iso-8601=seconds)"
-    elif [[ ! -x "${SUSI_REPO_ROOT}/scripts/run_weekly_wix_blog_preview.sh" ]]; then
+        printf '%s - Wix Blog skipped because fresh city research failed\n' "$(date --iso-8601=seconds)"
+    elif [[ ! -x "${SUSI_REPO_ROOT}/scripts/reai_wix_blog.py" ]]; then
         article_status=1
-        printf '%s - Wix Blog preview skipped: Susi workflow not found at %s\n' "$(date --iso-8601=seconds)" "${SUSI_REPO_ROOT}"
+        printf '%s - Wix Blog skipped: workflow not found at %s\n' "$(date --iso-8601=seconds)" "${SUSI_REPO_ROOT}"
     else
-        REAI_ROOT="${PROJECT_ROOT}" "${SUSI_REPO_ROOT}/scripts/run_weekly_wix_blog_preview.sh" || article_status=$?
-    fi
-    printf '%s - weekly Wix Blog article finished with status %s\n' "$(date --iso-8601=seconds)" "${article_status}"
-    if [[ "${article_status}" -ne 0 ]]; then
-        status="${article_status}"
+        REAI_ROOT="${PROJECT_ROOT}" REAI_ARTICLE_CORRECTION_ROUNDS=2 \
+            "${PROJECT_ROOT}/reai-venv/bin/python" "${SUSI_REPO_ROOT}/scripts/reai_wix_blog.py" \
+            --reai-root "${PROJECT_ROOT}" \
+            --publish \
+            --data-dir "${PROJECT_ROOT}/data" \
+            --report "${PROJECT_ROOT}/data/weekly_market_article_report.json" \
+            --keyword-timeout-seconds 90 || article_status=$?
+        printf '%s - weekly Wix Blog article finished with status %s\n' "$(date --iso-8601=seconds)" "${article_status}"
+        if [[ "${article_status}" -ne 0 ]]; then
+            status="${article_status}"
+        fi
     fi
     printf '%s - all-city refresh finished with status %s\n' "$(date --iso-8601=seconds)" "${status}"
 } >> "${LOG_FILE}" 2>&1

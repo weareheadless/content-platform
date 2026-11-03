@@ -56,8 +56,12 @@ from reaiupdate.scripts.push_city_brochure_html import (  # noqa: E402
 )
 from reaiupdate.webflow.city_research_gemini import (  # noqa: E402
     DEFAULT_MODEL,
-    research_city_market,
     translate_text_batch_to_spanish,
+)
+from reaiupdate.webflow import city_research_deepseek  # noqa: E402
+from reaiupdate.webflow.city_research_gemini import (  # noqa: E402
+    research_city_market as research_city_market_gemini,
+    research_city_market,
 )
 from reaiupdate.webflow.wix_city_guides import (  # noqa: E402
     REQUIRED_CITIES,
@@ -447,6 +451,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--news-days", type=int, default=30)
     parser.add_argument("--research-model", default=DEFAULT_MODEL)
     parser.add_argument(
+        "--research-provider",
+        choices=("gemini", "deepseek"),
+        default=os.getenv("CITY_RESEARCH_PROVIDER", "gemini"),
+        help="Grounded research provider (default: $CITY_RESEARCH_PROVIDER or gemini)",
+    )
+    parser.add_argument(
         "--stage-locales",
         action="store_true",
         help="Stage, publish, and verify each publication-ready City in its existing English and Spanish CMS variants (never publish the site)",
@@ -550,15 +560,26 @@ def _refresh_city(
     neighborhoods, market_context = _research_context(payload)
     research: dict[str, Any] | None = None
     attempts = max(1, args.research_retries)
+    # DeepSeek returns canonical, citable sources and survives the Gemini
+    # capacity spikes that skipped the weekly run twice in October.
+    provider = str(getattr(args, "research_provider", "") or
+                   os.getenv("CITY_RESEARCH_PROVIDER", "gemini")).casefold()
+    # The exported research_city_market alias keeps the historical patch point
+    # that tests (and operators overriding the call) rely on.
+    research_fn = research_city_market if provider != "deepseek" else city_research_deepseek.research_city_market
+    research_kwargs: dict[str, Any] = {
+        "market_context": market_context,
+        "news_days": args.news_days,
+    }
+    if provider != "deepseek":
+        # The DeepSeek packet has its own model default; a Gemini model id
+        # would be rejected by that provider.
+        research_kwargs["model"] = args.research_model
     for attempt in range(attempts):
         try:
-            research = research_city_market(
-                name,
-                neighborhoods,
-                market_context=market_context,
-                model=args.research_model,
-                news_days=args.news_days,
-            )
+            research = research_fn(name, **research_kwargs) if provider != "deepseek" \
+                else city_research_deepseek.research_city_market(
+                    name, market_context=market_context, news_days=args.news_days)
             break
         except Exception:
             if attempt + 1 >= attempts:

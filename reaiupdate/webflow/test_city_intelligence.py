@@ -35,9 +35,14 @@ from .city_research_gemini import (
     GeminiResearchError,
     PROMPT_VERSION,
     RESEARCH_PACKET_VERSION,
+    _normalize_taxonomy,
     _promote_grounded_recent_news,
     build_research_prompt,
+    build_taxonomy_prompt,
+    load_neighborhood_taxonomy,
     normalize_city_research,
+    research_city_market,
+    resolve_neighborhood_taxonomy,
     revalidate_recent_news,
     translate_text_batch_to_spanish,
 )
@@ -263,6 +268,91 @@ class CityIntelligencePackageTest(unittest.TestCase):
     def test_default_recent_news_window_is_one_month(self):
         prompt = build_research_prompt("Cancún", year=2026)
         self.assertIn("last 30 days", prompt)
+
+    def test_taxonomy_prompt_asks_for_local_knowledge_not_a_search(self):
+        prompt = build_taxonomy_prompt("Playa del Carmen", year=2026)
+
+        self.assertIn("Playa del Carmen", prompt)
+        self.assertIn("Do not search", prompt)
+        self.assertIn('"neighborhoods"', prompt)
+
+    def test_taxonomy_cache_is_reused_instead_of_regenerating(self):
+        class NeverCalled:
+            def generate_content(self, **_kwargs):  # pragma: no cover - must not run
+                raise AssertionError("cached taxonomy should not call the model")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary) / "taxonomy.json"
+            entry = {
+                "city": "Playa del Carmen",
+                "version": "city-neighborhood-taxonomy.v1",
+                "generated_at": "2026-11-02T00:00:00Z",
+                "model": "fake-model",
+                "neighborhoods": [{"name": "Centro", "role": "tourist core"}],
+            }
+            from .city_research_gemini import _write_taxonomy_cache
+
+            _write_taxonomy_cache("Playa del Carmen", entry, cache_path=cache)
+
+            self.assertEqual(
+                load_neighborhood_taxonomy("Playa del Carmen", cache_path=cache)["neighborhoods"],
+                [{"name": "Centro", "role": "tourist core"}],
+            )
+            resolved = resolve_neighborhood_taxonomy(
+                "Playa del Carmen",
+                client=type("Client", (), {"models": NeverCalled()})(),
+                cache_path=cache,
+            )
+        self.assertEqual(resolved["neighborhoods"][0]["name"], "Centro")
+
+    def test_taxonomy_generation_writes_one_entry_per_city(self):
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                return type(
+                    "Response",
+                    (),
+                    {"text": json.dumps({"neighborhoods": [{"name": "Zazil-Ha", "role": "beach core"}, {"name": "Zazil-Ha"}]})},
+                )()
+
+        client = type("Client", (), {"models": FakeModels()})()
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary) / "taxonomy.json"
+            entry = resolve_neighborhood_taxonomy(
+                "Playa del Carmen", client=client, cache_path=cache, refresh=True
+            )
+            self.assertEqual(entry["neighborhoods"], [{"name": "Zazil-Ha", "role": "beach core"}])
+            stored = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(list(stored["cities"]), ["playa-del-carmen"])
+
+    def test_research_prompt_pins_the_neighborhood_vocabulary(self):
+        prompt = build_research_prompt("Playa del Carmen", ["Centro", "Zazil-Ha"], year=2026)
+
+        self.assertIn("Neighborhoods that matter to investors", prompt)
+        self.assertIn("Do not add or rename neighborhoods", prompt)
+        self.assertNotIn("observed by the structured source", prompt)
+
+    def test_research_uses_the_cached_taxonomy_when_no_names_are_passed(self):
+        prompts: list[str] = []
+
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                prompts.append(contents)
+                if "Google Search grounding" not in contents:
+                    payload = {"neighborhoods": [{"name": "Zazil-Ha", "role": "beach core"}]}
+                else:
+                    payload = {"market_state": "Selective", "neighborhood_analysis": {}}
+                return type("Response", (), {"text": json.dumps(payload)})()
+
+        client = type("Client", (), {"models": FakeModels()})()
+        with tempfile.TemporaryDirectory() as temporary:
+            packet = research_city_market(
+                "Playa del Carmen",
+                client=client,
+                taxonomy_cache_path=Path(temporary) / "taxonomy.json",
+            )
+        self.assertEqual(packet["city_name"], "Playa del Carmen")
+        self.assertIn("Zazil-Ha", prompts[-1])
+        self.assertIn("Google Search grounding", prompts[-1])
 
     def test_recent_news_normalization_keeps_investor_updates_and_drops_airbnb(self):
         serious_url = "https://example.local/news/land-regularization"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the grounded Gemini city-market research pass.
+"""Run the grounded city-market research pass (Gemini or DeepSeek).
 
 The command is read-only with respect to MCP and Webflow.  It writes a compact
 research packet that can be passed to ``build_city_intelligence_package.py`` via
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -27,6 +28,10 @@ from webflow.city_research_gemini import (  # noqa: E402
     DEFAULT_MODEL,
     GeminiResearchError,
     research_city_market,
+)
+from webflow.city_research_deepseek import (  # noqa: E402
+    DeepSeekResearchError,
+    research_city_market as research_city_market_deepseek,
 )
 
 
@@ -48,6 +53,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--now", help="Reference time for the MCP context")
     parser.add_argument("--news-days", type=int, default=15)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--provider",
+        choices=("gemini", "deepseek"),
+        default=os.getenv("CITY_RESEARCH_PROVIDER", "gemini"),
+        help="Research provider (default: $CITY_RESEARCH_PROVIDER or gemini)",
+    )
+    parser.add_argument(
+        "--neighborhoods",
+        help="Comma-separated neighborhood override (default: cached city taxonomy)",
+    )
+    parser.add_argument(
+        "--refresh-taxonomy",
+        action="store_true",
+        help="Regenerate the cached investor-neighborhood list for this city first",
+    )
     parser.add_argument("--output", type=Path, help="Write the normalized research packet here")
     return parser
 
@@ -65,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
         str(row.get("name"))
         for row in payload.get("regions") or []
         if isinstance(row, dict) and row.get("name")
+    ]
+    override = [
+        name.strip()
+        for name in str(args.neighborhoods or "").split(",")
+        if name.strip()
     ]
     city_update = next(
         (
@@ -85,14 +110,24 @@ def main(argv: list[str] | None = None) -> int:
         "recent_news_window_days": max(1, args.news_days),
     }
     try:
-        packet = research_city_market(
-            args.city,
-            neighborhoods,
-            market_context=market_context,
-            model=args.model,
-            news_days=args.news_days,
-        )
-    except GeminiResearchError as exc:
+        if args.provider == "deepseek":
+            packet = research_city_market_deepseek(
+                args.city,
+                override or None,
+                market_context=market_context,
+                news_days=args.news_days,
+                refresh_taxonomy=args.refresh_taxonomy,
+            )
+        else:
+            packet = research_city_market(
+                args.city,
+                override or None,
+                market_context=market_context,
+                model=args.model,
+                news_days=args.news_days,
+                refresh_taxonomy=args.refresh_taxonomy,
+            )
+    except (GeminiResearchError, DeepSeekResearchError) as exc:
         print(f"research_city_market: {exc}", file=sys.stderr)
         return 2
     if args.output:

@@ -34,7 +34,18 @@ except ImportError:
 
 
 RESEARCH_PACKET_VERSION = "city-market-research.v1"
-PROMPT_VERSION = "city-market-research-prompt.v7"
+PROMPT_VERSION = "city-market-research-prompt.v8"
+# The neighborhood vocabulary is the model's knowledge, not the catalog's zone
+# strings (which carry rows like "Unspecified").  It is resolved once per city,
+# cached, and then refreshed by the grounded research pass.
+TAXONOMY_VERSION = "city-neighborhood-taxonomy.v1"
+# One call per city, cached, so this can afford the stronger model: the cheaper
+# flash model conflates neighbouring Riviera Maya towns (Aldea Zama and La
+# Veleta are Tulum) and misplaces colonias, and search grounding does not fix it.
+TAXONOMY_MODEL = os.getenv("GEMINI_CITY_TAXONOMY_MODEL", "gemini-2.5-pro")
+DEFAULT_TAXONOMY_CACHE = (
+    Path(__file__).resolve().parents[1] / "data" / "city_neighborhood_taxonomy.json"
+)
 DEFAULT_NEWS_DAYS = 30
 MAX_NEWS_DAYS = 30
 DEFAULT_MODEL = os.getenv(
@@ -92,7 +103,7 @@ NEWS_INVESTOR_SIGNAL_RE = re.compile(
     r"econom[ií]a|employment|empleo|workforce|labor|laboral|training|"
     r"upskill|capacitaci[oó]n|english language|programa|government|"
     r"gobierno|municip|ayuntamiento|community|comunidad|development|"
-    r"desarrollo|tourism investment|turismo|habitaciones)\b",
+    r"desarrollo|tourism investment|turismo|habitaciones)\w*\b",
     re.IGNORECASE,
 )
 NEWS_NON_NEWS_TYPES = frozenset(
@@ -548,6 +559,146 @@ JSON:
     return result
 
 
+def _city_key(city_name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(city_name or "").strip().casefold()).strip("-")
+
+
+def build_taxonomy_prompt(city_name: str, *, year: int | None = None) -> str:
+    """Build the ungrounded neighborhood-taxonomy prompt without calling Gemini.
+
+    This pass answers a knowledge question ("which neighborhoods matter here for
+    a property investor?") so the grounded pass can refresh those places instead
+    of researching a city in the abstract or inheriting the catalog's zone
+    strings.
+    """
+    current_year = year or datetime.now(timezone.utc).year
+    return f"""
+You are a senior real-estate analyst who knows {city_name}, Quintana Roo, Mexico.
+As of {current_year}, list the neighborhoods, colonias, and gated communities that
+actually matter to a property investor in {city_name}.
+
+Answer from your own knowledge of the city. Do not search, do not invent places
+that do not exist, and do not list portal categories, postal zones, or a whole
+municipality. Prefer the 6 to 10 places a buyer, broker, or appraiser would
+compare against each other, and say in one short line what each one is and who
+buys there. Use the name locals use.
+
+Return a RAW JSON OBJECT only:
+{{"neighborhoods": [{{"name": "Neighborhood", "role": "one short line"}}]}}
+""".strip()
+
+
+def _normalize_taxonomy(raw: Mapping[str, Any]) -> list[dict[str, str]]:
+    rows = raw.get("neighborhoods")
+    if not isinstance(rows, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if isinstance(row, str):
+            name, role = row, ""
+        elif isinstance(row, Mapping):
+            name = _clean_text(row.get("name")) or ""
+            role = _clean_text(row.get("role") or row.get("why") or "") or ""
+        else:
+            continue
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        normalized.append({"name": name, "role": role})
+    return normalized[:12]
+
+
+def load_neighborhood_taxonomy(
+    city_name: str,
+    *,
+    cache_path: Path | str = DEFAULT_TAXONOMY_CACHE,
+) -> dict[str, Any] | None:
+    """Read the cached taxonomy for a city, if it is current."""
+    path = Path(cache_path)
+    if not path.exists():
+        return None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cached, Mapping) or cached.get("version") != TAXONOMY_VERSION:
+        return None
+    entry = (cached.get("cities") or {}).get(_city_key(city_name))
+    if not isinstance(entry, Mapping) or not entry.get("neighborhoods"):
+        return None
+    return dict(entry)
+
+
+def resolve_neighborhood_taxonomy(
+    city_name: str,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    client: Any = None,
+    cache_path: Path | str = DEFAULT_TAXONOMY_CACHE,
+    refresh: bool = False,
+    write_cache: bool = True,
+) -> dict[str, Any]:
+    """Return the investor-relevant neighborhood list for a city, cached per city.
+
+    The list is deliberately sticky: it is regenerated only when asked, so a
+    weekly research refresh updates facts about these places instead of
+    renaming the page's neighborhoods every week.
+    """
+    if not refresh:
+        cached = load_neighborhood_taxonomy(city_name, cache_path=cache_path)
+        if cached is not None:
+            return cached
+
+    resolved_model = model or TAXONOMY_MODEL
+    client, types = _gemini_client(api_key, client)
+    response = client.models.generate_content(
+        model=resolved_model,
+        contents=build_taxonomy_prompt(city_name),
+        config=types.GenerateContentConfig(temperature=0.2),
+    )
+    neighborhoods = _normalize_taxonomy(_parse_json_object(_value(response, "text")))
+    if not neighborhoods:
+        raise GeminiResearchError(f"Gemini returned no neighborhoods for {city_name}")
+
+    entry = {
+        "city": city_name,
+        "version": TAXONOMY_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "model": resolved_model,
+        "neighborhoods": neighborhoods,
+    }
+    if write_cache:
+        _write_taxonomy_cache(city_name, entry, cache_path=cache_path)
+    return entry
+
+
+def _write_taxonomy_cache(
+    city_name: str,
+    entry: Mapping[str, Any],
+    *,
+    cache_path: Path | str,
+) -> None:
+    path = Path(cache_path)
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cached = {}
+    if not isinstance(cached, Mapping) or cached.get("version") != TAXONOMY_VERSION:
+        cached = {"version": TAXONOMY_VERSION, "cities": {}}
+    cities = dict(cached.get("cities") or {})
+    cities[_city_key(city_name)] = dict(entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps({"version": TAXONOMY_VERSION, "cities": cities}, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
 def build_research_prompt(
     city_name: str,
     neighborhood_names: Iterable[str] = (),
@@ -583,15 +734,20 @@ the numeric source of truth, do not replace its values, and do not turn missing 
 fields into a market risk or a market opportunity:
 {context_json}
 
-Neighborhoods observed by the structured source: {neighborhood_text}
+Neighborhoods that matter to investors in {city_name}: {neighborhood_text}
+Update these places from the search. Do not add or rename neighborhoods: this
+list is the page's vocabulary, so report anything outside it in "gaps" instead.
 
 Search and compare:
 1. Government and official planning/regulatory sources: PDU or zoning changes,
    SEDETUS housing indicators, PIMUS/mobility, infrastructure and public works.
 2. Market reality: tourism and economic demand, hotel/vacation-rental context,
    buyer segments, construction/supply cycle, and credible market commentary.
-3. Neighborhood context: character, tenant/buyer profile, mobility, utilities,
-   services, and development-cycle differences for the observed neighborhoods.
+3. Neighborhood updates: for each neighborhood above, what changed that an
+   investor should know — price direction, supply, infrastructure, services,
+   regulation — with the source, the period the source states, and the same
+   qualifier the source uses (asking price is not a sale price). Skip a
+   neighborhood when the search adds nothing new about it.
      4. Recent local news for investors: search specifically for reported developments
    in local politics, municipal and Quintana Roo government, land regularization,
    infrastructure and utilities, public works, Tren Maya/economic performance,
@@ -889,25 +1045,16 @@ def revalidate_recent_news(
     return result
 
 
-def research_city_market(
-    city_name: str,
-    neighborhood_names: Iterable[str] = (),
-    *,
-    market_context: Mapping[str, Any] | None = None,
-    api_key: str | None = None,
-    model: str = DEFAULT_MODEL,
-    client: Any = None,
-    news_days: int = DEFAULT_NEWS_DAYS,
-) -> dict[str, Any]:
-    """Run the preserved Gemini Google Search research workflow."""
+def _gemini_client(api_key: str | None, client: Any) -> tuple[Any, Any]:
+    """Return (client, types) under the explicit GEMINI_API_KEY contract."""
     try:
-        resolved_api_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not resolved_api_key:
-            raise GeminiResearchError("GEMINI_API_KEY is required for Gemini research")
         if client is None:
             from google import genai
             from google.genai import types
 
+            resolved_api_key = api_key or os.getenv("GEMINI_API_KEY")
+            if not resolved_api_key:
+                raise GeminiResearchError("GEMINI_API_KEY is required for Gemini research")
             # The Google SDK prefers GOOGLE_API_KEY when both variables are
             # present. The city workflow's explicit contract is
             # GEMINI_API_KEY, so suppress the alternate name only while the
@@ -922,12 +1069,43 @@ def research_city_market(
             from google.genai import types
     except ImportError as exc:
         raise GeminiResearchError("google-genai is required for Gemini research") from exc
+    return client, types
 
-    if client is None:
-        raise GeminiResearchError("GEMINI_API_KEY is required for Gemini research")
+
+def research_city_market(
+    city_name: str,
+    neighborhood_names: Iterable[str] | None = None,
+    *,
+    market_context: Mapping[str, Any] | None = None,
+    api_key: str | None = None,
+    model: str = DEFAULT_MODEL,
+    client: Any = None,
+    news_days: int = DEFAULT_NEWS_DAYS,
+    taxonomy_cache_path: Path | str = DEFAULT_TAXONOMY_CACHE,
+    refresh_taxonomy: bool = False,
+) -> dict[str, Any]:
+    """Run the preserved Gemini Google Search research workflow.
+
+    When no neighborhood names are supplied, the investor-relevant list comes
+    from the cached taxonomy for the city rather than from the catalog's zone
+    strings.
+    """
+    client, types = _gemini_client(api_key, client)
+    neighborhoods = [str(name).strip() for name in neighborhood_names or () if str(name).strip()]
+    if not neighborhoods:
+        neighborhoods = [
+            str(row.get("name"))
+            for row in resolve_neighborhood_taxonomy(
+                city_name,
+                client=client,
+                cache_path=taxonomy_cache_path,
+                refresh=refresh_taxonomy,
+            ).get("neighborhoods", [])
+            if isinstance(row, Mapping) and row.get("name")
+        ]
     prompt = build_research_prompt(
         city_name,
-        neighborhood_names,
+        neighborhoods,
         market_context=market_context,
         news_days=news_days,
     )
