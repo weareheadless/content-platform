@@ -50,11 +50,13 @@ Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
 | Products imported | 468 published `products` | pass |
 | Spanish product localizations | 385 published ES localizations; 83 English products have no Spanish source record | partial |
 | Categories | 12 `productCategories`; EN + ES titles, slugs, descriptions published | pass |
-| Existing category links | 123 products carry a single `category` assigned from displayed links. Under the criteria finding that assignment is not source truth and must be reviewed, not extended | **suspect** |
-| Category membership | The source has **no property reference field**; each collection stores only filter criteria and the grid is a filtered, truncated view. A criteria predicate reproduces 1 of 12 pages exactly and mispredicts the rest, including `tulum-turnkey-condos-under-200k` (3 displayed, 0 predicted) | **fail — needs owner decision** |
+| Existing category links | Reconciled against the verified predicate: **123/123 assigned links are consistent**, 84 products belong to 2+ categories, 261 belong to none, 500 memberships in total. The single `category` field is a correct but partial cache, not the authority | partial |
+| Category membership semantics | Verified against all twelve live rendered grids: one predicate reproduces **12/12 exactly** (0 missing, 0 extra). Archived/draft excluded; city, region, delivery matched; `price-min <= default-price-min < price-2`; **property type is not a filter** | pass |
+| Category storage model | Membership is criteria-derived, so the canonical model is criteria on the category plus a shared resolver. Criteria fields are not yet in the shared schema | **fail — implementation pending** |
 | Localized product route | `xexen-xakah-tulum` (EN) / `xexen-y-xakah-tulum` (ES) joined by shared export id; both routes 200 | pass |
 | Relationship writes | An idempotent category update now returns 200 instead of a false 409 (verified on the deployed tenant) | pass |
-| Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents | **fail** |
+| Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents. Conversion dry run produces 1,189 Lexical blocks for 37 articles, with 99 images and 37 inline style/script artifacts reported | **fail** |
+| Article media | The workspace media gateway exposes read and metadata update only and refuses creation, so the 99 article images cannot become Payload media through the service contract | **fail — platform capability** |
 | Other collections | prices (356), documentation (356), cities (14), reports (41), dashboards (12), widgets (12), listing types (3), bedrooms (10), property types (13), spotlight (1) are served only as exported HTML | **fail** |
 
 Remaining: decide the many-to-many model (a `categories` relationship field is

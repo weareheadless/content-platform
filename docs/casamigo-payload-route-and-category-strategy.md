@@ -76,7 +76,33 @@ The exported category fields include `city`, `region`, `type-2`, `price-min`,
 the upper bound as `price-max`; that matching must not be used. The collection
 name is not a reliable rule (e.g. “studios” can have several selected types).
 
-### Measured finding: the source stores criteria, not membership
+### Verified membership predicate (12/12 rendered grids)
+
+Captured from the live rendered collection pages (browser, after filtering) and
+reconciled with the export: the predicate below reproduces **all twelve** grids
+exactly, with zero missing and zero extra products.
+
+```
+published  (not archived, not draft)
+city       == collection.city
+region     == collection.region          when set
+delivery   == collection.delivery-2      when set, case-insensitive
+price-min <= product.default-price-min
+product.default-price-min < price-2      upper bound is exclusive
+property type is NOT a filter
+```
+
+Two earlier assumptions were wrong and are withdrawn: `type-2` does not filter
+the grid, and the price ceiling is exclusive (a product priced exactly at
+`price-2` is excluded). The evidence and the reconciliation tool are
+`ops/verify_category_membership.py` with the live capture it consumes.
+
+Because membership is exactly reproducible from criteria, the canonical model is
+**criteria on the category plus a shared resolver**; a stored many-to-many
+relationship is not required and the existing single-category links are a
+non-canonical, partial projection of the same predicate.
+
+### Earlier measured finding: the source stores criteria, not membership
 
 Each exported collection item contains only `city`, `region`, `type-2`,
 `price-min`, `price-2`, `delivery-2`, `description`, `image`, `name` and `slug`.
@@ -112,16 +138,24 @@ Consequences:
   keep the 123 previously assigned single-category links as canonical: they were
   derived from displayed links under the same invalid assumption. Their state
   must be reviewed before any further category write.
-- Category membership needs an owner product decision:
-  (a) **editorial membership** — the owner curates products per category, and a
-  `categories` relationship is the canonical store; or
-  (b) **criteria membership** — categories keep filter criteria and the site
-  derives membership at render time, which requires the real filter
-  configuration (including truncation and turnkey semantics) rather than the
-  export.
-- Option (a) makes the shared many-to-many schema change meaningful; option (b)
-  needs criteria fields and a shared, tested resolver instead. Choosing between
-  them is a product-direction decision, not an implementation detail.
+- With the predicate verified at 12/12, the model is settled by evidence:
+  **criteria membership**. Categories need the criteria fields (city, region,
+  delivery status, price floor/ceiling) in the shared schema, and a shared,
+  tested resolver used by the category pages. No editorial many-to-many store is
+  invented.
+- The 123 existing single-category links must be reconciled against the
+  predicate: keep them only as an explicit denormalized cache, or clear them.
+  They are not the authority.
+
+## Article media: platform capability gap
+
+The workspace media gateway (`/api/workspace/media`) exposes read and metadata
+update only; it refuses creation. Article bodies contain 99 images that must
+become Payload media documents before the rich text can reference them. Importing
+article media therefore needs an explicit platform capability (a service-scoped
+media create path) rather than a customer-local upload route or an ad-hoc admin
+session. Article text can be imported as drafts; images must not be silently
+dropped, so their absence is recorded per article until that capability exists.
 
 Before staging any write:
 
