@@ -88,7 +88,11 @@ class LexicalConverter(HTMLParser):
         elif tag in INLINE_FORMAT:
             self.format |= INLINE_FORMAT[tag]
         elif tag == 'a':
-            url = attrs.get('href', '')
+            url = (attrs.get('href') or '').strip()
+            if not url:
+                # An anchor with no destination is a styling artefact; keep its
+                # text inline instead of emitting an invalid empty link.
+                return
             node = {'type': 'link', 'fields': {'url': url, 'newTab': False, 'linkType': 'custom'},
                     'children': [], 'direction': None, 'format': '', 'indent': 0, 'version': 1}
             self._children().append(node)

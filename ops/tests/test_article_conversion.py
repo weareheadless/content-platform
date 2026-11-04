@@ -45,3 +45,10 @@ def test_empty_document_is_still_valid_lexical():
     document, _, _, _ = convert('<div></div>')
     assert document['root']['children'] == []
     assert document['root']['type'] == 'root'
+
+
+def test_anchor_without_destination_keeps_its_text_inline():
+    document, _, _, _ = convert('<p>Before <a>styled text</a> after</p>')
+    paragraph = document['root']['children'][0]['children']
+    assert [node['type'] for node in paragraph] == ['text', 'text', 'text']
+    assert ''.join(node['text'] for node in paragraph) == 'Before styled text after'
