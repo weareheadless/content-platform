@@ -1,8 +1,30 @@
 # Casamigo Webflow migration acceptance ledger
 
-Status: **closer, still not ready for cutover.** Cancellation is now blocked by
-content and verification gaps, not by the asset CDN. Evidence dated 2026-11-04;
-each row names how to reproduce it.
+Status: **not ready for cutover.** Asset access, candidate isolation, content
+ownership and interaction acceptance remain open. Earlier Referer-overridden
+browser passes were diagnostics, not acceptance. Evidence dated 2026-11-04.
+
+## Current source preparation (not deployed)
+
+- Deployed tenant remains source `023b62b9eda09acf73059089999bab98d4756a8a`,
+  receipt `rel-20261104130443-75fa8d77`, version
+  `19e2b0bc-0777-493d-b469-119d3a3bfbff`; no release is authorized by this ledger.
+- Navigation-only transformation prepared in 1,197 local HTML files. SEO links,
+  structured data, assets and external providers are preserved. Two actual local
+  browser clicks (Properties, then a property card) stayed on localhost. This
+  does not prove the deployed candidate; the language link is behind preferences
+  and was not clicked. 647 pages contain script bodies needing further review
+  (including structured data, which must not be blindly rewritten).
+- Local source retirement removes exactly 444 Spanish MCP HTML files and 888
+  sitemap entries, retaining 756 routes. No retained HTML has a root-relative
+  MCP href. Inventory refreshed to 756 routes / 762 files. Deployment is pending;
+  the existing deployed candidate still serves the old routes/sitemap.
+- Category/route implementation analysis is in
+  `casamigo-payload-route-and-category-strategy.md`. It covers all twelve
+  categories, complete verified memberships, shared migrations, Payload-rendered
+  category pages and the explicit `/post` versus `/blog` contract boundary.
+- No content publication, deployment, service restart, DNS change or Cloudflare
+  mutation was performed during this source-preparation pass.
 
 Scope note: the tenant uses the explicit `github_static` presentation profile
 (`docs/github-website-provisioning.md`), so the exported pages remain the
@@ -15,7 +37,7 @@ pages into CMS sections would be a different, unapproved product decision.
 | --- | --- | --- |
 | Original sitemap inventoried | `sitemap-urls.json`: 1,644 URLs | pass |
 | Every retained URL served | Read-only GET of all 756 non-MCP URLs: 756 × 200 | pass |
-| Declared routes match required routes | `ops/audit_casamigo_migration.py`: required 756, declared 756, missing 0, extra 0 | pass |
+| Declared routes match required routes | Deployed inventory has 1,200 routes: 756 retained plus 444 Spanish MCP routes. Prepared local inventory has 756 | pending release |
 | `/mcp/*` retired in both locales | 888 MCP URLs (444 EN + 444 ES); English pages are gone, **444 Spanish pages are still declared, served and listed in the sitemap** | **fail** |
 | Source inventory matches the checkout | 0 hash mismatches across 1,206 files | pass |
 
@@ -29,7 +51,7 @@ Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
 | Spanish product localizations | 385 published ES localizations; 83 English products have no Spanish source record | partial |
 | Categories | 12 `productCategories`; EN + ES titles, slugs, descriptions published | pass |
 | Category membership | 123 products linked (single-collection membership), verified in D1 and through the API | partial |
-| Many-to-many membership | 299 membership pairs over 207 properties; 84 properties belong to 2+ collections, and the catalog models one `category` per product | **fail** |
+| Many-to-many membership | Exported page links show 299 pairs over 207 properties, including 84 multi-membership products. Completeness is unproven; region, delivery, `price-2` and pagination must be resolved. Scalar `category` is insufficient | **fail** |
 | Localized product route | `xexen-xakah-tulum` (EN) / `xexen-y-xakah-tulum` (ES) joined by shared export id; both routes 200 | pass |
 | Relationship writes | An idempotent category update now returns 200 instead of a false 409 (verified on the deployed tenant) | pass |
 | Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents | **fail** |
@@ -43,19 +65,19 @@ which remaining collections are content rather than presentation.
 
 | Requirement | Evidence | Status |
 | --- | --- | --- |
-| Export complete | 3,699 asset URLs; 3,697 downloaded with matching SHA-256; 2 × HTTP 403 (Webflow's CMS placeholder, substituted) | pass |
+| Export complete | Manifest reports 3,699 URLs and 3,697 downloads, with 2 HTTP 403s. Full retained-file hash verification was cancelled, not completed. Placeholder substitution is not byte parity | partial |
 | Assets independent of Webflow | 3,697 assets mirrored to `static.casamigo.net/assets/casamigo/webflow/`; 62,525 references rewritten across 1,200 files; **0 remaining references to `cdn.prod.website-files.com` or Webflow's runtime in served HTML** | pass |
 | Runtime-injected assets | The news API and city packages still emitted Webflow URLs; the public projection now maps them to the mirror (verified: 0 in `/api/news/home-market-desk` and `/api/news/listing/*`) | pass |
-| Pages load with Webflow blocked | Chromium with `cdn.prod.website-files.com` and the Webflow runtime resolved to 127.0.0.1: 12 pages × 2 viewports, 0 broken images, 0 CSP violations, 0 console errors | pass |
-| Forms | 1,290 HubSpot form actions (external provider) | pass (external) |
+| Pages load with Webflow blocked | Earlier browser pass used an overridden production Referer. Actual candidate-origin asset requests failed; independence is not accepted | **fail** |
+| Forms | 1,290 exported HubSpot actions inventoried. Submission, receipt, validation and Mailflare integration have not been proven | unverified |
 
 ## 4. Frontend interactions
 
 | Requirement | Evidence | Status |
 | --- | --- | --- |
-| Desktop and mobile render | 1440×900 and 390×900, `prefers-reduced-motion: reduce` on the mobile pass: 24 page loads, all 200, no horizontal overflow | pass |
+| Desktop and mobile render | Historical 24-load check used a spoofed Referer; repeat under real candidate/owner-preview origins after access repair | **fail** |
 | No console errors | 0 page errors across all 24 loads (the Maps error is gone) | pass |
-| No blocked required requests | 0 broken images; 2 residual failures are a pre-existing MCP document fetch (also fails on the live Webflow page) and an aborted hero video on mobile | pass |
+| No blocked required requests | Price-list fetch fails and mobile video aborts. Pre-existing failures are not waived; required behavior must be repaired or explicitly retired. Actual candidate asset failures also remain | **fail** |
 | Generators visible on the page | Homepage shows the live ticker and the current pick in both locales (`Analyst Pick - Kauil` / `Selección del Analista - Kauil`); `/weekly-brief/` shows edition `…-2026-11-04` in both locales | pass |
 | Filters, pagination, carousels, forms | Listing pages make no failed requests, but interactions were not driven | **fail** |
 | Reduced motion behavior | Rendered under reduced motion; motion itself was not exercised | partial |
@@ -70,10 +92,12 @@ which remaining collections are content rather than presentation.
 | Weekly report | `weekly-report.json` → `/weekly-brief/` + `/es/weekly-brief/` | Real site-mode run: EN 25,267 / ES 27,351 bytes, both marked translated; edition bound live | pass |
 | Dashboards | `daily-dashboard.json` | Catalog and wire inputs now come from SQL; the missing model wrapper was fixed and an empty run is refused. **No stable public route exists for a new dashboard**, and its math engine still needs Qdrant (currently failing TLS) | **fail** |
 
-All four are Webflow-free in site mode: module-level Webflow environment
-requirements, CMS reads and CMS writes are bypassed, and publication is an
-atomic, locale-merged dataset write, so an English pass can no longer overwrite
-the Spanish fragment. `PUBLISH_TARGET=site` selects it.
+Site-mode branches exist, but full four-job Webflow independence is not proven.
+Separate locale writes can expose mixed editions; locale merging alone is not a
+complete bilingual publication transaction. Weekly-report JSON is not canonical
+Payload article publication. Translation failure must fail closed, not return
+success with English marked `translated:false`. Source dependencies, schedules,
+exact publication/review boundaries and visible consumers remain acceptance gates.
 
 Remaining: give dashboards a rendered route that reads the dataset (or retire
 them explicitly), and restore or replace the Qdrant math input.
@@ -101,11 +125,11 @@ them explicitly), and restore or replace the Qdrant math input.
 `static.casamigo.net` sits behind a Cloudflare rule that only allows
 `casamigo.net` referers. Requests from the candidate `workers.dev` origin and
 from HelloAda preview hosts receive `403 text/plain`, which the browser reports
-as `ERR_BLOCKED_BY_ORB`. With a `www.casamigo.net` referer the same pages load
-with zero broken images, so **public visitors after cutover are unaffected**,
-but owner preview and candidate review show broken imagery until the platform
-origins are added to the allowlist. This is an owner action on the Cloudflare
-zone, not a code change.
+as `ERR_BLOCKED_BY_ORB`. A production Referer override allowed diagnosis, but
+does not prove that a domain cutover is safe. Inspect the exact responsible
+rule through the canonical protected credential profile and prepare a narrowly
+scoped change. Applying that production change requires approval. Do not spoof
+headers or disable security to obtain a passing preview.
 
 ## 9. Cutover and rollback runbook
 
