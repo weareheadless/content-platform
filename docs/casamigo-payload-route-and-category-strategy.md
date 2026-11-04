@@ -76,9 +76,54 @@ The exported category fields include `city`, `region`, `type-2`, `price-min`,
 the upper bound as `price-max`; that matching must not be used. The collection
 name is not a reliable rule (e.g. “studios” can have several selected types).
 
-The 299 links/207 properties observed in exported collection pages are evidence
-of displayed memberships, not proof of the full relationship set. Before
-staging any write:
+### Measured finding: the source stores criteria, not membership
+
+Each exported collection item contains only `city`, `region`, `type-2`,
+`price-min`, `price-2`, `delivery-2`, `description`, `image`, `name` and `slug`.
+There is no property reference field, and the page grid is a Finsweet-filtered
+list over property cards. Membership is therefore computed, not stored.
+
+A criteria predicate (city, region, type intersection, delivery, price within
+`price-min`..`price-2`) reproduces some pages exactly and fails others:
+
+| collection | displayed | predicted | displayed but not predicted | predicted but not displayed |
+| --- | --- | --- | --- | --- |
+| Cozumel | 9 | 9 | 0 | 0 |
+| Puerto Morelos | 11 | 13 | 0 | 2 |
+| Puerto Aventuras | 3 | 5 | 0 | 2 |
+| Colosio | 11 | 13 | 0 | 2 |
+| La Veleta | 19 | 32 | 0 | 13 |
+| Aldea Zama | 34 | 48 | 0 | 14 |
+| Region 15 | 39 | 65 | 0 | 26 |
+| Luxury villas Tulum | 12 | 64 | 1 | 53 |
+| Tulum pre-construction | 49 | 102 | 1 | 54 |
+| Playa condos under 200k | 69 | 89 | 2 | 22 |
+| Playa studios under 150k | 40 | 60 | 2 | 22 |
+| Tulum turnkey under 200k | 3 | 0 | 3 | 0 |
+
+Two conclusions follow. The pages are truncated or carry additional filter
+semantics not present in the export, and at least one collection (turnkey) is
+not explained by the visible criteria at all. No stored relationship and no
+inferred predicate is therefore trustworthy source truth.
+
+Consequences:
+
+- Do not add a many-to-many field that asserts imported membership, and do not
+  keep the 123 previously assigned single-category links as canonical: they were
+  derived from displayed links under the same invalid assumption. Their state
+  must be reviewed before any further category write.
+- Category membership needs an owner product decision:
+  (a) **editorial membership** — the owner curates products per category, and a
+  `categories` relationship is the canonical store; or
+  (b) **criteria membership** — categories keep filter criteria and the site
+  derives membership at render time, which requires the real filter
+  configuration (including truncation and turnkey semantics) rather than the
+  export.
+- Option (a) makes the shared many-to-many schema change meaningful; option (b)
+  needs criteria fields and a shared, tested resolver instead. Choosing between
+  them is a product-direction decision, not an implementation detail.
+
+Before staging any write:
 
 1. Inspect the actual page's filter implementation, field bindings and
    pagination. Establish exact inclusion/exclusion, missing-price, type, region,

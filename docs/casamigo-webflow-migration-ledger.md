@@ -50,8 +50,8 @@ Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
 | Products imported | 468 published `products` | pass |
 | Spanish product localizations | 385 published ES localizations; 83 English products have no Spanish source record | partial |
 | Categories | 12 `productCategories`; EN + ES titles, slugs, descriptions published | pass |
-| Category membership | 123 products linked (single-collection membership), verified in D1 and through the API | partial |
-| Many-to-many membership | Exported page links show 299 pairs over 207 properties, including 84 multi-membership products. Completeness is unproven; region, delivery, `price-2` and pagination must be resolved. Scalar `category` is insufficient | **fail** |
+| Existing category links | 123 products carry a single `category` assigned from displayed links. Under the criteria finding that assignment is not source truth and must be reviewed, not extended | **suspect** |
+| Category membership | The source has **no property reference field**; each collection stores only filter criteria and the grid is a filtered, truncated view. A criteria predicate reproduces 1 of 12 pages exactly and mispredicts the rest, including `tulum-turnkey-condos-under-200k` (3 displayed, 0 predicted) | **fail — needs owner decision** |
 | Localized product route | `xexen-xakah-tulum` (EN) / `xexen-y-xakah-tulum` (ES) joined by shared export id; both routes 200 | pass |
 | Relationship writes | An idempotent category update now returns 200 instead of a false 409 (verified on the deployed tenant) | pass |
 | Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents | **fail** |
