@@ -55,8 +55,8 @@ Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
 | Category storage model | Membership is criteria-derived, so the canonical model is criteria on the category plus a shared resolver. Criteria fields are not yet in the shared schema | **fail — implementation pending** |
 | Localized product route | `xexen-xakah-tulum` (EN) / `xexen-y-xakah-tulum` (ES) joined by shared export id; both routes 200 | pass |
 | Relationship writes | An idempotent category update now returns 200 instead of a false 409 (verified on the deployed tenant) | pass |
-| Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents. Conversion dry run produces 1,189 Lexical blocks for 37 articles, with 99 images and 37 inline style/script artifacts reported | **fail** |
-| Article media | The workspace media gateway exposes read and metadata update only and refuses creation, so the 99 article images cannot become Payload media through the service contract | **fail — platform capability** |
+| Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents. Conversion produces 1,288 Lexical blocks for 37 articles (99 images become upload nodes, not dropped). The importer creates an EN draft then updates the same document's ES locale; a live smoke test returns 401 until the media change is released | **fail — pending release** |
+| Article media | The platform already has one canonical upload path (the owner bridge `/api/helloada/media/upload`). The service token may now drive that same path with an idempotent `sourceId`, reusing its validation, R2 storage and analysis scheduling. Unit-tested 6/6; live proof needs the next approved release | partial |
 | Other collections | prices (356), documentation (356), cities (14), reports (41), dashboards (12), widgets (12), listing types (3), bedrooms (10), property types (13), spotlight (1) are served only as exported HTML | **fail** |
 
 Remaining: decide the many-to-many model (a `categories` relationship field is
