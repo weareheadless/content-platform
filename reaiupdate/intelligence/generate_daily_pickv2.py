@@ -28,6 +28,8 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("AnalystAlphaPick")
 
+from lib import site_publish
+
 # API Keys
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
@@ -780,6 +782,16 @@ def update_webflow_item_content_with_retry(spotlight_id, listing_wf_id, html_con
     """
     if not target_cms_locale_id: return False
     clean_locale_id = str(target_cms_locale_id).strip()
+
+    if not site_publish.webflow_configured():
+        path = site_publish.write_dataset("daily-pick", {
+            "locale": clean_locale_id,
+            "name": plain_name,
+            "listing": listing_wf_id,
+            "html": html_content,
+        })
+        logger.info("Webflow mirror retired; daily pick written to %s", path)
+        return True
 
     # Current v2 updates use PATCH /items with an `items` array; the older
     # per-item route began rejecting the ES update while the run still published both.

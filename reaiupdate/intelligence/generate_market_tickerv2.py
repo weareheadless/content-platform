@@ -24,6 +24,8 @@ except ImportError:  # keeps the legacy path usable if lib is missing
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+from lib import site_publish
+
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
 QDRANT_DEV_COLLECTION = os.getenv("QDRANT_DEV_COLLECTION", "seo_optimized_listings")
@@ -367,7 +369,14 @@ def run_sync():
     if not data_en: 
         logger.warning("No data generated. Exiting.")
         return
-    
+
+    if not site_publish.webflow_configured():
+        html_en = generate_ticker_html(data_en, locale="en")
+        html_es = generate_ticker_html(translate_data_to_es(data_en), locale="es")
+        path = site_publish.write_dataset("market-ticker", {"en": html_en, "es": html_es})
+        logger.info("Webflow mirror retired; ticker written to %s", path)
+        return
+
     field_slug = get_target_field_slug(WEBFLOW_COLLECTION_ID, WEBFLOW_API_KEY)
     locales = get_site_locales()
     headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept-version": "1.0.0", "content-type": "application/json"}

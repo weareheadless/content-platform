@@ -31,6 +31,8 @@ from webflow.blog_article_surface import (
     public_source_url,
 )
 
+from lib import site_publish
+
 try:
     from lib import sql_source
 except ImportError:  # legacy path remains usable without the SQL helpers
@@ -879,6 +881,16 @@ def publish_weekly_report(
     base_html = report_data.get('html_body')
 
     if not title or not base_html: return False
+
+    if not site_publish.webflow_configured():
+        path = site_publish.write_dataset("weekly-report", {
+            "title": title,
+            "summary": summary,
+            "html": base_html,
+            "image": main_image_url,
+        })
+        logging.info("Webflow mirror retired; weekly report written to %s", path)
+        return True
 
     # Keep the generated article body as the source of truth while adding a
     # stable semantic layer. Pulse document links are authored inside the
