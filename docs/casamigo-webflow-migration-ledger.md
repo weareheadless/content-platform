@@ -72,6 +72,30 @@ release of tenant source `b4375d4`; the shared-runtime fingerprint changed, so
 the platform commits must not be merged to official `main` before that approval,
 because that merge is what queues automatic fan-out releases.
 
+Platform suite after these changes: **2480 passed** (one earlier run failed only
+because the `/tmp` tmpfs filled with pytest basetemps; the directories were
+removed and the same selection passed 162/162 and then the full suite). Core
+package: 55 tests pass, `tsc` clean.
+
+## Ordered release request (each step needs its own approval)
+
+1. Publish `@weareheadless/helloada-payload-core@0.6.4` from
+   `review/payload-write-safety`. It adds the `./catalog` entry
+   (`src/catalog/reader.ts`) so the shared predicate and member reader are
+   consumable; 0.6.3 exposes neither. Then regenerate `template-manifest.json`,
+   the Wrangler pins and `package-lock.json` from that artifact.
+2. Merge the platform commits to official `main` and release tenant source
+   `b4375d4` (reliable writes). Verify live that a rejected write no longer
+   strands the lease.
+3. Add the category draft lifecycle (`versions.drafts` on `productCategories`)
+   with an explicit backfill to `published` for the twelve existing categories,
+   generate the additive migration, and release it as its own migration request.
+   Without the backfill a drafts-enabled collection defaults to `draft` and every
+   public category page would disappear.
+4. Build the tenant `/collections/<slug>/` route on the shared reader and
+   `categoryRoute`, then prove complete member sets for all twelve categories in
+   both locales and the owner edit -> draft -> exact preview -> publish path.
+
 Next acceptance boundary: reliable conditional Payload writes and failure
 settlement, followed by Payload-backed localized categories and exact owner draft
 review. Existing category updates are immediately live; do not claim draft review
