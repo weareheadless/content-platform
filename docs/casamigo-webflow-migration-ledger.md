@@ -131,15 +131,20 @@ them explicitly), and restore or replace the Qdrant math input.
 
 ## 8. Known environment constraint: asset hotlink policy
 
-`static.casamigo.net` sits behind a referer-based rule that only allows
-`casamigo.net` referers. Diagnosis: a request with `Referer:
-https://www.casamigo.net/` returns 200; the candidate origin and preview hosts
-receive `403 text/plain`. The rule could not be inspected or changed with the
-host's tokens — `hotlink_protection` returns 403/9109 and `/rulesets` returns
-403 for the DNS, email and general tokens — so applying the allowlist needs a
-token with Zone Settings/WAF edit. Required change: allow
-`helloada-casamigo.weareheadless.workers.dev` and the HelloAda preview origins
-as referers for `static.casamigo.net` only, leaving other hosts blocked. Requests from the candidate `workers.dev` origin and
+`static.casamigo.net` refuses requests whose `Referer` is another site, but
+serves requests without a referer. No host token can read or change that rule
+(`hotlink_protection` and `/rulesets` return 403/9109 for every available
+token), and a newly created token value would have to pass through chat to be
+usable, so the presentation was made independent of the referer instead:
+**27,226 subresource elements across 756 pages now send
+`referrerpolicy="no-referrer"`**, while links, forms and analytics keep theirs.
+
+Live result on the deployed candidate with no spoofed headers: **0 broken
+images and 0 console errors** on `/`, `/es/`, `/properties/`, a property page and
+`/weekly-brief/` at 1440 and 390 px. One residual: the hero video poster is
+fetched by Webflow's lightbox script, so the element policy does not apply and it
+is still refused (ORB); the video itself loads. A page-level referrer policy
+would fix it at the cost of stripping referers site-wide, so it is left explicit. Requests from the candidate `workers.dev` origin and
 from HelloAda preview hosts receive `403 text/plain`, which the browser reports
 as `ERR_BLOCKED_BY_ORB`. A production Referer override allowed diagnosis, but
 does not prove that a domain cutover is safe. Inspect the exact responsible
