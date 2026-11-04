@@ -62,6 +62,7 @@ Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
 | Articles migrated | **19 Payload `posts` drafts created from the export, all `_status: draft`; 18 have the Spanish locale updated on the same document** (one article has no Spanish source page). Bodies are Lexical: 661 EN blocks plus 18 translated bodies, verified by readback (e.g. `bifurcated-markets…` → 33 EN blocks, 33 ES blocks, Spanish title) | pass (drafts) |
 | Article media | **99 images uploaded through the canonical bridge** with `article:<slug>:<n>` sourceIds, all with R2 URLs; every article's `unresolvedMedia` is empty | pass |
 | Article publication | Nothing published: every post is a draft awaiting owner review. One stray `debug-post-check` draft (id 1) was created while probing the gateway and must be deleted in admin | pending review |
+| Article presentation | `/blog` and `/blog/<slug>` are served by the scaffold's generic `BlogListingPresentation`, which renders HelloAda chrome rather than the approved Casamigo article design. A tenant composition matching the exported layout is required before publication; `/post` must stay until its replacements are live | **fail** |
 | Article media | The platform already has one canonical upload path (the owner bridge `/api/helloada/media/upload`). The service token may now drive that same path with an idempotent `sourceId`, reusing its validation, R2 storage and analysis scheduling. Unit-tested 6/6; live proof needs the next approved release | partial |
 | Other collections | prices (356), documentation (356), cities (14), reports (41), dashboards (12), widgets (12), listing types (3), bedrooms (10), property types (13), spotlight (1) are served only as exported HTML | **fail** |
 
@@ -130,8 +131,15 @@ them explicitly), and restore or replace the Qdrant math input.
 
 ## 8. Known environment constraint: asset hotlink policy
 
-`static.casamigo.net` sits behind a Cloudflare rule that only allows
-`casamigo.net` referers. Requests from the candidate `workers.dev` origin and
+`static.casamigo.net` sits behind a referer-based rule that only allows
+`casamigo.net` referers. Diagnosis: a request with `Referer:
+https://www.casamigo.net/` returns 200; the candidate origin and preview hosts
+receive `403 text/plain`. The rule could not be inspected or changed with the
+host's tokens — `hotlink_protection` returns 403/9109 and `/rulesets` returns
+403 for the DNS, email and general tokens — so applying the allowlist needs a
+token with Zone Settings/WAF edit. Required change: allow
+`helloada-casamigo.weareheadless.workers.dev` and the HelloAda preview origins
+as referers for `static.casamigo.net` only, leaving other hosts blocked. Requests from the candidate `workers.dev` origin and
 from HelloAda preview hosts receive `403 text/plain`, which the browser reports
 as `ERR_BLOCKED_BY_ORB`. A production Referer override allowed diagnosis, but
 does not prove that a domain cutover is safe. Inspect the exact responsible
