@@ -974,16 +974,18 @@ async def get_public_pulse_csv(days: int = 7, freshness_days: int = 90,
 def _public_news_item(item: dict) -> dict:
     """Fields needed to read a complete development update on Pulse/listings."""
     from lib.news_store import build_feed_html
+    from webflow.home_market_desk import self_hosted_gallery, self_hosted_html, self_hosted_image
+    gallery = self_hosted_gallery(item.get("gallery", []))
     return {
         "short_title": item.get("short_title", ""),
         "development_name": item.get("development_name", ""),
         "city": item.get("city", ""),
         "category": item.get("category", ""),
         "twitter_summary": item.get("twitter_summary", ""),
-        "html_body": build_feed_html(item),
-        "main_image": item.get("main_image", ""),
+        "html_body": self_hosted_html(build_feed_html(item)),
+        "main_image": self_hosted_image(str(item.get("main_image", ""))),
         "image_alt": item.get("image_alt", ""),
-        "gallery": item.get("gallery", []),
+        "gallery": gallery,
         "pdf_url": item.get("pdf_url", ""),
         "property_url": item.get("property_url", ""),
         "slug": item.get("slug", ""),

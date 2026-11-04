@@ -6,7 +6,7 @@ import html
 import re
 import unicodedata
 from typing import Any, Mapping
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 HOME_CITIES = (
@@ -18,6 +18,49 @@ HOME_CITIES = (
     ("Bacalar", "bacalar"),
 )
 MAX_BRIEF_AGE_DAYS = 14
+
+# The exported site's images now live on the tenant's own data host. The city
+# packages are generated from the catalog, which can still carry the old
+# Webflow CDN URL, so the public projection emits the self-hosted equivalent.
+WEBFLOW_CDN = "https://cdn.prod.website-files.com"
+SELF_HOSTED_ASSETS = "https://static.casamigo.net/assets/casamigo/webflow"
+
+
+def self_hosted_html(value: str) -> str:
+    """Rewrite Webflow CDN asset URLs embedded in generated article HTML."""
+    if not value or WEBFLOW_CDN not in value:
+        return value
+
+    def replace(match: re.Match) -> str:
+        rest = match.group(1) or ""
+        path = unquote(rest.split("?", 1)[0]).lstrip("/")
+        return f"{SELF_HOSTED_ASSETS}/{path}" if path else SELF_HOSTED_ASSETS
+
+    return re.sub(r"https://cdn\.prod\.website-files\.com(/[^\s\"'<>),&]+)?", replace, value)
+
+
+def self_hosted_gallery(gallery: Any) -> Any:
+    """Apply the asset mapping to a gallery list without changing its shape."""
+    if not isinstance(gallery, list):
+        return gallery
+    mapped = []
+    for entry in gallery:
+        if isinstance(entry, str):
+            mapped.append(self_hosted_image(entry))
+        elif isinstance(entry, dict):
+            mapped.append({**entry, "url": self_hosted_image(str(entry.get("url", "")))})
+        else:
+            mapped.append(entry)
+    return mapped
+
+
+def self_hosted_image(url: str) -> str:
+    """Map a Webflow CDN asset URL to the mirrored copy; leave others alone."""
+    parsed = urlparse(url)
+    if f"{parsed.scheme}://{parsed.netloc}" != WEBFLOW_CDN:
+        return url
+    path = unquote(parsed.path).lstrip("/")
+    return f"{SELF_HOSTED_ASSETS}/{path}" if path else url
 
 
 def _time(value: Any) -> datetime | None:
@@ -65,7 +108,7 @@ def _listing(item: Mapping[str, Any]) -> dict[str, Any] | None:
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.netloc.lower().removeprefix("www.") != "casamigo.net":
         return None
-    image = str(item.get("image_url") or "").strip()
+    image = self_hosted_image(str(item.get("image_url") or "").strip())
     if urlparse(image).scheme != "https":
         return None
     name = _clean(item.get("development_name"), 120)

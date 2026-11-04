@@ -143,3 +143,43 @@ def test_home_market_desk_can_fill_brochure_layout_with_four_valid_developments(
     listings = result["cities"][0]["listings"]
     assert len(listings) == 4
     assert [item["id"] for item in listings] == ["listing-1", "listing-2", "listing-3", "listing-4"]
+
+
+def test_listing_images_are_served_from_the_site_data_host():
+    from webflow.home_market_desk import self_hosted_image
+
+    assert self_hosted_image(
+        'https://cdn.prod.website-files.com/686dd0050aa32faae1548349/abc_10.webp'
+    ) == 'https://static.casamigo.net/assets/casamigo/webflow/686dd0050aa32faae1548349/abc_10.webp'
+    assert self_hosted_image(
+        'https://cdn.prod.website-files.com/686dd0040aa32faae15482d1%2Fabc.webp'
+    ) == 'https://static.casamigo.net/assets/casamigo/webflow/686dd0040aa32faae15482d1/abc.webp'
+    assert self_hosted_image('https://static.casamigo.net/property-images/wire/a.webp') == (
+        'https://static.casamigo.net/property-images/wire/a.webp')
+    assert self_hosted_image('') == ''
+
+
+def test_gallery_images_are_self_hosted_without_changing_shape():
+    from webflow.home_market_desk import self_hosted_gallery
+
+    mapped = self_hosted_gallery([
+        'https://cdn.prod.website-files.com/acc/two.webp',
+        {'url': 'https://cdn.prod.website-files.com/acc/three.webp', 'alt': 'Three'},
+        {'url': 'https://static.casamigo.net/property-images/wire/keep.webp'},
+    ])
+    assert mapped[0] == 'https://static.casamigo.net/assets/casamigo/webflow/acc/two.webp'
+    assert mapped[1] == {'url': 'https://static.casamigo.net/assets/casamigo/webflow/acc/three.webp', 'alt': 'Three'}
+    assert mapped[2]['url'] == 'https://static.casamigo.net/property-images/wire/keep.webp'
+    assert self_hosted_gallery('not-a-list') == 'not-a-list'
+
+
+def test_article_html_asset_links_are_self_hosted():
+    from webflow.home_market_desk import self_hosted_html
+
+    html = ('<a href="https://cdn.prod.website-files.com/acc/doc.pdf">doc</a>'
+            '<img src="https://cdn.prod.website-files.com/acc%2Fphoto.webp">')
+    mapped = self_hosted_html(html)
+    assert 'cdn.prod.website-files.com' not in mapped
+    assert 'https://static.casamigo.net/assets/casamigo/webflow/acc/doc.pdf' in mapped
+    assert 'https://static.casamigo.net/assets/casamigo/webflow/acc/photo.webp' in mapped
+    assert self_hosted_html('<p>plain</p>') == '<p>plain</p>'
