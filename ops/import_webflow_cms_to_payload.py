@@ -95,6 +95,10 @@ def categories(items: list[dict]) -> list[dict]:
 def products(items: list[dict], cities: dict[str, dict]) -> list[dict]:
     documents = []
     for item in items:
+        # Webflow does not serve archived or draft items; importing them would
+        # publish listings the source never showed.
+        if item.get('isArchived') or item.get('isDraft'):
+            continue
         data = item.get('fieldData') or {}
         name = str(data.get('name') or '').strip()
         slug = str(data.get('slug') or '').strip()
@@ -170,6 +174,8 @@ def localized_products(items: list[dict], cities: dict[str, dict],
     english = primary_slugs(primary)
     documents = []
     for item in items:
+        if item.get('isArchived') or item.get('isDraft'):
+            continue
         data = item.get('fieldData') or {}
         slug = str(data.get('slug') or '').strip()
         name = str(data.get('name') or '').strip()
@@ -193,8 +199,8 @@ def localized_products(items: list[dict], cities: dict[str, dict],
                 'description': summary[:300] if summary else None,
             },
         }
-        if city.get('name'):
-            document['location'] = {'city': str(city['name']).strip()}
+        # `location` is shared, not localized: writing it from the Spanish record
+        # overwrote the English city (two products changed city this way).
         documents.append({'lookupSlug': lookup, 'slug': slug,
                           'data': {k: v for k, v in document.items() if v is not None}})
     return documents
@@ -205,6 +211,8 @@ def localized_categories(items: list[dict], primary: list[dict]) -> list[dict]:
     english = primary_slugs(primary)
     documents = []
     for item in items:
+        if item.get('isArchived') or item.get('isDraft'):
+            continue
         data = item.get('fieldData') or {}
         name = str(data.get('name') or '').strip()
         slug = str(data.get('slug') or '').strip()
