@@ -173,6 +173,33 @@ Before staging any write:
 5. Verify category counts, pagination, localized URLs, product cards and owner
    revision preview against Payload, with no static category snapshot fallback.
 
+## Shared category reader (source, not yet released)
+
+`packages/helloada-payload-core/src/catalog/reader.ts`, exported as
+`@weareheadless/helloada-payload-core/catalog`, is now the one resolver for
+category membership:
+
+- `categoryCriteriaWhere(criteria)` narrows in SQL on `published`, `_status`,
+  `location.city`, `location.region`, inclusive `priceMinMinor` and exclusive
+  `priceMaxMinor`. `availability` is localized, so it is never a SQL filter.
+- `readCategoryMembers(payload, { criteria, locale, page, limit })` applies the
+  canonical `matchesCategoryCriteria` predicate to the narrowed set and returns
+  `{ total, page, pages, documents }`.
+- `categoryRoute(document, basePath)` builds the localized category URL and
+  refuses a missing slug or a relative base.
+
+Ordering contract, verified against the live grids rather than assumed: all
+twelve rendered collections are alphabetical by the **localized product slug**
+(12/12 exact). Sorting by the display name does not reproduce Aldea Zama, Region
+15 or Tulum pre-construction. Every source slug is lowercase `[a-z0-9-]`, so a
+plain database sort matches without client-side reordering.
+
+The module is inert until the package is published: the pinned artifact is
+`0.6.3`, whose `schema` entry does not export the predicate and which has no
+`./catalog` subpath. Shipping the reader therefore requires publishing
+`0.6.4` with that entry, then the category draft lifecycle migration, then a
+tenant release — each an explicit approval.
+
 ## Required approval and evidence
 
 Source preparation and local fixtures grant no permission to publish content,
