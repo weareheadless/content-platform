@@ -18,7 +18,7 @@ import random
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse, urlsplit
 
 from dotenv import load_dotenv
 import requests
@@ -49,14 +49,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-REQUIRED_ENV_KEYS =[
-    "WEBFLOW_API_KEY",
-    "WEBFLOW_SITE_ID",
-    "WEBFLOW_MARKETING_COLLECTION_ID", 
-    "WEBFLOW_BLOG_COLLECTION_ID",
-    "WEBFLOW_CITIES_COLLECTION_ID",
+REQUIRED_ENV_KEYS = [
     "GEMINI_API_KEY",
 ]
+if site_publish.webflow_configured():
+    REQUIRED_ENV_KEYS += [
+        "WEBFLOW_API_KEY",
+        "WEBFLOW_SITE_ID",
+        "WEBFLOW_MARKETING_COLLECTION_ID",
+        "WEBFLOW_BLOG_COLLECTION_ID",
+        "WEBFLOW_CITIES_COLLECTION_ID",
+    ]
 if os.getenv("REAI_SOURCE", "sql").strip().lower() != "sql":
     REQUIRED_ENV_KEYS += ["QDRANT_URL", "QDRANT_API_KEY"]
 
@@ -522,8 +525,44 @@ def resolve_schema_map(collection_id):
 
 # --- STEP 1: Fetch Monthly City Reports & URLs ---
 
+def site_city_reports() -> tuple:
+    """City baselines from the site's own SQL research store, without Webflow.
+
+    The Monday benchmark writes one payload per city; the city page URL comes
+    from the published route inventory so the report links stay canonical.
+    """
+    city_html_map = {}
+    city_url_map = {}
+    if sql_source is None or sql_source.source() != "sql":
+        logging.error("Site publication mode needs the SQL city briefs; none are available.")
+        return city_html_map, city_url_map
+    routes = {}
+    try:
+        from pathlib import Path
+        sitemap = Path(os.getenv("CASAMIGO_SITEMAP_URLS", "/mnt/storage/casamigo-export/latest/sitemap-urls.json"))
+        for url in json.loads(sitemap.read_text(encoding="utf-8")):
+            path = urlsplit(url).path.strip("/")
+            if path.startswith("cities/") and path.count("/") == 1:
+                routes[path.split("/")[1]] = url.rstrip("/")
+    except (OSError, ValueError) as error:
+        logging.warning("City route inventory unavailable: %s", error)
+    for brief in sql_source.city_brief_payloads():
+        city_name = str(brief.get("city_name") or "").strip()
+        if not city_name:
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "-", city_name.lower()).strip("-")
+        city_html_map[city_name] = json.dumps(
+            {key: brief.get(key) for key in ("market_stats", "trends", "last_updated")},
+            ensure_ascii=False, default=str)
+        city_url_map[city_name] = routes.get(slug, f"https://www.casamigo.net/cities/{slug}/")
+    logging.info("Loaded %d city baselines from the SQL research store.", len(city_html_map))
+    return city_html_map, city_url_map
+
+
 def fetch_city_reports() -> tuple:
     logging.info("Fetching Monthly City Reports to establish baseline Research...")
+    if not site_publish.webflow_configured():
+        return site_city_reports()
     url = f"https://api.webflow.com/v2/collections/{WEBFLOW_CITIES_COLLECTION_ID}/items"
     headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept-version": "1.0.0"}
     
@@ -883,13 +922,35 @@ def publish_weekly_report(
     if not title or not base_html: return False
 
     if not site_publish.webflow_configured():
-        path = site_publish.write_dataset("weekly-report", {
-            "title": title,
-            "summary": summary,
-            "html": base_html,
-            "image": main_image_url,
+        date_str = datetime.now().strftime('%Y-%m-%d')
+        slug = re.sub(r'[^a-z0-9\s-]', '', title.lower())
+        slug = re.sub(r'[\s-]+', '-', slug).strip('-')
+        final_slug = f"{slug}-{date_str}"
+        article = decorate_article_html(base_html)
+        article = normalize_market_brief_links(article, live_items or [])
+
+        es_title = translate_batch_with_gemini([title])[0]
+        es_summary = translate_batch_with_gemini([summary])[0] if summary else summary
+        es_html = translate_html_safely(article)
+        translated = bool(es_html) and es_html.strip() != article.strip()
+        if not translated:
+            logging.warning("Spanish translation unavailable; publishing the English body with translated=false.")
+
+        site_publish.write_localized_dataset("weekly-report", "en", {
+            "title": title, "summary": summary, "html": article,
+            "image": main_image_url, "slug": final_slug, "translated": True,
         })
-        logging.info("Webflow mirror retired; weekly report written to %s", path)
+        site_publish.write_localized_dataset("weekly-report", "es", {
+            "title": es_title or title,
+            "summary": es_summary or summary,
+            "html": es_html or article,
+            "image": main_image_url, "slug": final_slug, "translated": translated,
+        })
+        stored = site_publish.read_dataset("weekly-report") or {}
+        if not (stored.get("en") or {}).get("html") or not (stored.get("es") or {}).get("html"):
+            logging.error("Weekly report did not persist both locales; treating the run as failed.")
+            return False
+        logging.info("Webflow mirror retired; weekly report written for en and es: %s", final_slug)
         return True
 
     # Keep the generated article body as the source of truth while adding a

@@ -775,7 +775,9 @@ def webflow_listing_has_locale(item_id, locale_id):
     return available
 
 
-def update_webflow_item_content_with_retry(spotlight_id, listing_wf_id, html_content, plain_name, target_cms_locale_id):
+def update_webflow_item_content_with_retry(spotlight_id, listing_wf_id, html_content, plain_name,
+                                           target_cms_locale_id, locale_code="en",
+                                           property_url="", city="", dev_name=""):
     """
     Stage one localized CMS item using the current Webflow Data API v2
     collection-items endpoint, then verify the exact locale-specific values.
@@ -784,13 +786,21 @@ def update_webflow_item_content_with_retry(spotlight_id, listing_wf_id, html_con
     clean_locale_id = str(target_cms_locale_id).strip()
 
     if not site_publish.webflow_configured():
-        path = site_publish.write_dataset("daily-pick", {
-            "locale": clean_locale_id,
+        # One dataset holds both locales; writing it per pass would leave only
+        # whichever locale finished last.
+        path = site_publish.write_localized_dataset("daily-pick", locale_code, {
             "name": plain_name,
             "listing": listing_wf_id,
+            "propertyUrl": property_url,
+            "city": city,
+            "devName": dev_name,
             "html": html_content,
         })
-        logger.info("Webflow mirror retired; daily pick written to %s", path)
+        stored = (site_publish.read_dataset("daily-pick") or {}).get(locale_code) or {}
+        if stored.get("html") != html_content:
+            logger.error("Daily pick %s fragment did not persist exactly; refusing to continue.", locale_code)
+            return False
+        logger.info("Webflow mirror retired; daily pick %s written to %s", locale_code, path)
         return True
 
     # Current v2 updates use PATCH /items with an `items` array; the older
@@ -1506,17 +1516,70 @@ def publish_webflow_items(item_id, locale_ids, expected_locales):
         return False
 
 
+def prepare_alpha_candidate_site(candidate):
+    """Validate a pick when the catalog, not a CMS record, is the source of truth.
+
+    Same requirements as the Webflow path minus the CMS liveness check: the
+    property route must be canonical and at least two HTTPS photos must exist.
+    """
+    candidate["property_url"] = canonical_property_url(candidate.get("property_url"))
+    candidate["images"] = alpha_image_urls(candidate.get("images"))
+    if not candidate["property_url"] or len(candidate["images"]) < 2:
+        return False
+    required_positive = ("unit_price_usd", "size_m2", "price_m2", "market_m2")
+    if any(safe_float(candidate.get(key)) <= 0 for key in required_positive):
+        return False
+    return bool(str(candidate.get("dev_name") or "").strip())
+
+
+def publish_daily_pick_site(winner, ai_content, history):
+    """Publish both locale fragments to the site data host and verify them."""
+    property_url = canonical_property_url(winner.get("property_url"))
+    if not property_url:
+        logger.error("❌ Winner has no canonical property URL; refusing to publish.")
+        return
+    listing_id = winner.get("webflow_id") or ""
+    city = winner.get("city") or ""
+    dev_name = winner.get("dev_name") or ""
+
+    html_en = generate_html_widget(winner, ai_content, lang="en")
+    name_en = f"Analyst Pick - {dev_name}"
+    if not html_en or not update_webflow_item_content_with_retry(
+            None, listing_id, html_en, name_en, "en", "en", property_url, city, dev_name):
+        logger.error("❌ English fragment was not published; refusing to publish Spanish.")
+        return
+
+    html_es = generate_html_widget(winner, ai_content, lang="es")
+    name_es = f"Selección del Analista - {dev_name}"
+    if not html_es or not update_webflow_item_content_with_retry(
+            None, listing_id, html_es, name_es, "es", "es", property_url, city, dev_name):
+        logger.error("❌ Spanish fragment was not published; the pick is incomplete.")
+        return
+
+    published = site_publish.read_dataset("daily-pick") or {}
+    if (published.get("en") or {}).get("html") != html_en or (published.get("es") or {}).get("html") != html_es:
+        logger.error("❌ Published daily pick does not contain both locales; run not recorded.")
+        return
+
+    save_history(history, winner["dev_name"])
+    logger.info("🏁 Daily pick published for en and es: %s", property_url)
+
+
 def run_daily_pick():
     logger.info("🕵️ Starting Analyst's Scan...")
-    
-    # 0. DEBUG: Print current state
-    debug_print_collection_state()
+    site_mode = not site_publish.webflow_configured()
 
-    # 1. FIX SCHEMA
-    schema_updated = force_field_localization()
-    if schema_updated:
-        logger.info("⏳ Waiting 5 seconds for Schema changes to propagate...")
-        time.sleep(5)
+    if site_mode:
+        logger.info("📦 Site publication mode: no Webflow read or write is required.")
+    else:
+        # 0. DEBUG: Print current state
+        debug_print_collection_state()
+
+        # 1. FIX SCHEMA
+        schema_updated = force_field_localization()
+        if schema_updated:
+            logger.info("⏳ Waiting 5 seconds for Schema changes to propagate...")
+            time.sleep(5)
 
     configure_gemini()
     use_sql = sql_source is not None and sql_source.source() == "sql"
@@ -1536,17 +1599,22 @@ def run_daily_pick():
         benchmarks = load_market_trends(client)
     
     # Identify Locales
-    locales_map, site_id = get_site_locales()
-    if not locales_map or 'primary' not in locales_map:
-        logger.error("❌ Critical: Could not detect Primary Locale ID. Aborting.")
-        return
-    
-    cms_id_primary = locales_map['primary']
-    cms_id_secondary = locales_map.get('secondary_es')
+    if site_mode:
+        # The site's own locales are declared by the published pages, not by a
+        # Webflow CMS. The dataset is keyed by the page locale code.
+        cms_id_primary, cms_id_secondary = "en", "es"
+    else:
+        locales_map, site_id = get_site_locales()
+        if not locales_map or 'primary' not in locales_map:
+            logger.error("❌ Critical: Could not detect Primary Locale ID. Aborting.")
+            return
 
-    if not cms_id_secondary:
-        logger.error("❌ Critical: Spanish CMS locale is unavailable. Refusing to publish an English-only Alpha Pick.")
-        return
+        cms_id_primary = locales_map['primary']
+        cms_id_secondary = locales_map.get('secondary_es')
+
+        if not cms_id_secondary:
+            logger.error("❌ Critical: Spanish CMS locale is unavailable. Refusing to publish an English-only Alpha Pick.")
+            return
 
     logger.info(f"🌍 Configured Locales - Primary: {cms_id_primary} | Secondary: {cms_id_secondary}")
 
@@ -1595,6 +1663,18 @@ def run_daily_pick():
         candidates.sort(key=lambda x: calculate_analyst_score(x, active_strategy), reverse=True)
 
         for cand in candidates:
+            if site_mode:
+                # No CMS record gates the pick: the catalog facts and the
+                # canonical property URL are the requirement, and the published
+                # page is the same route the dataset links to.
+                if prepare_alpha_candidate_site(cand):
+                    winner = cand
+                    break
+                logger.info(
+                    "Skipping %s: no canonical property URL, required values, or 2+ valid photos.",
+                    cand.get("dev_name") or "candidate",
+                )
+                continue
             listing_item = fetch_active_webflow_listing(cand.get("webflow_id"))
             if listing_item and prepare_alpha_candidate(cand, listing_item):
                 if webflow_listing_has_locale(cand.get("webflow_id"), cms_id_secondary):
@@ -1624,7 +1704,10 @@ def run_daily_pick():
 
     # Generate Content
     ai_content = generate_analyst_content_multilingual(winner)
-    
+
+    if site_mode:
+        return publish_daily_pick_site(winner, ai_content, history)
+
     # -----------------------------------------------------------
     # WEBFLOW UPDATE LOGIC (FIXED)
     # -----------------------------------------------------------

@@ -151,8 +151,23 @@ def call(base_url: str, bearer: str, body: dict) -> tuple[int, dict]:
             return error.code, {'message': f'HTTP {error.code}'}
 
 
-def localized_products(items: list[dict], cities: dict[str, dict]) -> list[dict]:
-    """Spanish facts keyed by the shared route slug; the export has no cross-locale id."""
+def primary_slugs(items: list[dict]) -> dict[str, str]:
+    """Export records share one id across locales; that id is the only safe join."""
+    return {str(item.get('id')): str((item.get('fieldData') or {}).get('slug') or '').strip()
+            for item in items}
+
+
+def localized_products(items: list[dict], cities: dict[str, dict],
+                       primary: list[dict]) -> list[dict]:
+    """Spanish facts joined to the English document by shared export id.
+
+    Webflow lets a localized record carry its own slug (one property is
+    ``xexen-y-xakah-tulum`` in Spanish and ``xexen-xakah-tulum`` in English).
+    The translated slug is written to the localized ``slug`` field so the
+    Spanish route stays canonical, while ``lookupSlug`` identifies the English
+    document that already owns the shared fields.
+    """
+    english = primary_slugs(primary)
     documents = []
     for item in items:
         data = item.get('fieldData') or {}
@@ -160,6 +175,12 @@ def localized_products(items: list[dict], cities: dict[str, dict]) -> list[dict]
         name = str(data.get('name') or '').strip()
         if not slug or not name:
             continue
+        lookup = english.get(str(item.get('id')))
+        if not lookup:
+            raise ValueError(
+                f'Spanish record {item.get("id")} has no primary identity; refusing to guess by name')
+        if lookup == slug:
+            lookup = slug
         summary = text(data.get('meta-description-2')) or None
         city = cities.get(str(data.get('city-2') or ''), {})
         document = {
@@ -174,11 +195,41 @@ def localized_products(items: list[dict], cities: dict[str, dict]) -> list[dict]
         }
         if city.get('name'):
             document['location'] = {'city': str(city['name']).strip()}
-        documents.append({'slug': slug, 'data': {k: v for k, v in document.items() if v is not None}})
+        documents.append({'lookupSlug': lookup, 'slug': slug,
+                          'data': {k: v for k, v in document.items() if v is not None}})
+    return documents
+
+
+def localized_categories(items: list[dict], primary: list[dict]) -> list[dict]:
+    """Translated category copy; canonicalUrl is shared and is never rewritten here."""
+    english = primary_slugs(primary)
+    documents = []
+    for item in items:
+        data = item.get('fieldData') or {}
+        name = str(data.get('name') or '').strip()
+        slug = str(data.get('slug') or '').strip()
+        if not name or not slug:
+            continue
+        lookup = english.get(str(item.get('id')))
+        if not lookup:
+            raise ValueError(
+                f'Spanish category {item.get("id")} has no primary identity; refusing to guess by name')
+        document = {
+            'title': name,
+            'slug': slug,
+            'description': text(data.get('description'))[:2000] or None,
+        }
+        documents.append({'lookupSlug': lookup, 'slug': slug,
+                          'data': {k: v for k, v in document.items() if v is not None}})
     return documents
 
 
 def read_document(base_url: str, bearer: str, collection: str, locale: str, **params) -> dict | None:
+    """Return a document, or ``None`` only when the workspace says it is absent.
+
+    Authentication, authorization, WAF and gateway failures must not be read as
+    a missing document: that is how earlier import runs under-counted.
+    """
     query = urllib.parse.urlencode({'collection': collection, 'locale': locale, **params})
     request = urllib.request.Request(
         base_url.rstrip('/') + '/api/workspace/content?' + query,
@@ -188,8 +239,11 @@ def read_document(base_url: str, bearer: str, collection: str, locale: str, **pa
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.load(response)
-    except urllib.error.HTTPError:
-        return None
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise RuntimeError(
+            f'cannot read {collection}/{locale} {params}: HTTP {error.code}') from error
 
 
 def main() -> int:
@@ -254,31 +308,39 @@ def main() -> int:
 
 
 def spanish_pass(args) -> int:
-    documents = localized_products(
-        json.loads((CMS / 'property.items.es.json').read_text(encoding='utf-8')),
-        by_id(load_items('cities')),
-    )
+    collection = 'productCategories' if args.collection == 'categories' else 'products'
+    if args.collection == 'categories':
+        documents = localized_categories(
+            json.loads((CMS / 'collections.items.es.json').read_text(encoding='utf-8')),
+            load_items('collections'),
+        )
+    else:
+        documents = localized_products(
+            json.loads((CMS / 'property.items.es.json').read_text(encoding='utf-8')),
+            by_id(load_items('cities')),
+            load_items('property'),
+        )
     selected = documents[args.offset:args.offset + args.limit if args.limit else None]
-    print(f'spanish pass: {len(selected)} of {len(documents)} documents, apply={args.apply}')
+    print(f'spanish pass: {collection}: {len(selected)} of {len(documents)} documents, apply={args.apply}')
     if not args.apply:
         print(json.dumps(selected[:2], indent=2, ensure_ascii=False)[:2000])
         return 0
     bearer = token(args.tenant_env)
     updated = published = missing = failed = 0
     for index, document in enumerate(selected, start=1):
-        english = read_document(args.base_url, bearer, 'products', 'en', slug=document['slug'])
+        english = read_document(args.base_url, bearer, collection, 'en', slug=document['lookupSlug'])
         identifier = str(((english or {}).get('document') or {}).get('id') or '')
         if not identifier:
             missing += 1
             continue
-        spanish = read_document(args.base_url, bearer, 'products', 'es', id=identifier, draft='true')
+        spanish = read_document(args.base_url, bearer, collection, 'es', id=identifier, draft='true')
         expected = str((spanish or {}).get('documentHash') or '')
         if not expected:
             failed += 1
-            print(f'  [{index}] no Spanish draft hash for {document["slug"]}')
+            print(f'  [{index}] no Spanish draft hash for {document["lookupSlug"]}')
             continue
         status, body = call(args.base_url, bearer, {
-            'operation': 'update', 'collection': 'products', 'locale': 'es',
+            'operation': 'update', 'collection': collection, 'locale': 'es',
             'id': identifier, 'expectedHash': expected, 'data': document['data'],
         })
         if status != 200:
@@ -287,7 +349,7 @@ def spanish_pass(args) -> int:
             continue
         updated += 1
         status, body = call(args.base_url, bearer, {
-            'operation': 'publish', 'collection': 'products', 'locale': 'es',
+            'operation': 'publish', 'collection': collection, 'locale': 'es',
             'id': identifier, 'expectedHash': str(body.get('documentHash') or ''),
         })
         if status != 200:

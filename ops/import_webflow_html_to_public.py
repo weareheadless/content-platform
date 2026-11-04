@@ -13,7 +13,11 @@ import shutil
 from pathlib import Path
 
 RESERVED = {"admin", "api", "_next", "mail", "blog", "_helloada"}
-SKIP_PREFIXES = ("/mcp",)
+SKIP_PREFIXES = ("/mcp", "/es/mcp")
+
+
+def retired_path(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in SKIP_PREFIXES)
 
 
 def main() -> int:
@@ -38,7 +42,7 @@ def main() -> int:
         if first in RESERVED:
             skipped.append(relative)
             continue
-        if any(relative == p or relative.startswith(p + "/") for p in SKIP_PREFIXES):
+        if retired_path(relative):
             skipped.append(relative)
             continue
         target = public / relative.lstrip("/")

@@ -24,6 +24,13 @@ from qdrant_client import QdrantClient
 
 from webflow.blog_article_surface import public_source_url
 
+from lib import site_publish
+
+try:
+    from lib import sql_source
+except ImportError:  # legacy Qdrant path remains usable
+    sql_source = None
+
 load_dotenv()
 import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -163,6 +170,14 @@ def call_llm(prompt: str, temperature: float = 0.2):
     from lib.llm_utils import call_llm_with_retry
     return call_llm_with_retry(prompt=prompt, max_tokens=4096, json_mode=False)
 
+def call_gemini(prompt: str) -> str:
+    """Text response for the dashboard prompt; the model wrapper returns an object."""
+    response = call_llm(prompt)
+    text = getattr(response, "text", response)
+    if not text:
+        raise RuntimeError("the dashboard model returned no text")
+    return text
+
 def clean_json_response(raw_text: str) -> str:
     cleaned = re.sub(r'^```json\s*', '', raw_text.strip(), flags=re.IGNORECASE)
     return re.sub(r'```$', '', cleaned.strip())
@@ -170,7 +185,31 @@ def clean_json_response(raw_text: str) -> str:
 # --- Intelligence Fetching ---
 
 def get_published_properties():
-    """Fetches published properties from Webflow to extract explicit pricing and discard archived items."""
+    """Active developments with explicit price ranges, from the canonical source.
+
+    Webflow mode reads the CMS records the site publishes from. Site mode reads
+    the same catalog facts from the SQL development index, so the dashboard is
+    gated by active developments rather than by a Webflow collection.
+    """
+    if not site_publish.webflow_configured():
+        if sql_source is None or sql_source.source() != "sql":
+            logging.error("Site publication mode needs the SQL development index; none is available.")
+            return None
+        published_properties = {}
+        for entry in sql_source.development_index().values():
+            if str(entry.get("lifecycle_state") or "active") != "active":
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            price = entry.get("price") or {}
+            published_properties[name.lower()] = {
+                "min": price.get("price_min") or price.get("general"),
+                "max": price.get("price_max") or price.get("general"),
+            }
+        logging.info("Loaded %d active developments from the SQL catalog.", len(published_properties))
+        return published_properties
+
     logging.info("Fetching published properties from Webflow for strict cross-reference...")
     url = f"https://api.webflow.com/v2/collections/{WEBFLOW_PROPERTIES_COLLECTION_ID}/items"
     headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept-version": "1.0.0"}
@@ -219,7 +258,34 @@ def get_published_properties():
     return published_properties
 
 
+def fetch_recent_promo_pulses_sql() -> list:
+    """Promo feed from the SQL wire store; the shape matches the Qdrant branch."""
+    if sql_source is None or sql_source.source() != "sql":
+        logging.error("Site publication mode needs the SQL wire store; none is available.")
+        return []
+    pulses = []
+    for item in sql_source.recent_news(days=14, limit=8)[:4]:
+        text = str(item.get("twitter_summary") or "")
+        timestamp = str(item.get("timestamp") or "")
+        try:
+            days_ago = (datetime.now(timezone.utc)
+                        - datetime.fromisoformat(timestamp.replace("Z", "+00:00"))).days
+        except (TypeError, ValueError):
+            days_ago = 0
+        pulses.append({
+            "title": item.get("short_title") or "Promo Update",
+            "city": item.get("city") or "Riviera Maya",
+            "text": text[:150] + "..." if len(text) > 150 else text,
+            "days_ago": "Today" if days_ago == 0 else f"{days_ago} days ago",
+            "news_url": item.get("property_url") or "",
+        })
+    logging.info("Loaded %d promo items from the SQL wire store.", len(pulses))
+    return pulses
+
+
 def fetch_recent_promo_pulses() -> list:
+    if not site_publish.webflow_configured():
+        return fetch_recent_promo_pulses_sql()
     logging.info("Fetching Promo Intelligence Feed (Last 14 Days) from Qdrant...")
     from lib.news_store import fetch_promo_pulses
 
@@ -632,13 +698,27 @@ HTML SKELETON TO POPULATE:
         logging.error(f"Failed to parse Gemini output: {e}")
         return None
 
-# --- Webflow Push ---
+# --- Publication ---
 def push_dashboard_to_webflow(dashboard_data: dict):
     if not dashboard_data: return False
     title = dashboard_data.get('title')
     html_body = dashboard_data.get('html_body')
     slug = f"live-screener-{int(time.time())}"
-    
+
+    if not site_publish.webflow_configured():
+        path = site_publish.write_dataset("daily-dashboard", {
+            "title": title,
+            "slug": slug,
+            "html": html_body,
+            "generatedFor": datetime.now(timezone.utc).isoformat(),
+        })
+        stored = (site_publish.read_dataset("daily-dashboard") or {})
+        if stored.get("html") != html_body:
+            logging.error("Dashboard dataset did not persist exactly; treating the run as failed.")
+            return False
+        logging.info("Webflow mirror retired; dashboard written to %s", path)
+        return True
+
     logging.info(f"Pushing '{title}' to Webflow...")
     url = f"https://api.webflow.com/v2/collections/{WEBFLOW_DASHBOARD_COLLECTION_ID}/items/live"
     headers = {"Authorization": f"Bearer {WEBFLOW_API_KEY}", "accept-version": "1.0.0", "content-type": "application/json"}
@@ -658,13 +738,14 @@ def push_dashboard_to_webflow(dashboard_data: dict):
         return False
 
 if __name__ == '__main__':
-    if not WEBFLOW_DASHBOARD_COLLECTION_ID:
-        logging.critical("Missing WEBFLOW_DASHBOARD_COLLECTION_ID.")
-        sys.exit(1)
-        
-    if not WEBFLOW_PROPERTIES_COLLECTION_ID:
-        logging.critical("CRITICAL: Missing WEBFLOW_PROPERTIES_COLLECTION_ID in environment variables. Cannot fetch prices or verify active items.")
-        sys.exit(1)
+    if site_publish.webflow_configured():
+        if not WEBFLOW_DASHBOARD_COLLECTION_ID:
+            logging.critical("Missing WEBFLOW_DASHBOARD_COLLECTION_ID.")
+            sys.exit(1)
+
+        if not WEBFLOW_PROPERTIES_COLLECTION_ID:
+            logging.critical("CRITICAL: Missing WEBFLOW_PROPERTIES_COLLECTION_ID in environment variables. Cannot fetch prices or verify active items.")
+            sys.exit(1)
         
     try:
         qc = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
@@ -675,6 +756,14 @@ if __name__ == '__main__':
     published_properties = get_published_properties()
     pulses = fetch_recent_promo_pulses()
     qdrant_math = calculate_strict_qdrant_math(qc, pulses, published_properties)
+    if not qdrant_math or not any(qdrant_math.get(key) for key in ("arbitrage", "value", "promos")):
+        logging.critical("No dashboard data was computed; refusing to publish an empty terminal.")
+        sys.exit(1)
     dashboard_data = generate_terminal_html(pulses, qdrant_math)
-    
-    push_dashboard_to_webflow(dashboard_data)
+    if not dashboard_data or not dashboard_data.get("html_body"):
+        logging.critical("The dashboard model returned no usable body; refusing to publish.")
+        sys.exit(1)
+
+    if not push_dashboard_to_webflow(dashboard_data):
+        logging.critical("Dashboard publication failed.")
+        sys.exit(1)

@@ -61,17 +61,36 @@ def call(base_url: str, bearer: str, path: str, body: dict | None = None) -> tup
 def lookup(base_url: str, bearer: str, collection: str, slug: str) -> dict | None:
     query = urllib.parse.urlencode({'collection': collection, 'locale': 'en', 'slug': slug})
     status, body = call(base_url, bearer, '/api/workspace/content?' + query)
-    return body.get('document') if status == 200 else None
+    if status == 404:
+        return None
+    if status != 200:
+        raise RuntimeError(f'cannot read {collection}/{slug}: HTTP {status}')
+    return body.get('document')
+
+
+def stage_category(base_url: str, bearer: str, product_id, category_id, expected: str) -> dict:
+    status, body = call(base_url, bearer, '/api/workspace/content', {
+        'operation': 'update', 'collection': 'products', 'locale': 'en',
+        'id': product_id, 'expectedHash': expected,
+        'data': {'category': category_id},
+    })
+    if status != 200 or not body.get('documentHash'):
+        raise RuntimeError(f'category draft update failed for product {product_id}: HTTP {status}')
+    return body
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--publish-reviewed', action='store_true',
+                        help='Publish staged revisions only with explicit owner approval')
     parser.add_argument('--limit', type=int, default=0)
     parser.add_argument('--site', type=Path, default=DEFAULT_SITE)
     parser.add_argument('--tenant-env', type=Path, default=DEFAULT_TENANT_ENV)
     parser.add_argument('--base-url', default=DEFAULT_BASE_URL)
     args = parser.parse_args()
+    if args.publish_reviewed and not args.apply:
+        parser.error('--publish-reviewed requires --apply')
 
     members = membership(args.site)
     counts: dict[str, int] = {}
@@ -100,7 +119,12 @@ def main() -> int:
             print(f'  [{index}] product not found: {slug}')
             continue
         current = product.get('category')
+        current_id = current.get('id') if isinstance(current, dict) else current
         if current not in (None, '', 0, {}):
+            if current_id != category_ids[collection]:
+                failed += 1
+                print(f'  [{index}] existing category conflicts for {slug}; refusing to overwrite')
+                continue
             linked += 1
             continue
         if not args.apply:
@@ -113,23 +137,25 @@ def main() -> int:
             failed += 1
             print(f'  [{index}] no draft hash for {slug}: {status}')
             continue
-        # The draft write persists the relationship even though the gateway's
-        # field round-trip reports a mismatch for populated relations, so the
-        # draft is read back and checked before it is published.
-        call(args.base_url, bearer, '/api/workspace/content', {
-            'operation': 'update', 'collection': 'products', 'locale': 'en',
-            'id': product['id'], 'expectedHash': expected,
-            'data': {'category': category_ids[collection]},
-        })
+        try:
+            staged = stage_category(args.base_url, bearer, product['id'], category_ids[collection], expected)
+        except RuntimeError as error:
+            failed += 1
+            print(f'  [{index}] {error}')
+            continue
         status, body = call(args.base_url, bearer,
                             '/api/workspace/content?collection=products&locale=en&id='
                             + str(product['id']) + '&draft=true')
         draft = (body or {}).get('document') or {}
         stored = draft.get('category')
         stored_id = stored.get('id') if isinstance(stored, dict) else stored
-        if status != 200 or stored_id != category_ids[collection]:
+        if (status != 200 or stored_id != category_ids[collection]
+                or body.get('documentHash') != staged['documentHash']):
             failed += 1
             print(f'  [{index}] draft did not take the category for {slug}: {status}')
+            continue
+        if not args.publish_reviewed:
+            print(f'  [{index}] staged draft only: {slug}')
             continue
         status, body = call(args.base_url, bearer, '/api/workspace/content', {
             'operation': 'publish', 'collection': 'products', 'locale': 'en',
