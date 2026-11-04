@@ -77,6 +77,56 @@ because the `/tmp` tmpfs filled with pytest basetemps; the directories were
 removed and the same selection passed 162/162 and then the full suite). Core
 package: 55 tests pass, `tsc` clean.
 
+## Released 2026-11-04: reliable writes, core 0.6.4, category drafts
+
+Three releases were approved and executed through the canonical queue.
+
+| Release | Tenant source | Worker version | Result |
+| --- | --- | --- | --- |
+| `rel-20261104221216-8834a4cb` | `52cbdfb` | `f9719eac-f232-4c65-8e72-1466e20095e3` | core 0.6.4, revision 12, migration `20261104_190000_category_drafts` |
+| `rel-20261104223218-8744a4fe` | `689f922` | `49ad3463-7b55-42cc-837b-17edbfabeccb` | migration `20261104_220000_category_version_backfill` |
+
+`/api/health` reports schema revision **12**, core **0.6.4**, release
+`689f9225`, migration head `f26119518aa784ec898735a4a4e43e1864a4867e187f8f46c7d51606002d336b`.
+
+**Live proof of the write fix.** A product update carrying an unsupported field
+returns `400 products contains unsupported fields: bogusField`, and the very next
+category write returns `200`. Before the fix that rejection stranded
+`payload:content` in `writing` and every later edit was refused until the row was
+repaired by hand.
+
+**Live proof of the category lifecycle.** The workspace draft list returns all
+**12 categories in EN and 12 in ES** (the backfill writes the missing version
+rows). A draft title change leaves the public category unchanged, and restoring
+the draft restores the reviewed state; nothing was published.
+
+**Live data check.** All 12 categories are `_status = 'published'`; the two
+version tables exist with the expected shape; the 17 empty category section
+tables are gone; the ledger carries all nine migrations.
+
+Two defects were caught by executing migrations rather than reviewing them:
+the first `_status` backfill used `WHERE _status IS NULL` after the column had
+just been created with a `draft` default (it would have unpublished all twelve
+categories), and enabling drafts left pre-existing documents without version
+rows, so the draft list was empty until a backfill existed.
+
+## Still open for managed categories
+
+Public `/collections/<slug>/` pages still serve the static snapshots. Serving
+them from Payload needs, in one reviewed change:
+
+1. The static presentation handler currently claims every path except
+   `/admin|/api|/mail|/_next|/blog|/_helloada|/helloada-preview`. Category URLs
+   are not excluded, so the Next route never runs. The exclusion has to come
+   from the tenant's declared managed bases, not a hardcoded list, so other
+   static tenants keep their pages.
+2. A tenant route and composition on `readCategoryMembers` +
+   `categoryRoute` from `@weareheadless/helloada-payload-core/catalog`,
+   preserving the approved layout, EN/ES slugs, pagination and product links.
+3. Acceptance: complete member sets (zero missing/extra) for all twelve
+   categories in both locales, plus the owner edit -> draft -> exact preview ->
+   publish path on a real category.
+
 ## Ordered release request (each step needs its own approval)
 
 1. Publish `@weareheadless/helloada-payload-core@0.6.4` from
