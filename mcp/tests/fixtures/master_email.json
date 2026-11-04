@@ -1,0 +1,2209 @@
+{
+ "archived": false,
+ "clonedFrom": "203947090014",
+ "content": {
+  "flexAreas": {
+   "main": {
+    "boxFirstElementIndex": null,
+    "boxLastElementIndex": null,
+    "boxed": false,
+    "isSingleColumnFullWidth": false,
+    "sections": [
+     {
+      "columns": [
+       {
+        "id": "column-section-0-0",
+        "widgets": [
+         "module-0-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-0",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-1-0",
+        "widgets": [
+         "module-1-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-1",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-2-0",
+        "widgets": [
+         "module-2-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-2",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-3-0",
+        "widgets": [
+         "module-3-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-3",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-21-image-0",
+        "widgets": [
+         "module-21-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-21-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-21-0",
+        "widgets": [
+         "module-21-1-0",
+         "module-21-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-21",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-22-image-0",
+        "widgets": [
+         "module-22-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-22-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-22-0",
+        "widgets": [
+         "module-22-1-0",
+         "module-22-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-22",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-23-image-0",
+        "widgets": [
+         "module-23-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-23-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-23-0",
+        "widgets": [
+         "module-23-1-0",
+         "module-23-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-23",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-30-0",
+        "widgets": [
+         "module-30-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-30",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-10-image-0",
+        "widgets": [
+         "module-10-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-10-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-10-0",
+        "widgets": [
+         "module-10-1-0",
+         "module-10-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-10",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-11-image-0",
+        "widgets": [
+         "module-11-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-11-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-11-0",
+        "widgets": [
+         "module-11-1-0",
+         "module-11-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-11",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-12-image-0",
+        "widgets": [
+         "module-12-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-12-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-12-0",
+        "widgets": [
+         "module-12-1-0",
+         "module-12-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-12",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-13-image-0",
+        "widgets": [
+         "module-13-0-0"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-13-image",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-13-0",
+        "widgets": [
+         "module-13-1-0",
+         "module-13-1-1"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-13",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-40-0",
+        "widgets": [
+         "module-40-0-0",
+         "module-40-0-1",
+         "module-40-0-2"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-40",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     },
+     {
+      "columns": [
+       {
+        "id": "column-section-9-0",
+        "widgets": [
+         "module-9-0-2"
+        ],
+        "width": 12
+       }
+      ],
+      "id": "section-9",
+      "path": null,
+      "style": {
+       "backgroundColor": "#fffefa",
+       "backgroundImage": null,
+       "backgroundImageType": null,
+       "backgroundType": "FULL",
+       "breakpointStyles": {
+        "default": {
+         "backgroundColor": "#fffefa",
+         "backgroundImage": null,
+         "backgroundImageType": null,
+         "backgroundType": "FULL",
+         "borderBottom": null,
+         "borderBottomLeftRadius": null,
+         "borderBottomRightRadius": null,
+         "borderLeft": null,
+         "borderRight": null,
+         "borderTop": null,
+         "borderTopLeftRadius": null,
+         "borderTopRightRadius": null,
+         "hidden": null,
+         "marginBottom": null,
+         "marginTop": null,
+         "paddingBottom": "0px",
+         "paddingTop": "0px",
+         "verticalAlign": null
+        }
+       },
+       "paddingBottom": "0px",
+       "paddingTop": "0px",
+       "stack": "LEFT_TO_RIGHT"
+      }
+     }
+    ]
+   }
+  },
+  "styleSettings": {
+   "backgroundColor": "#f7f6f2",
+   "backgroundImageType": "REPEAT",
+   "bodyBorderColor": "#cbd6e2",
+   "bodyBorderColorChoice": "BORDER_MANUAL",
+   "bodyBorderWidth": 1.0,
+   "bodyColor": "#fffefa",
+   "buttonStyleSettings": {
+    "backgroundColor": "#fbdfdb",
+    "cornerRadius": null,
+    "fontStyle": {
+     "bold": false,
+     "color": "#f1594c",
+     "font": "Helvetica,Arial,sans-serif",
+     "italic": false,
+     "size": 16,
+     "underline": false
+    }
+   },
+   "dividerStyleSettings": {
+    "color": {
+     "color": "#f1594c",
+     "opacity": 100
+    }
+   },
+   "headingOneFont": {
+    "color": "#23362e",
+    "font": "Georgia,Times New Roman,serif",
+    "size": 36
+   },
+   "headingTwoFont": {
+    "color": "#23362e",
+    "font": "Georgia,Times New Roman,serif",
+    "size": 28
+   },
+   "linksFont": {
+    "bold": false,
+    "color": "#23362e",
+    "italic": false,
+    "underline": false
+   },
+   "primaryFont": "Arial,Helvetica,sans-serif",
+   "primaryFontColor": "#222923",
+   "primaryFontSize": 16.0,
+   "secondaryFont": "Arial,Helvetica,sans-serif",
+   "secondaryFontColor": "#696b63",
+   "secondaryFontSize": 12.0
+  },
+  "templatePath": "@hubspot/email/dnd/announcement_2.html",
+  "widgets": {
+   "module-0-0-0": {
+    "body": {
+     "alignment": "center",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "18px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "36px"
+     },
+     "img": {
+      "alt": "susilogo-wide",
+      "height": 150,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/susilogo-wide.png",
+      "width": 500
+     },
+     "lineNumber": 62,
+     "link": "https://www.susimacdonald.com",
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": -997,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 0,
+      "corner_radius_unit": "%"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-0-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-0-0-0",
+    "order": 1,
+    "smart_type": null,
+    "styles": {
+     "breakpointStyles": {
+      "default": {
+       "hidden": false
+      },
+      "mobile": {
+       "hidden": false
+      }
+     }
+    },
+    "type": "module"
+   },
+   "module-1-0-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "2px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "4px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Riviera Maya \u00b7 Market intelligence</p><h1 style=\"font-family: Georgia,Times New Roman,serif; font-size: 30px; line-height: 128%; letter-spacing: -0.4px; color: #23362e; margin: 0;\">Newsletter headline slot</h1>",
+     "lineNumber": 1,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 10
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-1-0-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-1-0-0",
+    "order": 1,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-10-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 8,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "img": {
+      "alt": "DSCF9599",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/DSCF9599.jpg",
+      "width": 520
+     },
+     "lineNumber": 14,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 140,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 8,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-10-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-10-0-0",
+    "order": 14,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-10-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Featured property</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 21px; line-height: 132%; color: #222923; margin: 0 0 6px;\">Listing 1 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 12px; letter-spacing: 1.6px; text-transform: uppercase; color: #c7b66f; margin: 0 0 8px;\">USD 000,000 &middot; Location</p><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Listing description slot.</p>",
+     "lineNumber": 15,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 150
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-10-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-10-1-0",
+    "order": 15,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-10-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "14px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 16,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 160,
+     "text": "View the listing"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-10-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-10-1-1",
+    "order": 16,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-11-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 8,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "img": {
+      "alt": "FACHADA NOCHE",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/FACHADA%20NOCHE.jpg",
+      "width": 520
+     },
+     "lineNumber": 17,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 170,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 8,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-11-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-11-0-0",
+    "order": 17,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-11-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Featured property</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 21px; line-height: 132%; color: #222923; margin: 0 0 6px;\">Listing 2 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 12px; letter-spacing: 1.6px; text-transform: uppercase; color: #c7b66f; margin: 0 0 8px;\">USD 000,000 &middot; Location</p><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Listing description slot.</p>",
+     "lineNumber": 18,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 180
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-11-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-11-1-0",
+    "order": 18,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-11-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "14px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 19,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 190,
+     "text": "View the listing"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-11-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-11-1-1",
+    "order": 19,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-12-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 8,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "img": {
+      "alt": "susilogo-wide",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/susilogo-wide.png",
+      "width": 520
+     },
+     "lineNumber": 20,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 200,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 8,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-12-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-12-0-0",
+    "order": 20,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-12-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Featured property</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 21px; line-height: 132%; color: #222923; margin: 0 0 6px;\">Listing 3 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 12px; letter-spacing: 1.6px; text-transform: uppercase; color: #c7b66f; margin: 0 0 8px;\">USD 000,000 &middot; Location</p><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Listing description slot.</p>",
+     "lineNumber": 21,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 210
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-12-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-12-1-0",
+    "order": 21,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-12-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "14px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 22,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 220,
+     "text": "View the listing"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-12-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-12-1-1",
+    "order": 22,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-13-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 8,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "img": {
+      "alt": "DSCF9599",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/DSCF9599.jpg",
+      "width": 520
+     },
+     "lineNumber": 23,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 230,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 8,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-13-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-13-0-0",
+    "order": 23,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-13-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "8px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Featured property</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 21px; line-height: 132%; color: #222923; margin: 0 0 6px;\">Listing 4 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 12px; letter-spacing: 1.6px; text-transform: uppercase; color: #c7b66f; margin: 0 0 8px;\">USD 000,000 &middot; Location</p><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Listing description slot.</p>",
+     "lineNumber": 24,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 240
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-13-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-13-1-0",
+    "order": 24,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-13-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "14px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 25,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 250,
+     "text": "View the listing"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-13-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-13-1-1",
+    "order": 25,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-2-0-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "18px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 175%; color: #222923; margin: 0 0 10px;\">Intro paragraph slot.</p>",
+     "lineNumber": 2,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 20
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-2-0-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-2-0-0",
+    "order": 2,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-21-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 2,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "12px"
+     },
+     "img": {
+      "alt": "FACHADA NOCHE",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/FACHADA%20NOCHE.jpg",
+      "width": 520
+     },
+     "lineNumber": 4,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 40,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 2,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-21-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-21-0-0",
+    "order": 4,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-21-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "10px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Market intel</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 20px; line-height: 134%; color: #222923; margin: 0 0 6px;\">Article 1 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Article summary slot.</p>",
+     "lineNumber": 5,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 50
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-21-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-21-1-0",
+    "order": 5,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-21-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "16px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 6,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 60,
+     "text": "Read the analysis"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-21-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-21-1-1",
+    "order": 6,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-22-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 2,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "12px"
+     },
+     "img": {
+      "alt": "susilogo-wide",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/susilogo-wide.png",
+      "width": 520
+     },
+     "lineNumber": 7,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 70,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 2,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-22-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-22-0-0",
+    "order": 7,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-22-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "10px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Market intel</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 20px; line-height: 134%; color: #222923; margin: 0 0 6px;\">Article 2 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Article summary slot.</p>",
+     "lineNumber": 8,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 80
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-22-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-22-1-0",
+    "order": 8,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-22-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "16px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 9,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 90,
+     "text": "Read the analysis"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-22-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-22-1-1",
+    "order": 9,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-23-0-0": {
+    "body": {
+     "alignment": "center",
+     "corner_radius": 2,
+     "corner_radius_unit": "px",
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "12px"
+     },
+     "img": {
+      "alt": "DSCF9599",
+      "height": 340,
+      "src": "https://21881116.fs1.hubspotusercontent-na1.net/hubfs/21881116/DSCF9599.jpg",
+      "width": 520
+     },
+     "lineNumber": 10,
+     "module_id": 1367093,
+     "parent_widget_container": null,
+     "path": "@hubspot/image_email",
+     "schema_version": 2,
+     "startPosition": 100,
+     "stretch_on_mobile": true,
+     "style": {
+      "alignment": "center",
+      "corner_radius": 2,
+      "corner_radius_unit": "px"
+     }
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-23-0-0",
+    "label": null,
+    "module_id": 1367093,
+    "name": "module-23-0-0",
+    "order": 10,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-23-1-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "4px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "10px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 10px; font-weight: bold; letter-spacing: 2.4px; text-transform: uppercase; color: #827647; margin: 0 0 10px;\">Market intel</p><h3 style=\"font-family: Georgia,Times New Roman,serif; font-size: 20px; line-height: 134%; color: #222923; margin: 0 0 6px;\">Article 3 title</h3><p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 165%; color: #222923; margin: 0;\">Article summary slot.</p>",
+     "lineNumber": 11,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 110
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-23-1-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-23-1-0",
+    "order": 11,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-23-1-1": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "16px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 12,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 120,
+     "text": "Read the analysis"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-23-1-1",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-23-1-1",
+    "order": 12,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-3-0-0": {
+    "body": {
+     "alignment": "center",
+     "color": {
+      "color": "#c7b66f",
+      "opacity": 100
+     },
+     "css_class": "dnd-module",
+     "height": 1,
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "16px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 3,
+     "line_type": "solid",
+     "module_id": 2191110,
+     "parent_widget_container": null,
+     "path": "@hubspot/email_divider",
+     "schema_version": 2,
+     "startPosition": 30,
+     "width": 100
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-3-0-0",
+    "label": null,
+    "module_id": 2191110,
+    "name": "module-3-0-0",
+    "order": 3,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-30-0-0": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "10px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "6px"
+     },
+     "html": "<p style=\"font-family: Arial,Helvetica,sans-serif; font-size: 15px; line-height: 175%; color: #222923; margin: 0;\">Bridge paragraph slot: the connection between the analysis and the property.</p>",
+     "lineNumber": 13,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 130
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-30-0-0",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-30-0-0",
+    "order": 13,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-40-0-0": {
+    "body": {
+     "alignment": "center",
+     "color": {
+      "color": "#c7b66f",
+      "opacity": 100
+     },
+     "css_class": "dnd-module",
+     "height": 1,
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "14px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "14px"
+     },
+     "lineNumber": 26,
+     "line_type": "solid",
+     "module_id": 2191110,
+     "parent_widget_container": null,
+     "path": "@hubspot/email_divider",
+     "schema_version": 2,
+     "startPosition": 260,
+     "width": 100
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-40-0-0",
+    "label": null,
+    "module_id": 2191110,
+    "name": "module-40-0-0",
+    "order": 26,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-40-0-1": {
+    "body": {
+     "css_class": "dnd-module",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "12px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "html": "<h2 style=\"font-family: Georgia,Times New Roman,serif; font-size: 21px; line-height: 135%; color: #23362e; margin: 0;\">Talking through your own situation</h2>",
+     "lineNumber": 27,
+     "module_id": 1155639,
+     "parent_widget_container": null,
+     "path": "@hubspot/rich_text",
+     "schema_version": 2,
+     "startPosition": 270
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-40-0-1",
+    "label": null,
+    "module_id": 1155639,
+    "name": "module-40-0-1",
+    "order": 27,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-40-0-2": {
+    "body": {
+     "alignment": "left",
+     "background_color": "#f6e995",
+     "corner_radius": 4,
+     "css_class": "dnd-module",
+     "destination": "https://www.susimacdonald.com/service-page/book-a-free-consultation-with-susi",
+     "font_style": {
+      "color": "#171714",
+      "font": "Arial,Helvetica,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": true,
+       "italic": false,
+       "underline": false
+      }
+     },
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "26px",
+      "padding-left": "40px",
+      "padding-right": "40px",
+      "padding-top": "0px"
+     },
+     "lineNumber": 28,
+     "make_full_width": false,
+     "module_id": 1976948,
+     "parent_widget_container": null,
+     "path": "@hubspot/button_email",
+     "schema_version": 2,
+     "startPosition": 280,
+     "text": "Book a call with Susi"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-40-0-2",
+    "label": null,
+    "module_id": 1976948,
+    "name": "module-40-0-2",
+    "order": 28,
+    "smart_type": null,
+    "styles": {},
+    "type": "module"
+   },
+   "module-9-0-2": {
+    "body": {
+     "align": "center",
+     "css_class": "dnd-module",
+     "display": "default",
+     "font": {
+      "color": "{{is_ungated_for_email_branded_templates && style_settings.initial_source == 'BRANDED_TEMPLATE' ? style_settings.primary_font_color : '#1e1e1e'}}",
+      "font": "Arial, sans-serif",
+      "size": {
+       "units": "px",
+       "value": 16
+      }
+     },
+     "footer_html": "<p style=\"font-size: 16px; line-height: 125%;\"><span style=\"color: #1e1e1e; font-family: Helvetica, Arial, sans-serif;\">{{site_settings.company_name}}, {{site_settings.company_street_address_1}}, {{site_settings.company_street_address_2}}, {{site_settings.company_city}},{{site_settings.company_state}},{{site_settings.company_zip}},{{site_settings.company_country}},{{site_settings.company_phone}}</span></p>\n<p><span style=\"font-family: Helvetica, Arial, sans-serif;\">&nbsp;</span></p>\n<p style=\"font-size: 15px; line-height: 125%;\"><span style=\"color: #1e1e1e; font-family: Helvetica, Arial, sans-serif;\"><a href=\"{{ unsubscribe_link_all }}\" style=\"color: #1e1e1e;\" data-unsubscribe=\"true\">Unsubscribe</a> &nbsp;&nbsp;<a href=\"{{ unsubscribe_link }}\" style=\"color: #1e1e1e;\" data-unsubscribe=\"true\">Manage preferences</a></span></p>",
+     "hs_enable_module_padding": true,
+     "hs_wrapper_css": {
+      "padding-bottom": "10px",
+      "padding-left": "20px",
+      "padding-right": "20px",
+      "padding-top": "10px"
+     },
+     "lineNumber": 534,
+     "link_font": {
+      "color": "{{is_ungated_for_email_branded_templates && style_settings.initial_source == 'BRANDED_TEMPLATE' ? style_settings.primary_font_color : '#1e1e1e'}}",
+      "font": "Helvetica,Arial,sans-serif",
+      "size": {
+       "units": "px",
+       "value": 15
+      },
+      "styles": {
+       "bold": false,
+       "italic": false,
+       "underline": true
+      }
+     },
+     "parent_widget_container": null,
+     "path": "@hubspot/email_footer",
+     "schema_version": 2,
+     "startPosition": -481,
+     "unsubscribe_link_type": "both"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "module-9-0-2",
+    "label": null,
+    "module_id": 2869621,
+    "name": "module-9-0-2",
+    "order": 35,
+    "smart_type": null,
+    "styles": {
+     "breakpointStyles": {
+      "default": {
+       "hidden": false
+      },
+      "mobile": {
+       "hidden": false
+      }
+     }
+    },
+    "type": "module"
+   },
+   "preview_text": {
+    "body": {
+     "value": "Thank you for being with us,\u00a0{{ personalization_token('contact.eyemagine_wix_contact_id', 'S') }}. Wishing you a magical New Year!"
+    },
+    "child_css": {},
+    "css": {},
+    "id": "preview_text",
+    "label": "Preview Text <span class=help-text>This will be used as the preview text that displays in some email clients</span>",
+    "name": "preview_text",
+    "order": 0,
+    "smart_type": null,
+    "styles": {},
+    "type": "text"
+   }
+  }
+ },
+ "createdAt": "2026-11-04T20:20:40.285Z",
+ "createdById": "102691529",
+ "id": "226529099944",
+ "isAb": false,
+ "isPublished": false,
+ "isTransactional": false,
+ "jitterSendTime": true,
+ "language": "en",
+ "name": "MASTER \u2014 Susi newsletter template v6 (do not send)",
+ "publishDate": "2026-11-04T20:20:41Z",
+ "sendOnPublish": true,
+ "state": "DRAFT",
+ "subcategory": "batch",
+ "subject": "Happy Holidays from Susi",
+ "type": "BATCH_EMAIL",
+ "updatedAt": "2026-11-04T20:20:41.095Z",
+ "updatedById": "102691529"
+}
