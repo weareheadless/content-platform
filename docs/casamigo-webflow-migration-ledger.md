@@ -4,6 +4,79 @@ Status: **not ready for cutover.** Asset access, candidate isolation, content
 ownership and interaction acceptance remain open. Earlier Referer-overridden
 browser passes were diagnostics, not acceptance. Evidence dated 2026-11-04.
 
+## Review correction — 2026-11-04
+
+The historical rows below mix several releases and must not be used as a
+current readiness certificate. In particular:
+
+- The latest inspected receipt is `rel-20261104184806-e2fbe5e1`, uploaded Worker
+  `20059c5b-370e-4e72-a277-4de1e18d2e11`, status `deployed`, stage
+  `awaiting-browser-verification`. This review did not perform authenticated
+  browser acceptance or mutate the candidate.
+- The final historical Payload reconciliation compared **counts** for 12/12
+  categories, not complete membership sets. Set parity is still required.
+- Nineteen published document statuses do not prove nineteen Spanish bodies:
+  only eighteen Spanish source articles are documented. Translation completeness
+  and presentation fidelity are not accepted by this review.
+- Native Local API failure cleanup is unresolved. Shared collection hooks use
+  `afterError`, but Payload's Local API update failure path rolls back and
+  rethrows without invoking that HTTP error hook. Do not clear writing leases
+  directly in D1 or treat an uncertain outcome as completed.
+- The gateway sends `helloAdaExpectedRevision` in context, but this checkout
+  contains no enforcement consumer for it. Pre-write hash checks are outside the
+  shared lease; passing a context object is not proof of atomic compare-and-swap.
+- The reconciliation tool has now been hardened locally: source-ID translation
+  joins, no hidden location targets, direct withdrawal without an empty update,
+  draft-only location corrections, durable per-record write intents, no automatic
+  retries, and a non-success result on failed/ambiguous operations. Do not rerun
+  it against production as part of reviewing these source changes.
+
+## Reliable writes — implemented in source, not released
+
+The stranded-lease defect is fixed in source and covered by tests, but it is not
+live until an approved tenant release.
+
+Root cause, verified against the installed Payload 3.88 Local API: collection
+`afterError` hooks run only from the HTTP route error handler (`routeError.js`).
+`payload.update`/`create` failures therefore never settled `payload:content`, and
+because the D1 adapter has no transactions (`defaultBeginTransaction` resolves to
+`null`) a failure can also leave partial effects. The previous `helloAdaExpectedRevision`
+context was also inert: nothing read it, and the hash comparison happened before
+the lease was acquired.
+
+Implemented (`site-agent` `54056f80`, `add26d2f`; tenant `b4375d4`):
+
+- a failed write is settled only with proof — the revision is still the one the
+  write started from, it already matches the intended data, or Payload rejected
+  it before persistence. Anything else becomes `uncertain` and blocks.
+- the lease intent (document identity, locale, base hash) is persisted before the
+  mutation, so a stranded lease is released automatically only when that proof
+  holds, and only for its own document.
+- `withRecoveredWrite` wraps every service, owner and Growth Local API write; the
+  schema prepends an error hook that settles with the real error.
+- `helloAdaExpectedRevision` is now enforced in a `beforeChange` hook inside the
+  write lease, failing closed on a malformed or mismatched marker, and every
+  revision hash is taken at depth 0 so readers and writers hash one shape.
+- the overlay now ships `src/lib/payload-revision.ts` and the media gateway, with
+  a test that resolves every `@/lib/*` import of an overlaid file so a shared
+  helper cannot be added without being shipped.
+
+Evidence: 10 new template tests (`payload-write-settlement`), the existing
+gateway/global/owner/guard suites green, and the full platform suite green.
+`tsc --noEmit` reports only the two pre-existing errors caused by the local
+`node_modules` still holding core 0.6.0 (its authoring list omits
+`productCategories`); production runs 0.6.3.
+
+Not proven: the fix has not run in the deployed tenant. It needs an approved
+release of tenant source `b4375d4`; the shared-runtime fingerprint changed, so
+the platform commits must not be merged to official `main` before that approval,
+because that merge is what queues automatic fan-out releases.
+
+Next acceptance boundary: reliable conditional Payload writes and failure
+settlement, followed by Payload-backed localized categories and exact owner draft
+review. Existing category updates are immediately live; do not claim draft review
+until the shared category lifecycle and explicit migration are implemented.
+
 ## Current source preparation (not deployed)
 
 - Deployed tenant is now source `a377953f64e923167e59bdc4ed281a47f4230f9c`,
