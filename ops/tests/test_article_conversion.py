@@ -34,10 +34,11 @@ def test_lists_become_lexical_lists():
 def test_unsupported_structures_are_reported_not_dropped_silently():
     document, unsupported, styles, images = convert(
         '<div style="a"><img src="https://example.test/a.png" alt="A"><iframe src="x"></iframe><p>Text</p></div>')
-    assert unsupported == ['iframe', 'img']
+    assert unsupported == ['iframe'], 'img is represented as an upload node, not dropped'
     assert images == [{'src': 'https://example.test/a.png', 'alt': 'A'}]
     assert styles >= 1
-    assert types(document) == ['paragraph']
+    assert types(document) == ['upload', 'paragraph']
+    assert document['root']['children'][0]['_src'] == 'https://example.test/a.png'
 
 
 def test_empty_document_is_still_valid_lexical():

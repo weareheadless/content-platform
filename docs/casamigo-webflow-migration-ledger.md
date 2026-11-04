@@ -6,9 +6,13 @@ browser passes were diagnostics, not acceptance. Evidence dated 2026-11-04.
 
 ## Current source preparation (not deployed)
 
-- Deployed tenant remains source `023b62b9eda09acf73059089999bab98d4756a8a`,
-  receipt `rel-20261104130443-75fa8d77`, version
-  `19e2b0bc-0777-493d-b469-119d3a3bfbff`; no release is authorized by this ledger.
+- Deployed tenant is now source `a377953f64e923167e59bdc4ed281a47f4230f9c`,
+  receipt `rel-20261104151201-915c13d8`, version
+  `b23f38c2-3f20-4324-8621-5f9265de6ff4`, including the service media path from
+  `site-agent/main` `eb188ea7`. A failed earlier attempt
+  (`rel-20261104150346-572152c1`) stopped at typecheck and was not retried.
+- Live candidate navigation verified: clicking the navbar and a property card
+  stayed on the candidate origin with no spoofed headers.
 - Navigation-only transformation prepared in 1,197 local HTML files. SEO links,
   structured data, assets and external providers are preserved. Two actual local
   browser clicks (Properties, then a property card) stayed on localhost. This
@@ -37,8 +41,8 @@ pages into CMS sections would be a different, unapproved product decision.
 | --- | --- | --- |
 | Original sitemap inventoried | `sitemap-urls.json`: 1,644 URLs | pass |
 | Every retained URL served | Read-only GET of all 756 non-MCP URLs: 756 × 200 | pass |
-| Declared routes match required routes | Deployed inventory has 1,200 routes: 756 retained plus 444 Spanish MCP routes. Prepared local inventory has 756 | pending release |
-| `/mcp/*` retired in both locales | 888 MCP URLs (444 EN + 444 ES); English pages are gone, **444 Spanish pages are still declared, served and listed in the sitemap** | **fail** |
+| Declared routes match required routes | Deployed candidate `a377953` serves **756 routes**; `/mcp/*` and `/es/mcp/*` both return 404 and the sitemap has 756 `<loc>` entries with zero MCP references | pass |
+| `/mcp/*` retired in both locales | Live: 444 Spanish MCP pages removed with the English ones; both locales return 404; 888 sitemap entries and their alternates removed | pass |
 | Source inventory matches the checkout | 0 hash mismatches across 1,206 files | pass |
 
 Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
@@ -55,7 +59,9 @@ Remaining: remove `/es/mcp/*` from `public/`, the inventory and the sitemap.
 | Category storage model | Membership is criteria-derived, so the canonical model is criteria on the category plus a shared resolver. Criteria fields are not yet in the shared schema | **fail — implementation pending** |
 | Localized product route | `xexen-xakah-tulum` (EN) / `xexen-y-xakah-tulum` (ES) joined by shared export id; both routes 200 | pass |
 | Relationship writes | An idempotent category update now returns 200 instead of a false 409 (verified on the deployed tenant) | pass |
-| Articles migrated | 19 EN + 18 ES static article pages exist; Payload `posts` holds 0 documents. Conversion produces 1,288 Lexical blocks for 37 articles (99 images become upload nodes, not dropped). The importer creates an EN draft then updates the same document's ES locale; a live smoke test returns 401 until the media change is released | **fail — pending release** |
+| Articles migrated | **19 Payload `posts` drafts created from the export, all `_status: draft`; 18 have the Spanish locale updated on the same document** (one article has no Spanish source page). Bodies are Lexical: 661 EN blocks plus 18 translated bodies, verified by readback (e.g. `bifurcated-markets…` → 33 EN blocks, 33 ES blocks, Spanish title) | pass (drafts) |
+| Article media | **99 images uploaded through the canonical bridge** with `article:<slug>:<n>` sourceIds, all with R2 URLs; every article's `unresolvedMedia` is empty | pass |
+| Article publication | Nothing published: every post is a draft awaiting owner review. One stray `debug-post-check` draft (id 1) was created while probing the gateway and must be deleted in admin | pending review |
 | Article media | The platform already has one canonical upload path (the owner bridge `/api/helloada/media/upload`). The service token may now drive that same path with an idempotent `sourceId`, reusing its validation, R2 storage and analysis scheduling. Unit-tested 6/6; live proof needs the next approved release | partial |
 | Other collections | prices (356), documentation (356), cities (14), reports (41), dashboards (12), widgets (12), listing types (3), bedrooms (10), property types (13), spotlight (1) are served only as exported HTML | **fail** |
 
