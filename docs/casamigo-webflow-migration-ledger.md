@@ -234,6 +234,46 @@ Known residue and gaps:
 - A full scheduled run of all four generators with Webflow blocked has not been
   observed end to end; only the site-mode suite.
 
+## Static assets can move to Cloudflare storage (verified 2026-11-05)
+
+The dashboard generator was retired: Qdrant is dead, it had no renderer and it
+was never scheduled. `/dashboards/...` remains static presentation.
+
+The VPS static host is nginx on `216.238.93.99`, reached through
+`static.casamigo.net` (CNAME `chat.casamigo.net`, proxied). It serves `/assets/`,
+`/documents/`, `/property-images/`, `/unit-images/`, `/floor-plans/`, `/videos/`,
+`/city-css/`, `/mcp/` and proxies `/api/`, `/app/`, `/admin/`, `/leads/`, `/seo/`.
+
+**Verified end to end**, not just on paper: a new R2 bucket `casamigo-cdn` with
+the custom domain `cdn.casamigo.net` (zone `casamigo.net`, same account) served
+a real 246 KB Webflow stylesheet as `200 text/css` and a 201 KB webp as
+`200 image/webp`, with and without a cross-site referer, with no VPS origin. The
+probe objects were removed afterwards; the bucket and domain remain for the
+migration.
+
+Inventory the site actually references (304,478 URLs across 719 pages):
+
+| Path | References | Source | Size |
+| --- | --- | --- | --- |
+| `/assets/...` | 198,040 | `/mnt/storage/reai_assets` | 3.2 GB (3,700 files) |
+| `/documents/...` | 101,810 | `/mnt/storage/reai_documents` | 5.6 GB |
+| `/property-images/...` | 2,288 | `/mnt/storage/reai_images_webp` | 35 GB |
+| `/videos/...` | 64 | `/mnt/storage/reai_videos` | 8.6 GB |
+| `/city-css/...` | 20 | `/mnt/storage/reai_assets/city` | 0.5 MB |
+
+By type inside the Webflow mirror: 1,363 PDFs (2.89 GB), 2,188 webp (332 MB),
+120 jpg/png/avif (14 MB), 2 videos (23 MB), 1 CSS (0.24 MB), 9 JS (0.4 MB).
+
+So: CSS is 0.24 MB and can move immediately; the site's images are ~350 MB; the
+bulk is downloadable PDFs. R2 storage for the whole site's 3.2 GB is roughly
+$0.05/month with no egress fee.
+
+The migration is path-preserving — upload into `casamigo-cdn` under the same
+`assets/...`, `documents/...` paths, then rewrite only the hostname in the static
+inventory (`static.casamigo.net` → `cdn.casamigo.net`) for file paths, leaving
+`/api/`, `/app/`, `/admin/`, `/mcp/` on the VPS host. A full `static.casamigo.net`
+cutover needs those proxies relocated first.
+
 ## Still open for managed categories
 
 Public `/collections/<slug>/` pages still serve the static snapshots. Serving
