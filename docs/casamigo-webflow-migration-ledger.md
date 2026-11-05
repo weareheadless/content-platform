@@ -270,8 +270,18 @@ Store size is not the migration size. The pages reference **9,238 unique files,
 `/city-css` 1 / 0.24 MB. The 35 GB image store and 8.6 GB video store are mostly
 unreferenced by this site.
 
-So: CSS is 0.24 MB and can move immediately; images and video together are
-~0.31 GB of referenced files; the bulk is downloadable PDFs. R2 storage for all
+**`/property-images` is legacy Pulse-era imagery, not page weight.** On all 396
+pages that mention it, the prefix appears **only inside the JSON-LD `image`
+array** — never in an `<img>`, a CSS `url()`, an `<a href>`, or any script. The
+visible gallery (`intel-gallery`) loads `/assets/casamigo/webflow/...`, and the
+listing API returns no `property-images` URLs. So moving that store would not
+speed any page; it is a structured-data dependency of 1,281 files / 0.20 GB.
+The JSON-LD also advertises images the page does not display, which is worth
+fixing independently of hosting.
+
+So: CSS is 0.24 MB and can move immediately; the real page weight is `/assets`
+(4.16 GB, images plus PDFs) and `/videos` (0.11 GB); `/property-images` is SEO
+only; the rest of the 35 GB store is unreferenced by this site. R2 storage for all
 5.77 GB is roughly $0.10/month with no egress fee.
 
 The upload is running into `casamigo-cdn` in media-first order (images, CSS,
