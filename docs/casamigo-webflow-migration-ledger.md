@@ -694,6 +694,38 @@ Open items this release did not close:
   page (`static.cloudflareinsights.com`); pre-existing and unrelated to this
   change.
 
+## 11. Spanish routes and the saved locale (2026-11-05)
+
+Cards and navigation copied from the English presentation kept `/property/...`
+and `/properties` on 11 Spanish pages (105 links), so opening a listing from
+`/es/` or an `/es/cities/*` page landed on the English document. The properties
+grid was already localised; everything else was not.
+
+`ops/localize_spanish_links.py` rewrote 85 of them to `/es/property/*`,
+`/es/properties`, `/es/about-us` and `/es/weekly-brief`, verifying each target
+exists. Twenty links stay English because those listings have no Spanish page at
+all (13 distinct developments: `acacia`, `alto-mare`, `joshua-condos` and
+`aurora-towers` in Playa del Carmen/Cancún, `hauza` in Bacalar, `kaban` in
+Holbox, `hama` in Mahahual, `cocay-oox` and `condos-8` in Tulum, `costera` and
+`selva-escondida`, among others). The source linked them to English too, which
+is better than a dead card; translating them is content work, not a routing fix.
+
+Static pages are served before Next's middleware, so nothing persisted the
+reader's language for the routes Next does serve. `/blog` therefore rendered
+English even when opened from the Spanish site. `public/assets/casamigo/locale.js`
+now saves the locale the path already states on all 719 pages, and `/blog`
+resolves against it: an article opened from `/es/weekly-brief/` renders Spanish.
+
+Verified live after `rel-20261105194817-b613a03a` (version `1206df0e`): cards
+from `/es/`, `/es/cities/tulum/` and `/es/properties/` open the Spanish detail
+page; the Spanish article from the weekly brief renders Spanish; home,
+properties, city, blog and weekly-brief pages load with no console or page
+errors.
+
+Known remaining: `/locations` in one footer points at a route that does not
+exist in either language (source defect), and the 20 untranslated listings above
+still open in English from a Spanish page.
+
 ## Reproduce the evidence
 
 ```bash
