@@ -659,6 +659,13 @@ Tulum filter returning 174 matches and restarting at the first page, sort
 resetting the window, no console or page errors. Page height on load fell from
 19,711 px to 5,382 px.
 
+Incident: the first intrinsic-size pass added both dimensions to every image,
+including the 2,570 tags that already carried a width. The navbar wordmark
+(`width="135"`, natural 500x124) then rendered 124 px tall on 705 pages.
+`ops/add_image_dimensions.py` now leaves any declared width or height alone;
+the logo measures 246x61 on the live host and on the source. Released as
+`rel-20261105181157-107542fc`.
+
 Open items this release did not close:
 
 - Card photos are still the source's 1200w files: 32 images / 5.18 MB on the

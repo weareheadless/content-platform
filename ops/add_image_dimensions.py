@@ -70,7 +70,10 @@ def main() -> int:
             if not src or not src.group(1).startswith(CDN):
                 return tag
             counts['images'] += 1
-            if 'width=' in tag and 'height=' in tag:
+            # Never touch a size the source already declares. Adding the
+            # intrinsic pair to an image that carries only `width` (the navbar
+            # wordmark does) overrides its aspect ratio and makes it too tall.
+            if 'width=' in tag or 'height=' in tag:
                 counts['already'] += 1
                 return tag
             size = dimensions(src.group(1))
