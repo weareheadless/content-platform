@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Give every listing a real cover image from the project media library.
+
+The Payload catalogue has 361 published products and none of them carries a
+cover image, so managed collection cards render without a photo. The REAI media
+library holds a per-project folder with responsive widths (400/800/1200/1600w)
+for most of those products.
+
+This uploads one photo per product through the canonical media bridge with a
+stable `sourceId`, sets the localized `featuredImage` and publishes that exact
+revision. It never invents an image: a product with no matching folder is
+reported and skipped. Dry run by default.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path('/srv/content-platform')
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ops.import_casamigo_articles import mimetype  # noqa: E402
+
+BASE = 'https://helloada-casamigo.weareheadless.workers.dev'
+TENANT_ENV = Path('/SOCIAL/site-agent-api/websites/casamigo/tenant.env')
+MEDIA = Path('/mnt/storage/reai_images_webp')
+CITY_SUFFIX = re.compile(r'-(playa-del-carmen|tulum|puerto-morelos|puerto-aventuras|cozumel|cancun|cancún|bacalar|chemuyil)$')
+
+
+def upload_file(path: str, alt: str, source_id: str, bearer: str) -> int | None:
+    """Upload one local image through the canonical media bridge."""
+    source = Path(path)
+    if not source.is_file():
+        return None
+    data = source.read_bytes()
+    if not data:
+        return None
+    boundary = '----casamigo' + str(abs(hash(source_id)))
+    body = bytearray()
+    for field, value in (('sourceId', source_id), ('alt', alt[:200])):
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"\r\n\r\n{value}\r\n'.encode()
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{source.name}"\r\n'
+             f'Content-Type: {mimetype(source.suffix)}\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
+    request = urllib.request.Request(BASE + '/api/helloada/media/upload', data=bytes(body), method='POST',
+                                     headers={'Authorization': 'Bearer ' + bearer,
+                                              'Content-Type': f'multipart/form-data; boundary={boundary}',
+                                              'User-Agent': 'Casamigo-Listing-Covers/1.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError:
+        return None
+    return (payload.get('attachment') or {}).get('asset_id')
+
+
+def token() -> str:
+    for line in TENANT_ENV.read_text().splitlines():
+        if line.startswith('PROVISIONED_CASAMIGO_TOKEN='):
+            return line.split('=', 1)[1].strip().strip('"')
+    raise SystemExit('tenant token is missing')
+
+
+def call(path: str, body: dict | None = None, bearer: str = '') -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body else None
+    request = urllib.request.Request(BASE + path, data=data, method='POST' if body else 'GET',
+                                     headers={'Authorization': 'Bearer ' + bearer,
+                                              'Content-Type': 'application/json',
+                                              'User-Agent': 'Casamigo-Listing-Covers/1.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read().decode())
+        except (ValueError, UnicodeError):
+            return error.code, {'message': f'HTTP {error.code}'}
+    except (TimeoutError, OSError) as error:
+        return 0, {'message': type(error).__name__}
+
+
+def published_slugs() -> list[str]:
+    request = urllib.request.Request(BASE + '/sitemap.xml', headers={'User-Agent': 'Casamigo-Listing-Covers/1.0'})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        sitemap = response.read().decode('utf-8', 'replace')
+    return sorted({match.group(1) for match in re.finditer(r'/property/([a-z0-9-]+)/?</loc>', sitemap)})
+
+
+def normalize(value: str) -> str:
+    return CITY_SUFFIX.sub('', value.lower().replace('_', '-'))
+
+
+def pick_cover(folder: str) -> str | None:
+    files = [line for line in subprocess.run(['sudo', 'ls', '-1', str(MEDIA / folder)],
+                                              capture_output=True, text=True).stdout.splitlines() if line]
+    for width in ('1200w', '1600w', '800w', None):
+        candidates = [f for f in files if (f.endswith(f'-{width}.webp') if width else
+                                           f.endswith('.webp') and not re.search(r'-\d+w\.webp$', f))]
+        if candidates:
+            return str(MEDIA / folder / sorted(candidates)[0])
+    return None
+
+
+def plan() -> dict:
+    folders = [entry for entry in subprocess.run(['ls', '-1', str(MEDIA)], capture_output=True, text=True,
+                                                 check=True).stdout.splitlines()
+               if entry and not entry.endswith('.webp')]
+    by_name = {normalize(folder): folder for folder in folders}
+    slugs = published_slugs()
+    covers, skipped = {}, []
+    for slug in slugs:
+        folder = by_name.get(normalize(slug))
+        source = pick_cover(folder) if folder else None
+        if source:
+            covers[slug] = {'folder': folder, 'file': source}
+        else:
+            skipped.append(slug)
+    return {'products': len(slugs), 'covers': covers, 'skipped': skipped}
+
+
+def attach(slug: str, media_id: int, bearer: str, receipt: dict) -> bool:
+    query = urllib.parse.urlencode({'collection': 'products', 'locale': 'en', 'slug': slug, 'draft': 'true'})
+    status, current = call('/api/workspace/content?' + query, None, bearer)
+    document = (current.get('document') or {})
+    if status != 200 or not document.get('id'):
+        receipt['problems'].append({'slug': slug, 'stage': 'read', 'status': status})
+        return False
+    document_id = document['id']
+    for locale in ('en', 'es'):
+        locale_query = urllib.parse.urlencode({'collection': 'products', 'locale': locale,
+                                               'id': document_id, 'draft': 'true'})
+        status, doc = call('/api/workspace/content?' + locale_query, None, bearer)
+        if status != 200 or not doc.get('documentHash'):
+            receipt['problems'].append({'slug': slug, 'stage': f'read-{locale}', 'status': status})
+            return False
+        # A product without a translation in this locale has no slug or title,
+        # and publishing it would fail the required-field check. Its localized
+        # image only matters where the product is actually published.
+        if locale != 'en' and not str((doc.get('document') or {}).get('slug') or '').strip():
+            continue
+        existing = (doc.get('document') or {}).get('featuredImage')
+        existing_id = existing.get('id') if isinstance(existing, dict) else existing
+        if existing_id == media_id:
+            continue
+        status, updated = call('/api/workspace/content', {
+            'operation': 'update', 'collection': 'products', 'locale': locale,
+            'id': document_id, 'expectedHash': doc['documentHash'],
+            'data': {'featuredImage': media_id},
+        }, bearer)
+        if status != 200:
+            receipt['problems'].append({'slug': slug, 'stage': f'update-{locale}', 'status': status,
+                                        'message': str(updated.get('message'))[:100]})
+            return False
+        status, reread = call('/api/workspace/content?' + locale_query, None, bearer)
+        if status != 200 or not reread.get('documentHash'):
+            receipt['problems'].append({'slug': slug, 'stage': f'reread-{locale}', 'status': status})
+            return False
+        status, published = call('/api/workspace/content', {
+            'operation': 'publish', 'collection': 'products', 'locale': locale,
+            'id': document_id, 'expectedHash': reread['documentHash'],
+        }, bearer)
+        if status != 200:
+            receipt['problems'].append({'slug': slug, 'stage': f'publish-{locale}', 'status': status,
+                                        'message': str(published.get('message'))[:100]})
+            return False
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--limit', type=int, default=0)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    bearer = token()
+    work = plan()
+    items = list(work['covers'].items())[:args.limit or None]
+    receipt = {'products': work['products'], 'covers': len(work['covers']), 'skipped': len(work['skipped']),
+               'uploaded': 0, 'attached': 0, 'problems': [], 'applied': args.apply}
+    if not args.apply:
+        receipt['sample'] = dict(items[:3])
+        receipt['skippedSample'] = work['skipped'][:5]
+        args.output.write_text(json.dumps(receipt, indent=2) + '\n')
+        print(json.dumps({k: receipt[k] for k in ('products', 'covers', 'skipped', 'sample', 'skippedSample')}, indent=2))
+        return 0
+    for slug, cover in items:
+        media_id = upload_file(cover['file'], f'{slug} cover', f'listing:{slug}:cover', bearer)
+        if not media_id:
+            receipt['problems'].append({'slug': slug, 'stage': 'upload'})
+            break
+        receipt['uploaded'] += 1
+        if not attach(slug, media_id, bearer, receipt):
+            break
+        receipt['attached'] += 1
+        if receipt['attached'] % 25 == 0:
+            print(f"attached {receipt['attached']} covers", flush=True)
+    receipt['state'] = 'completed' if not receipt['problems'] else 'blocked'
+    args.output.write_text(json.dumps(receipt, indent=2) + '\n')
+    print(json.dumps({k: receipt[k] for k in ('products', 'covers', 'uploaded', 'attached', 'problems', 'state')}, indent=2))
+    return 1 if receipt['problems'] else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
