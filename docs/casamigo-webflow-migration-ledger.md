@@ -264,9 +264,19 @@ Inventory the site actually references (304,478 URLs across 719 pages):
 By type inside the Webflow mirror: 1,363 PDFs (2.89 GB), 2,188 webp (332 MB),
 120 jpg/png/avif (14 MB), 2 videos (23 MB), 1 CSS (0.24 MB), 9 JS (0.4 MB).
 
-So: CSS is 0.24 MB and can move immediately; the site's images are ~350 MB; the
-bulk is downloadable PDFs. R2 storage for the whole site's 3.2 GB is roughly
-$0.05/month with no egress fee.
+Store size is not the migration size. The pages reference **9,238 unique files,
+5.77 GB**: `/assets` 4,804 files / 4.16 GB (2.89 GB of it PDFs), `/documents`
+3,153 / 1.30 GB, `/property-images` 1,281 / 0.20 GB, `/videos` 4 / 0.11 GB,
+`/city-css` 1 / 0.24 MB. The 35 GB image store and 8.6 GB video store are mostly
+unreferenced by this site.
+
+So: CSS is 0.24 MB and can move immediately; images and video together are
+~0.31 GB of referenced files; the bulk is downloadable PDFs. R2 storage for all
+5.77 GB is roughly $0.10/month with no egress fee.
+
+The upload is running into `casamigo-cdn` in media-first order (images, CSS,
+video, then PDFs), resumable, and byte-identical delivery was verified on three
+real images (829 KB, 2.9 MB, 2.5 MB).
 
 The migration is path-preserving — upload into `casamigo-cdn` under the same
 `assets/...`, `documents/...` paths, then rewrite only the hostname in the static
