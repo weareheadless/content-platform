@@ -362,8 +362,17 @@ Fixes (release `rel-20261105144509-93ad4d2d`, tenant `60c2e7d`): the bucket now
 carries a CORS policy for GET/HEAD from any origin, and the markup no longer
 depends on it — `integrity`/`crossorigin` were removed from 5,712 tags so a cached
 response without the header cannot break the page again. The site-wide style
-origin keeps the static host, and a follow-up (`4ada211`) declares
-`cdn.prod.website-files.com` for the listing photos the runtime injects.
+origin keeps the static host.
+
+A follow-up briefly allowed `cdn.prod.website-files.com` to silence a CSP error.
+That was the wrong fix: it is Webflow's CDN, and allowing it keeps a dependency
+the migration exists to remove. The real cause was three SVG icons
+(`alert-circle`, `check-circle`, `Right arrow Secondary`) referenced from the
+main stylesheet and never mirrored. They are now in the bucket, the stylesheet
+points at the CDN host, and it was republished under a new filename so an
+`immutable` cached copy cannot keep serving the Webflow URLs. The Webflow host is
+removed from the image policy; `/properties/` renders with a clean console and no
+Webflow allowance.
 
 Verified in the browser after the fix: the home page renders its hero, menu,
 stats, market panel and slider with **no console errors**; `/properties/` renders
