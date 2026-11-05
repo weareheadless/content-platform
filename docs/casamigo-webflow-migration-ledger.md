@@ -379,6 +379,23 @@ stats, market panel and slider with **no console errors**; `/properties/` render
 its header, ticker, filters and cards. Lesson recorded: a host change must be
 checked in a browser, not only with HTTP status codes.
 
+## City pages lost their reading-layer stylesheet
+
+The 20 city briefs load an extensionless stylesheet, `/city-css/reading-layer`.
+The static host declares `text/css` for that path; the CDN object was uploaded
+without a type, so R2 served `application/octet-stream`. With `nosniff` the
+browser refuses to apply a stylesheet of the wrong type, so the reading layer
+silently vanished — the heading rendered in the Webflow accent colour with a
+decorative circle instead of the city-brief treatment.
+
+Fixed by re-uploading both extensionless objects with their real types
+(`text/css`, `video/mp4`) and requesting the stylesheet with a version query on
+those 20 pages so a cached wrong-type response cannot persist (release
+`rel-20261105153941-42859a69`, tenant `87e3ad1`).
+
+Verified against production in the browser: the candidate city page now renders
+identically to `www.casamigo.net/cities/tulum` at the top and mid-page.
+
 ## Still open for managed categories
 
 Public `/collections/<slug>/` pages still serve the static snapshots. Serving
