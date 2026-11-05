@@ -178,7 +178,11 @@ edition rather than a fake one. `/blog` now shows a date per card and orders
 newest first: every `publishedAt` was empty because the export has no date
 field, so `ops/restore_article_dates.py` restored each date from its slug suffix
 (19 documents, exact hashes, published revision). The Spanish journal renders
-18 cards and links no English-only article.
+18 cards and links no English-only article. A defect was fixed here: it had
+rendered 19 cards, the nineteenth linking back to `/blog` because the
+English-only article has no Spanish slug (release `rel-20261105032018-0781733a`,
+tenant `fc44e39`). Verified live: EN 19 cards / 19 dates, ES 18 / 18, no card
+without a route.
 
 Weekly generator: the site-mode path no longer publishes an independent HTML
 document. It stages **one bilingual Payload post draft** and returns the
