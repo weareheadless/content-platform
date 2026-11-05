@@ -1,5 +1,8 @@
 """The scheduled generators must complete without any Webflow call in site mode.
 
+The dashboard generator was retired: its data source (Qdrant) is dead, it had no
+renderer and it was never scheduled.
+
 These run under the generator virtualenv, which has the provider SDKs but not
 pytest, so they use ``unittest`` and are also collected by pytest.
 """
@@ -12,7 +15,6 @@ from unittest.mock import patch
 
 os.environ["PUBLISH_TARGET"] = "site"
 
-from intelligence import daily_dashboard_generator as dashboard  # noqa: E402
 from intelligence import generate_daily_pickv2 as daily_pick  # noqa: E402
 from intelligence import weekly_report_generator as weekly  # noqa: E402
 from lib import site_publish  # noqa: E402
@@ -164,29 +166,6 @@ class WeeklyReportSiteMode(unittest.TestCase):
         self.assertTrue(cities, "the SQL research store should hold city baselines")
         for city in cities:
             self.assertTrue(urls[city].startswith("https://www.casamigo.net/cities/"))
-
-
-class DashboardSiteMode(unittest.TestCase):
-    def test_publishes_dataset_and_reads_catalog_without_webflow(self):
-        properties = dashboard.get_published_properties()
-        self.assertTrue(properties, "the SQL catalog should list active developments")
-        pulses = dashboard.fetch_recent_promo_pulses()
-        self.assertIsInstance(pulses, list)
-        with tempfile.TemporaryDirectory() as temporary:
-            with patch.object(site_publish, "DATA_ROOT", Path(temporary)):
-                published = dashboard.push_dashboard_to_webflow(
-                    {"title": "Live screener", "html_body": "<div class='reai-terminal'></div>"})
-                stored = site_publish.read_dataset("daily-dashboard")
-            self.assertTrue(published)
-            self.assertEqual(stored["title"], "Live screener")
-            self.assertTrue(stored["slug"].startswith("live-screener-"))
-
-    def test_missing_payload_is_a_failure_not_an_empty_dataset(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            with patch.object(site_publish, "DATA_ROOT", Path(temporary)), \
-                    patch.object(site_publish, "read_dataset", return_value={"html": "different"}):
-                self.assertFalse(dashboard.push_dashboard_to_webflow(
-                    {"title": "Live screener", "html_body": "<div></div>"}))
 
 
 if __name__ == "__main__":
