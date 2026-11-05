@@ -792,6 +792,39 @@ all 361 listings, or keep the existing static pages and let only listings withou
 a static page render from Payload, which needs the shared runtime to fall through
 to Next for unknown routes under `/property`.
 
+## 13. Embedded documents were blocked by the page policy (2026-11-05)
+
+Every listing's price list renders in an iframe pointing at
+`static.casamigo.net`, and Pulse frames its source PDF from the same host. The
+per-page policy only allowed `frame-src https://meetings.hubspot.com
+https://www.google.com`, so both were refused and the reader saw "This content
+is blocked. Contact the site owner to fix the issue."
+
+The site-level `origins` declaration now also allows the static host, Drive, the
+Docs viewer and the Office viewer as frames, and lets the price-list type probe
+reach Drive. Released as `rel-20261105212805-93f97623` (version `45789f23`).
+Verified: `/property/akua-reserve-tulum/` renders its price-list iframe at
+1296x720 with no CSP or CORS error, and `/pulse/` no longer reports a framing
+violation.
+
+A second cause sat on the static host: the shared `/MCP/` proxy in
+`/etc/nginx/sites-available/static.casamigo.net.conf` sent
+`Access-Control-Allow-Origin: https://oceanicvibesfreediving.github.io` to every
+caller, so the price-list probe failed CORS. A map in
+`/etc/nginx/conf.d/casamigo-docs-cors.conf` now answers the Casamigo origins and
+keeps the previous default for everyone else; nginx was reloaded.
+
+Price lists are PDFs (`price-list-url`), not HTML. The tables inside a listing
+body are the residences/units table (`residences-html-2`, 260 listings) and the
+financing plans (`financing-plans-html`, 78) — that is what an HTML-to-blocks
+conversion would have to reproduce, and it is why keeping the existing static
+pages as they are (option B) loses nothing.
+
+Still open: the type probe issues a HEAD request the proxy answers 405, so a
+spreadsheet price list falls back to a plain iframe instead of the Office
+viewer; the Cloudflare Insights beacon is still refused by `script-src` on every
+page.
+
 ## Reproduce the evidence
 
 ```bash
