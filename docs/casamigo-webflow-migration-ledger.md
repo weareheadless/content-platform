@@ -325,6 +325,28 @@ inventory (`static.casamigo.net` → `cdn.casamigo.net`) for file paths, leaving
 `/api/`, `/app/`, `/admin/`, `/mcp/` on the VPS host. A full `static.casamigo.net`
 cutover needs those proxies relocated first.
 
+## The site now loads its files from the Cloudflare CDN
+
+Release `rel-20261105123049-8aa8b5aa` (tenant `27eadf8`, Worker `a4a5cf1f`)
+serves every file the pages load from `cdn.casamigo.net` (R2 bucket
+`casamigo-cdn`), with no VPS origin in the path.
+
+**300,744 file references across 719 pages** changed host; paths are unchanged.
+The rewrite is driven by the upload manifest, so only files actually copied to
+the bucket moved. What stays on the VPS host: `/leads/` (lead engine), `/MCP/`
+(signed documents), `/api/`, and the dynamic `/assets/casamigo/*.json` datasets.
+
+Verified live after the release: home 86 CDN references, `/properties/` 149, a
+city page 60, a property page 61; sampled CDN assets return `200` with the right
+content types (`text/css`, `image/png`, `text/javascript`); the per-page CSP
+allows `cdn.casamigo.net`; `weekly-report.json` and the lead engine still answer
+from the static host; and a collection card image loads from Payload media on R2
+(`/api/media/file/...` → `200 image/webp`).
+
+Three pre-existing broken references remain and are untouched: a bare
+`/assets/casamigo/webflow` link, a truncated `..._susitour` media URL, and a
+truncated `..._aldea` path (30 pages).
+
 ## Still open for managed categories
 
 Public `/collections/<slug>/` pages still serve the static snapshots. Serving
