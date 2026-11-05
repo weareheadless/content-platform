@@ -280,13 +280,21 @@ property galleries load the Webflow mirror under `/assets/casamigo/webflow/`, an
 `/property-images/` appeared only in JSON-LD. So managed collection cards were
 image-less by construction.
 
-`ops/import_listing_covers.py` now uploads one photo per listing through the
+`ops/import_listing_covers.py` uploads one photo per listing through the
 canonical media bridge (`sourceId=listing:<slug>:cover`), sets the localized
-`featuredImage` and publishes that exact revision, skipping a locale where the
-product has no translation and reporting listings with no folder instead of
-inventing an image. Live proof: `aak-tulum` renders its real photo on the Tulum
-turnkey collection, and Aldea Zama showed 13 of 34 cards with images while the
-run was still in progress.
+`featuredImage` and publishes that exact revision. A unit listing inherits its
+development's folder (`aak-g01-tulum` -> `aak`), and a listing with no library
+folder falls back to the photo its own page displays. It skips a locale where
+the product has no translation.
+
+Result: **359 covers attached, zero problems**; 356 of 361 published products
+carry an English cover and 283 carry a Spanish one (only where a translation
+exists). Media rows grew from 99 to 457. Aldea Zama now renders 33 of 34 English
+cards and all 30 Spanish cards with photos.
+
+Two published products still have no cover: `amelia-tulum` (no library folder and
+no page image found) and `proptest-es-xyzabc` (a test record, like the stray
+`debug-post-check` draft).
 
 **`/property-images` is legacy Pulse-era imagery, not page weight.** On all 396
 pages that mention it, the prefix appears **only inside the JSON-LD `image`
@@ -302,9 +310,14 @@ So: CSS is 0.24 MB and can move immediately; the real page weight is `/assets`
 only; the rest of the 35 GB store is unreferenced by this site. R2 storage for all
 5.77 GB is roughly $0.10/month with no egress fee.
 
-The upload is running into `casamigo-cdn` in media-first order (images, CSS,
-video, then PDFs), resumable, and byte-identical delivery was verified on three
-real images (829 KB, 2.9 MB, 2.5 MB).
+The upload into `casamigo-cdn` **completed: 9,238 files, 5.77 GB, zero failures**
+in 54 minutes. Byte-identical delivery verified from R2 for a webp (829 KB), a
+stylesheet (75 KB), an mp4 (10.6 MB) and a PDF (15 KB).
+
+The 35 GB REAI library does not need a wholesale move: the listing photos that
+matter are copied into Payload media (which lives in R2). If a managed gallery
+later serves from the library directly, move the referenced subsets, not the
+store.
 
 The migration is path-preserving — upload into `casamigo-cdn` under the same
 `assets/...`, `documents/...` paths, then rewrite only the hostname in the static
