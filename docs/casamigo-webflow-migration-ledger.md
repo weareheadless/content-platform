@@ -170,6 +170,44 @@ filtered with their own criteria, so serving them from the English criteria
 would change public behaviour. Reproducing them needs criteria that are
 localized per document, which is a schema change and a product decision.
 
+## Articles and generators (2026-11-05)
+
+Article state: 19 published posts, **19 English and 18 Spanish** locale rows —
+the source has exactly 18 Spanish articles, so the nineteenth has no Spanish
+edition rather than a fake one. `/blog` now shows a date per card and orders
+newest first: every `publishedAt` was empty because the export has no date
+field, so `ops/restore_article_dates.py` restored each date from its slug suffix
+(19 documents, exact hashes, published revision). The Spanish journal renders
+18 cards and links no English-only article.
+
+Weekly generator: the site-mode path no longer publishes an independent HTML
+document. It stages **one bilingual Payload post draft** and returns the
+document identity and draft hash; a missing translation, an identical body, an
+unsupported tag or an unresolved media reference stops the run. It also no
+longer writes the public current-edition dataset — `/weekly-brief/` fetches that
+file and replaces its snapshot with it, so writing it at staging time would put
+an unapproved draft on the live page. The surface keeps the last published
+edition until the owner publishes the post.
+
+Generator site-mode suite (`reaiupdate/tests/test_generator_site_mode.py`, run in
+the generator venv): 8 tests pass with `PUBLISH_TARGET=site` and no Webflow key,
+covering ticker, daily pick, weekly staging and the dashboard dataset.
+
+Known residue and gaps:
+
+- Two unpublished drafts exist in the tenant: `debug-post-check` (id 1) and
+  `weekly-brief-2026-11-04` (id 21, created by a test before the suite was
+  isolated). The workspace contract has no service delete operation, so neither
+  can be removed through the canonical path. Deletion is irreversible and needs
+  its own reviewed capability.
+- `/weekly-brief/` still renders the dataset file, not the published post. The
+  plan's requirement — the current-edition surface resolves an explicitly
+  selected published post — is not met yet.
+- The dashboard generator writes `daily-dashboard.json` and has **no rendered
+  consumer**; its math still depends on Qdrant.
+- A full scheduled run of all four generators with Webflow blocked has not been
+  observed end to end; only the site-mode suite.
+
 ## Still open for managed categories
 
 Public `/collections/<slug>/` pages still serve the static snapshots. Serving
