@@ -197,6 +197,28 @@ Generator site-mode suite (`reaiupdate/tests/test_generator_site_mode.py`, run i
 the generator venv): 8 tests pass with `PUBLISH_TARGET=site` and no Webflow key,
 covering ticker, daily pick, weekly staging and the dashboard dataset.
 
+Weekly surface: the edition is staged beside the public dataset and
+`public/assets/casamigo/live-weekly-report.js` refuses any edition whose
+`published` flag is not true, so an unapproved draft can never replace the live
+current edition. `ops/publish_weekly_edition.py` promotes a staged edition only
+after reading the post back and finding it **published in both locales** with the
+staged slug; a missing translation, a half-published post or a slug mismatch
+stops it. Both guards were exercised.
+
+**The production schedule still runs Webflow mode.** The crontab runs the daily
+pick (03:00), the market ticker (12:00) and the weekly report (Monday 08:00), and
+`/REAIupdate/.env` still sets `WEBFLOW_API_KEY` without `PUBLISH_TARGET=site`, so
+`webflow_configured()` is true and every scheduled run takes the Webflow branch.
+The site-mode paths that stage Payload content are implemented and tested but are
+not the active configuration. Switching them is a host configuration change and
+has not been made.
+
+**The dashboard generator is not scheduled and has no consumer.** There is no
+wrapper or cron entry for `daily_dashboard_generator.py`, it writes
+`daily-dashboard.json` into the data root only, and its math still depends on
+Qdrant, which currently fails. The exported `/dashboards/...` pages remain static
+presentation. Treating the dashboard as a delivered generator would be false.
+
 Known residue and gaps:
 
 - Two unpublished drafts exist in the tenant: `debug-post-check` (id 1) and
