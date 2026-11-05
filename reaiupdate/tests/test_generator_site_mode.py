@@ -150,11 +150,14 @@ class WeeklyReportSiteMode(unittest.TestCase):
                 ok = weekly.publish_weekly_report(
                     {"title": "Weekly brief", "summary": "Summary", "html_body": "<p>Body</p>"}, None)
                 published = site_publish.read_dataset("weekly-report")
+                waiting = site_publish.read_dataset("weekly-report-staged")
             self.assertTrue(ok)
             self.assertTrue(staged["es_html"].strip())
             self.assertEqual(staged["slug"][:13], "weekly-brief-")
             self.assertFalse(staged.get("published", False))
             self.assertIsNone(published, "staging never writes the public dataset")
+            self.assertFalse(waiting["en"]["published"], "the staged edition waits for publication")
+            self.assertEqual(waiting["en"]["payloadDocumentId"], 42)
 
     def test_city_baselines_come_from_the_sql_store(self):
         cities, urls = weekly.site_city_reports()
