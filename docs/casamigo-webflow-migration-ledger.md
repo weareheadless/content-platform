@@ -130,7 +130,39 @@ trailing-slash managed URL with 308 before middleware, so the Worker now
 rewrites it internally; and products without a slug in the rendered locale were
 rendered as empty cards.
 
-**Spanish collections stay on the stored presentation, deliberately.** The
+## Bilingual collections, from localized facts
+
+Release `rel-20261105024221-33d1d0c4` (tenant `6620bec`, Worker `7b29857c`) serves
+both languages from Payload: revision 13, core 0.6.5.
+
+The design question was settled by evidence, not preference. Applying the same
+criteria to the **Spanish** product records reproduces all twelve Spanish grids
+exactly, so the criteria are not per-locale data — the facts they filter are.
+Webflow stored price and location on each locale's record: Tulum turnkey lists
+7 Spanish properties against 3 English because `icht`, `peregrina`, `tree60` and
+`uxmal` carry a different Spanish city, region and price.
+
+`products.priceMinor`, `products.location.city|region|neighbourhood` and
+`productCategories.criteria` are now localized (core 0.6.5, revision 13). The
+migration is additive: new locale columns, English copied from the base rows,
+old columns retained as dead data, localized indexes reusing the base names.
+
+The Spanish facts were imported from the source export through the workspace
+API (`ops/import_spanish_catalog_facts.py`, 258 products + 12 collection
+criteria, zero problems), never copied from English.
+
+Verified live: **24/24** collection pages — all twelve English and all twelve
+Spanish — return 200 with the exact source member counts (EN 9/34/11/19/39/12/69/40/3/11/49/3,
+ES 9/30/9/30/11/9/53/23/3/10/31/7), one product link per member, unknown
+collections 404 in both languages, and home, properties, blog, weekly brief and
+product pages unchanged.
+
+A gateway defect surfaced during the import: an update response carried populated
+relations while publish re-reads at depth 0, so chaining update into publish with
+the returned hash was always rejected. Both paths now use the revision depth.
+
+**Superseded note (kept for the record): the earlier decision to leave Spanish
+on the snapshot was wrong.** The
 source Spanish grids are not the English grid with translations: Tulum turnkey
 lists 7 Spanish properties against 3 English and includes four products the
 English grid excludes (icht, peregrina, tree60, uxmal). The Spanish lists were
