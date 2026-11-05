@@ -110,6 +110,34 @@ just been created with a `draft` default (it would have unpublished all twelve
 categories), and enabling drafts left pre-existing documents without version
 rows, so the draft list was empty until a backfill existed.
 
+## English collection pages now render from Payload
+
+Release `rel-20261105014123-197654af` (tenant `7a375b1`, Worker
+`9af56756-904f-4fcb-9e8e-1532202b8a9d`) serves `/collections/<slug>/` from the
+published category and the shared criteria reader. Verified against the live
+candidate at the published trailing-slash URLs:
+
+| Check | Result |
+| --- | --- |
+| All 12 English collections | 200, exact member counts 9 / 34 / 11 / 19 / 39 / 12 / 69 / 40 / 3 / 11 / 49 / 3 |
+| Product links per page | one per member, pointing at the existing `/property/<slug>` pages |
+| Unknown collection | 404 |
+| Spanish collections, home, properties, blog, weekly brief | unchanged, still the stored presentation |
+
+Three defects were found and fixed by verifying rather than assuming: the
+release typecheck rejected an untyped localized slug lookup; Next answered a
+trailing-slash managed URL with 308 before middleware, so the Worker now
+rewrites it internally; and products without a slug in the rendered locale were
+rendered as empty cards.
+
+**Spanish collections stay on the stored presentation, deliberately.** The
+source Spanish grids are not the English grid with translations: Tulum turnkey
+lists 7 Spanish properties against 3 English and includes four products the
+English grid excludes (icht, peregrina, tree60, uxmal). The Spanish lists were
+filtered with their own criteria, so serving them from the English criteria
+would change public behaviour. Reproducing them needs criteria that are
+localized per document, which is a schema change and a product decision.
+
 ## Still open for managed categories
 
 Public `/collections/<slug>/` pages still serve the static snapshots. Serving
