@@ -270,6 +270,24 @@ Store size is not the migration size. The pages reference **9,238 unique files,
 `/city-css` 1 / 0.24 MB. The 35 GB image store and 8.6 GB video store are mostly
 unreferenced by this site.
 
+**The REAI media library is the listing media, and it was not connected.** It
+holds 721 project folders with responsive widths (400/800/1200/1600w, ~189 files
+per folder) and 292 videos across 147 folders. **314 of the 362** published
+listings have a matching folder.
+
+Nothing used it: Payload had **zero** cover images for 361 products, the static
+property galleries load the Webflow mirror under `/assets/casamigo/webflow/`, and
+`/property-images/` appeared only in JSON-LD. So managed collection cards were
+image-less by construction.
+
+`ops/import_listing_covers.py` now uploads one photo per listing through the
+canonical media bridge (`sourceId=listing:<slug>:cover`), sets the localized
+`featuredImage` and publishes that exact revision, skipping a locale where the
+product has no translation and reporting listings with no folder instead of
+inventing an image. Live proof: `aak-tulum` renders its real photo on the Tulum
+turnkey collection, and Aldea Zama showed 13 of 34 cards with images while the
+run was still in progress.
+
 **`/property-images` is legacy Pulse-era imagery, not page weight.** On all 396
 pages that mention it, the prefix appears **only inside the JSON-LD `image`
 array** — never in an `<img>`, a CSS `url()`, an `<a href>`, or any script. The
