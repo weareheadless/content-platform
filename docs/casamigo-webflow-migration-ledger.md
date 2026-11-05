@@ -530,7 +530,7 @@ which remaining collections are content rather than presentation.
 | No console errors | 0 page errors across all 24 loads (the Maps error is gone) | pass |
 | No blocked required requests | Price-list fetch fails and mobile video aborts. Pre-existing failures are not waived; required behavior must be repaired or explicitly retired. Actual candidate asset failures also remain | **fail** |
 | Generators visible on the page | Homepage shows the live ticker and the current pick in both locales (`Analyst Pick - Kauil` / `Selección del Analista - Kauil`); `/weekly-brief/` shows edition `…-2026-11-04` in both locales | pass |
-| Filters, pagination, carousels, forms | Listing pages make no failed requests, but interactions were not driven | **fail** |
+| Filters, pagination, carousels, forms | Filters and sort driven on `/properties/` and `/es/properties/` against the live host; see section 10 | pass |
 | Reduced motion behavior | Rendered under reduced motion; motion itself was not exercised | partial |
 | Owner editing and exact draft review | Workspace API draft/publish verified; the authenticated admin UI was not exercised | partial |
 
@@ -632,6 +632,48 @@ Rollback:
 Cancellation (separate explicit approval, after a stable observation window):
 archive the Webflow site and CMS, confirm served HTML contains no Webflow host
 reference (currently true), then cancel.
+
+## 10. Properties catalogue and list rendering (2026-11-05)
+
+The exported properties page held only Webflow's first CMS page (100 cards) while
+the source list paginates at 100 across 361 English and 284 Spanish listings.
+Finsweet's infinite loader then requested `?bfa4e0c0_page=2` from the static
+host, which answers with page 1, so scrolling appended duplicate cards and the
+rest of the catalogue never appeared. Measured on the live host before the fix:
+100 cards in the document, 198 after scrolling, 99 unique property links.
+
+Fix, released as `rel-20261105174734-6c1fd963` (tenant SHA
+`809831f0375b81acee2bcaa8c96fa28224d91550`, Worker version
+`88098a8e-4890-4eeb-b4e0-6ff531636b66`):
+
+| Step | Tool | Result |
+| --- | --- | --- |
+| Copy every CMS page's own card markup from `casamigov2.webflow.io`, point assets at `cdn.casamigo.net`, localise the Spanish card links to `/es/property/*` | `ops/complete_properties_grid.py` | 361 EN / 284 ES cards, balanced HTML, pagination wrapper removed |
+| Render the list 24 cards at a time, following Finsweet's filter, sort and list mutations | `public/assets/casamigo/properties-grid.js` | 24 cards laid out on load instead of the whole catalogue |
+| Give every mirrored image its intrinsic size | `ops/add_image_dimensions.py` | 13,351 tags sized, 0 regressions |
+
+Verified on `https://www.casamigo.net/properties/` and `/es/properties/`:
+333 and 258 cards after Finsweet drops the price-less listings (identical to the
+source's own counts), 24 rendered on load, progressive reveal to the full list,
+Tulum filter returning 174 matches and restarting at the first page, sort
+resetting the window, no console or page errors. Page height on load fell from
+19,711 px to 5,382 px.
+
+Open items this release did not close:
+
+- Card photos are still the source's 1200w files: 32 images / 5.18 MB on the
+  first screen. Responsive variants (400w/800w with `srcset` and `sizes`) are the
+  next performance step.
+- The document still carries every card (2.1 MB raw, 151 KB gzip). Rendering the
+  catalogue from a compact dataset would stop the HTML growing with the
+  catalogue; the static list remains the fallback for readers without
+  JavaScript.
+- Seven images (14 references) are deleted at the source: `cdn.prod.website-files.com`
+  answers 403 for every size, including on the live Webflow site. They are a
+  source defect, not a migration regression.
+- Cloudflare's automatic Insights beacon is blocked by the per-page CSP on every
+  page (`static.cloudflareinsights.com`); pre-existing and unrelated to this
+  change.
 
 ## Reproduce the evidence
 

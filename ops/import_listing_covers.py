@@ -32,6 +32,8 @@ from ops.import_casamigo_articles import mimetype  # noqa: E402
 BASE = 'https://helloada-casamigo.weareheadless.workers.dev'
 TENANT_ENV = Path('/SOCIAL/site-agent-api/websites/casamigo/tenant.env')
 MEDIA = Path('/mnt/storage/reai_images_webp')
+MIRROR = Path('/mnt/storage/reai_assets/casamigo/webflow')
+PUBLIC = Path('/SOCIAL/site-agent-api/websites/casamigo/site/public')
 CITY_SUFFIX = re.compile(r'-(playa-del-carmen|tulum|puerto-morelos|puerto-aventuras|cozumel|cancun|cancún|bacalar|chemuyil)$')
 
 
@@ -90,11 +92,39 @@ def published_slugs() -> list[str]:
     request = urllib.request.Request(BASE + '/sitemap.xml', headers={'User-Agent': 'Casamigo-Listing-Covers/1.0'})
     with urllib.request.urlopen(request, timeout=120) as response:
         sitemap = response.read().decode('utf-8', 'replace')
-    return sorted({match.group(1) for match in re.finditer(r'/property/([a-z0-9-]+)/?</loc>', sitemap)})
+    # The sitemap also lists /es/property/<slug>; only English routes identify a
+    # document, and a Spanish-only slug would 404 at locale=en.
+    return sorted({match.group(1) for match in re.finditer(r'<loc>https://[^<]*?/property/([a-z0-9-]+)/?</loc>', sitemap)
+                   if '/es/' not in match.group(0)})
 
 
 def normalize(value: str) -> str:
     return CITY_SUFFIX.sub('', value.lower().replace('_', '-'))
+
+
+def folder_candidates(slug: str) -> list[str]:
+    """A unit listing inherits its development's photos.
+
+    `aak-g01-tulum` is a unit of the `aak` development, so the folder match walks
+    back through trailing unit codes instead of reporting "no image".
+    """
+    base = normalize(slug)
+    parts = base.split('-')
+    return [base] + ['-'.join(parts[:cut]) for cut in range(len(parts) - 1, 0, -1)]
+
+
+def webflow_cover(slug: str) -> str | None:
+    """Fall back to the photo the listing's own page displays."""
+    page = PUBLIC / 'property' / slug / 'index.html'
+    if not page.is_file():
+        return None
+    text = page.read_text(errors='replace')
+    match = re.search(r'intel-gallery[\s\S]{0,4000}?src="(https://static\.casamigo\.net/assets/casamigo/webflow/[^"]+)"', text)
+    if not match:
+        return None
+    relative = match.group(1).split('/assets/casamigo/webflow/', 1)[1]
+    candidate = MIRROR / relative
+    return str(candidate) if candidate.is_file() else None
 
 
 def pick_cover(folder: str) -> str | None:
@@ -116,10 +146,14 @@ def plan() -> dict:
     slugs = published_slugs()
     covers, skipped = {}, []
     for slug in slugs:
-        folder = by_name.get(normalize(slug))
+        folder = next((by_name[c] for c in folder_candidates(slug) if c in by_name), None)
         source = pick_cover(folder) if folder else None
         if source:
             covers[slug] = {'folder': folder, 'file': source}
+            continue
+        fallback = webflow_cover(slug)
+        if fallback:
+            covers[slug] = {'folder': None, 'file': fallback}
         else:
             skipped.append(slug)
     return {'products': len(slugs), 'covers': covers, 'skipped': skipped}
