@@ -932,25 +932,42 @@ def publish_weekly_report(
         es_title = translate_batch_with_gemini([title])[0]
         es_summary = translate_batch_with_gemini([summary])[0] if summary else summary
         es_html = translate_html_safely(article)
-        translated = bool(es_html) and es_html.strip() != article.strip()
-        if not translated:
-            logging.warning("Spanish translation unavailable; publishing the English body with translated=false.")
+        # Fail closed: an English body under a Spanish heading is not a bilingual
+        # edition, and the owner must never receive one as if it were.
+        if not es_title or not es_html or not es_html.strip() or es_html.strip() == article.strip():
+            logging.error("Spanish translation is incomplete; the weekly brief was not staged.")
+            return False
 
+        from reaiupdate.lib.payload_weekly_draft import WeeklyDraftError, stage_weekly_draft
+        try:
+            receipt = stage_weekly_draft(
+                title=title, summary=summary, html_body=article,
+                es_title=es_title, es_summary=es_summary or summary, es_html=es_html,
+                image_url=main_image_url, slug=final_slug,
+                published_at=datetime.now().strftime('%Y-%m-%dT00:00:00.000Z'),
+            )
+        except WeeklyDraftError as error:
+            logging.error("Weekly brief could not be staged as a Payload draft: %s", error)
+            return False
+
+        # The dataset is a derived mirror for the current-edition surface; the
+        # canonical article is the Payload draft the owner reviews and publishes.
         site_publish.write_localized_dataset("weekly-report", "en", {
             "title": title, "summary": summary, "html": article,
             "image": main_image_url, "slug": final_slug, "translated": True,
+            "payloadDocumentId": receipt["documentId"], "payloadDraftHash": receipt["draftHash"],
         })
         site_publish.write_localized_dataset("weekly-report", "es", {
-            "title": es_title or title,
-            "summary": es_summary or summary,
-            "html": es_html or article,
-            "image": main_image_url, "slug": final_slug, "translated": translated,
+            "title": es_title, "summary": es_summary or summary, "html": es_html,
+            "image": main_image_url, "slug": final_slug, "translated": True,
+            "payloadDocumentId": receipt["documentId"], "payloadDraftHash": receipt["draftHash"],
         })
         stored = site_publish.read_dataset("weekly-report") or {}
         if not (stored.get("en") or {}).get("html") or not (stored.get("es") or {}).get("html"):
             logging.error("Weekly report did not persist both locales; treating the run as failed.")
             return False
-        logging.info("Webflow mirror retired; weekly report written for en and es: %s", final_slug)
+        logging.info("Weekly brief staged as Payload draft %s (%s) for owner review; not published.",
+                     receipt["documentId"], final_slug)
         return True
 
     # Keep the generated article body as the source of truth while adding a
