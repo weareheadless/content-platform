@@ -70,31 +70,20 @@ def main() -> int:
             if not src or not src.group(1).startswith(CDN):
                 return tag
             counts['images'] += 1
-            declared = {name: int(value) for name, value in
-                        re.findall(r'\b(width|height)="(\d+)"', tag) if int(value) > 0}
-            if 'width' in declared and 'height' in declared:
+            # Never touch a tag that already declares a dimension. An HTML
+            # height attribute is an absolute presentational hint, not a ratio:
+            # the navbar wordmark declares width="135" and its stylesheet sets
+            # only the width, so any height we add becomes the drawn height
+            # (124 px, then 33 px) instead of the 61 px the ratio gives.
+            if 'width=' in tag or 'height=' in tag:
                 counts['already'] += 1
                 return tag
             size = dimensions(src.group(1))
             if not size:
                 counts['unknown'] += 1
                 return tag
-            natural_width, natural_height = size
-            # Keep a dimension the source already declares and complete it from
-            # the image's own ratio. Replacing a declared width with the file's
-            # full width would stretch the image; adding the natural height
-            # alone would distort it.
-            if 'width' in declared:
-                width = declared['width']
-                height = max(1, round(width * natural_height / natural_width))
-                extra = f' height="{height}"'
-            elif 'height' in declared:
-                height = declared['height']
-                width = max(1, round(height * natural_width / natural_height))
-                extra = f' width="{width}"'
-            else:
-                width, height = natural_width, natural_height
-                extra = f' width="{width}" height="{height}"'
+            width, height = size
+            extra = f' width="{width}" height="{height}"'
             if 'decoding=' not in tag:
                 extra += ' decoding="async"'
             updated = tag[:-1].rstrip('/').rstrip() + extra + (' />' if tag.endswith('/>') else '>')

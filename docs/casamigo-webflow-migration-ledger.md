@@ -661,10 +661,17 @@ resetting the window, no console or page errors. Page height on load fell from
 
 Incident: the first intrinsic-size pass added both dimensions to every image,
 including the 2,570 tags that already carried a width. The navbar wordmark
-(`width="135"`, natural 500x124) then rendered 124 px tall on 705 pages.
-`ops/add_image_dimensions.py` now leaves any declared width or height alone;
-the logo measures 246x61 on the live host and on the source. Released as
-`rel-20261105181157-107542fc`.
+(`width="135"`, natural 500x124) then rendered 124 px tall on 705 pages
+(`rel-20261105181157-107542fc`).
+
+A second attempt completed the missing dimension from the image's own ratio
+(135 x 33 for the wordmark). That is also wrong: an HTML `height` attribute is
+an absolute presentational hint, not a ratio, and the wordmark's stylesheet sets
+only the width, so 33 px became the drawn height (`rel-20261105185736-5b8e03f6`).
+`ops/add_image_dimensions.py` therefore adds the intrinsic pair only to tags
+that declare neither dimension and leaves every other tag exactly as the export
+wrote it. The logo measures 246x61 on the live host and on the source; card
+photos are unaffected because their stylesheet already fixes the height.
 
 Open items this release did not close:
 
