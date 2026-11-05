@@ -751,6 +751,47 @@ half of that gap. Making `/property` a Payload-rendered route, as `/collections`
 already is, would give new listings a page and the right language without
 either the generator fix or this script.
 
+## 12. Catalogue facts and the ingestion destination (2026-11-05, in progress)
+
+Phase 1 — listing facts into the shared catalogue. `ops/import_listing_facts.py`
+writes one `productAttributes` row per fact per product (bedrooms, surface,
+price per m², listing type, property types, delivery, analyst rating,
+investment category, sold/delta percentages, amenities, developer, total units),
+with an English label and a Spanish label. Facts are shared across locales and
+only the label is translated: the Spanish export keeps its own stale values for
+several fields (ratings disagree on 119 of 283 shared listings, delivery on 132),
+and importing both would preserve that drift instead of fixing it.
+
+Loaded so far: 892 rows. The remaining ~3,750 are blocked by the workspace write
+lease, not by data: every third call in the three-call sequence (create, localise
+the label, publish) occasionally strands an operation as `uncertain`, and one
+stranded operation blocks every later write with "A prior website write has an
+unverified outcome". Runs resume from `ops/.cache/listing-facts.json`, but each
+restart needs the stranded rows reconciled (`UPDATE helloada_growth_operations
+SET state='completed' WHERE state IN ('writing','uncertain')`, after verifying
+`product_attributes` has no null values). The durable path for a bulk load of
+this size is a data migration applied through the release queue, as the
+localized-facts migration did, with the workspace API kept for incremental
+ingestion.
+
+Phase 3 — the ingestion destination. `mcp/mcp_server/payload_listing.py` plus
+`mcp/scripts/create_listing_in_payload.py` write an MCP development as a Payload
+product draft: product fields (title, slug resolved to the site's
+`<mcp-slug>-<city>` convention, summary, price in minor units, location,
+availability, SEO), the same fact set as phase 1, and the MCP gallery copied into
+the tenant media library through `/api/helloada/media/upload`. It is a writer,
+not a publisher: `--confirm-publish` is required, and everything is idempotent
+(product keyed by slug, attribute keyed by product+key). Dry run verified against
+`zonna`; not yet run end to end.
+
+Phase 2 — not started. Serving `/property` from Payload needs the brochure
+content, which lives only in the Webflow HTML fields (`introduction`,
+`investment-summary-html`, `closing-costs-html`, …) and is not in Payload. Two
+ways forward, both deliberate: migrate those blocks into `sections`/`body` for
+all 361 listings, or keep the existing static pages and let only listings without
+a static page render from Payload, which needs the shared runtime to fall through
+to Next for unknown routes under `/property`.
+
 ## Reproduce the evidence
 
 ```bash

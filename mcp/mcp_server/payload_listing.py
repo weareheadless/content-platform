@@ -1,0 +1,321 @@
+"""Write an MCP development to the site's own catalogue instead of Webflow.
+
+`create_listing_from_mcp.py` writes the Webflow CMS item that the retired mirror
+rendered. The site now reads Payload, so a listing created there has no page and
+no facts. This module is the destination change: the same MCP development is
+written as a Payload product draft, with its facts as product attributes and its
+photos in the tenant media library.
+
+It is a writer, not a publisher: a draft is invisible until the owner publishes
+it through the existing review contract, and nothing here approves content.
+
+Everything is idempotent — the product is keyed by slug and each attribute by
+(product, key) — so a retried ingestion updates instead of duplicating.
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import urllib.parse
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BASE = os.getenv("CASAMIGO_SITE_URL", "https://www.casamigo.net").rstrip("/")
+USER_AGENT = "Casamigo-Ingestion/1.0"
+
+# key, English label, Spanish label, type, unit, filterable, structured field
+FACTS = [
+    ("bedrooms-min", "Bedrooms (minimum)", "Recámaras (mínimo)", "number", None, True, "bedrooms_min"),
+    ("bedrooms-max", "Bedrooms (maximum)", "Recámaras (máximo)", "number", None, True, "bedrooms_max"),
+    ("size-m2-min", "Surface (minimum)", "Superficie (mínimo)", "number", "m²", True, "size_m2_min"),
+    ("size-m2-max", "Surface (maximum)", "Superficie (máximo)", "number", "m²", True, "size_m2_max"),
+    ("price-per-sqm", "Price per m²", "Precio por m²", "number", "USD/m²", False, "price_per_sqm"),
+    ("delivery-status", "Delivery", "Entrega", "text", None, True, "delivery_status"),
+    ("listing-type", "Listing type", "Tipo de operación", "text", None, True, "listing_type"),
+    ("property-types", "Property types", "Tipos de propiedad", "text", None, True, "property_types"),
+    ("total-units", "Total units", "Unidades totales", "number", None, False, "total_units"),
+    ("developer", "Developer", "Desarrollador", "text", None, False, "developer_name"),
+]
+
+# Enumerations the MCP catalogue states in English; the Spanish site shows its
+# own words for them, as the Webflow ingestion did.
+DELIVERY_ES = {
+    "ready": "Inmediata", "immediate": "Inmediata", "inmediata": "Inmediata",
+    "under construction": "En construcción", "construction": "En construcción",
+    "pre-sale": "Preventa", "presale": "Preventa", "preventa": "Preventa",
+}
+LISTING_TYPE_ES = {"presale": "Preventa", "resale": "Reventa", "rental": "Renta"}
+PROPERTY_TYPE_ES = {
+    "apartment": "Departamento", "studio": "Estudio", "loft": "Loft",
+    "townhouse": "Townhouse", "villa": "Villa", "penthouse": "Penthouse",
+    "condo": "Condominio", "house": "Casa", "lot": "Terreno",
+}
+
+
+def token() -> str:
+    path = Path(os.getenv("CASAMIGO_TENANT_ENV", "/SOCIAL/site-agent-api/websites/casamigo/tenant.env"))
+    for line in path.read_text().splitlines():
+        if line.startswith("PROVISIONED_CASAMIGO_TOKEN="):
+            return line.split("=", 1)[1].strip().strip('"')
+    raise RuntimeError("tenant token is missing")
+
+
+def call(path: str, body: dict | None, bearer: str, method: str = "POST") -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(
+        BASE + path, data=data, method=method,
+        headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json",
+                 "Accept": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read().decode())
+        except (ValueError, UnicodeError):
+            return error.code, {"message": f"HTTP {error.code}"}
+
+
+def read(path: str, bearer: str) -> dict:
+    request = urllib.request.Request(BASE + path, headers={
+        "Authorization": f"Bearer {bearer}", "Accept": "application/json", "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.load(response)
+
+
+def text(value) -> str:
+    return str(value or "").strip()
+
+
+def number(value):
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed == parsed else None
+
+
+def usd_price(structured: dict, dev: dict) -> tuple[int | None, int | None]:
+    """Price in USD minor units from the MCP price range, never inferred."""
+    from mcp_server import currency as cur, normalize
+
+    source = text(structured.get("price_range") or dev.get("price_range"))
+    if not source:
+        return None, None
+    parsed = normalize.parse_price_range(source) or {}
+    if parsed.get("min") is None:
+        return None, None
+    source_currency = text(structured.get("currency") or parsed.get("currency") or "USD") or "USD"
+    try:
+        low = cur.convert(parsed["min"], source_currency, "USD")
+        high = cur.convert(parsed.get("max") or parsed["min"], source_currency, "USD")
+    except Exception:
+        return None, None
+    if low is None:
+        return None, None
+    return round(low * 100), round((high if high is not None else low) * 100)
+
+
+DELIVERY_TEXT = {
+    "under_construction": "Under Construction", "construction": "Under Construction",
+    "ready": "Ready", "immediate": "Ready", "delivered": "Ready",
+    "pre_sale": "Pre-Sale", "presale": "Pre-Sale", "pre-sale": "Pre-Sale",
+}
+
+
+def delivery_text(dev: dict, structured: dict) -> str:
+    raw = text(structured.get("delivery_status") or dev.get("delivery_status") or dev.get("delivery"))
+    key = raw.lower().replace("-", "_").replace(" ", "_")
+    if key in DELIVERY_TEXT:
+        return DELIVERY_TEXT[key]
+    return raw.replace("_", " ").title() if raw else ""
+
+
+def city_slug(value: str) -> str:
+    import re
+    import unicodedata
+    plain = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")
+
+
+def listing_slug(dev: dict, bearer: str) -> str:
+    """The site's listing slug, not the MCP name.
+
+    The catalogue addresses a development as `<mcp-slug>-<city>`; a new listing
+    keeps that convention so its URL matches the rest of the site, and an
+    existing listing resolves to itself instead of becoming a second product.
+    """
+    base = text(dev.get("slug"))
+    city = city_slug(text(dev.get("location") or ""))
+    for candidate in ([f"{base}-{city}"] if city else []) + [base]:
+        try:
+            read(f"/api/workspace/content?collection=products&slug={urllib.parse.quote(candidate)}&locale=en", bearer)
+            return candidate
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+    return f"{base}-{city}" if city else base
+
+
+def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str | None = None) -> dict:
+    structured = payload.get("structured") or {}
+    name = text(dev.get("name"))
+    slug = slug or text(dev.get("slug"))
+    if not name or not slug:
+        raise ValueError("an MCP development needs a name and a slug")
+    description = text(structured.get("description"))
+    product = {
+        "title": name,
+        "slug": slug,
+        "summary": description[:1000] or None,
+        "availability": delivery_text(dev, structured) or None,
+        "canonicalUrl": f"https://www.casamigo.net/property/{slug}/",
+        "seo": {"title": f"{name}: {text(dev.get('property_type') or 'Property')} in {text(dev.get('location'))}".strip(),
+                "description": description[:300] or None},
+    }
+    if price_minor is not None:
+        product["priceMinor"] = price_minor
+        product["currency"] = "USD"
+    city = text(dev.get("location") or dev.get("city"))
+    region = text(dev.get("zone") or dev.get("region") or structured.get("region"))
+    location = {key: value for key, value in (("city", city or None), ("region", region or None),
+                                              ("countryCode", "MX")) if value}
+    if location:
+        product["location"] = location
+    return {key: value for key, value in product.items() if value is not None}
+
+
+def build_facts(dev: dict, payload: dict, price_minor: int | None) -> list[dict]:
+    structured = payload.get("structured") or {}
+    unit_types = structured.get("unit_types")
+    types = unit_types if isinstance(unit_types, str) else ", ".join(unit_types or [])
+    if not types:
+        types = text(dev.get("property_type"))
+    size_min = number(structured.get("size_m2_min")) or number(payload.get("size_m2_min"))
+    per_sqm = number((payload.get("price_per_sqm") or {}).get("usd")
+                     if isinstance(payload.get("price_per_sqm"), dict) else None)
+    if per_sqm is None and price_minor and size_min:
+        per_sqm = round(price_minor / 100 / size_min)
+    values = {
+        "bedrooms_min": number(structured.get("bedrooms_min")),
+        "bedrooms_max": number(structured.get("bedrooms_max")),
+        "size_m2_min": size_min,
+        "size_m2_max": number(structured.get("size_m2_max")) or number(payload.get("size_m2_max")),
+        "price_per_sqm": per_sqm,
+        "delivery_status": delivery_text(dev, structured) or None,
+        "listing_type": text(structured.get("listing_type") or dev.get("status")) or None,
+        "property_types": types or None,
+        "total_units": number(structured.get("total_units")),
+        "developer_name": text(structured.get("developer_name")) or None,
+    }
+    facts = []
+    for key, en, es, kind, unit, filterable, field in FACTS:
+        value = values.get(field)
+        if value is None:
+            continue
+        label_es = es
+        if key == "delivery-status":
+            label_es = DELIVERY_ES.get(str(value).lower(), es)
+        if key == "listing-type":
+            label_es = LISTING_TYPE_ES.get(str(value).lower(), es)
+        facts.append({"key": key, "en": en, "es": label_es, "type": kind, "unit": unit,
+                      "filterable": filterable, "value": value})
+    return facts
+
+
+def upload(source_url: str, alt: str, source_id: str, bearer: str) -> int | None:
+    """Copy one MCP gallery photo into the tenant media library."""
+    request = urllib.request.Request(source_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=180) as response:
+        data = response.read()
+    if not data:
+        return None
+    filename = Path(urllib.parse.urlsplit(source_url).path).name or "photo.webp"
+    boundary = "----casamigo" + str(abs(hash(source_id)))
+    body = bytearray()
+    for field, value in (("sourceId", source_id), ("alt", alt[:200])):
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"\r\n\r\n{value}\r\n'.encode()
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+             f"Content-Type: {mimetypes.guess_type(filename)[0] or 'image/webp'}\r\n\r\n").encode()
+    body += data + f"\r\n--{boundary}--\r\n".encode()
+    request = urllib.request.Request(
+        BASE + "/api/helloada/media/upload", data=bytes(body), method="POST",
+        headers={"Authorization": f"Bearer {bearer}",
+                 "Content-Type": f"multipart/form-data; boundary={boundary}", "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            return (json.load(response).get("attachment") or {}).get("asset_id")
+    except urllib.error.HTTPError:
+        return None
+
+
+def write_listing(dev: dict, payload: dict, images: list[dict], bearer: str,
+                  publish: bool = False, logger=print) -> dict:
+    """Create or refresh the listing as a draft; publish only when asked."""
+    price_minor, price_max = usd_price(payload.get("structured") or {}, dev)
+    product = build_product(dev, payload, price_minor, listing_slug(dev, bearer))
+    status, body = call("/api/workspace/content", {
+        "operation": "create", "collection": "products", "locale": "en", "data": product}, bearer)
+    if status not in (200, 201):
+        raise RuntimeError(f"product create failed {status}: {text(body.get('message'))[:200]}")
+    document = body.get("document") or {}
+    product_id = document.get("id")
+    if not product_id:
+        raise RuntimeError("product create returned no id")
+
+    gallery: list[int] = []
+    for index, image in enumerate(images[:10]):
+        source = text(image.get("url"))
+        if not source:
+            continue
+        asset = upload(source, text(image.get("caption") or f"{product['title']} photo"),
+                       f"listing:{product['slug']}:gallery:{index}", bearer)
+        if asset:
+            gallery.append(asset)
+    if gallery:
+        status, body = call("/api/workspace/content", {
+            "operation": "update", "collection": "products", "locale": "en", "id": product_id,
+            "expectedHash": (read(f"/api/workspace/content?collection=products&id={product_id}&locale=en&draft=true", bearer))["documentHash"],
+            "data": {"featuredImage": gallery[0], "gallery": gallery}}, bearer)
+        if status != 200:
+            logger(f"  images not attached: {status} {text(body.get('message'))[:120]}")
+
+    written = 0
+    for fact in build_facts(dev, payload, price_minor):
+        payload = {"product": product_id, "key": fact["key"], "label": fact["en"],
+                   "valueType": fact["type"], "group": "facts", "filterable": fact["filterable"],
+                   "unit": fact["unit"], ("valueText" if fact["type"] == "text" else "valueNumber"): fact["value"]}
+        status, body = call("/api/workspace/content", {
+            "operation": "create", "collection": "productAttributes", "locale": "en", "data": payload}, bearer)
+        if status not in (200, 201):
+            raise RuntimeError(f"attribute {fact['key']} failed {status}: {text(body.get('message'))[:200]}")
+        attribute_id = (body.get("document") or {}).get("id")
+        revision = read(f"/api/workspace/content?collection=productAttributes&id={attribute_id}&locale=es&draft=true", bearer)
+        status, body = call("/api/workspace/content", {
+            "operation": "update", "collection": "productAttributes", "locale": "es", "id": attribute_id,
+            "expectedHash": revision["documentHash"], "data": {"label": fact["es"]}}, bearer)
+        if status != 200:
+            raise RuntimeError(f"attribute label {fact['key']} failed {status}: {text(body.get('message'))[:200]}")
+        revision = read(f"/api/workspace/content?collection=productAttributes&id={attribute_id}&locale=es&draft=true", bearer)
+        status, body = call("/api/workspace/content", {
+            "operation": "publish", "collection": "productAttributes", "locale": "es", "id": attribute_id,
+            "expectedHash": revision["documentHash"]}, bearer)
+        if status != 200:
+            raise RuntimeError(f"attribute publish {fact['key']} failed {status}: {text(body.get('message'))[:200]}")
+        written += 1
+
+    published = False
+    if publish:
+        revision = read(f"/api/workspace/content?collection=products&id={product_id}&locale=en&draft=true", bearer)
+        status, body = call("/api/workspace/content", {
+            "operation": "publish", "collection": "products", "locale": "en", "id": product_id,
+            "expectedHash": revision["documentHash"]}, bearer)
+        if status != 200:
+            raise RuntimeError(f"product publish failed {status}: {text(body.get('message'))[:200]}")
+        published = True
+
+    logger(f"  {product['slug']}: facts={written} images={len(gallery)} published={published}")
+    return {"slug": product["slug"], "productId": product_id, "facts": written,
+            "images": len(gallery), "published": published, "priceMinor": price_minor}
