@@ -347,6 +347,29 @@ Three pre-existing broken references remain and are untouched: a bare
 `/assets/casamigo/webflow` link, a truncated `..._susitour` media URL, and a
 truncated `..._aldea` path (30 pages).
 
+## Incident 2026-11-05: the CDN switch removed every stylesheet
+
+After the hostname rewrite the site rendered unstyled — menu, hero and footer
+collapsed. Cause, read from the browser console rather than guessed: the exported
+tags carry Webflow's Subresource Integrity plus `crossorigin="anonymous"`, which
+makes the browser request them in CORS mode. The VPS sent
+`Access-Control-Allow-Origin: *`; the R2 bucket did not, so every stylesheet and
+Webflow script was blocked. A second, smaller break: a runtime script injects a
+stylesheet from the static host, which the regenerated `style-src` no longer
+allowed.
+
+Fixes (release `rel-20261105144509-93ad4d2d`, tenant `60c2e7d`): the bucket now
+carries a CORS policy for GET/HEAD from any origin, and the markup no longer
+depends on it — `integrity`/`crossorigin` were removed from 5,712 tags so a cached
+response without the header cannot break the page again. The site-wide style
+origin keeps the static host, and a follow-up (`4ada211`) declares
+`cdn.prod.website-files.com` for the listing photos the runtime injects.
+
+Verified in the browser after the fix: the home page renders its hero, menu,
+stats, market panel and slider with **no console errors**; `/properties/` renders
+its header, ticker, filters and cards. Lesson recorded: a host change must be
+checked in a browser, not only with HTTP status codes.
+
 ## Still open for managed categories
 
 Public `/collections/<slug>/` pages still serve the static snapshots. Serving
