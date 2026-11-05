@@ -668,9 +668,14 @@ the logo measures 246x61 on the live host and on the source. Released as
 
 Open items this release did not close:
 
-- Card photos are still the source's 1200w files: 32 images / 5.18 MB on the
-  first screen. Responsive variants (400w/800w with `srcset` and `sizes`) are the
-  next performance step.
+- Card photos: 74 of the 357 card images were 1200–1600 px files drawn at
+  184–430 px. `ops/generate_card_variants.py` wrote 400 w and 800 w webp variants
+  (146 files), uploaded them with an immutable cache and added `srcset` with the
+  measured grid sizes. The first screen went from 32 images / 5.18 MB to
+  1.10 MB at 1440 px (1.94 MB at 2x, 0.31 MB on a 390 px phone); the other 283
+  cards already served the source's 400 px thumbnail. Images that declare one
+  dimension now get the other from their own ratio, so the grid reserves space
+  without stretching.
 - The document still carries every card (2.1 MB raw, 151 KB gzip). Rendering the
   catalogue from a compact dataset would stop the HTML growing with the
   catalogue; the static list remains the fallback for readers without

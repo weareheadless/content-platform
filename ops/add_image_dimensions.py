@@ -70,18 +70,31 @@ def main() -> int:
             if not src or not src.group(1).startswith(CDN):
                 return tag
             counts['images'] += 1
-            # Never touch a size the source already declares. Adding the
-            # intrinsic pair to an image that carries only `width` (the navbar
-            # wordmark does) overrides its aspect ratio and makes it too tall.
-            if 'width=' in tag or 'height=' in tag:
+            declared = {name: int(value) for name, value in
+                        re.findall(r'\b(width|height)="(\d+)"', tag) if int(value) > 0}
+            if 'width' in declared and 'height' in declared:
                 counts['already'] += 1
                 return tag
             size = dimensions(src.group(1))
             if not size:
                 counts['unknown'] += 1
                 return tag
-            width, height = size
-            extra = f' width="{width}" height="{height}"'
+            natural_width, natural_height = size
+            # Keep a dimension the source already declares and complete it from
+            # the image's own ratio. Replacing a declared width with the file's
+            # full width would stretch the image; adding the natural height
+            # alone would distort it.
+            if 'width' in declared:
+                width = declared['width']
+                height = max(1, round(width * natural_height / natural_width))
+                extra = f' height="{height}"'
+            elif 'height' in declared:
+                height = declared['height']
+                width = max(1, round(height * natural_width / natural_height))
+                extra = f' width="{width}"'
+            else:
+                width, height = natural_width, natural_height
+                extra = f' width="{width}" height="{height}"'
             if 'decoding=' not in tag:
                 extra += ' decoding="async"'
             updated = tag[:-1].rstrip('/').rstrip() + extra + (' />' if tag.endswith('/>') else '>')
