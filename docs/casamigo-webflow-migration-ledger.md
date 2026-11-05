@@ -726,6 +726,31 @@ Known remaining: `/locations` in one footer points at a route that does not
 exist in either language (source defect), and the 20 untranslated listings above
 still open in English from a Spanish page.
 
+Fixing those links once was not enough: the ticker and card generators copy
+English markup into the Spanish pages (`localize_url` in
+`reaiupdate/intelligence/generate_market_tickerv2.py` prefixes `/es`
+unconditionally, which also produces dead links for untranslated listings), so
+the next run reintroduces the problem. The presentation now ships an index of
+the Spanish routes it actually has (`public/assets/casamigo/locale-routes.json`,
+314 routes, built by `ops/build_locale_index.py`) and `locale-links.js` rewrites
+any internal link whose Spanish counterpart exists, including nodes added after
+load. Untranslated listings keep their English link, and the language switcher
+is never touched. Static links stay localised as well, so crawlers that do not
+run JavaScript still see Spanish routes.
+
+Verified live after `rel-20261105200647-d6a791b2` (version `125c62d8`): the
+Spanish home shows 46 of 49 property links on `/es/property/*` (the other three
+are untranslated and 404 in Spanish), an injected English card is rewritten on
+insert, and `/es/`, `/es/cities/tulum/` and `/es/properties/` load with no
+console or page errors.
+
+Still not automatic: a listing that has no page at all. The static profile
+serves only routes in `helloada-frontend.json`, so a new Payload listing has no
+`/property/<slug>` document until pages are generated; locale is the smaller
+half of that gap. Making `/property` a Payload-rendered route, as `/collections`
+already is, would give new listings a page and the right language without
+either the generator fix or this script.
+
 ## Reproduce the evidence
 
 ```bash
