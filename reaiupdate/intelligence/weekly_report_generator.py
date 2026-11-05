@@ -950,23 +950,11 @@ def publish_weekly_report(
             logging.error("Weekly brief could not be staged as a Payload draft: %s", error)
             return False
 
-        # The dataset is a derived mirror for the current-edition surface; the
-        # canonical article is the Payload draft the owner reviews and publishes.
-        site_publish.write_localized_dataset("weekly-report", "en", {
-            "title": title, "summary": summary, "html": article,
-            "image": main_image_url, "slug": final_slug, "translated": True,
-            "payloadDocumentId": receipt["documentId"], "payloadDraftHash": receipt["draftHash"],
-        })
-        site_publish.write_localized_dataset("weekly-report", "es", {
-            "title": es_title, "summary": es_summary or summary, "html": es_html,
-            "image": main_image_url, "slug": final_slug, "translated": True,
-            "payloadDocumentId": receipt["documentId"], "payloadDraftHash": receipt["draftHash"],
-        })
-        stored = site_publish.read_dataset("weekly-report") or {}
-        if not (stored.get("en") or {}).get("html") or not (stored.get("es") or {}).get("html"):
-            logging.error("Weekly report did not persist both locales; treating the run as failed.")
-            return False
-        logging.info("Weekly brief staged as Payload draft %s (%s) for owner review; not published.",
+        # Publication is an owner action. Writing the public current-edition
+        # dataset here would put an unapproved draft on the live page, so the
+        # dataset is left untouched until the owner publishes the post.
+        logging.info("Weekly brief staged as Payload draft %s (%s) for owner review; the public "
+                     "current-edition surface is unchanged until that post is published.",
                      receipt["documentId"], final_slug)
         return True
 

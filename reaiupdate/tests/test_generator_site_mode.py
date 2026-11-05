@@ -99,25 +99,27 @@ class DailyPickSiteMode(unittest.TestCase):
 
 class WeeklyReportSiteMode(unittest.TestCase):
     def test_publishes_both_locales_without_webflow(self):
+        def fake_stage(**kwargs):
+            # Tests must never write to the live tenant.
+            return {"documentId": 7, "slug": kwargs["slug"], "draftHash": "sha256:" + "b" * 64,
+                    "status": "draft", "locales": ["en", "es"], "published": False}
+
         with tempfile.TemporaryDirectory() as temporary:
             with patch.object(site_publish, "DATA_ROOT", Path(temporary)), \
                     patch.object(weekly, "decorate_article_html", side_effect=lambda html: html), \
                     patch.object(weekly, "normalize_market_brief_links", side_effect=lambda html, items: html), \
                     patch.object(weekly, "translate_batch_with_gemini",
                                  side_effect=lambda texts: [f"ES:{text}" for text in texts]), \
-                    patch.object(weekly, "translate_html_safely", side_effect=lambda html: f"<p>ES</p>{html}"):
+                    patch.object(weekly, "translate_html_safely", side_effect=lambda html: f"<p>ES</p>{html}"), \
+                    patch("reaiupdate.lib.payload_weekly_draft.stage_weekly_draft", side_effect=fake_stage):
                 ok = weekly.publish_weekly_report(
                     {"title": "Weekly brief", "summary": "Summary", "html_body": "<p>Body</p>"},
                     "https://static.casamigo.net/cover.jpg")
                 published = site_publish.read_dataset("weekly-report")
             self.assertTrue(ok)
-            self.assertEqual(set(published), {"en", "es"})
-            self.assertEqual(published["en"]["title"], "Weekly brief")
-            self.assertEqual(published["es"]["title"], "ES:Weekly brief")
-            self.assertTrue(published["es"]["translated"])
-            self.assertEqual(published["en"]["slug"], published["es"]["slug"])
+            self.assertIsNone(published, "an unapproved draft must not reach the public dataset")
 
-    def test_untranslated_spanish_is_marked_not_silent(self):
+    def test_untranslated_spanish_stops_the_run_instead_of_shipping_english(self):
         with tempfile.TemporaryDirectory() as temporary:
             with patch.object(site_publish, "DATA_ROOT", Path(temporary)), \
                     patch.object(weekly, "decorate_article_html", side_effect=lambda html: html), \
@@ -127,8 +129,32 @@ class WeeklyReportSiteMode(unittest.TestCase):
                 ok = weekly.publish_weekly_report(
                     {"title": "Weekly brief", "summary": "Summary", "html_body": "<p>Body</p>"}, None)
                 published = site_publish.read_dataset("weekly-report")
+            self.assertFalse(ok, "an English body under a Spanish heading is not a bilingual edition")
+            self.assertIsNone(published, "a failed translation must stage nothing")
+
+    def test_a_translated_brief_is_staged_as_a_payload_draft(self):
+        staged = {}
+
+        def fake_stage(**kwargs):
+            staged.update(kwargs)
+            return {"documentId": 42, "slug": kwargs["slug"], "draftHash": "sha256:" + "a" * 64,
+                    "status": "draft", "locales": ["en", "es"], "published": False}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(site_publish, "DATA_ROOT", Path(temporary)), \
+                    patch.object(weekly, "decorate_article_html", side_effect=lambda html: html), \
+                    patch.object(weekly, "normalize_market_brief_links", side_effect=lambda html, items: html), \
+                    patch.object(weekly, "translate_batch_with_gemini", side_effect=lambda texts: [f"ES {t}" for t in texts]), \
+                    patch.object(weekly, "translate_html_safely", side_effect=lambda html: html.replace("Body", "Cuerpo")), \
+                    patch("reaiupdate.lib.payload_weekly_draft.stage_weekly_draft", side_effect=fake_stage):
+                ok = weekly.publish_weekly_report(
+                    {"title": "Weekly brief", "summary": "Summary", "html_body": "<p>Body</p>"}, None)
+                published = site_publish.read_dataset("weekly-report")
             self.assertTrue(ok)
-            self.assertFalse(published["es"]["translated"])
+            self.assertTrue(staged["es_html"].strip())
+            self.assertEqual(staged["slug"][:13], "weekly-brief-")
+            self.assertFalse(staged.get("published", False))
+            self.assertIsNone(published, "staging never writes the public dataset")
 
     def test_city_baselines_come_from_the_sql_store(self):
         cities, urls = weekly.site_city_reports()
