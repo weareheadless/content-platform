@@ -53,3 +53,6 @@ reai_updater_logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Bulk importer resumable state
+ops/.cache/

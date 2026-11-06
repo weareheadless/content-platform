@@ -677,6 +677,12 @@ Search only these topics:
 
 Rules:
 - Return facts, not a finished article and not HTML.
+- Identify the project by its exact name, city, and zone. A similarly named
+  development, or one with a different unit count or unit mix, is a different
+  project: do not use its developer, track record, or pricing as evidence.
+- When DEVELOPER CONTEXT names a developer, keep that name unless an official
+  source for this exact project contradicts it. Never substitute the developer
+  of another project because its name looks similar.
 - An adverse claim about management, HOA, debt, maintenance, access, fraud, misconduct, or legal disputes requires a direct official primary source for this exact project.
 - Reviews, forums, Reddit, social media, blogs, snippets, anonymous posts, and other projects are not evidence for adverse claims.
 - Include only URLs actually returned by Google Search and state the exact fact each supports.
@@ -1211,8 +1217,44 @@ def load_city_research(city: str, data_dir: Path | None = None) -> dict:
         return {}
 
 
+_UNBACKED_RETURN_DISCLAIMER = (
+    "Return underwriting requires verified rent, occupancy, and operating "
+    "costs; no numeric return is established."
+)
+
+
+_LEADING_CONNECTOR_RE = re.compile(
+    r"^(However|But|Yet|Still|Moreover|Furthermore|That said|Even so)\s*,\s*",
+    re.IGNORECASE,
+)
+
+
+def _drop_leading_connector(text: str) -> str:
+    """Remove a conjunction left dangling by the sentence before it."""
+    match = _LEADING_CONNECTOR_RE.match(text)
+    if not match:
+        return text
+    remainder = text[match.end():]
+    return remainder[:1].upper() + remainder[1:] if remainder else text
+
+
+def _panel_label_and_body(element) -> tuple[str, str]:
+    """Split a panel's preserved <strong> label from the text it introduces."""
+    label = element.find("strong", recursive=False)
+    label_text = label.get_text(" ", strip=True) if label else ""
+    text = element.get_text(" ", strip=True)
+    if label_text and text.startswith(label_text):
+        text = text[len(label_text):].strip()
+    return label_text, text
+
+
 def _sanitize_unbacked_returns(markup: str, metrics: list[dict]) -> str:
-    """Remove numeric return claims unsupported by quoted listing metrics."""
+    """Remove numeric return claims unsupported by quoted listing metrics.
+
+    Only the offending sentences are replaced. Dropping the whole panel also
+    discarded the qualitative argument around an unsupported figure, which
+    turned every investment section into the same disclaimer.
+    """
     soup = BeautifulSoup(markup, "html.parser")
     supported = " ".join(str(m.get("value", "")) for m in metrics
                          if isinstance(m, dict) and m.get("source_quote"))
@@ -1226,23 +1268,34 @@ def _sanitize_unbacked_returns(markup: str, metrics: list[dict]) -> str:
     for element in soup.find_all(["p", "li", "div"]):
         if element.name != "p" and element.find(["p", "li", "div"]):
             continue
-        text = element.get_text(" ", strip=True)
-        if re.search(r"\b(yield|roi|return|appreciation|occupancy)\b", text, re.I):
-            percentages = re.findall(r"\d+(?:\.\d+)?\s*%", text)
-            if any(value not in supported for value in percentages):
-                _set_rewritten_element(soup, element,
-                    "Return underwriting requires verified rent, occupancy, and operating costs; no numeric return is established.")
-            elif (re.search(r"\bappreciation\b", text, re.I)
-                  and not re.search(r"\b(?:no|not|without|unverified|unproven)\b[^.!?]{0,50}\bappreciation\b", text, re.I)
-                  and not re.search(r"\bappreciation\b[^.!?]{0,50}\b(?:no|not|without|unverified|unproven)\b", text, re.I)):
-                cleaned = re.sub(
-                    r"[^.!?]*\bappreciation\b[^.!?]*[.!?]?",
-                    "Property-specific appreciation is unverified. ",
-                    text, flags=re.IGNORECASE,
-                )
-                _set_rewritten_element(
-                    soup, element, cleaned,
-                )
+        _label, text = _panel_label_and_body(element)
+        if not re.search(r"\b(yields?|roi|returns?|appreciation|occupanc(?:y|ies))\b",
+                         text, re.I):
+            continue
+        percentages = re.findall(r"\d+(?:\.\d+)?\s*%", text)
+        unsupported = [value for value in percentages if value not in supported]
+        if unsupported:
+            sentences = re.split(r"(?<=[.!?])\s+", text)
+            kept = [sentence for sentence in sentences
+                    if not any(value in sentence for value in unsupported)]
+            replacement = " ".join(kept).strip()
+            if replacement and kept[:1] != sentences[:1]:
+                # The surviving sentence opened by referring back to the
+                # removed claim ("However, these are market-wide figures").
+                replacement = _drop_leading_connector(replacement)
+            _set_rewritten_element(soup, element,
+                                   replacement or _UNBACKED_RETURN_DISCLAIMER)
+        elif (re.search(r"\bappreciation\b", text, re.I)
+              and not re.search(r"\b(?:no|not|without|unverified|unproven)\b[^.!?]{0,50}\bappreciation\b", text, re.I)
+              and not re.search(r"\bappreciation\b[^.!?]{0,50}\b(?:no|not|without|unverified|unproven)\b", text, re.I)):
+            cleaned = re.sub(
+                r"[^.!?]*\bappreciation\b[^.!?]*[.!?]?",
+                "Property-specific appreciation is unverified. ",
+                text, flags=re.IGNORECASE,
+            )
+            # The removed clause may have started immediately after a period.
+            cleaned = re.sub(r"(?<=[.!?])(?=[A-Z])", " ", cleaned).strip()
+            _set_rewritten_element(soup, element, cleaned)
     return str(soup)
 
 

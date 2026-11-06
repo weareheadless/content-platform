@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Push one listing's brochure content into Payload for the new page.
+
+This is the preview of the migration, not a hand-authored page: every value is
+copied from what the export and MCP already hold — facts, price per m² by
+typology, the price-list document and its date, the video tour, the gallery and
+the neighbourhood points of interest.
+
+Dry run by default; `--apply` uploads media and writes through the workspace API.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from html import unescape
+from urllib.parse import unquote
+from pathlib import Path
+
+BASE = 'https://www.casamigo.net'
+TENANT_ENV = Path('/SOCIAL/site-agent-api/websites/casamigo/tenant.env')
+EXPORT = Path('/mnt/storage/casamigo-export/latest')
+MIRROR = Path('/mnt/storage/reai_assets/casamigo/webflow')
+MCP_DB = Path('/srv/content-platform/mcp/data/mcp_catalog.db')
+PUBLIC = Path('/SOCIAL/site-agent-api/websites/casamigo/site/public')
+USER_AGENT = 'Casamigo-ListingPreview/1.0'
+
+TYPOLOGY = {'studio': 'Studio', 'price_1_bed': '1 bedroom', 'price_2_bed': '2 bedrooms',
+            'price_3_bed': '3 bedrooms', 'price_4_bed': '4 bedrooms', 'penthouse': 'Penthouse', 'villa': 'Villa'}
+
+
+def token() -> str:
+    for line in TENANT_ENV.read_text().splitlines():
+        if line.startswith('PROVISIONED_CASAMIGO_TOKEN='):
+            return line.split('=', 1)[1].strip().strip('"')
+    raise SystemExit('tenant token is missing')
+
+
+def call(path: str, body: dict | None, bearer: str, method: str = 'POST') -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(BASE + path, data=data, method=method, headers={
+        'Authorization': f'Bearer {bearer}', 'Content-Type': 'application/json',
+        'Accept': 'application/json', 'User-Agent': USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read().decode())
+        except (ValueError, UnicodeError):
+            return error.code, {'message': f'HTTP {error.code}'}
+
+
+def read(path: str, bearer: str) -> dict:
+    request = urllib.request.Request(BASE + path, headers={
+        'Authorization': f'Bearer {bearer}', 'Accept': 'application/json', 'User-Agent': USER_AGENT})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.load(response)
+
+
+def settled(body: dict, identifier: str, bearer: str, collection: str, locale: str) -> tuple[int, dict]:
+    status, payload = 0, {}
+    for attempt in range(6):
+        revision = read(f'/api/workspace/content?collection={collection}&id={identifier}&locale={locale}&draft=true', bearer)
+        status, payload = call('/api/workspace/content', {**body, 'expectedHash': revision['documentHash']}, bearer)
+        if status == 200:
+            return status, payload
+        message = str(payload.get('message') or '')
+        if 'in progress' in message or 'changed' in message or 'unverified' in message:
+            time.sleep(1.0 + attempt)
+            continue
+        break
+    return status, payload
+
+
+def upload(path: Path, alt: str, source_id: str, bearer: str) -> int | None:
+    data = path.read_bytes()
+    boundary = '----casamigo' + str(abs(hash(source_id)))
+    body = bytearray()
+    for field, value in (('sourceId', source_id), ('alt', alt[:200])):
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"\r\n\r\n{value}\r\n'.encode()
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
+             f'Content-Type: image/webp\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
+    request = urllib.request.Request(BASE + '/api/helloada/media/upload', data=bytes(body), method='POST', headers={
+        'Authorization': f'Bearer {bearer}', 'Content-Type': f'multipart/form-data; boundary={boundary}',
+        'User-Agent': USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            return (json.load(response).get('attachment') or {}).get('asset_id')
+    except urllib.error.HTTPError:
+        return None
+
+
+def image_source(url: str) -> Path | None:
+    """The mirrored file when we already hold it, otherwise the source itself.
+
+    The gallery images were never mirrored — only the images the exported pages
+    referenced were — so they are fetched once from the source CDN and cached.
+    """
+    if 'website-files.com/' not in url:
+        return None
+    relative = unquote(url.split('website-files.com/', 1)[1])
+    path = MIRROR / relative
+    if path.is_file():
+        return path
+    cache = Path('/tmp/opencode/listing-gallery') / relative
+    if cache.is_file():
+        return cache
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            data = response.read()
+    except urllib.error.HTTPError:
+        return None
+    if not data:
+        return None
+    cache.write_bytes(data)
+    return cache
+
+
+def exchange_rate(currency: str) -> float | None:
+    if currency == 'USD':
+        return 1.0
+    try:
+        request = urllib.request.Request(
+            'https://static.casamigo.net/assets/exchange_rates.json',
+            headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            sheet = json.load(response)
+        rate = (sheet.get('rates') or {}).get(currency)
+        return float(rate) if isinstance(rate, (int, float)) and rate > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def entry_price(typology: dict | None) -> int | None:
+    """The price list's lowest unit, in USD.
+
+    The sheet prices whole units; MCP keeps the sampled price per m² and the
+    smallest surface. Their product is the entry unit, not the brochure's
+    mid-stack quote.
+    """
+    if not typology:
+        return None
+    values = typology.get('values') or {}
+    size = typology.get('sizeMin')
+    rate = values.get('Studio')
+    if not isinstance(size, (int, float)) or not isinstance(rate, (int, float)):
+        return None
+    if size <= 0 or rate <= 0:
+        return None
+    local = rate * size
+    currency = str(typology.get('currency') or 'MXN')
+    fx = exchange_rate(currency)
+    if not fx:
+        return None
+    return int(round(local / fx))
+
+
+def price_by_typology(slug: str) -> dict | None:
+    """Latest sampled price per m² for each unit type, straight from MCP."""
+    if not MCP_DB.is_file():
+        return None
+    connection = sqlite3.connect(MCP_DB)
+    connection.row_factory = sqlite3.Row
+    # MCP keys a development by its own slug ("serenata"); the site appends the
+    # city ("serenata-playa-del-carmen"). Try the site slug first, then the
+    # progressively shorter forms until a row matches.
+    rows = []
+    candidate = slug
+    while candidate and not rows:
+        rows = connection.execute(
+            'SELECT * FROM price_sqm WHERE dev_slug = ? ORDER BY updated_at DESC', (candidate,)).fetchall()
+        candidate = candidate.rsplit('-', 1)[0] if '-' in candidate else '' 
+    # The newest row is not always the priced one: a later rental-only sheet
+    # carries no sale price per m², so take the newest row that has values.
+    chosen, values = None, {}
+    for candidate in rows:
+        row = dict(candidate)
+        values = {TYPOLOGY[key]: row[key] for key in TYPOLOGY if row.get(key)}
+        if values:
+            chosen = row
+            break
+    if not chosen:
+        return None
+    row = chosen
+    return {'currency': row.get('currency') or 'MXN', 'asOf': str(row.get('updated_at'))[:10],
+            'sizeMin': row.get('size_m2_min'), 'sizeMax': row.get('size_m2_max'), 'values': values}
+
+
+def clean_html(value: str) -> str:
+    text = re.sub(r'<(br|/p|/div|/li|/h[1-6]|/b|/strong)[^>]*>', '\n', str(value or ''))
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = unescape(text)
+    return '\n'.join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def investment_brief(html: str) -> list[dict]:
+    """The analyst brief, split into its emoji-labelled sections."""
+    lines = clean_html(html).splitlines()
+    sections: list[dict] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        icon = line if len(line) <= 4 and not re.search(r'[0-9A-Za-z]', line) else ''
+        if icon and index + 1 < len(lines):
+            title = lines[index + 1]
+            body, cursor = [], index + 2
+            while cursor < len(lines) and not (len(lines[cursor]) <= 4 and not re.search(r'[0-9A-Za-z]', lines[cursor])):
+                body.append(lines[cursor])
+                cursor += 1
+            sections.append({'icon': icon, 'title': title, 'body': ' '.join(body).strip()})
+            index = cursor
+        else:
+            index += 1
+    return sections
+
+
+def executive_summary(html: str) -> str:
+    """The opening summary only, without the labelled brief sections below it."""
+    lines = clean_html(html).splitlines()
+    opening: list[str] = []
+    for line in lines:
+        if len(line) <= 4 and not re.search(r'[0-9A-Za-z]', line):
+            break
+        opening.append(line)
+    return ' '.join(opening).strip()
+
+
+def analyst_verdict(html: str) -> str:
+    text = clean_html(html)
+    marker = text.find('Analyst Verdict')
+    if marker < 0:
+        return ''
+    tail = text[marker + len('Analyst Verdict'):].strip().splitlines()
+    return tail[0] if tail else ''
+
+
+def mcp_dev_slug(slug: str) -> str:
+    """The site slug carries the city; the MCP record does not."""
+    try:
+        import sys
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import db
+        base = slug
+        while base and not db.get_development(base):
+            base = base.rsplit('-', 1)[0] if '-' in base else ''
+        return base
+    except Exception:
+        return ''
+
+
+def full_summary(slug: str) -> str:
+    """The MCP narrative: the exported meta description is cut mid-word."""
+    try:
+        import sys
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import catalog, db
+        base = mcp_dev_slug(slug)
+        if not base:
+            return ''
+        structured = catalog.build_payload(db.get_development(base)).get('structured') or {}
+        return str(structured.get('description') or '').strip()
+    except Exception:
+        return ''
+
+
+def researched_analysis(slug: str) -> dict:
+    """The current researched brief, not the copy frozen in the export."""
+    dev = mcp_dev_slug(slug)
+    if not dev:
+        return {}
+    try:
+        connection = sqlite3.connect(f'file:{MCP_DB}?mode=ro', uri=True)
+        row = connection.execute(
+            "select result_json, source_hash from investment_analysis_cache "
+            "where dev_slug=? and status='succeeded' order by updated_at desc limit 1",
+            (dev,)).fetchone()
+        connection.close()
+    except sqlite3.Error:
+        return {}
+    if not row:
+        return {}
+    try:
+        result = json.loads(row[0])
+    except (TypeError, ValueError):
+        return {}
+    return {'summary': str(result.get('investment_summary_html') or ''),
+            'thesis': str(result.get('investment_thesis_html') or ''),
+            'rating': str(result.get('rating') or ''),
+            'sources': len(result.get('research_sources') or []),
+            'hash': row[1]}
+
+
+def timeline(data: dict) -> list[dict]:
+    """Dated changes the listing can prove, newest first."""
+    entries = []
+    if data.get('last-gdrive-update'):
+        entries.append({'date': str(data['last-gdrive-update'])[:10], 'category': 'Price',
+                        'title': 'Price list reissued from the developer\u2019s source document'})
+    if data.get('pubilcation-date'):
+        entries.append({'date': str(data['pubilcation-date'])[:10], 'category': 'Listing',
+                        'title': 'Listing published on Casamigo with sourced pricing and facts'})
+    return sorted(entries, key=lambda entry: entry['date'], reverse=True)
+
+
+def points_of_interest(html: str) -> list[dict]:
+    if not html:
+        return []
+    cards = re.findall(
+        r'<span style="font-size:20px[^"]*">([^<]*)</span>.*?<a [^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?</div></div><div [^>]*>([^<]*)</div>',
+        html, re.S)
+    found = []
+    for emoji, href, name, blurb in cards:
+        found.append({'emoji': unescape(emoji).strip(), 'name': unescape(re.sub('<[^>]+>', '', name)).strip(),
+                      'blurb': unescape(re.sub('<[^>]+>', '', blurb)).strip(), 'map': unescape(href)})
+    return found
+
+
+def existing_attribute(product: int, key: str, bearer: str) -> int | None:
+    listing = read('/api/workspace/content?collection=productAttributes&limit=100&locale=en&draft=true', bearer)
+    for document in listing.get('documents') or []:
+        relation = document.get('product')
+        owner = relation.get('id') if isinstance(relation, dict) else relation
+        if owner == product and document.get('key') == key:
+            return document.get('id')
+    return None
+
+
+def attribute(product: int, key: str, label_en: str, label_es: str, value, unit: str | None, bearer: str,
+              kind: str = 'text') -> None:
+    payload = {'product': product, 'key': key, 'label': label_en, 'valueType': kind,
+               'group': 'facts', 'filterable': False, 'unit': unit,
+               ('valueText' if kind == 'text' else 'valueNumber'): value}
+    status, body = call('/api/workspace/content', {
+        'operation': 'create', 'collection': 'productAttributes', 'locale': 'en', 'data': payload}, bearer)
+    if status == 409:
+        # The fact already exists with a different value: update that exact row.
+        identifier = existing_attribute(product, key, bearer)
+        if identifier is None:
+            raise RuntimeError(f"{key}: exists but was not found among recent attributes")
+        status, body = settled({'operation': 'update', 'collection': 'productAttributes', 'locale': 'en',
+                                'id': identifier, 'data': {('valueText' if kind == 'text' else 'valueNumber'): value,
+                                                           'label': label_en, 'unit': unit}},
+                               identifier, bearer, 'productAttributes', 'en')
+        if status != 200:
+            raise RuntimeError(f"{key} update: {status} {str(body.get('message') or body)[:160]}")
+        status, body = settled({'operation': 'publish', 'collection': 'productAttributes', 'locale': 'en',
+                                'id': identifier}, identifier, bearer, 'productAttributes', 'en')
+        if status != 200:
+            raise RuntimeError(f"{key} republish: {status} {str(body.get('message') or body)[:160]}")
+        return
+    if status not in (200, 201):
+        raise RuntimeError(f"{key}: {status} {str(body.get('message') or body)[:160]}")
+    identifier = (body.get('document') or {}).get('id')
+    status, body = settled({'operation': 'update', 'collection': 'productAttributes', 'locale': 'es',
+                            'id': identifier, 'data': {'label': label_es}}, identifier, bearer, 'productAttributes', 'es')
+    if status != 200:
+        raise RuntimeError(f"{key} label: {status} {str(body.get('message') or body)[:160]}")
+    status, body = settled({'operation': 'publish', 'collection': 'productAttributes', 'locale': 'es',
+                            'id': identifier}, identifier, bearer, 'productAttributes', 'es')
+    if status != 200:
+        raise RuntimeError(f"{key} publish: {status} {str(body.get('message') or body)[:160]}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--slug', required=True)
+    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+
+    items = json.loads((EXPORT / 'cms/property.items.json').read_text())
+    record = next((item for item in items
+                   if not item.get('isArchived') and not item.get('isDraft')
+                   and (item.get('fieldData') or {}).get('slug') == args.slug), None)
+    if not record:
+        raise SystemExit(f'no exported listing named {args.slug}')
+    data = record['fieldData']
+    bearer = token()
+    product = (read(f'/api/workspace/content?collection=products&slug={urllib.parse.quote(args.slug)}&locale=en',
+                    bearer).get('document') or {})
+    product_id = product.get('id')
+    if not product_id:
+        raise SystemExit('the listing is not in Payload yet')
+
+    gallery = []
+    for index, image in enumerate(data.get('slider-images') or []):
+        path = image_source(str(image.get('url') or ''))
+        if path:
+            gallery.append(path)
+    pois = points_of_interest(str(data.get('neighborhood-html') or ''))
+    typology = price_by_typology(str(data.get('slug') or ''))
+    entry = entry_price(typology)
+    analysis = researched_analysis(args.slug)
+    summary_html = analysis.get('summary') or str(data.get('investment-summary-html') or '')
+    thesis_html = analysis.get('thesis') or str(data.get('investment-thesis') or '')
+
+    report = {'slug': args.slug, 'productId': product_id, 'gallery': len(gallery), 'pois': len(pois),
+              'typology': bool(typology), 'entry': entry,
+              'brief': len(investment_brief(summary_html)),
+              'verdict': bool(analyst_verdict(thesis_html)),
+              'analysis': 'mcp-analysis' if analysis.get('summary') else 'webflow-export',
+              'analysisSources': analysis.get('sources', 0),
+              'timeline': len(timeline(data)), 'uploaded': 0, 'attributes': 0, 'applied': args.apply}
+    if args.apply:
+        asset_ids = []
+        for index, path in enumerate(gallery):
+            asset = upload(path, f"{data.get('name')} photo {index + 1}",
+                           f"listing:{args.slug}:gallery:{index}", bearer)
+            if asset:
+                asset_ids.append(asset)
+        report['uploaded'] = len(asset_ids)
+        if asset_ids:
+            status, body = settled({'operation': 'update', 'collection': 'products', 'locale': 'en',
+                                    'id': product_id, 'data': {'gallery': asset_ids}}, product_id, bearer, 'products', 'en')
+            if status != 200:
+                raise RuntimeError(f"gallery: {status} {str(body.get('message') or body)[:160]}")
+
+        facts = [
+            ('bedrooms-min', 'Bedrooms (minimum)', 'Recámaras (mínimo)', data.get('bedrooms-min'), None, 'number'),
+            ('bedrooms-max', 'Bedrooms (maximum)', 'Recámaras (máximo)', data.get('bedrooms-max'), None, 'number'),
+            ('size-m2-min', 'Surface (minimum)', 'Superficie (mínimo)', data.get('size-m2-min-2'), 'm²', 'number'),
+            ('size-m2-max', 'Surface (maximum)', 'Superficie (máximo)', data.get('size-m2-max-2'), 'm²', 'number'),
+            ('analyst-rating', 'Analyst rating', 'Calificación del analista', data.get('analyst-rating'), None, 'text'),
+            ('delivery-status', 'Delivery', 'Entrega', data.get('delivery-status-text'), None, 'text'),
+            ('developer', 'Developer', 'Desarrollador', data.get('developer'), None, 'text'),
+            ('amenities', 'Amenities', 'Amenidades', data.get('amenities-search-field'), None, 'text'),
+        ]
+        for key, en, es, value, unit, kind in facts:
+            if value in (None, ''):
+                continue
+            attribute(product_id, key, en, es, value, unit, bearer, kind)
+            report['attributes'] += 1
+        if entry:
+            attribute(product_id, 'price-from', 'Price from', 'Precio desde',
+                      entry, 'USD', bearer, 'number')
+            report['attributes'] += 1
+        if data.get('price-list-url'):
+            attribute(product_id, 'price-list-url', 'Price list', 'Lista de precios',
+                      str(data['price-list-url']), None, bearer)
+            report['attributes'] += 1
+        if data.get('last-gdrive-update'):
+            attribute(product_id, 'price-list-updated', 'Price list updated', 'Lista actualizada',
+                      str(data['last-gdrive-update'])[:10], None, bearer)
+            report['attributes'] += 1
+        if data.get('video-tour-url-2'):
+            attribute(product_id, 'video-tour', 'Video tour', 'Recorrido en video',
+                      str(data['video-tour-url-2']), None, bearer)
+            report['attributes'] += 1
+        if typology:
+            attribute(product_id, 'price-per-sqm-by-typology', 'Price per m² by typology',
+                      'Precio por m² por tipología', json.dumps(typology, ensure_ascii=False), 'MXN/m²', bearer)
+            report['attributes'] += 1
+        if pois:
+            attribute(product_id, 'neighbourhood-pois', 'Neighbourhood points of interest',
+                      'Puntos de interés del barrio', json.dumps(pois, ensure_ascii=False), None, bearer)
+            report['attributes'] += 1
+        brief = investment_brief(summary_html)
+        if brief:
+            attribute(product_id, 'investment-brief', 'Investment brief', 'Resumen de inversión',
+                      json.dumps(brief, ensure_ascii=False), None, bearer)
+            report['attributes'] += 1
+        verdict = analyst_verdict(thesis_html)
+        if verdict:
+            attribute(product_id, 'analyst-verdict', 'Analyst verdict', 'Veredicto del analista',
+                      verdict, None, bearer)
+            report['attributes'] += 1
+        summary = (executive_summary(summary_html)
+                   or full_summary(str(data.get('slug') or '')))
+        if summary:
+            attribute(product_id, 'summary-full', 'Full summary', 'Resumen completo', summary, None, bearer)
+            report['attributes'] += 1
+        entries = timeline(data)
+        if entries:
+            attribute(product_id, 'timeline', 'Change timeline', 'Cronología de cambios',
+                      json.dumps(entries, ensure_ascii=False), None, bearer)
+            report['attributes'] += 1
+
+    args.output.write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

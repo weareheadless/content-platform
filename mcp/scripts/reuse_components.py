@@ -552,6 +552,23 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
         log.warning(f"investment brief failed: {e}")
         result = None
 
+    supplied_developer = developer_identity.explicit_developer_name(
+        {"developer": developer_name}
+    )
+    generated_developer = developer_identity.explicit_developer_name(
+        {"developer": (result or {}).get("developer_name"),
+         "developer_details": (result or {}).get("developer_details")}
+    )
+    if (supplied_developer and generated_developer
+            and supplied_developer.casefold() != generated_developer.casefold()):
+        # A similarly named project must never donate its developer identity.
+        # Publishing the wrong developer is worse than publishing no brief.
+        log.warning(
+            "investment brief named %s but the source record names %s; "
+            "discarding the brief", generated_developer, supplied_developer,
+        )
+        result = None
+
     verified_developer_name = developer_identity.explicit_developer_name(
         {"developer": result.get("developer_name") if result else None,
          "developer_details": result.get("developer_details") if result else None}

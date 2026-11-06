@@ -287,6 +287,16 @@ def main() -> None:
         help="Regenerate the research-backed brief even when an exact-source cache exists",
     )
     parser.add_argument(
+        "--developer-name", default=None,
+        help="Reviewed developer name from the site CMS, used only when the "
+             "source documents do not name one",
+    )
+    parser.add_argument(
+        "--listing-type", default=None, choices=("Presale", "Resale", "Rental"),
+        help="Reviewed listing type from the site CMS, used only when the "
+             "catalog has no canonical type",
+    )
+    parser.add_argument(
         "--refresh-neighborhood", action="store_true",
         help="Regenerate only the neighborhood/POI section on the existing listing",
     )
@@ -334,6 +344,11 @@ def main() -> None:
                 if value is not None
             },
         }
+    if args.developer_name:
+        # The site's own record can carry an identity the brochure OCR never
+        # captured. It is still a reviewed claim, not a verified one, so it is
+        # only supplied when the documents are silent.
+        dev = {**dev, "developer": args.developer_name}
     dev_slug = f"{slug}-{slugify(dev.get('location') or 'riviera-maya')}"
 
     if args.confirm_publish:
@@ -573,7 +588,10 @@ def main() -> None:
     # (e.g. an unrelated developer's portfolio) are excluded.
     profile_sources = _developer_profile_sources(slug, docs)
     dev_profile_path = profile_sources[0] if profile_sources else None
-    canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
+    canonical_listing_type = (
+        extract_info.normalize_listing_type(dev.get("status"))
+        or extract_info.normalize_listing_type(args.listing_type)
+    )
     listing_type = (
         canonical_listing_type
         if canonical_listing_type in {"Resale", "Presale", "Rental"}

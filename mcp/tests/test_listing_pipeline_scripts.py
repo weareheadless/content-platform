@@ -1611,6 +1611,20 @@ class ListingPipelineScriptTest(unittest.TestCase):
             "<li>Source-reported yield 5.2%.</li>",
             [{"value": "5.2%", "source_quote": "Owner yield 5.2%"}]))
 
+    def test_unsupported_return_sentence_is_dropped_without_losing_analysis(self):
+        brief = complete_listing_from_mcp.rc._gib
+        markup = (
+            '<li><span>💰</span><div><strong>Financial Logic</strong> '
+            "Centro rents are supported by year-round tourism. "
+            "The asset yields 9.4% net. "
+            "HOA costs are documented.</div></li>"
+        )
+        cleaned = brief._sanitize_unbacked_returns(markup, [])
+        self.assertNotIn("9.4%", cleaned)
+        self.assertIn("Centro rents are supported by year-round tourism.", cleaned)
+        self.assertIn("HOA costs are documented.", cleaned)
+        self.assertEqual(cleaned.count("Financial Logic"), 1)
+
     def test_entry_basis_and_inventory_wording_preserve_panel_styles(self):
         brief = complete_listing_from_mcp.rc._gib
         markup = ('<div style="background: #f0fdf4"><strong>Bull Case:</strong>'
