@@ -12,5 +12,3 @@ adapter contract is [`../ADAPTERS.md`](../ADAPTERS.md).
 | Document | Scope |
 |---|---|
 | [`payload-route-and-category-strategy.md`](payload-route-and-category-strategy.md) | Payload route and category migration analysis |
-
-Historical Casamigo documents are in [`../archive/`](../archive/).

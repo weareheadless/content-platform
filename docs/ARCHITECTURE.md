@@ -1,7 +1,7 @@
 # Architecture
 
-Status: current (2026-11-06). Supersedes
-`docs/archive/mcp/ARCHITECTURE-2026-08-01.md`.
+Status: current (2026-11-06). Supersedes the 2026-08-01 design (removed;
+see git history).
 
 ## 1. What this repository is
 
@@ -148,6 +148,9 @@ LLM, no extraction, no fact invention.
 | Payload | `payload_listing.py` | Casamigo (Payload/Cloudflare) | Current |
 | Wix | `wix_content.py`, `wix_service.py` | Susi Macdonald, rentals | Current |
 | Webflow | `webflow_service.py` | Legacy Casamigo | Transitional |
+
+The Wix rental extraction/publishing workflow is a supported path for Susi's
+rentals. Do not treat it as legacy or remove it with the Webflow adapter.
 
 The full adapter contract is in [`ADAPTERS.md`](ADAPTERS.md).
 

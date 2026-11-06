@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the live casamigo operational state (PM2 + cron) without secrets.
-# Compare against docs/archive/OPERATIONS-2026-10-06.md — anything unexpected is drift.
+# Compare against the 2026-10-06 operations map in git history — anything unexpected is drift.
 set -euo pipefail
 
 echo "== PM2 (casamigo-related) =="

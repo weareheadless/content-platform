@@ -38,7 +38,6 @@ mcp/                  # Catalog, scanner, extraction, MCP server, adapters
 reaiupdate/           # Legacy research pipeline; not the source of truth
 ops/                  # Host operations snapshots and rollback notes
 docs/                 # Architecture, adapters, tenant strategy
-docs/archive/         # Historical documents; not authoritative
 ```
 
 ## What the MCP owns
@@ -113,6 +112,5 @@ repo root. It is no longer checked out anywhere; the host runs `main`.
 `reaiupdate/` is the legacy research pipeline, kept for reference. It is not the
 source of truth for listings.
 
-`docs/archive/` holds superseded architecture, handovers, plans and migration
-ledgers. They are useful for history, not for implementation. Do not follow an
-archived document when it conflicts with `docs/ARCHITECTURE.md`.
+Superseded architecture, handovers, plans and migration ledgers were removed
+from the tree. They remain in git history and are not implementation guidance.
