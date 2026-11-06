@@ -298,7 +298,38 @@ def researched_analysis(slug: str) -> dict:
             'hash': row[1]}
 
 
-def timeline(data: dict) -> list[dict]:
+def news_entries(name: str) -> list[dict]:
+    """Dated updates the news store already published, with their photo.
+
+    The feed is the same cached record the old site used; reading it adds no
+    Google request.
+    """
+    if not name:
+        return []
+    try:
+        request = urllib.request.Request(
+            'https://static.casamigo.net/api/news/feed?limit=100',
+            headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            items = json.load(response).get('items') or []
+    except (OSError, ValueError):
+        return []
+    wanted = re.sub(r'[^a-z0-9]+', ' ', name.casefold()).strip()
+    entries = []
+    for item in items:
+        stored = re.sub(r'[^a-z0-9]+', ' ', str(item.get('development_name') or '').casefold()).strip()
+        if not stored or not (wanted in stored or stored in wanted):
+            continue
+        stamp = str(item.get('timestamp') or '')[:10]
+        title = str(item.get('short_title') or item.get('title') or '').strip()
+        if not stamp or not title:
+            continue
+        entries.append({'date': stamp, 'category': str(item.get('category') or 'Update'),
+                        'title': title, 'image': str(item.get('main_image') or '')})
+    return entries
+
+
+def timeline(data: dict, name: str = '') -> list[dict]:
     """Dated changes the listing can prove, newest first."""
     entries = []
     if data.get('last-gdrive-update'):
@@ -307,7 +338,13 @@ def timeline(data: dict) -> list[dict]:
     if data.get('pubilcation-date'):
         entries.append({'date': str(data['pubilcation-date'])[:10], 'category': 'Listing',
                         'title': 'Listing published on Casamigo with sourced pricing and facts'})
-    return sorted(entries, key=lambda entry: entry['date'], reverse=True)
+    seen = {(entry['date'], entry['title']) for entry in entries}
+    for entry in news_entries(name):
+        key = (entry['date'], entry['title'])
+        if key not in seen:
+            entries.append(entry)
+            seen.add(key)
+    return sorted(entries, key=lambda entry: entry['date'], reverse=True)[:8]
 
 
 def points_of_interest(html: str) -> list[dict]:
@@ -408,7 +445,7 @@ def main() -> int:
               'verdict': bool(analyst_verdict(thesis_html)),
               'analysis': 'mcp-analysis' if analysis.get('summary') else 'webflow-export',
               'analysisSources': analysis.get('sources', 0),
-              'timeline': len(timeline(data)), 'uploaded': 0, 'attributes': 0, 'applied': args.apply}
+              'timeline': len(timeline(data, str(data.get('name') or ''))), 'uploaded': 0, 'attributes': 0, 'applied': args.apply}
     if args.apply:
         asset_ids = []
         for index, path in enumerate(gallery):
@@ -477,7 +514,7 @@ def main() -> int:
         if summary:
             attribute(product_id, 'summary-full', 'Full summary', 'Resumen completo', summary, None, bearer)
             report['attributes'] += 1
-        entries = timeline(data)
+        entries = timeline(data, str(data.get('name') or ''))
         if entries:
             attribute(product_id, 'timeline', 'Change timeline', 'Cronología de cambios',
                       json.dumps(entries, ensure_ascii=False), None, bearer)
