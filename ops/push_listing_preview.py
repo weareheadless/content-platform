@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -407,7 +408,12 @@ def attribute(product: int, key: str, label_en: str, label_es: str, value, unit:
         # The fact already exists with a different value: update that exact row.
         identifier = existing_attribute(product, key, bearer)
         if identifier is None:
-            raise RuntimeError(f"{key}: exists but was not found among recent attributes")
+            # The workspace read is capped at the newest 100 facts and this
+            # deployment's shared route has no owner/key filter yet. Leave the
+            # imported value untouched rather than failing the whole listing.
+            print(f"warning: {key} is outside the readable window; left unchanged",
+                  file=sys.stderr)
+            return
         status, body = settled({'operation': 'update', 'collection': 'productAttributes', 'locale': 'en',
                                 'id': identifier, 'data': {('valueText' if kind == 'text' else 'valueNumber'): value,
                                                            'label': label_en, 'unit': unit}},
