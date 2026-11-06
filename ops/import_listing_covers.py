@@ -14,6 +14,7 @@ reported and skipped. Dry run by default.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -34,6 +35,8 @@ TENANT_ENV = Path('/SOCIAL/site-agent-api/websites/casamigo/tenant.env')
 MEDIA = Path('/mnt/storage/reai_images_webp')
 MIRROR = Path('/mnt/storage/reai_assets/casamigo/webflow')
 PUBLIC = Path('/SOCIAL/site-agent-api/websites/casamigo/site/public')
+EXPORT = Path('/mnt/storage/casamigo-export/latest')
+COVER_CACHE = Path('/tmp/opencode/listing-covers')
 CITY_SUFFIX = re.compile(r'-(playa-del-carmen|tulum|puerto-morelos|puerto-aventuras|cozumel|cancun|cancún|bacalar|chemuyil)$')
 
 
@@ -138,14 +141,104 @@ def pick_cover(folder: str) -> str | None:
     return None
 
 
+DOCUMENT_IMAGE = re.compile(
+    r'(planta|plano|floor plan|price list|lista de precio|brochure|ficha|'
+    r'cuenta|bank|document|site plan|master plan|map)', re.IGNORECASE)
+MARKETING_IMAGE = re.compile(
+    r'(fachada|exterior|render|pool|alberca|interior|sala|cocina|bedroom|'
+    r'recamara|terraza|rooftop|amenity|jardin|gym|spa|balcony|vista|lobby)',
+    re.IGNORECASE)
+
+
+def export_fields() -> dict[str, dict]:
+    """The Webflow export, keyed by site slug."""
+    try:
+        items = json.loads((EXPORT / 'cms/property.items.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return {
+        str(field.get('slug')): field
+        for item in items
+        if not item.get('isArchived') and not item.get('isDraft')
+        for field in [item.get('fieldData') or {}]
+        if field.get('slug')
+    }
+
+
+def _cover_candidates(field: dict) -> list[dict]:
+    """The tagged cover first, then the square slots and the gallery."""
+    candidates = []
+    for key in ('thumbnail-image', 'square-image-5', 'square-image-1',
+                'square-image-2', 'square-image-3', 'square-image-4'):
+        value = field.get(key)
+        if isinstance(value, dict) and value.get('url'):
+            candidates.append({'url': str(value['url']), 'alt': str(value.get('alt') or ''), 'source': key})
+    for key in ('slider-images', 'amenity-slider'):
+        for value in field.get(key) or []:
+            if isinstance(value, dict) and value.get('url'):
+                candidates.append({'url': str(value['url']), 'alt': str(value.get('alt') or ''), 'source': key})
+    return candidates
+
+
+def _cover_score(candidate: dict) -> int:
+    text = f"{candidate.get('url', '')} {candidate.get('alt', '')}"
+    if DOCUMENT_IMAGE.search(text):
+        return -1
+    if MARKETING_IMAGE.search(text):
+        return 1
+    return 0
+
+
+def choose_cover(slug: str, field: dict) -> dict | None:
+    """Respect the tagged Webflow cover, but never prefer a plan over a photo."""
+    candidates = _cover_candidates(field)
+    if not candidates:
+        return None
+    tagged = next((item for item in candidates if item['source'] == 'thumbnail-image'), None)
+    if tagged and _cover_score(tagged) >= 0:
+        return tagged
+    best = max(candidates, key=_cover_score)
+    if _cover_score(best) >= 0:
+        return best
+    return tagged
+
+
+def download_cover(url: str, slug: str) -> str | None:
+    """Cache one cover locally so the media bridge upload can read it."""
+    COVER_CACHE.mkdir(parents=True, exist_ok=True)
+    suffix = Path(urllib.parse.urlparse(url).path).suffix or '.webp'
+    path = COVER_CACHE / f"{slug}-{hashlib.sha1(url.encode()).hexdigest()[:10]}{suffix}"
+    if path.is_file():
+        return str(path)
+    request = urllib.request.Request(url, headers={'User-Agent': 'Casamigo-Listing-Covers/1.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            data = response.read()
+    except (urllib.error.HTTPError, OSError):
+        return None
+    if not data:
+        return None
+    path.write_bytes(data)
+    return str(path)
+
+
 def plan() -> dict:
     folders = [entry for entry in subprocess.run(['ls', '-1', str(MEDIA)], capture_output=True, text=True,
                                                  check=True).stdout.splitlines()
                if entry and not entry.endswith('.webp')]
     by_name = {normalize(folder): folder for folder in folders}
     slugs = published_slugs()
+    fields = export_fields()
     covers, skipped = {}, []
     for slug in slugs:
+        # The Webflow card used the tagged cover; use it first, then a marketing
+        # image from the same listing, then the media library.
+        chosen = choose_cover(slug, fields.get(slug) or {})
+        if chosen:
+            local = download_cover(chosen['url'], slug)
+            if local:
+                covers[slug] = {'folder': chosen['source'], 'file': local}
+                continue
         folder = next((by_name[c] for c in folder_candidates(slug) if c in by_name), None)
         source = pick_cover(folder) if folder else None
         if source:
@@ -211,11 +304,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--limit', type=int, default=0)
+    parser.add_argument('--slug', action='append', default=[], help='limit to these product slugs')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     bearer = token()
     work = plan()
-    items = list(work['covers'].items())[:args.limit or None]
+    items = [(slug, cover) for slug, cover in work['covers'].items()
+             if not args.slug or slug in args.slug][:args.limit or None]
     receipt = {'products': work['products'], 'covers': len(work['covers']), 'skipped': len(work['skipped']),
                'uploaded': 0, 'attached': 0, 'problems': [], 'applied': args.apply}
     if not args.apply:
@@ -225,7 +320,12 @@ def main() -> int:
         print(json.dumps({k: receipt[k] for k in ('products', 'covers', 'skipped', 'sample', 'skippedSample')}, indent=2))
         return 0
     for slug, cover in items:
-        media_id = upload_file(cover['file'], f'{slug} cover', f'listing:{slug}:cover', bearer)
+        # A stable sourceId made the first cover immutable. Include the chosen
+        # file so a corrected cover creates a new asset instead of returning
+        # the old one (for example, a bank-account image).
+        cover_key = hashlib.sha1(str(cover['file']).encode()).hexdigest()[:10]
+        media_id = upload_file(cover['file'], f'{slug} cover',
+                               f'listing:{slug}:cover:{cover_key}', bearer)
         if not media_id:
             receipt['problems'].append({'slug': slug, 'stage': 'upload'})
             break
