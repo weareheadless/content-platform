@@ -514,6 +514,18 @@ def main() -> int:
         if summary:
             attribute(product_id, 'summary-full', 'Full summary', 'Resumen completo', summary, None, bearer)
             report['attributes'] += 1
+        for key, label_en, label_es, value in (
+            ('investment-memo', 'Full investment memo', 'Memo de inversión completo', thesis_html),
+            ('closing-costs-html', 'Closing costs', 'Costos de cierre',
+             str(data.get('closing-costs-html') or '')),
+            ('hoa-estimation-html', 'Operating costs', 'Costos operativos',
+             str(data.get('hoa-estimation-html-2') or '')),
+            ('financing-plans-html', 'Financing', 'Financiamiento',
+             str(data.get('financing-plans-html') or '')),
+        ):
+            if value.strip():
+                attribute(product_id, key, label_en, label_es, value, None, bearer)
+                report['attributes'] += 1
         entries = timeline(data, str(data.get('name') or ''))
         if entries:
             attribute(product_id, 'timeline', 'Change timeline', 'Cronología de cambios',
