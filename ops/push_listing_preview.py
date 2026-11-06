@@ -600,10 +600,11 @@ def main() -> int:
         product_data = {}
         if asset_ids:
             product_data['gallery'] = asset_ids
-            # The related cards and catalogue cards read featuredImage. Use the
-            # first curated marketing image, never the export's first slider
-            # item (which can be a floor plan).
-            product_data['featuredImage'] = asset_ids[0]
+            # The related cards and catalogue cards read featuredImage. The
+            # cover importer owns that field (it respects the Webflow tagged
+            # cover); only fill it when the product has none.
+            if not product.get('featuredImage'):
+                product_data['featuredImage'] = asset_ids[0]
         if entry is not None:
             product_data['priceMinor'] = entry * 100
             product_data['currency'] = 'USD'
