@@ -1,7 +1,7 @@
 # Casamigo MCP — Normalization Spec
 
 > **Status:** Design (locked 2026-08-01)
-> **Companion to:** `ARCHITECTURE.md` (overall design) · `PROJECT_STATUS.md` (current state)
+> **Companion to:** [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md) (overall design)
 >
 > This is the **single source of truth** for how every field is normalized.
 > All normalization lives in one documented module — do not scatter it.
