@@ -242,6 +242,30 @@ def analyst_verdict(html: str) -> str:
     return tail[0] if tail else ''
 
 
+def memo_without_verdict(html: str) -> str:
+    """Drop the memo's opening verdict panel.
+
+    The page already leads with the executive summary; repeating it as the
+    memo's first panel makes the disclosure look like a second copy.
+    """
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        return html
+    soup = BeautifulSoup(html, 'html.parser')
+    for heading in soup.find_all(['h2', 'h3']):
+        if heading.get_text(' ', strip=True).casefold() != 'analyst verdict':
+            continue
+        # The panel also holds the bull/bear grid; drop only the heading and
+        # its two verdict paragraphs so the grid survives.
+        body = heading.find_next_sibling('div')
+        if body is not None and 'font-size: 15px' in (body.get('style') or ''):
+            body.decompose()
+        heading.decompose()
+        break
+    return str(soup)
+
+
 def mcp_dev_slug(slug: str) -> str:
     """The site slug carries the city; the MCP record does not."""
     try:
@@ -515,7 +539,8 @@ def main() -> int:
             attribute(product_id, 'summary-full', 'Full summary', 'Resumen completo', summary, None, bearer)
             report['attributes'] += 1
         for key, label_en, label_es, value in (
-            ('investment-memo', 'Full investment memo', 'Memo de inversión completo', thesis_html),
+            ('investment-memo', 'Full investment memo', 'Memo de inversión completo',
+             memo_without_verdict(thesis_html)),
             ('closing-costs-html', 'Closing costs', 'Costos de cierre',
              str(data.get('closing-costs-html') or '')),
             ('hoa-estimation-html', 'Operating costs', 'Costos operativos',
