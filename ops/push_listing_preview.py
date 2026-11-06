@@ -385,7 +385,9 @@ def points_of_interest(html: str) -> list[dict]:
 
 
 def existing_attribute(product: int, key: str, bearer: str) -> int | None:
-    listing = read('/api/workspace/content?collection=productAttributes&limit=100&locale=en&draft=true', bearer)
+    query = urllib.parse.urlencode({'collection': 'productAttributes', 'product': product,
+                                    'key': key, 'locale': 'en', 'draft': 'true'})
+    listing = read(f'/api/workspace/content?{query}', bearer)
     for document in listing.get('documents') or []:
         relation = document.get('product')
         owner = relation.get('id') if isinstance(relation, dict) else relation
