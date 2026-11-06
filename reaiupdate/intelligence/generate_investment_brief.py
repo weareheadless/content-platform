@@ -1505,6 +1505,20 @@ def _finalize_asset_language(markup: str, entry_basis: str) -> str:
     return str(soup)
 
 
+def _normalize_rating(value) -> str:
+    """Map the model's free-text stance onto the four-value rubric."""
+    text = str(value or "").strip().casefold()
+    if text.startswith("attractive"):
+        return "Attractive"
+    if text.startswith("fair"):
+        return "Fair"
+    if text.startswith("weak"):
+        return "Weak"
+    if text.startswith("insufficient"):
+        return "Insufficient evidence"
+    return "Insufficient evidence"
+
+
 def _missing_brief_sections(data: dict, listing_type: str) -> list[str]:
     """Require the original memo's full Bull/Bear structure before publishing."""
     analysis = BeautifulSoup(str(data.get("analysis_html") or ""), "html.parser")
@@ -1514,7 +1528,7 @@ def _missing_brief_sections(data: dict, listing_type: str) -> list[str]:
     required_analysis = [
         "analyst verdict", "bull case:", "bear case:", "valuation & yield logic",
         "entry basis:", "rental demand:", "asset differentiation:",
-        "location maturity", "status:",
+        "location maturity", "diligence gaps", "status:",
     ]
     risk_heading = (
         "asset condition & legal" if listing_type == "RESALE"
@@ -1899,6 +1913,12 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
             </p>
         </div>
     </div>
+    <div style="background: #f8fafc; padding: 20px; border-radius: 8px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+        <h4 style="margin: 0 0 10px 0; font-size: 12px; text-transform: uppercase; color: #475569; font-weight: 800;">Diligence Gaps</h4>
+        <ul style="margin: 0; padding-left: 20px; font-size: 13px; color: #334155; line-height: 1.6;">
+            <li>[One line per missing fact that could change the view. Do not repeat these in the verdict or Bull/Bear cases.]</li>
+        </ul>
+    </div>
     <div style="border-top: 1px solid #e2e8f0; padding-top: 15px; font-size: 11px; color: #64748b; text-align: center;">
         Status: <strong>{sold_display}</strong> | Est. Completion: <strong>{footer_delivery_text}</strong><br>
         *Analysis based on current market listings.
@@ -1943,6 +1963,15 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     You are a **Private Equity Real Estate Analyst** assessing a listing in **{city}, Mexico**.
     Listing Type: **{listing_type}**.
     Subject: **{dev_name}**.
+
+    **BALANCE CONTRACT:**
+    - Analyze the facts you have. Do not make missing data the thesis.
+    - Open with the strongest verified merits: location, price positioning, unit mix, amenities, delivery class.
+    - Then the verified risks: market supply, execution, cost structure, liquidity.
+    - Put missing developer, comparable or unit-level evidence in the "Diligence Gaps" section only. Do not repeat it in the summary, Bull Case or Bear Case.
+    - Include at least two verified positives and two verified risks. If the facts cannot support two of either, use the rating "Insufficient evidence" and name what is missing.
+    - A source-stated price, unit mix, location and amenities are enough for a Fair or Weak view. Missing comparables or developer verification lowers confidence; it does not automatically make the asset "Insufficient evidence".
+    - Do not open with "conditional", "unverified", "no data" or "requires verification" unless a verified red flag exists.
 
     **ASSET DATA:**
     - **Zone/Location:** {location_str}
@@ -2061,7 +2090,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         "analysis_html": "STRING (The Investment Thesis HTML)",
         "executive_summary_html": "STRING (The Executive Summary HTML)",
          "metadata": {{
-              "rating_tier": "Qualitative analyst stance; use Conditional / Further Underwriting when evidence is incomplete, rather than equating gaps with High Risk",
+              "rating_tier": "One of: Attractive, Fair, Weak, Insufficient evidence. Attractive = verified price below matched comparables, strong demand, credible delivery; Fair = source-stated price and unit mix with a credible location but unproven comparables or execution; Weak = verified above-market pricing or execution red flags; Insufficient evidence = no source price or no unit configuration/location. Missing comparables or developer verification is a confidence reducer, not automatically Insufficient evidence. Add a one-line rationale and a confidence level (high/medium/low).",
               "alpha_score": "Integer (0-100) only when sufficient comparable and operating evidence exists; otherwise null",
              "delivery_date_display": "String (e.g., 'Immediate' or 'August 2027')",
              "developer_name_final": "String (The verified developer name or 'N/A' for Resale)"
@@ -2203,7 +2232,7 @@ PREVIOUS DRAFT:
         summary_html = data.get("executive_summary_html", "")
         metadata = data.get("metadata", {})
         
-        rating = metadata.get("rating_tier", "Analysis Pending")
+        rating = _normalize_rating(metadata.get("rating_tier"))
         score = metadata.get("alpha_score", 0)
         delivery_date = metadata.get("delivery_date_display", "N/A")
         final_dev_name = (

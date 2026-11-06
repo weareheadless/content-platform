@@ -42,14 +42,15 @@ class ListingPipelineScriptTest(unittest.TestCase):
                 '<li><strong>Rental Demand:</strong> Positioning only.</li>'
                 '<li><strong>Asset Differentiation:</strong> Documented features.</li>'
                 '<h4>Location Maturity</h4>'
-                f'<h4>{risk_heading}</h4><p>Status: verify.</p></div>'
+                f'<h4>{risk_heading}</h4><p>Status: verify.</p>'
+                '<h4>Diligence Gaps</h4><p>Verification items.</p></div>'
             ),
             "executive_summary_html": (
                 "<div><strong>Asset Profile</strong><strong>Financial Logic</strong>"
                 "<strong>Location Alpha</strong><strong>Risk Assessment</strong></div>"
             ),
             "metadata": {
-                "rating_tier": "Conditional / Further Underwriting",
+                "rating_tier": "Fair",
                 "alpha_score": None,
                 "delivery_date_display": "Availability to verify",
                 "developer_name_final": "N/A",
@@ -1284,14 +1285,14 @@ class ListingPipelineScriptTest(unittest.TestCase):
                 '<li><strong>Rental Demand:</strong> Evidence needed.</li>'
                 '<li><strong>Asset Differentiation:</strong> Asset facts.</li>'
                 '<h4>Location Maturity</h4><h4>Developer Profile &amp; Status</h4>'
-                '<p>Status: June 2027</p></div>'
+                '<p>Status: June 2027</p><h4>Diligence Gaps</h4><p>Verification items.</p></div>'
             ),
             "executive_summary_html": (
                 "<div><strong>Asset Profile</strong><strong>Financial Logic</strong>"
                 "<strong>Location Alpha</strong><strong>Risk Assessment</strong></div>"
             ),
             "metadata": {
-                "rating_tier": "High-Yield Opportunity",
+                "rating_tier": "Fair",
                 "alpha_score": 81,
                 "delivery_date_display": "June 2027",
                 "developer_name_final": "Known Developer",

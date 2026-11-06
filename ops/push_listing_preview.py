@@ -357,6 +357,22 @@ def mcp_typology(payload: dict, as_of: str = '') -> dict | None:
             'values': values}
 
 
+def delivery_label(development: dict, data: dict) -> str:
+    """The delivery class, not the raw date, for the metric rail."""
+    raw = str(development.get('delivery_status') or '').strip()
+    key = raw.lower().replace('-', '_').replace(' ', '_')
+    labels = {
+        'ready': 'Ready', 'delivered': 'Ready', 'immediate': 'Ready',
+        'pre_sale': 'Pre-Sale', 'presale': 'Pre-Sale',
+        'under_construction': 'Under Construction', 'construction': 'Under Construction',
+    }
+    if key in labels:
+        return labels[key]
+    if raw:
+        return raw.replace('_', ' ').title()
+    return str(data.get('delivery-status-text') or '')
+
+
 def mcp_price_list(payload: dict) -> tuple[str, str]:
     """The current price-list document URL and its date."""
     documents = payload.get('documents') or {}
@@ -611,7 +627,7 @@ def main() -> int:
             ('size-m2-min', 'Surface (minimum)', 'Superficie (mínimo)', structured.get('size_m2_min'), 'm²', 'number'),
             ('size-m2-max', 'Surface (maximum)', 'Superficie (máximo)', structured.get('size_m2_max'), 'm²', 'number'),
             ('analyst-rating', 'Analyst rating', 'Calificación del analista', analysis.get('rating') or data.get('analyst-rating'), None, 'text'),
-            ('delivery-status', 'Delivery', 'Entrega', development.get('delivery') or data.get('delivery-status-text'), None, 'text'),
+            ('delivery-status', 'Delivery', 'Entrega', delivery_label(development, data), None, 'text'),
             ('developer', 'Developer', 'Desarrollador', structured.get('developer_name') or data.get('developer'), None, 'text'),
             ('amenities', 'Amenities', 'Amenidades', amenities or data.get('amenities-search-field'), None, 'text'),
         ]

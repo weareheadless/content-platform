@@ -274,6 +274,37 @@ Reply with the phrase only (3-4 words)."""
     return (raw or "Value Entry").strip()[:40]
 
 
+def _analysis_age_days(updated_at: str | None) -> int:
+    """Whole days since the last successful brief, or a large number."""
+    if not updated_at:
+        return 9999
+    try:
+        stamp = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0, (datetime.now(timezone.utc) - stamp).days)
+    except (TypeError, ValueError):
+        return 9999
+
+
+def _analysis_change_is_urgent(previous: dict, current: dict) -> bool:
+    """A gross change that should bypass the 30-day analysis cadence."""
+    if not previous:
+        return True
+    if previous.get("delivery_class") != current.get("delivery_class"):
+        return True
+    if previous.get("listing_type") != current.get("listing_type"):
+        return True
+    old_price = previous.get("price_usd_min")
+    new_price = current.get("price_usd_min")
+    try:
+        if old_price and new_price:
+            return abs(float(new_price) - float(old_price)) / float(old_price) > 0.25
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Complete an existing Property Listings item")
     parser.add_argument("--dev", required=True, help="MCP dev slug (e.g. zonna)")
@@ -528,7 +559,10 @@ def main() -> None:
     # search field has been corrected.
     amenity_structured = dict(structured)
     amenity_structured["amenities"] = amenities
-    amenity_html = listing_builder.generate_html_sections(dev, amenity_structured)
+    amenity_html = (
+        {} if args.analysis_only
+        else listing_builder.generate_html_sections(dev, amenity_structured)
+    )
 
     parsed = normalize.parse_price_range(
         structured.get("price_range") or dev.get("price_range")
@@ -600,32 +634,39 @@ def main() -> None:
     )
     listing_type_evidence = structured.get("listing_type_evidence") or []
     listing_type_evidence = listing_type_evidence[0] if listing_type_evidence else {}
-    analysis_context = {
-        "dev": dev,
-        "structured": structured,
-        "psqm_rows": psqm_rows,
-        "documents": docs,
-        "amenities": amenities,
-        "listing_type": listing_type,
-        "price_display": price_display,
-        "price_usd_min": pmin_usd if parsed["min"] else None,
-        "price_usd_max": pmax_usd if parsed["min"] else None,
-        "developer_name": structured.get("developer_name") or developer.explicit_developer_name(dev),
-        "developer_profile_paths": profile_sources,
-        "listing_type_source_quote": listing_type_evidence.get("source_quote"),
-        "listing_type_supporting_quote": listing_type_evidence.get("supporting_quote"),
-        "city_research": rc._gib.load_city_research(
-            dev.get("location") or "Riviera Maya",
-        ),
-    }
-    analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_context)
-
     # The brief needs the delivery class (ready / presale / under construction),
     # not a raw date. A date that has passed does not mean the asset is late.
     delivery_class = dev.get("delivery_status") or dev.get("delivery")
+    city_research = rc._gib.load_city_research(dev.get("location") or "Riviera Maya")
+
+    # Hash only the facts that can change the thesis. Delivery date, document
+    # metadata, gallery and POIs are facts, not analysis inputs.
+    analysis_input = {
+        "name": dev.get("name"),
+        "city": dev.get("location"),
+        "zone": dev.get("zone"),
+        "property_type": dev.get("property_type"),
+        "listing_type": listing_type,
+        "price_range": structured.get("price_range"),
+        "currency": structured.get("currency"),
+        "price_usd_min": pmin_usd if parsed["min"] else None,
+        "price_usd_max": pmax_usd if parsed["min"] else None,
+        "size_m2_min": structured.get("size_m2_min"),
+        "size_m2_max": structured.get("size_m2_max"),
+        "bedrooms_min": structured.get("bedrooms_min"),
+        "bedrooms_max": structured.get("bedrooms_max"),
+        "unit_types": structured.get("unit_types"),
+        "amenities": amenities,
+        "developer_name": structured.get("developer_name") or developer.explicit_developer_name(dev),
+        "delivery_class": delivery_class,
+        "operating_costs": structured.get("operating_costs") or [],
+        "investment_metrics": structured.get("investment_metrics") or [],
+        "city_research_hash": investment_analysis_service.source_hash("city", city_research),
+    }
+    analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_input)
 
     def generate_investment_analysis():
-        return rc.investment_analysis(
+        result = rc.investment_analysis(
             dev["name"], dev.get("location") or "Riviera Maya",
             dev.get("property_type") or "Condominium",
             price_display, pmin_usd if parsed["min"] else None,
@@ -661,15 +702,29 @@ def main() -> None:
             completed_projects=structured.get("completed_projects") or [],
             developer_experience_years=structured.get("developer_experience_years"),
         )
+        if isinstance(result, dict):
+            result["analysis_input"] = analysis_input
+        return result
 
-    ia = investment_analysis_service.get_or_generate(
-        dev_slug=slug, fingerprint=analysis_fingerprint,
-        generate=generate_investment_analysis,
-        force=args.force_analysis,
-    )
+    latest_analysis = db.get_latest_investment_analysis_cache(slug) or {}
+    reuse_latest = False
+    if latest_analysis.get("status") == "succeeded" and not args.force_analysis:
+        previous_input = (latest_analysis.get("result") or {}).get("analysis_input") or {}
+        if (_analysis_age_days(latest_analysis.get("updated_at")) < 30
+                and not _analysis_change_is_urgent(previous_input, analysis_input)):
+            reuse_latest = True
+            log.info("analysis cadence: reusing the %s brief for %s",
+                     latest_analysis.get("updated_at"), slug)
+    if reuse_latest:
+        ia = latest_analysis.get("result") or {}
+    else:
+        ia = investment_analysis_service.get_or_generate(
+            dev_slug=slug, fingerprint=analysis_fingerprint,
+            generate=generate_investment_analysis,
+            force=args.force_analysis,
+        )
     if args.analysis_only:
-        latest = db.get_investment_analysis_cache(slug, analysis_fingerprint) or {}
-        result = latest.get("result") or {}
+        result = ia
         research_sources = result.get("research_sources") or []
         city_sources = ((result.get("city_research") or {}).get("sources") or [])
         log.info(

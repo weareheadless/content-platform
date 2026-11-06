@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 from . import db
 
-WRITER_VERSION = "generate-investment-brief-v1"
+WRITER_VERSION = "generate-investment-brief-v2"
 
 
 class InvestmentAnalysisError(RuntimeError):
@@ -45,6 +45,13 @@ def validate_generated_analysis(result: dict | None) -> dict:
     if not research_sources and not city_sources:
         raise InvestmentAnalysisError(
             "the investment brief has no grounded listing or city research sources"
+        )
+    rating = str(result.get("rating") or "").strip().casefold()
+    allowed = ("attractive", "fair", "weak", "insufficient evidence")
+    if not any(rating.startswith(value) for value in allowed):
+        raise InvestmentAnalysisError(
+            "the investment brief rating must be one of Attractive, Fair, Weak, "
+            f"Insufficient evidence; got {result.get('rating')!r}"
         )
     return {
         "research_sources": len(research_sources),

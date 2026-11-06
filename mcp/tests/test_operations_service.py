@@ -257,7 +257,7 @@ class OperationsDbTest(unittest.TestCase):
             "investment_summary_html": "<div>researched summary</div>",
             "research_sources": [],
             "city_research": {"sources": [{"public_url": "https://research.example/source"}]},
-            "rating": "Conditional / Further Underwriting",
+            "rating": "Fair",
         }
         first_generator = mock.Mock(return_value=generated)
         first = investment_analysis_service.get_or_generate(
