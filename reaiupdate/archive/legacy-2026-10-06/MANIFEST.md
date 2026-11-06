@@ -25,7 +25,7 @@ live PM2 processes or cron before archiving.
 
 `launch_priceupdater.sh` and some of its siblings contain embedded
 credentials; they were deliberately kept out of the GitHub snapshot
-(see `MIGRATION-NOTES.md` in the repo).
+(see `docs/archive/MIGRATION-NOTES.md` in the repo).
 
 ## intelligence/
 

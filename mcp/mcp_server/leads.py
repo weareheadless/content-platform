@@ -20,7 +20,7 @@ log = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-# Canonical structured-intent vocabulary for callback requests (ARCHITECTURE §8).
+# Canonical structured-intent vocabulary for callback requests (docs/ARCHITECTURE.md).
 # The broker's follow-up is actionable because the lead says exactly what they
 # want: the full price list, an HOA estimate, a site visit, financing, etc.
 WANTS_OPTIONS = [

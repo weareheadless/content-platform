@@ -1,8 +1,9 @@
 # MCP Pipelines
 
-> This guide covers the new `/MCP` SQLite pipeline. The legacy Qdrant-to-Webflow
-> path is `/REAIupdate/webflow/webflow_sync.py`; see
-> `/REAIupdate/PIPELINES.md` before choosing a Webflow command.
+> This guide covers the MCP SQLite pipeline. The canonical architecture is
+> [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md); destination
+> adapters are documented in [`../../docs/ADAPTERS.md`](../../docs/ADAPTERS.md).
+> The legacy research pipeline lives in `reaiupdate/`.
 
 Use `mcpctl.py` as the entry point for routine work. Run commands from
 `/MCP`, preferably with the project virtualenv:
@@ -16,8 +17,10 @@ cd /MCP
 
 ```text
 seed -> crawl/scan -> extract -> audit/repair -> locations
-                                             +--> MCPs linked-content sync
-                                             +--> Property Listings staged workflow -> explicit publish
+                                             +--> MCP publication (immutable revision)
+                                                    +--> Payload adapter  (Casamigo)
+                                                    +--> Wix adapter      (Susi / rentals)
+                                                    +--> Webflow adapter  (legacy, transitional)
 ```
 
 ### Seed and Ingest
@@ -88,7 +91,10 @@ python scripts/mcpctl.py reset
 python scripts/mcpctl.py reset --yes
 ```
 
-### Webflow
+### Webflow (transitional)
+
+Webflow is the legacy Casamigo destination. Do not add new features here; new
+work belongs in the Payload adapter.
 
 The MCP has two separate Webflow surfaces. The MCPs collection sync updates
 reviewed linked catalog items. The Property Listings commands write staged

@@ -281,7 +281,7 @@ PYTHONPATH=/srv/content-platform /REAIupdate/reai-venv/bin/python -m unittest \
 
 The MCP tests are unchanged: `cd /MCP && PYTHONPATH=/MCP:/MCP/tests python -m unittest discover -s tests`.
 
-Read `docs/repo-layout-2026-10-30.md` in the repository before moving files
+Read `docs/archive/repo-layout-2026-10-30.md` in the repository before moving files
 between `mcp/` and `reaiupdate/`.
 
 ## Rental listing repopulation from Google Drive
