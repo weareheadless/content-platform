@@ -1834,7 +1834,11 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     }, ensure_ascii=False)
     
     # --- TEMPLATES ---
-    entry_basis_text = f"{pps_m2}. Relative value requires matched comparable evidence."
+    entry_basis_text = (
+        f"Source-stated entry price: {price_display or 'not published'}. "
+        f"Sampled price/m² (not a unit price): {pps_m2}. "
+        "Relative value requires matched comparable evidence."
+    )
     if is_resale:
         risk_block_title = "🛡️ Asset Condition & Legal"
         risk_block_instruction = (
@@ -1942,7 +1946,8 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
 
     **ASSET DATA:**
     - **Zone/Location:** {location_str}
-    - **Entry Price:** {pps_m2} ({price_display})
+    - **Entry Price (source-stated):** {price_display or 'not published'}
+    - **Sampled Price/m² (not a unit price):** {pps_m2}
     - **Commercial Status:** {sold_display}
     - **Inventory Mix:** {inventory_context}
     - **Visuals:** {visual_context}

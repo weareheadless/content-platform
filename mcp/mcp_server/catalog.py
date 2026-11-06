@@ -855,6 +855,31 @@ def _reconcile_bedroom_bounds(minimum, maximum, *sources):
     return minimum, maximum
 
 
+def _unit_type_bedroom_bounds(unit_types) -> tuple[int | None, int | None]:
+    """Bedroom bounds named by the source's unit-type list.
+
+    "Studio, 1 Bedroom" means 0–1; "1, 2 & 3 Bedrooms" means 1–3. This is a
+    development mix, not a single unit, so it is the right bound when a
+    document extraction reports a number that contradicts the mix.
+    """
+    text = str(unit_types or "").casefold()
+    if not text:
+        return None, None
+    values: set[int] = set()
+    if "studio" in text or "estudio" in text:
+        values.add(0)
+    pattern = re.compile(
+        r"([\d\s,&/.-]+)\s*(?:bed|beds|bedroom|bedrooms|recamara|recámara|"
+        r"recamaras|recámaras|dormitorio|dormitorios)"
+    )
+    for match in pattern.finditer(text):
+        numbers = [int(number) for number in re.findall(r"\d+", match.group(1))]
+        values.update(numbers)
+    if not values:
+        return None, None
+    return min(values), max(values)
+
+
 def _build_structured(slug: str, documents: list[dict]) -> dict:
     """Merge lightweight extraction results into a clean per-development view.
 
@@ -1306,12 +1331,68 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
                     return data[field]
         return document_facts.get(field)
 
-    size_m2_min = price_sqm._coerce_size(_dimension_fact("size_m2_min"))
-    size_m2_max = price_sqm._coerce_size(_dimension_fact("size_m2_max"))
+    # The development surface range is a range, not one unit's surface. The
+    # price/sqm sampler reads a few actual units, so its observed range is the
+    # better development-level fact; a document fact that names one unit is
+    # evidence for that unit, not for the whole development.
+    document_size_min = price_sqm._coerce_size(_dimension_fact("size_m2_min"))
+    document_size_max = price_sqm._coerce_size(_dimension_fact("size_m2_max"))
+    if document_size_min is None and document_size_max is not None:
+        document_size_min = document_size_max
+    if document_size_max is None and document_size_min is not None:
+        document_size_max = document_size_min
+
+    sampled_size = price_sqm.latest_size_range(db.get_price_sqm_for_dev(slug))
+    sampled_min, sampled_max = sampled_size.get("min"), sampled_size.get("max")
+    if sampled_min is not None and sampled_max is None:
+        sampled_max = sampled_min
+    size_m2_min = document_size_min
+    size_m2_max = document_size_max
+    if sampled_min is not None:
+        if document_size_min is not None and document_size_max is not None:
+            tolerance = max(2.0, 0.05 * max(document_size_max, sampled_max))
+            overlaps = (min(document_size_max, sampled_max) + tolerance
+                        >= max(document_size_min, sampled_min))
+            if overlaps:
+                # Both sources describe the same development: keep the union
+                # so a brochure range and a sampled range cannot each hide a
+                # unit the other saw.
+                size_m2_min = min(document_size_min, sampled_min)
+                size_m2_max = max(document_size_max, sampled_max)
+            else:
+                # A single unit outside the sampled range is not the
+                # development range. Publish the sampled range and record the
+                # disagreement instead of silently choosing the document value.
+                size_m2_min, size_m2_max = sampled_min, sampled_max
+                dimension_conflicts.append({
+                    "field": "size_m2_range",
+                    "observations": [
+                        {"field": "size_m2_range",
+                         "value": f"{document_size_min:g}-{document_size_max:g}",
+                         "source_kind": "document",
+                         "source_document": "document extraction"},
+                        {"field": "size_m2_range",
+                         "value": f"{sampled_min:g}-{sampled_max:g}",
+                         "source_kind": "price_sqm",
+                         "source_document": "sampled price list units"},
+                    ],
+                })
+        else:
+            size_m2_min, size_m2_max = sampled_min, sampled_max
     if size_m2_min is None and size_m2_max is not None:
         size_m2_min = size_m2_max
     if size_m2_max is None and size_m2_min is not None:
         size_m2_max = size_m2_min
+    if size_m2_min is not None:
+        dimension_evidence.append({
+            "field": "size_m2_range",
+            "value": (f"{size_m2_min:g}" if size_m2_max in (None, size_m2_min)
+                      else f"{size_m2_min:g}-{size_m2_max:g}"),
+            "source_kind": "price_sqm" if sampled_min is not None else "document",
+            "source_document": ("sampled price list units" if sampled_min is not None
+                                else "document extraction"),
+            "source_quote": None,
+        })
 
     lot_area_m2_min = price_sqm._coerce_size(_dimension_fact("lot_area_m2_min"))
     lot_area_m2_max = price_sqm._coerce_size(_dimension_fact("lot_area_m2_max"))
@@ -1344,6 +1425,75 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         bedrooms_min, bedrooms_max, unit_types,
         document_facts.get("bedrooms_source_quote"),
     )
+    # The unit-type list is the development mix. A document extraction that
+    # reports a bedroom count outside that mix (Jade's brochure says "5
+    # BEDROOM" while the mix is studios and 1-bedrooms) is a single-unit or
+    # misread value, not the development range.
+    unit_bed_min, unit_bed_max = _unit_type_bedroom_bounds(unit_types)
+    if unit_bed_min is not None:
+        document_bed_min, document_bed_max = bedrooms_min, bedrooms_max
+        # A single-unit or misread value can sit far outside the mix (Jade's
+        # brochure says "5 BEDROOM" for a studio/1-bedroom project). A one-step
+        # difference is more likely an incomplete unit-type list (Zonna says
+        # "Loft, 1, 2 & 3 Bed" while the description also names a 4-bedroom),
+        # so keep the union and record the disagreement.
+        far_outside = (
+            (document_bed_max is not None and document_bed_max > unit_bed_max + 1)
+            or (document_bed_min is not None and document_bed_min < unit_bed_min - 1)
+        )
+        outside_mix = (
+            document_bed_min is None or document_bed_max is None
+            or document_bed_min < unit_bed_min or document_bed_max > unit_bed_max
+        )
+        if far_outside:
+            if document_bed_min is not None or document_bed_max is not None:
+                dimension_conflicts.append({
+                    "field": "bedrooms_range",
+                    "observations": [
+                        {"field": "bedrooms_range",
+                         "value": f"{document_bed_min}-{document_bed_max}",
+                         "source_kind": "document",
+                         "source_document": "document extraction"},
+                        {"field": "bedrooms_range",
+                         "value": f"{unit_bed_min}-{unit_bed_max}",
+                         "source_kind": "unit_types",
+                         "source_document": "unit type list",
+                         "source_quote": unit_types},
+                    ],
+                })
+            bedrooms_min, bedrooms_max = unit_bed_min, unit_bed_max
+        elif outside_mix:
+            dimension_conflicts.append({
+                "field": "bedrooms_range",
+                "observations": [
+                    {"field": "bedrooms_range",
+                     "value": f"{document_bed_min}-{document_bed_max}",
+                     "source_kind": "document",
+                     "source_document": "document extraction"},
+                    {"field": "bedrooms_range",
+                     "value": f"{unit_bed_min}-{unit_bed_max}",
+                     "source_kind": "unit_types",
+                     "source_document": "unit type list",
+                     "source_quote": unit_types},
+                ],
+            })
+            bedrooms_min = min(
+                value for value in (document_bed_min, unit_bed_min)
+                if value is not None
+            )
+            bedrooms_max = max(
+                value for value in (document_bed_max, unit_bed_max)
+                if value is not None
+            )
+        if bedrooms_min is not None:
+            dimension_evidence.append({
+                "field": "bedrooms_range",
+                "value": (f"{bedrooms_min}" if bedrooms_min == bedrooms_max
+                          else f"{bedrooms_min}-{bedrooms_max}"),
+                "source_kind": "unit_types",
+                "source_document": "unit type list",
+                "source_quote": unit_types,
+            })
 
     # Amenities prefer primary listing documents, then fall back to explicit
     # shared features documented in technical specs or a master plan.

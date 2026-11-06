@@ -620,6 +620,10 @@ def main() -> None:
     }
     analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_context)
 
+    # The brief needs the delivery class (ready / presale / under construction),
+    # not a raw date. A date that has passed does not mean the asset is late.
+    delivery_class = dev.get("delivery_status") or dev.get("delivery")
+
     def generate_investment_analysis():
         return rc.investment_analysis(
             dev["name"], dev.get("location") or "Riviera Maya",
@@ -629,7 +633,7 @@ def main() -> None:
             amenities,
             structured.get("description") or "",
             structured.get("developer_name") or developer.explicit_developer_name(dev),
-            dev.get("delivery"),
+            delivery_class,
             location_features=[dev.get("zone") or dev.get("location") or ""],
             price_usd_max=pmax_usd if parsed["min"] else None,
             psqm_rows=psqm_rows,

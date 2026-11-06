@@ -11,6 +11,7 @@ Dry run by default; `--apply` uploads media and writes through the workspace API
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sqlite3
@@ -98,18 +99,25 @@ def upload(path: Path, alt: str, source_id: str, bearer: str) -> int | None:
 
 
 def image_source(url: str) -> Path | None:
-    """The mirrored file when we already hold it, otherwise the source itself.
+    """A local file for any source image, cached after the first fetch.
 
-    The gallery images were never mirrored — only the images the exported pages
-    referenced were — so they are fetched once from the source CDN and cached.
+    The exported gallery is mirrored from Webflow; the MCP gallery is served
+    from the signed `static.casamigo.net/mcp/...` route. Both are downloaded
+    once and cached, so a re-push does not fetch them again.
     """
-    if 'website-files.com/' not in url:
+    url = str(url or '')
+    if not url.startswith(('http://', 'https://')):
         return None
-    relative = unquote(url.split('website-files.com/', 1)[1])
-    path = MIRROR / relative
-    if path.is_file():
-        return path
-    cache = Path('/tmp/opencode/listing-gallery') / relative
+    if 'website-files.com/' in url:
+        relative = unquote(url.split('website-files.com/', 1)[1])
+        path = MIRROR / relative
+        if path.is_file():
+            return path
+        cache = Path('/tmp/opencode/listing-gallery') / relative
+    else:
+        name = re.sub(r'[^A-Za-z0-9._-]+', '-', url.split('?', 1)[0].rsplit('/', 1)[-1])[:80] or 'image'
+        digest = hashlib.sha1(url.encode()).hexdigest()[:10]
+        cache = Path('/tmp/opencode/listing-gallery') / f'{digest}-{name}'
     if cache.is_file():
         return cache
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -117,7 +125,7 @@ def image_source(url: str) -> Path | None:
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
             data = response.read()
-    except urllib.error.HTTPError:
+    except (urllib.error.HTTPError, OSError):
         return None
     if not data:
         return None
@@ -128,6 +136,16 @@ def image_source(url: str) -> Path | None:
 def exchange_rate(currency: str) -> float | None:
     if currency == 'USD':
         return 1.0
+    # The MCP rate cache is the canonical conversion; the static site asset is
+    # a fallback for a host where the MCP package is not importable.
+    try:
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import currency as mcp_currency
+        rate = mcp_currency.get_rate(currency)
+        if isinstance(rate, (int, float)) and rate > 0:
+            return float(rate)
+    except Exception:
+        pass
     try:
         request = urllib.request.Request(
             'https://static.casamigo.net/assets/exchange_rates.json',
@@ -296,6 +314,58 @@ def full_summary(slug: str) -> str:
         return ''
 
 
+def mcp_payload(slug: str) -> dict:
+    """The current MCP facts, never the frozen export."""
+    try:
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import catalog, db
+        base = mcp_dev_slug(slug)
+        if not base:
+            return {}
+        return catalog.build_payload(db.get_development(base), include_published=False) or {}
+    except Exception:
+        return {}
+
+
+def source_price(structured: dict) -> int | None:
+    """The source-stated starting price in USD, never price/m² × size."""
+    try:
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import normalize
+        parsed = normalize.parse_price_range(str(structured.get('price_range') or '')) or {}
+        if parsed.get('min') is None:
+            return None
+        currency = str(structured.get('currency') or parsed.get('currency') or 'MXN').upper()
+        fx = exchange_rate(currency)
+        if not fx:
+            return None
+        return int(round(float(parsed['min']) / fx))
+    except Exception:
+        return None
+
+
+def mcp_typology(payload: dict, as_of: str = '') -> dict | None:
+    """The sampled price/m² values, kept separate from the price range."""
+    price = payload.get('price_per_sqm') or {}
+    values = price.get('values') if isinstance(price, dict) else None
+    if not values:
+        return None
+    structured = payload.get('structured') or {}
+    return {'currency': price.get('currency') or 'MXN', 'asOf': as_of,
+            'sizeMin': structured.get('size_m2_min'),
+            'sizeMax': structured.get('size_m2_max'),
+            'values': values}
+
+
+def mcp_price_list(payload: dict) -> tuple[str, str]:
+    """The current price-list document URL and its date."""
+    documents = payload.get('documents') or {}
+    for document in documents.get('primary') or []:
+        if document.get('type') == 'price_list' and document.get('url'):
+            return str(document['url']), str(document.get('modified') or '')[:10]
+    return '', ''
+
+
 def researched_analysis(slug: str) -> dict:
     """The current researched brief, not the copy frozen in the export."""
     dev = mcp_dev_slug(slug)
@@ -459,65 +529,108 @@ def main() -> int:
     if not product_id:
         raise SystemExit('the listing is not in Payload yet')
 
+    payload = mcp_payload(args.slug)
+    structured = payload.get('structured') or {}
+    development = payload.get('development') or {}
+    price_list_url, price_list_updated = mcp_price_list(payload)
+    if not price_list_url and data.get('price-list-url'):
+        price_list_url = str(data['price-list-url'])
+        price_list_updated = str(data.get('last-gdrive-update') or '')[:10]
+
     gallery = []
-    for index, image in enumerate(data.get('slider-images') or []):
+    for image in payload.get('gallery') or []:
         path = image_source(str(image.get('url') or ''))
         if path:
             gallery.append(path)
+    if not gallery:
+        # The MCP gallery is the curated marketing set. Only fall back to the
+        # export when the catalog has none; the export includes floor plans.
+        for image in data.get('slider-images') or []:
+            path = image_source(str(image.get('url') or ''))
+            if path:
+                gallery.append(path)
+
     pois = points_of_interest(str(data.get('neighborhood-html') or ''))
-    typology = price_by_typology(str(data.get('slug') or ''))
-    entry = entry_price(typology)
+    typology = mcp_typology(payload, price_list_updated) or price_by_typology(str(data.get('slug') or ''))
+    entry = source_price(structured)
     analysis = researched_analysis(args.slug)
     summary_html = analysis.get('summary') or str(data.get('investment-summary-html') or '')
     thesis_html = analysis.get('thesis') or str(data.get('investment-thesis') or '')
+    # The export's introduction carries inline font/color styles; strip them
+    # so the page's own typography applies.
+    introduction = re.sub(r'\sstyle="[^"]*"', '', str(data.get('introduction') or ''))
+    name = str(development.get('name') or data.get('name') or '')
 
     report = {'slug': args.slug, 'productId': product_id, 'gallery': len(gallery), 'pois': len(pois),
               'typology': bool(typology), 'entry': entry,
+              'priceRange': structured.get('price_range'),
+              'size': [structured.get('size_m2_min'), structured.get('size_m2_max')],
+              'bedrooms': [structured.get('bedrooms_min'), structured.get('bedrooms_max')],
               'brief': len(investment_brief(summary_html)),
               'verdict': bool(analyst_verdict(thesis_html)),
               'analysis': 'mcp-analysis' if analysis.get('summary') else 'webflow-export',
               'analysisSources': analysis.get('sources', 0),
-              'timeline': len(timeline(data, str(data.get('name') or ''))), 'uploaded': 0, 'attributes': 0, 'applied': args.apply}
+              'introduction': bool(introduction.strip()),
+              'source': 'mcp' if structured else 'export',
+              'timeline': len(timeline(data, name)), 'uploaded': 0, 'attributes': 0, 'applied': args.apply}
     if args.apply:
         asset_ids = []
         for index, path in enumerate(gallery):
-            asset = upload(path, f"{data.get('name')} photo {index + 1}",
+            asset = upload(path, f"{name} photo {index + 1}",
                            f"listing:{args.slug}:gallery:{index}", bearer)
             if asset:
                 asset_ids.append(asset)
         report['uploaded'] = len(asset_ids)
+        product_data = {}
         if asset_ids:
+            product_data['gallery'] = asset_ids
+            # The related cards and catalogue cards read featuredImage. Use the
+            # first curated marketing image, never the export's first slider
+            # item (which can be a floor plan).
+            product_data['featuredImage'] = asset_ids[0]
+        if entry is not None:
+            product_data['priceMinor'] = entry * 100
+            product_data['currency'] = 'USD'
+        else:
+            # Clear a stale export price so the page shows "Price on request"
+            # instead of an old number.
+            product_data['priceMinor'] = None
+            product_data['currency'] = None
+        if product_data:
             status, body = settled({'operation': 'update', 'collection': 'products', 'locale': 'en',
-                                    'id': product_id, 'data': {'gallery': asset_ids}}, product_id, bearer, 'products', 'en')
+                                    'id': product_id, 'data': product_data}, product_id, bearer, 'products', 'en')
             if status != 200:
-                raise RuntimeError(f"gallery: {status} {str(body.get('message') or body)[:160]}")
+                raise RuntimeError(f"product: {status} {str(body.get('message') or body)[:160]}")
 
+        amenities = structured.get('amenities')
+        if isinstance(amenities, list):
+            amenities = ', '.join(str(item) for item in amenities)
         facts = [
-            ('bedrooms-min', 'Bedrooms (minimum)', 'Recámaras (mínimo)', data.get('bedrooms-min'), None, 'number'),
-            ('bedrooms-max', 'Bedrooms (maximum)', 'Recámaras (máximo)', data.get('bedrooms-max'), None, 'number'),
-            ('size-m2-min', 'Surface (minimum)', 'Superficie (mínimo)', data.get('size-m2-min-2'), 'm²', 'number'),
-            ('size-m2-max', 'Surface (maximum)', 'Superficie (máximo)', data.get('size-m2-max-2'), 'm²', 'number'),
-            ('analyst-rating', 'Analyst rating', 'Calificación del analista', data.get('analyst-rating'), None, 'text'),
-            ('delivery-status', 'Delivery', 'Entrega', data.get('delivery-status-text'), None, 'text'),
-            ('developer', 'Developer', 'Desarrollador', data.get('developer'), None, 'text'),
-            ('amenities', 'Amenities', 'Amenidades', data.get('amenities-search-field'), None, 'text'),
+            ('bedrooms-min', 'Bedrooms (minimum)', 'Recámaras (mínimo)', structured.get('bedrooms_min'), None, 'number'),
+            ('bedrooms-max', 'Bedrooms (maximum)', 'Recámaras (máximo)', structured.get('bedrooms_max'), None, 'number'),
+            ('size-m2-min', 'Surface (minimum)', 'Superficie (mínimo)', structured.get('size_m2_min'), 'm²', 'number'),
+            ('size-m2-max', 'Surface (maximum)', 'Superficie (máximo)', structured.get('size_m2_max'), 'm²', 'number'),
+            ('analyst-rating', 'Analyst rating', 'Calificación del analista', analysis.get('rating') or data.get('analyst-rating'), None, 'text'),
+            ('delivery-status', 'Delivery', 'Entrega', development.get('delivery') or data.get('delivery-status-text'), None, 'text'),
+            ('developer', 'Developer', 'Desarrollador', structured.get('developer_name') or data.get('developer'), None, 'text'),
+            ('amenities', 'Amenities', 'Amenidades', amenities or data.get('amenities-search-field'), None, 'text'),
         ]
         for key, en, es, value, unit, kind in facts:
             if value in (None, ''):
                 continue
             attribute(product_id, key, en, es, value, unit, bearer, kind)
             report['attributes'] += 1
-        if entry:
+        if entry is not None:
             attribute(product_id, 'price-from', 'Price from', 'Precio desde',
                       entry, 'USD', bearer, 'number')
             report['attributes'] += 1
-        if data.get('price-list-url'):
+        if price_list_url:
             attribute(product_id, 'price-list-url', 'Price list', 'Lista de precios',
-                      str(data['price-list-url']), None, bearer)
+                      price_list_url, None, bearer)
             report['attributes'] += 1
-        if data.get('last-gdrive-update'):
+        if price_list_updated:
             attribute(product_id, 'price-list-updated', 'Price list updated', 'Lista actualizada',
-                      str(data['last-gdrive-update'])[:10], None, bearer)
+                      price_list_updated, None, bearer)
             report['attributes'] += 1
         if data.get('video-tour-url-2'):
             attribute(product_id, 'video-tour', 'Video tour', 'Recorrido en video',
@@ -546,6 +659,10 @@ def main() -> int:
         if summary:
             attribute(product_id, 'summary-full', 'Full summary', 'Resumen completo', summary, None, bearer)
             report['attributes'] += 1
+        if introduction.strip():
+            attribute(product_id, 'introduction-html', 'Introduction', 'Introducción',
+                      introduction, None, bearer)
+            report['attributes'] += 1
         for key, label_en, label_es, value in (
             ('investment-memo', 'Full investment memo', 'Memo de inversión completo',
              memo_without_verdict(thesis_html)),
@@ -559,7 +676,7 @@ def main() -> int:
             if value.strip():
                 attribute(product_id, key, label_en, label_es, value, None, bearer)
                 report['attributes'] += 1
-        entries = timeline(data, str(data.get('name') or ''))
+        entries = timeline(data, name)
         if entries:
             attribute(product_id, 'timeline', 'Change timeline', 'Cronología de cambios',
                       json.dumps(entries, ensure_ascii=False), None, bearer)
