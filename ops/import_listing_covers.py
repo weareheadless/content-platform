@@ -189,6 +189,23 @@ def _cover_score(candidate: dict) -> int:
     return 0
 
 
+def pick_marketing_cover(folder: str) -> str | None:
+    """A photo from the media library, never a plan or document.
+
+    The tagged Webflow cover is not always a marketing image. When it is a
+    floor plan, prefer a render or interior from the same project folder.
+    """
+    files = [line for line in subprocess.run(['sudo', 'ls', '-1', str(MEDIA / folder)],
+                                              capture_output=True, text=True).stdout.splitlines() if line]
+    candidates = [name for name in files if name.endswith('-1200w.webp')]
+    scored = sorted(candidates, key=lambda name: (
+        _cover_score({'url': name, 'alt': ''}), name), reverse=True)
+    for name in scored:
+        if _cover_score({'url': name, 'alt': ''}) > 0:
+            return str(MEDIA / folder / name)
+    return None
+
+
 def choose_cover(slug: str, field: dict) -> dict | None:
     """Respect the tagged Webflow cover, but never prefer a plan over a photo."""
     candidates = _cover_candidates(field)
@@ -234,12 +251,23 @@ def plan() -> dict:
         # The Webflow card used the tagged cover; use it first, then a marketing
         # image from the same listing, then the media library.
         chosen = choose_cover(slug, fields.get(slug) or {})
-        if chosen:
+        if chosen and _cover_score(chosen) >= 0:
             local = download_cover(chosen['url'], slug)
             if local:
                 covers[slug] = {'folder': chosen['source'], 'file': local}
                 continue
         folder = next((by_name[c] for c in folder_candidates(slug) if c in by_name), None)
+        # A tagged plan or document is not a card cover. Try a marketing image
+        # from the project folder before falling back to the plan.
+        source = pick_marketing_cover(folder) if folder else None
+        if source:
+            covers[slug] = {'folder': folder, 'file': source}
+            continue
+        if chosen:
+            local = download_cover(chosen['url'], slug)
+            if local:
+                covers[slug] = {'folder': chosen['source'], 'file': local}
+                continue
         source = pick_cover(folder) if folder else None
         if source:
             covers[slug] = {'folder': folder, 'file': source}

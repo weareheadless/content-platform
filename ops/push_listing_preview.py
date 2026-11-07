@@ -182,7 +182,7 @@ def entry_price(typology: dict | None) -> int | None:
     return int(round(local / fx))
 
 
-def price_by_typology(slug: str) -> dict | None:
+def price_by_typology(slug: str, fallback_currency: str = '') -> dict | None:
     """Latest sampled price per m² for each unit type, straight from MCP."""
     if not MCP_DB.is_file():
         return None
@@ -209,8 +209,17 @@ def price_by_typology(slug: str) -> dict | None:
     if not chosen:
         return None
     row = chosen
-    return {'currency': row.get('currency') or 'MXN', 'asOf': str(row.get('updated_at'))[:10],
-            'sizeMin': row.get('size_m2_min'), 'sizeMax': row.get('size_m2_max'), 'values': values}
+    currency = str(row.get('currency') or '').upper()
+    if currency not in KNOWN_CURRENCIES:
+        currency = fallback_currency
+    if not currency:
+        return None
+    values = _typology_values(values)
+    if not values:
+        return None
+    return {'currency': currency, 'asOf': str(row.get('updated_at'))[:10],
+            'sizeMin': _positive_size(row.get('size_m2_min')),
+            'sizeMax': _positive_size(row.get('size_m2_max')), 'values': values}
 
 
 def clean_html(value: str) -> str:
@@ -344,16 +353,54 @@ def source_price(structured: dict) -> int | None:
         return None
 
 
+KNOWN_CURRENCIES = {'USD', 'MXN', 'EUR', 'CAD'}
+
+
+def source_currency(structured: dict) -> str:
+    """The explicit currency of the source price range, if there is one."""
+    try:
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import normalize
+        parsed = normalize.parse_price_range(str(structured.get('price_range') or '')) or {}
+        currency = str(structured.get('currency') or parsed.get('currency') or '').upper()
+        return currency if currency in KNOWN_CURRENCIES else ''
+    except Exception:
+        return ''
+
+
+def _typology_values(values: object) -> dict:
+    """Positive sampled rates only; a zero is a missing row, not a price."""
+    if not isinstance(values, dict):
+        return {}
+    clean = {}
+    for key, value in values.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            clean[str(key)] = float(value)
+    return clean
+
+
+def _positive_size(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and value > 0 else None
+
+
 def mcp_typology(payload: dict, as_of: str = '') -> dict | None:
     """The sampled price/m² values, kept separate from the price range."""
     price = payload.get('price_per_sqm') or {}
-    values = price.get('values') if isinstance(price, dict) else None
+    values = _typology_values(price.get('values') if isinstance(price, dict) else None)
     if not values:
         return None
+    values = {TYPOLOGY.get(key, key.replace('_', ' ').title()): value
+              for key, value in values.items()}
     structured = payload.get('structured') or {}
-    return {'currency': price.get('currency') or 'MXN', 'asOf': as_of,
-            'sizeMin': structured.get('size_m2_min'),
-            'sizeMax': structured.get('size_m2_max'),
+    currency = str(price.get('currency') or '').upper()
+    if currency not in KNOWN_CURRENCIES:
+        # The source sheet is explicit even when the price/m² extraction is not.
+        currency = source_currency(structured)
+    if not currency:
+        return None
+    return {'currency': currency, 'asOf': as_of,
+            'sizeMin': _positive_size(structured.get('size_m2_min')),
+            'sizeMax': _positive_size(structured.get('size_m2_max')),
             'values': values}
 
 
@@ -483,6 +530,23 @@ def existing_attribute(product: int, key: str, bearer: str) -> int | None:
     return None
 
 
+def clear_attribute(product: int, key: str, bearer: str, kind: str = 'number') -> None:
+    """Remove a stale fact value so the page falls back instead of lying."""
+    identifier = existing_attribute(product, key, bearer)
+    if identifier is None:
+        return
+    field = 'valueNumber' if kind == 'number' else 'valueText'
+    status, body = settled({'operation': 'update', 'collection': 'productAttributes', 'locale': 'en',
+                            'id': identifier, 'data': {field: None}},
+                           identifier, bearer, 'productAttributes', 'en')
+    if status != 200:
+        raise RuntimeError(f"{key} clear: {status} {str(body.get('message') or body)[:160]}")
+    status, body = settled({'operation': 'publish', 'collection': 'productAttributes', 'locale': 'en',
+                            'id': identifier}, identifier, bearer, 'productAttributes', 'en')
+    if status != 200:
+        raise RuntimeError(f"{key} republish: {status} {str(body.get('message') or body)[:160]}")
+
+
 def attribute(product: int, key: str, label_en: str, label_es: str, value, unit: str | None, bearer: str,
               kind: str = 'text') -> None:
     payload = {'product': product, 'key': key, 'label': label_en, 'valueType': kind,
@@ -567,7 +631,8 @@ def main() -> int:
                 gallery.append(path)
 
     pois = points_of_interest(str(data.get('neighborhood-html') or ''))
-    typology = mcp_typology(payload, price_list_updated) or price_by_typology(str(data.get('slug') or ''))
+    typology = (mcp_typology(payload, price_list_updated)
+                or price_by_typology(str(data.get('slug') or ''), source_currency(structured)))
     entry = source_price(structured)
     analysis = researched_analysis(args.slug)
     summary_html = analysis.get('summary') or str(data.get('investment-summary-html') or '')
@@ -610,14 +675,22 @@ def main() -> int:
             product_data['currency'] = 'USD'
         else:
             # Clear a stale export price so the page shows "Price on request"
-            # instead of an old number.
+            # instead of an old number. The fact attribute is the first source
+            # the page reads, so clear it as well.
             product_data['priceMinor'] = None
             product_data['currency'] = None
+            clear_attribute(product_id, 'price-from', bearer)
         if product_data:
             status, body = settled({'operation': 'update', 'collection': 'products', 'locale': 'en',
                                     'id': product_id, 'data': product_data}, product_id, bearer, 'products', 'en')
             if status != 200:
                 raise RuntimeError(f"product: {status} {str(body.get('message') or body)[:160]}")
+            # The public listing reads the published revision. A draft-only
+            # price or gallery update would leave the old values live.
+            status, body = settled({'operation': 'publish', 'collection': 'products', 'locale': 'en',
+                                    'id': product_id}, product_id, bearer, 'products', 'en')
+            if status != 200:
+                raise RuntimeError(f"product publish: {status} {str(body.get('message') or body)[:160]}")
 
         amenities = structured.get('amenities')
         if isinstance(amenities, list):
@@ -655,7 +728,8 @@ def main() -> int:
             report['attributes'] += 1
         if typology:
             attribute(product_id, 'price-per-sqm-by-typology', 'Price per m² by typology',
-                      'Precio por m² por tipología', json.dumps(typology, ensure_ascii=False), 'MXN/m²', bearer)
+                      'Precio por m² por tipología', json.dumps(typology, ensure_ascii=False),
+                      f"{typology['currency']}/m²", bearer)
             report['attributes'] += 1
         if pois:
             attribute(product_id, 'neighbourhood-pois', 'Neighbourhood points of interest',

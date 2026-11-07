@@ -638,6 +638,7 @@ def main() -> None:
     # not a raw date. A date that has passed does not mean the asset is late.
     delivery_class = dev.get("delivery_status") or dev.get("delivery")
     city_research = rc._gib.load_city_research(dev.get("location") or "Riviera Maya")
+    market_comparison = db.get_development_market_stats(slug) or {}
 
     # Hash only the facts that can change the thesis. Delivery date, document
     # metadata, gallery and POIs are facts, not analysis inputs.
@@ -661,6 +662,14 @@ def main() -> None:
         "delivery_class": delivery_class,
         "operating_costs": structured.get("operating_costs") or [],
         "investment_metrics": structured.get("investment_metrics") or [],
+        "market_comparison": {
+            "price_pps": market_comparison.get("price_pps"),
+            "benchmark_pps": market_comparison.get("benchmark_pps"),
+            "benchmark_scope": market_comparison.get("benchmark_scope"),
+            "delta_pct": market_comparison.get("delta_pct"),
+            "category": market_comparison.get("category"),
+            "captured_at": market_comparison.get("captured_at"),
+        },
         "city_research_hash": investment_analysis_service.source_hash("city", city_research),
     }
     analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_input)
@@ -694,6 +703,7 @@ def main() -> None:
             listing_type_supporting_quote=listing_type_evidence.get("supporting_quote"),
             operating_costs=structured.get("operating_costs") or [],
             investment_metrics=structured.get("investment_metrics") or [],
+            market_comparison=market_comparison,
             zone=dev.get("zone"),
             developer_profile_path=dev_profile_path,
             developer_profile_paths=profile_sources,

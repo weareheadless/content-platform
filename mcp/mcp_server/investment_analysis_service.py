@@ -53,6 +53,13 @@ def validate_generated_analysis(result: dict | None) -> dict:
             "the investment brief rating must be one of Attractive, Fair, Weak, "
             f"Insufficient evidence; got {result.get('rating')!r}"
         )
+    analysis_input = result.get("analysis_input") or {}
+    if analysis_input and not analysis_input.get("price_usd_min"):
+        if not rating.startswith("insufficient"):
+            raise InvestmentAnalysisError(
+                "a brief without a source price must be rated Insufficient evidence; "
+                f"got {result.get('rating')!r}"
+            )
     return {
         "research_sources": len(research_sources),
         "city_research_sources": len(city_sources),
@@ -74,16 +81,29 @@ def get_or_generate(*, dev_slug: str, fingerprint: str,
             validate_generated_analysis(result)
             return result
 
-    try:
-        result = generate()
-        validate_generated_analysis(result)
-    except Exception as exc:
+    result = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            candidate = generate()
+            validate_generated_analysis(candidate)
+            result = candidate
+            break
+        except Exception as exc:
+            last_exc = exc
+            # One automatic retry for a rejected brief. The writer is
+            # non-deterministic; a single retry recovers the common rating and
+            # section failures without letting a bad brief through.
+            if attempt == 0:
+                continue
+    if result is None:
+        exc = last_exc or InvestmentAnalysisError("the brief generator returned no result")
         message = str(exc) or exc.__class__.__name__
         db.save_investment_analysis_cache(
             dev_slug, fingerprint, status="failed", error=message,
         )
         if isinstance(exc, InvestmentAnalysisError):
-            raise
+            raise exc
         raise InvestmentAnalysisError(
             f"investment brief generation failed ({exc.__class__.__name__}): {message}"
         ) from exc

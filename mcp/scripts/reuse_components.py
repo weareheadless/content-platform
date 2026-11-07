@@ -473,6 +473,7 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
                           investment_metrics: list[dict] | None = None,
                           listing_type_source_quote: str | None = None,
                           listing_type_supporting_quote: str | None = None,
+                          market_comparison: dict | None = None,
                            allow_market_estimate: bool = True) -> dict:
     """Run the investment-brief generator with MCP provider routing.
 
@@ -542,32 +543,54 @@ def investment_analysis(dev_name: str, city: str, property_type: str,
         "developer_name": developer_name,
          "developer_profile_url": profile_sources[0] if profile_sources else None,
          "developer_profile_urls": profile_sources,
+        "market_comparison": market_comparison or {},
         "visual_intelligence_summary": {},
         "inventory_analysis_summary": description or "",
     }
 
-    try:
-        result = gib.generate_investment_brief(payload)
-    except Exception as e:
-        log.warning(f"investment brief failed: {e}")
-        result = None
+    def _write_brief(brief_payload: dict):
+        try:
+            return gib.generate_investment_brief(brief_payload)
+        except Exception as e:
+            log.warning(f"investment brief failed: {e}")
+            return None
 
+    def _generated_developer(candidate: dict | None) -> str | None:
+        return developer_identity.explicit_developer_name(
+            {"developer": (candidate or {}).get("developer_name"),
+             "developer_details": (candidate or {}).get("developer_details")}
+        )
+
+    result = _write_brief(payload)
     supplied_developer = developer_identity.explicit_developer_name(
         {"developer": developer_name}
     )
-    generated_developer = developer_identity.explicit_developer_name(
-        {"developer": (result or {}).get("developer_name"),
-         "developer_details": (result or {}).get("developer_details")}
-    )
+    generated_developer = _generated_developer(result)
     if (supplied_developer and generated_developer
-            and supplied_developer.casefold() != generated_developer.casefold()):
+            and not developer_identity.developer_names_match(
+                supplied_developer, generated_developer)):
         # A similarly named project must never donate its developer identity.
-        # Publishing the wrong developer is worse than publishing no brief.
+        # Publishing the wrong developer is worse than publishing no brief, but
+        # an expansion ("Urban Homes" -> "Urban Homes Developers") is the same
+        # company and is accepted above. Give a genuine mismatch one retry with
+        # the name locked before discarding the brief.
         log.warning(
             "investment brief named %s but the source record names %s; "
-            "discarding the brief", generated_developer, supplied_developer,
+            "retrying once with the name locked",
+            generated_developer, supplied_developer,
         )
-        result = None
+        retry_payload = dict(payload)
+        retry_payload["developer_name_locked"] = True
+        result = _write_brief(retry_payload)
+        generated_developer = _generated_developer(result)
+        if (supplied_developer and generated_developer
+                and not developer_identity.developer_names_match(
+                    supplied_developer, generated_developer)):
+            log.warning(
+                "investment brief still named %s instead of %s; "
+                "discarding the brief", generated_developer, supplied_developer,
+            )
+            result = None
 
     verified_developer_name = developer_identity.explicit_developer_name(
         {"developer": result.get("developer_name") if result else None,

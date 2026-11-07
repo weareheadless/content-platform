@@ -3,6 +3,7 @@ import json
 import argparse
 import time
 import re
+import unicodedata
 import requests
 import tempfile
 import mimetypes
@@ -1199,14 +1200,21 @@ def detect_listing_type(payload: Dict[str, Any]) -> str:
             return "RESALE"
     return "DEVELOPMENT" if has_generic_development_type else "UNKNOWN"
 
+def _city_key(value: object) -> str:
+    """Accent- and punctuation-insensitive city key (Cancún == Cancun)."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+
+
 def load_city_research(city: str, data_dir: Path | None = None) -> dict:
     """Read existing city research with its date, source register and gaps."""
-    slug = re.sub(r"[^a-z0-9]+", "-", city.casefold()).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", _city_key(city).replace(" ", "-")).strip("-")
     root = data_dir or Path(__file__).resolve().parents[1] / "data"
     path = root / f"{slug}_city_research.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if str(data.get("city_name", "")).casefold() != city.casefold():
+        if _city_key(data.get("city_name")) != _city_key(city):
             return {}
         keys = ("city_name", "generated_at", "market_state", "market_thesis",
                 "deep_market_context", "investment_position", "neighborhood_analysis",
@@ -1757,6 +1765,26 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     pps_avg_val = val_metrics.get("pps_m2_avg", 0)
     pps_min_val = val_metrics.get("pps_m2_min", 0)
 
+    market_comparison = development_payload.get("market_comparison") or {}
+    market_position = "not available"
+    try:
+        market_price = float(market_comparison.get("price_pps"))
+        market_benchmark = float(market_comparison.get("benchmark_pps"))
+    except (TypeError, ValueError):
+        market_price = market_benchmark = 0
+    if market_price and market_benchmark:
+        delta = market_comparison.get("delta_pct")
+        try:
+            delta_text = f"{float(delta):+.1f}%"
+        except (TypeError, ValueError):
+            delta_text = "unknown change"
+        market_position = (
+            f"${market_price:,.0f}/m² vs "
+            f"{market_comparison.get('benchmark_scope') or 'regional benchmark'} "
+            f"${market_benchmark:,.0f}/m² ({delta_text}; "
+            f"{market_comparison.get('category') or 'unclassified'})"
+        )
+
     price_display = format_price(development_payload)
     sold_raw = development_payload.get('sold_percentage')
     
@@ -1959,11 +1987,20 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
 </ul>
 """
 
+    developer_name_lock = ""
+    if development_payload.get("developer_name_locked") and supplied_developer_name:
+        developer_name_lock = (
+            f"\n    **DEVELOPER NAME IS FIXED:** The developer is exactly "
+            f"\"{supplied_developer_name}\". Use that exact string in "
+            f"developer_name_final and wherever the developer is named. Do not "
+            f"expand, translate, or replace it with a search result.\n"
+        )
+
     master_prompt = f"""
     You are a **Private Equity Real Estate Analyst** assessing a listing in **{city}, Mexico**.
     Listing Type: **{listing_type}**.
     Subject: **{dev_name}**.
-
+    {developer_name_lock}
     **BALANCE CONTRACT:**
     - Analyze the facts you have. Do not make missing data the thesis.
     - Open with the strongest verified merits: location, price positioning, unit mix, amenities, delivery class.
@@ -1971,12 +2008,15 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
     - Put missing developer, comparable or unit-level evidence in the "Diligence Gaps" section only. Do not repeat it in the summary, Bull Case or Bear Case.
     - Include at least two verified positives and two verified risks. If the facts cannot support two of either, use the rating "Insufficient evidence" and name what is missing.
     - A source-stated price, unit mix, location and amenities are enough for a Fair or Weak view. Missing comparables or developer verification lowers confidence; it does not automatically make the asset "Insufficient evidence".
+    - If the entry price or the sampled price/m² is absent, the rating MUST be "Insufficient evidence". Do not rate a listing without a price.
+    - Start from the MCP Price Position when it is present: Value Opportunity = Attractive, Market Price = Fair, Prime Collection = Weak. Move one step only with a specific verified reason (execution, location, unit mix) and state that reason.
     - Do not open with "conditional", "unverified", "no data" or "requires verification" unless a verified red flag exists.
 
     **ASSET DATA:**
     - **Zone/Location:** {location_str}
     - **Entry Price (source-stated):** {price_display or 'not published'}
     - **Sampled Price/m² (not a unit price):** {pps_m2}
+    - **MCP Price Position (screening):** {market_position}
     - **Commercial Status:** {sold_display}
     - **Inventory Mix:** {inventory_context}
     - **Visuals:** {visual_context}
@@ -2090,7 +2130,7 @@ def generate_investment_brief(development_payload: Dict[str, Any]) -> Optional[D
         "analysis_html": "STRING (The Investment Thesis HTML)",
         "executive_summary_html": "STRING (The Executive Summary HTML)",
          "metadata": {{
-              "rating_tier": "One of: Attractive, Fair, Weak, Insufficient evidence. Attractive = verified price below matched comparables, strong demand, credible delivery; Fair = source-stated price and unit mix with a credible location but unproven comparables or execution; Weak = verified above-market pricing or execution red flags; Insufficient evidence = no source price or no unit configuration/location. Missing comparables or developer verification is a confidence reducer, not automatically Insufficient evidence. Add a one-line rationale and a confidence level (high/medium/low).",
+              "rating_tier": "One of: Attractive, Fair, Weak, Insufficient evidence. Start from the MCP Price Position when supplied (Value Opportunity = Attractive, Market Price = Fair, Prime Collection = Weak); it compares the sampled price/m² with the regional type median. Without it, compare the sampled price/m² with the most specific benchmark in the supplied research: the same unit type and zone first, then the zone range or median, then the city median. Move one step from the anchor only with a specific verified reason (execution, location, unit mix) and name it. Insufficient evidence = no source price or no size to compute price/m². This is a screening comparison, not an appraisal. Missing developer verification lowers confidence; it is not by itself Insufficient evidence. Add a one-line rationale and a confidence level (high/medium/low).",
               "alpha_score": "Integer (0-100) only when sufficient comparable and operating evidence exists; otherwise null",
              "delivery_date_display": "String (e.g., 'Immediate' or 'August 2027')",
              "developer_name_final": "String (The verified developer name or 'N/A' for Resale)"

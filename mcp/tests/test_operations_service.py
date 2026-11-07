@@ -279,6 +279,32 @@ class OperationsDbTest(unittest.TestCase):
             "succeeded",
         )
 
+    def test_brief_without_a_price_must_be_rated_insufficient(self):
+        self.add_ready_dev()
+        generated = {
+            "investment_thesis_html": "<div>researched thesis</div>",
+            "investment_summary_html": "<div>researched summary</div>",
+            "research_sources": [{"url": "https://research.example/source"}],
+            "city_research": {"sources": []},
+            "rating": "Fair",
+            "analysis_input": {"price_usd_min": None},
+        }
+        generator = mock.Mock(return_value=generated)
+        with self.assertRaisesRegex(
+            investment_analysis_service.InvestmentAnalysisError,
+            "without a source price",
+        ):
+            investment_analysis_service.get_or_generate(
+                dev_slug="alpha", fingerprint="source-v3",
+                generate=generator, force=True,
+            )
+        # One automatic retry, then a failed cache row; no bad brief is stored.
+        self.assertEqual(generator.call_count, 2)
+        self.assertEqual(
+            db.get_investment_analysis_cache("alpha", "source-v3")["status"],
+            "failed",
+        )
+
     def test_investment_analysis_cache_rejects_source_only_fallback(self):
         self.add_ready_dev()
         source_only = {
