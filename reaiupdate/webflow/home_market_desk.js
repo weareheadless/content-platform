@@ -7,12 +7,148 @@
   const API = "https://static.casamigo.net";
   const BRIEF_URL = new URL("/api/news/home-market-desk", API);
   const NEWS_URL = new URL("/api/news/feed?days=30&limit=100", API);
-  const DESK_CACHE_KEY = "casamigo-home-market-desk-v1";
+  const DESK_CACHE_KEY = "casamigo-home-market-desk-v2";
   const DESK_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
-  const UNITS = {
+  const LOCALE_ES = (document.documentElement.lang || "").toLowerCase().startsWith("es")
+    || /^\/es(?:\/|$)/.test(window.location.pathname);
+  const LOCALE = LOCALE_ES ? "es-MX" : "en-US";
+  const UNITS = LOCALE_ES ? {
+    general: "General", studio: "Estudio", "1_bed": "1 recámara", "2_bed": "2 recámaras",
+    "3_bed": "3 recámaras", "4_bed": "4 recámaras", penthouse: "Penthouse", villa: "Villa"
+  } : {
     general: "General", studio: "Studio", "1_bed": "1 bedroom", "2_bed": "2 bedrooms",
     "3_bed": "3 bedrooms", "4_bed": "4 bedrooms", penthouse: "Penthouse", villa: "Villa"
   };
+  const CONFIDENCE = LOCALE_ES ? {High: "Alta", Medium: "Media", Low: "Baja", Grounded: "Fundamentado"} : {};
+  const CATEGORY = LOCALE_ES ? {
+    General: "General", Price: "Precio", Construction: "Construcción", Inventory: "Inventario",
+    Promo: "Promoción", Showroom: "Showroom", Financing: "Financiamiento", Market: "Mercado"
+  } : {};
+
+  const COPY = LOCALE_ES ? {
+    priceOnRequest: "Precio a solicitud",
+    askPrice: "Solicita el precio actual",
+    dateUnavailable: "Fecha no disponible",
+    recent: "Reciente",
+    today: "Hoy",
+    yesterday: "Ayer",
+    daysAgo: days => days === 1 ? "Hace 1 día" : `Hace ${days} días`,
+    checking: "Consultando…",
+    snapshotUnavailable: "HORA DE LA INSTANTÁNEA NO DISPONIBLE",
+    pulseSnapshotLong: value => `INSTANTÁNEA PULSE · ${value}`,
+    developmentLevel: "precios de venta a nivel desarrollo",
+    tracked: (coverage, active) => `${coverage}% de ${active} registrados`,
+    noReliableSample: "Sin muestra actual fiable",
+    heroPriceNote: (city, unit, count) => `${city} · precio medio de venta de ${unit} · n=${count} desarrollos`,
+    heroNoSample: city => `${city} · sin una muestra fiable de precios para este tipo de vivienda`,
+    chooseMarket: "Elige un mercado",
+    lastSnapshot: "ÚLTIMA INSTANTÁNEA · RECONECTANDO",
+    connected: "DATOS DE MERCADO CONECTADOS",
+    sourceUpdate: name => `${name} · actualización`,
+    noRecentNote: "No hay una nota reciente de precio o construcción.",
+    documentsChecked: count => `${count} documentos revisados`,
+    invalidResponse: "Respuesta inválida del resumen de ciudad",
+    lastLoadedBrief: "ÚLTIMO RESUMEN CARGADO · RECONECTANDO",
+    cityBrief: date => `RESUMEN DE CIUDAD · ${date}`,
+    cityBriefPriceOnly: "RESUMEN DE CIUDAD · SOLO DATOS DE PRECIO",
+    marketContext: "CONTEXTO DE MERCADO",
+    weeklyBrief: "RESUMEN SEMANAL DE CIUDAD",
+    selectMarket: "Elige un mercado",
+    currentMarket: "Contexto actual del mercado",
+    noThesis: "No hay una tesis fundamentada de la ciudad en esta instantánea.",
+    noCurrentBrief: "El resumen fundamentado más reciente no está disponible para este mercado. Las observaciones actuales de precios del catálogo se muestran por separado.",
+    noReliablePrice: "Sin muestra de precios coincidente y fiable",
+    priceSupport: (count, unit) => `${count} desarrollos observados · ${unit}`,
+    selectedHomeType: "tipo de vivienda seleccionado",
+    changeFilters: "Cambia la moneda o el tipo de vivienda, o explora los anuncios siguientes.",
+    coverage: (priced, total) => `${priced} de ${total} desarrollos tienen un rango de precio actual utilizable. Esto no es disponibilidad por unidad.`,
+    headwindFallback: "Revisa la cobertura de fuentes y los detalles por unidad antes de decidir.",
+    tailwindFallback: "Las señales de investigación aparecerán cuando haya un resumen actual de la ciudad.",
+    confidence: (confidence, sources) => `${confidence} · ${sources} fuentes fundamentadas`,
+    pulseOnly: "Solo observaciones del catálogo Pulse",
+    pulseSnapshot: date => `Instantánea Pulse ${date}`,
+    listingLabel: count => `${count} DESARROLLOS · SELECCIÓN DE CIUDAD`,
+    exploreCity: city => `Explora ${city}`,
+    exploreMarket: "Explora este mercado",
+    contactCopy: city => `Hablemos de precios, documentos y las ventajas y desventajas en ${city}.`,
+    yourMarket: "tu mercado",
+    development: "Desarrollo",
+    publishedListing: "ANUNCIO PUBLICADO",
+    viewDevelopment: name => `Ver ${name}`,
+    emptyShortlist: "La selección de la ciudad no está suficientemente actualizada. Explora el catálogo de propiedades en vivo.",
+    feedChecked: time => `Feed revisado ${time}`,
+    liveFeed: "Feed de investigación en vivo",
+    update: "ACTUALIZACIÓN",
+    updateTitle: name => `actualización de ${name}`,
+    updateSummary: "Abre el anuncio de la propiedad para leer el documento de actualización.",
+    readUpdate: "Leer actualización en el anuncio ↗",
+    openPdf: "Abrir PDF de la fuente ↗",
+    tryAgain: "Intentar de nuevo",
+    requestFailed: "La solicitud falló",
+    grounded: "Fundamentado"
+  } : {
+    priceOnRequest: "Price on request",
+    askPrice: "Ask for current pricing",
+    dateUnavailable: "Date unavailable",
+    recent: "Recent",
+    today: "Today",
+    yesterday: "Yesterday",
+    daysAgo: days => `${days} days ago`,
+    checking: "Checking…",
+    snapshotUnavailable: "SNAPSHOT TIME UNAVAILABLE",
+    pulseSnapshotLong: value => `PULSE SNAPSHOT · ${value}`,
+    developmentLevel: "development-level asking prices",
+    tracked: (coverage, active) => `${coverage}% of ${active} tracked`,
+    noReliableSample: "No reliable current sample",
+    heroPriceNote: (city, unit, count) => `${city} · ${unit} median asking price · n=${count} developments`,
+    heroNoSample: city => `${city} · no reliable matched asking-price sample for this home type`,
+    chooseMarket: "Choose a market",
+    lastSnapshot: "LAST SNAPSHOT · RECONNECTING",
+    connected: "MARKET DATA CONNECTED",
+    sourceUpdate: name => `${name} source update`,
+    noRecentNote: "No recent price or construction note available.",
+    documentsChecked: count => `${count} documents checked`,
+    invalidResponse: "Invalid city brief response",
+    lastLoadedBrief: "LAST LOADED BRIEF · RECONNECTING",
+    cityBrief: date => `CITY BRIEF · ${date}`,
+    cityBriefPriceOnly: "CITY BRIEF · PRICE DATA ONLY",
+    marketContext: "MARKET CONTEXT",
+    weeklyBrief: "WEEKLY CITY BRIEF",
+    selectMarket: "Select a market",
+    currentMarket: "Current market context",
+    noThesis: "No grounded city thesis is available in this snapshot.",
+    noCurrentBrief: "The latest grounded city brief is not available for this market. Current catalog price observations are shown separately.",
+    noReliablePrice: "No reliable matching price sample",
+    priceSupport: (count, unit) => `${count} developments observed · ${unit}`,
+    selectedHomeType: "selected home type",
+    changeFilters: "Change the currency or home type, or browse the listings below.",
+    coverage: (priced, total) => `${priced} of ${total} developments have a usable current price range. This is not unit availability.`,
+    headwindFallback: "Review source coverage and unit-level details before deciding.",
+    tailwindFallback: "Research signals will appear when a current city brief is available.",
+    confidence: (confidence, sources) => `${confidence} · ${sources} grounded sources`,
+    pulseOnly: "Pulse catalog observations only",
+    pulseSnapshot: date => `Pulse snapshot ${date}`,
+    listingLabel: count => `${count} DEVELOPMENTS · CITY SHORTLIST`,
+    exploreCity: city => `Explore ${city}`,
+    exploreMarket: "Explore this market",
+    contactCopy: city => `Talk through pricing, documents, and the trade-offs in ${city}.`,
+    yourMarket: "your market",
+    development: "Development",
+    publishedListing: "PUBLISHED LISTING",
+    viewDevelopment: name => `View ${name}`,
+    emptyShortlist: "The city shortlist is not current enough to feature. Browse the live property catalog instead.",
+    feedChecked: time => `Feed checked ${time}`,
+    liveFeed: "Live research feed",
+    update: "UPDATE",
+    updateTitle: name => `${name} update`,
+    updateSummary: "Open the property listing to read the update document.",
+    readUpdate: "Read update on listing ↗",
+    openPdf: "Open source PDF ↗",
+    tryAgain: "Try again",
+    requestFailed: "Request failed",
+    grounded: "Grounded"
+  };
+
   let root = null;
   let model = {desk: null, news: [], newsCount: null, newsFetched: false, city: "playa-del-carmen", currency: "USD", unit: "1_bed", lastNewsSync: null, briefOffline: false};
   let refreshBusy = false;
@@ -35,26 +171,41 @@
       return ["https:", "http:"].includes(url.protocol) ? url.href : "";
     } catch (_) { return ""; }
   };
-  const number = value => Number.isFinite(Number(value)) ? new Intl.NumberFormat(undefined, {maximumFractionDigits: 0}).format(Number(value)) : "—";
+  const number = value => Number.isFinite(Number(value)) ? new Intl.NumberFormat(LOCALE, {maximumFractionDigits: 0}).format(Number(value)) : "—";
   const money = (min, max, onRequest) => {
-    if (onRequest) return "Price on request";
+    if (onRequest) return COPY.priceOnRequest;
     const format = n => Number.isFinite(Number(n)) ? `$${number(n)}` : "";
     const low = format(min), high = format(max);
     if (low && high && low !== high) return `${low}–${high} USD`;
-    return low ? `${low} USD` : high ? `${high} USD` : "Ask for current pricing";
+    return low ? `${low} USD` : high ? `${high} USD` : COPY.askPrice;
   };
   const normal = text => String(text || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
   const dateLabel = value => value && Number.isFinite(Date.parse(value))
-    ? new Date(value).toLocaleDateString(undefined, {timeZone: "UTC", day: "numeric", month: "short", year: "numeric"})
-    : "Date unavailable";
+    ? new Date(value).toLocaleDateString(LOCALE, {timeZone: "UTC", day: "numeric", month: "short", year: "numeric"})
+    : COPY.dateUnavailable;
   const ago = value => {
-    if (!value || !Number.isFinite(Date.parse(value))) return "Recent";
+    if (!value || !Number.isFinite(Date.parse(value))) return COPY.recent;
     const days = Math.max(0, Math.floor((Date.now() - Date.parse(value)) / 86400000));
-    return days === 0 ? "Today" : days === 1 ? "Yesterday" : `${days} days ago`;
+    return days === 0 ? COPY.today : days === 1 ? COPY.yesterday : COPY.daysAgo(days);
   };
   const clock = value => value instanceof Date && Number.isFinite(value.getTime())
-    ? value.toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"})
-    : "checking";
+    ? value.toLocaleTimeString(LOCALE, {hour: "2-digit", minute: "2-digit"})
+    : COPY.checking;
+  const translatedCity = city => (LOCALE_ES && city?.translations?.es) ? city.translations.es : {};
+  const translatedListing = item => (LOCALE_ES && item?.translations?.es) ? item.translations.es : {};
+  const cityText = (city, key, fallback) => translatedCity(city)[key] || city?.[key] || fallback;
+  const cityList = (city, key) => {
+    const translated = translatedCity(city)[key];
+    return Array.isArray(translated) && translated.length ? translated : (city?.[key] || []);
+  };
+  const confidenceLabel = city => {
+    const translated = translatedCity(city).research_confidence;
+    if (translated) return translated;
+    const raw = city?.research_confidence || "";
+    return CONFIDENCE[raw] || raw || COPY.grounded;
+  };
+  const listingText = (item, key, fallback) => translatedListing(item)[key] || item?.[key] || fallback;
+  const categoryLabel = value => CATEGORY[value] || value || COPY.update;
 
   function readDeskCache() {
     try {
@@ -117,8 +268,8 @@
   }
 
   function heroSnapshotStamp(value) {
-    if (!value || !Number.isFinite(Date.parse(value))) return "SNAPSHOT TIME UNAVAILABLE";
-    return `PULSE SNAPSHOT · ${new Date(value).toLocaleString(undefined, {timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short"})}`;
+    if (!value || !Number.isFinite(Date.parse(value))) return COPY.snapshotUnavailable;
+    return COPY.pulseSnapshotLong(new Date(value).toLocaleString(LOCALE, {timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short"}));
   }
 
   function renderHero() {
@@ -133,7 +284,7 @@
       const coverageNode = hero.rail?.querySelector("[data-hmd-coverage]");
       if (activeNode) activeNode.textContent = Number.isFinite(active) ? number(active) : "—";
       if (pricedNode) pricedNode.textContent = Number.isFinite(priced) ? number(priced) : "—";
-      if (coverageNode) coverageNode.textContent = coverage === null ? "development-level asking prices" : `${coverage}% of ${number(active)} tracked`;
+      if (coverageNode) coverageNode.textContent = coverage === null ? COPY.developmentLevel : COPY.tracked(coverage, number(active));
 
       if (hero.panel) {
         const citySelect = hero.panel.querySelector("[data-hmd-hero-city]");
@@ -148,12 +299,12 @@
         const metric = heroPriceMetric(selected);
         const priceValue = hero.panel.querySelector("[data-hmd-hero-price]");
         const priceNote = hero.panel.querySelector("[data-hmd-hero-price-note]");
-        if (priceValue) priceValue.textContent = metric ? `${number(metric.median_price_sqm)} ${metric.currency}/m²` : "No reliable current sample";
+        if (priceValue) priceValue.textContent = metric ? `${number(metric.median_price_sqm)} ${metric.currency}/m²` : COPY.noReliableSample;
         if (priceNote) priceNote.textContent = metric
-          ? `${selected.city} · ${UNITS[metric.unit_type] || "General"} median asking price · n=${number(metric.development_count)} developments`
-          : `${selected?.city || "Choose a market"} · no reliable matched asking-price sample for this home type`;
+          ? COPY.heroPriceNote(selected.city, UNITS[metric.unit_type] || "General", number(metric.development_count))
+          : COPY.heroNoSample(selected?.city || COPY.chooseMarket);
         const state = hero.panel.querySelector("[data-hmd-hero-state]");
-        if (state) state.textContent = model.briefOffline ? "LAST SNAPSHOT · RECONNECTING" : "MARKET DATA CONNECTED";
+        if (state) state.textContent = model.briefOffline ? COPY.lastSnapshot : COPY.connected;
         const asOf = hero.panel.querySelector("[data-hmd-hero-asof]");
         if (asOf) asOf.textContent = heroSnapshotStamp(model.desk.pulse_as_of);
       }
@@ -168,7 +319,7 @@
       const signalMeta = hero.panel.querySelector("[data-hmd-source-meta]");
       const signalLink = hero.panel.querySelector("[data-hmd-source-link]");
       if (signal) {
-        if (signalTitle) signalTitle.textContent = signal.short_title || `${signal.development_name || signal.city} source update`;
+        if (signalTitle) signalTitle.textContent = signal.short_title || COPY.sourceUpdate(signal.development_name || signal.city);
         if (signalMeta) signalMeta.textContent = `${signal.city || "Riviera Maya"} · ${ago(signal.timestamp)}`;
         const href = safeUrl(signal.pdf_url) || safeUrl(signal.property_url);
         if (signalLink && href) {
@@ -178,8 +329,8 @@
           signalLink.hidden = false;
         } else if (signalLink) signalLink.hidden = true;
       } else {
-        if (signalTitle) signalTitle.textContent = "No recent price or construction note available.";
-        if (signalMeta) signalMeta.textContent = `${number(model.newsCount ?? model.news.length)} documents checked`;
+        if (signalTitle) signalTitle.textContent = COPY.noRecentNote;
+        if (signalMeta) signalMeta.textContent = COPY.documentsChecked(number(model.newsCount ?? model.news.length));
         if (signalLink) signalLink.hidden = true;
       }
     }
@@ -205,7 +356,7 @@
   }
 
   function acceptDesk(desk) {
-    if (!desk || desk.schema_version !== 1 || !Array.isArray(desk.cities)) throw new Error("Invalid city brief response");
+    if (!desk || desk.schema_version !== 1 || !Array.isArray(desk.cities)) throw new Error(COPY.invalidResponse);
     model.desk = desk;
     deskLoadFailed = false;
     root?.removeAttribute("aria-busy");
@@ -256,56 +407,131 @@
       const item = cities.find(c => c.slug === button.dataset.city);
       button.classList.toggle("is-active", button.dataset.city === model.city);
       button.setAttribute("aria-pressed", String(button.dataset.city === model.city));
-      const small = button.querySelector("small"); if (small) small.textContent = item?.brief_status === "current" ? `${item.listings?.length || 0} developments` : String(item?.brief_status || "").replaceAll("_", " ");
+      const small = button.querySelector("small");
+      if (small) small.textContent = item?.brief_status === "current"
+        ? `${item.listings?.length || 0} ${LOCALE_ES ? "desarrollos" : "developments"}`
+        : String(item?.brief_status || "").replaceAll("_", " ");
     });
     const set = (selector, value) => { const node = root.querySelector(selector); if (node) node.textContent = value ?? ""; };
-    set("[data-hmd-updated]", model.briefOffline ? "LAST LOADED BRIEF · RECONNECTING" : city?.as_of ? `CITY BRIEF · ${dateLabel(city.as_of)}` : "CITY BRIEF · PRICE DATA ONLY");
+    set("[data-hmd-updated]", model.briefOffline ? COPY.lastLoadedBrief : city?.as_of ? COPY.cityBrief(dateLabel(city.as_of)) : COPY.cityBriefPriceOnly);
     set("[data-hmd-active-stat]", number(model.desk.regional?.active_developments));
     set("[data-hmd-priced-stat]", `${number(model.desk.regional?.priced_developments)} / ${number(model.desk.regional?.active_developments)}`);
     set("[data-hmd-news-stat]", number(model.newsCount ?? model.news.length));
-    set("[data-hmd-brief-city]", city?.city?.toUpperCase() || "MARKET CONTEXT");
+    set("[data-hmd-brief-city]", city?.city?.toUpperCase() || COPY.marketContext);
     const current = city?.brief_status === "current";
-    const status = root.querySelector("[data-hmd-status]"); if (status) { status.textContent = current ? "WEEKLY CITY BRIEF" : String(city?.brief_status || "Select a market").replaceAll("_", " ").toUpperCase(); status.className = `hmd-status${current ? " is-current" : " is-muted"}`; }
-    set("[data-hmd-market-state]", current && city.market_state ? city.market_state : "Current market context");
-    set("[data-hmd-thesis]", current ? (city.thesis || "No grounded city thesis is available in this snapshot.") : "The latest grounded city brief is not available for this market. Current catalog price observations are shown separately.");
+    const status = root.querySelector("[data-hmd-status]");
+    if (status) {
+      status.textContent = current ? COPY.weeklyBrief : String(city?.brief_status || COPY.selectMarket).replaceAll("_", " ").toUpperCase();
+      status.className = `hmd-status${current ? " is-current" : " is-muted"}`;
+    }
+    set("[data-hmd-market-state]", current ? cityText(city, "market_state", COPY.currentMarket) : COPY.currentMarket);
+    set("[data-hmd-thesis]", current ? cityText(city, "thesis", COPY.noThesis) : COPY.noCurrentBrief);
     const currency = root.querySelector("[data-hmd-currency]"), unit = root.querySelector("[data-hmd-unit]");
     if (currency) { currency.value = model.currency; currency.onchange = () => { model.currency = currency.value; render(); }; }
     if (unit) { if (!unit.options.length) Object.entries(UNITS).forEach(([key, label]) => { const o = el("option", label); o.value = key; unit.append(o); }); unit.value = model.unit; unit.onchange = () => { model.unit = unit.value; render(); }; }
     const metric = (city?.pulse_metrics || []).find(row => row.currency === model.currency && row.unit_type === model.unit) || null;
-    set("[data-hmd-median]", metric?.median_price_sqm ? `${number(metric.median_price_sqm)} ${metric.currency}/m²` : "No reliable matching price sample");
-    set("[data-hmd-price-support]", metric ? `${number(metric.development_count)} developments observed · ${UNITS[model.unit] || "selected home type"}` : "Change the currency or home type, or browse the listings below.");
-    set("[data-hmd-price-coverage]", city?.pricing_coverage?.total ? `${number(city.pricing_coverage.priced)} of ${number(city.pricing_coverage.total)} developments have a usable current price range. This is not unit availability.` : "");
-    ["tailwinds", "headwinds"].forEach((key, index) => { const box = root.querySelector(index ? "[data-hmd-headwinds]" : "[data-hmd-tailwinds]"); const rows = current ? city?.[key] || [] : []; if (box) { const list = box.querySelector("ul"); list.replaceChildren(...(rows.length ? rows.slice(0, 2).map(text => el("li", text)) : [el("li", index ? "Review source coverage and unit-level details before deciding." : "Research signals will appear when a current city brief is available.")])); box.hidden = false; } });
-    set("[data-hmd-confidence]", current ? `${city.research_confidence || "Grounded"} · ${number(city.grounding_source_count)} grounded sources` : "Pulse catalog observations only");
-    set("[data-hmd-pulse-asof]", `Pulse snapshot ${dateLabel(model.desk.pulse_as_of)}`);
-    const gaps = root.querySelector("[data-hmd-gaps]"); if (gaps) { gaps.hidden = !(current && city.known_gaps?.length); gaps.querySelector("ul").replaceChildren(...(city?.known_gaps || []).map(g => el("li", g))); }
-    set("[data-hmd-listing-label]", `${city?.listings?.length || 0} DEVELOPMENTS · CITY SHORTLIST`);
-    set("[data-hmd-listing-title]", current ? `Explore ${city.city}` : "Explore this market");
+    set("[data-hmd-median]", metric?.median_price_sqm ? `${number(metric.median_price_sqm)} ${metric.currency}/m²` : COPY.noReliablePrice);
+    set("[data-hmd-price-support]", metric ? COPY.priceSupport(number(metric.development_count), UNITS[model.unit] || COPY.selectedHomeType) : COPY.changeFilters);
+    set("[data-hmd-price-coverage]", city?.pricing_coverage?.total ? COPY.coverage(number(city.pricing_coverage.priced), number(city.pricing_coverage.total)) : "");
+    ["tailwinds", "headwinds"].forEach((key, index) => {
+      const box = root.querySelector(index ? "[data-hmd-headwinds]" : "[data-hmd-tailwinds]");
+      const rows = current ? cityList(city, key) : [];
+      if (box) {
+        const list = box.querySelector("ul");
+        list.replaceChildren(...(rows.length
+          ? rows.slice(0, 2).map(text => el("li", text))
+          : [el("li", index ? COPY.headwindFallback : COPY.tailwindFallback)]));
+        box.hidden = false;
+      }
+    });
+    set("[data-hmd-confidence]", current ? COPY.confidence(confidenceLabel(city), number(city.grounding_source_count)) : COPY.pulseOnly);
+    set("[data-hmd-pulse-asof]", COPY.pulseSnapshot(dateLabel(model.desk.pulse_as_of)));
+    const gaps = root.querySelector("[data-hmd-gaps]");
+    if (gaps) { gaps.hidden = !(current && cityList(city, "known_gaps").length); gaps.querySelector("ul").replaceChildren(...cityList(city, "known_gaps").map(g => el("li", g))); }
+    set("[data-hmd-listing-label]", COPY.listingLabel(number(city?.listings?.length || 0)));
+    set("[data-hmd-listing-title]", current ? COPY.exploreCity(city.city) : COPY.exploreMarket);
     const browse = safeUrl(city?.browse_url) || "https://www.casamigo.net/properties";
     root.querySelectorAll("[data-hmd-browse], [data-hmd-contact-browse]").forEach(a => a.href = browse);
-    set("[data-hmd-contact-copy]", `Talk through pricing, documents, and the trade-offs in ${city?.city || "your market"}.`);
+    set("[data-hmd-contact-copy]", COPY.contactCopy(city?.city || COPY.yourMarket));
     const listingHost = root.querySelector("[data-hmd-listings]");
     if (listingHost) {
       const template = listingHost.querySelector("[data-hmd-property-template]");
       const listings = city?.listings || [];
-      if (template) { template.hidden = true; template.style.display = "none"; listingHost.querySelectorAll(".hmd-property:not([data-hmd-property-template])").forEach(n => n.remove());
-        listings.slice(0, 4).forEach((item, i) => { const card = template.cloneNode(true); card.hidden = false; card.style.removeProperty("display"); card.removeAttribute("data-hmd-property-template"); card.classList.toggle("is-lead", i === 0); card.querySelector("[data-hmd-property-name]").textContent = item.name || "Development"; card.querySelector("[data-hmd-property-neighborhood]").textContent = item.neighborhood || "Riviera Maya"; card.querySelector("[data-hmd-property-category]").textContent = item.editorial_category || "PUBLISHED LISTING"; card.querySelector("[data-hmd-property-price]").textContent = money(item.price_usd_min, item.price_usd_max, item.pricing_on_request); const image = card.querySelector("[data-hmd-property-img]"); const imageUrl = safeUrl(item.image_url); if (image) { image.removeAttribute("src"); if (imageUrl) image.src = imageUrl; image.alt = item.image_alt || ""; } const url = safeUrl(item.url) || "https://www.casamigo.net/properties"; card.querySelectorAll("[data-hmd-property-image], [data-hmd-property-link]").forEach(a => a.href = url); card.querySelector("[data-hmd-property-image]").setAttribute("aria-label", `View ${item.name || "development"}`); const badge = card.querySelector("[data-hmd-property-badge]"); if (badge) { badge.hidden = !item.brief_label; badge.textContent = item.brief_label || ""; } listingHost.append(card); }); }
-      let empty = root.querySelector("[data-hmd-empty]"); if (!listings.length) { if (!empty) { empty = el("p", "", "hmd-empty-shortlist"); empty.dataset.hmdEmpty = ""; listingHost.after(empty); } empty.textContent = "The city shortlist is not current enough to feature. Browse the live property catalog instead."; empty.hidden = false; } else if (empty) empty.hidden = true;
+      if (template) {
+        template.hidden = true; template.style.display = "none";
+        listingHost.querySelectorAll(".hmd-property:not([data-hmd-property-template])").forEach(n => n.remove());
+        listings.slice(0, 4).forEach((item, i) => {
+          const card = template.cloneNode(true);
+          card.hidden = false; card.style.removeProperty("display"); card.removeAttribute("data-hmd-property-template");
+          card.classList.toggle("is-lead", i === 0);
+          card.querySelector("[data-hmd-property-name]").textContent = item.name || COPY.development;
+          card.querySelector("[data-hmd-property-neighborhood]").textContent = item.neighborhood || "Riviera Maya";
+          card.querySelector("[data-hmd-property-category]").textContent = listingText(item, "editorial_category", COPY.publishedListing);
+          card.querySelector("[data-hmd-property-price]").textContent = money(item.price_usd_min, item.price_usd_max, item.pricing_on_request);
+          const image = card.querySelector("[data-hmd-property-img]");
+          const imageUrl = safeUrl(item.image_url);
+          if (image) {
+            image.removeAttribute("src");
+            if (imageUrl) image.src = imageUrl;
+            image.alt = listingText(item, "image_alt", "");
+          }
+          const url = safeUrl(item.url) || "https://www.casamigo.net/properties";
+          card.querySelectorAll("[data-hmd-property-image], [data-hmd-property-link]").forEach(a => a.href = url);
+          card.querySelector("[data-hmd-property-image]").setAttribute("aria-label", COPY.viewDevelopment(item.name || COPY.development));
+          const badge = card.querySelector("[data-hmd-property-badge]");
+          if (badge) { badge.hidden = !listingText(item, "brief_label", ""); badge.textContent = listingText(item, "brief_label", ""); }
+          listingHost.append(card);
+        });
+      }
+      let empty = root.querySelector("[data-hmd-empty]");
+      if (!listings.length) {
+        if (!empty) { empty = el("p", "", "hmd-empty-shortlist"); empty.dataset.hmdEmpty = ""; listingHost.after(empty); }
+        empty.textContent = COPY.emptyShortlist; empty.hidden = false;
+      } else if (empty) empty.hidden = true;
     }
-    const relevant = model.news.filter(item => normal(item.city) === normal(city?.city)); const names = new Set((city?.listings || []).map(item => normal(item.name))); const updates = [...relevant, ...model.news.filter(item => names.has(normal(item.development_name)) && !relevant.includes(item))].slice(0, 3);
-    set("[data-hmd-update-sync]", model.lastNewsSync ? `Feed checked ${clock(model.lastNewsSync)}` : "Live research feed");
+    const relevant = model.news.filter(item => normal(item.city) === normal(city?.city));
+    const names = new Set((city?.listings || []).map(item => normal(item.name)));
+    const updates = [...relevant, ...model.news.filter(item => names.has(normal(item.development_name)) && !relevant.includes(item))].slice(0, 3);
+    set("[data-hmd-update-sync]", model.lastNewsSync ? COPY.feedChecked(clock(model.lastNewsSync)) : COPY.liveFeed);
     const noUpdates = root.querySelector("[data-hmd-no-updates]"); if (noUpdates) noUpdates.hidden = updates.length > 0;
-    const updateHost = root.querySelector("[data-hmd-updates]"); if (updateHost) { const template = updateHost.querySelector("[data-hmd-update-template]"); if (template) { template.hidden = true; template.style.display = "none"; updateHost.querySelectorAll(".hmd-update-row:not([data-hmd-update-template])").forEach(n => n.remove()); updates.forEach(item => { const row = template.cloneNode(true); row.hidden = false; row.style.removeProperty("display"); row.removeAttribute("data-hmd-update-template"); row.querySelector("[data-hmd-update-category]").textContent = item.category || "UPDATE"; row.querySelector("[data-hmd-update-time]").textContent = ago(item.timestamp); row.querySelector("[data-hmd-update-title]").textContent = item.short_title || `${item.development_name || city?.city} update`; row.querySelector("[data-hmd-update-summary]").textContent = item.twitter_summary || "Open the property listing to read the update document."; const links = row.querySelector("[data-hmd-update-links]"); links.replaceChildren(); const addLink = (url, text, blank) => { const href = safeUrl(url); if (!href) return; const a = el("a", text); a.href = href; if (blank) { a.target = "_blank"; a.rel = "noopener noreferrer"; } links.append(a); }; addLink(item.property_url, "Read update on listing ↗", false); addLink(item.pdf_url, "Open source PDF ↗", true); updateHost.append(row); }); } }
+    const updateHost = root.querySelector("[data-hmd-updates]");
+    if (updateHost) {
+      const template = updateHost.querySelector("[data-hmd-update-template]");
+      if (template) {
+        template.hidden = true; template.style.display = "none";
+        updateHost.querySelectorAll(".hmd-update-row:not([data-hmd-update-template])").forEach(n => n.remove());
+        updates.forEach(item => {
+          const row = template.cloneNode(true);
+          row.hidden = false; row.style.removeProperty("display"); row.removeAttribute("data-hmd-update-template");
+          row.querySelector("[data-hmd-update-category]").textContent = categoryLabel(item.category);
+          row.querySelector("[data-hmd-update-time]").textContent = ago(item.timestamp);
+          row.querySelector("[data-hmd-update-title]").textContent = item.short_title || COPY.updateTitle(item.development_name || city?.city);
+          row.querySelector("[data-hmd-update-summary]").textContent = item.twitter_summary || COPY.updateSummary;
+          const links = row.querySelector("[data-hmd-update-links]");
+          links.replaceChildren();
+          const addLink = (url, text, blank) => {
+            const href = safeUrl(url); if (!href) return;
+            const a = el("a", text);
+            a.href = href;
+            if (blank) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
+            links.append(a);
+          };
+          addLink(item.property_url, COPY.readUpdate, false);
+          addLink(item.pdf_url, COPY.openPdf, true);
+          updateHost.append(row);
+        });
+      }
+    }
   }
 
   async function fetchJson(url, {timeoutMs = 6500, retries = 1} = {}) {
-    let lastError = new Error("Request failed");
+    let lastError = new Error(COPY.requestFailed);
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const response = await fetch(url, {credentials: "omit", cache: "no-store", signal: controller.signal});
-        if (!response.ok) throw new Error(`Request failed (${response.status})`);
+        if (!response.ok) throw new Error(`${COPY.requestFailed} (${response.status})`);
         return await response.json();
       } catch (error) {
         lastError = error;
@@ -334,7 +560,14 @@
     hideSeedTemplates();
     const error = root.querySelector("[data-hmd-error]"); if (error) error.hidden = false;
     const retry = root.querySelector("[data-hmd-retry]");
-    if (retry && !retry.dataset.bound) { retry.dataset.bound = "true"; retry.addEventListener("click", async () => { retry.disabled = true; retry.textContent = "Checking…"; try { acceptDesk(await fetchJson(BRIEF_URL, {timeoutMs: 6500, retries: 1})); if (error) error.hidden = true; } catch (_) { retry.disabled = false; retry.textContent = "Try again"; } }); }
+    if (retry && !retry.dataset.bound) {
+      retry.dataset.bound = "true";
+      retry.addEventListener("click", async () => {
+        retry.disabled = true; retry.textContent = COPY.checking;
+        try { acceptDesk(await fetchJson(BRIEF_URL, {timeoutMs: 6500, retries: 1})); if (error) error.hidden = true; }
+        catch (_) { retry.disabled = false; retry.textContent = COPY.tryAgain; }
+      });
+    }
   }
 
   function deskScaffoldReady() {

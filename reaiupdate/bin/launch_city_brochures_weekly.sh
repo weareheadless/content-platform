@@ -55,6 +55,20 @@ status=0
         printf '%s - fresh city research failed with status %s\n' "$(date --iso-8601=seconds)" "${research_status}"
     fi
 
+    # Refresh the Spanish projection of the public home market desk. The
+    # endpoint's refresh flag bypasses its 60-second cache so the translation
+    # matches the briefs that were just written.
+    translation_status=0
+    if [[ "${research_status}" -eq 0 ]]; then
+        "${PROJECT_ROOT}/reai-venv/bin/python" scripts/translate_home_market_desk.py \
+            || translation_status=$?
+        if [[ "${translation_status}" -ne 0 ]]; then
+            status="${translation_status}"
+            printf '%s - Spanish home market desk translation failed with status %s\n' \
+                "$(date --iso-8601=seconds)" "${translation_status}"
+        fi
+    fi
+
     # Independent of brochure listing/publication gates: guides use current
     # grounded research, including a labelled Riviera Maya regional packet.
     guide_status=0

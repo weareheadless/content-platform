@@ -372,6 +372,19 @@
 .section-home-hero .chr-rail { width:100%; min-height:0; margin:0; padding:6px 0; border-top:0; }
 .section-home-hero .chr-item { padding-right:12px; }
 .section-home-hero .chr-item + .chr-item { padding-left:13px; }
+@media(max-width:991px) {
+  /* The hero band has two independent columns on desktop. On tablet the live
+     panel needs the full width so its labels, city select and source note do
+     not collide. */
+  .hmd-hero-band-inner { grid-template-columns:1fr; align-items:start; }
+  .hmd-hero-live { width:100%; }
+  .hmd-hero-snapshot { grid-template-columns:1fr; gap:6px; }
+}
+@media(max-width:1100px) {
+  /* The Spanish thesis and risk notes are longer than the English copy. Give
+     the brief the full tablet width instead of a narrow half column. */
+  .hmd-workspace { grid-template-columns:1fr; }
+}
 @media(max-width:767px) {
   .section-home-hero .text-block-20.hmd-hero-intro { margin-bottom:24px; font-size:clamp(24px,6vw,32px); }
   .hmd-hero-band { padding:18px 20px 24px; }
@@ -396,6 +409,13 @@
   .hmd-hero-snapshot { grid-template-columns:1fr; }
   .hmd-hero-city-select { max-width:100%; }
   .hmd-hero-source-title { font-size:14px; }
+}
+@media(max-width:479px) {
+  /* The three coverage stats share a narrow phone width. Shrink the tracked
+     label rather than allowing adjacent labels to run together. */
+  .section-home-hero .chr-label { font-size:10px; letter-spacing:.04em; }
+  .section-home-hero .chr-item { padding-right:4px; }
+  .section-home-hero .chr-item + .chr-item { padding-left:6px; }
 }
 @media(prefers-reduced-motion:reduce) {
   .hmd-live-dot::after { animation:none; }

@@ -55,7 +55,12 @@ if MCP_ROOT not in sys.path:
     sys.path.insert(0, MCP_ROOT)
 from mcp_server import pulse as mcp_pulse
 from mcp_server import wire as mcp_wire
-from webflow.home_market_desk import HOME_CITIES, build_home_market_desk
+from webflow.home_market_desk import (
+    HOME_CITIES,
+    attach_spanish_translations,
+    build_home_market_desk,
+    home_desk_source_hash,
+)
 
 load_dotenv()
 
@@ -144,6 +149,8 @@ HOME_CITY_DATA_DIR = Path("/REAIupdate/data")
 HOME_DESK_CACHE_TTL = 60
 _home_desk_cache: dict = {}
 _home_desk_cache_lock = threading.Lock()
+_home_desk_translations_cache: dict = {}
+_home_desk_translations_lock = threading.Lock()
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -993,8 +1000,33 @@ def _public_news_item(item: dict) -> dict:
     }
 
 
+def _home_desk_translations() -> dict | None:
+    """Read the cached Spanish desk copy when it matches the current brief.
+
+    The translation is produced by ``scripts/translate_home_market_desk.py``
+    after the weekly city refresh. A missing or stale file is not an error: the
+    public endpoint simply serves the English payload and the page falls back.
+    """
+    path = HOME_CITY_DATA_DIR / "home_market_desk_es.json"
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    with _home_desk_translations_lock:
+        cached = _home_desk_translations_cache.get("home")
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logging.warning("Homepage Spanish translation unavailable: %s", exc)
+            return None
+        _home_desk_translations_cache["home"] = (mtime, data)
+        return data
+
+
 @app.get("/api/news/home-market-desk")
-async def get_home_market_desk():
+async def get_home_market_desk(request: Request):
     """Public, buyer-focused projection of Pulse metrics + grounded city briefs.
 
     The city inputs are the already-published weekly city-brochure packages;
@@ -1004,9 +1036,10 @@ async def get_home_market_desk():
     published-listing links.
     """
     now = time.time()
+    refresh = request.query_params.get("refresh") == "1"
     with _home_desk_cache_lock:
         cached = _home_desk_cache.get("home")
-        if cached and now - cached[0] < HOME_DESK_CACHE_TTL:
+        if not refresh and cached and now - cached[0] < HOME_DESK_CACHE_TTL:
             data = cached[1]
         else:
             data = None
@@ -1039,11 +1072,19 @@ async def get_home_market_desk():
             logging.exception("Homepage market desk could not refresh the Pulse snapshot")
             pulse = {}
 
-        data = build_home_market_desk(packages, run_summary, pulse)
+        english = build_home_market_desk(packages, run_summary, pulse)
+        translations = _home_desk_translations()
+        if translations and translations.get("source_hash") == home_desk_source_hash(english):
+            data = attach_spanish_translations(english, translations)
+        else:
+            data = english
         with _home_desk_cache_lock:
             _home_desk_cache["home"] = (now, data)
 
-    return JSONResponse(content=data, headers={"Cache-Control": f"public, max-age={HOME_DESK_CACHE_TTL}"})
+    headers = {"Cache-Control": f"public, max-age={HOME_DESK_CACHE_TTL}"}
+    if refresh:
+        headers["Cache-Control"] = "no-store"
+    return JSONResponse(content=data, headers=headers)
 
 
 @app.get("/api/news/listing/{listing_slug}")

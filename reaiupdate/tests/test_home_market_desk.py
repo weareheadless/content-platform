@@ -183,3 +183,50 @@ def test_article_html_asset_links_are_self_hosted():
     assert 'https://static.casamigo.net/assets/casamigo/webflow/acc/doc.pdf' in mapped
     assert 'https://static.casamigo.net/assets/casamigo/webflow/acc/photo.webp' in mapped
     assert self_hosted_html('<p>plain</p>') == '<p>plain</p>'
+
+
+def test_home_desk_source_hash_ignores_per_request_timestamps():
+    from webflow.home_market_desk import home_desk_source_hash
+
+    payload = build_home_market_desk(
+        {"playa-del-carmen": _package()},
+        {"results": [{"slug": "playa-del-carmen", "publication_ready": True}]},
+        {"as_of": "2026-09-24T17:00:00Z", "coverage": {}, "metrics": []},
+        now="2026-09-25T00:00:00Z",
+    )
+    same = {**payload, "generated_at": "2026-09-26T00:00:00Z", "pulse_as_of": "2026-09-26T00:00:00Z"}
+    changed = {**payload, "cities": [{**payload["cities"][0], "thesis": "A different brief."}]}
+    assert home_desk_source_hash(payload) == home_desk_source_hash(same)
+    assert home_desk_source_hash(payload) != home_desk_source_hash(changed)
+
+
+def test_home_market_desk_attaches_spanish_city_and_listing_copy():
+    from webflow.home_market_desk import attach_spanish_translations
+
+    payload = build_home_market_desk(
+        {"playa-del-carmen": _package()},
+        {"results": [{"slug": "playa-del-carmen", "publication_ready": True}]},
+        {"as_of": "2026-09-24T17:00:00Z", "coverage": {}, "metrics": []},
+        now="2026-09-25T00:00:00Z",
+    )
+    localized = attach_spanish_translations(payload, {
+        "source_hash": "abc",
+        "translated_at": "2026-09-25T01:00:00Z",
+        "cities": {
+            "playa-del-carmen": {
+                "market_state": "Crecimiento selectivo",
+                "thesis": "La oferta se ha ampliado.",
+                "tailwinds": ["La inversión en transporte mejora el acceso."],
+                "headwinds": ["No hay inventario completo por unidad."],
+                "known_gaps": ["Faltan detalles de servicios."],
+                "research_confidence": "Alta",
+                "listings": {"listing-1": {"brief_label": "Nuevo en este resumen"}},
+            }
+        },
+    })
+    city = localized["cities"][0]
+    assert city["market_state"] == "Selective growth"
+    assert city["translations"]["es"]["market_state"] == "Crecimiento selectivo"
+    assert city["translations"]["es"]["thesis"] == "La oferta se ha ampliado."
+    assert city["listings"][0]["translations"]["es"]["brief_label"] == "Nuevo en este resumen"
+    assert localized["translations"]["es"]["source_hash"] == "abc"

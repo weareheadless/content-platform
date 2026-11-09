@@ -1,8 +1,11 @@
 """Public-safe buyer-discovery projection from Pulse and City Brief packages."""
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
+import hashlib
 import html
+import json
 import re
 import unicodedata
 from typing import Any, Mapping
@@ -287,3 +290,83 @@ def build_home_market_desk(
         },
         "cities": cities,
     }
+
+
+def _translation_source(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Project only the fields the Spanish translation actually covers."""
+    source = []
+    for city in payload.get("cities") or []:
+        if not isinstance(city, Mapping):
+            continue
+        source.append({
+            "slug": city.get("slug"),
+            "market_state": city.get("market_state"),
+            "thesis": city.get("thesis"),
+            "tailwinds": city.get("tailwinds") or [],
+            "headwinds": city.get("headwinds") or [],
+            "known_gaps": city.get("known_gaps") or [],
+            "research_confidence": city.get("research_confidence"),
+            "listings": [
+                {
+                    "id": listing.get("id"),
+                    "brief_label": listing.get("brief_label"),
+                    "editorial_category": listing.get("editorial_category"),
+                    "image_alt": listing.get("image_alt"),
+                }
+                for listing in (city.get("listings") or [])
+                if isinstance(listing, Mapping)
+            ],
+        })
+    return source
+
+
+def home_desk_source_hash(payload: Mapping[str, Any]) -> str:
+    """Hash the translated brief text, not per-request prices or timestamps."""
+    canonical = json.dumps(
+        _translation_source(payload),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def attach_spanish_translations(
+    payload: Mapping[str, Any],
+    translations: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Attach translated city and listing copy under ``translations.es``.
+
+    The English shape stays intact so an older client, a stale translation or a
+    missing key always renders English rather than a half-translated page.
+    """
+    localized = copy.deepcopy(dict(payload))
+    city_values = translations.get("cities") if isinstance(translations.get("cities"), Mapping) else {}
+    cities = localized.get("cities") if isinstance(localized.get("cities"), list) else []
+    for city in cities:
+        if not isinstance(city, dict):
+            continue
+        slug = str(city.get("slug") or "")
+        values = city_values.get(slug) if isinstance(city_values.get(slug), Mapping) else {}
+        translated_city = {
+            key: values[key]
+            for key in ("market_state", "thesis", "tailwinds", "headwinds", "known_gaps", "research_confidence")
+            if values.get(key) not in (None, "", [])
+        }
+        if translated_city:
+            city["translations"] = {"es": translated_city}
+        listing_values = values.get("listings") if isinstance(values.get("listings"), Mapping) else {}
+        for listing in city.get("listings") or []:
+            if not isinstance(listing, dict):
+                continue
+            translated_listing = listing_values.get(str(listing.get("id") or ""))
+            if isinstance(translated_listing, Mapping) and translated_listing:
+                listing["translations"] = {"es": dict(translated_listing)}
+    localized["translations"] = {
+        "es": {
+            "locale": "es-MX",
+            "source_hash": translations.get("source_hash"),
+            "translated_at": translations.get("translated_at"),
+        }
+    }
+    return localized
