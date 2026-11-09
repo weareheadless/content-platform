@@ -100,6 +100,41 @@ class CityBrochureMonitorTest(unittest.TestCase):
         self.assertTrue(any("Cancún" in issue and "shortlist is hidden" in issue
                             for issue in report["issues"]))
 
+    def test_blocked_wix_blog_article_alerts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = self._summary(root)
+            (root / "weekly_market_article_report.json").write_text(json.dumps({
+                "completed_at": "2026-10-15T09:30:00Z",
+                "completion_status": "blocked",
+                "error": "material factual issue remained",
+            }), encoding="utf-8")
+            report = monitor.inspect_health(
+                summary_path,
+                lock_path=root / "lock",
+                now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
+            )
+        self.assertEqual(report["status"], "alert")
+        self.assertTrue(any("Wix Blog" in issue and "blocked" in issue
+                            for issue in report["issues"]))
+
+    def test_published_wix_blog_article_is_healthy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = self._summary(root)
+            (root / "weekly_market_article_report.json").write_text(json.dumps({
+                "completed_at": "2026-10-15T09:30:00Z",
+                "completion_status": "success",
+                "editorial_outcome": "published",
+            }), encoding="utf-8")
+            report = monitor.inspect_health(
+                summary_path,
+                lock_path=root / "lock",
+                now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
+            )
+        self.assertEqual(report["status"], "healthy")
+        self.assertEqual(report["issues"], [])
+
     def test_homepage_city_missing_from_the_weekly_selection_alerts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

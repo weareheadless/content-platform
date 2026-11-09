@@ -184,7 +184,7 @@ def generate_monitor_html(data):
         leader_pps = 0
 
     return f"""
-    <div style="width: 100%; background: {colors['bg']}; border-bottom: 1px solid {colors['border']}; font-family: 'Segoe UI', system-ui, sans-serif; color: {colors['text_main']}; height: 60px; display: flex; overflow: hidden; user-select: none;">
+    <div data-market-monitor style="width: 100%; background: {colors['bg']}; border-bottom: 1px solid {colors['border']}; font-family: 'Segoe UI', system-ui, sans-serif; color: {colors['text_main']}; height: 60px; display: flex; overflow: hidden; user-select: none;">
         
         <!-- Static Box: Top median market -->
         <div style="flex-shrink: 0; display: flex; align-items: center; padding: 0 24px; background: {colors['surface']}; border-right: 1px solid {colors['border']}; z-index: 10; box-shadow: 4px 0 12px rgba(0,0,0,0.3);">
@@ -250,6 +250,21 @@ def run_sync():
 
     logger.info(f"Generating HTML for {len(data['cities'])} cities...")
     html = generate_monitor_html(data)
+
+    try:
+        from lib import site_publish
+    except ImportError:  # legacy environments without the site publisher
+        site_publish = None
+
+    # The site is the destination: the properties page reads this dataset and
+    # swaps the exported snapshot. This is the same contract as the market
+    # ticker, daily pick and weekly report datasets.
+    if site_publish is not None:
+        path = site_publish.write_dataset("market-monitor", {"en": html, "es": html})
+        logger.info("📤 Market monitor dataset published: %s", path)
+        if not site_publish.webflow_configured():
+            logger.info("Webflow mirror retired; skipping the CMS widget sync.")
+            return
 
     field_slug = get_webflow_field_slug(WEBFLOW_COLLECTION_ID, WEBFLOW_API_KEY)
     if not field_slug:

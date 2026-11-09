@@ -9,6 +9,7 @@ producing a partial or English-only article.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -36,10 +37,20 @@ def _bearer() -> str:
     raise WeeklyDraftError('tenant token is missing')
 
 
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+
+
 def _lexical(html: str, label: str) -> dict:
     if not html or not html.strip():
         raise WeeklyDraftError(f'{label} body is empty')
-    body, unknown, _styled, media = convert(html)
+    # The weekly template embeds wire images that are not in the tenant media
+    # library. The featured image is uploaded separately; drop the inline
+    # thumbnails so the body stages as canonical Lexical content instead of
+    # failing the whole brief on an unresolved media reference.
+    inline_images = len(_IMG_TAG.findall(html))
+    body, unknown, _styled, media = convert(_IMG_TAG.sub("", html))
+    if inline_images:
+        print(f"weekly brief: dropped {inline_images} inline image(s) from the {label} body", flush=True)
     if unknown:
         raise WeeklyDraftError(f'{label} body uses unsupported markup: {", ".join(sorted(set(unknown))[:5])}')
     if media:

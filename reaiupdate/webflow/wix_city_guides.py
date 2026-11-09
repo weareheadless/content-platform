@@ -175,13 +175,16 @@ def _writer(prompt):
     from mcp_server import config
     from openai import OpenAI
     instructions, _, evidence = prompt.partition("\nEVIDENCE:\n")
-    # One bounded writing request with the complete research as context.
+    # One bounded writing request with the complete research as context. A full
+    # guide regularly outlives a 45s ceiling on the shared text provider, which
+    # lost a city to APITimeoutError; allow an override.
     client = OpenAI(api_key=config.TEXT_API_KEY, base_url=config.TEXT_BASE_URL,
-                    max_retries=0, timeout=45)
+                    max_retries=0,
+                    timeout=float(os.getenv("MCP_TEXT_TIMEOUT_SECONDS") or 240))
     response = client.chat.completions.create(
         messages=[{"role": "system", "content": instructions},
                   {"role": "user", "content": evidence}],
-        model=config.TEXT_MODEL_ACTUAL, max_tokens=6000,
+        model=config.TEXT_MODEL_ACTUAL, max_tokens=8000,
         temperature=0.5, response_format={"type": "json_object"},
         extra_body={"thinking": {"type": "disabled"}},
     )
@@ -271,6 +274,17 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None, dia
         try:
             raw = _call_with_retry(writer or _writer, _generation_prompt(packet))
             if raw is None:
+                # A response cut off at the token limit returns None rather than
+                # raising. One tighter retry recovers the city instead of
+                # leaving it a week stale.
+                raw = _call_with_retry(
+                    writer or _writer,
+                    _generation_prompt(packet) + "\nLENGTH CORRECTION:\n"
+                    "The previous response was cut off before its JSON closed. Return the same "
+                    "article again as one complete, valid JSON object, using four sections with "
+                    "two paragraphs each and under 120 words per paragraph. Keep the same schema.",
+                )
+            if raw is None:
                 raise WixCityGuideError("writer returned no complete JSON response")
             try:
                 doc = _validate_editorial(raw, allowed)
@@ -301,6 +315,25 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None, dia
                     )
                     if raw is None:
                         raise WixCityGuideError("writer returned no complete structure correction")
+                    doc = _validate_editorial(raw, allowed)
+                elif ("schema" in message or "root must contain" in message
+                      or "nonempty text" in message or "empty or duplicate heading" in message):
+                    # The writer sometimes returns a paragraph as a string or
+                    # adds a key. Resample with the exact shape instead of
+                    # losing the city for the week.
+                    raw = _call_with_retry(
+                        writer or _writer,
+                        _generation_prompt(packet) + "\nJSON REPAIR:\n"
+                        "The first draft did not match the required JSON shape. Return the same "
+                        "article, repaired, as JSON only with exactly this shape: "
+                        '{"sections":[{"heading":"Natural section heading","paragraphs":'
+                        '[{"text":"Editorial prose","source_ids":["registered ID"]}]}]}. '
+                        "Every paragraph must be an object with exactly the keys text and "
+                        "source_ids; source_ids is a list of registered IDs. Keep at least four "
+                        "distinct sections and two paragraphs per section.\nFIRST DRAFT:\n" + str(raw)
+                    )
+                    if raw is None:
+                        raise WixCityGuideError("writer returned no complete JSON repair")
                     doc = _validate_editorial(raw, allowed)
                 else:
                     raise

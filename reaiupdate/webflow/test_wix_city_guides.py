@@ -3,6 +3,7 @@ import copy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import os
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -325,9 +326,14 @@ class ClientTest(unittest.TestCase):
         with patch.dict("sys.modules", {"mcp_server": module}), patch("openai.OpenAI", client):
             self.assertEqual(guides._writer("Select\nEVIDENCE:\n{}"), "{}")
             self.assertEqual(client.call_args.kwargs["max_retries"], 0)
-            self.assertEqual(client.call_args.kwargs["timeout"], 45)
+            # A full guide outlives 45s; the ceiling is configurable and 180s by
+            # default so a slow provider response is not a lost city.
+            self.assertEqual(client.call_args.kwargs["timeout"], 240.0)
+            with patch.dict(os.environ, {"MCP_TEXT_TIMEOUT_SECONDS": "300"}):
+                guides._writer("Select\nEVIDENCE:\n{}")
+            self.assertEqual(client.call_args.kwargs["timeout"], 300.0)
             self.assertEqual(completion.call_args.kwargs["extra_body"]["thinking"]["type"], "disabled")
-            self.assertEqual(completion.call_args.kwargs["max_tokens"], 6000)
+            self.assertEqual(completion.call_args.kwargs["max_tokens"], 8000)
             completion.return_value.choices[0].finish_reason = "length"
             self.assertIsNone(guides._writer("Write\nEVIDENCE:\n{}"))
 

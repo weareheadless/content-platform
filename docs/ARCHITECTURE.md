@@ -154,6 +154,36 @@ rentals. Do not treat it as legacy or remove it with the Webflow adapter.
 
 The full adapter contract is in [`ADAPTERS.md`](ADAPTERS.md).
 
+### 2.6.1 Weekly city research
+
+The weekly city brief is backend work, not an adapter. It has the same
+provider/consumer boundary as the rest of the platform:
+
+- **Provider:** `reaiupdate/scripts/refresh_city_brochures_weekly.py` reads only
+  the MCP catalog — `reaiupdate/mcp_city_source.py` for the tracked cities and
+  the publishable listings, `webflow/city_intelligence_mcp.py` for market
+  context — and writes a research packet plus a city package.
+- **Consumers:** Wix city guides and the Susi blog read
+  `<city>_city_research.json`; Casamigo's market desk reads
+  `<city>_city_brochure_package.json`.
+
+The research never reads a tenant (no Webflow CMS, no Payload API, no Wix). A
+consumer that needs different data changes the artifact or its own adapter, not
+the provider read. The city package's shortlist is built from MCP developments
+with a public route, image and price; an empty shortlist is a valid "no current
+inventory" result, not a source failure.
+
+### 2.6.2 Generated site datasets
+
+Scheduled generators publish to the site's own data host, not to a CMS:
+`reaiupdate/lib/site_publish.py` writes `/var/www/reai_assets/casamigo/<name>.json`,
+served as `https://static.casamigo.net/assets/casamigo/<name>.json`. The market
+ticker, daily pick, weekly report, market monitor and listing signals follow
+this contract. The exported pages keep their snapshot and swap in the current
+dataset at runtime; a failed request leaves the snapshot untouched.
+`PUBLISH_TARGET=site` selects this destination and `webflow_configured()` gates
+the legacy Webflow write.
+
 ### 2.7 Tenants
 
 A tenant is a destination plus a format. The facts are shared; the format is

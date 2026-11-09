@@ -23,6 +23,16 @@ try:
 except ImportError:  # legacy Qdrant-only environments
     sql_market = None
 
+try:
+    from lib import site_publish
+except ImportError:  # legacy Qdrant-only environments
+    site_publish = None
+
+try:
+    from mcp_city_source import public_slugs as mcp_public_slugs
+except ImportError:  # the module is optional outside the MCP checkout
+    mcp_public_slugs = None
+
 # --- Configuration ---
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -815,6 +825,8 @@ def process_city_governance(
     wf_slugs,
     target_development_name=None,
     dry_run=False,
+    signals=None,
+    public_slug_by_dev=None,
 ):
     logger.info(f"🏗️ Processing {city_name} with Value & Absolute Price Logic...")
 
@@ -1274,6 +1286,25 @@ def process_city_governance(
                 COL_LISTINGS, {"market_stats": qdrant_stats}, points=[record.id]
             )
 
+        # The site reads the same benchmark as a dataset keyed by its public
+        # route slug.  This replaces the Webflow CMS item write; the MCP tables
+        # above remain the provider record.
+        if signals is not None and delta_pct is not None and not dry_run:
+            dev_slug = (
+                record_payload.get("_mcp_dev_slug")
+                or _dev_slug(record_payload.get("development_name"))
+            )
+            key = (public_slug_by_dev or {}).get(dev_slug) or dev_slug
+            signals[key] = {
+                "dev_slug": dev_slug,
+                "category": primary_category,
+                "delta_pct": round(delta_pct, 1),
+                "price_pps": round(l_pps, 2),
+                "benchmark_pps": round(baseline_pps, 2) if baseline_pps > 0 else None,
+                "benchmark_scope": used_benchmark,
+                "captured_at": datetime.now().isoformat(),
+            }
+
         webflow_collection_id = (
             record_payload.get("_webflow_collection_id")
             or WEBFLOW_COLLECTION_ID
@@ -1410,7 +1441,17 @@ def run_pipeline(development_name=None, dry_run=False):
             cleanup_ghost_records(client)
     
     webflow_collection_id = WEBFLOW_COLLECTION_ID or MCP_PROPERTY_COLLECTION_ID
-    wf_slugs = get_webflow_field_slugs(webflow_collection_id)
+    # The Webflow mirror is retired: in site mode the benchmark publishes a
+    # dataset and never reads or writes the CMS.
+    webflow_active = bool(site_publish and site_publish.webflow_configured())
+    wf_slugs = get_webflow_field_slugs(webflow_collection_id) if webflow_active else {}
+    signals: dict[str, dict] = {}
+    public_slug_by_dev = {}
+    if mcp_public_slugs is not None:
+        try:
+            public_slug_by_dev = mcp_public_slugs()
+        except Exception as exc:  # a missing catalog must not stop the benchmark
+            logger.warning("⚠️ Could not read public slugs from the MCP catalog: %s", exc)
 
     # 📥 Step 2: Load Source Data
     if USE_SQL:
@@ -1500,7 +1541,19 @@ def run_pipeline(development_name=None, dry_run=False):
             wf_slugs,
             target_development_name=development_name,
             dry_run=dry_run,
+            signals=signals,
+            public_slug_by_dev=public_slug_by_dev,
         )
+
+    if signals and not dry_run and site_publish is not None:
+        # A targeted run publishes only the development it processed, so keep
+        # the other cities' current signals instead of dropping them.
+        existing = site_publish.read_dataset("listing-signals")
+        if isinstance(existing, dict):
+            existing.update(signals)
+            signals = existing
+        path = site_publish.write_dataset("listing-signals", signals)
+        logger.info("📤 Listing signals dataset published: %s (%d developments)", path, len(signals))
 
     logger.info("✅ Pipeline Complete.")
 

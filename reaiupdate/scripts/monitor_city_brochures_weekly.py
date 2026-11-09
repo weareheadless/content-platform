@@ -272,6 +272,30 @@ def inspect_health(
             if row.get("status") not in {"updated", "unchanged"} or row.get("verified") is not True:
                 issues.append(f"{row.get('city')}: Wix City Guide {row.get('status') or 'unverified'}")
 
+    # The Susi Wix Blog article is the last step of the same weekly wrapper. A
+    # blocked fact-check or a failed source-link review leaves the previous
+    # week's post live and otherwise reports nowhere, so surface it here.
+    article_report = _read_json(summary_path.parent / "weekly_market_article_report.json")
+    if article_report is not None:
+        completed = _timestamp(article_report.get("completed_at"))
+        if completed is None:
+            issues.append("Wix Blog: weekly article report has no valid completion timestamp")
+        else:
+            age_hours = (now - completed).total_seconds() / 3600
+            if age_hours > max_age_hours:
+                issues.append(
+                    f"Wix Blog: weekly article report is {age_hours:.1f} hours old "
+                    f"(limit {max_age_hours})"
+                )
+            elif age_hours < -1:
+                issues.append("Wix Blog: weekly article report timestamp is in the future")
+        completion = article_report.get("completion_status")
+        if completion != "success":
+            detail = str(article_report.get("error") or completion or "no status")
+            issues.append(f"Wix Blog: weekly article {completion or 'did not complete'} ({detail})")
+        elif article_report.get("editorial_outcome") == "needs_review":
+            issues.append("Wix Blog: weekly article needs review and was not published")
+
     # The public homepage renders HOME_CITIES straight from these package files
     # and hides a city's shortlist once its package passes the desk's freshness
     # window. A city that is absent from the weekly selection, or whose run
@@ -321,6 +345,7 @@ def inspect_health(
         "issues": issues,
         "summary": summary,
         "wix_city_guides": guide_report,
+        "wix_blog_article": article_report,
     }
 
 

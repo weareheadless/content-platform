@@ -31,6 +31,12 @@ from webflow.blog_article_surface import (
     public_source_url,
 )
 
+# The checkout root (the parent of this package) must be importable for the
+# `reaiupdate.*` imports; cron sets PYTHONPATH to the package directory only.
+_CHECKOUT_ROOT = Path('/srv/content-platform')
+if str(_CHECKOUT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CHECKOUT_ROOT))
+
 from lib import site_publish
 
 try:
@@ -361,6 +367,14 @@ def translate_batch_with_gemini(texts):
         translated.append(clean_t)
 
     if len(translated) != len(texts):
+        # A single string is not a batch: the model sometimes splits a summary
+        # at sentence breaks and returns several segments. Join them rather
+        # than losing the translation (and failing the brief).
+        if len(texts) == 1:
+            joined = " ".join(part for part in translated if part).strip()
+            if joined:
+                logging.warning("Translation returned %d segments for one string; using the joined translation.", len(translated))
+                return [joined]
         logging.warning(f"Translation mismatch: expected {len(texts)} segments, got {len(translated)}.")
         return None 
 
@@ -929,8 +943,10 @@ def publish_weekly_report(
         article = decorate_article_html(base_html)
         article = normalize_market_brief_links(article, live_items or [])
 
-        es_title = translate_batch_with_gemini([title])[0]
-        es_summary = translate_batch_with_gemini([summary])[0] if summary else summary
+        es_title_batch = translate_batch_with_gemini([title])
+        es_title = es_title_batch[0] if es_title_batch else ""
+        es_summary_batch = translate_batch_with_gemini([summary]) if summary else []
+        es_summary = es_summary_batch[0] if es_summary_batch else ""
         es_html = translate_html_safely(article)
         # Fail closed: an English body under a Spanish heading is not a bilingual
         # edition, and the owner must never receive one as if it were.
