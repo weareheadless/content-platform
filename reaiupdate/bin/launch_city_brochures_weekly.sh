@@ -105,6 +105,7 @@ status=0
             rm -f "${blog_report}"
             article_status=0
             REAI_ROOT="${PROJECT_ROOT}" \
+            REAI_ARTICLE_ATTEMPTS="${REAI_ARTICLE_ATTEMPTS:-3}" \
             REAI_ARTICLE_CORRECTION_ROUNDS="${REAI_ARTICLE_CORRECTION_ROUNDS:-4}" \
             REAI_CORRECTION_ATTEMPTS="${REAI_CORRECTION_ATTEMPTS:-3}" \
             REAI_TEXT_TIMEOUT_SECONDS="${REAI_TEXT_TIMEOUT_SECONDS:-600}" \
@@ -120,9 +121,10 @@ status=0
             if [[ "${article_status}" -eq 0 ]] || [[ "${blog_attempt}" -ge 2 ]]; then
                 break
             fi
-            # Retry once, only for a transient provider/network failure. A
+            # Retry once, only for a transient provider/network failure or a
+            # model that missed an exact JSON contract on its own resamples. A
             # content or credential failure would fail again.
-            if ! grep -qiE 'timeout|timed out|connection|502|503|504|overloaded|rate.?limit' \
+            if ! grep -qiE 'timeout|timed out|connection|502|503|504|overloaded|rate.?limit|unexpected schema|unexpected JSON schema' \
                     "${blog_report}" 2>/dev/null; then
                 break
             fi
