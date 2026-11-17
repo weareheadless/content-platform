@@ -20,9 +20,10 @@ export PYTHONPATH="$REPO_ROOT:$MCP_ROOT"
 # deploy; the brief in voice.py does the rest.
 export HUBSPOT_NEWSLETTER_COPY_PROVIDER="${HUBSPOT_NEWSLETTER_COPY_PROVIDER:-openrouter}"
 export HUBSPOT_NEWSLETTER_COPY_MODEL="${HUBSPOT_NEWSLETTER_COPY_MODEL:-z-ai/glm-5.3-flash}"
-# GLM-5.3-flash mandates reasoning: it needs ~12k completion tokens for thinking
-# before it writes anything, and an empty completion is reported, not guessed.
-export HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS="${HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS:-20000}"
+# GLM-5.3-flash mandates reasoning: it needs 11k-20k completion tokens for
+# thinking before it writes anything, and a capped attempt returns empty
+# content, so leave headroom and report the reason instead of guessing.
+export HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS="${HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS:-32000}"
 
 echo "=== $(date --iso-8601=seconds) weekly newsletter: two options"
 "$VENV" -m mcp_server.hubspot_newsletter create --options 2
