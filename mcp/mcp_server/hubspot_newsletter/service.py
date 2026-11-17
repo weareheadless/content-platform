@@ -146,7 +146,6 @@ def create_options(count: int = 2, *, settings: Settings | None = None,
     """
     settings = settings or Settings.from_env()
     client = client or HubSpotClient(settings)
-    reconcile_unsent(settings, client, db_path=db_path)
     labels = "ABCDEFGH"
     results: list[DraftResult] = []
     for index in range(max(1, count)):
@@ -159,6 +158,11 @@ def create_options(count: int = 2, *, settings: Settings | None = None,
         if warnings:
             result.warnings.extend(warnings)
         results.append(result)
+    # Only reconcile once every option exists. Archiving passed-over drafts
+    # frees their picks, but doing it first meant a compose failure destroyed
+    # the options an operator might still have wanted to send and left
+    # nothing behind.
+    reconcile_unsent(settings, client, db_path=db_path)
     return results
 
 

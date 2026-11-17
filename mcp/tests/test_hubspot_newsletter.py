@@ -15,6 +15,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from mcp_server.hubspot_newsletter import brand, renderer, service, store
 from mcp_server.hubspot_newsletter.client import HubSpotClient
@@ -22,6 +23,7 @@ from mcp_server.hubspot_newsletter.config import Settings, load_mapping
 from mcp_server.hubspot_newsletter.exceptions import (
     HubSpotModuleNotFoundError,
     HubSpotModuleTypeError,
+    NewsletterCopyError,
     NewsletterValidationError,
 )
 from mcp_server.hubspot_newsletter.mapping import ModuleMapper
@@ -386,6 +388,23 @@ class DiscardTests(unittest.TestCase):
         self.settings.discard_grace_days = 7
         self.assertEqual(service.reconcile_unsent(self.settings, self.client,
                                                   db_path=self.db), [])
+
+    def test_failed_composition_leaves_passed_over_drafts_alone(self):
+        # The 16 Nov run archived last week's two options and then failed to
+        # compose, leaving the operator with nothing to send.
+        stale = self._create("newsletter-2026-11-09-a", "Stale")
+        with mock.patch.object(
+                service, "compose_newsletter", side_effect=NewsletterCopyError("boom")):
+            with self.assertRaises(NewsletterCopyError):
+                service.create_options(2, settings=self.settings, client=self.client,
+                                       db_path=self.db)
+        self.assertEqual(self.client.archived, [])
+        self.assertIn(stale.hubspot_email_id, self.client.emails)
+        self.assertEqual(store.get_draft("newsletter-2026-11-09-a",
+                                         db_path=self.db)["status"],
+                         store.STATUS_VERIFIED)
+        used = store.recently_used("listing", db_path=self.db)
+        self.assertEqual(used, {f"listing-{i}" for i in range(1, 5)})
 
 
 class ClientTests(unittest.TestCase):

@@ -116,7 +116,7 @@ class CopyWriter:
             try:
                 response = self.client.chat.completions.create(
                     model=self.settings.copy_model,
-                    max_tokens=int(os.getenv("HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS") or 6000),
+                    max_tokens=int(os.getenv("HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS") or 20000),
                     temperature=0.6,
                     messages=[
                         {"role": "system", "content": SYSTEM},
