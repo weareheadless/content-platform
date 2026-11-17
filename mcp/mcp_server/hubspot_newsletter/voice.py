@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any
 
@@ -115,7 +116,7 @@ class CopyWriter:
             try:
                 response = self.client.chat.completions.create(
                     model=self.settings.copy_model,
-                    max_tokens=3000,
+                    max_tokens=int(os.getenv("HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS") or 6000),
                     temperature=0.6,
                     messages=[
                         {"role": "system", "content": SYSTEM},
@@ -123,7 +124,19 @@ class CopyWriter:
                          json.dumps(dossier, ensure_ascii=False)},
                     ],
                 )
-                return _parse((response.choices[0].message.content or "").strip())
+                choice = response.choices[0]
+                content = (choice.message.content or "").strip()
+                if not content:
+                    # A reasoning model can spend the whole completion budget on
+                    # thinking and return "" with finish_reason=length. Name that
+                    # instead of surfacing a bare parse failure.
+                    details = getattr(response.usage, "completion_tokens_details", None)
+                    raise NewsletterCopyError(
+                        "model returned no content "
+                        f"(finish_reason={choice.finish_reason}, "
+                        f"reasoning_tokens={getattr(details, 'reasoning_tokens', None)})"
+                    )
+                return _parse(content)
             except Exception as exc:  # noqa: BLE001 - one retry, then surface it
                 last_error = exc
                 log.warning("compose attempt %d failed: %s", attempt, exc)

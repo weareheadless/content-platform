@@ -17,9 +17,11 @@ cd "$MCP_ROOT"
 # The research adapter lives in the monorepo, so both roots must be importable.
 export PYTHONPATH="$REPO_ROOT:$MCP_ROOT"
 # Copy model for the letter. Kept out of the code so it can change without a
-# deploy; the brief in voice.py does the rest.
+# deploy; the brief in voice.py does the rest. GLM-5.3-flash now mandates
+# reasoning and returned empty copy once the completion budget went to
+# thinking, so the letter is written by the lite Gemini checkpoint instead.
 export HUBSPOT_NEWSLETTER_COPY_PROVIDER="${HUBSPOT_NEWSLETTER_COPY_PROVIDER:-openrouter}"
-export HUBSPOT_NEWSLETTER_COPY_MODEL="${HUBSPOT_NEWSLETTER_COPY_MODEL:-z-ai/glm-5.3-flash}"
+export HUBSPOT_NEWSLETTER_COPY_MODEL="${HUBSPOT_NEWSLETTER_COPY_MODEL:-google/gemini-3.1-flash-lite}"
 
 echo "=== $(date --iso-8601=seconds) weekly newsletter: two options"
 "$VENV" -m mcp_server.hubspot_newsletter create --options 2

@@ -60,7 +60,10 @@ class Settings:
     # Copy model for newsletter subject/headline/intro. Kept separate from the
     # extraction model so changing one never silently changes the other.
     copy_provider: str = "openrouter"
-    copy_model: str = "z-ai/glm-5.3-flash"
+    # GLM-5.3-flash began mandating reasoning, which consumed the whole
+    # completion budget and returned empty copy; the lite Gemini checkpoint
+    # answers the same brief directly.
+    copy_model: str = "google/gemini-3.1-flash-lite"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -84,7 +87,7 @@ class Settings:
             text_provider=provider,
             text_model=model,
             copy_provider=os.getenv("HUBSPOT_NEWSLETTER_COPY_PROVIDER", "openrouter"),
-            copy_model=os.getenv("HUBSPOT_NEWSLETTER_COPY_MODEL", "z-ai/glm-5.3-flash"),
+            copy_model=os.getenv("HUBSPOT_NEWSLETTER_COPY_MODEL", "google/gemini-3.1-flash-lite"),
         )
 
     def copy_credentials(self) -> tuple[str, str, str]:
