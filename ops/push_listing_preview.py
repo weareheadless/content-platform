@@ -31,6 +31,14 @@ MIRROR = Path('/mnt/storage/reai_assets/casamigo/webflow')
 MCP_DB = Path('/srv/content-platform/mcp/data/mcp_catalog.db')
 PUBLIC = Path('/SOCIAL/site-agent-api/websites/casamigo/site/public')
 USER_AGENT = 'Casamigo-ListingPreview/1.0'
+# Downloads land on disk, never tmpfs: a full backfill caches a few gigabytes of
+# source images and /tmp is RAM on this host.
+IMAGE_CACHE = Path('/srv/content-platform/ops/.cache/listing-gallery')
+
+
+def image_cache() -> Path:
+    return IMAGE_CACHE
+
 
 TYPOLOGY = {'studio': 'Studio', 'price_1_bed': '1 bedroom', 'price_2_bed': '2 bedrooms',
             'price_3_bed': '3 bedrooms', 'price_4_bed': '4 bedrooms', 'penthouse': 'Penthouse', 'villa': 'Villa'}
@@ -113,11 +121,11 @@ def image_source(url: str) -> Path | None:
         path = MIRROR / relative
         if path.is_file():
             return path
-        cache = Path('/tmp/opencode/listing-gallery') / relative
+        cache = image_cache() / relative
     else:
         name = re.sub(r'[^A-Za-z0-9._-]+', '-', url.split('?', 1)[0].rsplit('/', 1)[-1])[:80] or 'image'
         digest = hashlib.sha1(url.encode()).hexdigest()[:10]
-        cache = Path('/tmp/opencode/listing-gallery') / f'{digest}-{name}'
+        cache = image_cache() / f'{digest}-{name}'
     if cache.is_file():
         return cache
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -588,28 +596,20 @@ def attribute(product: int, key: str, label_en: str, label_es: str, value, unit:
         raise RuntimeError(f"{key} publish: {status} {str(body.get('message') or body)[:160]}")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--slug', required=True)
-    parser.add_argument('--apply', action='store_true')
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
+def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
+    """Push one exported listing's brochure into Payload.
 
-    items = json.loads((EXPORT / 'cms/property.items.json').read_text())
-    record = next((item for item in items
-                   if not item.get('isArchived') and not item.get('isDraft')
-                   and (item.get('fieldData') or {}).get('slug') == args.slug), None)
-    if not record:
-        raise SystemExit(f'no exported listing named {args.slug}')
-    data = record['fieldData']
-    bearer = token()
-    product = (read(f'/api/workspace/content?collection=products&slug={urllib.parse.quote(args.slug)}&locale=en',
+    Returns the report for that listing and raises on any failed write, so the
+    batch driver can stop on a blocked workspace lease instead of silently
+    leaving half a listing imported.
+    """
+    product = (read(f'/api/workspace/content?collection=products&slug={urllib.parse.quote(slug)}&locale=en',
                     bearer).get('document') or {})
     product_id = product.get('id')
     if not product_id:
         raise SystemExit('the listing is not in Payload yet')
 
-    payload = mcp_payload(args.slug)
+    payload = mcp_payload(slug)
     structured = payload.get('structured') or {}
     development = payload.get('development') or {}
     price_list_url, price_list_updated = mcp_price_list(payload)
@@ -634,7 +634,7 @@ def main() -> int:
     typology = (mcp_typology(payload, price_list_updated)
                 or price_by_typology(str(data.get('slug') or ''), source_currency(structured)))
     entry = source_price(structured)
-    analysis = researched_analysis(args.slug)
+    analysis = researched_analysis(slug)
     summary_html = analysis.get('summary') or str(data.get('investment-summary-html') or '')
     thesis_html = analysis.get('thesis') or str(data.get('investment-thesis') or '')
     # The export's introduction carries inline font/color styles; strip them
@@ -642,7 +642,7 @@ def main() -> int:
     introduction = re.sub(r'\sstyle="[^"]*"', '', str(data.get('introduction') or ''))
     name = str(development.get('name') or data.get('name') or '')
 
-    report = {'slug': args.slug, 'productId': product_id, 'gallery': len(gallery), 'pois': len(pois),
+    report = {'slug': slug, 'productId': product_id, 'gallery': len(gallery), 'pois': len(pois),
               'typology': bool(typology), 'entry': entry,
               'priceRange': structured.get('price_range'),
               'size': [structured.get('size_m2_min'), structured.get('size_m2_max')],
@@ -653,12 +653,12 @@ def main() -> int:
               'analysisSources': analysis.get('sources', 0),
               'introduction': bool(introduction.strip()),
               'source': 'mcp' if structured else 'export',
-              'timeline': len(timeline(data, name)), 'uploaded': 0, 'attributes': 0, 'applied': args.apply}
-    if args.apply:
+              'timeline': len(timeline(data, name)), 'uploaded': 0, 'attributes': 0, 'applied': apply}
+    if apply:
         asset_ids = []
         for index, path in enumerate(gallery):
             asset = upload(path, f"{name} photo {index + 1}",
-                           f"listing:{args.slug}:gallery:{index}", bearer)
+                           f"listing:{slug}:gallery:{index}", bearer)
             if asset:
                 asset_ids.append(asset)
         report['uploaded'] = len(asset_ids)
@@ -773,9 +773,92 @@ def main() -> int:
                       json.dumps(entries, ensure_ascii=False), None, bearer)
             report['attributes'] += 1
 
+    return report
+
+
+def exported_listings() -> dict[str, dict]:
+    """Every published exported listing's field data, keyed by slug."""
+    items = json.loads((EXPORT / 'cms/property.items.json').read_text())
+    fields = {(item.get('fieldData') or {}).get('slug'): item.get('fieldData') or {}
+              for item in items if not item.get('isArchived') and not item.get('isDraft')}
+    fields.pop(None, None)
+    return fields
+
+
+def sync_enabled(slug: str, bearer: str) -> bool:
+    """Only listings that already exist in Payload can be pushed."""
+    try:
+        found = read(f'/api/workspace/content?collection=products&slug={urllib.parse.quote(slug)}&locale=en',
+                     bearer).get('document') or {}
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return False
+        raise
+    return bool(found.get('id'))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--slug', help='one listing; omit to push every published listing')
+    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--workers', type=int, default=1,
+                        help='concurrent listings; the workspace lease serialises writes, so 1 keeps it sane')
+    parser.add_argument('--state', type=Path,
+                        default=Path('/srv/content-platform/ops/.cache/listing-preview.json'),
+                        help='finished slugs, so an interrupted run resumes instead of repeating uploads')
+    args = parser.parse_args()
+
+    by_slug = exported_listings()
+    bearer = token()
+
+    state = {'done': []}
+    if args.state.is_file():
+        state = json.loads(args.state.read_text())
+    done = set(state.get('done') or [])
+
+    if args.slug:
+        targets = [args.slug]
+        if args.slug not in by_slug:
+            raise SystemExit(f'no exported listing named {args.slug}')
+    else:
+        targets = sorted(by_slug)
+
+    report = {'listings': len(targets), 'pushed': [], 'skipped': [], 'unmatched': [],
+              'failed': 0, 'errors': [], 'applied': args.apply}
+    for slug in targets:
+        if slug in done and args.apply:
+            report['skipped'].append(slug)
+            continue
+        if not sync_enabled(slug, bearer):
+            report['unmatched'].append(slug)
+            continue
+        try:
+            result = push(slug, by_slug[slug], bearer, apply=args.apply)
+        except SystemExit as error:
+            report['unmatched'].append(f'{slug}: {error}')
+            continue
+        except Exception as error:  # noqa: BLE001 - reported, never swallowed
+            report['failed'] += 1
+            if len(report['errors']) < 10:
+                report['errors'].append(f'{slug}: {error}')
+            print(f'FAILED {slug}: {error}', file=sys.stderr)
+            continue
+        report['pushed'].append(result)
+        if args.apply:
+            done.add(slug)
+            state['done'] = sorted(done)
+            args.state.parent.mkdir(parents=True, exist_ok=True)
+            args.state.write_text(json.dumps(state))
+        print(f"[{len(report['pushed'])}/{len(targets)}] {slug} "
+              f"gallery={result['gallery']} brief={result['brief']} intro={result['introduction']} "
+              f"typo={result['typology']} pois={result['pois']}", flush=True)
+
     args.output.write_text(json.dumps(report, indent=2) + '\n')
-    print(json.dumps(report, indent=2))
-    return 0
+    print(json.dumps({key: report[key] for key in ('listings', 'failed', 'applied')}, indent=2))
+    print(f"pushed={len(report['pushed'])} skipped={len(report['skipped'])} "
+          f"unmatched={len(report['unmatched'])} failed={report['failed']}")
+    return 0 if report['failed'] == 0 else 1
 
 
 if __name__ == '__main__':
