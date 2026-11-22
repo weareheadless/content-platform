@@ -513,16 +513,67 @@ def timeline(data: dict, name: str = '') -> list[dict]:
     return sorted(entries, key=lambda entry: entry['date'], reverse=True)[:8]
 
 
+def _place_identity(href: str) -> tuple[str, str]:
+    """The canonical place id and search query a Maps link already carries."""
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+    except ValueError:
+        return '', ''
+    place_id = (query.get('query_place_id') or query.get('place_id') or [''])[0].strip()
+    text = (query.get('query') or query.get('q') or [''])[0].strip()
+    return place_id, text
+
+
 def points_of_interest(html: str) -> list[dict]:
+    """Every neighbourhood card, in either of the two exported shapes.
+
+    The older listings render a card grid; the majority render a plain list.
+    Both name a place, describe it, and link to Maps — the list variant also
+    carries the canonical ``query_place_id``, which is what makes a coordinate
+    lookup a one-time cost instead of a per-visit text search.
+    """
     if not html:
         return []
-    cards = re.findall(
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    def add(emoji: str, href: str, name: str, blurb: str) -> None:
+        label = unescape(re.sub('<[^>]+>', '', name)).strip()
+        if not label:
+            return
+        place_id, query = _place_identity(unescape(href))
+        key = place_id or f"{label.casefold()}|{query.casefold()}"
+        if key in seen:
+            return
+        seen.add(key)
+        found.append({
+            'emoji': unescape(emoji).strip(),
+            'name': label,
+            'blurb': unescape(re.sub('<[^>]+>', '', blurb)).strip(),
+            'map': unescape(href),
+            'place_id': place_id,
+            'query': query or label,
+        })
+
+    # Card grid: emoji span, anchor, then a description div inside the card.
+    for emoji, href, name, blurb in re.findall(
         r'<span style="font-size:20px[^"]*">([^<]*)</span>.*?<a [^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?</div></div><div [^>]*>([^<]*)</div>',
-        html, re.S)
-    found = []
-    for emoji, href, name, blurb in cards:
-        found.append({'emoji': unescape(emoji).strip(), 'name': unescape(re.sub('<[^>]+>', '', name)).strip(),
-                      'blurb': unescape(re.sub('<[^>]+>', '', blurb)).strip(), 'map': unescape(href)})
+        html, re.S,
+    ):
+        add(emoji, href, name, blurb)
+
+    # List variant: "<li>🍽️ <a href=...>Name</a> - description</li>".
+    for item in re.findall(r'<li>(.*?)</li>', html, re.S):
+        anchor = re.search(r'<a [^>]*href="([^"]*)"[^>]*>(.*?)</a>', item, re.S)
+        if not anchor:
+            continue
+        href, name = anchor.group(1), anchor.group(2)
+        before = item[:anchor.start()]
+        emoji = re.sub(r'<[^>]+>', '', before).strip()
+        after = re.sub(r'<[^>]+>', '', item[anchor.end():]).strip()
+        blurb = re.sub(r'^[-–—:·]\s*', '', after)
+        add(emoji, href, name, blurb)
+
     return found
 
 
