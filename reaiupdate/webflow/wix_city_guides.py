@@ -23,7 +23,7 @@ from .wix_update import Config
 DEFAULT_CITY_GUIDES_COLLECTION_ID = "CityGuides"
 CITY_GUIDE_FIELDS = {"title": "TEXT", "pageSlug": "TEXT", "cityGuideContent": "RICH_TEXT"}
 WIX_API_BASE = str(Config.WIX_API_BASE).rstrip("/")
-GENERATOR_VERSION = "landing-page-v48-layout-richtext"
+GENERATOR_VERSION = "landing-page-v49-context-note"
 REQUIRED_CITIES = ("Akumal", "Bacalar", "Cozumel", "Puerto Aventuras", "Puerto Morelos",
                    "Tulum", "Riviera Maya", "Playa del Carmen")
 CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "city_guide_cache"
@@ -202,9 +202,20 @@ contain researcher analysis: do not turn their interpretations into facts or adv
 estimate or opinion as the city's research assessment when useful; omit forecasts, investment opportunities,
 and expected price or rental outcomes. Do not use outside facts or invent causal effects. Give the page
 natural flow and varied paragraph openings; avoid research-process language. Check claims against the full
-research. Cite only supplied sources actually discussed, using their exact IDs. Return JSON only with this shape:
+research. Cite only supplied sources actually discussed, using their exact IDs.
+
+Also write a short market-context note that sits under the article: one heading of under twelve words naming
+the single most consequential thing changing in this market right now (a planning rule, a tax, a supply or
+tourism turning point), then two paragraphs of at most sixty words each saying what changed and what a buyer
+should therefore check. This is a briefing, not a summary of the article: it must carry the newest concrete
+development in the research, be dated by the research rather than framed as durable truth, and contain no
+advice beyond what to verify. Cite it with the same registered IDs.
+
+Return JSON only with this shape:
 {"sections":[{"heading":"Natural section heading","paragraphs":[{"text":"Editorial prose",
-"source_ids":["registered ID"]}]}]}. Choose headings and length to fit this city's evidence; no
+"source_ids":["registered ID"]}]}],
+"context":{"heading":"Market context heading","paragraphs":[{"text":"Briefing prose",
+"source_ids":["registered ID"]}]}}. Choose headings and length to fit this city's evidence; no
 fixed word count or section count. Put no HTML, URLs, outer title or date in prose; code renders safe
 links and appends the visible update date."""
 
@@ -217,8 +228,10 @@ def _validate_editorial(raw, allowed, *, city=None):
     """Validate structure and explicit source IDs; never infer a citation."""
     try:
         doc = json.loads(raw)
-        if not isinstance(doc, dict) or set(doc) != {"sections"}:
-            raise ValueError("root must contain only sections")
+        if not isinstance(doc, dict) or set(doc) - {"sections", "context"}:
+            raise ValueError("root must contain only sections and context")
+        if "sections" not in doc:
+            raise ValueError("sections are required")
         if not isinstance(doc["sections"], list) or len(doc["sections"]) < 4:
             raise ValueError("landing page needs at least 4 useful sections")
         headings = set()
@@ -241,9 +254,41 @@ def _validate_editorial(raw, allowed, *, city=None):
                 if any(not isinstance(sid, str) or sid not in allowed for sid in paragraph["source_ids"]):
                     raise ValueError("unknown source ID")
                 paragraph.update(text=text, source_ids=list(dict.fromkeys(paragraph["source_ids"])))
+        # The market-context note is optional: an older cached document, or a
+        # writer that omits it, must still produce a usable guide rather than
+        # failing the city for the week. When present it is held to the same
+        # citation rule as the sections above it.
+        if "context" in doc:
+            doc["context"] = _validate_context(doc["context"], allowed)
         return doc
     except (ValueError, TypeError, KeyError) as exc:
         raise WixCityGuideError(f"invalid editorial JSON: {exc}") from exc
+
+
+def _validate_context(context, allowed):
+    """Validate the market-context note: a heading and one or two short paragraphs."""
+    if not isinstance(context, dict) or set(context) != {"heading", "paragraphs"}:
+        raise ValueError("context schema")
+    heading = _plain_text(context.get("heading"))
+    if not heading:
+        raise ValueError("context heading is required")
+    paragraphs = context.get("paragraphs")
+    if not isinstance(paragraphs, list) or not 1 <= len(paragraphs) <= 3:
+        raise ValueError("context needs one to three paragraphs")
+    clean = []
+    for paragraph in paragraphs:
+        if not isinstance(paragraph, dict) or set(paragraph) != {"text", "source_ids"}:
+            raise ValueError("context paragraph schema")
+        text = _plain_text(paragraph["text"])
+        if not text:
+            raise ValueError("empty context paragraph")
+        ids = paragraph["source_ids"]
+        if not isinstance(ids, list):
+            raise ValueError("context paragraph source_ids list required")
+        if any(not isinstance(sid, str) or sid not in allowed for sid in ids):
+            raise ValueError("unknown source ID")
+        clean.append({"text": text, "source_ids": list(dict.fromkeys(ids))})
+    return {"heading": heading, "paragraphs": clean}
 
 
 def build_city_guide_content(city, research, *, writer=None, cache_dir=None, diagnostics=None):
@@ -356,28 +401,54 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None, dia
     if diagnostics is not None:
         diagnostics.update(generation)
     output, linked = ['<div class="strategix-city-guide">'], set()
-    paragraph_total = sum(len(section["paragraphs"]) for section in doc["sections"])
-    paragraphs_rendered = 0
-    for section in doc["sections"]:
-        output.append(f"<h2>{html.escape(section['heading'], quote=False)}</h2>")
-        for paragraph in section["paragraphs"]:
+
+    def render_paragraphs(paragraphs, *, share_links):
+        """Render editorial paragraphs plus their citation links.
+
+        `share_links` keeps the once-per-document rule for the article body: a
+        source already cited above is not repeated. The context note renders
+        with its own set, because it sits below the article and a reader
+        arriving there should still see what it rests on.
+        """
+        rendered = []
+        for paragraph in paragraphs:
             parts = [html.escape(paragraph["text"], quote=False)]
             for sid in paragraph["source_ids"]:
                 source = allowed[sid]
-                if not source.get("url") or sid in linked:
+                if not source.get("url") or sid in share_links:
                     continue
-                linked.add(sid)
+                share_links.add(sid)
                 label = f"Source: {source['publisher']}"
                 if source.get("published_at"):
                     label += f", {source['published_at']}"
                 parts.append(f' <a href="{html.escape(source["url"], quote=True)}"><em>'
                              + html.escape(label, quote=False) + '</em></a>')
-            output.append("<p>" + "".join(parts) + "</p>")
+            rendered.append("<p>" + "".join(parts) + "</p>")
+        return rendered
+
+    paragraph_total = sum(len(section["paragraphs"]) for section in doc["sections"])
+    paragraphs_rendered = 0
+    for section in doc["sections"]:
+        output.append(f"<h2>{html.escape(section['heading'], quote=False)}</h2>")
+        for markup in render_paragraphs(section["paragraphs"], share_links=linked):
+            output.append(markup)
             paragraphs_rendered += 1
             if paragraphs_rendered < paragraph_total:
                 # The live Wix site resets all paragraph margins to zero.
                 # Its existing rich-text content uses this spacer convention.
                 output.append("<p>\u200b</p>")
+    context = doc.get("context")
+    if context:
+        # The market-context note travels in the same rich-text field so the
+        # Spanish translation of this item covers it without a second pipeline.
+        # It is wrapped in its own element because the page code turns every
+        # heading in this field into a chapter: without a wrapper the briefing
+        # would appear as chapter eight of the guide. The page code extracts
+        # this block first and sends it as its own attribute.
+        output.append('<div class="strategix-guide-context">')
+        output.append(f"<h4>{html.escape(context['heading'], quote=False)}</h4>")
+        output.extend(render_paragraphs(context["paragraphs"], share_links=set()))
+        output.append("</div>")
     output.append("<h3>" + _parse_date(research["generated_at"]).strftime("%-d %B %Y") + "</h3>")
     return "\n".join(output + ["</div>"])
 
