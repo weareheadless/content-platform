@@ -91,6 +91,7 @@ report_payload = {
 }
 if not published and status == 0:
     status = 1
-json.dump(report_payload, open(report, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+json.dump(report_payload, open(report, "w", encoding="utf-8"), ensure_ascii=False,
+          indent=2, default=str)
 sys.exit(0 if published else status or 1)
 PY
