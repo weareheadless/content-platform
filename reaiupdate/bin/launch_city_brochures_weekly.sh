@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cron/PM2-safe weekly dependency chain: REAI market briefs → fresh REAI/MCP
-# city research → Wix City Guide sync → Susi Wix Blog article.
+# city research → Wix City Guide sync → editorial (Wix Blog article).
 # The research step no longer stages bilingual City HTML into the Casamigo
 # Webflow CMS: that mirror is retired and Casamigo city pages read the live
 # market desk instead. Staging required a Webflow Spanish locale, so removing it
@@ -29,7 +29,6 @@ if [[ -f .env ]]; then
     . ./.env
 fi
 set +a
-SUSI_REPO_ROOT="${SUSI_WIX_BLOG_REPO_ROOT:-/home/admin/susimacdonald-rentals}"
 
 # Monday's 07:00 market benchmark writes current city briefs. Wait for its lock
 # to clear before regenerating the city research packets used by the Blog step.
@@ -82,56 +81,18 @@ status=0
         status="${guide_status}"
     fi
 
-    # Susi Wix Blog: research the week's topic, verify the evidence facts
-    # against their cited sources, write the English edition from what survived,
-    # write the Spanish edition from the same evidence, and publish both. A
-    # claim the fact-checker rejects is removed from the analysis before the
-    # article is written; anything it still flags afterwards is deleted from the
-    # draft rather than blocking the week.
+    # Susi Wix Blog: the editorial service writes, verifies and publishes the
+    # week's EN + ES article. A hold is an editorial outcome, not a crash: the
+    # artifact stays on disk, the monitor reports it, and nobody retries a
+    # judgement call until a human has read it.
     article_status=0
     if [[ "${research_status}" -ne 0 ]]; then
         article_status="${research_status}"
-        printf '%s - Wix Blog skipped because fresh city research failed\n' "$(date --iso-8601=seconds)"
-    elif [[ ! -f "${SUSI_REPO_ROOT}/scripts/reai_wix_blog.py" ]]; then
-        article_status=1
-        printf '%s - Wix Blog skipped: workflow not found at %s\n' "$(date --iso-8601=seconds)" "${SUSI_REPO_ROOT}"
+        printf '%s - editorial article skipped because fresh city research failed\n' "$(date --iso-8601=seconds)"
     else
-        blog_report="${PROJECT_ROOT}/data/weekly_market_article_report.json"
-        blog_attempt=1
-        while :; do
-            # A 6k-token draft regularly outlives the upstream's default read
-            # timeout. Give it room and let the client retry the request once
-            # before failing the whole week.
-            rm -f "${blog_report}"
-            article_status=0
-            REAI_ROOT="${PROJECT_ROOT}" \
-            REAI_ARTICLE_ATTEMPTS="${REAI_ARTICLE_ATTEMPTS:-3}" \
-            REAI_ARTICLE_CORRECTION_ROUNDS="${REAI_ARTICLE_CORRECTION_ROUNDS:-4}" \
-            REAI_CORRECTION_ATTEMPTS="${REAI_CORRECTION_ATTEMPTS:-3}" \
-            REAI_TEXT_TIMEOUT_SECONDS="${REAI_TEXT_TIMEOUT_SECONDS:-600}" \
-            REAI_TEXT_MAX_RETRIES="${REAI_TEXT_MAX_RETRIES:-2}" \
-                "${PROJECT_ROOT}/reai-venv/bin/python" "${SUSI_REPO_ROOT}/scripts/reai_wix_blog.py" \
-                --reai-root "${PROJECT_ROOT}" \
-                --publish \
-                --data-dir "${PROJECT_ROOT}/data" \
-                --report "${blog_report}" \
-                --keyword-timeout-seconds 90 || article_status=$?
-            printf '%s - weekly Wix Blog article attempt %s finished with status %s\n' \
-                "$(date --iso-8601=seconds)" "${blog_attempt}" "${article_status}"
-            if [[ "${article_status}" -eq 0 ]] || [[ "${blog_attempt}" -ge 2 ]]; then
-                break
-            fi
-            # Retry once, only for a transient provider/network failure or a
-            # model that missed an exact JSON contract on its own resamples. A
-            # content or credential failure would fail again.
-            if ! grep -qiE 'timeout|timed out|connection|502|503|504|overloaded|rate.?limit|unexpected schema|unexpected JSON schema' \
-                    "${blog_report}" 2>/dev/null; then
-                break
-            fi
-            blog_attempt=$((blog_attempt + 1))
-            printf '%s - retrying Wix Blog after a transient failure\n' "$(date --iso-8601=seconds)"
-            sleep 60
-        done
+        "${PROJECT_ROOT}/bin/run_editorial_weekly.sh" || article_status=$?
+        printf '%s - weekly editorial article finished with status %s\n' \
+            "$(date --iso-8601=seconds)" "${article_status}"
         if [[ "${article_status}" -ne 0 ]]; then
             status="${article_status}"
         fi
