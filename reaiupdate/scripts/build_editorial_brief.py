@@ -260,54 +260,23 @@ def _research_context(packet: dict, city: str) -> str:
 
 
 def _angle_for(*, city: str, lead: dict, packet: dict) -> str:
-    """The instruction the writer is actually given, assembled from the packet."""
-    headline = str(lead.get("title") or "").rstrip(".")
-    summary = _clean_summary(lead.get("summary"))
-    figures = _figure_sentences(
-        f"{_past_headline(summary, headline)} {packet.get('deep_market_context') or ''}",
-        headline,
-    )
-    if not figures:
-        raise SystemExit(
-            f"the {city} packet carries no quantity to build an argument on; "
-            "refusing to write a survey of quotations from it"
-        )
+    """What the piece is about, in one sentence.
 
-    parts = [
-        f"Write one argument, not a survey: {headline} means something specific "
-        f"for a buyer deciding whether to commit capital in {city} this cycle, "
-        "and the piece has to say what.",
-        "Build the argument on the figures the evidence actually states, and "
-        "attribute each one to the source that states it. These are the "
-        "sentences the research carries:\n- " + "\n- ".join(figures),
-    ]
-    state = str(packet.get("market_state") or "").strip()
-    thesis = " ".join(str(packet.get("market_thesis") or "").split())
-    if state or thesis:
-        parts.append(
-            "The research characterises this market as "
-            + (f"{state.lower()}. " if state else "")
-            + thesis[:400]
-        )
-    headwinds = [
-        _mention(" ".join(str(row.get("text") or "").split()), headline)
-        for row in (packet.get("headwinds") or [])[:2]
-        if isinstance(row, dict) and str(row.get("text") or "").strip()
-    ]
-    headwinds = [row for row in headwinds if row]
-    if headwinds:
-        parts.append("The pressure the research documents: " + " ".join(headwinds))
-    parts.append(
-        "Be explicit about what the reporting does not measure: do not infer a "
-        "price effect from a volume figure, and say plainly which claims are "
-        "interpretation."
+    This field used to carry the argument, the figures to build it on, the
+    headwinds, an instruction not to infer prices from volumes, and a three-point
+    call to action for the reader. The writer was then told all of it again
+    through the research context, so a piece arrived with two copies of the same
+    thesis and six rules about how to write it — which is how a pipeline produces
+    a survey: hand someone a specification and they satisfy the specification.
+
+    The angle is now the assignment: this subject, this reader, this question.
+    Everything else the writer needs is the research, which it reads for itself.
+    """
+    headline = str(lead.get("title") or "").rstrip(".").strip()
+    return (
+        f"{headline} — what it changes for a buyer or investor weighing a "
+        f"purchase in {city} and the wider Riviera Maya."
     )
-    parts.append(
-        "Leave the reader with three things they can act on: which numbers to "
-        "demand from a developer, which documents to verify before a deposit, "
-        "and what would change this reading next quarter."
-    )
-    return " ".join(part.strip() for part in parts if part.strip())
 
 
 def build_brief(data_dir: Path, *, now: datetime, site_id: str = "",
