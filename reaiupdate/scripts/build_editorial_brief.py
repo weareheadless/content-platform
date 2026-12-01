@@ -197,6 +197,68 @@ def _figure_sentences(text: str, headline: str, limit: int = 3,
     return out
 
 
+
+def _research_context(packet: dict, city: str) -> str:
+    """What the research already understands, in its own words.
+
+    This is the half of the pipeline that was being thrown away. The weekly
+    research reaches a thesis for each city, with the context behind it, the
+    position it supports and the pressure it documents — all of it in English,
+    all of it already analysed. The brief used to pass twelve URLs instead, so
+    the writer met Spanish newspaper pages with no understanding to write from
+    and could only quote them.
+
+    It is handed over as context, not as a rule book: the writer is told what the
+    research concluded and left to decide what the piece argues. Nothing here is
+    a claim about the world that the research did not make first.
+    """
+    parts: list[str] = []
+
+    def add(label: str, value: object, limit: int = 1400) -> None:
+        text = " ".join(str(value or "").split())
+        if text:
+            parts.append(f"{label}: {text[:limit]}")
+
+    add("The market as the research reads it", packet.get("market_state"))
+    add("The thesis", packet.get("market_thesis"))
+    add("The context behind it", packet.get("deep_market_context"), 2200)
+    add("The position it supports", packet.get("investment_position"))
+    add("The regulatory picture", packet.get("regulatory_outlook"), 1200)
+
+    for label, key in (("Headwinds", "headwinds"), ("Tailwinds", "tailwinds")):
+        rows = [
+            " ".join(str(row.get("text") or "").split())
+            for row in (packet.get(key) or [])
+            if isinstance(row, dict) and str(row.get("text") or "").strip()
+        ]
+        if rows:
+            parts.append(f"{label}:" + "".join(f"\n- {row[:320]}" for row in rows[:6]))
+
+    neighborhoods = packet.get("neighborhood_analysis") or {}
+    if isinstance(neighborhoods, dict) and neighborhoods:
+        rows = [
+            f"{name}: {' '.join(str(text).split())[:200]}"
+            for name, text in list(neighborhoods.items())[:5]
+            if str(text or "").strip()
+        ]
+        if rows:
+            parts.append("Neighbourhoods:" + "".join(f"\n- {row}" for row in rows))
+
+    gaps = [str(gap).strip() for gap in (packet.get("gaps") or []) if str(gap).strip()]
+    if gaps:
+        parts.append(
+            "What the research could not establish (say so rather than filling it):"
+            + "".join(f"\n- {gap[:220]}" for gap in gaps[:6])
+        )
+
+    if not parts:
+        return ""
+    return (
+        f"The research behind this week's {city} piece, as the analyst who did it "
+        "recorded it:\n" + "\n".join(parts)
+    )
+
+
 def _angle_for(*, city: str, lead: dict, packet: dict) -> str:
     """The instruction the writer is actually given, assembled from the packet."""
     headline = str(lead.get("title") or "").rstrip(".")
@@ -287,7 +349,13 @@ def build_brief(data_dir: Path, *, now: datetime, site_id: str = "",
             "primary_keyword": "Riviera Maya real estate market",
             "cluster": f"{city} market",
         },
-        "evidence": {"source_urls": urls, "min_sources": min_sources},
+        "evidence": {
+            "source_urls": urls,
+            "min_sources": min_sources,
+            # The analysis the research already did, so the writer writes from
+            # understanding rather than only from what it can quote.
+            "context": _research_context(_packet(data_dir, city), city),
+        },
         "voice": "susi",
         "target": {"mode": "auto"},
         "policy": {
