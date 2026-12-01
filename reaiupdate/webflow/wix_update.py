@@ -33,6 +33,9 @@ class Config:
     
     WIX_ACCOUNT_ID = os.getenv("WIX_ACCOUNT_ID") 
     WIX_SITE_ID = os.getenv("WIX_SITE_ID")
+    # The project the public site reads. `WIX_SITE_ID` is the legacy Editor
+    # project; anything written there is published into a page nothing renders.
+    WIX_CMS_SITE_ID = os.getenv("WIX_CMS_SITE_ID")
     WIX_API_KEY = os.getenv("WIX_API_KEY")
     WIX_COLLECTION_ID = os.getenv("WIX_COLLECTION_ID", "Recipes")
     WIX_API_BASE = "https://www.wixapis.com"

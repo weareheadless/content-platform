@@ -22,6 +22,17 @@ from .wix_update import Config
 
 DEFAULT_CITY_GUIDES_COLLECTION_ID = "CityGuides"
 CITY_GUIDE_FIELDS = {"title": "TEXT", "pageSlug": "TEXT", "cityGuideContent": "RICH_TEXT"}
+
+# The Headless project's collection is the one the public site reads, and its
+# fields are named differently: `slug`, `content` and `translation` instead of
+# `pageSlug`, `cityGuideContent` and the Translation Manager. Both shapes are
+# accepted so one writer serves either project, and the field names are never
+# guessed: they are read off the collection's own schema.
+FIELD_ALIASES = {
+    "slug": ("slug", "pageSlug"),
+    "content": ("content", "cityGuideContent"),
+    "translation": ("translation",),
+}
 WIX_API_BASE = str(Config.WIX_API_BASE).rstrip("/")
 GENERATOR_VERSION = "landing-page-v49-context-note"
 REQUIRED_CITIES = ("Akumal", "Bacalar", "Cozumel", "Puerto Aventuras", "Puerto Morelos",
@@ -172,7 +183,7 @@ def _editorial_packet(city, research):
 
 
 def _writer(prompt):
-    from mcp_server import config, llm_chain
+    from mcp_server import llm_chain
     instructions, _, evidence = prompt.partition("\nEVIDENCE:\n")
     # One bounded writing request with the complete research as context. A full
     # guide regularly outlives a 45s ceiling on a shared text provider, which
@@ -462,9 +473,14 @@ class WixCityGuideSync:
 
     def __init__(self, *, api_key=None, site_id=None, collection_id=None, session=None, api_base=None):
         self.api_key = api_key or Config.WIX_API_KEY
-        self.site_id = site_id or Config.WIX_SITE_ID
+        # The project the public site reads. WIX_SITE_ID is the legacy Editor
+        # project, whose guides nothing renders, so a weekly run written there
+        # updated a page no visitor sees.
+        self.site_id = site_id or getattr(Config, "WIX_CMS_SITE_ID", "") or Config.WIX_SITE_ID
         self.collection_id = collection_id or os.getenv("WIX_CITY_GUIDES_COLLECTION_ID") or DEFAULT_CITY_GUIDES_COLLECTION_ID
         self.api_base = str(api_base or WIX_API_BASE).rstrip("/")
+        # Filled by _validate_schema from the collection itself.
+        self._fields = {}
         self.session = session or requests.Session()
         if not self.api_key or not self.site_id:
             raise WixCityGuideError("Wix API key and site ID are required")
@@ -490,8 +506,26 @@ class WixCityGuideSync:
                   for f in collection.get("fields") or [] if isinstance(f, Mapping)}
         if str(collection.get("id") or self.collection_id) != self.collection_id:
             raise WixCityGuideError("Wix returned a different collection than configured")
-        if any(fields.get(k) != v for k, v in CITY_GUIDE_FIELDS.items()):
+        if fields.get("title") != "TEXT":
             raise WixCityGuideError("Wix City Guides schema mismatch")
+        # Which of the two known shapes this project uses. Read from the schema
+        # rather than assumed, so the same writer serves the Headless project
+        # (`slug`/`content`) and the older Editor one (`pageSlug`/
+        # `cityGuideContent`) without writing into a field that does not exist.
+        resolved = {}
+        for role, candidates in FIELD_ALIASES.items():
+            for name in candidates:
+                if name in fields:
+                    resolved[role] = name
+                    break
+        if "slug" not in resolved or "content" not in resolved:
+            raise WixCityGuideError(
+                "Wix City Guides needs a slug field and a content field; found "
+                + ", ".join(sorted(fields))
+            )
+        if fields[resolved["content"]] not in {"RICH_TEXT", "TEXT"}:
+            raise WixCityGuideError("Wix City Guides content field is not rich text")
+        self._fields = resolved
 
     def _list_items(self):
         items = {}
@@ -505,11 +539,11 @@ class WixCityGuideSync:
                 return list(items.values())
         raise WixCityGuideError("Wix City Guides collection exceeded the safe paging limit")
 
-    @staticmethod
-    def _match_items(city, items):
+    def _match_items(self, city, items):
         key = _city_key(city)
+        slug_field = (getattr(self, "_fields", None) or {}).get("slug", "pageSlug")
         return [i for i in items if key and f"-{key}-" in
-                f"-{_city_key(str((i.get('data') or {}).get('pageSlug') or ''))}-"]
+                f"-{_city_key(str((i.get('data') or {}).get(slug_field) or ''))}-"]
 
     def sync(self, city, research, *, dry_run=False, spanish=False, translator=None):
         city = str(city or "").strip()
@@ -527,7 +561,9 @@ class WixCityGuideSync:
             raise WixCityGuideError("existing guide title does not match the required city identity")
         diagnostics = {}
         content = build_city_guide_content(city, research, diagnostics=diagnostics)
-        result = {"city": city, "item_id": item_id, "page_slug": current.get("pageSlug"),
+        slug_field = self._fields["slug"]
+        content_field = self._fields["content"]
+        result = {"city": city, "item_id": item_id, "page_slug": current.get(slug_field),
                   "title": current.get("title"), "generator_version": GENERATOR_VERSION,
                   "generation_mode": "llm_authored_grounded",
                   "generation_diagnostics": diagnostics,
@@ -535,7 +571,7 @@ class WixCityGuideSync:
                   "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
                   "source_generated_at": research.get("generated_at"),
                   "preview_html": content if dry_run else None}
-        if current.get("cityGuideContent") == content:
+        if current.get(content_field) == content:
             result.update(status="unchanged", verified=True)
             if spanish:
                 # The English guide is current, but the Spanish variant may be
@@ -552,16 +588,16 @@ class WixCityGuideSync:
                                      "fields": list(SPANISH_FIELDS)}
             return result
         data = {k: v for k, v in current.items() if not str(k).startswith("_")}
-        data["cityGuideContent"] = content
+        data[content_field] = content
         path = f"/wix-data/v2/items/{quote(item_id, safe='')}"
         self._request("PUT", path, json={"dataCollectionId": self.collection_id, "dataItem": {"data": data}})
         saved = (self._request("GET", path, params={"dataCollectionId": self.collection_id,
                  "consistentRead": "true"}).get("dataItem") or {}).get("data") or {}
-        if saved.get("cityGuideContent") != content:
+        if saved.get(content_field) != content:
             raise WixCityGuideError("Wix City Guide content did not match the written version")
-        if any(saved.get(k) != current.get(k) for k in ("title", "pageSlug")):
+        if any(saved.get(k) != current.get(k) for k in ("title", slug_field)):
             raise WixCityGuideError("Wix City Guide identity fields changed during content update")
-        if any(saved.get(k) != v for k, v in data.items() if k != "cityGuideContent"):
+        if any(saved.get(k) != v for k, v in data.items() if k != content_field):
             raise WixCityGuideError("Wix City Guide other fields changed during content update")
         result.update(status="updated", verified=True, publish_status=saved.get("_publishStatus"))
         if spanish:

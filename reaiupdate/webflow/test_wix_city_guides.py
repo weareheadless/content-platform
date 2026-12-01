@@ -316,26 +316,42 @@ class GenerationTest(unittest.TestCase):
 
 
 class ClientTest(unittest.TestCase):
-    def test_bounded_client_no_implicit_retries_and_thinking_disabled(self):
-        completion = Mock(return_value=SimpleNamespace(choices=[SimpleNamespace(
-            message=SimpleNamespace(content="{}"), finish_reason="stop")]))
-        client = Mock(return_value=SimpleNamespace(chat=SimpleNamespace(
-            completions=SimpleNamespace(create=completion))))
-        module = SimpleNamespace(config=SimpleNamespace(TEXT_MODEL_ACTUAL="configured-model",
-            TEXT_API_KEY="test", TEXT_BASE_URL="https://model.example/v1"))
-        with patch.dict("sys.modules", {"mcp_server": module}), patch("openai.OpenAI", client):
+    def test_the_writer_uses_the_shared_chain_and_keeps_its_timeout(self):
+        """One exhausted account must not skip every city in the run.
+
+        The writer used to name a single provider, so the balance that killed
+        the 2026-11-30 article also failed every guide in the same hour with
+        `APIStatusError`. It now walks the host chain; the ceiling stays
+        configurable because a full guide outlives 45s and a slow response is a
+        lost city.
+        """
+        seen: dict = {}
+
+        def fake_chat(*, messages, payload=None, timeout=None, providers=None):
+            seen["messages"] = messages
+            seen["payload"] = payload or {}
+            seen["timeout"] = timeout
+            provider = SimpleNamespace(name="commandcode", model="a-model")
+            return {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}, provider
+
+        module = SimpleNamespace(llm_chain=SimpleNamespace(chat=fake_chat))
+        with patch.dict("sys.modules", {"mcp_server": module}):
             self.assertEqual(guides._writer("Select\nEVIDENCE:\n{}"), "{}")
-            self.assertEqual(client.call_args.kwargs["max_retries"], 0)
-            # A full guide outlives 45s; the ceiling is configurable and 180s by
-            # default so a slow provider response is not a lost city.
-            self.assertEqual(client.call_args.kwargs["timeout"], 240.0)
+            self.assertEqual(seen["timeout"], 240.0)
+            self.assertEqual(seen["payload"]["response_format"], {"type": "json_object"})
+            self.assertEqual(seen["payload"]["max_tokens"], 8000)
             with patch.dict(os.environ, {"MCP_TEXT_TIMEOUT_SECONDS": "300"}):
                 guides._writer("Select\nEVIDENCE:\n{}")
-            self.assertEqual(client.call_args.kwargs["timeout"], 300.0)
-            self.assertEqual(completion.call_args.kwargs["extra_body"]["thinking"]["type"], "disabled")
-            self.assertEqual(completion.call_args.kwargs["max_tokens"], 8000)
-            completion.return_value.choices[0].finish_reason = "length"
-            self.assertIsNone(guides._writer("Write\nEVIDENCE:\n{}"))
+            self.assertEqual(seen["timeout"], 300.0)
+
+    def test_an_unfinished_completion_is_not_a_guide(self):
+        def fake_chat(**kwargs):
+            provider = SimpleNamespace(name="commandcode", model="a-model")
+            return {"choices": [{"message": {"content": "{\"a\":"}, "finish_reason": "length"}]}, provider
+
+        module = SimpleNamespace(llm_chain=SimpleNamespace(chat=fake_chat))
+        with patch.dict("sys.modules", {"mcp_server": module}):
+            self.assertIsNone(guides._writer("Select\nEVIDENCE:\n{}"))
 
 
 class WeeklySelectionTest(unittest.TestCase):
