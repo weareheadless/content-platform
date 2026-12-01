@@ -307,6 +307,13 @@ LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "INFO")
 # confirmation) even when the existing credentials are present.
 WIX_API_KEY = os.getenv("MCP_WIX_API_KEY") or os.getenv("WIX_API_KEY", "")
 WIX_SITE_ID = os.getenv("MCP_WIX_SITE_ID") or os.getenv("WIX_SITE_ID", "")
+# The project the public site reads its blog from. `WIX_SITE_ID` is the Editor
+# project, which is legacy: a post written there is published but never served,
+# because www.susimacdonald.com renders the Headless project's blog. Anything
+# that *reads or writes what a visitor sees* must use this id instead.
+WIX_BLOG_SITE_ID = (
+    os.getenv("MCP_WIX_BLOG_SITE_ID") or os.getenv("WIX_CMS_SITE_ID") or WIX_SITE_ID
+)
 WIX_COLLECTION_ID = os.getenv("MCP_WIX_COLLECTION_ID") or os.getenv("WIX_COLLECTION_ID", "Recipes")
 WIX_SYNC_ENABLED = os.getenv(
     "MCP_WIX_SYNC_ENABLED", "true" if WIX_API_KEY and WIX_SITE_ID else "false",

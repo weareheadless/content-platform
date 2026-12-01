@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server.hubspot_newsletter import brand, renderer, service, store
+from mcp_server.hubspot_newsletter import brand, renderer, select, service, store
 from mcp_server.hubspot_newsletter.client import HubSpotClient
 from mcp_server.hubspot_newsletter.config import Settings, load_mapping
 from mcp_server.hubspot_newsletter.exceptions import (
@@ -440,6 +440,45 @@ class ClientTests(unittest.TestCase):
         error = client._classify("GET", "/1", Response(), email_id="1")
         self.assertTrue(error.retryable)
         self.assertEqual(error.retry_after, 7.0)
+
+
+class ArticleUrlTest(unittest.TestCase):
+    """A newsletter link must open the article it names.
+
+    Wix stores `url.path` as `/es/post/<slug>` for *English* posts on the
+    Headless project, because the path was written when the post was created and
+    was never rewritten when the locale handling changed. Taking it at face
+    value put four `/es/` links into a letter to English readers, and every one
+    of them was a 404.
+    """
+
+    def test_english_post_is_linked_without_a_locale_prefix(self):
+        post = {
+            "slug": "tulum-condo-prices-2026",
+            "language": "en",
+            "url": {"base": "https://www.susimacdonald.com",
+                    "path": "/es/post/tulum-condo-prices-2026"},
+        }
+        self.assertEqual(
+            select._post_url(post),
+            "https://www.susimacdonald.com/post/tulum-condo-prices-2026",
+        )
+
+    def test_spanish_post_keeps_its_prefix(self):
+        post = {
+            "slug": "precios-de-condominios-en-tulum-2026",
+            "language": "es",
+            "url": {"base": "https://www.susimacdonald.com",
+                    "path": "/es/post/precios-de-condominios-en-tulum-2026"},
+        }
+        self.assertEqual(
+            select._post_url(post),
+            "https://www.susimacdonald.com/es/post/precios-de-condominios-en-tulum-2026",
+        )
+
+    def test_a_post_with_no_language_is_english(self):
+        post = {"slug": "a-story", "url": {"path": "/es/post/a-story"}}
+        self.assertEqual(select._post_url(post), "https://www.susimacdonald.com/post/a-story")
 
 
 if __name__ == "__main__":

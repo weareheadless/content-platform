@@ -16,14 +16,29 @@ cd "$MCP_ROOT"
 
 # The research adapter lives in the monorepo, so both roots must be importable.
 export PYTHONPATH="$REPO_ROOT:$MCP_ROOT"
+
+# The three model keys are host configuration, shared by every job on this box.
+# Reading them here is what lets a single exhausted account fail over to the
+# next instead of silently skipping the week's letter.
+if [[ -f /SOCIAL/configs/llm.env ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /SOCIAL/configs/llm.env
+    set +a
+fi
+
+# The site a reader opens is the Headless project; the Editor project is legacy.
+export WIX_SITE_ID="${WIX_CMS_SITE_ID:-${WIX_SITE_ID:-}}"
+
 # Copy model for the letter. Kept out of the code so it can change without a
-# deploy; the brief in voice.py does the rest.
+# deploy; the brief in voice.py does the rest. The provider list itself is in
+# mcp_server/llm_chain.py, which walks the keys above in order.
 export HUBSPOT_NEWSLETTER_COPY_PROVIDER="${HUBSPOT_NEWSLETTER_COPY_PROVIDER:-openrouter}"
-export HUBSPOT_NEWSLETTER_COPY_MODEL="${HUBSPOT_NEWSLETTER_COPY_MODEL:-z-ai/glm-5.3-flash}"
-# GLM-5.3-flash mandates reasoning: it needs 11k-20k completion tokens for
-# thinking before it writes anything, and a capped attempt returns empty
-# content, so leave headroom and report the reason instead of guessing.
-export HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS="${HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS:-32000}"
+export HUBSPOT_NEWSLETTER_COPY_MODEL="${HUBSPOT_NEWSLETTER_COPY_MODEL:-deepseek/deepseek-v4.1-flash}"
+# GLM-5.3-flash mandated reasoning and needed 11k-20k completion tokens for
+# thinking before it wrote anything; DeepSeek-V4.1-Flash does not, but leave
+# headroom and report the reason instead of guessing.
+export HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS="${HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS:-16000}"
 
 echo "=== $(date --iso-8601=seconds) weekly newsletter: two options"
 "$VENV" -m mcp_server.hubspot_newsletter create --options 2

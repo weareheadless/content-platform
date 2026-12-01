@@ -200,14 +200,30 @@ def listing_candidates(limit: int = 12, *, db_path=None) -> list[ListingItem]:
 
 
 def _blog_headers() -> dict[str, str] | None:
-    key, site_id = mcp_config.WIX_API_KEY, mcp_config.WIX_SITE_ID
+    # The newsletter links articles a reader can open, so it reads the project
+    # the live site serves, not the legacy Editor one.
+    key, site_id = mcp_config.WIX_API_KEY, mcp_config.WIX_BLOG_SITE_ID
     if not key or not site_id:
         log.warning("Wix Blog credentials missing; no articles can be selected")
         return None
     return {"Authorization": key, "wix-site-id": site_id, "Content-Type": "application/json"}
 
-
 def _post_url(post: dict) -> str:
+    """The URL a reader can actually open.
+
+    Wix's stored `url.path` is not that: on the Headless project an *English*
+    post carries `/es/post/<slug>`, because the path was written when the post
+    was created and the project's locale handling never rewrote it. The live
+    site builds the address from the post's own `language` and `slug` (see
+    `PostView.astro`), so English posts live at `/post/<slug>`. Trusting
+    `url.path` put four `/es/` links into a newsletter sent to English readers,
+    and every one of them was a 404.
+    """
+    slug = str(post.get("slug") or "").strip()
+    language = str(post.get("language") or "en").strip().lower()
+    if slug:
+        prefix = "/es" if language.startswith("es") else ""
+        return f"{SITE_URL}{prefix}/post/{slug}"
     value = post.get("url") or {}
     if isinstance(value, dict):
         base = str(value.get("base") or SITE_URL).strip().rstrip("/")

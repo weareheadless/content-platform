@@ -86,7 +86,18 @@ class WixBlogApi:
 
     def __init__(self, *, api_key=None, site_id=None, session=None, api_base=None):
         self.api_key = api_key or os.getenv("WIX_API_KEY")
-        self.site_id = site_id or os.getenv("WIX_SITE_ID")
+        # The site to read and write. `WIX_SITE_ID` is the Editor project, which
+        # is legacy: the public site reads its blog from the Headless project
+        # (`WIX_CMS_SITE_ID`). A post written to the Editor project therefore
+        # never reaches the live site — the 2026-11 posts existed in the Editor
+        # blog and 404'd on www.susimacdonald.com while their Headless twins
+        # served the page. Prefer the CMS project, and fall back to the old id
+        # only on a host that has not been given one yet.
+        self.site_id = (
+            site_id
+            or os.getenv("WIX_CMS_SITE_ID")
+            or os.getenv("WIX_SITE_ID")
+        )
         self.api_base = (api_base or os.getenv("WIX_API_BASE") or "https://www.wixapis.com").rstrip("/")
         self.session = session or requests.Session()
         if not self.api_key or not self.site_id:

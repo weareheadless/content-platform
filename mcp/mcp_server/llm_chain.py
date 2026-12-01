@@ -1,0 +1,174 @@
+# -*- coding: utf-8 -*-
+"""One model call, over a chain of providers that each hold their own key.
+
+The keys live in one host file, ``/SOCIAL/configs/llm.env``, because they are
+shell configuration: every tenant and every purpose on this box draws on the
+same three accounts. Nothing here is per-tenant.
+
+The week of 2026-11-30 lost three separate jobs to one exhausted balance: the
+weekly article (`402 Payment Required` from Entrim), every city guide
+(`APIStatusError` from the same account) and the newsletter copy. Each code path
+had a single provider and no fallback, so a key reaching zero silently skipped
+the week. A key that has run out is not an editorial outcome — it is a reason to
+ask the next account.
+
+This is the same policy as ``editorial/providers/llm.py``. The two repos cannot
+share a module, so the rule is duplicated deliberately and kept identical:
+ordered providers, each with its own model id, and only an *account* failure
+moves to the next one.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import requests
+
+DEFAULT_KEYS_FILE = "/SOCIAL/configs/llm.env"
+
+# Two of the three gateways sit behind Cloudflare and answer a library default
+# User-Agent with an opaque `403 error code: 1010` before the request reaches
+# the provider, which reads exactly like a rejected key.
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+PROVIDERS: dict[str, tuple[str, str]] = {
+    "commandcode": ("https://api.commandcode.ai/provider/v1", "deepseek/deepseek-v4.1-flash"),
+    "openrouter": ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash"),
+    "opencode": ("https://opencode.ai/inference/openai/v1", "deepseek-v4.1-flash"),
+}
+DEFAULT_ORDER = ("commandcode", "openrouter", "opencode")
+
+_EXHAUSTED_HINTS = (
+    "insufficient balance",
+    "insufficient_quota",
+    "out of credits",
+    "quota",
+    "free usage limit",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "credit",
+    "billing",
+    "model_not_in_plan",
+    "model is unavailable",
+    "does not exist",
+    "unauthorized",
+    "invalid api key",
+)
+_EXHAUSTED_STATUS = {401, 402, 403, 404, 429}
+
+
+class LLMUnavailable(RuntimeError):
+    """Every provider in the chain refused; the reasons are all in the message."""
+
+
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    base_url: str
+    api_key: str
+    model: str
+
+
+def _read_env(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        values[name.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def chain(*, keys_file: str | None = None, order: Iterable[str] | None = None) -> list[Provider]:
+    """The providers this host can actually try, in the order it should try them."""
+    path = keys_file or os.getenv("LLM_KEYS_FILE", DEFAULT_KEYS_FILE)
+    keys = _read_env(path)
+    wanted = [item.strip().lower() for item in (order or os.getenv("LLM_CHAIN", "").split(",")) if item.strip()]
+    if not wanted:
+        wanted = list(DEFAULT_ORDER)
+    providers: list[Provider] = []
+    for name in wanted:
+        key = keys.get(name.upper(), "").strip()
+        if not key:
+            continue
+        base, model = PROVIDERS.get(name, ("", ""))
+        base = os.getenv(f"LLM_{name.upper()}_BASE_URL", "").strip().rstrip("/") or base
+        model = os.getenv(f"LLM_{name.upper()}_MODEL", "").strip() or model
+        if not base or not model:
+            continue
+        providers.append(Provider(name=name, base_url=base, api_key=key, model=model))
+    return providers
+
+
+def is_exhausted(status: int, body: str) -> bool:
+    text = (body or "").casefold()
+    if any(hint in text for hint in _EXHAUSTED_HINTS):
+        return True
+    return status in _EXHAUSTED_STATUS or 500 <= status <= 599
+
+
+def chat(
+    *,
+    messages: list[dict],
+    payload: dict | None = None,
+    timeout: float = 240.0,
+    providers: list[Provider] | None = None,
+) -> tuple[dict, Provider]:
+    """One chat completion, from the first provider that can answer."""
+    candidates = providers if providers is not None else chain()
+    if not candidates:
+        raise LLMUnavailable(
+            "no LLM provider is configured; put OPENCODE / COMMANDCODE / OPENROUTER "
+            f"keys in {os.getenv('LLM_KEYS_FILE', DEFAULT_KEYS_FILE)}"
+        )
+    reasons: list[str] = []
+    for provider in candidates:
+        body = dict(payload or {})
+        body["model"] = provider.model
+        body["messages"] = messages
+        try:
+            response = requests.post(
+                f"{provider.base_url}/chat/completions",
+                json=body,
+                timeout=timeout,
+                headers={
+                    "Authorization": f"Bearer {provider.api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": USER_AGENT,
+                },
+            )
+        except requests.RequestException as exc:
+            reasons.append(f"{provider.name}: {type(exc).__name__}: {exc}")
+            continue
+        if response.status_code == 200:
+            try:
+                return response.json(), provider
+            except ValueError as exc:
+                reasons.append(f"{provider.name}: unreadable JSON: {exc}")
+                continue
+        text = response.text[:300]
+        if not is_exhausted(response.status_code, text):
+            raise LLMUnavailable(
+                f"{provider.name} rejected the request ({response.status_code}): {text}"
+            )
+        reasons.append(f"{provider.name}: {response.status_code} {text}")
+    raise LLMUnavailable("every provider in the chain refused:\n  " + "\n  ".join(reasons))
+
+
+def content_of(response: dict) -> str:
+    """The assistant text of an OpenAI-shaped completion."""
+    choices = response.get("choices") or [{}]
+    message = (choices[0] or {}).get("message") or {}
+    return str(message.get("content") or "")

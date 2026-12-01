@@ -31,10 +31,18 @@ set +a
 
 # The writer is the same upstream the previous pipeline used, named in the
 # service's own configuration rather than inside a script.
+#
+# It no longer names one account. The three keys live in the host file
+# /SOCIAL/configs/llm.env and the writer walks them in order, so a key reaching
+# zero no longer skips the week — which is exactly what happened on 2026-11-30,
+# when Entrim answered 402 and the article was never written.
+if [[ -f /SOCIAL/configs/llm.env ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /SOCIAL/configs/llm.env
+    set +a
+fi
 export EDITORIAL_WRITER="${EDITORIAL_WRITER:-openai}"
-export EDITORIAL_LLM_BASE_URL="${EDITORIAL_LLM_BASE_URL:-${ENTRIM_BASE_URL:-https://api.entrim.ai/v1}}"
-export EDITORIAL_LLM_API_KEY="${EDITORIAL_LLM_API_KEY:-${ENTRIM_API_KEY:-}}"
-export EDITORIAL_LLM_MODEL="${EDITORIAL_LLM_MODEL:-${MCP_ENTRIM_TEXT_MODEL:-deepseek-ai/DeepSeek-V4-Flash}}"
 export EDITORIAL_ADAPTERS="${EDITORIAL_ADAPTERS:-filesystem,wix_blog}"
 export EDITORIAL_IMAGES="${EDITORIAL_IMAGES:-unsplash}"
 export EDITORIAL_VOICE_DIR="${EDITORIAL_VOICE_DIR:-${EDITORIAL_ROOT}/voices}"
@@ -42,6 +50,16 @@ export EDITORIAL_VOICE_DIR="${EDITORIAL_VOICE_DIR:-${EDITORIAL_ROOT}/voices}"
 # would land it in whatever directory cron happened to start from.
 export EDITORIAL_DB="${EDITORIAL_DB:-${EDITORIAL_ROOT}/var/editorial.db}"
 export EDITORIAL_ARTIFACT_DIR="${EDITORIAL_ARTIFACT_DIR:-${EDITORIAL_ROOT}/var/artifacts}"
+
+# The site a visitor reads is the Headless project. The Editor project is
+# legacy: the weekly article used to be written there and 404 on the live site.
+export WIX_SITE_ID="${WIX_CMS_SITE_ID:-${WIX_SITE_ID:-}}"
+
+# An explicitly pinned key still wins, so an operator can force one provider.
+# With none set, the writer uses the shared chain above.
+if [[ -z "${EDITORIAL_LLM_API_KEY:-}" ]]; then
+    unset EDITORIAL_LLM_API_KEY EDITORIAL_LLM_BASE_URL EDITORIAL_LLM_MODEL
+fi
 
 if [[ -z "${WIX_API_KEY:-}" || -z "${WIX_SITE_ID:-}" ]]; then
     printf '{"completed_at":"%s","completion_status":"failed","mode":"publish","error":"WIX_API_KEY or WIX_SITE_ID is missing"}\n' \

@@ -172,24 +172,28 @@ def _editorial_packet(city, research):
 
 
 def _writer(prompt):
-    from mcp_server import config
-    from openai import OpenAI
+    from mcp_server import config, llm_chain
     instructions, _, evidence = prompt.partition("\nEVIDENCE:\n")
     # One bounded writing request with the complete research as context. A full
-    # guide regularly outlives a 45s ceiling on the shared text provider, which
+    # guide regularly outlives a 45s ceiling on a shared text provider, which
     # lost a city to APITimeoutError; allow an override.
-    client = OpenAI(api_key=config.TEXT_API_KEY, base_url=config.TEXT_BASE_URL,
-                    max_retries=0,
-                    timeout=float(os.getenv("MCP_TEXT_TIMEOUT_SECONDS") or 240))
-    response = client.chat.completions.create(
+    #
+    # This used to name a single provider, so one exhausted balance skipped
+    # every city in the same run. It now walks the shared chain: the first
+    # account that can answer writes the guide.
+    data, provider = llm_chain.chat(
         messages=[{"role": "system", "content": instructions},
                   {"role": "user", "content": evidence}],
-        model=config.TEXT_MODEL_ACTUAL, max_tokens=8000,
-        temperature=0.5, response_format={"type": "json_object"},
-        extra_body={"thinking": {"type": "disabled"}},
+        payload={"max_tokens": 8000, "temperature": 0.5,
+                 "response_format": {"type": "json_object"}},
+        timeout=float(os.getenv("MCP_TEXT_TIMEOUT_SECONDS") or 240),
     )
-    choice = response.choices[0]
-    return choice.message.content if choice.finish_reason == "stop" else None
+    choice = (data.get("choices") or [{}])[0] or {}
+    content = str((choice.get("message") or {}).get("content") or "")
+    finish = choice.get("finish_reason")
+    if finish != "stop":
+        return None
+    return content
 
 
 WRITING_PROMPT = """Write a clear, natural landing page for people considering homes in this city.

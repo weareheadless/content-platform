@@ -164,7 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("/REAIupdate/data"))
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--site-id", default=os.getenv("WIX_SITE_ID", ""))
+    # The Headless project owns the pages and the blog the live site serves.
+    # Defaulting to WIX_SITE_ID pointed the weekly article at the legacy Editor
+    # project, where it was written and published but never read by anyone.
+    parser.add_argument(
+        "--site-id",
+        default=os.getenv("WIX_CMS_SITE_ID") or os.getenv("WIX_SITE_ID", ""),
+    )
     parser.add_argument("--period", default="")
     args = parser.parse_args(argv)
     brief = build_brief(args.data_dir, now=datetime.now(timezone.utc),

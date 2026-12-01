@@ -38,6 +38,15 @@ if ! /usr/bin/flock -w "${MARKET_DATA_WAIT_SECONDS:-10800}" "${MARKET_DATA_LOCK_
 fi
 
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+# The three model keys are host configuration, shared by every job on this box.
+# Without this the guide writer had one account, and the week its balance ran
+# out every city was skipped with `APIStatusError`.
+if [[ -f /SOCIAL/configs/llm.env ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /SOCIAL/configs/llm.env
+    set +a
+fi
 # Grounded research provider for the weekly refresh. DeepSeek returns canonical
 # source URLs and does not fail on Gemini capacity spikes (503), which skipped
 # this chain twice in October.

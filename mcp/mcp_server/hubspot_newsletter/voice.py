@@ -20,6 +20,7 @@ from typing import Any
 
 from openai import OpenAI
 
+from .. import llm_chain
 from .config import Settings
 from .exceptions import NewsletterCopyError
 
@@ -104,39 +105,76 @@ reading it in full that this letter cannot give them, otherwise leave it out.
 class CopyWriter:
     def __init__(self, settings: Settings, *, client: OpenAI | None = None):
         self.settings = settings
-        if client is not None:
-            self.client = client
-        else:
-            key, base, _model = settings.copy_credentials()
-            self.client = OpenAI(api_key=key, base_url=base)
+        self.client = client
+        self._providers: list[llm_chain.Provider] | None = None
+        if client is None:
+            # A pinned provider still works, but the default is the shared chain:
+            # one exhausted account must not skip the week's letter. The chain is
+            # resolved lazily so a test that injects a client never reads the
+            # host key file.
+            key, base, model = settings.copy_credentials()
+            self._providers = [
+                llm_chain.Provider(
+                    name=settings.copy_provider, base_url=base, api_key=key, model=model
+                )
+            ]
+
+    @property
+    def providers(self) -> list[llm_chain.Provider]:
+        if self._providers is not None:
+            return self._providers
+        self._providers = llm_chain.chain()
+        return self._providers
 
     def compose(self, dossier: dict) -> dict[str, Any]:
         last_error: Exception | None = None
         for attempt in (1, 2):
             try:
-                response = self.client.chat.completions.create(
-                    model=self.settings.copy_model,
-                    max_tokens=int(os.getenv("HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS") or 32000),
-                    temperature=0.6,
+                if self.client is not None:
+                    response = self.client.chat.completions.create(
+                        model=self.settings.copy_model,
+                        max_tokens=int(os.getenv("HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS") or 32000),
+                        temperature=0.6,
+                        messages=[
+                            {"role": "system", "content": SYSTEM},
+                            {"role": "user", "content": INSTRUCTIONS + "\n\nMATERIAL:\n" +
+                             json.dumps(dossier, ensure_ascii=False)},
+                        ],
+                    )
+                    choice = response.choices[0]
+                    content = (choice.message.content or "").strip()
+                    if not content:
+                        details = getattr(response.usage, "completion_tokens_details", None)
+                        raise NewsletterCopyError(
+                            "model returned no content "
+                            f"(finish_reason={choice.finish_reason}, "
+                            f"reasoning_tokens={getattr(details, 'reasoning_tokens', None)})"
+                        )
+                    return _parse(content)
+                data, provider = llm_chain.chat(
+                    payload={
+                        "max_tokens": int(os.getenv("HUBSPOT_NEWSLETTER_COPY_MAX_TOKENS") or 32000),
+                        "temperature": 0.6,
+                    },
                     messages=[
                         {"role": "system", "content": SYSTEM},
                         {"role": "user", "content": INSTRUCTIONS + "\n\nMATERIAL:\n" +
                          json.dumps(dossier, ensure_ascii=False)},
                     ],
+                    providers=self.providers,
                 )
-                choice = response.choices[0]
-                content = (choice.message.content or "").strip()
+                content = llm_chain.content_of(data).strip()
                 if not content:
-                    # A reasoning model can spend the whole completion budget on
-                    # thinking and return "" with finish_reason=length. Name that
-                    # instead of surfacing a bare parse failure.
-                    details = getattr(response.usage, "completion_tokens_details", None)
+                    choice = (data.get("choices") or [{}])[0] or {}
                     raise NewsletterCopyError(
                         "model returned no content "
-                        f"(finish_reason={choice.finish_reason}, "
-                        f"reasoning_tokens={getattr(details, 'reasoning_tokens', None)})"
+                        f"(finish_reason={choice.get('finish_reason')}, provider={provider.name})"
                     )
+                log.info("newsletter copy written by %s (%s)", provider.name, provider.model)
                 return _parse(content)
+            except llm_chain.LLMUnavailable as exc:
+                # Re-asking the same accounts cannot help; say why and stop.
+                raise NewsletterCopyError(f"newsletter composition failed: {exc}") from exc
             except Exception as exc:  # noqa: BLE001 - one retry, then surface it
                 last_error = exc
                 log.warning("compose attempt %d failed: %s", attempt, exc)
