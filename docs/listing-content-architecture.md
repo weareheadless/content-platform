@@ -5,15 +5,125 @@ Written: 2026-12-01. Revised same day after mapping every repository involved.
 Scope: how content is produced, stored and rendered for Casamigo listing pages,
 and where each part of that lives across the repositories on this host.
 
-This document is both the plan and the map. Section 1 exists because the pieces
-were spread across five repositories, two of which nobody had named, and that
-confusion is itself a cause of the unmaintainability it describes.
+This document is both the plan and the map.
 
-Read section 1 first if you are picking this up cold: it names every repository, what each really is, and the one decision (listings are not articles) that shapes everything after it.
+**If you are picking this up cold, read in this order:**
+
+1. **§1** — measure the `reaiupdate`/`mcp` cycle. Reading only. It decides whether
+   the extraction pipeline is repaired or rebuilt, and nothing else should start
+   before it is done.
+2. **§2** — what each repository really is, and the one decision that shapes
+   everything after it: listings are not articles.
+3. **§10** — the order of work.
+
+The document exists in this shape because the pieces were spread across five
+repositories, two of which nobody had named, and that confusion is itself a cause
+of the unmaintainability it describes.
 
 ---
 
-## 1. The repositories, and what each really is
+## 1. FIRST ACTION: measure the `reaiupdate` / `mcp` cycle
+
+**Do this before anything else in this document.** It is reading, not surgery. It
+decides whether the extraction pipeline is repaired or rebuilt, and everything
+after it depends on that answer.
+
+### 1.1 The situation, measured 2026-12-01
+
+`/srv/content-platform` holds two Python trees that are supposed to be legacy and
+replacement, but are mutually dependent:
+
+| | `reaiupdate/` | `mcp/` |
+| --- | --- | --- |
+| Python files | 149 | 155 |
+| Stated role | the older research/editorial pipeline | the MCP server |
+| Actual role | research, editorial, Wix publishing, listing import | MCP server, scanner, extraction, jobs |
+| Imports the other | 11 references | 34 references |
+
+`mcp/` genuinely speaks MCP (`mcp.server.mcpserver`, stdio and streamable HTTP on
+:8765), so its name is accurate. The failure is different: **it cannot run without
+the legacy tree**, which is why it never became a standalone MCP.
+
+Both sides also own overlapping work — price scanning, extraction and
+classification exist in both (`mcp/mcp_server/scan_service.py`,
+`price_sqm.py`, `extractor.py`, `classifier.py` versus
+`reaiupdate/intelligence/`).
+
+**A cycle cannot be retired.** Every attempt to delete one side breaks the other,
+which is why this has stayed unfinished across two rebuild attempts.
+
+### 1.2 The measurement to perform
+
+Classify all 45 cross-references into three buckets. Write the result into this
+section before writing any code.
+
+1. **Shared utility** — config, db, llm chain, job service, logging. These are not
+   business logic and can move into one shared package both sides import. Expected
+   to be the majority.
+2. **Duplicated logic** — the same job implemented on both sides (price scanning,
+   extraction, classification). This is the real overlap and must be resolved to
+   one owner.
+3. **Accidental** — a single script reaching across for a helper it should own, or
+   a leftover import after a function moved.
+
+### 1.3 Deliverable of the measurement
+
+A table in this document listing every reference with its bucket, and a verdict on
+the central question:
+
+> **Can the cycle be broken cheaply enough to keep the existing code, or does the
+> extraction pipeline need rebuilding?**
+
+### 1.4 Current position (recorded, to be tested by 1.2)
+
+The working assumption is **rebuild, not repair**:
+
+> Building something clean on top of this mess will not work. We need a clean
+> pipeline writing to a database, from which listings are served to Casamigo, Wix,
+> other websites, and MCP.
+
+The reasoning that supports it: a cycle of 45 references between two 150-file
+trees, with duplicated scanning and extraction on both sides, is not a seam to
+tidy. Layering a new pipeline on top would inherit the tangle. But this position
+is a hypothesis until 1.2 measures it — a cycle where 40 of the 45 are shared
+utilities is a different proposition from one where they are duplicated business
+logic. **Do not start a rebuild before the table in 1.3 exists.**
+
+### 1.5 If the verdict is rebuild
+
+The target shape, recorded now so the measurement has a destination to test
+against:
+
+```
+     SOURCES                PIPELINE                 STORE            CONSUMERS
+  ┌──────────────┐      ┌────────────────┐      ┌──────────┐    ┌──────────────┐
+  │ price sheets │      │ extract        │      │          │    │ casamigo site│
+  │ brochures    │ ───► │ classify       │ ───► │  one DB  │ ──►│ wix         │
+  │ web research │      │ normalise      │      │          │    │ future sites │
+  │ developer    │      │ (no prose)     │      │          │    │ MCP          │
+  └──────────────┘      └────────────────┘      └──────────┘    └──────────────┘
+                                                        ▲
+                                        research + research docs write here,
+                                        nobody writes prose into the store
+```
+
+Properties this must hold:
+
+- **One store, many consumers.** Casamigo, Wix, future sites and MCP read the same
+  facts. No consumer owns a copy.
+- **Extraction produces data, never prose** (§7.2). Prose is a separate step with
+  its own inputs and its own gate.
+- **No import cycle.** The pipeline is a library with no dependency on any
+  consumer, and consumers depend on the store, not on each other.
+- **Re-runnable.** Running extraction twice on the same source is idempotent.
+- **The old trees are reference, not foundation.** During construction they keep
+  serving; they are not extended.
+
+---
+
+---
+
+## 2. The repositories, and what each really is
 
 Five repositories matter. Only three are named in a way that describes them.
 
@@ -30,7 +140,7 @@ Five repositories matter. Only three are named in a way that describes them.
 determines what every tenant serves and is under no version control at all. It
 should be treated and named as state, never as a codebase.
 
-### 1.1 What was actually found (2026-12-01)
+### 2.1 What was actually found (2026-12-01)
 
 Four findings that change the plan:
 
@@ -56,7 +166,7 @@ Four findings that change the plan:
    already documents it; the class does not exist. Casamigo's Worker exposes a
    `/api/helloada/*` bridge with POST and PUT, which is the surface it would use.
 
-### 1.2 The role each repository should have
+### 2.2 The role each repository should have
 
 Stated as a rule, because the current confusion is a naming problem more than a
 technical one:
@@ -73,7 +183,7 @@ technical one:
 - **State is state.** `site-agent-api` is runtime data with a backup policy, not a
   codebase with a release.
 
-### 1.3 Decision: listings are not articles
+### 2.3 Decision: listings are not articles
 
 Editorial writes **blog articles for Wix, and will later write for more sites.**
 Listings stay separate, deliberately, and this is the most important boundary in
@@ -90,7 +200,7 @@ They are different problems and should not share a writer:
 | Failure | it reads badly | it asserts something untrue |
 
 An article may be a little stale and still be a good article. A listing with a
-two-year-old price is not stale prose, it is a false claim (§7). That asymmetry is
+two-year-old price is not stale prose, it is a false claim (§8). That asymmetry is
 why listings need their own pipeline, their own gate, and their own contract.
 
 **Editorial may absorb listing synthesis later** once its adapter registry and
@@ -100,7 +210,9 @@ as a parallel system.
 
 ---
 
-## 2. The problem this replaces
+---
+
+## 3. The problem this replaces
 
 The listing page is being remade because the previous attempt became
 unmaintainable. The diagnosis matters, because the fix has to address it rather
@@ -136,7 +248,9 @@ work disappears rather than moving.
 
 ---
 
-## 3. Current state (measured, 2026-12-01)
+---
+
+## 4. Current state (measured, 2026-12-01)
 
 Catalogue: **365 published listings**, 468 total `products` rows, 13 cities.
 
@@ -185,7 +299,9 @@ Median age of a price list: **118 days**. Oldest: **1,624 days (4.4 years)**.
 
 ---
 
-## 4. The design
+---
+
+## 5. The design
 
 Four layers. Only the fourth generates text per listing, and only the first is
 scheduled.
@@ -220,7 +336,7 @@ scheduled.
 
 A listing page is an **assembly** of the four, not a document to be parsed.
 
-### 4.1 Research layer (shared, slow)
+### 5.1 Research layer (shared, slow)
 
 Two document types, both keyed and shared, both read at render.
 
@@ -241,7 +357,7 @@ descriptions of the same developer will.
 Both documents carry an `as_of`. The page states it. A stale brief is visible as
 stale rather than silently assumed current.
 
-### 4.2 Computation layer (no model)
+### 5.2 Computation layer (no model)
 
 Everything that is arithmetic over data already held. This is where the
 "analysis for one-bedrooms in Tulum" lives — **it is not a research module and must
@@ -257,11 +373,11 @@ Rationale: a model asked to restate a median will restate it differently on ever
 run. That is the drift problem already observed in the memo prose. Arithmetic does
 not drift.
 
-**Open question to resolve before migration** (§11): whether `pulse_metrics`
+**Open question to resolve before migration** (§13): whether `pulse_metrics`
 coverage is sufficient for every listing to get a cohort verdict, or whether some
 listings fall back to the "no verdict" state.
 
-### 4.3 Asset facts (per listing, deterministic)
+### 5.3 Asset facts (per listing, deterministic)
 
 Already extracted; already stored as `product_attributes`. Price, unit mix, size
 range, HOA, delivery status, amenities, services, financing, closing costs,
@@ -278,7 +394,7 @@ frontend needs `RichBlock` and a cascade of overrides.
 renders them. If a calculator is genuinely needed, it is one component in the
 website, not a script embedded in a data field.
 
-### 4.4 Synthesis (per listing, generated, rare)
+### 5.4 Synthesis (per listing, generated, rare)
 
 The only text a model writes per listing: the paragraph that is genuinely about
 this building rather than its city or its cohort. It receives:
@@ -298,7 +414,9 @@ smallest.
 
 ---
 
-## 5. Why this is cheaper and more maintainable
+---
+
+## 6. Why this is cheaper and more maintainable
 
 ### Calls
 
@@ -333,12 +451,14 @@ That is ~505 lines removed rather than 500 more added. This is the explicit goal
 
 ---
 
-## 6. Extraction: three jobs, not one
+---
+
+## 7. Extraction: three jobs, not one
 
 This section is written to be executed, not admired. It records the measured state,
 the split that must be respected, and the order to work in.
 
-### 6.1 Measured state (2026-12-01)
+### 7.1 Measured state (2026-12-01)
 
 `product_attributes` holds 33 distinct keys. Five of them carry raw HTML with the
 generator's presentation baked into the value:
@@ -363,7 +483,7 @@ text), `neighbourhood-pois` (352, JSON), `price-per-sqm-by-typology` (229, JSON)
 (346, text). The problem is not the storage. It is that there is no contract saying
 which attributes are typed data and which are documents.
 
-### 6.2 The three jobs that must stay separate
+### 7.2 The three jobs that must stay separate
 
 Merging these is how the original pipeline became unmaintainable. They have
 different triggers, different failure modes, and different inputs.
@@ -381,11 +501,11 @@ re-runnable on its own; today `sourceKind` is empty on all 3,223 media records a
 classification happens at render instead, which is why `image-kind.ts` exists.
 
 **3. NOT extraction: turning facts into prose.**
-That is synthesis (§4.4). The moment extraction owns writing, it starts making
+That is synthesis (§5.4). The moment extraction owns writing, it starts making
 judgement calls and inherits the failure mode of the memo generator. Keep it out of
 this pipeline entirely.
 
-### 6.3 The dependency graph (enforce this)
+### 7.3 The dependency graph (enforce this)
 
 | Trigger | Re-runs | Must not re-run |
 | --- | --- | --- |
@@ -399,7 +519,7 @@ this pipeline entirely.
 If an implementation cannot be made to respect this table, the layering is wrong.
 This table is the acceptance test for the architecture.
 
-### 6.4 Target contract for the five HTML attributes
+### 7.4 Target contract for the five HTML attributes
 
 The point is to delete `RichBlock` and the `!important` overrides, not to move them.
 Each becomes typed values; the page renders them.
@@ -411,7 +531,7 @@ closing:    { items: [{ label, amount, currency }], totalOneTime: number,
               notes: string, asOf: date }
 financing:  { plans: [{ label, downPercent, terms, notes }] }
 intro:      plain prose, no markup
-memo:       superseded by synthesis (§4.4) — do not migrate, retire
+memo:       superseded by synthesis (§5.4) — do not migrate, retire
 ```
 
 The closing-costs **calculator is not data**. It is one presentational component:
@@ -421,7 +541,7 @@ copies of a program in the database is the defect; a single component is the fix
 `closing-costs-html` is the hardest and the highest value: it is the only one with
 executable content, and the only one where the page currently injects script.
 
-### 6.5 Migration sequence
+### 7.5 Migration sequence
 
 Do not start with the fleet. Each phase has a gate.
 
@@ -448,7 +568,7 @@ not noise. Only after a clean batch does a full backfill make sense.
 **E5 — retire.** Drop the `-html` reads, then the columns. Not before E3 has passed
 for every attribute being retired.
 
-### 6.6 Traps that already cost time
+### 7.6 Traps that already cost time
 
 - **`RichBlock` re-injects `<script>` tags deliberately.** It is not decorative; the
   closing-costs calculator depends on it. Removing it before the calculator is a
@@ -465,7 +585,7 @@ for every attribute being retired.
   overwrites; before backfill, prove a second run of the same document produces
   byte-identical output.
 
-### 6.7 Acceptance for this section
+### 7.7 Acceptance for this section
 
 - [ ] No attribute value contains `<script>`.
 - [ ] No attribute value contains `style=`.
@@ -478,7 +598,9 @@ for every attribute being retired.
 
 ---
 
-## 7. Freshness: the gate
+---
+
+## 8. Freshness: the gate
 
 Independent of the module split, and buildable first.
 
@@ -504,7 +626,9 @@ know. The page needs a defined "no verdict" state.
 
 ---
 
-## 8. Build and test before migrating
+---
+
+## 9. Build and test before migrating
 
 The whole point of this document is that the pipeline is defined and proven
 **before** the 365 listings are touched.
@@ -565,15 +689,23 @@ Only after this does a fleet migration make sense.
 
 ---
 
-## 9. Order of work (read this first after compaction)
+---
 
-Three pipelines are in scope: **extraction** (§6), **research/content** (§4), and
-**design** (§10). They are not equally urgent and they are not independent, because
+## 10. Order of work (read this first after compaction)
+
+Three pipelines are in scope: **extraction** (§7), **research/content** (§5), and
+**design** (§11). They are not equally urgent and they are not independent, because
 all three meet at one contract. Do them in this order.
 
 ### Why this order
 
-**The contract comes first, and it is shared.** Extraction produces typed facts;
+**The measurement comes first, and it decides everything.** The
+`reaiupdate`/`mcp` cycle (§1) determines whether the extraction pipeline is repaired
+or rebuilt. Renaming directories or splitting repositories before that answer is
+guessing, and the last two attempts at this stopped precisely because nobody had
+measured the cycle.
+
+**The contract comes first among the build steps, and it is shared.** Extraction produces typed facts;
 research produces shared documents; synthesis produces prose; the design renders all
 three. If the contract is not settled, every pipeline invents its own shapes and the
 page grows a repair layer for each — which is exactly the 505 lines already written.
@@ -599,18 +731,21 @@ Two tracks run in parallel, because they do not touch each other: the
 **articles track** (Wix, editorial) and the **listings track** (Casamigo).
 
 ```
+STEP ZERO  (§1)  measure the reaiupdate/mcp cycle. Reading only. Blocks the
+                 rebuild decision. Do not rename, split or delete before this.
+
 ARTICLES TRACK                                (no listing risk)
 A1. RENAME      content-platform split into editorial-briefs/ and listing-imports/
-A2. SEAM        brief takes --tenant/--adapter; EDITORIAL_ADAPTERS is read (§11.2 C)
+A2. SEAM        brief takes --tenant/--adapter; EDITORIAL_ADAPTERS is read (§12.2 C)
 A3. ADAPTER     payload adapter, proven on one article
-A4. STATE       site-agent-api documented as state (§11.2 D)
+A4. STATE       site-agent-api documented as state (§12.2 D)
 
 LISTINGS TRACK
 0.  CONTRACT    typed shapes for facts, research docs, synthesis. No code runs.
 1.  GATE        freshness rule live. Independent. Small. Ships alone.
-2.  EXTRACTION  E0 to E5 (§6.5). Unblocks design.
+2.  EXTRACTION  E0 to E5 (§7.5). Unblocks design.
 3.  RESEARCH    city brief as-is; developer profile added; synthesis scoped and
-                keyed. One listing end to end (§8, phases 1 to 3).
+                keyed. One listing end to end (§9, phases 1 to 3).
 4.  DESIGN      rebuild the page against typed facts. Delete RichBlock,
                 memo-voice, memo-sections, image-kind.
 5.  FLEET       migrate only after a measured batch comparison.
@@ -639,7 +774,9 @@ satisfied by adding a layer.
 
 ---
 
-## 10. Pages and design are a separate pipeline
+---
+
+## 11. Pages and design are a separate pipeline
 
 This is the other half of the architecture, and it must be decided now rather than
 discovered later. Content research and page/design generation are **not the same
@@ -694,7 +831,7 @@ have data**, never the page's structure, styling or behaviour.
 - The component tree for a listing: hero, fact rail, verdict, spread, chapters,
   caveats, footer.
 - Which section renders when data is present, and the explicit **empty state** when
-  it is not (this is what makes the gate of §7 possible).
+  it is not (this is what makes the gate of §8 possible).
 - All typography, spacing, colour, responsive behaviour and motion.
 - The assembly order: which research document or derived value feeds which
   section.
@@ -713,7 +850,7 @@ have data**, never the page's structure, styling or behaviour.
 
 ### The one place they meet
 
-The **assembly** in §4: at render, the page reads the listing's facts, the shared
+The **assembly** in §5: at render, the page reads the listing's facts, the shared
 research documents, the computed verdict, and the synthesis prose, and lays them
 out. This is a read. It has no side effects, no generation, and no knowledge of how
 any of those documents were produced.
@@ -734,12 +871,14 @@ and the design can be rebuilt without regenerating a single listing.
 
 ---
 
-## 11. The restructure, done once
+---
+
+## 12. The restructure, done once
 
 This is the part that answers "make it clean and manageable". It is deliberately
 small: renaming, moving, and deleting. No new system.
 
-### 11.1 The target
+### 12.1 The target
 
 ```
 PLATFORM      site-agent          how content becomes a site; the runtime
@@ -752,7 +891,7 @@ STATE         site-agent-api      runtime data, backed up, never a codebase
 Each has one job and one reason to change. Content never moves upward into the
 platform; design never moves upward into the writer.
 
-### 11.2 The moves
+### 12.2 The moves
 
 **A. Rename `content-platform` to what it is.**
 It is a research and import repository. It currently suggests it is *the* content
@@ -779,30 +918,30 @@ what must be backed up (`tenants.json`, each `tenant.env`), and that tenant
 checkouts inside it are disposable clones.
 
 **E. Retire the listing memo generator, do not refactor it.**
-`generate_investment_brief.py` is replaced by §4.4 synthesis. Migrating its HTML
-(§6.4) would preserve the thing this plan removes.
+`generate_investment_brief.py` is replaced by §5.4 synthesis. Migrating its HTML
+(§7.4) would preserve the thing this plan removes.
 
-### 11.3 What stays separate, and why
+### 12.3 What stays separate, and why
 
-**Listings are not articles** (§1.3). Editorial writes articles for Wix now and
+**Listings are not articles** (§2.3). Editorial writes articles for Wix now and
 other sites later. Listings keep their own pipeline, contract and gate. They may
 converge later — when they do, a listing arrives as a brief shape plus a `payload`
 adapter, not as a fourth system.
 
-### 11.4 Order, and what must not happen
+### 12.4 Order, and what must not happen
 
 1. Rename and split directories (11.2 A, B). No behaviour change.
 2. Finish the dispatch seam (11.2 C). Articles only; listings untouched.
 3. `payload` adapter, proven on one article for a Casamigo route.
 4. Document state (11.2 D).
-5. Then the listing work in §9.
+5. Then the listing work in §10.
 
 **Must not happen:** moving listing generation into `casamigo-web` (each site
 would then carry its own pipeline); adding a second editorial system for Casamigo;
 or a bulk repository reorganisation before one article has been published through
 a non-Wix adapter.
 
-### 11.5 Acceptance
+### 12.5 Acceptance
 
 - [ ] No script hardcodes a tenant or an adapter id.
 - [ ] `EDITORIAL_ADAPTERS` is read by something.
@@ -813,7 +952,9 @@ a non-Wix adapter.
 
 ---
 
-## 12. Open questions
+---
+
+## 13. Open questions
 
 1. **Cohort coverage.** How many of the 365 listings have a usable
    `pulse_metrics` row for their unit type and city? Listings without one cannot
@@ -846,7 +987,7 @@ a non-Wix adapter.
    per listing (once per locale) or is translated from a single output, and record
    the cost difference.
 
-7. **The rename in §11.2 A.** `content-platform` should become something like
+7. **The rename in §12.2 A.** `content-platform` should become something like
    `market-research`. Confirm the name before it happens, because renaming twice is
    worse than living with a bad name once. Every reference is
    environment-configured, so the change is cheap — but it is not reversible
@@ -854,12 +995,14 @@ a non-Wix adapter.
 
 8. **Whether Casamigo articles go through editorial at all.** Casamigo has a journal
    (`CasamigoArticle`, `CasamigoJournal`). If those are to be written by the shared
-   editorial system, the `payload` adapter in §11.2 C is the path, and it should be
+   editorial system, the `payload` adapter in §12.2 C is the path, and it should be
    proven on a real Casamigo article rather than a test one.
 
 ---
 
-## 13. What this explicitly does not do
+---
+
+## 14. What this explicitly does not do
 
 - It does not regenerate every listing when the pipeline changes. Migration is a
   measured batch, then a decision.
@@ -871,7 +1014,9 @@ a non-Wix adapter.
 
 ---
 
-## 14. One-line summary
+---
+
+## 15. One-line summary
 
 **Research is shared and slow; positioning is arithmetic; facts are extracted; only
 the paragraph about this specific building is generated, and only when its inputs
