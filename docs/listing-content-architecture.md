@@ -14,7 +14,10 @@ This document is both the plan and the map.
    before it is done.
 2. **§2** — what each repository really is, and the one decision that shapes
    everything after it: listings are not articles.
-3. **§10** — the order of work.
+3. **§5.5** — the store. This is the decision the rest depends on: a central store
+   as the record, each tenant's D1 as a published copy. A website cannot read a
+   central database at render, so any plan saying otherwise is unbuildable here.
+4. **§10** — the order of work, and **§13** for effort and rollback.
 
 The document exists in this shape because the pieces were spread across five
 repositories, two of which nobody had named, and that confusion is itself a cause
@@ -95,22 +98,27 @@ The target shape, recorded now so the measurement has a destination to test
 against:
 
 ```
-     SOURCES                PIPELINE                 STORE            CONSUMERS
-  ┌──────────────┐      ┌────────────────┐      ┌──────────┐    ┌──────────────┐
-  │ price sheets │      │ extract        │      │          │    │ casamigo site│
-  │ brochures    │ ───► │ classify       │ ───► │  one DB  │ ──►│ wix         │
-  │ web research │      │ normalise      │      │          │    │ future sites │
-  │ developer    │      │ (no prose)     │      │          │    │ MCP          │
-  └──────────────┘      └────────────────┘      └──────────┘    └──────────────┘
-                                                        ▲
-                                        research + research docs write here,
-                                        nobody writes prose into the store
+   SOURCES            PIPELINE              STORE           SYNC         SERVED
+ ┌────────────┐   ┌───────────────┐   ┌────────────┐   ┌─────────┐  ┌────────────┐
+ │price sheets│   │ extract       │   │            │   │ publish │  │ tenant D1  │
+ │brochures   │──►│ classify      │──►│  store     │──►│ to each │─►│  └►Payload │
+ │web research│   │ normalise     │   │ (record)   │   │ tenant  │  │  └►page    │
+ │developer   │   │ (no prose)    │   │            │   └─────────┘  └────────────┘
+ └────────────┘   └───────────────┘   └────────────┘
+                                            │
+                                            └──► MCP reads the store directly
 ```
+
+A website cannot read the store at render: every tenant runs its own Worker and D1,
+and that isolation is deliberate. The store is the record; each tenant's D1 is a
+published copy. See §5.5 for the full contract.
 
 Properties this must hold:
 
-- **One store, many consumers.** Casamigo, Wix, future sites and MCP read the same
-  facts. No consumer owns a copy.
+- **One store, one copy per consumer that needs one.** Casamigo and future sites
+  read a published copy in their own D1 (§5.5); MCP reads the store directly; Wix
+  is written to by an adapter. No consumer owns the *pipeline*, and no website
+  queries the store at render.
 - **Extraction produces data, never prose** (§7.2). Prose is a separate step with
   its own inputs and its own gate.
 - **No import cycle.** The pipeline is a library with no dependency on any
@@ -365,7 +373,16 @@ not be an LLM call.**
 
 - `marketVerdict()` positions a listing's price/m² against the city cohort for its
   unit type, using `pulse_metrics`.
-- The verdict sentence is generated from a template over those numbers.
+- The verdict is presented primarily as a **computed fact**, not as prose: this
+  listing's price per m², the cohort median, and the quartile band it falls in.
+  Wording is a short framing sentence around those numbers, not the substance.
+
+  **A fixed sentence with only the digits changed is the SEO duplication problem
+  returning by another route** — 192 Tulum listings all saying "X% above the
+  one-bedroom median" is a template to a reader and to a crawler. The computed
+  figures, the band, and the position on the axis carry the meaning; the sentence
+  is kept short precisely so there is less of it to be duplicated. If the wording
+  ever becomes the main content of the section, the design has drifted.
 - Any derived figure (price per m², spread against median, quartile position) is
   computed, never stored and never written by a model.
 
@@ -411,6 +428,103 @@ brief for its city, a new profile for its developer. Not on a timer.
 
 This is the layer that scales with listing count, and it is deliberately the
 smallest.
+
+### 5.5 The store: where facts live, and where they are served
+
+This section was missing and it is the one that decides everything else. It is
+settled here rather than left open.
+
+#### The constraint that decides it
+
+Every tenant runs its own Worker and its own D1 (`helloada-casamigo`,
+`helloada-casamigo-mail`). That isolation is deliberate and is part of the
+platform contract: a tenant's runtime cannot reach another tenant's data, and a
+Worker serves from its own bindings.
+
+Therefore **a website can never read a central database at render time.** "One DB
+that every site reads" is not buildable on this platform, and any plan that says
+it is a plan that will be abandoned at the first deployment.
+
+#### The resolution: store upstream, copy downstream
+
+```
+  SOURCES           STORE (central)          SYNC            SERVED (per tenant)
+  ─────────         ────────────────         ────            ────────────────────
+  price sheets  ──► listing facts       ──►  publish    ──►  tenant D1 ──► Payload
+  brochures         research docs           (idempotent)      ▲                │
+  web research      classification                            │                ▼
+  developer         synthesis text                     MCP reads          listing page
+                    audit trail                        the store          (render)
+```
+
+- **The store is the system of record.** Extraction, research and synthesis write
+  here and only here. It is where re-running is idempotent and where the audit
+  trail lives.
+- **The tenant's D1 is a published copy.** A sync step pushes the facts that tenant
+  needs into its own D1, where Payload serves them exactly as it does today. The
+  website's render path does **not** change — this is the single most important
+  property of this design, because it means the rebuild does not require touching
+  every Worker.
+- **MCP reads the store directly.** It is a tool server, not a request-serving
+  runtime, so central read is correct for it.
+- **Wix does not read the store.** The editorial adapter writes outward to Wix, as
+  it already does.
+
+#### Why this is the right shape, not a compromise
+
+The existing importers already work this way. `import_listing_facts.py` reads from
+an export and `POST`s facts to `https://www.casamigo.net/api/workspace/content`
+with the tenant's bearer token. The push-a-copy model is therefore not new
+invention — it is the model already in production, with the store inserted behind
+it so that the copy is generated rather than scraped.
+
+That also means the migration is incremental by construction: each fact can be
+moved from "scraped and pushed" to "read from the store and pushed" without any
+change to the consuming end, and without a fleet-wide cutover.
+
+#### What the store must hold
+
+Four kinds of record, with different lifetimes. Do not flatten them into one table.
+
+| Record | Key | Written by | Lifespan |
+| --- | --- | --- | --- |
+| `source_document` | content hash | importer, once | permanent — the evidence |
+| `listing_fact` | listing + key + as-of | extraction | superseded, never deleted |
+| `research_document` | kind + key (city slug, developer) | research jobs | superseded, dated |
+| `synthesis` | listing + inputs hash | synthesis | regenerated when inputs change |
+| `publish_receipt` | tenant + version | sync | permanent — what was served, when |
+
+Design rules:
+
+- **Nothing is deleted, only superseded.** A price that changed is history, and the
+  freshness gate (§8) needs to know when a fact was true.
+- **Every fact carries `as_of` and its `source_document`.** Provenance is a column,
+  not a convention.
+- **The store has no presentation.** No HTML, no CSS, no prose in a fact table.
+- **The store is not tenant-scoped.** It holds the catalogue once; tenancy is a
+  property of the *copy*, not of the fact. Casamigo and any future site selling the
+  same development read the same record.
+
+#### The sync contract
+
+- One writer per tenant copy, so two processes cannot interleave.
+- Sync is idempotent and keyed by `(tenant, record, version)`; a re-run produces no
+  change.
+- A failed sync leaves the previous copy intact and records the failure. A tenant
+  never serves a half-written catalogue.
+- The copy records which store version produced it (the `publish_receipt`), so
+  "what is Casamigo serving and from which facts" is always answerable.
+
+#### What this explicitly rejects
+
+- **A central DB read at render.** Blocked by the tenant model; would need every
+  Worker rewritten and would breach tenant isolation.
+- **Payload as the system of record.** It is the *serving* layer for one tenant. If
+  it were also the record, every new consumer would need a Payload-compatible
+  writer and the catalogue would exist once per tenant.
+- **Per-tenant copies of the pipeline.** The extraction runs once, centrally; only
+  the output is copied.
+
 
 ---
 
@@ -499,6 +613,25 @@ Is this image a photograph, a render, a showroom, or a construction photo? Writt
 to `media.sourceKind` at import. It has nothing to do with prices and must be
 re-runnable on its own; today `sourceKind` is empty on all 3,223 media records and
 classification happens at render instead, which is why `image-kind.ts` exists.
+
+**2b. Media is a pipeline in its own right, not a field.**
+A listing is roughly a third images, and the media path has its own store, its own
+failures and its own consumers (§5.5). What it must own:
+
+| Concern | Today | Target |
+| --- | --- | --- |
+| Bytes | R2 (`helloada-casamigo-media`), copied per tenant | one bucket, referenced not copied |
+| What it is | `sourceKind` empty; guessed at render | classified once at import |
+| Alt text | locale table, often absent | required for every published image |
+| Dimensions | present (`width`, `height`) | preserved; used for layout without shifting |
+| Unanalysed | 661 of 3,223 never analysed | known, and treated as "unknown kind", not "photograph" |
+
+Rules, matching the rest of the design: media records live in the store keyed by
+content hash so one photograph used by two listings is stored once; classification
+is re-runnable independently of price extraction; and a tenant copy references the
+image rather than owning a second upload. `image-kind.ts` disappears from the
+render path when `sourceKind` is populated, exactly as `RichBlock` disappears when
+facts are typed.
 
 **3. NOT extraction: turning facts into prose.**
 That is synthesis (§5.4). The moment extraction owns writing, it starts making
@@ -954,7 +1087,69 @@ a non-Wix adapter.
 
 ---
 
-## 13. Open questions
+## 13. Scale, effort, and what runs meanwhile
+
+Two questions a plan has to answer and this one did not: how big is the rebuild,
+and what serves readers while it happens.
+
+### 13.1 Effort, as an order of magnitude
+
+Estimates are ranges because they are honest ranges, not because they are vague.
+They assume one person working steadily and exclude review latency.
+
+| Work | Scope | Rough effort |
+| --- | --- | --- |
+| §1 cycle measurement | reading 45 references, writing the table | 1 day |
+| Store schema + migrations | 5 record types, keys, as-of columns | 2–3 days |
+| Extraction rewrite | read 1 document type → typed facts, idempotent | 1–2 weeks |
+| Sync to tenant D1 | idempotent publish, receipts, failure handling | 3–5 days |
+| Gate (§8) | one predicate, one empty state, whole catalogue | 2–3 days |
+| One listing end to end | contract, synthesis, page with repair layers deleted | 1 week |
+| Media classification backfill | 3,223 records, write `sourceKind` | 2–4 days |
+| Design rebuild against typed facts | delete 505 lines, rewire components | 1 week |
+
+**Roughly 6–8 weeks** for the listings track to the point where one listing works
+end to end and the gate is live. Not a fortnight, not a season. The articles track
+(§12) is a separate 1–2 weeks and blocks nothing.
+
+The number that matters is not the total: it is that **every row above is
+independently shippable.** Nothing requires the whole 8 weeks before producing
+value, which is the property the previous attempt lacked.
+
+### 13.2 What serves readers during the rebuild
+
+The old trees keep serving, unmodified, for the whole period. This is not
+hand-waving: nothing in this plan requires changing the render path of a live
+listing.
+
+- The current pipeline keeps producing memos. They remain wrong where the evidence
+  is stale — which the gate (§8) fixes inside the first week, independently.
+- New facts move to the store and are published to tenant D1 behind the existing
+  Payload contract, so pages do not change during migration.
+- The design rebuild is last and happens against a page that already has typed
+  facts.
+
+**The ordering exists so there is no moment where listings are half-migrated.**
+At every stage the site serves either the old shape or the new shape, never a
+mixture of both at the same URL.
+
+### 13.3 Rollback
+
+Each step is reversible without a fleet operation:
+
+- Store and sync: the store is additive. Stop publishing and the tenant keeps its
+  last copy, which is the previous version by construction (§5.5).
+- Typed facts: dual-write (§7.5 E1) means the `-html` fields stay populated until
+  E5, so a rollback is a read-path change, not a data recovery.
+- Design: it is one branch of one repository. Revert the merge.
+- Gate: it is a predicate. Turning it off restores the previous behaviour exactly.
+
+The one irreversible step is E5, retiring the `-html` columns — which is
+deliberately last and gated on E3 passing for every attribute.
+
+---
+
+## 14. Open questions
 
 1. **Cohort coverage.** How many of the 365 listings have a usable
    `pulse_metrics` row for their unit type and city? Listings without one cannot
@@ -976,11 +1171,12 @@ a non-Wix adapter.
    and type them later — but the target must stay typed, or the frontend keeps
    needing `RichBlock` and its overrides.
 
-5. **Where the research documents live.** Today the city brief is served from a
-   market desk endpoint. Developer profiles and any new derived documents need the
-   same treatment: one shared source, read at render. Do not copy them into
-   per-listing attributes — that recreates the staleness problem this design
-   exists to remove.
+5. ~~**Where the research documents live.**~~ **Answered by §5.5:** they live in
+   the store as `research_document` records keyed by kind and key, and are
+   published into each tenant's D1 like every other fact. They are never copied
+   into per-listing attributes, which is what created the staleness problem this
+   design removes. Open sub-question: whether the city brief keeps its current
+   market-desk endpoint as a second source, or is migrated wholesale.
 
 6. **Bilingual.** Listings publish in en and es. Research documents are currently
    English with selected Spanish translations. Decide whether synthesis runs twice
@@ -988,10 +1184,15 @@ a non-Wix adapter.
    the cost difference.
 
 7. **The rename in §12.2 A.** `content-platform` should become something like
-   `market-research`. Confirm the name before it happens, because renaming twice is
-   worse than living with a bad name once. Every reference is
-   environment-configured, so the change is cheap — but it is not reversible
-   without another settle-in period.
+   `market-research`. **Correction to an earlier claim in this document:** the
+   rename is *not* free. Runtime is cheap — six PM2 processes, eight cron jobs and
+   every venv shebang address `/REAIupdate` and `/MCP`, which are symlinks — but
+   **16 code files hardcode `/srv/content-platform` as an absolute string**, and
+   `/MCP` is referenced by every MCP process. Doing it properly means moving the
+   directory, repointing two symlinks, fixing those 16 paths in one commit, then
+   restarting PM2 and verifying. That is a window with a live service in it, not a
+   trivial edit. The higher-value first move is fixing the hardcoded paths so they
+   derive from `__file__`; after that the rename genuinely is cheap.
 
 8. **Whether Casamigo articles go through editorial at all.** Casamigo has a journal
    (`CasamigoArticle`, `CasamigoJournal`). If those are to be written by the shared
@@ -1002,7 +1203,7 @@ a non-Wix adapter.
 
 ---
 
-## 14. What this explicitly does not do
+## 15. What this explicitly does not do
 
 - It does not regenerate every listing when the pipeline changes. Migration is a
   measured batch, then a decision.
@@ -1016,7 +1217,7 @@ a non-Wix adapter.
 
 ---
 
-## 15. One-line summary
+## 16. One-line summary
 
 **Research is shared and slow; positioning is arithmetic; facts are extracted; only
 the paragraph about this specific building is generated, and only when its inputs
@@ -1026,6 +1227,10 @@ change.** The frontend assembles these four things and repairs nothing.
 generated per listing.** Content and design are independent pipelines joined by a
 read-only assembly, so a layout change never costs a regeneration and a content
 refresh never risks a visual regression.
+
+**One store as the record, one published copy per tenant.** Websites cannot read a
+central database at render, so the store holds the truth and each tenant's D1 holds
+a copy it serves. MCP reads the store; Wix is written to by an adapter.
 
 **Five repositories, one job each.** Platform serves, editorial writes articles,
 research produces evidence, the tenant owns one site, and state is state. Listings
