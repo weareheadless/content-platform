@@ -99,6 +99,155 @@ def _stories(data_dir: Path, now: datetime) -> list[dict]:
     return stories
 
 
+
+# ── The angle is the brief ────────────────────────────────────────────────
+# A model told only "separate what the reporting establishes from what remains
+# unknown" writes a survey of quotations, because that is exactly what it was
+# asked for. An angle that names the markets, the figures the reporting states
+# and the thesis the research supports is what 2026-W48 was written from, and it
+# produced an analysis. Every clause is read from the city's own packet; nothing
+# is invented, and a packet with no quantity is refused rather than padded.
+
+# A number with a unit, a percentage or a currency, as the reporting writes it.
+_QUANTITY = re.compile(
+    r"(?:"
+    r"\d[\d.,]*\s*(?:%|por ciento|percent)\b"
+    r"|\$\s?\d"
+    r"|\d[\d.,]*\s*(?:mil|millones|million|unidades|units|viviendas|desarrollos|"
+    r"projects?|departamentos|casas|hect[aá]reas|hectares)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _packet(data_dir: Path, city: str) -> dict:
+    """The city's research packet, or {} when this run has none."""
+    path = data_dir / f"{_city_key(city)}_city_research.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _clean_summary(text: object) -> str:
+    """The reporting's own prose, without the scraper's markdown."""
+    value = re.sub(r"#{1,6}\s*", " ", str(text or ""))
+    value = re.sub(r"[*_`]{2,}", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _past_headline(text: str, headline: str) -> str:
+    """The article's prose, with its own headline and byline removed.
+
+    A news summary arrives as the page's opening, headline included. Copied into
+    a brief it reads as padding and the writer quotes the headline back as
+    evidence. When the headline appears near the start, everything before it is
+    dropped; the byline that usually follows is dropped too.
+    """
+    body = (text or "").strip()
+    needle = (headline or "").strip()
+    if needle:
+        at = body.find(needle)
+        if 0 <= at <= 200:
+            body = body[at + len(needle):]
+    # "Por Gustavo Escalante 29 de nov de 2026" and its English equivalents.
+    body = re.sub(r"^\s*(?:Por|By)\s+[^.]{0,80}?\b(?:19|20)\d{2}\b\s*", "", body)
+    return body.strip()
+
+
+def _mention(line: str, headline: str) -> str:
+    """A research bullet, cut to whole sentences and to a readable length."""
+    text = _past_headline(line, headline)
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    kept = ""
+    for sentence in sentences:
+        candidate = f"{kept} {sentence}".strip()
+        if kept and len(candidate) > 420:
+            break
+        kept = candidate
+    return kept.strip()
+
+
+def _figure_sentences(text: str, headline: str, limit: int = 3,
+                      budget: int = 900) -> list[str]:
+    """Whole sentences from the packet that state a quantity.
+
+    A sentence, not a token: "las unidades vendidas pasaron de 3 mil 487 en 2023
+    a mil 711 en 2025" is an instruction a writer can build on; "3 mil 487" on
+    its own is noise, and a bare year is a date rather than a quantity.
+    """
+    out: list[str] = []
+    used = 0
+    for raw in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+        sentence = " ".join(raw.split())
+        if len(sentence) < 40 or not _QUANTITY.search(sentence) or sentence in out:
+            continue
+        sentence = _mention(sentence, headline)
+        if len(sentence) < 40 or sentence in out:
+            continue
+        if used + len(sentence) > budget:
+            continue
+        out.append(sentence)
+        used += len(sentence)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _angle_for(*, city: str, lead: dict, packet: dict) -> str:
+    """The instruction the writer is actually given, assembled from the packet."""
+    headline = str(lead.get("title") or "").rstrip(".")
+    summary = _clean_summary(lead.get("summary"))
+    figures = _figure_sentences(
+        f"{_past_headline(summary, headline)} {packet.get('deep_market_context') or ''}",
+        headline,
+    )
+    if not figures:
+        raise SystemExit(
+            f"the {city} packet carries no quantity to build an argument on; "
+            "refusing to write a survey of quotations from it"
+        )
+
+    parts = [
+        f"Write one argument, not a survey: {headline} means something specific "
+        f"for a buyer deciding whether to commit capital in {city} this cycle, "
+        "and the piece has to say what.",
+        "Build the argument on the figures the evidence actually states, and "
+        "attribute each one to the source that states it. These are the "
+        "sentences the research carries:\n- " + "\n- ".join(figures),
+    ]
+    state = str(packet.get("market_state") or "").strip()
+    thesis = " ".join(str(packet.get("market_thesis") or "").split())
+    if state or thesis:
+        parts.append(
+            "The research characterises this market as "
+            + (f"{state.lower()}. " if state else "")
+            + thesis[:400]
+        )
+    headwinds = [
+        _mention(" ".join(str(row.get("text") or "").split()), headline)
+        for row in (packet.get("headwinds") or [])[:2]
+        if isinstance(row, dict) and str(row.get("text") or "").strip()
+    ]
+    headwinds = [row for row in headwinds if row]
+    if headwinds:
+        parts.append("The pressure the research documents: " + " ".join(headwinds))
+    parts.append(
+        "Be explicit about what the reporting does not measure: do not infer a "
+        "price effect from a volume figure, and say plainly which claims are "
+        "interpretation."
+    )
+    parts.append(
+        "Leave the reader with three things they can act on: which numbers to "
+        "demand from a developer, which documents to verify before a deposit, "
+        "and what would change this reading next quarter."
+    )
+    return " ".join(part.strip() for part in parts if part.strip())
+
+
 def build_brief(data_dir: Path, *, now: datetime, site_id: str = "",
                 min_sources: int = 3, max_sources: int = 12,
                 period: str = "") -> dict:
@@ -114,12 +263,7 @@ def build_brief(data_dir: Path, *, now: datetime, site_id: str = "",
         f"{headline} — what does it mean for buyers and investors "
         f"in {city} and the wider Riviera Maya?"
     )
-    angle = (
-        f"Use this week's reported evidence for {city} and the other Riviera Maya "
-        "markets to separate what the reporting establishes from what buyers still "
-        "have to verify at the property level. Do not assert a price effect the "
-        "sources do not measure."
-    )
+    angle = _angle_for(city=city, lead=lead, packet=_packet(data_dir, city))
     urls: list[str] = []
     for story in stories:
         if story["url"] not in urls:
