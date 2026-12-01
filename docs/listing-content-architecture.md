@@ -1,8 +1,9 @@
 # Casamigo content and site architecture
 
 Status: **measured 2026-12-01 — plan revised against what is actually live.**
-The measurement (§1.3) overturned the original diagnosis; §5 records the state the
-plan now responds to. Nothing here has been migrated.
+The project is frozen because every change is expensive, not because anything is
+broken: the scanner, extraction and unit-type pricing all run. §5 records the
+measured state and §1.3 records the corrections. Nothing here has been migrated.
 Written: 2026-12-01. Revised same day after mapping every repository involved.
 Scope: how content is produced, stored and rendered for Casamigo listing pages,
 and where each part of that lives across the repositories on this host.
@@ -114,9 +115,9 @@ successfully with no `reaiupdate` module loaded at all**. `mcp/` is already
 capable of standing alone. The 34 "references" are overwhelmingly a shared
 `.env` file and shared data paths — configuration, not coupling.
 
-#### What this means for the rebuild question
+#### What the cycle classification means
 
-The diagnosis in §1.4 was **wrong**, and it was wrong in a way worth recording
+The original diagnosis was **wrong**, and it was wrong in a way worth recording
 because it drove two abandoned rebuilds. The tangle is not 45 references between
 two 150-file trees. It is:
 
@@ -126,31 +127,58 @@ two 150-file trees. It is:
 - **26 path references** to a `.env` and two data directories (`REAI_ROOT`,
   `dev_data`, `.env`) that must become configuration.
 
-That is a few days of mechanical work, not a rebuild driver. **The extraction
-pipeline is repairable, and the import graph is not the reason it is
-unmaintainable.**
+That is a few days of mechanical work, not a rebuild driver. **The import graph
+is not the reason the system is unmaintainable.** The reason is in the next
+subsection, and it took a user telling me what it actually feels like to see it.
 
-#### But the pipeline *is* broken, for a different reason
+#### `price_updater` is dead, and its death is the real story
 
-Measuring the cycle was the wrong question. The right one turned up while
-measuring it: **what is actually running?**
+It is not "unscheduled". It is 3,695 lines that nothing invokes: not cron, not PM2, not any
+script. Its only references are a comment in `orchestrator.py`'s script list, a
+test file, and a docstring elsewhere saying not to re-engineer it. It writes to
+Qdrant, which is not running. It is slow, expensive and unreliable, and it was
+replaced. **Nothing in the plan below should try to revive it.**
 
-| Finding | Evidence |
-| --- | --- |
-| `price_updater.py` (3,695 lines, the extraction engine) is not invoked by cron, PM2, or any script | `grep` across `bin/`, `scripts/`, `ecosystem.config.js` returns nothing |
-| `price_observations` last written **2026-10-06** | table `max(created_at)` |
-| `documents` extracted **2026-12-01** — today | scanner is alive, working on a different path |
-| Qdrant is not running; `price_updater` writes to it | `ss -ltnp` shows nothing on 6333 |
-| No `ops/` importer is scheduled at all | 0 cron entries; all are manual |
-| `investment-memo` reaches the site through a **manual** push | `push_listing_preview.py`, run by hand |
+**It was replaced by two simpler things, which are live:**
 
-So the real picture is not "legacy tree entangled with new tree". It is: **the
-scanner is live and extracting documents, and the path from those documents to
-the website is manual and broken.** Two systems, one of which has no scheduler,
-connected by scripts a human runs.
+| Replacement | Where | Evidence |
+| --- | --- | --- |
+| price per m² **by unit type** | `mcp_catalog.db` → `price_sqm` + `price_sqm_history` | 1,108 rows, 412 developments, 752 under 90 days, written by the scanner through `sync.py` |
+| the **developer's own price sheet**, shared rather than redrawn | `price-list-url` → the sheet panel in `ListingSpread` | the page already renders "The current price list / Open the price list" |
 
-This changes the rebuild decision, and §1.4 below records the position it actually
-supports.
+`price_observations` (2,476 rows, last written 2026-10-06) is a **legacy table
+from `price_updater`'s shape**, backfilled out of the wide `price_sqm` rows by a
+manual script. It is not the live price path and treating its age as a symptom
+was wrong. Per-listing price tables are gone by design: a price table per listing
+was the thing being replaced.
+
+#### Why the system feels frozen — the correct diagnosis
+
+> Any update is too complicated, so it became hard to move on with the website.
+
+That is not a scheduling problem and it is not an import-cycle problem. It is a
+**cost-of-change** problem, and the measurement shows exactly where the cost is:
+
+| What a change touches | Cost | Why |
+| --- | --- | --- |
+| The public listing page | **cannot ship** | 361 snapshots shadow the route (§5.2) |
+| Anything about pricing | high | 3 incompatible URL forms, expired signatures, and a dead 3,695-line engine still in the tree |
+| The memo's wording or layout | high | generated HTML, then ~505 lines of frontend repair (§3) |
+| The catalogue's facts | high | 1,148 HTML values, 5 attributes carrying presentation |
+| Where a listing comes from | high | the importer reads a frozen Webflow export, not the store |
+
+**Every one of those is a place where a small change requires a large,
+cross-repository, unverifiable edit.** So nothing gets changed, and the website
+stands still even though the parts underneath keep running.
+
+The fix is not a rebuild. It is to **delete the things that make each change
+expensive**, in order of how much they block:
+
+1. The snapshots — they make shipping *impossible*, not merely hard (§5.2).
+2. The dead `price_updater` and its tables — they make pricing look hard when the
+   live path is one column of `price_sqm`.
+3. The generated HTML and its repair layer — they make every copy change two
+   changes (§8).
 
 ### 1.4 The position this measurement actually supports
 
@@ -162,13 +190,14 @@ draft of this document merged them.
   paths turned into configuration. Days, not weeks. This is what makes `mcp/`
   genuinely standalone and lets the rename happen.
 - **Rebuild** — the path from source documents to published listings. It is
-  broken not because of spaghetti but because **nothing schedules it**. The
-  scanner runs; the extraction engine does not; the import scripts are manual.
+  broken not because of spaghetti but because **the last mile is a human**. The
+  scanner runs, extraction runs, `price_sqm` is current; the import into Payload
+  and the push to the site are hand-run scripts.
 
-The rebuild is therefore *smaller* than this document first claimed, and it is
-justified by the operating gap rather than by code quality. A tidy import graph
-over a pipeline that only runs when a human runs it is still a pipeline that does
-not work.
+The rebuild is therefore *smaller* than this document first claimed: it is a
+publisher, not a pipeline. And the freeze is not even that — it is the **cost of
+change**, which is why §5.2 (the snapshots) and §14.2 F (deleting the dead price
+engine) come before any new code.
 
 ### 1.5 The target shape (unchanged, and now the only part that was right)
 
@@ -331,17 +360,24 @@ Three things made it unmanageable:
    changed, so prose drifts while its evidence stands still, and stale listings are
    refreshed with new words over old numbers.
 
+4. **Every change costs a tour of the system.** This is the one that actually
+   froze the project, and it is a consequence of 1–3 rather than a fourth cause.
+   Changing a price panel meant touching a dead 3,695-line engine, a 332-copy
+   embedded calculator and a frozen export; changing the page meant rebuilding
+   snapshots; changing the copy meant rewriting generated HTML in two places.
+   **None of those changes is large. Each one is large enough, often enough, that
+   nothing gets changed.** The measurement in §5 shows where the cost sits.
+
 **The test this design must pass:**
 
 > If a component can be deleted by fixing something upstream, it is debt, not
 > architecture.
 
-**A correction, after measuring (§5).** These three are real, and none of them is
-the reason the pipeline stops. The generator is still emitting HTML; the frontend
-still repairs it; the timers still fire. What was not in this list is that
-**the part that would put the result in front of a reader is manual, and the
-public URL never moved.** A pipeline can be ugly and still serve; this one is
-neither serving its redesign nor running its extraction.
+**A correction, after measuring (§5).** All four are real, and none of them is
+"the pipeline is broken". The scanner runs, extraction runs, unit-type pricing
+runs. The problem is the **cost of the next change**, and the largest single
+contributor is not in this list: 361 committed Webflow snapshots make shipping the
+new page impossible, so none of the other fixes can reach a reader either.
 
 The layers above fail that test. The design below is built so that most of the
 work disappears rather than moving.
@@ -405,23 +441,28 @@ This was missing from every previous version of this document, and it changes
 what "rebuild" means. The pipeline is not merely untidy: **most of it does not
 run, and the part that publishes to the site is a human.**
 
-### 5.1 The publication path is manual
+### 5.1 What runs, and what is dead
 
-| Step | Scheduled? | Evidence |
+Two different things are wrong, and conflating them has caused most of the
+confusion in this document.
+
+| Step | State | Evidence |
 | --- | --- | --- |
-| Scan developer Drive folders, extract documents | **yes** — 626 roots, 633 developments, live heartbeat | `scanner_runs` id 414 running, `drive_scan_attempts` 287,307 rows, latest 2026-12-01T23:00 |
-| Extract facts from those documents | partly | `extracted` written today, 2,576 rows |
-| Compute price observations | **no** — last row **2026-10-06** | `price_observations` `max(created_at)` |
-| Run the listing import into Payload | **no** — 0 cron entries for `ops/` | every importer is manual |
-| Push the brochure/memo/facts to the site | **no** | `push_listing_preview.py`, run by hand |
+| Scan developer Drive folders | **live** — 626 roots, 633 developments | `scanner_runs` id 414 running; 287,307 `drive_scan_attempts`, latest 2026-12-01T23:00 |
+| Extract documents | **live** — 61 extracted today | `documents` / `extracted`, 2,576 rows |
+| Price per m² by unit type | **live** — written by the scanner via `sync.py` | `price_sqm` 1,108 rows, 412 developments, 752 under 90 days |
+| Price per listing (`price_updater`) | **dead and replaced** | no cron, no PM2, no caller; requires Qdrant, which is not running |
+| `price_observations` | **dead** — last row 2026-10-06 | a `price_updater`-era table, manually backfilled from `price_sqm` |
+| Import facts into Payload | **manual** — 0 cron entries for `ops/` | every importer is a hand-run script |
+| Push brochure/memo to the site | **manual** | `push_listing_preview.py`, run by hand |
 
-`price_updater.py` — 3,695 lines, the extraction engine — is invoked by nothing
-in `bin/`, `scripts/`, `ecosystem.config.js` or cron. It writes to Qdrant, which
-is **not running**.
+**The distinction that matters:** the scanner works, the unit-type pricing works,
+and the extraction works. What is dead is the per-listing price engine, which was
+deliberately abandoned because it was slow, expensive and unreliable. What is
+manual is the *last mile* from store to site.
 
-So the pipeline's real failure is not code quality. It is that **the only path
-from a scanned document to a published listing runs through an operator
-remembering to run a script.**
+So this is not a broken pipeline. It is **a working back half with a dead branch
+still in the tree, and a manual front door.**
 
 ### 5.2 The route: why the redesign is not live, and how it ships
 
@@ -466,30 +507,51 @@ behind a flag or a single listing.
 (rewrite or a temporary route), then delete the snapshots, then verify all
 locales. Do not delete first.
 
-### 5.3 Price-list links: 329 listings pointing at expired URLs
+### 5.3 Price lists: the sheet is shared, and that decision is right
 
-`price-list-url` is a per-listing attribute. Sampled, **every form is dead**:
+**The design decision is correct and should be kept.** A listing does not draw its
+own price table. It shows the developer's own sheet, labelled as the developer's
+sheet and dated. That is honest (the developer is the authority), it is cheap (no
+per-listing price parsing at render), and it removes the thing `price_updater` was
+for.
+
+Two channels carry price today, and they are not the same thing:
+
+| Channel | Where | Live? |
+| --- | --- | --- |
+| **The sheet** — the developer's own document | `price-list-url` → the "current price list" panel | **broken: 403/404** |
+| **Price per m² by unit type** | `price_sqm` + `price_sqm_history` | **live** — 1,108 rows, 412 developments, 752 under 90 days |
+
+So pricing is not a pipeline to rebuild. It is one broken link form and one
+working table.
+
+**Why the links are broken.** `price-list-url` stores a **signed, expiring** nginx
+URL (`mcp_server/links.py`, `exp` + `md5`). A credential was written into a content
+field, and it expired. Sampled, every form fails:
 
 | Form | Listings | State |
 | --- | --- | --- |
 | `…/price_list/<id>.pdf?md5=…` | 217 | 403 |
 | `…/doc/price-list` (stable route) | 51 | 302 → signed file → 403 |
-| Google Drive links | 45 | unverified, likely fetchable but not signed |
 | `…/images/price_list/<id>` | 16 | 404 |
+| Google Drive links | 45 | unverified |
 
-The signing is `mcp_server/links.py`: signed, expiring URLs with an `exp` and
-`md5`. Nothing refreshes them. `CasamigoProperty` detects the lapse and renders
-"no pricing information is available", which is honest but wrong — the prices are
-in `product_attributes`.
+**The fix is the stable route, and it already exists.** `/doc/price-list` is the
+right shape: the stored value names a development, and the server signs at request
+time. Two changes make 329 listings work again:
 
-**The fix is not to re-sign 329 links.** A signed expiring URL stored in a
-content field is the defect: it is a credential in a document. The stable route
-(`/doc/price-list`) is the right shape — it resolves to the current file and
-signs at request time. Make every listing use it, and make the route resolve
-`exp` server-side.
+1. Store `/doc/price-list` for every listing; never store `exp=` or `md5=`.
+2. Make that route sign and redirect on request, so it cannot expire.
 
-**Acceptance:** every published listing with `price-list-url` returns a non-4xx
-from the public origin, and both locales render the price panel.
+**The page must not silently say "no pricing" when the sheet lapses.** The panel
+should distinguish three states: sheet available (open it), sheet unavailable
+(say so, with the date of the last sheet we saw), and never had one. The current
+behaviour collapses all three into one sentence, which is the same honesty defect
+as the freshness gate (§9).
+
+**Acceptance:** every published listing's `price-list-url` returns a non-4xx from
+the public origin; no stored attribute contains `exp=` or `md5=`; and a lapsed
+sheet reads as lapsed, with a date, not as absent.
 
 ### 5.4 What the human-visible state actually is
 
@@ -497,13 +559,16 @@ from the public origin, and both locales render the price panel.
 | --- | --- |
 | Public listing pages | Webflow snapshots from 2026-11-02 |
 | Redesigned listing page | works, `noindex` preview only |
-| Price lists | 403 — dead signed links |
-| Memo / analysis | present in D1; page cannot show the price panel |
+| The price sheet | 403 — the signed links expired |
+| Price per m² by unit type | live — 412 developments, 752 under 90 days |
+| Per-listing price tables | retired by design; `price_updater` dead, replaced |
+| Memo / analysis | present in D1; the page cannot show the price panel |
 | Scanner | running, 61 documents extracted today |
-| Extraction → publication | manual |
+| Store → site | manual |
 | Catalogue store | `mcp/data/mcp_catalog.db`, 394 MB, 46 tables, live |
 
-That table is the brief. Everything below is how to fix it.
+Everything below is how to fix that list. Note what is **not** on it: the pricing
+logic, the extraction, the store, the scanner. Those work.
 
 ---
 
@@ -724,12 +789,14 @@ unscheduled and unread.
 
 #### What the store must hold
 
-Four kinds of record, with different lifetimes. Do not flatten them into one table.
+Six kinds of record, with different lifetimes. Do not flatten them into one table
+— and note that five of the six already exist in `mcp_catalog.db` (§6.5).
 
 | Record | Key | Written by | Lifespan |
 | --- | --- | --- | --- |
 | `source_document` | content hash | importer, once | permanent — the evidence |
 | `listing_fact` | listing + key + as-of | extraction | superseded, never deleted |
+| `price_sqm` | development + source document | scanner | current row + `price_sqm_history` |
 | `research_document` | kind + key (city slug, developer) | research jobs | superseded, dated |
 | `synthesis` | listing + inputs hash | synthesis | regenerated when inputs change |
 | `publish_receipt` | tenant + version | sync | permanent — what was served, when |
@@ -830,6 +897,12 @@ design layer is *blocked*. 332 listings each store their own copy of the same
 JavaScript calculator inside a data field, and the frontend injects it back with
 `RichBlock`, which re-creates `<script>` tags at runtime. No design change to how
 closing costs look is possible without rewriting all 332 values.
+
+**One extraction engine is already dead and does not need migrating.**
+`price_updater.py` produced per-listing price tables and was replaced by
+`price_sqm` (price per m² by unit type) plus the developer's own sheet. It is not
+part of the E0–E5 work: there is nothing to type, because there is no per-listing
+price table in the target design. See §1.3.
 
 Mixed with these are attributes that are already fine — `amenities` (357, plain
 text), `neighbourhood-pois` (352, JSON), `price-per-sqm-by-typology` (229, JSON),
@@ -1090,10 +1163,12 @@ written as if the store had to be designed from nothing. It does not: the job is
 to make it the record, give it a scheduled path, and publish from it. Designing
 a *new* store would waste the only working part of the system.
 
-**The scheduler comes third, and it is the actual defect.** `price_updater.py`
-is not invoked by anything. `price_observations` stopped 2026-10-06. Every `ops/`
-importer is manual. A pipeline that runs when a human remembers is the thing to
-fix, and it is independent of the contract work.
+**Deleting the dead branch comes third, because it is what makes pricing look
+hard.** `price_updater` is 3,695 lines that nothing calls, and it is the reason
+the price story reads as complicated when the live path is one column of
+`price_sqm` plus the developer's own sheet. Removing it, and the
+`price_observations` table it fed, converts a "pipeline to be rebuilt" into a
+table and a link. That is a day and it changes how the rest of the work feels.
 
 **The contract is fourth, not first.** It is still important — the 1,148 HTML
 values, the 332 embedded calculators, the semantics that make `RichBlock`
@@ -1112,17 +1187,17 @@ listings and is independent of everything else. Do not let it wait.
 TRACK P — PUBLISH (highest value, ships first, no legacy work)
 P1. ROUTE      retire public/property/ snapshots; /property/<slug>/ serves the
                React page. Verify against the PUBLIC url, not /preview.   (§5.2)
-P2. ASSETS     fix price-list links. 329 listings, 3 incompatible URL forms,
-               every sampled link 403/404.                                   (§5.3)
+P2. SHEET      store the stable /doc/price-list route for all 329 listings and
+               sign at request time; stop storing exp=/md5= in a content field. (§5.3)
 P3. GATE       freshness rule live: 171 listings lose an unsupportable claim. (§9)
 
-TRACK S — STORE AND SCHEDULE (the actual rebuild)
+TRACK S — STORE, DELETE, SCHEDULE (the actual modernisation)
 S1. RECORD     mcp_catalog.db becomes the named record: schema, keys, as_of,
                provenance. Not a new database.                           (§6.5)
 S2. PUBLISHER  scheduled store → tenant D1 publish, idempotent, receipted.
                Replaces the manual ops/ scripts.                          (§6.5)
-S3. SCHEDULE   price_updater is either scheduled or retired; Qdrant dependency
-               resolved. One owner for price observations.                (§8)
+S3. DELETE     remove price_updater (3,695 lines, dead) and its legacy tables,
+               including price_observations. Nobody revives it.            (§8)
 S4. CONTRACT   typed facts; retire the -html attributes; delete RichBlock.
                E0→E5.                                                    (§8.5)
 
@@ -1138,16 +1213,22 @@ C3. DESIGN     rebuild against typed facts. Delete memo-voice, memo-sections,
                image-kind.
 ```
 
-Tracks P, S and E are independent and can run in parallel. P is first only
-because it is the shortest path to a customer-visible improvement.
+Tracks P, S and E are independent and can run in parallel. P is first because it
+is the shortest path to a customer-visible improvement, and S3 (delete the dead
+engine) is the cheapest step in the whole document — do it first if you want an
+immediate sense that the complexity is going down rather than sideways.
 
-### The single acceptance test for all of it
+### The two acceptance tests for all of it
 
-> **Change the visual presentation of any field. If that requires touching data,
-> running extraction, or regenerating a listing, the architecture is not done.**
+> **1. Change the visual presentation of any field. If that requires touching
+> data, running extraction, or regenerating a listing, the architecture is not
+> done.**
+>
+> **2. Make a small change to one listing page. Count the repositories you had to
+> open.** If the answer is more than one, the architecture is not done.
 
-That test is worth more than any of the phase checklists, because it cannot be
-satisfied by adding a layer.
+The first test catches repair layers. The second catches the thing that actually
+froze this project: every change costing a tour of five codebases.
 
 ### What I must not do
 
@@ -1178,9 +1259,9 @@ independently releasable.
 | P1.3 | Delete `public/property/` and `public/es/property/` in one commit | repo drops ~190 MB; `git revert` restores |
 | P1.4 | Verify 10 listings across 3 cities on the public origin, both locales | no 404, no empty page |
 | P1.5 | Remove or keep `/preview/listing/`; either way it stops being the only surface | one route, not two |
-| P2.1 | Price-list stable route resolves and signs server-side | every published `price-list-url` returns 2xx from the public origin |
-| P2.2 | Migrate the 217 direct-file and 16 image-form URLs to the stable route | 0 stored `exp=`/`md5=` URLs remain |
-| P2.3 | Price panel renders for listings whose sheet resolves | 329 listings show prices instead of "No pricing" |
+| P2.1 | Stable `/doc/price-list` route signs and redirects at request time | it cannot expire; a fresh listing and an old one both resolve |
+| P2.2 | Store the stable route for all 329 listings; never store `exp=`/`md5=` | 0 stored signed URLs remain |
+| P2.3 | Three honest sheet states: available, lapsed (with its date), never had one | a lapsed sheet never reads as "no pricing" |
 | P3.1 | Freshness predicate over `price-list-updated` | 171 listings show "cannot assess", 96 fresh unchanged |
 | P3.2 | "No verdict" component + a route to request a current price | the state renders honestly and offers a next step |
 
@@ -1196,8 +1277,8 @@ This is the answer to "frozen by complexity": one track that is nothing but valu
 | S2.1 | One publisher: store → tenant D1, idempotent, keyed `(tenant, record, version)` | re-running produces no change |
 | S2.2 | Publish receipts, written to the store | "what is Casamigo serving and from which facts" is answerable |
 | S2.3 | Retire the `ops/` readers of the frozen Webflow export | 0 `ops/` scripts read `/mnt/storage/casamigo-export` |
-| S3.1 | Decide `price_updater`'s fate: schedule it or retire it. Resolve the Qdrant dependency either way | `price_observations` gains rows on a schedule, or the code is gone |
-| S3.2 | One owner for price observations | exactly one writer |
+| S3.1 | Delete `pipeline/price_updater.py` and its `orchestrator.py` entry | 3,695 lines gone; no Qdrant requirement remains. Only `tests/test_delta_perc_regressions.py` imports it — that test goes with it |
+| S3.2 | Drop `price_observations` and its backfill script; `price_sqm` is the price record | one price table; `price_sqm` written by the scanner |
 | S4.1–S4.6 | Typed facts, E0→E5 (§8.5) | no `<script>` or `style=` in any attribute; `RichBlock` deleted |
 
 **S is where "clean pipeline writing to a DB that feeds Casamigo, other sites and
@@ -1225,10 +1306,14 @@ publisher, not building either.
 
 ### What to do this week
 
-If nothing else happens: **P1.1 and P1.2.** Verify the React listing page on one
-real public URL. That single check tells us whether the redesign ships in days or
-whether there is a blocker nobody has seen, and it needs no decision, no contract
-and no legacy work.
+Two things, both small, both reversible:
+
+1. **P1.1 / P1.2 — verify the React listing page on one real public URL.** That
+   single check tells us whether the redesign ships in days or whether there is a
+   blocker nobody has seen. No decision, no contract, no legacy work.
+2. **S3 — delete `price_updater`.** One day, and it removes 3,695 lines of the
+   reason pricing looks hard. Do it while P1 is being verified; they do not
+   touch.
 
 ---
 
@@ -1379,6 +1464,14 @@ checkouts inside it are disposable clones.
 `generate_investment_brief.py` is replaced by §6.4 synthesis. Migrating its HTML
 (§8.4) would preserve the thing this plan removes.
 
+**F. Delete `price_updater` and its tables.** It is already replaced (§1.3):
+`price_sqm` carries price per m² by unit type, and the developer's own sheet is
+shared instead of a drawn table. `pipeline/price_updater.py` (3,695 lines), its
+entry in `orchestrators/orchestrator.py`'s script list, the Qdrant dependency it
+implies, and `price_observations` with its backfill script all go. This is the
+cheapest step in the document and the one that most reduces the sense of
+complexity, because it is 3,695 lines of the impression that pricing is hard.
+
 ### 14.3 What stays separate, and why
 
 **Listings are not articles** (§2.3). Editorial writes articles for Wix now and
@@ -1388,11 +1481,12 @@ adapter, not as a fourth system.
 
 ### 14.4 Order, and what must not happen
 
-1. Rename and split directories (11.2 A, B). No behaviour change.
-2. Finish the dispatch seam (11.2 C). Articles only; listings untouched.
+1. Rename and split directories (14.2 A, B). No behaviour change.
+2. Finish the dispatch seam (14.2 C). Articles only; listings untouched.
 3. `payload` adapter, proven on one article for a Casamigo route.
-4. Document state (11.2 D).
-5. Then the listing work in §11.
+4. Document state (14.2 D).
+5. Delete `price_updater` and its tables (14.2 F) — independent, and cheap.
+6. Then the listing work in §11.
 
 **Must not happen:** moving listing generation into `casamigo-web` (each site
 would then carry its own pipeline); adding a second editorial system for Casamigo;
@@ -1407,6 +1501,8 @@ a non-Wix adapter.
 - [ ] A Casamigo import change does not touch a Wix editorial file, and the reverse.
 - [ ] `site-agent-api` has a README saying it is state.
 - [ ] Nothing in the tenant repository generates content.
+- [ ] `price_updater.py` and `price_observations` are gone, and `price_sqm` plus
+      the developer's sheet are the only price sources.
 
 ---
 
@@ -1421,8 +1517,8 @@ and what serves readers while it happens.
 
 The first version of this table priced a rebuild of things that turned out to
 already exist (the store, the scanner, the identity map) and did not price the
-things that are actually broken (the route, the dying asset links, the missing
-scheduler). Revised:
+things that actually cost the team time (the blocked public route, the expired
+sheet links, the dead engine still in the tree). Revised:
 
 | Work | Track | Scope | Effort |
 | --- | --- | --- | --- |
@@ -1430,11 +1526,11 @@ scheduler). Revised:
 | Store | — | already exists, 394 MB, live | **done** |
 | Scanner | — | already runs daily | **done** |
 | P1 Publish the public route | P | verify React route publicly, delete 645 snapshots | **3–5 days** |
-| P2 Price-list links | P | 329 listings, one stable-route resolver | **2–3 days** |
+| P2 Share the price sheet | P | 329 listings on the stable route; three honest states | **2–3 days** |
 | P3 Freshness gate | P | one predicate, one empty state | **2–3 days** |
 | S1 Name the store as the record | S | schema keys, `as_of`, provenance | **2–3 days** |
 | S2 Scheduled publisher | S | store → tenant D1, idempotent, receipted | **3–5 days** |
-| S3 Schedule or retire `price_updater` | S | resolve Qdrant, one owner of price observations | **3–5 days** |
+| S3 Delete `price_updater` + legacy tables | S | 3,695 lines dead; `price_sqm` is the record | **1 day** |
 | S4 Typed facts, E0→E5 | S | 1,148 HTML values, retire `RichBlock` | **1–2 weeks** |
 | E1–E3 Editorial | E | seam, `payload` adapter, state doc | **1 week** |
 | C1 Synthesis | C | per-listing prose from typed facts | **1 week** |
@@ -1445,28 +1541,37 @@ scheduler). Revised:
 legacy work, no contract, and no rebuild. If only one thing is done from this
 document, it should be P.
 
-**Track S is roughly 4 weeks** and is the real modernisation.
+**Track S is roughly 3 weeks** and is the real modernisation. Inside it,
+**S3 is one day and buys the most relief per hour**: deleting a dead 3,695-line
+engine does not make the site better, but it makes the project feel smaller, which
+is the actual problem being solved.
 
-**Tracks C is 3 weeks and should not start until P has shipped**, because C
+**Track C is 3 weeks and should not start until P has shipped**, because C
 improves pages that currently nobody sees.
 
 Total, honestly: **about 8 weeks of work, but the first meaningful release is
 inside two weeks** rather than after all of it. That ordering is the point.
 
-### 14.1b What was over-estimated, and why it matters
+### 15.2 What was over-estimated, and why it matters
 
-Three of the eight rows in the original table were work that already exists. That
-is worth recording, because it is the same error that stalled the two previous
-attempts: **the system is assumed to be in worse condition than it is, so the
-plan starts with rebuilding what works, and stops.**
+Three of the eight original rows were work that already exists, and one of them
+(the per-listing price engine) was already **deliberately abandoned** rather than
+merely unfinished. That is worth recording, because it is the same error that
+stalled the two previous attempts: **the system is assumed to be in worse
+condition than it is, so the plan starts by rebuilding what works, and stops.**
 
 The parts that work, measured: the store (394 MB, 46 tables), the scanner (626
 roots, running today), extraction (2,576 documents), document classification
-(11,432 typed), identity (408 of 468 listings resolve), and the city brief (13
-briefs, updated 2026-11-30). None of that needs rebuilding. It needs scheduling,
-naming, and a publisher.
+(11,432 typed), price per m² by unit type (412 developments, 752 under 90 days),
+identity (408 of 468 listings resolve), and the city brief (13 briefs, updated
+2026-11-30).
 
-### 15.2 What serves readers during the rebuild
+The part that is dead — `price_updater` — should be deleted, not rebuilt. It was
+replaced on purpose because it was slow, expensive and unreliable, and the
+replacement is both cheaper and more honest: unit-type pricing plus the
+developer's own sheet.
+
+### 15.3 What serves readers during the rebuild
 
 Today readers are served by 361 Webflow snapshots (§5.2). That is the current
 state, and it is the thing P1 changes. The sequencing therefore has to be careful
@@ -1485,7 +1590,7 @@ in a way the earlier draft did not acknowledge:
 At every stage the site serves either the old shape or the new shape, never a
 mixture of both at the same URL.
 
-### 15.3 Rollback
+### 15.4 Rollback
 
 Each step is reversible, with **one exception that must be planned rather than
 assumed**:
@@ -1589,9 +1694,16 @@ could not is what stopped two previous rebuilds (§1.3).
 **The store already exists.** `mcp_catalog.db`, 394 MB, 46 tables, 408 of 468
 listings mapped. It needs a name, a schedule and a publisher — not a rebuild (§6.5).
 
-**The real defect is that nothing schedules the path from a document to a page.**
-`price_updater.py` is invoked by nothing, price observations stopped on 6 October,
-every importer is manual, and 329 price-list links are dead signed URLs (§5.1, §5.3).
+**The system is frozen because every change is expensive, not because anything is
+broken.** The scanner, extraction and unit-type pricing all work. What makes a
+change costly is 361 snapshots that block shipping, 3,695 lines of dead
+`price_updater` still in the tree, 1,148 HTML values with a 505-line repair layer,
+and a manual last mile (§1.3, §5).
+
+**`price_updater` is dead and was replaced on purpose.** Price per m² by unit type
+lives in `price_sqm` (412 developments, 752 under 90 days) and the listing shares
+the developer's own sheet rather than drawing a price table. Delete the engine,
+keep the replacement (§1.3, §14.2 F).
 
 **Research is shared and slow; positioning is arithmetic; facts are extracted; only
 the paragraph about this specific building is generated, and only when its inputs
