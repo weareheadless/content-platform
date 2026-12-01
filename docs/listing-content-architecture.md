@@ -1,6 +1,8 @@
 # Casamigo content and site architecture
 
-Status: **proposal — build and test before migrating any listing.**
+Status: **measured 2026-12-01 — plan revised against what is actually live.**
+The measurement (§1.3) overturned the original diagnosis; §5 records the state the
+plan now responds to. Nothing here has been migrated.
 Written: 2026-12-01. Revised same day after mapping every repository involved.
 Scope: how content is produced, stored and rendered for Casamigo listing pages,
 and where each part of that lives across the repositories on this host.
@@ -9,15 +11,14 @@ This document is both the plan and the map.
 
 **If you are picking this up cold, read in this order:**
 
-1. **§1** — measure the `reaiupdate`/`mcp` cycle. Reading only. It decides whether
-   the extraction pipeline is repaired or rebuilt, and nothing else should start
-   before it is done.
-2. **§2** — what each repository really is, and the one decision that shapes
-   everything after it: listings are not articles.
-3. **§5.5** — the store. This is the decision the rest depends on: a central store
-   as the record, each tenant's D1 as a published copy. A website cannot read a
-   central database at render, so any plan saying otherwise is unbuildable here.
-4. **§10** — the order of work, and **§13** for effort and rollback.
+1. **§5** — what is actually live. The public listing pages are 361 Webflow
+   snapshots; the redesign only reaches `/preview`, which is `noindex`. If you
+   read one section, read this one.
+2. **§1** — the cycle measurement, and the assumption it overturns.
+3. **§6.5** — the store. A central store as the record, each tenant's D1 as a
+   published copy. A website cannot read a central database at render.
+4. **§11** — the order of work, **§12** the tickets, and **§15** for effort
+   and rollback.
 
 The document exists in this shape because the pieces were spread across five
 repositories, two of which nobody had named, and that confusion is itself a cause
@@ -25,16 +26,19 @@ of the unmaintainability it describes.
 
 ---
 
-## 1. FIRST ACTION: measure the `reaiupdate` / `mcp` cycle
+## 1. The `reaiupdate` / `mcp` cycle, measured
 
-**Do this before anything else in this document.** It is reading, not surgery. It
-decides whether the extraction pipeline is repaired or rebuilt, and everything
-after it depends on that answer.
+**Done, 2026-12-01. The answer changed the plan.** It was assumed to be an import
+cycle requiring a rebuild. It is not: there is one real import, and `mcp/` already
+stands alone (§1.3). Read this before §5, because the assumption it overturns is
+the reason two previous rebuilds were abandoned.
 
 ### 1.1 The situation, measured 2026-12-01
 
-`/srv/content-platform` holds two Python trees that are supposed to be legacy and
-replacement, but are mutually dependent:
+`/srv/content-platform` holds two Python trees that *appear* to be mutually
+dependent. They are not — the classification in §1.3 shows one real import. The
+table below is what was measured before classification, and is kept as the
+starting observation:
 
 | | `reaiupdate/` | `mcp/` |
 | --- | --- | --- |
@@ -44,21 +48,24 @@ replacement, but are mutually dependent:
 | Imports the other | 11 references | 34 references |
 
 `mcp/` genuinely speaks MCP (`mcp.server.mcpserver`, stdio and streamable HTTP on
-:8765), so its name is accurate. The failure is different: **it cannot run without
-the legacy tree**, which is why it never became a standalone MCP.
+:8765), so its name is accurate. It was believed it **could not run without the
+legacy tree**. That belief was the whole problem, and it is false: `mcp_server`
+imports cleanly with no `reaiupdate` module loaded (§1.3).
 
 Both sides also own overlapping work — price scanning, extraction and
 classification exist in both (`mcp/mcp_server/scan_service.py`,
 `price_sqm.py`, `extractor.py`, `classifier.py` versus
 `reaiupdate/intelligence/`).
 
-**A cycle cannot be retired.** Every attempt to delete one side breaks the other,
-which is why this has stayed unfinished across two rebuild attempts.
+**This was initially recorded as a cycle.** It is not — see §1.3, which
+classifies all 45 references and finds one real import. The paragraph above is
+kept because the *appearance* of a cycle is what stopped two previous attempts,
+and that is worth being able to recognise again.
 
-### 1.2 The measurement to perform
+### 1.2 The measurement method (performed, see 1.3)
 
-Classify all 45 cross-references into three buckets. Write the result into this
-section before writing any code.
+The 45 cross-references were classified into three buckets. The result is §1.3;
+this subsection records the categories so the classification can be challenged.
 
 1. **Shared utility** — config, db, llm chain, job service, logging. These are not
    business logic and can move into one shared package both sides import. Expected
@@ -69,33 +76,110 @@ section before writing any code.
 3. **Accidental** — a single script reaching across for a helper it should own, or
    a leftover import after a function moved.
 
-### 1.3 Deliverable of the measurement
+### 1.3 The measurement, performed (2026-12-01)
 
-A table in this document listing every reference with its bucket, and a verdict on
-the central question:
+All 45 cross-references classified. **This section is the answer, not the plan
+for the answer.**
 
-> **Can the cycle be broken cheaply enough to keep the existing code, or does the
-> extraction pipeline need rebuilding?**
+#### `reaiupdate` → `mcp`: 12 matches, 11 real (one is `reaiupdate`'s own file)
 
-### 1.4 Current position (recorded, to be tested by 1.2)
+| Reference | Bucket | Verdict |
+| --- | --- | --- |
+| `orchestrators/app.py:56-57` — `pulse`, `wire` | shared utility | top-level import; the only two that make the seam hard |
+| `generate_investment_brief.py` × 4 — `config`, `extractor`, `extract_info` | shared utility | all lazily imported inside functions |
+| `wix_city_guides.py` — `llm_chain` | shared utility | lazy |
+| `refresh_city_brochure.py` — `job_service` | shared utility | lazy |
+| `build_pulse_dashboard.py` — `pulse` | shared utility | lazy, path-inserted |
+| `process_market_data.py` — `mcp_city_source` | **this is `reaiupdate`'s own file**, not `mcp/` | misclassified by name |
 
-The working assumption is **rebuild, not repair**:
+#### `mcp` → `reaiupdate`: 34 references
 
-> Building something clean on top of this mess will not work. We need a clean
-> pipeline writing to a database, from which listings are served to Casamigo, Wix,
-> other websites, and MCP.
+| Bucket | Count | What it is |
+| --- | --- | --- |
+| `load_dotenv("/REAIupdate/.env")` | 17 | reading a shared secrets file by path |
+| `REAI_ROOT` / `dev_data` / `data` paths | 9 | reading shared data files by path |
+| comments and docstrings | 6 | prose references, not imports |
+| **actual Python import** | **1** | `hubspot_newsletter/editorial.py` → `build_weekly_evidence` |
+| docstring mention | 1 | `hubspot_newsletter/select.py` |
 
-The reasoning that supports it: a cycle of 45 references between two 150-file
-trees, with duplicated scanning and extraction on both sides, is not a seam to
-tidy. Layering a new pipeline on top would inherit the tangle. But this position
-is a hypothesis until 1.2 measures it — a cycle where 40 of the 45 are shared
-utilities is a different proposition from one where they are duplicated business
-logic. **Do not start a rebuild before the table in 1.3 exists.**
+#### The verdict
 
-### 1.5 If the verdict is rebuild
+> **There is no import cycle.** There is **one** real import from `mcp` into
+> `reaiupdate` (a HubSpot newsletter helper), and **ten** from `reaiupdate` into
+> `mcp/` (the twelfth match is `mcp_city_source`, which is `reaiupdate`'s own
+> file). Of those ten, only two (`pulse`, `wire` in `app.py`) are top-level.
 
-The target shape, recorded now so the measurement has a destination to test
-against:
+Verified: `mcp_server.config`, `.extractor`, `.pulse`, `.job_service` **import
+successfully with no `reaiupdate` module loaded at all**. `mcp/` is already
+capable of standing alone. The 34 "references" are overwhelmingly a shared
+`.env` file and shared data paths — configuration, not coupling.
+
+#### What this means for the rebuild question
+
+The diagnosis in §1.4 was **wrong**, and it was wrong in a way worth recording
+because it drove two abandoned rebuilds. The tangle is not 45 references between
+two 150-file trees. It is:
+
+- **2 top-level imports** that must move to a shared package (`pulse`, `wire`),
+- **1 real import** from `mcp` to `reaiupdate` that must be relocated
+  (`build_weekly_evidence` in the HubSpot newsletter),
+- **26 path references** to a `.env` and two data directories (`REAI_ROOT`,
+  `dev_data`, `.env`) that must become configuration.
+
+That is a few days of mechanical work, not a rebuild driver. **The extraction
+pipeline is repairable, and the import graph is not the reason it is
+unmaintainable.**
+
+#### But the pipeline *is* broken, for a different reason
+
+Measuring the cycle was the wrong question. The right one turned up while
+measuring it: **what is actually running?**
+
+| Finding | Evidence |
+| --- | --- |
+| `price_updater.py` (3,695 lines, the extraction engine) is not invoked by cron, PM2, or any script | `grep` across `bin/`, `scripts/`, `ecosystem.config.js` returns nothing |
+| `price_observations` last written **2026-10-06** | table `max(created_at)` |
+| `documents` extracted **2026-12-01** — today | scanner is alive, working on a different path |
+| Qdrant is not running; `price_updater` writes to it | `ss -ltnp` shows nothing on 6333 |
+| No `ops/` importer is scheduled at all | 0 cron entries; all are manual |
+| `investment-memo` reaches the site through a **manual** push | `push_listing_preview.py`, run by hand |
+
+So the real picture is not "legacy tree entangled with new tree". It is: **the
+scanner is live and extracting documents, and the path from those documents to
+the website is manual and broken.** Two systems, one of which has no scheduler,
+connected by scripts a human runs.
+
+This changes the rebuild decision, and §1.4 below records the position it actually
+supports.
+
+### 1.4 The position this measurement actually supports
+
+**Repair the graph, rebuild the path.** Those are different jobs and the earlier
+draft of this document merged them.
+
+- **Repair** — the import graph. A shared package for `config`/`llm_chain`/
+  `pulse`/`wire`/`job_service`, one real import moved, and the `.env` and data
+  paths turned into configuration. Days, not weeks. This is what makes `mcp/`
+  genuinely standalone and lets the rename happen.
+- **Rebuild** — the path from source documents to published listings. It is
+  broken not because of spaghetti but because **nothing schedules it**. The
+  scanner runs; the extraction engine does not; the import scripts are manual.
+
+The rebuild is therefore *smaller* than this document first claimed, and it is
+justified by the operating gap rather than by code quality. A tidy import graph
+over a pipeline that only runs when a human runs it is still a pipeline that does
+not work.
+
+### 1.5 The target shape (unchanged, and now the only part that was right)
+
+The store-first shape below survives the measurement intact, because the problem
+it solves was never the import cycle — it was that facts live in three places
+(MySQL-era exports, the MCP SQLite catalogue, and the tenant's Payload D1) with
+no single record and no scheduled path between them.
+
+### 1.6 The properties the target must hold
+
+The target shape, now valid because it no longer rests on the wrong diagnosis:
 
 ```
    SOURCES            PIPELINE              STORE           SYNC         SERVED
@@ -111,17 +195,18 @@ against:
 
 A website cannot read the store at render: every tenant runs its own Worker and D1,
 and that isolation is deliberate. The store is the record; each tenant's D1 is a
-published copy. See §5.5 for the full contract.
+published copy. See §6.5 for the full contract.
 
 Properties this must hold:
 
 - **One store, one copy per consumer that needs one.** Casamigo and future sites
-  read a published copy in their own D1 (§5.5); MCP reads the store directly; Wix
+  read a published copy in their own D1 (§6.5); MCP reads the store directly; Wix
   is written to by an adapter. No consumer owns the *pipeline*, and no website
   queries the store at render.
-- **Extraction produces data, never prose** (§7.2). Prose is a separate step with
+- **Extraction produces data, never prose** (§8.2). Prose is a separate step with
   its own inputs and its own gate.
-- **No import cycle.** The pipeline is a library with no dependency on any
+- **No import cycle** — already true of `mcp/` (§1.3); keep it that way as the
+  publisher is added. The pipeline is a library with no dependency on any
   consumer, and consumers depend on the store, not on each other.
 - **Re-runnable.** Running extraction twice on the same source is idempotent.
 - **The old trees are reference, not foundation.** During construction they keep
@@ -208,7 +293,7 @@ They are different problems and should not share a writer:
 | Failure | it reads badly | it asserts something untrue |
 
 An article may be a little stale and still be a good article. A listing with a
-two-year-old price is not stale prose, it is a false claim (§8). That asymmetry is
+two-year-old price is not stale prose, it is a false claim (§9). That asymmetry is
 why listings need their own pipeline, their own gate, and their own contract.
 
 **Editorial may absorb listing synthesis later** once its adapter registry and
@@ -250,6 +335,13 @@ Three things made it unmanageable:
 
 > If a component can be deleted by fixing something upstream, it is debt, not
 > architecture.
+
+**A correction, after measuring (§5).** These three are real, and none of them is
+the reason the pipeline stops. The generator is still emitting HTML; the frontend
+still repairs it; the timers still fire. What was not in this list is that
+**the part that would put the result in front of a reader is manual, and the
+public URL never moved.** A pipeline can be ugly and still serve; this one is
+neither serving its redesign nor running its extraction.
 
 The layers above fail that test. The design below is built so that most of the
 work disappears rather than moving.
@@ -307,9 +399,117 @@ Median age of a price list: **118 days**. Oldest: **1,624 days (4.4 years)**.
 
 ---
 
+## 5. What is actually live (measured 2026-12-01)
+
+This was missing from every previous version of this document, and it changes
+what "rebuild" means. The pipeline is not merely untidy: **most of it does not
+run, and the part that publishes to the site is a human.**
+
+### 5.1 The publication path is manual
+
+| Step | Scheduled? | Evidence |
+| --- | --- | --- |
+| Scan developer Drive folders, extract documents | **yes** — 626 roots, 633 developments, live heartbeat | `scanner_runs` id 414 running, `drive_scan_attempts` 287,307 rows, latest 2026-12-01T23:00 |
+| Extract facts from those documents | partly | `extracted` written today, 2,576 rows |
+| Compute price observations | **no** — last row **2026-10-06** | `price_observations` `max(created_at)` |
+| Run the listing import into Payload | **no** — 0 cron entries for `ops/` | every importer is manual |
+| Push the brochure/memo/facts to the site | **no** | `push_listing_preview.py`, run by hand |
+
+`price_updater.py` — 3,695 lines, the extraction engine — is invoked by nothing
+in `bin/`, `scripts/`, `ecosystem.config.js` or cron. It writes to Qdrant, which
+is **not running**.
+
+So the pipeline's real failure is not code quality. It is that **the only path
+from a scanned document to a published listing runs through an operator
+remembering to run a script.**
+
+### 5.2 The route: why the redesign is not live, and how it ships
+
+**The finding.** `public/property/` holds 361 committed Webflow HTML snapshots
+(plus 284 Spanish). Next.js resolves static files in `public/` **before** dynamic
+routes, so `/property/<slug>/` never reaches the React page. It serves a 2
+November export.
+
+The React page is real and works — `/preview/listing/<slug>/` renders 13 chapter
+sections. That route is `robots: noindex, nofollow`. So the redesign is
+demonstrable and not shipped, and every release receipt saying `verified` is
+correct about the surface it was told to check.
+
+**Why it happened, without blaming anyone.** The preview route was the right
+first move: it let the redesign be reviewed against the old page without risking
+a listing. The mistake was sequencing — the cutover was treated as a later step
+and the later step never came. 361 snapshots then accumulated as the de facto
+public site.
+
+**What shipping requires:**
+
+1. Delete `public/property/` and `public/es/property/` (200 MB of repo, 645
+   files). This alone removes the shadow.
+2. Confirm `/property/<slug>/` resolves to the React page, reads Payload, and
+   renders the same chapters the preview does.
+3. Verify **on the public URL**, not the preview, at 1440 and 390, in both
+   locales, for a listing with full facts and a listing with none.
+4. Keep `/preview/listing/<slug>/` as the review surface, or delete it; either
+   way it stops being the only place the design exists.
+
+**Acceptance:** `curl https://www.casamigo.net/property/<slug>/` returns
+`lu-chapter` markup, and no `public/property/` directory exists in the repo.
+
+**The risk, stated plainly:** 361 pages currently in Google's index change their
+markup and their URL stays the same. That is the normal risk of any redesign and
+it is smaller than it looks here, because the snapshots are already stale
+(2 November) and their price links are dead (§5.3). What must not happen is
+deleting the snapshots before the React route is verified on the public origin
+behind a flag or a single listing.
+
+**Order within this section:** verify the React page on one public URL first
+(rewrite or a temporary route), then delete the snapshots, then verify all
+locales. Do not delete first.
+
+### 5.3 Price-list links: 329 listings pointing at expired URLs
+
+`price-list-url` is a per-listing attribute. Sampled, **every form is dead**:
+
+| Form | Listings | State |
+| --- | --- | --- |
+| `…/price_list/<id>.pdf?md5=…` | 217 | 403 |
+| `…/doc/price-list` (stable route) | 51 | 302 → signed file → 403 |
+| Google Drive links | 45 | unverified, likely fetchable but not signed |
+| `…/images/price_list/<id>` | 16 | 404 |
+
+The signing is `mcp_server/links.py`: signed, expiring URLs with an `exp` and
+`md5`. Nothing refreshes them. `CasamigoProperty` detects the lapse and renders
+"no pricing information is available", which is honest but wrong — the prices are
+in `product_attributes`.
+
+**The fix is not to re-sign 329 links.** A signed expiring URL stored in a
+content field is the defect: it is a credential in a document. The stable route
+(`/doc/price-list`) is the right shape — it resolves to the current file and
+signs at request time. Make every listing use it, and make the route resolve
+`exp` server-side.
+
+**Acceptance:** every published listing with `price-list-url` returns a non-4xx
+from the public origin, and both locales render the price panel.
+
+### 5.4 What the human-visible state actually is
+
+| Thing | State |
+| --- | --- |
+| Public listing pages | Webflow snapshots from 2026-11-02 |
+| Redesigned listing page | works, `noindex` preview only |
+| Price lists | 403 — dead signed links |
+| Memo / analysis | present in D1; page cannot show the price panel |
+| Scanner | running, 61 documents extracted today |
+| Extraction → publication | manual |
+| Catalogue store | `mcp/data/mcp_catalog.db`, 394 MB, 46 tables, live |
+
+That table is the brief. Everything below is how to fix it.
+
 ---
 
-## 5. The design
+---
+
+## 6. The design
 
 Four layers. Only the fourth generates text per listing, and only the first is
 scheduled.
@@ -344,7 +544,7 @@ scheduled.
 
 A listing page is an **assembly** of the four, not a document to be parsed.
 
-### 5.1 Research layer (shared, slow)
+### 6.1 Research layer (shared, slow)
 
 Two document types, both keyed and shared, both read at render.
 
@@ -365,7 +565,7 @@ descriptions of the same developer will.
 Both documents carry an `as_of`. The page states it. A stale brief is visible as
 stale rather than silently assumed current.
 
-### 5.2 Computation layer (no model)
+### 6.2 Computation layer (no model)
 
 Everything that is arithmetic over data already held. This is where the
 "analysis for one-bedrooms in Tulum" lives — **it is not a research module and must
@@ -390,11 +590,11 @@ Rationale: a model asked to restate a median will restate it differently on ever
 run. That is the drift problem already observed in the memo prose. Arithmetic does
 not drift.
 
-**Open question to resolve before migration** (§13): whether `pulse_metrics`
+**Open question to resolve before migration** (§15): whether `pulse_metrics`
 coverage is sufficient for every listing to get a cohort verdict, or whether some
 listings fall back to the "no verdict" state.
 
-### 5.3 Asset facts (per listing, deterministic)
+### 6.3 Asset facts (per listing, deterministic)
 
 Already extracted; already stored as `product_attributes`. Price, unit mix, size
 range, HOA, delivery status, amenities, services, financing, closing costs,
@@ -411,7 +611,7 @@ frontend needs `RichBlock` and a cascade of overrides.
 renders them. If a calculator is genuinely needed, it is one component in the
 website, not a script embedded in a data field.
 
-### 5.4 Synthesis (per listing, generated, rare)
+### 6.4 Synthesis (per listing, generated, rare)
 
 The only text a model writes per listing: the paragraph that is genuinely about
 this building rather than its city or its cohort. It receives:
@@ -429,7 +629,7 @@ brief for its city, a new profile for its developer. Not on a timer.
 This is the layer that scales with listing count, and it is deliberately the
 smallest.
 
-### 5.5 The store: where facts live, and where they are served
+### 6.5 The store: where facts live, and where they are served
 
 This section was missing and it is the one that decides everything else. It is
 settled here rather than left open.
@@ -472,15 +672,55 @@ it is a plan that will be abandoned at the first deployment.
 
 #### Why this is the right shape, not a compromise
 
-The existing importers already work this way. `import_listing_facts.py` reads from
-an export and `POST`s facts to `https://www.casamigo.net/api/workspace/content`
-with the tenant's bearer token. The push-a-copy model is therefore not new
-invention — it is the model already in production, with the store inserted behind
-it so that the copy is generated rather than scraped.
+The existing importers already work this way, mechanically. `import_listing_facts.py`
+POSTs facts to `https://www.casamigo.net/api/workspace/content` with the tenant's
+bearer token. The push-a-copy model is therefore not new invention.
+
+What is wrong is the *source*: those importers read a frozen Webflow export
+(`20261104T013920Z`) rather than the live store. So the copy is scraped from a
+month-old snapshot while a current catalogue sits one directory away. The fix is
+to point the publisher at the store, not to invent a publisher.
 
 That also means the migration is incremental by construction: each fact can be
 moved from "scraped and pushed" to "read from the store and pushed" without any
 change to the consuming end, and without a fleet-wide cutover.
+
+#### The store already exists, and that changes this section
+
+An earlier draft of §6.5 designed a store from nothing. It does not have to be
+designed. `mcp/data/mcp_catalog.db` is 394 MB, 46 tables, live, and is already
+the catalogue of record for most of the business:
+
+| Table | Rows | What it is |
+| --- | --- | --- |
+| `developments` | 775 | the catalogue: slug, name, location, delivery, lifecycle |
+| `documents` | 15,766 | scanned source files, typed and dated |
+| `extracted` | 2,576 | what each document said |
+| `price_observations` | 2,476 | dated price points per unit type |
+| `city_briefs` | 13 | the shared research document |
+| `publication_drafts` | 1,289 | per-target drafts, `mcp` and `webflow` |
+| `market_snapshots` | 3,431 | cohort data behind the computed verdict |
+
+Identity already works too: **408 of 468 Casamigo listings resolve to a
+`developments` row**, and 330 of those only after stripping a city suffix
+(`aak-g01-tulum` → `aak-g01`). That mapping is the one real defect in identity,
+and it is a lookup, not a redesign.
+
+**So the job is not to build a store.** It is to:
+
+1. **Name it as the record** — it is currently an implementation detail of `mcp/`,
+   which is why the doc missed it. It becomes the store, with `as_of` and
+   provenance already largely present.
+2. **Give it a scheduled path out** — `publication_drafts` has targets `mcp` and
+   `webflow`; `payload` is missing, and `payload_listing.py` exists but nothing
+   calls it on a schedule.
+3. **Stop the second record** — `ops/` reads a frozen Webflow export
+   (`/mnt/storage/casamigo-export/20261104T013920Z`, 3 November) and ignores the
+   store entirely. Two sources of truth, one of them a month old.
+
+**This is a materially smaller plan than "build a store", and it is the honest
+one.** The most valuable code in this repository already works; it is
+unscheduled and unread.
 
 #### What the store must hold
 
@@ -497,7 +737,7 @@ Four kinds of record, with different lifetimes. Do not flatten them into one tab
 Design rules:
 
 - **Nothing is deleted, only superseded.** A price that changed is history, and the
-  freshness gate (§8) needs to know when a fact was true.
+  freshness gate (§9) needs to know when a fact was true.
 - **Every fact carries `as_of` and its `source_document`.** Provenance is a column,
   not a convention.
 - **The store has no presentation.** No HTML, no CSS, no prose in a fact table.
@@ -530,7 +770,7 @@ Design rules:
 
 ---
 
-## 6. Why this is cheaper and more maintainable
+## 7. Why this is cheaper and more maintainable
 
 ### Calls
 
@@ -567,12 +807,12 @@ That is ~505 lines removed rather than 500 more added. This is the explicit goal
 
 ---
 
-## 7. Extraction: three jobs, not one
+## 8. Extraction: three jobs, not one
 
 This section is written to be executed, not admired. It records the measured state,
 the split that must be respected, and the order to work in.
 
-### 7.1 Measured state (2026-12-01)
+### 8.1 Measured state (2026-12-01)
 
 `product_attributes` holds 33 distinct keys. Five of them carry raw HTML with the
 generator's presentation baked into the value:
@@ -597,7 +837,7 @@ text), `neighbourhood-pois` (352, JSON), `price-per-sqm-by-typology` (229, JSON)
 (346, text). The problem is not the storage. It is that there is no contract saying
 which attributes are typed data and which are documents.
 
-### 7.2 The three jobs that must stay separate
+### 8.2 The three jobs that must stay separate
 
 Merging these is how the original pipeline became unmaintainable. They have
 different triggers, different failure modes, and different inputs.
@@ -616,7 +856,7 @@ classification happens at render instead, which is why `image-kind.ts` exists.
 
 **2b. Media is a pipeline in its own right, not a field.**
 A listing is roughly a third images, and the media path has its own store, its own
-failures and its own consumers (§5.5). What it must own:
+failures and its own consumers (§6.5). What it must own:
 
 | Concern | Today | Target |
 | --- | --- | --- |
@@ -634,11 +874,11 @@ render path when `sourceKind` is populated, exactly as `RichBlock` disappears wh
 facts are typed.
 
 **3. NOT extraction: turning facts into prose.**
-That is synthesis (§5.4). The moment extraction owns writing, it starts making
+That is synthesis (§6.4). The moment extraction owns writing, it starts making
 judgement calls and inherits the failure mode of the memo generator. Keep it out of
 this pipeline entirely.
 
-### 7.3 The dependency graph (enforce this)
+### 8.3 The dependency graph (enforce this)
 
 | Trigger | Re-runs | Must not re-run |
 | --- | --- | --- |
@@ -652,7 +892,7 @@ this pipeline entirely.
 If an implementation cannot be made to respect this table, the layering is wrong.
 This table is the acceptance test for the architecture.
 
-### 7.4 Target contract for the five HTML attributes
+### 8.4 Target contract for the five HTML attributes
 
 The point is to delete `RichBlock` and the `!important` overrides, not to move them.
 Each becomes typed values; the page renders them.
@@ -664,7 +904,7 @@ closing:    { items: [{ label, amount, currency }], totalOneTime: number,
               notes: string, asOf: date }
 financing:  { plans: [{ label, downPercent, terms, notes }] }
 intro:      plain prose, no markup
-memo:       superseded by synthesis (§5.4) — do not migrate, retire
+memo:       superseded by synthesis (§6.4) — do not migrate, retire
 ```
 
 The closing-costs **calculator is not data**. It is one presentational component:
@@ -674,7 +914,7 @@ copies of a program in the database is the defect; a single component is the fix
 `closing-costs-html` is the hardest and the highest value: it is the only one with
 executable content, and the only one where the page currently injects script.
 
-### 7.5 Migration sequence
+### 8.5 Migration sequence
 
 Do not start with the fleet. Each phase has a gate.
 
@@ -701,7 +941,7 @@ not noise. Only after a clean batch does a full backfill make sense.
 **E5 — retire.** Drop the `-html` reads, then the columns. Not before E3 has passed
 for every attribute being retired.
 
-### 7.6 Traps that already cost time
+### 8.6 Traps that already cost time
 
 - **`RichBlock` re-injects `<script>` tags deliberately.** It is not decorative; the
   closing-costs calculator depends on it. Removing it before the calculator is a
@@ -718,7 +958,7 @@ for every attribute being retired.
   overwrites; before backfill, prove a second run of the same document produces
   byte-identical output.
 
-### 7.7 Acceptance for this section
+### 8.7 Acceptance for this section
 
 - [ ] No attribute value contains `<script>`.
 - [ ] No attribute value contains `style=`.
@@ -733,7 +973,7 @@ for every attribute being retired.
 
 ---
 
-## 8. Freshness: the gate
+## 9. Freshness: the gate
 
 Independent of the module split, and buildable first.
 
@@ -761,7 +1001,7 @@ know. The page needs a defined "no verdict" state.
 
 ---
 
-## 9. Build and test before migrating
+## 10. Build and test before migrating
 
 The whole point of this document is that the pipeline is defined and proven
 **before** the 365 listings are touched.
@@ -824,69 +1064,82 @@ Only after this does a fleet migration make sense.
 
 ---
 
-## 10. Order of work (read this first after compaction)
+## 11. Order of work (read this first after compaction)
 
-Three pipelines are in scope: **extraction** (§7), **research/content** (§5), and
-**design** (§11). They are not equally urgent and they are not independent, because
-all three meet at one contract. Do them in this order.
+Four independent tracks (§5 is the measured state they respond to). They are not
+equally urgent, and the biggest one is not the hardest one.
 
 ### Why this order
 
-**The measurement comes first, and it decides everything.** The
-`reaiupdate`/`mcp` cycle (§1) determines whether the extraction pipeline is repaired
-or rebuilt. Renaming directories or splitting repositories before that answer is
-guessing, and the last two attempts at this stopped precisely because nobody had
-measured the cycle.
+**The measurement is done (§1.3) and it changed the order.** The import graph is
+repairable in days. The thing that is actually broken is that **nothing
+schedules the path from a document to a published page**, and that **the public
+URL never moved off the Webflow snapshots** (§5). Those two facts, not code
+quality, set the sequence.
 
-**The contract comes first among the build steps, and it is shared.** Extraction produces typed facts;
-research produces shared documents; synthesis produces prose; the design renders all
-three. If the contract is not settled, every pipeline invents its own shapes and the
-page grows a repair layer for each — which is exactly the 505 lines already written.
+**Publishing comes first, because the redesign is not live.** 361 static
+snapshots in `public/property/` shadow the React page. Every release receipt so
+far is accurate and every one of them verified the `noindex` preview route. Until
+the snapshots are retired and the real route serves the real page, nothing else
+in this document reaches a customer. This is days of work and it unblocks
+everything.
 
-**Extraction is second, not last.** It holds the design layer hostage: 1,148 HTML
-values, including 332 stored copies of a calculator. Until those are typed, "design
-is free" is not true, no matter how clean the research pipeline is.
+**The store comes second, because it already exists.** `mcp/data/mcp_catalog.db`
+is 394 MB, 46 tables, live, and covers 408 of 468 Casamigo listings. §6.5 was
+written as if the store had to be designed from nothing. It does not: the job is
+to make it the record, give it a scheduled path, and publish from it. Designing
+a *new* store would waste the only working part of the system.
 
-**Research is third.** It is the largest rewrite (a monolithic generator becoming
-keyed sections) and the one with the most open questions. It is also the least
-blocking, because the city brief already reads as a shared document at render.
+**The scheduler comes third, and it is the actual defect.** `price_updater.py`
+is not invoked by anything. `price_observations` stopped 2026-10-06. Every `ops/`
+importer is manual. A pipeline that runs when a human remembers is the thing to
+fix, and it is independent of the contract work.
 
-**The gate ships whenever it is ready.** It is independent of all three and fixes an
-active honesty defect on 171 listings. Do not let it wait behind a rewrite.
+**The contract is fourth, not first.** It is still important — the 1,148 HTML
+values, the 332 embedded calculators, the semantics that make `RichBlock`
+necessary. But it does not block serving a correct page, and putting it first is
+part of why two attempts stalled: a large, invisible refactor with no shipped
+result.
 
-**Design is last, and then forever.** Once facts are typed and documents are shared,
-the page becomes a component that composes them. After that, design changes cost one
-commit and never a regeneration.
+**The gate ships whenever it is ready.** It fixes an active honesty defect on 171
+listings and is independent of everything else. Do not let it wait.
+
+**Editorial is a separate track and can run in parallel.** It touches no listing.
 
 ### The order
 
-Two tracks run in parallel, because they do not touch each other: the
-**articles track** (Wix, editorial) and the **listings track** (Casamigo).
-
 ```
-STEP ZERO  (§1)  measure the reaiupdate/mcp cycle. Reading only. Blocks the
-                 rebuild decision. Do not rename, split or delete before this.
+TRACK P — PUBLISH (highest value, ships first, no legacy work)
+P1. ROUTE      retire public/property/ snapshots; /property/<slug>/ serves the
+               React page. Verify against the PUBLIC url, not /preview.   (§5.2)
+P2. ASSETS     fix price-list links. 329 listings, 3 incompatible URL forms,
+               every sampled link 403/404.                                   (§5.3)
+P3. GATE       freshness rule live: 171 listings lose an unsupportable claim. (§9)
 
-ARTICLES TRACK                                (no listing risk)
-A1. RENAME      content-platform split into editorial-briefs/ and listing-imports/
-A2. SEAM        brief takes --tenant/--adapter; EDITORIAL_ADAPTERS is read (§12.2 C)
-A3. ADAPTER     payload adapter, proven on one article
-A4. STATE       site-agent-api documented as state (§12.2 D)
+TRACK S — STORE AND SCHEDULE (the actual rebuild)
+S1. RECORD     mcp_catalog.db becomes the named record: schema, keys, as_of,
+               provenance. Not a new database.                           (§6.5)
+S2. PUBLISHER  scheduled store → tenant D1 publish, idempotent, receipted.
+               Replaces the manual ops/ scripts.                          (§6.5)
+S3. SCHEDULE   price_updater is either scheduled or retired; Qdrant dependency
+               resolved. One owner for price observations.                (§8)
+S4. CONTRACT   typed facts; retire the -html attributes; delete RichBlock.
+               E0→E5.                                                    (§8.5)
 
-LISTINGS TRACK
-0.  CONTRACT    typed shapes for facts, research docs, synthesis. No code runs.
-1.  GATE        freshness rule live. Independent. Small. Ships alone.
-2.  EXTRACTION  E0 to E5 (§7.5). Unblocks design.
-3.  RESEARCH    city brief as-is; developer profile added; synthesis scoped and
-                keyed. One listing end to end (§9, phases 1 to 3).
-4.  DESIGN      rebuild the page against typed facts. Delete RichBlock,
-                memo-voice, memo-sections, image-kind.
-5.  FLEET       migrate only after a measured batch comparison.
+TRACK E — EDITORIAL (parallel, no listing risk)
+E1. SEAM       brief takes --tenant/--adapter; EDITORIAL_ADAPTERS is read.
+E2. ADAPTER    payload adapter, proven on one article.
+E3. STATE      site-agent-api documented as state.
+
+TRACK C — CONTENT QUALITY (last, and only after the above)
+C1. SYNTHESIS  per-listing prose from typed facts + shared research.
+C2. RESEARCH   developer profile; city brief consolidated.
+C3. DESIGN     rebuild against typed facts. Delete memo-voice, memo-sections,
+               image-kind.
 ```
 
-A1–A4 are safe to do first and independently: they touch no listing, and A3 is the
-step that proves "any site can use editorial". The listings track does not wait for
-them, and must not absorb them.
+Tracks P, S and E are independent and can run in parallel. P is first only
+because it is the shortest path to a customer-visible improvement.
 
 ### The single acceptance test for all of it
 
@@ -907,9 +1160,81 @@ satisfied by adding a layer.
 
 ---
 
+## 12. Implementation plan
+
+The tickets. §11 gives the order and the reasoning; this is the same work
+sequenced so each row can be opened, finished and closed.
+
+§11 gives the order. This section is the same work as tickets, in the sequence
+they should ship, with the acceptance check that closes each one. Every item is
+independently releasable.
+
+### P — publish (the customer-visible win, 1.5–2 weeks)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| P1.1 | Point `/property/<slug>/` at the React page for one real listing on the public origin | `curl https://www.casamigo.net/property/<slug>/` returns `lu-chapter` markup, both locales |
+| P1.2 | Verify that listing at 1440 and 390: no console errors, no hydration mismatch, no overflow, price panel present | screenshots + console clean |
+| P1.3 | Delete `public/property/` and `public/es/property/` in one commit | repo drops ~190 MB; `git revert` restores |
+| P1.4 | Verify 10 listings across 3 cities on the public origin, both locales | no 404, no empty page |
+| P1.5 | Remove or keep `/preview/listing/`; either way it stops being the only surface | one route, not two |
+| P2.1 | Price-list stable route resolves and signs server-side | every published `price-list-url` returns 2xx from the public origin |
+| P2.2 | Migrate the 217 direct-file and 16 image-form URLs to the stable route | 0 stored `exp=`/`md5=` URLs remain |
+| P2.3 | Price panel renders for listings whose sheet resolves | 329 listings show prices instead of "No pricing" |
+| P3.1 | Freshness predicate over `price-list-updated` | 171 listings show "cannot assess", 96 fresh unchanged |
+| P3.2 | "No verdict" component + a route to request a current price | the state renders honestly and offers a next step |
+
+**P ships a better page to every visitor without touching the legacy pipeline.**
+This is the answer to "frozen by complexity": one track that is nothing but value.
+
+### S — store and schedule (the real modernisation, ~4 weeks)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| S1.1 | Name `mcp_catalog.db` as the record in the repo map; document its tables, keys, `as_of` | §2 and §6.5 point at it; no second store |
+| S1.2 | Fix identity: `aak-g01-tulum` → `aak-g01`. Persist the mapping, stop suffix-stripping at runtime | 468 of 468 listings resolve to a `developments` row |
+| S2.1 | One publisher: store → tenant D1, idempotent, keyed `(tenant, record, version)` | re-running produces no change |
+| S2.2 | Publish receipts, written to the store | "what is Casamigo serving and from which facts" is answerable |
+| S2.3 | Retire the `ops/` readers of the frozen Webflow export | 0 `ops/` scripts read `/mnt/storage/casamigo-export` |
+| S3.1 | Decide `price_updater`'s fate: schedule it or retire it. Resolve the Qdrant dependency either way | `price_observations` gains rows on a schedule, or the code is gone |
+| S3.2 | One owner for price observations | exactly one writer |
+| S4.1–S4.6 | Typed facts, E0→E5 (§8.5) | no `<script>` or `style=` in any attribute; `RichBlock` deleted |
+
+**S is where "clean pipeline writing to a DB that feeds Casamigo, other sites and
+MCP" becomes true** — and most of it is wiring an existing store to an existing
+publisher, not building either.
+
+### E — editorial (parallel, ~1 week)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| E1.1 | `build_editorial_brief.py` takes `--tenant`/`--adapter` | no tenant or adapter literal in the file |
+| E1.2 | `EDITORIAL_ADAPTERS` read by the launcher | changing it changes dispatch |
+| E2.1 | `payload` adapter against `/api/helloada/*` | one article published to a Casamigo route |
+| E3.1 | `site-agent-api/README.md` saying it is state | backup list documented |
+
+### C — content quality (only after P ships, ~3 weeks)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| C1.1 | Synthesis: plain prose from typed facts + shared docs, stored separately | no markup, no headings, no inline styles |
+| C1.2 | Regenerate on input change, not on a timer | a no-op run produces nothing |
+| C2.1 | Developer profile as a shared keyed document | one description per developer, reused |
+| C2.2 | Consolidate city brief into the store | one source, one `as_of` |
+| C3.1 | Delete `memo-voice.ts`, `memo-sections.ts`, `image-kind.ts` from the render path | ~505 lines gone, page still renders every section |
+
+### What to do this week
+
+If nothing else happens: **P1.1 and P1.2.** Verify the React listing page on one
+real public URL. That single check tells us whether the redesign ships in days or
+whether there is a blocker nobody has seen, and it needs no decision, no contract
+and no legacy work.
+
 ---
 
-## 11. Pages and design are a separate pipeline
+---
+
+## 13. Pages and design are a separate pipeline
 
 This is the other half of the architecture, and it must be decided now rather than
 discovered later. Content research and page/design generation are **not the same
@@ -964,7 +1289,7 @@ have data**, never the page's structure, styling or behaviour.
 - The component tree for a listing: hero, fact rail, verdict, spread, chapters,
   caveats, footer.
 - Which section renders when data is present, and the explicit **empty state** when
-  it is not (this is what makes the gate of §8 possible).
+  it is not (this is what makes the gate of §9 possible).
 - All typography, spacing, colour, responsive behaviour and motion.
 - The assembly order: which research document or derived value feeds which
   section.
@@ -983,7 +1308,7 @@ have data**, never the page's structure, styling or behaviour.
 
 ### The one place they meet
 
-The **assembly** in §5: at render, the page reads the listing's facts, the shared
+The **assembly** in §6: at render, the page reads the listing's facts, the shared
 research documents, the computed verdict, and the synthesis prose, and lays them
 out. This is a read. It has no side effects, no generation, and no knowledge of how
 any of those documents were produced.
@@ -1006,12 +1331,12 @@ and the design can be rebuilt without regenerating a single listing.
 
 ---
 
-## 12. The restructure, done once
+## 14. The restructure, done once
 
 This is the part that answers "make it clean and manageable". It is deliberately
 small: renaming, moving, and deleting. No new system.
 
-### 12.1 The target
+### 14.1 The target
 
 ```
 PLATFORM      site-agent          how content becomes a site; the runtime
@@ -1024,7 +1349,7 @@ STATE         site-agent-api      runtime data, backed up, never a codebase
 Each has one job and one reason to change. Content never moves upward into the
 platform; design never moves upward into the writer.
 
-### 12.2 The moves
+### 14.2 The moves
 
 **A. Rename `content-platform` to what it is.**
 It is a research and import repository. It currently suggests it is *the* content
@@ -1051,30 +1376,30 @@ what must be backed up (`tenants.json`, each `tenant.env`), and that tenant
 checkouts inside it are disposable clones.
 
 **E. Retire the listing memo generator, do not refactor it.**
-`generate_investment_brief.py` is replaced by §5.4 synthesis. Migrating its HTML
-(§7.4) would preserve the thing this plan removes.
+`generate_investment_brief.py` is replaced by §6.4 synthesis. Migrating its HTML
+(§8.4) would preserve the thing this plan removes.
 
-### 12.3 What stays separate, and why
+### 14.3 What stays separate, and why
 
 **Listings are not articles** (§2.3). Editorial writes articles for Wix now and
 other sites later. Listings keep their own pipeline, contract and gate. They may
 converge later — when they do, a listing arrives as a brief shape plus a `payload`
 adapter, not as a fourth system.
 
-### 12.4 Order, and what must not happen
+### 14.4 Order, and what must not happen
 
 1. Rename and split directories (11.2 A, B). No behaviour change.
 2. Finish the dispatch seam (11.2 C). Articles only; listings untouched.
 3. `payload` adapter, proven on one article for a Casamigo route.
 4. Document state (11.2 D).
-5. Then the listing work in §10.
+5. Then the listing work in §11.
 
 **Must not happen:** moving listing generation into `casamigo-web` (each site
 would then carry its own pipeline); adding a second editorial system for Casamigo;
 or a bulk repository reorganisation before one article has been published through
 a non-Wix adapter.
 
-### 12.5 Acceptance
+### 14.5 Acceptance
 
 - [ ] No script hardcodes a tenant or an adapter id.
 - [ ] `EDITORIAL_ADAPTERS` is read by something.
@@ -1087,59 +1412,90 @@ a non-Wix adapter.
 
 ---
 
-## 13. Scale, effort, and what runs meanwhile
+## 15. Scale, effort, and what runs meanwhile
 
 Two questions a plan has to answer and this one did not: how big is the rebuild,
 and what serves readers while it happens.
 
-### 13.1 Effort, as an order of magnitude
+### 15.1 Effort, revised after measuring
 
-Estimates are ranges because they are honest ranges, not because they are vague.
-They assume one person working steadily and exclude review latency.
+The first version of this table priced a rebuild of things that turned out to
+already exist (the store, the scanner, the identity map) and did not price the
+things that are actually broken (the route, the dying asset links, the missing
+scheduler). Revised:
 
-| Work | Scope | Rough effort |
-| --- | --- | --- |
-| §1 cycle measurement | reading 45 references, writing the table | 1 day |
-| Store schema + migrations | 5 record types, keys, as-of columns | 2–3 days |
-| Extraction rewrite | read 1 document type → typed facts, idempotent | 1–2 weeks |
-| Sync to tenant D1 | idempotent publish, receipts, failure handling | 3–5 days |
-| Gate (§8) | one predicate, one empty state, whole catalogue | 2–3 days |
-| One listing end to end | contract, synthesis, page with repair layers deleted | 1 week |
-| Media classification backfill | 3,223 records, write `sourceKind` | 2–4 days |
-| Design rebuild against typed facts | delete 505 lines, rewire components | 1 week |
+| Work | Track | Scope | Effort |
+| --- | --- | --- | --- |
+| Cycle measurement | — | 45 references classified | **done** |
+| Store | — | already exists, 394 MB, live | **done** |
+| Scanner | — | already runs daily | **done** |
+| P1 Publish the public route | P | verify React route publicly, delete 645 snapshots | **3–5 days** |
+| P2 Price-list links | P | 329 listings, one stable-route resolver | **2–3 days** |
+| P3 Freshness gate | P | one predicate, one empty state | **2–3 days** |
+| S1 Name the store as the record | S | schema keys, `as_of`, provenance | **2–3 days** |
+| S2 Scheduled publisher | S | store → tenant D1, idempotent, receipted | **3–5 days** |
+| S3 Schedule or retire `price_updater` | S | resolve Qdrant, one owner of price observations | **3–5 days** |
+| S4 Typed facts, E0→E5 | S | 1,148 HTML values, retire `RichBlock` | **1–2 weeks** |
+| E1–E3 Editorial | E | seam, `payload` adapter, state doc | **1 week** |
+| C1 Synthesis | C | per-listing prose from typed facts | **1 week** |
+| C2 Research | C | developer profile, consolidate city brief | **1 week** |
+| C3 Design rebuild | C | delete 505 lines of repair, rewire | **1 week** |
 
-**Roughly 6–8 weeks** for the listings track to the point where one listing works
-end to end and the gate is live. Not a fortnight, not a season. The articles track
-(§12) is a separate 1–2 weeks and blocks nothing.
+**Track P is 1.5–2 weeks and is the whole customer-visible win.** It requires no
+legacy work, no contract, and no rebuild. If only one thing is done from this
+document, it should be P.
 
-The number that matters is not the total: it is that **every row above is
-independently shippable.** Nothing requires the whole 8 weeks before producing
-value, which is the property the previous attempt lacked.
+**Track S is roughly 4 weeks** and is the real modernisation.
 
-### 13.2 What serves readers during the rebuild
+**Tracks C is 3 weeks and should not start until P has shipped**, because C
+improves pages that currently nobody sees.
 
-The old trees keep serving, unmodified, for the whole period. This is not
-hand-waving: nothing in this plan requires changing the render path of a live
-listing.
+Total, honestly: **about 8 weeks of work, but the first meaningful release is
+inside two weeks** rather than after all of it. That ordering is the point.
 
-- The current pipeline keeps producing memos. They remain wrong where the evidence
-  is stale — which the gate (§8) fixes inside the first week, independently.
-- New facts move to the store and are published to tenant D1 behind the existing
-  Payload contract, so pages do not change during migration.
-- The design rebuild is last and happens against a page that already has typed
-  facts.
+### 14.1b What was over-estimated, and why it matters
+
+Three of the eight rows in the original table were work that already exists. That
+is worth recording, because it is the same error that stalled the two previous
+attempts: **the system is assumed to be in worse condition than it is, so the
+plan starts with rebuilding what works, and stops.**
+
+The parts that work, measured: the store (394 MB, 46 tables), the scanner (626
+roots, running today), extraction (2,576 documents), document classification
+(11,432 typed), identity (408 of 468 listings resolve), and the city brief (13
+briefs, updated 2026-11-30). None of that needs rebuilding. It needs scheduling,
+naming, and a publisher.
+
+### 15.2 What serves readers during the rebuild
+
+Today readers are served by 361 Webflow snapshots (§5.2). That is the current
+state, and it is the thing P1 changes. The sequencing therefore has to be careful
+in a way the earlier draft did not acknowledge:
+
+- **P1 must be verified on one public URL before the snapshots are deleted.** Not
+  a flag, not a preview: a real listing on the real origin, checked at 1440 and
+  390 in both locales.
+- **P2 can ship independently.** Dead price links hurt whether the page is a
+  snapshot or React.
+- **P3 is a read-path change** and is safe on either surface.
+- **S and C happen behind the page**, in the store and the publisher, and change
+  no URL.
 
 **The ordering exists so there is no moment where listings are half-migrated.**
 At every stage the site serves either the old shape or the new shape, never a
 mixture of both at the same URL.
 
-### 13.3 Rollback
+### 15.3 Rollback
 
-Each step is reversible without a fleet operation:
+Each step is reversible, with **one exception that must be planned rather than
+assumed**:
 
+- **P1 (deleting the snapshots) is reversible, because they are in Git.** Revert
+  the commit and `public/property/` returns. This is the reason to delete them in
+  Git rather than from the build.
 - Store and sync: the store is additive. Stop publishing and the tenant keeps its
-  last copy, which is the previous version by construction (§5.5).
-- Typed facts: dual-write (§7.5 E1) means the `-html` fields stay populated until
+  last copy, which is the previous version by construction (§6.5).
+- Typed facts: dual-write (§8.5 E1) means the `-html` fields stay populated until
   E5, so a rollback is a read-path change, not a data recovery.
 - Design: it is one branch of one repository. Revert the merge.
 - Gate: it is a predicate. Turning it off restores the previous behaviour exactly.
@@ -1149,11 +1505,13 @@ deliberately last and gated on E3 passing for every attribute.
 
 ---
 
-## 14. Open questions
+## 16. Open questions
 
-1. **Cohort coverage.** How many of the 365 listings have a usable
-   `pulse_metrics` row for their unit type and city? Listings without one cannot
-   get a cohort verdict and need the "no verdict" state. Measure before Phase 2.
+1. ~~**Cohort coverage.**~~ **Partially answered:** `market_snapshots` holds 3,431
+   rows and `pulse_metrics` is populated per city. Still to measure: how many of
+   the 365 published listings match a cohort row for their unit type. Run before
+   the gate (§9) ships, because it decides how many listings get "cannot assess"
+   rather than a verdict.
 
 2. **Developers that cannot be researched.** 219 developers, many emerging with no
    verifiable footprint. The profile must represent "unknown" as a first-class
@@ -1171,7 +1529,7 @@ deliberately last and gated on E3 passing for every attribute.
    and type them later — but the target must stay typed, or the frontend keeps
    needing `RichBlock` and its overrides.
 
-5. ~~**Where the research documents live.**~~ **Answered by §5.5:** they live in
+5. ~~**Where the research documents live.**~~ **Answered by §6.5:** they live in
    the store as `research_document` records keyed by kind and key, and are
    published into each tenant's D1 like every other fact. They are never copied
    into per-listing attributes, which is what created the staleness problem this
@@ -1183,7 +1541,7 @@ deliberately last and gated on E3 passing for every attribute.
    per listing (once per locale) or is translated from a single output, and record
    the cost difference.
 
-7. **The rename in §12.2 A.** `content-platform` should become something like
+7. **The rename in §14.2 A.** `content-platform` should become something like
    `market-research`. **Correction to an earlier claim in this document:** the
    rename is *not* free. Runtime is cheap — six PM2 processes, eight cron jobs and
    every venv shebang address `/REAIupdate` and `/MCP`, which are symlinks — but
@@ -1196,14 +1554,14 @@ deliberately last and gated on E3 passing for every attribute.
 
 8. **Whether Casamigo articles go through editorial at all.** Casamigo has a journal
    (`CasamigoArticle`, `CasamigoJournal`). If those are to be written by the shared
-   editorial system, the `payload` adapter in §12.2 C is the path, and it should be
+   editorial system, the `payload` adapter in §14.2 C is the path, and it should be
    proven on a real Casamigo article rather than a test one.
 
 ---
 
 ---
 
-## 15. What this explicitly does not do
+## 17. What this explicitly does not do
 
 - It does not regenerate every listing when the pipeline changes. Migration is a
   measured batch, then a decision.
@@ -1217,7 +1575,23 @@ deliberately last and gated on E3 passing for every attribute.
 
 ---
 
-## 16. One-line summary
+## 18. One-line summary
+
+**The redesign is not live.** The public listing pages are 361 Webflow snapshots
+committed to `public/`, and the React page — the memo chapters, the image
+classification, all of it — only exists at a `noindex` preview URL. Shipping that
+is the first job and it needs no legacy work (§5.2).
+
+**There is no import cycle.** One real import, eleven lazy shared-utility imports,
+and a shared `.env` file. `mcp/` already stands alone. The assumption that it
+could not is what stopped two previous rebuilds (§1.3).
+
+**The store already exists.** `mcp_catalog.db`, 394 MB, 46 tables, 408 of 468
+listings mapped. It needs a name, a schedule and a publisher — not a rebuild (§6.5).
+
+**The real defect is that nothing schedules the path from a document to a page.**
+`price_updater.py` is invoked by nothing, price observations stopped on 6 October,
+every importer is manual, and 329 price-list links are dead signed URLs (§5.1, §5.3).
 
 **Research is shared and slow; positioning is arithmetic; facts are extracted; only
 the paragraph about this specific building is generated, and only when its inputs
