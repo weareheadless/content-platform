@@ -16,14 +16,19 @@ This document is both the plan and the map.
    snapshots; the redesign only reaches `/preview`, which is `noindex`. If you
    read one section, read this one.
 2. **§1** — the cycle measurement, and the assumption it overturns.
-3. **§6.5** — the store. A central store as the record, each tenant's D1 as a
+3. **§7** — the target system in one page: four named things, where each lives
+   today, and what has to survive for `reaiupdate` to die.
+4. **§8.5** — the store. A central store as the record, each tenant's D1 as a
    published copy. A website cannot read a central database at render.
-4. **§11** — the order of work, **§12** the tickets, and **§15** for effort
+5. **§13** — the order of work, **§14** the tickets, and **§17** for effort
    and rollback.
 
 The document exists in this shape because the pieces were spread across five
-repositories, two of which nobody had named, and that confusion is itself a cause
-of the unmaintainability it describes.
+repositories and five filesystem paths, and the confusion is itself the cause of
+the unmaintainability it describes. Its most useful evidence is that it was
+written by someone with full access to the host who still got the system wrong
+twice (§6) — which is why legibility is now a section, a rule and a track rather
+than a tidy-up.
 
 ---
 
@@ -178,7 +183,7 @@ expensive**, in order of how much they block:
 2. The dead `price_updater` and its tables — they make pricing look hard when the
    live path is one column of `price_sqm`.
 3. The generated HTML and its repair layer — they make every copy change two
-   changes (§8).
+   changes (§10).
 
 ### 1.4 The position this measurement actually supports
 
@@ -196,7 +201,7 @@ draft of this document merged them.
 
 The rebuild is therefore *smaller* than this document first claimed: it is a
 publisher, not a pipeline. And the freeze is not even that — it is the **cost of
-change**, which is why §5.2 (the snapshots) and §14.2 F (deleting the dead price
+change**, which is why §5.2 (the snapshots) and §16.2 F (deleting the dead price
 engine) come before any new code.
 
 ### 1.5 The target shape (unchanged, and now the only part that was right)
@@ -224,15 +229,15 @@ The target shape, now valid because it no longer rests on the wrong diagnosis:
 
 A website cannot read the store at render: every tenant runs its own Worker and D1,
 and that isolation is deliberate. The store is the record; each tenant's D1 is a
-published copy. See §6.5 for the full contract.
+published copy. See §8.5 for the full contract.
 
 Properties this must hold:
 
 - **One store, one copy per consumer that needs one.** Casamigo and future sites
-  read a published copy in their own D1 (§6.5); MCP reads the store directly; Wix
+  read a published copy in their own D1 (§8.5); MCP reads the store directly; Wix
   is written to by an adapter. No consumer owns the *pipeline*, and no website
   queries the store at render.
-- **Extraction produces data, never prose** (§8.2). Prose is a separate step with
+- **Extraction produces data, never prose** (§10.2). Prose is a separate step with
   its own inputs and its own gate.
 - **No import cycle** — already true of `mcp/` (§1.3); keep it that way as the
   publisher is added. The pipeline is a library with no dependency on any
@@ -322,7 +327,7 @@ They are different problems and should not share a writer:
 | Failure | it reads badly | it asserts something untrue |
 
 An article may be a little stale and still be a good article. A listing with a
-two-year-old price is not stale prose, it is a false claim (§9). That asymmetry is
+two-year-old price is not stale prose, it is a false claim (§11). That asymmetry is
 why listings need their own pipeline, their own gate, and their own contract.
 
 **Editorial may absorb listing synthesis later** once its adapter registry and
@@ -547,7 +552,7 @@ time. Two changes make 329 listings work again:
 should distinguish three states: sheet available (open it), sheet unavailable
 (say so, with the date of the last sheet we saw), and never had one. The current
 behaviour collapses all three into one sentence, which is the same honesty defect
-as the freshness gate (§9).
+as the freshness gate (§11).
 
 **Acceptance:** every published listing's `price-list-url` returns a non-4xx from
 the public origin; no stored attribute contains `exp=` or `md5=`; and a lapsed
@@ -572,9 +577,296 @@ logic, the extraction, the store, the scanner. Those work.
 
 ---
 
+## 6. Legibility: why nobody can tell what is live
+
+This section exists because the author of this document — with the entire
+filesystem, the database and the running processes available — diagnosed the
+system **wrongly twice in one afternoon**. That is not a personal failure. It is
+the most reliable test of legibility there is: if a careful reader with full
+access gets it wrong, nobody can get it right.
+
+### 6.1 The measurements
+
+**One tree, five names on disk.**
+
+| Path | What it is |
+| --- | --- |
+| `/srv/content-platform` | the real directory |
+| `/REAIupdate` | symlink → `content-platform/reaiupdate` |
+| `/MCP` | symlink → `content-platform/mcp` |
+| `/REAIupdate.pre-migration` | a second full copy, 2.4 GB, referenced by nothing |
+| `/MCP.pre-migration` | a third copy, 18 MB, referenced by nothing |
+
+Plus `/REAI`, an empty directory owned by a user named `REAI`, referenced only by
+an archived systemd unit. Three of these five names appear in no running
+configuration; nothing on the host tells you which of them matters.
+
+**The declared architecture is the opposite of the actual work.**
+
+`docs/ARCHITECTURE.md` (2026-12-01) already says the right thing: the MCP catalog
+owns the facts, tenant sites are projections, and `reaiupdate/` is *"legacy
+research pipeline; not the source of truth"*.
+
+Since that document was written:
+
+| Area | Commits |
+| --- | --- |
+| `reaiupdate/` — declared legacy | **14** |
+| `mcp/` — declared the owner | 5 |
+| `ops/` | 3 |
+
+The legacy tree is receiving **three times the development** of the system that
+is supposed to own the facts. The architecture is documented and then not
+followed, and nothing detects the divergence because nothing measures it.
+
+**Dead systems are still on disk, and still look alive.**
+
+| Thing | State | Still present |
+| --- | --- | --- |
+| Qdrant | not running, no data | 12 files import it; `price_updater` needs it |
+| `price_updater` | dead, replaced | 3,695 lines, an orchestrator entry, a test |
+| `price_observations` | dead, replaced | a table, a backfill script, two readers |
+| Webflow publishing | last job **2026-09-07** | 11 `webflow/` files, 780 link rows, 14 recent commits |
+| `reaiupdate` | declared legacy | 14 commits since the doc, 6.0 GB with its venv |
+| `.pre-migration` copies | referenced by nothing | **2.4 GB** |
+| `/mnt/storage` media stores | 5 overlapping photo/video trees | **91 GB** |
+
+**A retirement was documented in a place nobody reads.** `price_updater` was
+disabled on **2026-10-06**, and the explanation exists as exactly one line — a
+comment in the host crontab:
+
+```
+# DISABLED 2026-10-06 - superseded by MCP mcp_scanner hourly price-list detection
+# (see casamigo repo docs/OPERATIONS.md). Rollback: re-enable the next line.
+# 0 4 * * * /REAIupdate/bin/launch_price_monitor.sh
+```
+
+That comment is the only record. It is not in `README.md`, not in
+`docs/ARCHITECTURE.md`, not in `reaiupdate/CHANGELOG.md`, and the
+`docs/OPERATIONS.md` it points to **does not exist**. So the code looks live, the
+table looks live, a test still imports it, and an orchestrator still lists it —
+and the only thing saying otherwise is a shell comment on one host, which is also
+the same date `price_observations` stops. That is the whole problem in one
+example: **the retirement happened, and the filesystem never heard about it.**
+
+**One concept, many homes.** The catalogue exists as `mcp_catalog.db` (395 MB,
+live), a Webflow export (7.0 GB, frozen 3 November), and the tenant's own Payload
+D1. Price facts exist as `price_sqm` (live), `price_observations` (dead), and
+`price-per-sqm-by-typology` in product attributes (live-ish). Media exists in R2
+per tenant, in `/mnt/storage/reai_assets`, and in `/mnt/storage/mcp_storage`.
+
+### 6.2 Why this is an architecture problem, not tidiness
+
+Every one of the failures in §1.3 and §5 came from this, not from code quality:
+
+- I read `price_observations` as the live price path **because it was next to
+  `price_sqm` and nothing said which was current.** It is dead.
+- I read `price_updater` as "unscheduled" **because it is still in the tree,
+  still imported by a test, still listed in an orchestrator.** It is dead.
+- The owner had to explain both. That is the cost.
+
+A newcomer, or an agent, or a future maintainer pays the same cost every time.
+**This is the mechanism that produces "any update is too complicated":** before
+changing anything you must first work out which of five copies and three tables
+is real.
+
+### 6.3 The rule
+
+> **A thing is either live and reachable from a documented entry point, or it is
+> deleted. There is no third state called "still in the tree".**
+
+This is the same rule as `AGENTS.md`'s "no parallel architecture or silent
+recovery path", applied to the repository itself rather than to the runtime.
+
+Corollaries:
+
+- **Nothing dead stays.** Deleting is not risky when the code is in Git; keeping
+  it is risky, because it is indistinguishable from live code.
+- **One name per thing.** No symlink alias, no `.pre-migration` copy, no
+  `-legacy` directory. If two names exist, one of them is a lie.
+- **The declared architecture is enforced, not documented.** If
+  `ARCHITECTURE.md` says `reaiupdate` is legacy, either it stops receiving
+  commits or the document is wrong. A doc that nothing checks is decoration.
+- **One concept, one home.** The catalogue is in one database. Prices are in one
+  table. Media is in one store. If a second copy is needed it is a projection
+  with a name that says so.
+
+### 6.4 The legibility test
+
+This is the test that would have caught all of the above, and it is the reason
+this section is in the document rather than in a cleanup ticket:
+
+> **Give a competent engineer the host and one hour, with no access to this
+> document. Ask them to answer: what produces a listing page? which database is
+> the record? which of these directories is live?**
+>
+> If they cannot answer with confidence, the system is not maintainable,
+> regardless of how clean its code is.
+
+A second test, cheaper and runnable today:
+
+```sh
+# Every path that appears in a running configuration, and whether it resolves.
+pm2 jlist | jq -r '.[].pm2_env.pm_cwd' | sort -u
+crontab -l | grep -oE '/[A-Za-z0-9_.-]+' | sort -u
+# Every top-level directory on the host, and whether anything references it.
+for d in /*/; do printf '%-32s %s
+' "$d" \
+  "$(grep -rl "$d" /etc /home/admin/.pm2 2>/dev/null | wc -l)"; done
+```
+
+Anything that appears on disk and nowhere in the first two lists is dead weight
+pretending to be part of the system.
+
+### 6.5 What this changes about the plan
+
+It adds a track, and promotes part of it to first:
+
+**Track L — legibility.** Small, mechanical, and it is the one that stops the
+next person (or agent) repeating this afternoon.
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| L1 | Delete `/REAIupdate.pre-migration`, `/MCP.pre-migration`, `/REAI` | neither path exists; nothing breaks |
+| L2 | Delete `price_updater`, its orchestrator entry and test; drop `price_observations` and its backfill | `grep -r price_updater` returns only Git history |
+| L3 | Delete Qdrant code paths (`lib/qdrant_utils.py`, index scripts, payload updates) | no imports of `qdrant_client` remain in live code |
+| L4 | Decide Webflow: delete `reaiupdate/webflow/` (last publish 2026-09-07) or name it as live | the directory is gone, or listed in `ARCHITECTURE.md` as current |
+| L5 | Put `reaiupdate/` on a deletion path: inventory what MCP does not replace, then delete | `reaiupdate/` is gone or reduced to a named, documented remainder |
+| L6 | Replace the symlinks with the real path, or make the real path the only name | one name per tree, in `pm2` and cron |
+| L7 | Add the legibility test (5a.4) to onboarding, and run it after L1–L6 | a reader unprompted can answer the three questions |
+
+L1–L3 are hours. L4–L5 are days. None of them requires a rewrite, and each one
+removes something that currently makes the system harder to reason about.
+
 ---
 
-## 6. The design
+## 7. The target system: four named things, and `reaiupdate` dies
+
+This is the structural decision the rest of the document was circling. It is
+stated once here, plainly, because every previous version described layers without
+naming the systems that own them.
+
+### 7.1 The four things
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 1. INGESTION            what exists on the developer's drive         │
+│    mcp/  (scanner, extract, classify)                               │
+│    → documents, extracted facts, price_sqm                          │
+└──────────────────────────────────────────────────────────────────────┘
+                              │
+┌──────────────────────────────────────────────────────────────────────┐
+│ 2. THE CATALOG          the facts, once                              │
+│    mcp_catalog.db  (SQLite, 394 MB, 46 tables)                      │
+│    → the system of record. Nobody else owns facts.                  │
+└──────────────────────────────────────────────────────────────────────┘
+              │                                    │
+┌─────────────────────────────┐   ┌─────────────────────────────────────┐
+│ 3. MCP SERVER               │   │ 4. PUBLICATION                      │
+│    just an MCP              │   │    catalog → each consumer          │
+│    7 tools over the catalog │   │    payload adapter → Casamigo       │
+│    no scanning, no writing  │   │    wix adapter     → Susi blog      │
+└─────────────────────────────┘   │    webflow adapter → retired        │
+                                  └─────────────────────────────────────┘
+                    │
+┌──────────────────────────────────────────────────────────────────────┐
+│ 5. RESEARCH             shared documents, scheduled, not per-listing │
+│    city briefs, developer profiles                                   │
+│    → written into the catalog as research documents                  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+Five boxes, but only **four systems** — research writes into the catalog, so it is
+a producer, not a store. The rule that makes this workable:
+
+> **One owner per concern.** Ingestion produces facts. The catalog holds them.
+> MCP reads them. Publication projects them. Research produces documents that go
+> into the catalog like any other fact.
+
+### 7.2 Where each lives today, and where it must live
+
+| Concern | Today | Target |
+| --- | --- | --- |
+| Ingestion | `mcp/mcp_server/{scanner_service,sync,extract_info,extractor,classifier,price_sqm}.py` — scheduled by `mcp_scanner` | same code, but it is a **worker**, not part of the MCP server |
+| Catalog | `mcp/data/mcp_catalog.db` | unchanged; named as the record (§8.5) |
+| MCP server | `mcp/mcp_server/server.py`, 7 tools, but imports `catalog` which imports `extract_info` | **only** read modules; no extraction import |
+| Publication | `publication_drafts` + `publication_revisions`; `payload_listing.py`, `wix_service.py` | one adapter per consumer, one publisher entry point |
+| Research | split: `city_briefs` table + `reaiupdate/intelligence/` + Wix city guides | one module writing catalog rows |
+| **Legacy** | `reaiupdate/` — 6.0 GB, 66,599 LOC, 149 files | **deleted** |
+
+### 7.3 The dependency that keeps the MCP server from being an MCP
+
+`server.py` imports `catalog`, and `catalog.build_payload()` **runs extraction**
+when no publication exists:
+
+```python
+# catalog.py:607
+if include_published and lead_id is None:
+    published = db.get_latest_publication_revision(dev["slug"], "mcp")
+    if published: return payload        # fast path, a read
+...
+structured = _build_structured(slug, documents)   # 883+ lines of extraction
+```
+
+So today: **an MCP request can trigger document extraction.** That is why the MCP
+server carries `extract_info` (1,675 lines) and `extractor` (538), and why it
+cannot be just an MCP.
+
+The fix is a boundary, not a rewrite:
+
+> **`catalog` assembles from published facts. `ingestion` builds them. If a
+> development has no publication, the MCP returns "not published yet" — it does
+> not extract on read.**
+
+Measured: **220 of 775 developments have a succeeded `mcp` publication revision**,
+so 555 would return "not published". That is honest, and it is also an argument
+for making publication automatic (§8.5 S2) rather than for extracting inside a
+read.
+
+### 7.4 `reaiupdate` dies. What must survive it.
+
+`reaiupdate` is 66,599 lines across 149 files and 6.0 GB on disk. It is declared
+legacy in `docs/ARCHITECTURE.md` and has received **14 commits since that
+document was written**, against 5 in `mcp/`. Deleting it is therefore not
+cleanup — it is the decision.
+
+Before it can go, four things must be accounted for. Each is either already
+replaced or must be, and none requires `reaiupdate` to survive:
+
+| What `reaiupdate` still does | Replaced by | Status |
+| --- | --- | --- |
+| Per-listing price tables (`price_updater`) | `price_sqm` + the developer's sheet | **done**; disabled 2026-10-06, documented in a crontab comment only |
+| Document scanning / extraction | `mcp_scanner` | **done** |
+| Caseamigo listing import | `mcp/scripts/create_listing_in_payload.py` + `payload_listing.py` | partly; one manual step (§8.5 S2) |
+| The Susi Macdonald weekly article (Wix) | `editorial` (`weareheadless/editorial`) | **not yet** — this is the one genuine dependency |
+| City brochures / city guides | `city_briefs` in the catalog | research still writes here |
+| The memo (`generate_investment_brief`) | `investment_analysis_cache` in the catalog | partly; the writer still lives in `reaiupdate/intelligence/` |
+
+The honest reading: **`reaiupdate` can die everywhere except the editorial writer
+and the memo generator**, and both are movable because they only need a brief and
+an LLM client — not the 6 GB tree around them.
+
+### 7.5 The order this implies
+
+1. **Cut the read path.** `catalog` stops importing `extract_info`; an unpublished
+   development returns "not published". `mcp/` becomes an MCP. Days.
+2. **Make publication automatic.** Every development with facts gets a
+   publication revision on a schedule, so "not published" shrinks to zero. (§8.5)
+3. **Move the two survivors.** The editorial writer and the memo generator move
+   out of `reaiupdate` into a small module that takes a brief and returns text.
+4. **Delete `reaiupdate`.** After 1–3 it has no callers. Delete the `.pre-migration`
+   copies in the same commit (§6.5).
+5. **Then** the quality work: typed facts, synthesis, design (§10, §14).
+
+Steps 1–4 are the answer to "REAIupdate needs to die" and they are **two to three
+weeks**, not a rebuild, because three of the four dependencies are already
+replaced and the fourth is a writer.
+
+---
+
+---
+
+## 8. The design
 
 Four layers. Only the fourth generates text per listing, and only the first is
 scheduled.
@@ -609,7 +901,7 @@ scheduled.
 
 A listing page is an **assembly** of the four, not a document to be parsed.
 
-### 6.1 Research layer (shared, slow)
+### 8.1 Research layer (shared, slow)
 
 Two document types, both keyed and shared, both read at render.
 
@@ -630,7 +922,7 @@ descriptions of the same developer will.
 Both documents carry an `as_of`. The page states it. A stale brief is visible as
 stale rather than silently assumed current.
 
-### 6.2 Computation layer (no model)
+### 8.2 Computation layer (no model)
 
 Everything that is arithmetic over data already held. This is where the
 "analysis for one-bedrooms in Tulum" lives — **it is not a research module and must
@@ -655,11 +947,11 @@ Rationale: a model asked to restate a median will restate it differently on ever
 run. That is the drift problem already observed in the memo prose. Arithmetic does
 not drift.
 
-**Open question to resolve before migration** (§15): whether `pulse_metrics`
+**Open question to resolve before migration** (§17): whether `pulse_metrics`
 coverage is sufficient for every listing to get a cohort verdict, or whether some
 listings fall back to the "no verdict" state.
 
-### 6.3 Asset facts (per listing, deterministic)
+### 8.3 Asset facts (per listing, deterministic)
 
 Already extracted; already stored as `product_attributes`. Price, unit mix, size
 range, HOA, delivery status, amenities, services, financing, closing costs,
@@ -676,7 +968,7 @@ frontend needs `RichBlock` and a cascade of overrides.
 renders them. If a calculator is genuinely needed, it is one component in the
 website, not a script embedded in a data field.
 
-### 6.4 Synthesis (per listing, generated, rare)
+### 8.4 Synthesis (per listing, generated, rare)
 
 The only text a model writes per listing: the paragraph that is genuinely about
 this building rather than its city or its cohort. It receives:
@@ -694,7 +986,7 @@ brief for its city, a new profile for its developer. Not on a timer.
 This is the layer that scales with listing count, and it is deliberately the
 smallest.
 
-### 6.5 The store: where facts live, and where they are served
+### 8.5 The store: where facts live, and where they are served
 
 This section was missing and it is the one that decides everything else. It is
 settled here rather than left open.
@@ -752,7 +1044,7 @@ change to the consuming end, and without a fleet-wide cutover.
 
 #### The store already exists, and that changes this section
 
-An earlier draft of §6.5 designed a store from nothing. It does not have to be
+An earlier draft of §8.5 designed a store from nothing. It does not have to be
 designed. `mcp/data/mcp_catalog.db` is 394 MB, 46 tables, live, and is already
 the catalogue of record for most of the business:
 
@@ -790,7 +1082,7 @@ unscheduled and unread.
 #### What the store must hold
 
 Six kinds of record, with different lifetimes. Do not flatten them into one table
-— and note that five of the six already exist in `mcp_catalog.db` (§6.5).
+— and note that five of the six already exist in `mcp_catalog.db` (§8.5).
 
 | Record | Key | Written by | Lifespan |
 | --- | --- | --- | --- |
@@ -804,7 +1096,7 @@ Six kinds of record, with different lifetimes. Do not flatten them into one tabl
 Design rules:
 
 - **Nothing is deleted, only superseded.** A price that changed is history, and the
-  freshness gate (§9) needs to know when a fact was true.
+  freshness gate (§11) needs to know when a fact was true.
 - **Every fact carries `as_of` and its `source_document`.** Provenance is a column,
   not a convention.
 - **The store has no presentation.** No HTML, no CSS, no prose in a fact table.
@@ -837,7 +1129,7 @@ Design rules:
 
 ---
 
-## 7. Why this is cheaper and more maintainable
+## 9. Why this is cheaper and more maintainable
 
 ### Calls
 
@@ -874,12 +1166,12 @@ That is ~505 lines removed rather than 500 more added. This is the explicit goal
 
 ---
 
-## 8. Extraction: three jobs, not one
+## 10. Extraction: three jobs, not one
 
 This section is written to be executed, not admired. It records the measured state,
 the split that must be respected, and the order to work in.
 
-### 8.1 Measured state (2026-12-01)
+### 10.1 Measured state (2026-12-01)
 
 `product_attributes` holds 33 distinct keys. Five of them carry raw HTML with the
 generator's presentation baked into the value:
@@ -910,7 +1202,7 @@ text), `neighbourhood-pois` (352, JSON), `price-per-sqm-by-typology` (229, JSON)
 (346, text). The problem is not the storage. It is that there is no contract saying
 which attributes are typed data and which are documents.
 
-### 8.2 The three jobs that must stay separate
+### 10.2 The three jobs that must stay separate
 
 Merging these is how the original pipeline became unmaintainable. They have
 different triggers, different failure modes, and different inputs.
@@ -929,7 +1221,7 @@ classification happens at render instead, which is why `image-kind.ts` exists.
 
 **2b. Media is a pipeline in its own right, not a field.**
 A listing is roughly a third images, and the media path has its own store, its own
-failures and its own consumers (§6.5). What it must own:
+failures and its own consumers (§8.5). What it must own:
 
 | Concern | Today | Target |
 | --- | --- | --- |
@@ -947,11 +1239,11 @@ render path when `sourceKind` is populated, exactly as `RichBlock` disappears wh
 facts are typed.
 
 **3. NOT extraction: turning facts into prose.**
-That is synthesis (§6.4). The moment extraction owns writing, it starts making
+That is synthesis (§8.4). The moment extraction owns writing, it starts making
 judgement calls and inherits the failure mode of the memo generator. Keep it out of
 this pipeline entirely.
 
-### 8.3 The dependency graph (enforce this)
+### 10.3 The dependency graph (enforce this)
 
 | Trigger | Re-runs | Must not re-run |
 | --- | --- | --- |
@@ -965,7 +1257,7 @@ this pipeline entirely.
 If an implementation cannot be made to respect this table, the layering is wrong.
 This table is the acceptance test for the architecture.
 
-### 8.4 Target contract for the five HTML attributes
+### 10.4 Target contract for the five HTML attributes
 
 The point is to delete `RichBlock` and the `!important` overrides, not to move them.
 Each becomes typed values; the page renders them.
@@ -977,7 +1269,7 @@ closing:    { items: [{ label, amount, currency }], totalOneTime: number,
               notes: string, asOf: date }
 financing:  { plans: [{ label, downPercent, terms, notes }] }
 intro:      plain prose, no markup
-memo:       superseded by synthesis (§6.4) — do not migrate, retire
+memo:       superseded by synthesis (§8.4) — do not migrate, retire
 ```
 
 The closing-costs **calculator is not data**. It is one presentational component:
@@ -987,7 +1279,7 @@ copies of a program in the database is the defect; a single component is the fix
 `closing-costs-html` is the hardest and the highest value: it is the only one with
 executable content, and the only one where the page currently injects script.
 
-### 8.5 Migration sequence
+### 10.5 Migration sequence
 
 Do not start with the fleet. Each phase has a gate.
 
@@ -1014,7 +1306,7 @@ not noise. Only after a clean batch does a full backfill make sense.
 **E5 — retire.** Drop the `-html` reads, then the columns. Not before E3 has passed
 for every attribute being retired.
 
-### 8.6 Traps that already cost time
+### 10.6 Traps that already cost time
 
 - **`RichBlock` re-injects `<script>` tags deliberately.** It is not decorative; the
   closing-costs calculator depends on it. Removing it before the calculator is a
@@ -1031,7 +1323,7 @@ for every attribute being retired.
   overwrites; before backfill, prove a second run of the same document produces
   byte-identical output.
 
-### 8.7 Acceptance for this section
+### 10.7 Acceptance for this section
 
 - [ ] No attribute value contains `<script>`.
 - [ ] No attribute value contains `style=`.
@@ -1046,7 +1338,7 @@ for every attribute being retired.
 
 ---
 
-## 9. Freshness: the gate
+## 11. Freshness: the gate
 
 Independent of the module split, and buildable first.
 
@@ -1074,7 +1366,7 @@ know. The page needs a defined "no verdict" state.
 
 ---
 
-## 10. Build and test before migrating
+## 12. Build and test before migrating
 
 The whole point of this document is that the pipeline is defined and proven
 **before** the 365 listings are touched.
@@ -1137,7 +1429,7 @@ Only after this does a fleet migration make sense.
 
 ---
 
-## 11. Order of work (read this first after compaction)
+## 13. Order of work (read this first after compaction)
 
 Four independent tracks (§5 is the measured state they respond to). They are not
 equally urgent, and the biggest one is not the hardest one.
@@ -1158,7 +1450,7 @@ in this document reaches a customer. This is days of work and it unblocks
 everything.
 
 **The store comes second, because it already exists.** `mcp/data/mcp_catalog.db`
-is 394 MB, 46 tables, live, and covers 408 of 468 Casamigo listings. §6.5 was
+is 394 MB, 46 tables, live, and covers 408 of 468 Casamigo listings. §8.5 was
 written as if the store had to be designed from nothing. It does not: the job is
 to make it the record, give it a scheduled path, and publish from it. Designing
 a *new* store would waste the only working part of the system.
@@ -1184,22 +1476,51 @@ listings and is independent of everything else. Do not let it wait.
 ### The order
 
 ```
-TRACK P — PUBLISH (highest value, ships first, no legacy work)
+TRACK L — LEGIBILITY (start now; hours, not days)
+L1. COPIES     delete /REAIupdate.pre-migration, /MCP.pre-migration, /REAI  (§6.5)
+L2. DEAD CODE  delete price_updater, its test, its orchestrator entry;
+               drop price_observations and its backfill                    (§6.5)
+L3. QDRANT     delete the Qdrant code paths; nothing is running it          (§6.5)
+L4. RECORD IT  move the "DISABLED 2026-10-06" fact out of the crontab and
+               into ARCHITECTURE.md, then delete the crontab comment       (§6.1)
+L5. WEBFLOW    delete reaiupdate/webflow/ (last publish 2026-09-07)         (§7.4)
+L6. STORAGE    resolve the 5 /mnt/storage media trees; 91 GB, 5 owners      (§6.1)
+
+TRACK M — MAKE MCP AN MCP (the structural fix; ~2 weeks)
+M1. READ PATH  catalog stops importing extract_info/extractor. An unpublished
+               development returns "not published", not a live extraction.  (§7.3)
+M2. WORKER     ingestion (scanner, sync, extract, classify) becomes its own
+               worker process with its own entry point, not part of the
+               MCP server import graph.                                    (§7.2)
+M3. PUBLISH    every development with facts gets a publication revision on a
+               schedule, so "not published" shrinks to zero. 220/775 today. (§7.3)
+M4. TOOLS      the 7 MCP tools remain read-only; assert it in a test.        (§7.1)
+
+TRACK R — RESEARCH (its own system, not per-listing)
+R1. CITY BRIEFS  one module writes city_briefs rows; Wix city guides and
+                 Casamigo both read them.                               (§8.1)
+R2. DEVELOPER    developer profiles as a keyed research document.        (§8.1)
+R3. SCHEDULES    research jobs get their own timer and names.           (§8.1)
+
+TRACK D — DELETE reaiupdate (last of the structural work; ~1 week)
+D1. SURVIVORS  move the editorial writer (Susi Wix) and the memo generator
+               out of reaiupdate into a small module: brief in, text out. (§7.4)
+D2. DELETE     remove reaiupdate/ entirely, including its 5.6 GB venv.      (§7.4)
+D3. VERIFY     no cron, PM2, path or import references it; the legibility
+               test (§6.4) passes with only the four target systems.      (§6.4)
+
+TRACK P — PUBLISH (the customer-visible win; runs in parallel with M and R)
 P1. ROUTE      retire public/property/ snapshots; /property/<slug>/ serves the
                React page. Verify against the PUBLIC url, not /preview.   (§5.2)
 P2. SHEET      store the stable /doc/price-list route for all 329 listings and
                sign at request time; stop storing exp=/md5= in a content field. (§5.3)
-P3. GATE       freshness rule live: 171 listings lose an unsupportable claim. (§9)
+P3. GATE       freshness rule live: 171 listings lose an unsupportable claim. (§11)
 
-TRACK S — STORE, DELETE, SCHEDULE (the actual modernisation)
-S1. RECORD     mcp_catalog.db becomes the named record: schema, keys, as_of,
-               provenance. Not a new database.                           (§6.5)
-S2. PUBLISHER  scheduled store → tenant D1 publish, idempotent, receipted.
-               Replaces the manual ops/ scripts.                          (§6.5)
-S3. DELETE     remove price_updater (3,695 lines, dead) and its legacy tables,
-               including price_observations. Nobody revives it.            (§8)
-S4. CONTRACT   typed facts; retire the -html attributes; delete RichBlock.
-               E0→E5.                                                    (§8.5)
+TRACK S — CATALOG AND CONTRACT (after M)
+S1. RECORD     mcp_catalog.db is named as the record: schema, keys, as_of,
+               provenance. Not a new database.                           (§8.5)
+S2. CONTRACT   typed facts; retire the -html attributes; delete RichBlock.
+               E0→E5.                                                    (§10.5)
 
 TRACK E — EDITORIAL (parallel, no listing risk)
 E1. SEAM       brief takes --tenant/--adapter; EDITORIAL_ADAPTERS is read.
@@ -1213,10 +1534,27 @@ C3. DESIGN     rebuild against typed facts. Delete memo-voice, memo-sections,
                image-kind.
 ```
 
-Tracks P, S and E are independent and can run in parallel. P is first because it
-is the shortest path to a customer-visible improvement, and S3 (delete the dead
-engine) is the cheapest step in the whole document — do it first if you want an
-immediate sense that the complexity is going down rather than sideways.
+**What changed from the previous version of this list, and why.**
+
+It used to start with publishing. Publishing is still the customer-visible win,
+but it is not the structural one, and the owner named the structural one directly:
+*MCP needs to become just an MCP; ingestion and research need their own clear
+systems; `reaiupdate` needs to die.* That is now Tracks L → M → R → D, and it is
+the shape of the document.
+
+**Track L is hours and comes first** because every other track is currently
+priced in uncertainty — "is this the live price table? is this directory used?" L
+removes the question. Nothing it deletes is referenced, and Git keeps it.
+
+**Track M is the real fix** and it is smaller than it sounds: it is a boundary in
+one import graph plus a scheduler, not a rewrite. M3 (publish everything) is what
+makes M1 safe.
+
+**Track D is the endgame.** Once R owns research and M owns ingestion and the read
+path, `reaiupdate` has no callers except two writers, and those move in D1.
+Deleting it is then a formality with a 5.6 GB receipt.
+
+**Track P runs in parallel from day one** and is the only one a customer can see.
 
 ### The two acceptance tests for all of it
 
@@ -1241,14 +1579,51 @@ froze this project: every change costing a tour of five codebases.
 
 ---
 
-## 12. Implementation plan
+## 14. Implementation plan
 
-The tickets. §11 gives the order and the reasoning; this is the same work
-sequenced so each row can be opened, finished and closed.
+The tickets. §13 gives the order and the reasoning; this is the same work
+sequenced so each row can be opened, finished and closed, with the acceptance
+check that closes it. Every item is independently releasable.
 
-§11 gives the order. This section is the same work as tickets, in the sequence
-they should ship, with the acceptance check that closes each one. Every item is
-independently releasable.
+### L — legibility (hours; do this first)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| L1.1 | Delete `/REAIupdate.pre-migration`, `/MCP.pre-migration`, `/REAI` | paths gone; `pm2 list` and `crontab -l` unchanged and healthy |
+| L2.1 | Delete `pipeline/price_updater.py`, `orchestrators/orchestrator.py`'s entry, `tests/test_delta_perc_regressions.py` | `grep -rn price_updater` returns only `.git` |
+| L2.2 | Drop `price_observations`, `backfill_price_observations.py`, `market_data.py`'s use of it | one price table remains: `price_sqm` |
+| L3.1 | Delete `lib/qdrant_utils.py`, `scripts/create_qdrant_index.py`, `verify_qdrant_payload.py`, and the payload updates | no live import of `qdrant_client` |
+| L4.1 | Move the `DISABLED 2026-10-06` reason into `docs/ARCHITECTURE.md` as a retired-systems table, then delete the crontab comment | a reader finds the retirement without reading a crontab |
+| L5.1 | Confirm webflow is retired (last publish 2026-09-07), then delete `reaiupdate/webflow/` | 18,416 lines gone; nothing imports it |
+| L6.1 | Name an owner for each of the 5 `/mnt/storage` media trees; delete or mark the orphans | each of 91 GB has a named consumer, or is gone |
+
+### M — make MCP an MCP (~2 weeks)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| M1.1 | `catalog.build_payload` returns "not published" instead of calling `_build_structured` | `mcp_server` imports neither `extract_info` nor `extractor` |
+| M1.2 | Add a test asserting the MCP import graph contains no extraction module | the closure of `server.py` is ≤ 8 modules |
+| M2.1 | Move `scanner_service`, `sync`, `extract_info`, `extractor`, `classifier` to a worker entry point with its own process | `mcp_scanner` runs the worker; `server.py` does not import it |
+| M2.2 | The MCP server starts with no catalog writes available | a read-only assertion or a separate DB role |
+| M3.1 | Publish on a schedule: every development with facts gets a publication revision | "not published" count trends to 0 from 555/775 |
+| M3.2 | Publishing is idempotent and receipted | re-running produces no new revision |
+
+### R — research (its own system)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| R1.1 | One city-brief writer produces `city_briefs` rows; Wix guides and Casamigo both read them | one source, one `as_of`, no second copy |
+| R2.1 | Developer profiles as a keyed research document | one description per developer, reused across its listings |
+| R3.1 | Research jobs have their own timer and names, separate from ingestion | the schedule lists research by name |
+
+### D — delete `reaiupdate` (~1 week)
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| D1.1 | Move the Susi Wix editorial writer into a small module: brief in, article out | it runs without `reaiupdate` on `sys.path` |
+| D1.2 | Move `generate_investment_brief` (the memo) the same way | one listing's memo produced without `reaiupdate` |
+| D2.1 | Delete `reaiupdate/` including the 5.6 GB venv | 66,599 LOC and 6.0 GB gone |
+| D3.1 | Run the legibility test (§6.4) with a reader who has not seen this document | they can name the four systems and the record |
 
 ### P — publish (the customer-visible win, 1.5–2 weeks)
 
@@ -1272,14 +1647,14 @@ This is the answer to "frozen by complexity": one track that is nothing but valu
 
 | # | Work | Acceptance |
 | --- | --- | --- |
-| S1.1 | Name `mcp_catalog.db` as the record in the repo map; document its tables, keys, `as_of` | §2 and §6.5 point at it; no second store |
+| S1.1 | Name `mcp_catalog.db` as the record in the repo map; document its tables, keys, `as_of` | §2 and §8.5 point at it; no second store |
 | S1.2 | Fix identity: `aak-g01-tulum` → `aak-g01`. Persist the mapping, stop suffix-stripping at runtime | 468 of 468 listings resolve to a `developments` row |
 | S2.1 | One publisher: store → tenant D1, idempotent, keyed `(tenant, record, version)` | re-running produces no change |
 | S2.2 | Publish receipts, written to the store | "what is Casamigo serving and from which facts" is answerable |
 | S2.3 | Retire the `ops/` readers of the frozen Webflow export | 0 `ops/` scripts read `/mnt/storage/casamigo-export` |
 | S3.1 | Delete `pipeline/price_updater.py` and its `orchestrator.py` entry | 3,695 lines gone; no Qdrant requirement remains. Only `tests/test_delta_perc_regressions.py` imports it — that test goes with it |
 | S3.2 | Drop `price_observations` and its backfill script; `price_sqm` is the price record | one price table; `price_sqm` written by the scanner |
-| S4.1–S4.6 | Typed facts, E0→E5 (§8.5) | no `<script>` or `style=` in any attribute; `RichBlock` deleted |
+| S4.1–S4.6 | Typed facts, E0→E5 (§10.5) | no `<script>` or `style=` in any attribute; `RichBlock` deleted |
 
 **S is where "clean pipeline writing to a DB that feeds Casamigo, other sites and
 MCP" becomes true** — and most of it is wiring an existing store to an existing
@@ -1306,20 +1681,27 @@ publisher, not building either.
 
 ### What to do this week
 
-Two things, both small, both reversible:
+In this order, and the first two are the same day:
 
-1. **P1.1 / P1.2 — verify the React listing page on one real public URL.** That
-   single check tells us whether the redesign ships in days or whether there is a
-   blocker nobody has seen. No decision, no contract, no legacy work.
-2. **S3 — delete `price_updater`.** One day, and it removes 3,695 lines of the
-   reason pricing looks hard. Do it while P1 is being verified; they do not
-   touch.
+1. **L1 + L2 + L3 — delete the copies, the dead price engine and Qdrant.** Hours.
+   `/REAIupdate.pre-migration` (2.4 GB), `/MCP.pre-migration`, `/REAI`,
+   `price_updater` (3,695 lines), `price_observations`, and every `qdrant_client`
+   import. This is the step that makes the rest of the document readable, and it
+   cannot break anything because nothing references what it removes.
+2. **L4 — write the retirement down.** Move "DISABLED 2026-10-06, superseded by
+   the scanner" out of the crontab into `docs/ARCHITECTURE.md`. A retirement that
+   lives in a shell comment is why this document got the diagnosis wrong twice.
+3. **P1.1 / P1.2 — verify the React page on one real public URL.** Separate work,
+   no dependency on 1–2, and it tells us whether the redesign ships in days.
+4. **M1.1 — try the boundary.** Make `catalog.build_payload` return "not
+   published" for one development and confirm the page handles it. This is the
+   single change that proves MCP can be just an MCP, and it is hours, not weeks.
 
 ---
 
 ---
 
-## 13. Pages and design are a separate pipeline
+## 15. Pages and design are a separate pipeline
 
 This is the other half of the architecture, and it must be decided now rather than
 discovered later. Content research and page/design generation are **not the same
@@ -1374,7 +1756,7 @@ have data**, never the page's structure, styling or behaviour.
 - The component tree for a listing: hero, fact rail, verdict, spread, chapters,
   caveats, footer.
 - Which section renders when data is present, and the explicit **empty state** when
-  it is not (this is what makes the gate of §9 possible).
+  it is not (this is what makes the gate of §11 possible).
 - All typography, spacing, colour, responsive behaviour and motion.
 - The assembly order: which research document or derived value feeds which
   section.
@@ -1393,7 +1775,7 @@ have data**, never the page's structure, styling or behaviour.
 
 ### The one place they meet
 
-The **assembly** in §6: at render, the page reads the listing's facts, the shared
+The **assembly** in §8: at render, the page reads the listing's facts, the shared
 research documents, the computed verdict, and the synthesis prose, and lays them
 out. This is a read. It has no side effects, no generation, and no knowledge of how
 any of those documents were produced.
@@ -1416,12 +1798,12 @@ and the design can be rebuilt without regenerating a single listing.
 
 ---
 
-## 14. The restructure, done once
+## 16. The restructure, done once
 
 This is the part that answers "make it clean and manageable". It is deliberately
 small: renaming, moving, and deleting. No new system.
 
-### 14.1 The target
+### 16.1 The target
 
 ```
 PLATFORM      site-agent          how content becomes a site; the runtime
@@ -1434,7 +1816,7 @@ STATE         site-agent-api      runtime data, backed up, never a codebase
 Each has one job and one reason to change. Content never moves upward into the
 platform; design never moves upward into the writer.
 
-### 14.2 The moves
+### 16.2 The moves
 
 **A. Rename `content-platform` to what it is.**
 It is a research and import repository. It currently suggests it is *the* content
@@ -1461,8 +1843,8 @@ what must be backed up (`tenants.json`, each `tenant.env`), and that tenant
 checkouts inside it are disposable clones.
 
 **E. Retire the listing memo generator, do not refactor it.**
-`generate_investment_brief.py` is replaced by §6.4 synthesis. Migrating its HTML
-(§8.4) would preserve the thing this plan removes.
+`generate_investment_brief.py` is replaced by §8.4 synthesis. Migrating its HTML
+(§10.4) would preserve the thing this plan removes.
 
 **F. Delete `price_updater` and its tables.** It is already replaced (§1.3):
 `price_sqm` carries price per m² by unit type, and the developer's own sheet is
@@ -1472,28 +1854,28 @@ implies, and `price_observations` with its backfill script all go. This is the
 cheapest step in the document and the one that most reduces the sense of
 complexity, because it is 3,695 lines of the impression that pricing is hard.
 
-### 14.3 What stays separate, and why
+### 16.3 What stays separate, and why
 
 **Listings are not articles** (§2.3). Editorial writes articles for Wix now and
 other sites later. Listings keep their own pipeline, contract and gate. They may
 converge later — when they do, a listing arrives as a brief shape plus a `payload`
 adapter, not as a fourth system.
 
-### 14.4 Order, and what must not happen
+### 16.4 Order, and what must not happen
 
 1. Rename and split directories (14.2 A, B). No behaviour change.
 2. Finish the dispatch seam (14.2 C). Articles only; listings untouched.
 3. `payload` adapter, proven on one article for a Casamigo route.
 4. Document state (14.2 D).
 5. Delete `price_updater` and its tables (14.2 F) — independent, and cheap.
-6. Then the listing work in §11.
+6. Then the listing work in §13.
 
 **Must not happen:** moving listing generation into `casamigo-web` (each site
 would then carry its own pipeline); adding a second editorial system for Casamigo;
 or a bulk repository reorganisation before one article has been published through
 a non-Wix adapter.
 
-### 14.5 Acceptance
+### 16.5 Acceptance
 
 - [ ] No script hardcodes a tenant or an adapter id.
 - [ ] `EDITORIAL_ADAPTERS` is read by something.
@@ -1508,12 +1890,12 @@ a non-Wix adapter.
 
 ---
 
-## 15. Scale, effort, and what runs meanwhile
+## 17. Scale, effort, and what runs meanwhile
 
 Two questions a plan has to answer and this one did not: how big is the rebuild,
 and what serves readers while it happens.
 
-### 15.1 Effort, revised after measuring
+### 17.1 Effort, revised after measuring
 
 The first version of this table priced a rebuild of things that turned out to
 already exist (the store, the scanner, the identity map) and did not price the
@@ -1523,6 +1905,10 @@ sheet links, the dead engine still in the tree). Revised:
 | Work | Track | Scope | Effort |
 | --- | --- | --- | --- |
 | Cycle measurement | — | 45 references classified | **done** |
+| L1–L6 Legibility | L | delete 3 copies, dead engine, Qdrant, webflow; name storage | **1 day** |
+| M Make MCP an MCP | M | cut read path, split worker, publish on schedule | **2 weeks** |
+| R Research as a system | R | city briefs writer, developer profiles, own timer | **1 week** |
+| D Delete `reaiupdate` | D | move 2 writers, then delete 66,599 LOC / 6.0 GB | **1 week** |
 | Store | — | already exists, 394 MB, live | **done** |
 | Scanner | — | already runs daily | **done** |
 | P1 Publish the public route | P | verify React route publicly, delete 645 snapshots | **3–5 days** |
@@ -1530,29 +1916,30 @@ sheet links, the dead engine still in the tree). Revised:
 | P3 Freshness gate | P | one predicate, one empty state | **2–3 days** |
 | S1 Name the store as the record | S | schema keys, `as_of`, provenance | **2–3 days** |
 | S2 Scheduled publisher | S | store → tenant D1, idempotent, receipted | **3–5 days** |
-| S3 Delete `price_updater` + legacy tables | S | 3,695 lines dead; `price_sqm` is the record | **1 day** |
 | S4 Typed facts, E0→E5 | S | 1,148 HTML values, retire `RichBlock` | **1–2 weeks** |
 | E1–E3 Editorial | E | seam, `payload` adapter, state doc | **1 week** |
 | C1 Synthesis | C | per-listing prose from typed facts | **1 week** |
-| C2 Research | C | developer profile, consolidate city brief | **1 week** |
-| C3 Design rebuild | C | delete 505 lines of repair, rewire | **1 week** |
+| C2 Design rebuild | C | delete 505 lines of repair, rewire | **1 week** |
 
-**Track P is 1.5–2 weeks and is the whole customer-visible win.** It requires no
-legacy work, no contract, and no rebuild. If only one thing is done from this
-document, it should be P.
+**The structural work is L + M + R + D: five weeks.** That is the answer to
+"REAIupdate needs to die and MCP needs to be just an MCP", and it is a boundary
+and a scheduler rather than a rewrite, because three of `reaiupdate`'s four jobs
+are already replaced.
 
-**Track S is roughly 3 weeks** and is the real modernisation. Inside it,
-**S3 is one day and buys the most relief per hour**: deleting a dead 3,695-line
-engine does not make the site better, but it makes the project feel smaller, which
-is the actual problem being solved.
+**Track P is 1.5–2 weeks and is the only part a customer sees.** It needs no
+legacy work, no contract and no rebuild, so it runs in parallel from day one.
+
+**Track S (contract) follows M,** because typing facts is only safe once
+publication is automatic and the read path no longer extracts.
 
 **Track C is 3 weeks and should not start until P has shipped**, because C
 improves pages that currently nobody sees.
 
-Total, honestly: **about 8 weeks of work, but the first meaningful release is
-inside two weeks** rather than after all of it. That ordering is the point.
+Total, honestly: **about 9 weeks of structural work, but the structural tracks
+overlap, and the first meaningful release is inside two weeks** rather than after
+all of it. That ordering is the point.
 
-### 15.2 What was over-estimated, and why it matters
+### 17.2 What was over-estimated, and why it matters
 
 Three of the eight original rows were work that already exists, and one of them
 (the per-listing price engine) was already **deliberately abandoned** rather than
@@ -1571,7 +1958,7 @@ replaced on purpose because it was slow, expensive and unreliable, and the
 replacement is both cheaper and more honest: unit-type pricing plus the
 developer's own sheet.
 
-### 15.3 What serves readers during the rebuild
+### 17.3 What serves readers during the rebuild
 
 Today readers are served by 361 Webflow snapshots (§5.2). That is the current
 state, and it is the thing P1 changes. The sequencing therefore has to be careful
@@ -1590,7 +1977,7 @@ in a way the earlier draft did not acknowledge:
 At every stage the site serves either the old shape or the new shape, never a
 mixture of both at the same URL.
 
-### 15.4 Rollback
+### 17.4 Rollback
 
 Each step is reversible, with **one exception that must be planned rather than
 assumed**:
@@ -1599,8 +1986,8 @@ assumed**:
   the commit and `public/property/` returns. This is the reason to delete them in
   Git rather than from the build.
 - Store and sync: the store is additive. Stop publishing and the tenant keeps its
-  last copy, which is the previous version by construction (§6.5).
-- Typed facts: dual-write (§8.5 E1) means the `-html` fields stay populated until
+  last copy, which is the previous version by construction (§8.5).
+- Typed facts: dual-write (§10.5 E1) means the `-html` fields stay populated until
   E5, so a rollback is a read-path change, not a data recovery.
 - Design: it is one branch of one repository. Revert the merge.
 - Gate: it is a predicate. Turning it off restores the previous behaviour exactly.
@@ -1610,12 +1997,12 @@ deliberately last and gated on E3 passing for every attribute.
 
 ---
 
-## 16. Open questions
+## 18. Open questions
 
 1. ~~**Cohort coverage.**~~ **Partially answered:** `market_snapshots` holds 3,431
    rows and `pulse_metrics` is populated per city. Still to measure: how many of
    the 365 published listings match a cohort row for their unit type. Run before
-   the gate (§9) ships, because it decides how many listings get "cannot assess"
+   the gate (§11) ships, because it decides how many listings get "cannot assess"
    rather than a verdict.
 
 2. **Developers that cannot be researched.** 219 developers, many emerging with no
@@ -1634,7 +2021,7 @@ deliberately last and gated on E3 passing for every attribute.
    and type them later — but the target must stay typed, or the frontend keeps
    needing `RichBlock` and its overrides.
 
-5. ~~**Where the research documents live.**~~ **Answered by §6.5:** they live in
+5. ~~**Where the research documents live.**~~ **Answered by §8.5:** they live in
    the store as `research_document` records keyed by kind and key, and are
    published into each tenant's D1 like every other fact. They are never copied
    into per-listing attributes, which is what created the staleness problem this
@@ -1646,7 +2033,7 @@ deliberately last and gated on E3 passing for every attribute.
    per listing (once per locale) or is translated from a single output, and record
    the cost difference.
 
-7. **The rename in §14.2 A.** `content-platform` should become something like
+7. **The rename in §16.2 A.** `content-platform` should become something like
    `market-research`. **Correction to an earlier claim in this document:** the
    rename is *not* free. Runtime is cheap — six PM2 processes, eight cron jobs and
    every venv shebang address `/REAIupdate` and `/MCP`, which are symlinks — but
@@ -1659,14 +2046,14 @@ deliberately last and gated on E3 passing for every attribute.
 
 8. **Whether Casamigo articles go through editorial at all.** Casamigo has a journal
    (`CasamigoArticle`, `CasamigoJournal`). If those are to be written by the shared
-   editorial system, the `payload` adapter in §14.2 C is the path, and it should be
+   editorial system, the `payload` adapter in §16.2 C is the path, and it should be
    proven on a real Casamigo article rather than a test one.
 
 ---
 
 ---
 
-## 17. What this explicitly does not do
+## 19. What this explicitly does not do
 
 - It does not regenerate every listing when the pipeline changes. Migration is a
   measured batch, then a decision.
@@ -1680,7 +2067,7 @@ deliberately last and gated on E3 passing for every attribute.
 
 ---
 
-## 18. One-line summary
+## 20. One-line summary
 
 **The redesign is not live.** The public listing pages are 361 Webflow snapshots
 committed to `public/`, and the React page — the memo chapters, the image
@@ -1692,7 +2079,7 @@ and a shared `.env` file. `mcp/` already stands alone. The assumption that it
 could not is what stopped two previous rebuilds (§1.3).
 
 **The store already exists.** `mcp_catalog.db`, 394 MB, 46 tables, 408 of 468
-listings mapped. It needs a name, a schedule and a publisher — not a rebuild (§6.5).
+listings mapped. It needs a name, a schedule and a publisher — not a rebuild (§8.5).
 
 **The system is frozen because every change is expensive, not because anything is
 broken.** The scanner, extraction and unit-type pricing all work. What makes a
@@ -1703,7 +2090,7 @@ and a manual last mile (§1.3, §5).
 **`price_updater` is dead and was replaced on purpose.** Price per m² by unit type
 lives in `price_sqm` (412 developments, 752 under 90 days) and the listing shares
 the developer's own sheet rather than drawing a price table. Delete the engine,
-keep the replacement (§1.3, §14.2 F).
+keep the replacement (§1.3, §16.2 F).
 
 **Research is shared and slow; positioning is arithmetic; facts are extracted; only
 the paragraph about this specific building is generated, and only when its inputs
@@ -1718,8 +2105,15 @@ refresh never risks a visual regression.
 central database at render, so the store holds the truth and each tenant's D1 holds
 a copy it serves. MCP reads the store; Wix is written to by an adapter.
 
-**Five repositories, one job each.** Platform serves, editorial writes articles,
-research produces evidence, the tenant owns one site, and state is state. Listings
-keep their own pipeline until editorial's adapter registry is proven — at which
-point they arrive as a brief shape and a `payload` adapter, not a fourth system.
+**Four systems, one job each, and `reaiupdate` dies.** Ingestion produces facts
+(MCP worker), the catalog holds them (`mcp_catalog.db`), the MCP server only reads
+them, publication projects them to Casamigo and Wix. Research writes documents
+into the catalog like any other fact. `reaiupdate` is 66,599 lines and 6.0 GB that
+received 14 commits after being declared legacy; after Tracks M, R and D it has no
+callers, and deleting it is the proof the boundary is real (§7).
+
+**A retirement that is not written down did not happen.** `price_updater` was
+disabled on 2026-10-06 and the only record is one comment in a host crontab,
+pointing at a document that does not exist. That is why the code looked live to a
+reader with full access. Live or deleted, documented in the repository (§6.1).
 
