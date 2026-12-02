@@ -315,6 +315,25 @@ WIX_BLOG_SITE_ID = (
     os.getenv("MCP_WIX_BLOG_SITE_ID") or os.getenv("WIX_CMS_SITE_ID") or WIX_SITE_ID
 )
 WIX_COLLECTION_ID = os.getenv("MCP_WIX_COLLECTION_ID") or os.getenv("WIX_COLLECTION_ID", "Recipes")
+
+# The Headless project is the only target a visitor sees: www.susimacdonald.com
+# renders it. The Editor project above is legacy and anything written to its
+# `Recipes` collection is published into a page nothing renders.
+#
+# Headless listings live in a purpose-built typed collection (`Listings`), not in
+# the Editor's template-named `Recipes` collection, so the two are not
+# interchangeable: `WIX_COLLECTION_ID` is the legacy shape and this is the
+# current one.
+WIX_HEADLESS_SITE_ID = (
+    os.getenv("MCP_WIX_HEADLESS_SITE_ID") or WIX_BLOG_SITE_ID
+)
+WIX_HEADLESS_LISTINGS_COLLECTION = os.getenv(
+    "MCP_WIX_HEADLESS_LISTINGS_COLLECTION", "Listings",
+)
+WIX_HEADLESS_ENABLED = os.getenv(
+    "MCP_WIX_HEADLESS_ENABLED",
+    "true" if WIX_API_KEY and WIX_HEADLESS_SITE_ID else "false",
+).lower() == "true"
 WIX_SYNC_ENABLED = os.getenv(
     "MCP_WIX_SYNC_ENABLED", "true" if WIX_API_KEY and WIX_SITE_ID else "false",
 ).lower() == "true"

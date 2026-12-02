@@ -17,6 +17,8 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
+from . import wix_writer
+
 from . import catalog, config, currency, db, extract_info, rental_listing
 
 
@@ -28,25 +30,19 @@ _LEGACY_WRITER = None
 
 
 def _legacy_writer_module():
-    """Load the original writer without importing its Qdrant-only CLI dependencies."""
-    global _LEGACY_WRITER
-    if _LEGACY_WRITER is not None:
-        return _LEGACY_WRITER
-    path = config.REAI_ROOT / "webflow" / "wix_update.py"
-    if not path.is_file():
-        raise WixContentError("The original Wix writer is not available in REAI_ROOT")
-    spec = importlib.util.spec_from_file_location("casamigo_legacy_wix_update", path)
-    if not spec or not spec.loader:
-        raise WixContentError("Could not load the original Wix writer")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    _LEGACY_WRITER = module
-    return module
+    """The Wix writer, which MCP now owns.
+
+    It used to be loaded by file path out of REAI_ROOT. That made a live consumer
+    depend on a tree being deleted, so the writer moved to `mcp_server.wix_writer`.
+    The name is kept because the prompts and the mapping are still the original
+    ones; only the boundary changed.
+    """
+    return wix_writer
 
 
 def legacy_field_mapping() -> dict:
-    """Return the canonical destination mapping from the original Wix script."""
-    return dict(_legacy_writer_module().FIELD_MAPPING)
+    """Return the canonical destination mapping (logical field -> Wix column)."""
+    return dict(wix_writer.FIELD_MAPPING)
 
 
 _MXN_AMOUNT_RE = re.compile(
