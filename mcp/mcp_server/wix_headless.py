@@ -211,6 +211,29 @@ def _usd(amount: float | None, source_currency: str) -> float | None:
     return round(converted, 2) if converted is not None else None
 
 
+def description_html(text: str) -> str:
+    """The catalog's description as the HTML the collection stores.
+
+    The field is typed RICH_TEXT but the live items hold an HTML string (verified
+    against existing listings), and the site's `cleanListingHtml` reads it as
+    HTML. Paragraphs are escaped and wrapped; nothing is added to the prose.
+    """
+    clean = _text(text)
+    if not clean:
+        return ""
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n|\n", clean) if part.strip()]
+    if not paragraphs:
+        return ""
+    escaped = "".join(f"<p>{_escape(part)}</p>" for part in paragraphs)
+    return escaped
+
+
+def _escape(value: str) -> str:
+    from html import escape
+
+    return escape(value, quote=False)
+
+
 def new_item_defaults(rental: bool, structured: dict | None = None) -> dict:
     """What a brand-new listing needs beyond the facts.
 
@@ -218,19 +241,184 @@ def new_item_defaults(rental: bool, structured: dict | None = None) -> dict:
     and its generated prose, because neither is something the catalog owns.
     """
     description = _text((structured or {}).get("description"))
+    # A new listing needs a body or the page is a header and a gallery. The
+    # catalog's description is the developer's own text, so it is a starting
+    # point, not invented copy.
+    body = description_html(description)
+    first_sentence = re.split(r"(?<=[.!?])\s", description)[0] if description else ""
+    common = {
+        "published": True,
+        "featured": False,
+        "summary": (first_sentence or description)[:600],
+        "metaDescription": (first_sentence or description)[:160],
+        "description": body,
+        "publishedAt": {"$date": _now_iso()},
+    }
     if rental:
-        return {
-            "saleStatus": "for-rent", "pricePeriod": "month",
-            "published": True, "featured": False,
-            "summary": description[:600], "metaDescription": description[:160],
-        }
+        return {**common, "saleStatus": "for-rent", "pricePeriod": "month"}
+    return {**common, "saleStatus": "presale", "pricePeriod": "total"}
+
+
+def generated_copy(dev: dict, payload: dict) -> dict:
+    """Written copy for a listing that has none, from the shared Wix writer.
+
+    The catalog holds the developer's raw description; the live collection holds
+    written copy with an amenities section and specifications. A page built from
+    the raw text alone renders as one paragraph, which is what a listing created
+    without this step looked like. So a new listing goes through the writer the
+    existing ones went through.
+    """
+    from . import wix_content
+
+    try:
+        content = wix_content.get_or_generate(dev, payload)
+    except Exception as exc:  # noqa: BLE001 - a writer failure must not lose the facts
+        log.warning("copy generation failed for %s: %s", dev.get("slug"), str(exc)[:140])
+        return {}
+    description = "".join(
+        part for part in (content.get("description_html"), content.get("amenities_html")) if part
+    )
     return {
-        "saleStatus": "presale", "pricePeriod": "total",
-        "published": True, "featured": False,
-        "summary": description[:600], "metaDescription": description[:160],
+        "description": description,
+        "metaDescription": _text(content.get("meta_description"))[:160],
+        "summary": _plain(content.get("intro_html"))[:600],
     }
 
 
+def _plain(value: Any) -> str:
+    text = re.sub(r"<[^>]+>", " ", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+
+
+# ── media ──────────────────────────────────────────────────────────────────
+#
+# Wix Media has no de-duplication: importing the same bytes twice yields two
+# file ids. Every import is therefore matched against the existing library by
+# `sourceUrl` first, which also makes a re-run a no-op.
+#
+# The import answers PENDING with no dimensions, and an IMAGE field written from
+# a PENDING descriptor stores width 0 and renders at the wrong size, so a listing
+# is only given an image once its file reports READY.
+
+MEDIA_LIBRARY_PATH = "/site-media/v1/files"
+MEDIA_IMPORT_PATH = "/site-media/v1/files/import"
+
+
+def _source_key(url: str) -> str:
+    return str(url or "").split("?")[0]
+
+
+def _media_library() -> dict[str, dict]:
+    """Every file in the site's Media Manager, keyed by its source URL."""
+    by_source: dict[str, dict] = {}
+    cursor: str | None = None
+    for _ in range(60):
+        query = "?query.limit=100" + (f"&query.cursor={urllib.parse.quote(cursor)}" if cursor else "")
+        page = _request(f"{MEDIA_LIBRARY_PATH}{query}")
+        for file in page.get("files") or []:
+            source = _source_key(file.get("sourceUrl") or "")
+            if source:
+                by_source[source] = file
+        cursor = (page.get("pagingMetadata") or {}).get("cursors", {}).get("next")
+        if not cursor:
+            break
+    return by_source
+
+
+def _guess_mime(name: str) -> str:
+    lower = str(name or "").lower()
+    if lower.endswith((".jpeg", ".jpg")):
+        return "image/jpeg"
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    if lower.endswith(".avif"):
+        return "image/avif"
+    return "image/jpeg"
+
+
+def import_images(urls: list[str]) -> dict[str, dict]:
+    """Make sure each URL exists in Wix Media. Returns source URL -> file."""
+    wanted = []
+    seen = set()
+    for url in urls:
+        key = _source_key(url)
+        if key and key not in seen:
+            seen.add(key)
+            wanted.append(key)
+    if not wanted:
+        return {}
+
+    library = _media_library()
+    missing = [url for url in wanted if url not in library]
+    for url in missing:
+        name = url.rsplit("/", 1)[-1] or "image"
+        try:
+            _request(MEDIA_IMPORT_PATH, method="POST", body={
+                "url": url,
+                "mimeType": _guess_mime(name),
+                "displayName": name[:120],
+            })
+        except HeadlessSyncError as exc:
+            log.warning("media import failed for %s: %s", name, str(exc)[:120])
+
+    # Settle: an import answers PENDING and the descriptor is unusable until READY.
+    for _ in range(15):
+        library = _media_library()
+        pending = [
+            url for url in wanted
+            if url in library and (library[url].get("operationStatus") or "").upper() != "READY"
+        ]
+        if not pending:
+            break
+        import time as _time
+        _time.sleep(10)
+    return {url: library[url] for url in wanted if url in library}
+
+
+def _image_value(file: dict, alt: str) -> dict | None:
+    if not file:
+        return None
+    image = ((file.get("media") or {}).get("image") or {}).get("image") or {}
+    width = image.get("width") or 0
+    height = image.get("height") or 0
+    name = urllib.parse.quote(str(file.get("displayName") or "image"))
+    return {
+        "id": file.get("id"),
+        "url": file.get("url"),
+        "uri": f"wix:image://v1/{file.get('id')}/{name}#originWidth={width}&originHeight={height}",
+        "filename": file.get("displayName"),
+        "width": width,
+        "height": height,
+        "altText": str(alt or file.get("displayName") or "")[:1000],
+    }
+
+
+def listing_media(payload: dict, *, limit: int = 12) -> dict:
+    """`heroImage` and `gallery` for one development, from the catalog gallery."""
+    gallery = [item for item in (payload.get("gallery") or []) if isinstance(item, dict)]
+    urls = [str(item.get("url") or "") for item in gallery if item.get("url")]
+    if not urls:
+        return {}
+    files = import_images(urls[:limit])
+    values = []
+    for item in gallery[:limit]:
+        url = _source_key(item.get("url") or "")
+        value = _image_value(files.get(url), str(item.get("caption") or ""))
+        if value:
+            values.append(value)
+    if not values:
+        return {}
+    return {"heroImage": values[0], "gallery": values}
 
 # ── read / write ───────────────────────────────────────────────────────────
 
@@ -254,11 +442,17 @@ def upsert(data: dict) -> dict:
     if existing:
         item_id = existing.get("id")
         merged = {**(existing.get("data") or {}), **data}
+        # Wix rejects an update whose `data._id` is present: the item id belongs
+        # on `dataItem.id` only. The system dates are read-only too.
+        for system_field in ("_id", "_createdDate", "_updatedDate"):
+            merged.pop(system_field, None)
         body = {
             "dataCollectionId": collection,
             "dataItem": {"id": item_id, "data": merged},
         }
-        _request("/wix-data/v2/items/update", method="PUT", body=body)
+        # The item id is in the path for an update; `/items/update` does not exist.
+        _request(f"/wix-data/v2/items/{urllib.parse.quote(item_id)}",
+                 method="PUT", body=body)
         return {"action": "updated", "id": item_id, "slug": data["slug"]}
     body = {"dataCollectionId": collection, "dataItem": {"data": data}}
     result = _request("/wix-data/v2/items", method="POST", body=body)
@@ -266,7 +460,7 @@ def upsert(data: dict) -> dict:
     return {"action": "created", "id": item.get("id"), "slug": data["slug"]}
 
 
-def preview(dev_slug: str) -> dict:
+def preview(dev_slug: str, *, include_media: bool = False) -> dict:
     """What would be written, without writing it.
 
     Returns the authoritative facts, the merged item that would be sent, and a
@@ -280,9 +474,33 @@ def preview(dev_slug: str) -> dict:
     facts = listing_data(dev, payload)
     existing = find_by_slug(facts["slug"])
 
+    media = {}
+    if not existing or include_media:
+        try:
+            media = listing_media(payload)
+        except Exception as exc:  # noqa: BLE001 - media must not block the facts
+            log.warning("media unavailable for %s: %s", dev_slug, str(exc)[:140])
+            media = {}
+
     if existing:
         live = existing.get("data") or {}
         merged = {**live, **facts}
+        if media:
+            merged.update(media)
+        # Fill a body and a publish date only when the item has none. An existing
+        # description is written copy and is never replaced with the developer's
+        # raw text; a missing one means the listing was created without it.
+        structured = payload.get("structured") or {}
+        if not _text(live.get("description")):
+            copy = generated_copy(dev, payload)
+            body = copy.get("description") or description_html(_text(structured.get("description")))
+            if body:
+                merged["description"] = body
+            for key in ("metaDescription", "summary"):
+                if copy.get(key):
+                    merged[key] = copy[key]
+        if not live.get("publishedAt"):
+            merged["publishedAt"] = {"$date": _now_iso()}
         diff = {
             key: {"live": live.get(key), "catalog": value}
             for key, value in facts.items()
@@ -293,6 +511,8 @@ def preview(dev_slug: str) -> dict:
     else:
         structured = payload.get("structured") or {}
         merged = {**new_item_defaults(_is_rental(dev, structured), structured), **facts}
+        if media:
+            merged.update(media)
         diff = {}
         action = "create"
         item_id = None
@@ -303,17 +523,20 @@ def preview(dev_slug: str) -> dict:
         "action": action,
         "existing_id": item_id,
         "facts": facts,
+        "media": {"heroImage": bool(media.get("heroImage")),
+                  "gallery": len(media.get("gallery") or [])},
         "merged": merged,
         "diff": diff,
     }
 
 
-def sync_development(dev_slug: str, *, dry_run: bool = True) -> dict:
+def sync_development(dev_slug: str, *, dry_run: bool = True,
+                     include_media: bool = True) -> dict:
     if not configured():
         raise HeadlessSyncError(
             "Headless sync is not configured: " + "; ".join(missing_configuration())
         )
-    result = preview(dev_slug)
+    result = preview(dev_slug, include_media=include_media)
     if dry_run:
         return {**result, "written": False}
     written = upsert(result["merged"])

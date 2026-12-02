@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Dict, List
 
 logger = logging.getLogger("WixSync")
@@ -88,12 +89,7 @@ class GeminiRewriter:
 
     def _generate(self, prompt: str) -> str:
         try:
-            completion = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=[{"role": "user", "content": prompt}],
-                timeout=120,
-                **({"extra_body": self.extra_body} if self.extra_body else {}),
-            )
+            completion = self._complete(prompt)
             clean_text = (completion.choices[0].message.content or "").strip()
             
             # 1. Remove Code Fences
@@ -121,6 +117,46 @@ class GeminiRewriter:
         except Exception as e:
             logger.error(f"Gemini Error: {e}")
             return ""
+
+    def _complete(self, prompt: str):
+        """Call the configured provider, falling through when its credit runs out.
+
+        A 402/429/401 means the vendor cannot answer, not that the prompt is
+        wrong, so the next provider is tried. Without this the whole pipeline
+        stops when one balance empties, and the failure looks like a content bug.
+        """
+        from openai import OpenAI
+
+        from . import llm_provider
+
+        messages = [{"role": "user", "content": prompt}]
+        chain = llm_provider.providers()
+        if not chain:
+            raise RuntimeError(
+                "no text provider is configured; set a key in "
+                f"{llm_provider.LLM_ENV_FILE}"
+            )
+
+        last: Exception | None = None
+        for provider in chain:
+            client = OpenAI(api_key=provider.api_key, base_url=provider.base_url)
+            try:
+                return client.chat.completions.create(
+                    model=provider.model,
+                    messages=messages,
+                    timeout=120,
+                    **({"extra_body": self.extra_body} if self.extra_body else {}),
+                )
+            except Exception as exc:  # noqa: BLE001 - decide by status below
+                if not llm_provider.is_provider_failure(exc):
+                    raise
+                last = exc
+                logger.warning(
+                    "text provider %s unavailable (%s); trying the next",
+                    provider.name, str(exc)[:120],
+                )
+                continue
+        raise RuntimeError(f"every text provider failed; last error: {last}")
 
     def _get_type_context(self, listing_type: str) -> str:
         if listing_type == "Resale":
