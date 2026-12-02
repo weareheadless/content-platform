@@ -1,10 +1,17 @@
 # Casamigo content and site architecture
 
-Status: **measured 2026-12-01 — plan revised against what is actually live.**
+Status: **measured 2026-12-01/02 — plan revised against what is actually live.**
 The project is frozen because every change is expensive, not because anything is
 broken: the scanner, extraction and unit-type pricing all run. §5 records the
-measured state and §1.3 records the corrections. Nothing here has been migrated.
-Written: 2026-12-01. Revised same day after mapping every repository involved.
+measured state, §1.3 records the corrections, §6 is why a reader cannot tell
+what is live, and §7 is the four-system target. Nothing here has been migrated.
+
+Four things in this document were wrong on the first pass and are kept visible
+where they were corrected: the import cycle (§1.3), the price path (§5.1), the
+price-sheet links (§5.3), and the role of `/mnt/storage` (§5.3). Each was wrong
+in the same way — reading a plausible artefact instead of the live path — which
+is the argument for §6.
+Written: 2026-12-01. Revised 2026-12-02 after the owner corrected three findings.
 Scope: how content is produced, stored and rendered for Casamigo listing pages,
 and where each part of that lives across the repositories on this host.
 
@@ -512,51 +519,109 @@ behind a flag or a single listing.
 (rewrite or a temporary route), then delete the snapshots, then verify all
 locales. Do not delete first.
 
-### 5.3 Price lists: the sheet is shared, and that decision is right
+### 5.3 Price lists: the sheet is shared, and the link is a good design
 
 **The design decision is correct and should be kept.** A listing does not draw its
-own price table. It shows the developer's own sheet, labelled as the developer's
-sheet and dated. That is honest (the developer is the authority), it is cheap (no
-per-listing price parsing at render), and it removes the thing `price_updater` was
-for.
+own price table. It shows the developer's own sheet. That is honest (the developer
+is the authority), cheap (no per-listing price parsing at render), and it is what
+retired `price_updater`.
 
-Two channels carry price today, and they are not the same thing:
+I got the failure mode wrong the first time, and the correction matters.
 
-| Channel | Where | Live? |
+#### `static.casamigo.net` is a public origin, not internal storage
+
+`/etc/nginx/sites-available/static.casamigo.net.conf` serves five immutable
+`alias` blocks straight off `/mnt/storage`:
+
+| Public path | Serves | Size on disk |
 | --- | --- | --- |
-| **The sheet** — the developer's own document | `price-list-url` → the "current price list" panel | **broken: 403/404** |
-| **Price per m² by unit type** | `price_sqm` + `price_sqm_history` | **live** — 1,108 rows, 412 developments, 752 under 90 days |
+| `/property-images/` | `/mnt/storage/reai_images_webp/` | 35 GB |
+| `/floor-plans/` | `/mnt/storage/reai_floor_plans/` | 17 MB |
+| `/unit-images/` | `/mnt/storage/reai_unit_images/` | 737 MB |
+| `/assets/` | `/mnt/storage/reai_assets/` | 14 GB |
+| `/documents/` | `/mnt/storage/reai_documents/` | 6.2 GB |
+| `/videos/` | `/mnt/storage/reai_videos/` | 8.6 GB |
 
-So pricing is not a pipeline to rebuild. It is one broken link form and one
-working table.
+Verified: `/documents/aak/tabla-precios-y-disponibilidad.pdf` is **200, 114 KB,
+`application/pdf`**. So **`/mnt/storage` is not internal scratch to be tidied —
+it is the website's asset origin**, and those six trees are web roots. Treating
+them as duplicates (§6.5 L6) was wrong and would have taken the site's images and
+documents down.
 
-**Why the links are broken.** `price-list-url` stores a **signed, expiring** nginx
-URL (`mcp_server/links.py`, `exp` + `md5`). A credential was written into a content
-field, and it expired. Sampled, every form fails:
+It is also a **target of ingestion**: the scanner writes MediaMarkdown and WebP
+into these trees, and the site reads them back at the same paths. So it is
+simultaneously an ingestion sink and a publication origin. The correct name for it
+is **the asset origin**, and it belongs in the target diagram (§7.1).
 
-| Form | Listings | State |
-| --- | --- | --- |
-| `…/price_list/<id>.pdf?md5=…` | 217 | 403 |
-| `…/doc/price-list` (stable route) | 51 | 302 → signed file → 403 |
-| `…/images/price_list/<id>` | 16 | 404 |
-| Google Drive links | 45 | unverified |
+#### The price-list link is a good design that fails on missing data
 
-**The fix is the stable route, and it already exists.** `/doc/price-list` is the
-right shape: the stored value names a development, and the server signs at request
-time. Two changes make 329 listings work again:
+`mcp/web/landing.py` serves `GET /dev/{slug}/doc/{doc_type}`, which 302s to a
+freshly signed URL resolved **per request**:
 
-1. Store `/doc/price-list` for every listing; never store `exp=` or `md5=`.
-2. Make that route sign and redirect on request, so it cannot expire.
+> *"This is the PERMANENT address meant to be stored in CMS File fields. The
+> signature and the underlying file are resolved per request, so when the scanner
+> ingests a newer price list from Drive this URL immediately serves it — no CMS
+> update needed."*
 
-**The page must not silently say "no pricing" when the sheet lapses.** The panel
-should distinguish three states: sheet available (open it), sheet unavailable
-(say so, with the date of the last sheet we saw), and never had one. The current
-behaviour collapses all three into one sentence, which is the same honesty defect
-as the freshness gate (§11).
+That is exactly the right shape and it should not be changed. The signature only
+matters for the redirect target, which is short-lived by design.
 
-**Acceptance:** every published listing's `price-list-url` returns a non-4xx from
-the public origin; no stored attribute contains `exp=` or `md5=`; and a lapsed
-sheet reads as lapsed, with a date, not as absent.
+**What actually fails is the lookup**, not the link. `document_redirect` calls
+`catalog.freshest_document(slug, 'price_list')`; when the store has no `price_list`
+document for that development it returns `404 No price_list document`.
+
+Measured across all 284 stored `/MCP/` URLs:
+
+| | Count |
+| --- | --- |
+| Points at a development **with** a `price_list` document → 200 | **7** |
+| Points at a development with **no** `price_list` document → 404 | **277** |
+
+And the cause is upstream of the link:
+
+| | Developments |
+| --- | --- |
+| Have a `price_list` document in the store | 372 |
+| Have a price-like PDF on disk but are **not** classified `price_list` | **49** |
+| Have no price document at all | 354 |
+
+So three separate defects, in order of size:
+
+1. **403 of 775 developments have no `price_list` classified at all.** 49 of
+   those have a price-looking file on disk that classification filed as `other`
+   (naming variance: `CASA KA'A PRICE.png`, `USD - Mistiq Pedregal Price
+   Avaliability - Unidades.pdf`, `PRICE CALCULATOR (1).pdf`, `Price List
+   2026.png`).
+2. **284 stored URLs, of which 277 point at a development with nothing to serve.**
+   These are not broken links; they are links to a document that was never
+   classified.
+3. **A slug mismatch risk.** Stored URLs use CMS slugs
+   (`01-xkaa-ocean-view-condos-pdc-entregado`) while documents are keyed by the
+   development (`01-xkaa-ocean-view-condos-pdc`). Every one of the 284 currently
+   resolves to a real `developments` row, but only because the slugs happen to
+   match today.
+
+#### The fix, in the right order
+
+1. **Classify the 49 misclassified price sheets.** Re-run classification on
+   `documents` where the name matches a price pattern. This is the actual fix and
+   it is data, not code.
+2. **Never store a URL to a document that does not exist.** `price-list-url`
+   should be written only when `catalog.freshest_document(slug,'price_list')`
+   returns something — or the page should render "no sheet published yet" (which
+   is already the third state below).
+3. **Resolve the slug once.** Store the development slug, or resolve CMS slug →
+   development at write time, so the URL cannot drift.
+
+**The page should render three states, not two:** sheet available (open it),
+never published (say so plainly), and the scanner found one that failed to
+classify (log it, and do not show a broken link). The current behaviour collapses
+them into one sentence, which is the same honesty defect as the freshness gate
+(§11).
+
+**Acceptance:** every stored `price-list-url` resolves 200 from the public origin;
+no `price-list-url` exists for a development without a `price_list` document; a
+development with no sheet renders "not published yet", not a dead link.
 
 ### 5.4 What the human-visible state actually is
 
@@ -564,7 +629,7 @@ sheet reads as lapsed, with a date, not as absent.
 | --- | --- |
 | Public listing pages | Webflow snapshots from 2026-11-02 |
 | Redesigned listing page | works, `noindex` preview only |
-| The price sheet | 403 — the signed links expired |
+| The price sheet | link design is right; 277/284 point at a development with no `price_list` classified |
 | Price per m² by unit type | live — 412 developments, 752 under 90 days |
 | Per-listing price tables | retired by design; `price_updater` dead, replaced |
 | Memo / analysis | present in D1; the page cannot show the price panel |
@@ -629,7 +694,7 @@ followed, and nothing detects the divergence because nothing measures it.
 | Webflow publishing | last job **2026-09-07** | 11 `webflow/` files, 780 link rows, 14 recent commits |
 | `reaiupdate` | declared legacy | 14 commits since the doc, 6.0 GB with its venv |
 | `.pre-migration` copies | referenced by nothing | **2.4 GB** |
-| `/mnt/storage` media stores | 5 overlapping photo/video trees | **91 GB** |
+| `/mnt/storage` asset origin | 6 nginx roots, live and load-bearing | **91 GB** — not dead weight (see §5.3) |
 
 **A retirement was documented in a place nobody reads.** `price_updater` was
 disabled on **2026-10-06**, and the explanation exists as exactly one line — a
@@ -732,11 +797,14 @@ next person (or agent) repeating this afternoon.
 | L3 | Delete Qdrant code paths (`lib/qdrant_utils.py`, index scripts, payload updates) | no imports of `qdrant_client` remain in live code |
 | L4 | Decide Webflow: delete `reaiupdate/webflow/` (last publish 2026-09-07) or name it as live | the directory is gone, or listed in `ARCHITECTURE.md` as current |
 | L5 | Put `reaiupdate/` on a deletion path: inventory what MCP does not replace, then delete | `reaiupdate/` is gone or reduced to a named, documented remainder |
-| L6 | Replace the symlinks with the real path, or make the real path the only name | one name per tree, in `pm2` and cron |
-| L7 | Add the legibility test (5a.4) to onboarding, and run it after L1–L6 | a reader unprompted can answer the three questions |
+| L6 | Document `/mnt/storage` as the public asset origin, with its six nginx aliases and each tree's writer | named in `ARCHITECTURE.md`; never mistaken for scratch (§5.3) |
+| L7 | Replace the symlinks with the real path, or make the real path the only name | one name per tree, in `pm2` and cron |
+| L8 | Add the legibility test (§6.4) to onboarding, and run it after L1–L7 | a reader unprompted can answer the three questions |
 
-L1–L3 are hours. L4–L5 are days. None of them requires a rewrite, and each one
-removes something that currently makes the system harder to reason about.
+L1–L3 are hours. L4–L5 are days. L6 is documentation and prevents a deletion
+mistake — `/mnt/storage` looks like scratch and is the website's asset origin.
+None of them requires a rewrite, and each removes something that currently makes
+the system harder to reason about.
 
 ---
 
@@ -749,39 +817,56 @@ naming the systems that own them.
 ### 7.1 The four things
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│ 1. INGESTION            what exists on the developer's drive         │
-│    mcp/  (scanner, extract, classify)                               │
-│    → documents, extracted facts, price_sqm                          │
-└──────────────────────────────────────────────────────────────────────┘
-                              │
-┌──────────────────────────────────────────────────────────────────────┐
-│ 2. THE CATALOG          the facts, once                              │
-│    mcp_catalog.db  (SQLite, 394 MB, 46 tables)                      │
-│    → the system of record. Nobody else owns facts.                  │
-└──────────────────────────────────────────────────────────────────────┘
-              │                                    │
-┌─────────────────────────────┐   ┌─────────────────────────────────────┐
-│ 3. MCP SERVER               │   │ 4. PUBLICATION                      │
-│    just an MCP              │   │    catalog → each consumer          │
-│    7 tools over the catalog │   │    payload adapter → Casamigo       │
-│    no scanning, no writing  │   │    wix adapter     → Susi blog      │
-└─────────────────────────────┘   │    webflow adapter → retired        │
-                                  └─────────────────────────────────────┘
-                    │
-┌──────────────────────────────────────────────────────────────────────┐
-│ 5. RESEARCH             shared documents, scheduled, not per-listing │
-│    city briefs, developer profiles                                   │
-│    → written into the catalog as research documents                  │
-└──────────────────────────────────────────────────────────────────────┘
+                        ┌─ the asset origin ────────────────────────────┐
+                        │ static.casamigo.net  (nginx, 6 alias roots)   │
+                        │ /mnt/storage: images, floor plans, documents, │
+                        │ videos, assets — 91 GB, live, immutable cache │
+                        └───────────────────────────────────────────────┘
+                              ▲                       │
+             ingestion writes │                       │ the site reads
+             MediaMarkdown,   │                       │ them back at the
+             WebP, documents  │                       │ same public paths
+                              │                       ▼
+┌──────────────────────────────────────┐   ┌──────────────────────────────┐
+│ 1. INGESTION  (worker)               │   │ 4. PUBLICATION               │
+│    scan developer Drive folders      │   │    catalog → each consumer   │
+│    extract · classify · price_sqm    │   │    payload adapter → Casamigo│
+└──────────────────────────────────────┘   │    wix adapter     → Susi    │
+                  │                        └──────────────────────────────┘
+                  │ facts                                  ▲
+                  ▼                                        │
+┌──────────────────────────────────────┐                   │
+│ 2. THE CATALOG  (the record)         │───────────────────┘
+│    mcp_catalog.db · 394 MB · 46 tbls │
+└──────────────────────────────────────┘
+        ▲                    │
+        │ research docs      │ read-only
+┌───────┴────────┐   ┌───────▼──────────────────────────────────────┐
+│ 5. RESEARCH    │   │ 3. MCP SERVER   just an MCP                  │
+│ city briefs,   │   │    7 tools over the catalog                  │
+│ developer      │   │    no scanning, no extraction, no writes     │
+│ profiles       │   └──────────────────────────────────────────────┘
+└────────────────┘
 ```
+
+**Casamigo is both ends of this loop, and that is not a mistake.** The scanner
+originates from Casamigo's own CMS export and developer Drive — Casamigo is where
+the legacy pipeline started, so it is a *source*. The published site and its asset
+origin are also where the facts end up, so it is a *consumer*. One tenant can be
+both without being a second pipeline, as long as the catalog sits between the two
+directions and neither end reads the other directly.
+
+What follows from that: the asset origin is written by ingestion and read by the
+site, so it is neither pure source nor pure consumer — it is the boundary where
+the two meet. That is why `/mnt/storage` looked like storage and is not.
 
 Five boxes, but only **four systems** — research writes into the catalog, so it is
 a producer, not a store. The rule that makes this workable:
 
 > **One owner per concern.** Ingestion produces facts. The catalog holds them.
 > MCP reads them. Publication projects them. Research produces documents that go
-> into the catalog like any other fact.
+> into the catalog like any other fact. The asset origin is a boundary, not a
+> store.
 
 ### 7.2 Where each lives today, and where it must live
 
@@ -792,6 +877,7 @@ a producer, not a store. The rule that makes this workable:
 | MCP server | `mcp/mcp_server/server.py`, 7 tools, but imports `catalog` which imports `extract_info` | **only** read modules; no extraction import |
 | Publication | `publication_drafts` + `publication_revisions`; `payload_listing.py`, `wix_service.py` | one adapter per consumer, one publisher entry point |
 | Research | split: `city_briefs` table + `reaiupdate/intelligence/` + Wix city guides | one module writing catalog rows |
+| Asset origin | nginx `static.casamigo.net`, six aliases into `/mnt/storage` | unchanged — it is a web root, not scratch (§5.3) |
 | **Legacy** | `reaiupdate/` — 6.0 GB, 66,599 LOC, 149 files | **deleted** |
 
 ### 7.3 The dependency that keeps the MCP server from being an MCP
@@ -1484,7 +1570,8 @@ L3. QDRANT     delete the Qdrant code paths; nothing is running it          (§6
 L4. RECORD IT  move the "DISABLED 2026-10-06" fact out of the crontab and
                into ARCHITECTURE.md, then delete the crontab comment       (§6.1)
 L5. WEBFLOW    delete reaiupdate/webflow/ (last publish 2026-09-07)         (§7.4)
-L6. STORAGE    resolve the 5 /mnt/storage media trees; 91 GB, 5 owners      (§6.1)
+L6. ASSETS     document /mnt/storage as the public asset origin, not scratch;
+               six nginx roots, written by ingestion, read by the site      (§5.3)
 
 TRACK M — MAKE MCP AN MCP (the structural fix; ~2 weeks)
 M1. READ PATH  catalog stops importing extract_info/extractor. An unpublished
@@ -1595,7 +1682,7 @@ check that closes it. Every item is independently releasable.
 | L3.1 | Delete `lib/qdrant_utils.py`, `scripts/create_qdrant_index.py`, `verify_qdrant_payload.py`, and the payload updates | no live import of `qdrant_client` |
 | L4.1 | Move the `DISABLED 2026-10-06` reason into `docs/ARCHITECTURE.md` as a retired-systems table, then delete the crontab comment | a reader finds the retirement without reading a crontab |
 | L5.1 | Confirm webflow is retired (last publish 2026-09-07), then delete `reaiupdate/webflow/` | 18,416 lines gone; nothing imports it |
-| L6.1 | Name an owner for each of the 5 `/mnt/storage` media trees; delete or mark the orphans | each of 91 GB has a named consumer, or is gone |
+| L6.1 | Document the six `/mnt/storage` trees as the public asset origin, with their nginx alias and their writer | `ARCHITECTURE.md` names the asset origin; nothing on disk is mistaken for scratch |
 
 ### M — make MCP an MCP (~2 weeks)
 
@@ -1634,14 +1721,21 @@ check that closes it. Every item is independently releasable.
 | P1.3 | Delete `public/property/` and `public/es/property/` in one commit | repo drops ~190 MB; `git revert` restores |
 | P1.4 | Verify 10 listings across 3 cities on the public origin, both locales | no 404, no empty page |
 | P1.5 | Remove or keep `/preview/listing/`; either way it stops being the only surface | one route, not two |
-| P2.1 | Stable `/doc/price-list` route signs and redirects at request time | it cannot expire; a fresh listing and an old one both resolve |
-| P2.2 | Store the stable route for all 329 listings; never store `exp=`/`md5=` | 0 stored signed URLs remain |
-| P2.3 | Three honest sheet states: available, lapsed (with its date), never had one | a lapsed sheet never reads as "no pricing" |
+| P2.1 | Leave the `/doc/price-list` route alone — it is correct. Fix the lookup behind it | `freshest_document` resolves for every dev that has a file |
+| P2.2 | Re-classify the 49 price sheets filed as `other` (naming variance) | 49 → 0; 421 developments have a `price_list` |
+| P2.3 | Only write `price-list-url` when a `price_list` document exists | 0 stored URLs point at nothing (277 today) |
+| P2.4 | Resolve CMS slug → development slug once, at write time | the URL cannot drift when a CMS slug changes |
+| P2.5 | Three honest sheet states: available, never published, classification failed | no state renders a dead link |
 | P3.1 | Freshness predicate over `price-list-updated` | 171 listings show "cannot assess", 96 fresh unchanged |
 | P3.2 | "No verdict" component + a route to request a current price | the state renders honestly and offers a next step |
 
 **P ships a better page to every visitor without touching the legacy pipeline.**
 This is the answer to "frozen by complexity": one track that is nothing but value.
+
+Note P2: **the price-sheet link is already correct** (`landing.py` resolves and
+signs per request, by design). The work is classification and write discipline,
+not a rewrite of the link. That is a smaller job than it looked, and it is the
+kind of thing this document got wrong by measuring the URL instead of the lookup.
 
 ### S — store and schedule (the real modernisation, ~4 weeks)
 
@@ -1905,14 +1999,14 @@ sheet links, the dead engine still in the tree). Revised:
 | Work | Track | Scope | Effort |
 | --- | --- | --- | --- |
 | Cycle measurement | — | 45 references classified | **done** |
-| L1–L6 Legibility | L | delete 3 copies, dead engine, Qdrant, webflow; name storage | **1 day** |
+| L1–L6 Legibility | L | delete 3 copies, dead engine, Qdrant, webflow; document the asset origin | **1 day** |
 | M Make MCP an MCP | M | cut read path, split worker, publish on schedule | **2 weeks** |
 | R Research as a system | R | city briefs writer, developer profiles, own timer | **1 week** |
 | D Delete `reaiupdate` | D | move 2 writers, then delete 66,599 LOC / 6.0 GB | **1 week** |
 | Store | — | already exists, 394 MB, live | **done** |
 | Scanner | — | already runs daily | **done** |
 | P1 Publish the public route | P | verify React route publicly, delete 645 snapshots | **3–5 days** |
-| P2 Share the price sheet | P | 329 listings on the stable route; three honest states | **2–3 days** |
+| P2 Classify the price sheets | P | 49 misclassified + never write a URL with nothing behind it | **2–3 days** |
 | P3 Freshness gate | P | one predicate, one empty state | **2–3 days** |
 | S1 Name the store as the record | S | schema keys, `as_of`, provenance | **2–3 days** |
 | S2 Scheduled publisher | S | store → tenant D1, idempotent, receipted | **3–5 days** |
