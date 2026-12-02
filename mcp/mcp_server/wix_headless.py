@@ -316,21 +316,70 @@ def _source_key(url: str) -> str:
     return str(url or "").split("?")[0]
 
 
+def _fresh_url(url: str) -> str:
+    """Re-sign a stored asset URL.
+
+    A publication payload stores the URL that was valid when it was written, and
+    those signatures expire (the `exp` parameter). Reading a month-old payload
+    therefore yields 403s, and an importer handed one fetches nothing. Re-signing
+    from the path at use time is the only stable form: the path is the fact, the
+    signature is not.
+    """
+    from . import links
+
+    key = _source_key(url)
+    base = str(config.PUBLIC_BASE_URL or "").rstrip("/")
+    if base and key.startswith(base + "/"):
+        return links.make_document_url(key[len(base) + 1:])
+    return key
+
+
 def _media_library() -> dict[str, dict]:
-    """Every file in the site's Media Manager, keyed by its source URL."""
+    """Every file in the site's Media Manager, keyed by its source URL.
+
+    A source can have more than one entry: an import that failed leaves a FAILED
+    record behind, and a later successful import adds another. The usable one
+    wins, because a FAILED entry has no bytes and must never be handed to an
+    image field.
+    """
     by_source: dict[str, dict] = {}
+
+    def ready(entry: dict | None) -> bool:
+        return (entry or {}).get("operationStatus", "").upper() == "READY"
+
     cursor: str | None = None
     for _ in range(60):
         query = "?query.limit=100" + (f"&query.cursor={urllib.parse.quote(cursor)}" if cursor else "")
         page = _request(f"{MEDIA_LIBRARY_PATH}{query}")
         for file in page.get("files") or []:
             source = _source_key(file.get("sourceUrl") or "")
-            if source:
+            if not source:
+                continue
+            current = by_source.get(source)
+            if current is None or (ready(file) and not ready(current)):
                 by_source[source] = file
         cursor = (page.get("pagingMetadata") or {}).get("cursors", {}).get("next")
         if not cursor:
             break
     return by_source
+
+
+def _media_name(base: str) -> str:
+    """A stable, unique display name for a source URL.
+
+    Wix returns the cached record when it is asked to import the same name from
+    the same source, which means an earlier FAILED import keeps winning. A short
+    hash of the source makes the name unique to that file and stable across runs,
+    so a re-import creates a fresh record and the next run finds it.
+    """
+    import hashlib
+
+    name = base.rsplit("/", 1)[-1] or "image"
+    stem, dot, ext = name.rpartition(".")
+    digest = hashlib.md5(base.encode()).hexdigest()[:8]
+    if not dot:
+        return f"{name}-{digest}"
+    return f"{stem[:80]}-{digest}.{ext}"
 
 
 def _guess_mime(name: str) -> str:
@@ -347,42 +396,90 @@ def _guess_mime(name: str) -> str:
 
 
 def import_images(urls: list[str]) -> dict[str, dict]:
-    """Make sure each URL exists in Wix Media. Returns source URL -> file."""
-    wanted = []
-    seen = set()
+    """Make sure each URL exists in Wix Media. Returns base URL -> file.
+
+    Keys are the URL without its query string, because the signature (`md5`,
+    `exp`) is regenerated on every run and Wix stores the source URL it was
+    given. Matching on the full URL would never find what the previous run
+    imported.
+
+    Imports go through the bulk endpoint, as the existing migration does: a
+    single import per file in quick succession gets rate-limited and comes back
+    FAILED with no bytes, which is worse than not importing at all because the
+    entry then looks present.
+    """
+    wanted: dict[str, str] = {}
     for url in urls:
-        key = _source_key(url)
-        if key and key not in seen:
-            seen.add(key)
-            wanted.append(key)
+        base = _source_key(url)
+        if base and base not in wanted:
+            wanted[base] = _fresh_url(url)
     if not wanted:
         return {}
 
-    library = _media_library()
-    missing = [url for url in wanted if url not in library]
-    for url in missing:
-        name = url.rsplit("/", 1)[-1] or "image"
-        try:
-            _request(MEDIA_IMPORT_PATH, method="POST", body={
-                "url": url,
-                "mimeType": _guess_mime(name),
-                "displayName": name[:120],
-            })
-        except HeadlessSyncError as exc:
-            log.warning("media import failed for %s: %s", name, str(exc)[:120])
+    def is_ready(entry: dict | None) -> bool:
+        return (entry or {}).get("operationStatus", "").upper() == "READY"
 
-    # Settle: an import answers PENDING and the descriptor is unusable until READY.
-    for _ in range(15):
-        library = _media_library()
-        pending = [
-            url for url in wanted
-            if url in library and (library[url].get("operationStatus") or "").upper() != "READY"
-        ]
+    def needs_import(entry: dict | None) -> bool:
+        # FAILED means an earlier attempt left an entry with no bytes; treating
+        # it as "already imported" is how a broken file survives.
+        return entry is None or not is_ready(entry)
+
+    library = _media_library()
+    pending = {base: signed for base, signed in wanted.items() if needs_import(library.get(base))}
+
+    for _attempt in range(3):
         if not pending:
             break
-        import time as _time
-        _time.sleep(10)
-    return {url: library[url] for url in wanted if url in library}
+        items = list(pending.items())
+        for start in range(0, len(items), 20):
+            chunk = items[start:start + 20]
+            requests = []
+            for base, signed in chunk:
+                requests.append({
+                    "url": signed,
+                    "mimeType": _guess_mime(base),
+                    "displayName": _media_name(base),
+                })
+            try:
+                _request("/site-media/v1/bulk/files/import", method="POST",
+                         body={"importFileRequests": requests})
+            except HeadlessSyncError as exc:
+                log.warning("bulk import failed (%s); importing individually", str(exc)[:100])
+                for base, signed in chunk:
+                    try:
+                        _request(MEDIA_IMPORT_PATH, method="POST", body={
+                            "url": signed,
+                            "mimeType": _guess_mime(base),
+                            "displayName": _media_name(base),
+                        })
+                    except HeadlessSyncError as single:
+                        log.warning("import failed for %s: %s",
+                                    base.rsplit("/", 1)[-1], str(single)[:100])
+
+        # Settle: an import answers PENDING, and a descriptor built from a
+        # PENDING file stores width 0 and renders at the wrong size.
+        for _round in range(12):
+            library = _media_library()
+            if all(is_ready(library.get(base)) for base in pending):
+                break
+            import time as _time
+            _time.sleep(10)
+        library = _media_library()
+        pending = {base: signed for base, signed in pending.items()
+                   if not is_ready(library.get(base))}
+
+    usable: dict[str, dict] = {}
+    for base in wanted:
+        file = library.get(base)
+        if not is_ready(file):
+            log.warning("media not usable after import: %s", base.rsplit("/", 1)[-1])
+            continue
+        width = (((file.get("media") or {}).get("image") or {}).get("image") or {}).get("width")
+        if not width:
+            log.warning("media has no dimensions, skipping: %s", base.rsplit("/", 1)[-1])
+            continue
+        usable[base] = file
+    return usable
 
 
 def _image_value(file: dict, alt: str) -> dict | None:
@@ -412,8 +509,8 @@ def listing_media(payload: dict, *, limit: int = 12) -> dict:
     files = import_images(urls[:limit])
     values = []
     for item in gallery[:limit]:
-        url = _source_key(item.get("url") or "")
-        value = _image_value(files.get(url), str(item.get("caption") or ""))
+        value = _image_value(files.get(_source_key(item.get("url") or "")),
+                             str(item.get("caption") or ""))
         if value:
             values.append(value)
     if not values:
