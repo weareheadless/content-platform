@@ -6,14 +6,16 @@ broken: the scanner, extraction and unit-type pricing all run. §5 records the
 measured state, §1.3 records the corrections, §6 is why a reader cannot tell
 what is live, and §7 is the four-system target. Nothing here has been migrated.
 
-Four things in this document were wrong on the first pass and are kept visible
+Five things in this document were wrong on the first pass and are kept visible
 where they were corrected: the import cycle (§1.3), the price path (§5.1), the
-price-sheet links (§5.3), and the role of `/mnt/storage` (§5.3). Each was wrong
-in the same way — reading a plausible artefact instead of the live path — which
-is the argument for §6.
-Written: 2026-12-01. Revised 2026-12-02 after the owner corrected three findings.
-Scope: how content is produced, stored and rendered for Casamigo listing pages,
-and where each part of that lives across the repositories on this host.
+price-sheet links (§5.3), the role of `/mnt/storage` (§5.3), and the scope of
+susimacdonald (§5.5 — it is a listing consumer, not only the blog). Each was
+wrong in the same way — reading a plausible artefact instead of the live path —
+which is the argument for §6.
+Written: 2026-12-01. Revised 2026-12-02 after the owner corrected five findings.
+Scope: how content is produced, stored and rendered for the Riviera Maya listing
+catalogue and the sites it feeds — casamigo.net and susimacdonald.com — and where
+each part of that lives across the repositories on this host.
 
 This document is both the plan and the map.
 
@@ -319,9 +321,15 @@ technical one:
 
 ### 2.3 Decision: listings are not articles
 
-Editorial writes **blog articles for Wix, and will later write for more sites.**
-Listings stay separate, deliberately, and this is the most important boundary in
-this document.
+Editorial writes **blog articles**, listings are **catalog projections**, and the
+difference is real: they have different shapes, different gates and different
+failure modes. That boundary is the reason listings were never merged into
+`editorial`, and it still holds.
+
+What changed: **the same catalogue feeds both.** Susimacdonald is not an
+articles-only destination — it publishes 195 listings from `wix_service.py` as
+well as its weekly blog. So this is a boundary between *content shapes*, not
+between *sites*.
 
 They are different problems and should not share a writer:
 
@@ -336,6 +344,13 @@ They are different problems and should not share a writer:
 An article may be a little stale and still be a good article. A listing with a
 two-year-old price is not stale prose, it is a false claim (§11). That asymmetry is
 why listings need their own pipeline, their own gate, and their own contract.
+
+**But they share a consumer, and that is the important nuance.** Susimacdonald
+receives *articles* (its weekly blog, EN + ES) **and** *listings* (195 published,
+via `wix_service.py`) from the same catalogue. So "listings are not articles"
+describes two content shapes and two gates — it does **not** mean two pipelines
+feeding different sites. One pipeline feeds both sites; the differences are the
+adapter, the shape and the freshness gate (see §5.5).
 
 **Editorial may absorb listing synthesis later** once its adapter registry and
 evidence contract are proven. Until then, do not merge them. When they do merge,
@@ -642,6 +657,80 @@ logic, the extraction, the store, the scanner. Those work.
 
 ---
 
+
+
+
+### 5.5 Susimacdonald is a consumer of the same pipeline, not just the blog
+
+This was missing, and it changes the shape of the project again. Susimacdonald is
+not only where articles go. It is a **second published site receiving the same
+catalogue in a different projection**, and its listing sync is currently chained
+to a retired trigger.
+
+#### What it receives, measured 2026-12-02
+
+| Channel | Mechanism | Live? |
+| --- | --- | --- |
+| **Listings** — 195 published | `mcp/mcp_server/wix_service.py` → Wix CMS collection `real-estate-listings` | **live but stalled** |
+| City guides | `reaiupdate/webflow/wix_city_guides.py` + weekly city brochures | live, Monday 07:30 |
+| Weekly blog article (EN + ES) | `reaiupdate/wix_blog/` + the editorial brief | live, Monday 15:10 |
+| Newsletter drafts | `mcp/scripts/weekly_newsletter.sh` → HubSpot | live, Monday 09:00 |
+
+Verified: `https://www.susimacdonald.com/real-estate-listings` is 200 with **195
+listing links**, each with real prices (`$3,500,000`, `$2,200,000`, …).
+
+So susimacdonald is **a full listing consumer**, and the `wix` adapter is not a
+future task — it exists (`wix_service.py` writes the collection through the Wix
+Data API) and it has published 145 successful `sync_wix_listing` jobs.
+
+#### The defect: its listing sync is chained to Webflow
+
+`operations_service.py` triggers `sync_wix_listing` **only after a Webflow
+publication**:
+
+```python
+# operations_service.py:2607
+idempotency_key = f"wix-after-webflow:{dev_slug}:{revision_id}"
+confirmation = wix_service.confirmation_token(dev_slug)
+job_service.enqueue("sync_wix_listing", ...)
+```
+
+Webflow publishing last ran on **2026-09-07**. So the Wix listing sync has no
+trigger. It has not been stopped deliberately — it has been starved.
+
+And when it does fire it fails, for a related reason:
+
+| `sync_wix_listing` | Jobs | Last |
+| --- | --- | --- |
+| succeeded | 145 | 2026-11-28 |
+| **failed — `Original Wix writer returned empty copy; refusing a shallow replacement`** | **17** | **2026-12-02** |
+
+So the adapter is refusing to overwrite a Wix listing with an empty body,
+correctly, because the content it is being handed is empty. 195 listings are
+live on susimacdonald against 365 published on Casamigo — **about 170 are
+missing**, and the ones that are there are not being refreshed.
+
+#### What this means for the architecture
+
+It confirms the four-system target and adds a requirement to it:
+
+> **Publication triggers must not name a retired consumer.** `wix` is a live
+> consumer; `webflow` is not. A refresh for any consumer follows from a **catalog
+> publication**, not from another consumer's publication.
+
+That is the same rule as §7's one-owner-per-concern, applied to the trigger
+graph rather than the import graph. Today the trigger graph has a dead edge
+(`webflow → wix`) and a live consumer hanging off it.
+
+**Acceptance:**
+
+- `sync_wix_listing` is triggered by a catalog publication or a schedule, never by
+  a Webflow revision.
+- A refresh can be run and does not return "empty copy".
+- The susimacdonald listing set is reconciled against the published catalogue, with
+  the difference explained rather than silently missing.
+
+
 ## 6. Legibility: why nobody can tell what is live
 
 This section exists because the author of this document — with the entire
@@ -830,8 +919,10 @@ naming the systems that own them.
 ┌──────────────────────────────────────┐   ┌──────────────────────────────┐
 │ 1. INGESTION  (worker)               │   │ 4. PUBLICATION               │
 │    scan developer Drive folders      │   │    catalog → each consumer   │
-│    extract · classify · price_sqm    │   │    payload adapter → Casamigo│
-└──────────────────────────────────────┘   │    wix adapter     → Susi    │
+│    extract · classify · price_sqm    │   │    payload  → casamigo.net   │
+└──────────────────────────────────────┘   │    wix      → susimacdonald  │
+                  │                        │             (listings,      │
+                  │                        │              guides, blog)  │
                   │                        └──────────────────────────────┘
                   │ facts                                  ▲
                   ▼                                        │
@@ -875,7 +966,7 @@ a producer, not a store. The rule that makes this workable:
 | Ingestion | `mcp/mcp_server/{scanner_service,sync,extract_info,extractor,classifier,price_sqm}.py` — scheduled by `mcp_scanner` | same code, but it is a **worker**, not part of the MCP server |
 | Catalog | `mcp/data/mcp_catalog.db` | unchanged; named as the record (§8.5) |
 | MCP server | `mcp/mcp_server/server.py`, 7 tools, but imports `catalog` which imports `extract_info` | **only** read modules; no extraction import |
-| Publication | `publication_drafts` + `publication_revisions`; `payload_listing.py`, `wix_service.py` | one adapter per consumer, one publisher entry point |
+| Publication | `publication_drafts` + `publication_revisions` (targets `mcp`, `webflow`); `payload_listing.py`, `wix_service.py` | one adapter per consumer, one publisher entry point; targets are `mcp`, `casamigo`, `wix` — `webflow` retired (§5.5) |
 | Research | split: `city_briefs` table + `reaiupdate/intelligence/` + Wix city guides | one module writing catalog rows |
 | Asset origin | nginx `static.casamigo.net`, six aliases into `/mnt/storage` | unchanged — it is a web root, not scratch (§5.3) |
 | **Legacy** | `reaiupdate/` — 6.0 GB, 66,599 LOC, 149 files | **deleted** |
@@ -1602,6 +1693,9 @@ P1. ROUTE      retire public/property/ snapshots; /property/<slug>/ serves the
 P2. SHEET      store the stable /doc/price-list route for all 329 listings and
                sign at request time; stop storing exp=/md5= in a content field. (§5.3)
 P3. GATE       freshness rule live: 171 listings lose an unsupportable claim. (§11)
+P4. WIX SYNC   re-trigger susimacdonald's listing sync from a catalog publication,
+               not from a Webflow revision. ~170 listings missing; 17 recent
+               failures because the adapter is handed an empty body.         (§5.5)
 
 TRACK S — CATALOG AND CONTRACT (after M)
 S1. RECORD     mcp_catalog.db is named as the record: schema, keys, as_of,
@@ -1728,6 +1822,10 @@ check that closes it. Every item is independently releasable.
 | P2.5 | Three honest sheet states: available, never published, classification failed | no state renders a dead link |
 | P3.1 | Freshness predicate over `price-list-updated` | 171 listings show "cannot assess", 96 fresh unchanged |
 | P3.2 | "No verdict" component + a route to request a current price | the state renders honestly and offers a next step |
+| P4.1 | Trigger `sync_wix_listing` from a catalog publication, not a Webflow revision | a refresh runs with Webflow fully retired |
+| P4.2 | Find why the Wix writer is handed an empty body | 17 failures → 0; a refresh returns non-empty copy |
+| P4.3 | Reconcile susimacdonald's 195 listings against the 365 published | the difference is explained (paused, rental, no image) not silently missing |
+| P4.4 | Confirm prices actually move: change one, observe the Wix listing update | a price change reaches susimacdonald without a manual run |
 
 **P ships a better page to every visitor without touching the legacy pipeline.**
 This is the answer to "frozen by complexity": one track that is nothing but value.
@@ -1950,10 +2048,12 @@ complexity, because it is 3,695 lines of the impression that pricing is hard.
 
 ### 16.3 What stays separate, and why
 
-**Listings are not articles** (§2.3). Editorial writes articles for Wix now and
-other sites later. Listings keep their own pipeline, contract and gate. They may
-converge later — when they do, a listing arrives as a brief shape plus a `payload`
-adapter, not as a fourth system.
+**Listings are not articles** (§2.3) — two shapes, two gates — but **both are
+projections of the same catalogue**, and susimacdonald already receives both. So
+the restructure is not "articles to editorial, listings elsewhere": it is articles
+to editorial, listings to the publication track, and both reading one record
+(§5.5, §7). They may converge later; when they do, a listing arrives as a brief
+shape plus a `payload` adapter, not as a fourth system.
 
 ### 16.4 Order, and what must not happen
 
@@ -2008,6 +2108,7 @@ sheet links, the dead engine still in the tree). Revised:
 | P1 Publish the public route | P | verify React route publicly, delete 645 snapshots | **3–5 days** |
 | P2 Classify the price sheets | P | 49 misclassified + never write a URL with nothing behind it | **2–3 days** |
 | P3 Freshness gate | P | one predicate, one empty state | **2–3 days** |
+| P4 Susi listing sync | P | re-trigger from the catalog; fix the empty body | **2–3 days** |
 | S1 Name the store as the record | S | schema keys, `as_of`, provenance | **2–3 days** |
 | S2 Scheduled publisher | S | store → tenant D1, idempotent, receipted | **3–5 days** |
 | S4 Typed facts, E0→E5 | S | 1,148 HTML values, retire `RichBlock` | **1–2 weeks** |
@@ -2020,8 +2121,11 @@ sheet links, the dead engine still in the tree). Revised:
 and a scheduler rather than a rewrite, because three of `reaiupdate`'s four jobs
 are already replaced.
 
-**Track P is 1.5–2 weeks and is the only part a customer sees.** It needs no
+**Track P is 2–2.5 weeks and is the only part a customer sees.** It needs no
 legacy work, no contract and no rebuild, so it runs in parallel from day one.
+P4 is the newest and most concrete item in it: susimacdonald's listing sync is
+chained to a Webflow trigger that stopped on 2026-09-07, so ~170 of its listings
+are missing and its refreshes fail on an empty body (§5.5).
 
 **Track S (contract) follows M,** because typing facts is only safe once
 publication is automatic and the read path no longer extracts.
@@ -2195,9 +2299,12 @@ generated per listing.** Content and design are independent pipelines joined by 
 read-only assembly, so a layout change never costs a regeneration and a content
 refresh never risks a visual regression.
 
-**One store as the record, one published copy per tenant.** Websites cannot read a
-central database at render, so the store holds the truth and each tenant's D1 holds
-a copy it serves. MCP reads the store; Wix is written to by an adapter.
+**One store as the record, and each consumer is a projection of it.**
+`casamigo.net` reads its own D1 copy; `susimacdonald.com` receives **listings,
+city guides and the weekly blog** through the Wix adapter from the same facts. That
+adapter already exists and has published 195 listings — but its sync is triggered
+by a Webflow publication that last ran on 2026-09-07, so it has been starved rather
+than retired, and ~170 listings are missing (§5.5).
 
 **Four systems, one job each, and `reaiupdate` dies.** Ingestion produces facts
 (MCP worker), the catalog holds them (`mcp_catalog.db`), the MCP server only reads
