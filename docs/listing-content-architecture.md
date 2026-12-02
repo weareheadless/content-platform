@@ -731,6 +731,114 @@ graph rather than the import graph. Today the trigger graph has a dead edge
   the difference explained rather than silently missing.
 
 
+### 5.6 The susimacdonald MVP: what was found and what is built
+
+This is now the first build, because susi is live, gets traffic, and is the
+smallest consumer to prove the pipeline on. Casamigo is the same shape with more
+tentacles.
+
+#### What was found (2026-12-02)
+
+**There are two Wix projects, and the adapter writes to the dead one.**
+
+| Project | Id | Role | Has |
+| --- | --- | --- | --- |
+| Editor (legacy) | `878460ca…` (`WIX_SITE_ID`) | nothing renders it | `Recipes` — 23 template fields (`title1`, `introduction2`, `link-recipes-title`) |
+| **Headless** | `56c47f5c…` (`WIX_CMS_SITE_ID`) | **www.susimacdonald.com renders this** | `Listings` — a typed schema (`priceFrom`, `bedsFrom`, `heroImage`, `published`) |
+
+Verified against the Wix API: `Recipes` exists only in the Editor project,
+`Listings` only in the Headless one, and the Headless collection already holds
+**212 published listings** (196 on 2026-11-26, 16 on 2026-11-30).
+
+`wix_service.py` writes `WIX_SITE_ID` + `WIX_COLLECTION_ID` (`Recipes`), so the
+current adapter publishes into the project the site does not read. The 212 live
+listings came from a **manual, unscheduled** migration in the headless site repo
+(`scripts/migrate-payload-to-wix.mjs`) reading a per-site Payload
+(`susi-payload.weareheadless.workers.dev`), not the catalog.
+
+**The 17 "empty copy" failures are not a code defect.** They are
+`HTTP 402 Payment Required`: the text provider (Entrim) is out of credits. The
+writer is fine; it has nothing to spend. Verified by calling it directly — 402 on
+every attempt, and a working response the moment the same model is called through
+OpenRouter.
+
+**The live collection's conventions**, measured across all 212 items:
+
+| Field | Convention |
+| --- | --- |
+| `currency` | `USD` for sales (199), `MXN` for rentals (13) |
+| `saleStatus` | `presale` 155, `resale` 36, `for-rent` 14, `for-sale` 7 |
+| `pricePeriod` | `total` 198, `month` 14 |
+| `city` | kebab slug (`playa-del-carmen`) |
+| `builtArea` | empty on every item — the catalog can fill it |
+
+#### What is built
+
+Three pieces, each small and reversible.
+
+**1. The writer no longer depends on the legacy tree.**
+`mcp/mcp_server/wix_writer.py` owns `FIELD_MAPPING` and `GeminiRewriter`, copied
+verbatim from `reaiupdate/webflow/wix_update.py`. `wix_content` imports it instead
+of loading a file out of `REAI_ROOT` by path. Verified: importing the whole Wix
+path loads **zero** `reaiupdate` modules. A test freezes the mapping (a changed
+mapping renames live CMS fields) and asserts the boundary.
+
+**2. A catalog-driven trigger exists.**
+`mcp/scripts/sync_wix_catalog.py` enqueues durable `sync_wix_listing` jobs from
+the catalog. It could previously be enqueued only *after a Webflow publication*,
+which last ran 2026-09-07 — the sync was starved, not retired. Eligibility reuses
+`wix_service.sync_blockers`, so the script cannot disagree with the job.
+Measured: **386 of 730** active developments are eligible; the rest lack current
+data or a verified Drive mapping.
+
+**3. A Headless adapter, with a diff instead of a blind write.**
+`mcp/mcp_server/wix_headless.py` maps catalog facts onto the typed `Listings`
+schema and matches items on `slug`, because Wix's data API always creates new
+ids and a slug match is the only safe identity. `mcp/scripts/sync_wix_headless.py`
+defaults to a dry run that prints what differs.
+
+Three rules it enforces, each from a measured near-miss:
+
+- **Generated prose is not overwritten.** The live `summary` is written copy; the
+  catalog holds the developer's raw description. Writing the raw text over it
+  replaces a summary with a brochure sentence, so `summary`, `metaDescription` and
+  `description` are set only for a new item.
+- **Prices follow the collection's convention.** Sales convert to USD, rentals
+  stay MXN per month. Verified against live items: the catalog and the site agree
+  to within exchange-rate drift (235,000 vs 234,972).
+- **Classification is preserved, not derived.** `saleStatus` cannot be derived
+  reliably — the catalog has `delivery_status`, not presale/resale — so an
+  existing item keeps its own. Deriving it would flip hundreds of live listings
+  on a guess.
+
+**First run, dry:**
+
+```
+canopia-villa---tulum   update  4 field(s) differ
+    priceFrom   live=645000.0    catalog=634785.21
+    priceTo     live=671000.0    catalog=660176.62
+    baths       live=None        catalog=4.5
+    builtArea   live=None        catalog=429.27
+ensamble---tulum        update  3 field(s) differ
+jade---tulum            create  no changes
+```
+
+That is the shape working: agreement where the catalog is right, an honest diff
+where it differs, and `jade` correctly identified as not yet published.
+
+#### What remains for the MVP
+
+| # | Work | Why |
+| --- | --- | --- |
+| W1 | Top up Entrim credits, or point `TEXT_*` at OpenRouter (deepseek works there) | the 402 blocks all prose generation |
+| W2 | Media: import `heroImage`/`gallery` into Wix Media, matched by source URL | the only field the adapter does not write yet |
+| W3 | One real `--apply` on a live listing, then on `jade` | proves the write path before a batch |
+| W4 | Batch `--all` over the 386 eligible, watched in groups of 20 | the MVP delivery |
+| W5 | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | one adapter per consumer (§7) |
+
+W1 is a decision (spend), not engineering. W2 is the remaining code.
+
+
 ## 6. Legibility: why nobody can tell what is live
 
 This section exists because the author of this document — with the entire
@@ -1687,7 +1795,16 @@ D2. DELETE     remove reaiupdate/ entirely, including its 5.6 GB venv.      (§7
 D3. VERIFY     no cron, PM2, path or import references it; the legibility
                test (§6.4) passes with only the four target systems.      (§6.4)
 
-TRACK P — PUBLISH (the customer-visible win; runs in parallel with M and R)
+TRACK U — SUSI MVP (first build: live consumer, smallest surface)       (§5.6)
+U1. WRITER     done - the Wix writer no longer loads from reaiupdate
+U2. TRIGGER    done - catalog-driven sync, 386 of 730 eligible
+U3. ADAPTER    done - catalog -> Headless `Listings`, dry-run diff
+U4. CREDITS    unblock the 402, or point TEXT_* at OpenRouter
+U5. MEDIA      import heroImage/gallery into Wix Media, matched by source URL
+U6. APPLY      one live listing, then `jade`, then a batch of 20
+U7. RETIRE     wix_service's Editor path and migrate-payload-to-wix.mjs
+
+TRACK P — PUBLISH (Casamigo; the customer-visible win, parallel with M and R)
 P1. ROUTE      retire public/property/ snapshots; /property/<slug>/ serves the
                React page. Verify against the PUBLIC url, not /preview.   (§5.2)
 P2. SHEET      store the stable /doc/price-list route for all 329 listings and
@@ -1727,6 +1844,12 @@ the shape of the document.
 priced in uncertainty — "is this the live price table? is this directory used?" L
 removes the question. Nothing it deletes is referenced, and Git keeps it.
 
+**Track U is the first build, and it starts from what already works.** Susi is
+live, gets traffic, and its pipeline is the smallest: catalog → one collection.
+Casamigo is the same shape with more tentacles. Proving U first means the
+architecture is validated on a real site before it is applied to the larger one
+(§5.6).
+
 **Track M is the real fix** and it is smaller than it sounds: it is a boundary in
 one import graph plus a scheduler, not a rewrite. M3 (publish everything) is what
 makes M1 safe.
@@ -1765,6 +1888,28 @@ froze this project: every change costing a tour of five codebases.
 The tickets. §13 gives the order and the reasoning; this is the same work
 sequenced so each row can be opened, finished and closed, with the acceptance
 check that closes it. Every item is independently releasable.
+
+### U — susimacdonald MVP (the first build)
+
+Proves the whole architecture on the smallest live consumer. §5.6 has the
+measurements behind each row.
+
+| # | Work | State | Acceptance |
+| --- | --- | --- | --- |
+| U1.1 | Move the Wix writer out of `reaiupdate` into `mcp_server/wix_writer.py` | **done** | importing the Wix path loads no `reaiupdate` module |
+| U1.2 | Freeze `FIELD_MAPPING` and the boundary in a test | **done** | `tests/test_wix_writer_isolation.py` |
+| U2.1 | Catalog-driven `sync_wix_catalog.py` (no Webflow dependency) | **done** | 386 of 730 eligible, reported with blockers |
+| U3.1 | `wix_headless.py`: catalog facts → typed `Listings`, matched on slug | **done** | dry run resolves an existing item by slug |
+| U3.2 | Pin the mapping rules in a test | **done** | `tests/test_wix_headless.py` — 8 tests |
+| U4.1 | Unblock prose generation: top up Entrim, or point `TEXT_*` at OpenRouter | **blocked (spend)** | one listing's copy generates without a 402 |
+| U5.1 | Import `heroImage` and `gallery` into Wix Media, matched by source URL | todo | a listing's images appear without duplicates on re-run |
+| U6.1 | `--apply` on one listing that is already live, then verify the page | todo | the public page shows the new values |
+| U6.2 | `--apply` on `jade` (create), then verify the new route | todo | a new listing appears at `/real-estate-listings/jade---tulum` |
+| U6.3 | Batch `--all` in groups of 20, checking the diff each time | todo | 386 eligible published, no orphaned items |
+| U7.1 | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | todo | one adapter per consumer |
+
+U1–U3 are done and reversible. U4 is a decision, not a task: the writer works and
+is simply out of credit.
 
 ### L — legibility (hours; do this first)
 
