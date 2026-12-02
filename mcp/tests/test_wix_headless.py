@@ -103,3 +103,28 @@ def test_missing_facts_stay_missing():
 def test_authoritative_fields_exclude_prose():
     for prose in ("summary", "metaDescription", "description", "saleStatus", "featured"):
         assert prose not in wix_headless.AUTHORITATIVE_FIELDS
+
+
+def test_deposit_sheet_withholds_the_price():
+    """A sheet that lists down-payments must not publish one as the price."""
+    assert wix_headless.price_is_a_deposit(
+        "Only 30% down-payment (enganche) amounts are listed, not full unit prices, "
+        "so price range and price/m² cannot be computed"
+    )
+    assert wix_headless.price_is_a_deposit(
+        "Only one unit type has both price and size; prices are for 30% down payment, "
+        "not full price."
+    )
+
+
+def test_real_prices_survive_a_deposit_mention():
+    """A note that merely mentions deposits beside real prices is not a deposit."""
+    assert not wix_headless.price_is_a_deposit(
+        "most are priced at 3,550,000 MXN ... and the $50,000 apartado / 30% enganche "
+        "are deposits, not unit prices."
+    )
+    assert not wix_headless.price_is_a_deposit(
+        "Prices listed appear to be total unit prices for specific payment plans, "
+        "not down payments"
+    )
+    assert not wix_headless.price_is_a_deposit("")

@@ -117,6 +117,26 @@ def _city_slug(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "-", _text(value).casefold()).strip("-")
 
 
+# A price list that states down-payment amounts instead of unit prices must not
+# publish a price: the figure is a deposit, so a reader comparing it to a real
+# price is comparing two different things. The catalog records this in the price
+# note ("only 30% down-payment ... not full unit prices"), and it is the only
+# signal that separates it from a listing whose deposits are merely mentioned
+# beside real prices ("the $50,000 apartado / 30% enganche are deposits, not unit
+# prices"). Hence: require an explicit "not full", or an explicit "no unit
+# prices", and never trigger on a note that only mentions a deposit.
+_DEPOSIT_WORDS = ("down payment", "down-payment", "enganche", "deposit")
+
+
+def price_is_a_deposit(note: str) -> bool:
+    text = str(note or "").casefold()
+    if not text:
+        return False
+    if "no unit prices" in text:
+        return True
+    return "not full" in text and any(word in text for word in _DEPOSIT_WORDS)
+
+
 def _is_rental(dev: dict, structured: dict) -> bool:
     from . import wix_content
 
@@ -155,6 +175,22 @@ def listing_data(dev: dict, payload: dict) -> dict:
     price = normalize.parse_price_range(structured.get("price_range")) or {}
     rental = _is_rental(dev, structured)
 
+    # Do not publish a deposit as a price.
+    #
+    # A development can have several price documents: an availability map with no
+    # prices beside the real sheet. Only treat the price as a deposit when *every*
+    # document says so — one availability map must not suppress a real price.
+    notes = [_text(row.get("notes")) for row in db.get_price_sqm_for_dev(dev["slug"])]
+    notes = [note for note in notes if note]
+    deposit_note = ""
+    if notes and all(price_is_a_deposit(note) for note in notes):
+        deposit_note = notes[0]
+        price = {}
+    elif str(structured.get("price_range") or "").strip().casefold().startswith("from"):
+        # A "from" price states a floor and no ceiling. Keeping the floor in both
+        # ends asserts an upper bound the source never gave.
+        price = {**price, "max": None}
+
     source_currency = _text(price.get("currency") or structured.get("currency") or "").upper()
     low = _number(price.get("min"))
     high = _number(price.get("max"))
@@ -191,6 +227,7 @@ def listing_data(dev: dict, payload: dict) -> dict:
         "priceFrom": low,
         "priceTo": high,
         "priceOnRequest": not bool(price.get("has_price")),
+        **({"priceNote": deposit_note[:300]} if deposit_note else {}),
         "bedsFrom": _number(structured.get("bedrooms_min")),
         "bedsTo": _number(structured.get("bedrooms_max")),
         "baths": _number(structured.get("bathrooms")),
