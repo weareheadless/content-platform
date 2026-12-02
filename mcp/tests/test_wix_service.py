@@ -332,6 +332,17 @@ class WixFieldMappingTest(unittest.TestCase):
 
 
 class WixSyncWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        # These cases assert the Editor collection's two-gallery contract
+        # (`mediagallery`, `mediaGalleryBottom`). That mapping still exists as
+        # `build_fields`, but the configured listing target is the Headless
+        # project, whose collection holds one gallery. Pin the target here so the
+        # legacy contract keeps its coverage instead of silently testing the new
+        # one.
+        patcher = mock.patch.object(wix_service.config, "WIX_HEADLESS_ENABLED", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_unit_media_folder_uses_existing_parent_project_name(self):
         dev = {"slug": "aak-g01", "name": "AAK G01"}
         with mock.patch.object(

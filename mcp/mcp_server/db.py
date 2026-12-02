@@ -53,7 +53,7 @@ SCANNER_TRIGGERS = {"scheduled", "manual", "retry"}
 SOURCE_MEMBERSHIP_STATUSES = {
     "observed", "new_upstream", "mapped", "changed", "absent", "ignored",
 }
-PUBLICATION_TARGETS = {"mcp", "webflow"}
+PUBLICATION_TARGETS = {"mcp", "webflow", "wix"}
 PUBLICATION_DRAFT_STATUSES = {"draft", "ready", "stale", "published"}
 
 

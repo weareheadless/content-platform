@@ -334,6 +334,16 @@ WIX_HEADLESS_ENABLED = os.getenv(
     "MCP_WIX_HEADLESS_ENABLED",
     "true" if WIX_API_KEY and WIX_HEADLESS_SITE_ID else "false",
 ).lower() == "true"
+
+# Where a listing is written. The Editor project's `Recipes` collection is
+# retired: the site renders the Headless project's `Listings` collection, so a
+# listing written to `Recipes` is published into a page nothing reads. When a
+# Headless project is configured it is the listing target, and `WIX_SITE_ID`
+# above remains only as the legacy fallback.
+WIX_LISTINGS_SITE_ID = WIX_HEADLESS_SITE_ID if WIX_HEADLESS_ENABLED else WIX_SITE_ID
+WIX_LISTINGS_COLLECTION = (
+    WIX_HEADLESS_LISTINGS_COLLECTION if WIX_HEADLESS_ENABLED else WIX_COLLECTION_ID
+)
 WIX_SYNC_ENABLED = os.getenv(
     "MCP_WIX_SYNC_ENABLED", "true" if WIX_API_KEY and WIX_SITE_ID else "false",
 ).lower() == "true"

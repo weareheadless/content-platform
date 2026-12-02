@@ -89,11 +89,11 @@ sin comentarlo."""
 # ── HTTP ───────────────────────────────────────────────────────────────────
 
 def _headers() -> dict:
-    if not config.WIX_API_KEY or not config.WIX_SITE_ID:
+    if not config.WIX_API_KEY or not config.WIX_LISTINGS_SITE_ID:
         raise WixTranslationError("Wix translation sync is not configured")
     return {
         "Authorization": config.WIX_API_KEY,
-        "wix-site-id": config.WIX_SITE_ID,
+        "wix-site-id": config.WIX_LISTINGS_SITE_ID,
         "Content-Type": "application/json",
     }
 
@@ -210,19 +210,42 @@ def write_content(item_id: str, fields: dict, *, publish: bool | None = None) ->
 # ── copy generation ────────────────────────────────────────────────────────
 
 def _generate(prompt: str, *, max_tokens: int = 1200) -> str:
-    """Generate Spanish HTML/plain copy from the configured text model."""
-    content, _finish = extractor.chat_completion(
-        messages=[{"role": "user", "content": prompt}],
-        model=config.TEXT_MODEL_ACTUAL,
-        max_tokens=max_tokens,
-        api_key=config.TEXT_API_KEY,
-        base_url=config.TEXT_BASE_URL,
-        extra_body=(
-            {"thinking": {"type": "disabled"}}
-            if config.TEXT_DISABLE_THINKING else None
-        ),
-    )
-    return (content or "").strip()
+    """Generate Spanish HTML/plain copy from the configured text model.
+
+    Providers are tried in order, because the host rotates between them by
+    credit. A pinned provider turns an empty balance into "the Spanish writer
+    returned empty copy", which reads as a content defect and aborts the whole
+    listing sync — the failure this chain exists to prevent.
+    """
+    from . import llm_provider
+
+    chain = llm_provider.providers()
+    if not chain:
+        raise WixTranslationError("no text provider is configured")
+    last: Exception | None = None
+    for provider in chain:
+        try:
+            content, _finish = extractor.chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                model=provider.model,
+                max_tokens=max_tokens,
+                api_key=provider.api_key,
+                base_url=provider.base_url,
+                extra_body=(
+                    {"thinking": {"type": "disabled"}}
+                    if config.TEXT_DISABLE_THINKING else None
+                ),
+            )
+            if (content or "").strip():
+                return content.strip()
+        except Exception as exc:  # noqa: BLE001 - decide by status below
+            if not llm_provider.is_provider_failure(exc):
+                raise
+            last = exc
+            log.warning("Spanish writer: %s unavailable (%s)", provider.name, str(exc)[:100])
+    if last:
+        raise WixTranslationError(f"every text provider failed: {last}")
+    return ""
 
 
 def _type_context(listing_type: str) -> str:

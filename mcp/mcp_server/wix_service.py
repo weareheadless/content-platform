@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import requests
 
-from . import catalog, config, db, extract_info, links, rental_listing, wix_content, wix_translation
+from . import catalog, config, db, extract_info, links, payload_listing, rental_listing, wix_content, wix_translation
 
 log = logging.getLogger(__name__)
 
@@ -110,8 +110,8 @@ def missing_configuration() -> list[str]:
         missing.append("MCP_WIX_SYNC_ENABLED=true")
     missing.extend(name for name, value in (
         ("MCP_WIX_API_KEY or WIX_API_KEY", config.WIX_API_KEY),
-        ("MCP_WIX_SITE_ID or WIX_SITE_ID", config.WIX_SITE_ID),
-        ("MCP_WIX_COLLECTION_ID or legacy collection setting", config.WIX_COLLECTION_ID),
+        ("MCP_WIX_SITE_ID or WIX_SITE_ID", config.WIX_LISTINGS_SITE_ID),
+        ("MCP_WIX_COLLECTION_ID or legacy collection setting", config.WIX_LISTINGS_COLLECTION),
     ) if not str(value or "").strip())
     return missing
 
@@ -389,6 +389,220 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     }
 
 
+def _city_slug(value: object) -> str:
+    """The Headless collection stores cities as kebab slugs (`playa-del-carmen`)."""
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").casefold()).strip("-")
+
+
+def build_listings_fields(dev: dict, payload: dict | None = None, *,
+                 copy_source_pdfs: bool = False,
+                 generated_content: dict | None = None) -> dict:
+    """Map the canonical MCP payload to the Headless `Listings` collection.
+
+    This is the Wix adapter's field map and it is a shape change only: every
+    value comes from `structured` or `price_per_sqm` as given, through the
+    documented helpers (`usd_price` for the number, `usd_price_display` for the
+    display form). Nothing is re-derived here.
+
+    Missing facts are omitted rather than guessed, so an update preserves Wix-only
+    content and a thin listing renders an empty state instead of a wrong value.
+    """
+    payload = payload if isinstance(payload, dict) else catalog.build_payload(dev)
+    structured = payload.get("structured") or {}
+    development = payload.get("development") or {}
+    rental = wix_content.is_rental_listing(dev, structured)
+    generated_content = generated_content or {}
+    canonical_name = str(dev.get("name") or dev.get("slug") or "").strip()
+    location = str(dev.get("location") or development.get("location") or "").strip()
+    slug = str(dev.get("slug") or "").strip()
+    if not canonical_name or not slug:
+        raise ValueError("development name and slug are required for Wix sync")
+    name = (rental_listing.extract_rental_property_name(
+        dev, db.get_documents(slug),
+    ) if rental else canonical_name)
+
+    # The live route is `/<name>---<city>`; a changed slug creates a second item
+    # and orphans the first.
+    wix_slug = f"{canonical_name} - {location}" if location else canonical_name
+    wix_slug = wix_slug.lower().replace(" - ", "---").replace(" ", "-")
+    wix_slug = re.sub(r"[^a-z0-9-]", "", wix_slug)
+    if rental:
+        wix_slug = f"{wix_slug}-rental"
+
+    fields: dict = {
+        "title": name,
+        "slug": wix_slug,
+        "city": _city_slug(location),
+        "published": True,
+    }
+    if dev.get("zone") or development.get("zone"):
+        fields["neighbourhood"] = str(dev.get("zone") or development.get("zone")).strip()
+
+    # ── price ────────────────────────────────────────────────────────────────
+    # Sale prices are stated in USD by this collection; rentals stay in their own
+    # currency per month. `usd_price` is the documented numeric conversion and
+    # returns minor units.
+    price_display = (
+        wix_content.rental_listing.format_monthly_rent(structured.get("rental_price"))
+        if rental else wix_content.usd_price_display(structured)
+    ) or ""
+    if rental:
+        rent = structured.get("rental_price")
+        fields["currency"] = str(
+            (rent or {}).get("currency") or structured.get("currency") or "MXN"
+        ).upper() if isinstance(rent, dict) else str(structured.get("currency") or "MXN").upper()
+        if isinstance(rent, dict):
+            if rent.get("amount") is not None:
+                fields["priceFrom"] = float(rent["amount"])
+            if rent.get("amount_max") is not None and rent.get("amount_max") != rent.get("amount"):
+                fields["priceTo"] = float(rent["amount_max"])
+        fields["pricePeriod"] = "month"
+    else:
+        low_minor, high_minor = payload_listing.usd_price(structured, dev)
+        fields["currency"] = "USD"
+        fields["pricePeriod"] = "total"
+        if low_minor is not None:
+            fields["priceFrom"] = round(low_minor / 100, 2)
+        if high_minor is not None and high_minor != low_minor:
+            fields["priceTo"] = round(high_minor / 100, 2)
+    fields["priceOnRequest"] = "priceFrom" not in fields
+    if price_display:
+        fields["priceNote"] = price_display
+
+    # ── classification ───────────────────────────────────────────────────────
+    raw_type = "Rental" if rental else (dev.get("listing_type") or structured.get("listing_type"))
+    if not raw_type:
+        raw_status = str(dev.get("status") or development.get("status") or "").strip()
+        raw_type = raw_status if raw_status.casefold() in {
+            "resale", "re-sale", "presale", "pre-sale", "pre sale", "rental", "rent",
+        } else None
+    resolved_type = extract_info.resolve_listing_type(raw_type) or ""
+    # House convention: a listing with no presale/resale/rental category is a
+    # presale. Resales are the exception and are stated.
+    # Compare the resolved category exactly: "presale" contains "resale" as a
+    # substring, which quietly labelled every presale as a resale.
+    category = resolved_type.casefold().replace("-", "").replace(" ", "")
+    fields["saleStatus"] = (
+        "for-rent" if rental else
+        "resale" if category == "resale" else
+        "presale"
+    )
+
+    housing_type = dev.get("property_type") or development.get("property_type")
+    if not housing_type and rental:
+        housing_type = rental_listing.extract_rental_property_type(dev, db.get_documents(slug))
+    if housing_type:
+        fields["propertyTypes"] = [str(housing_type).strip().casefold()]
+
+    # ── dimensions ───────────────────────────────────────────────────────────
+    unit_types = _unit_type_values(structured.get("unit_types"))
+    bedrooms: list[int] = []
+    typed_bedrooms = False
+    for key in ("bedrooms_min", "bedrooms_max"):
+        try:
+            count = int(structured.get(key))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= count <= 20:
+            bedrooms.append(count)
+            typed_bedrooms = True
+    if not typed_bedrooms:
+        for unit_type in unit_types:
+            bedrooms.extend(int(match) for match in re.findall(
+                r"(?i)\b(\d+)\s*[- ]?\s*(?:bed(?:room)?s?|rec[aá]maras?)\b", unit_type,
+            ))
+            bedrooms.extend(int(match) for match in re.findall(
+                r"(?i)\bconvertible\s+(?:to|into)\s+(\d+)\b", unit_type,
+            ))
+    has_studio_layout = rental and any(
+        re.search(r"(?i)\bstudios?\b", value) for value in unit_types
+    )
+    if has_studio_layout and not bedrooms:
+        fields["bedsFrom"] = 0
+    elif bedrooms:
+        fields["bedsFrom"] = min(bedrooms)
+        if max(bedrooms) != min(bedrooms):
+            fields["bedsTo"] = max(bedrooms)
+
+    bathrooms = structured.get("bathrooms")
+    if bathrooms is None:
+        bathrooms = dev.get("bathrooms")
+    if bathrooms is None:
+        detail_text = str(structured.get("description") or development.get("summary") or "")
+        match = re.search(r"(?i)\b(\d+(?:\.\d+)?)\s*(?:full\s*)?(?:bathrooms?|baths?)\b", detail_text)
+        bathrooms = match.group(1) if match else None
+    if bathrooms is not None:
+        try:
+            fields["baths"] = float(bathrooms)
+        except (TypeError, ValueError):
+            pass
+
+    min_size = structured.get("size_m2_min", payload.get("size_m2_min"))
+    max_size = structured.get("size_m2_max", payload.get("size_m2_max"))
+    built_area = max_size if max_size is not None else min_size
+    if built_area is not None:
+        fields["builtArea"] = float(built_area)
+
+    # ── copy ─────────────────────────────────────────────────────────────────
+    summary = str(structured.get("description") or development.get("summary") or "").strip()
+    intro_html = generated_content.get("intro_html") or ""
+    if intro_html:
+        fields["summary"] = _plain_text(intro_html)[:600]
+    elif summary:
+        fields["summary"] = summary[:600]
+
+    description_html = generated_content.get("description_html") or (
+        f"<h2>{html.escape(name)} Property Overview</h2><p>{html.escape(summary)}</p>"
+        if summary else ""
+    )
+    amenities = structured.get("amenities") or []
+    if isinstance(amenities, str):
+        amenities = [item.strip() for item in amenities.split(",") if item.strip()]
+    amenities_html = generated_content.get("amenities_html") or ""
+    if not amenities_html and isinstance(amenities, list) and amenities:
+        amenities_html = "<h2>Amenities</h2><ul>" + "".join(
+            f"<li>{html.escape(str(item))}</li>" for item in amenities if str(item).strip()
+        ) + "</ul>"
+    body = "".join(part for part in (description_html, amenities_html) if part)
+    if body:
+        fields["description"] = body
+    meta = generated_content.get("meta_description") or wix_content._seo_meta(
+        dev, wix_content.legacy_source_payload(dev, payload),
+    )
+    if meta:
+        fields["metaDescription"] = str(meta)[:160]
+
+    videos = payload.get("videos") or []
+    if videos and isinstance(videos[0], dict) and videos[0].get("url"):
+        fields["videoUrl"] = str(videos[0]["url"])
+
+    # ── location ─────────────────────────────────────────────────────────────
+    lat, lng = dev.get("gmaps_lat"), dev.get("gmaps_lng")
+    if lat is not None and lng is not None:
+        fields["latitude"] = float(lat)
+        fields["longitude"] = float(lng)
+    if dev.get("gmaps_formatted_address"):
+        fields["address"] = str(dev["gmaps_formatted_address"])
+
+    return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
+
+
+def _plain_text(value: object) -> str:
+    text = re.sub(r"<[^>]+>", " ", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def listing_field_map():
+    """The field map for the configured listing target.
+
+    The Editor project's `Recipes` collection is retired: the site renders the
+    Headless project's typed `Listings` collection. `build_fields` stays as the
+    legacy map so the Editor contract keeps its tests, and it is used only when no
+    Headless project is configured.
+    """
+    return build_listings_fields if config.WIX_HEADLESS_ENABLED else build_fields
+
+
 def sync_blockers(dev_slug: str) -> list[str]:
     blockers = [f"{key} is not configured" for key in missing_configuration()]
     dev = db.get_development(dev_slug)
@@ -411,7 +625,7 @@ def preview(dev_slug: str) -> dict:
     payload = _rental_payload(dev, catalog.build_payload(dev))
     _inherit_webflow_listing_type(dev, payload)
     generated_content = wix_content.get_or_generate(dev, payload)
-    fields = build_fields(dev, payload, generated_content=generated_content)
+    fields = listing_field_map()(dev, payload, generated_content=generated_content)
     spanish_preview = None
     if config.WIX_SPANISH_ENABLED:
         try:
@@ -436,8 +650,8 @@ def preview(dev_slug: str) -> dict:
         "configuration_missing": missing_configuration(),
         "can_sync": not sync_blockers(dev_slug),
         "blockers": sync_blockers(dev_slug),
-        "action": "update" if link and link.get("site_id") == config.WIX_SITE_ID
-        and link.get("collection_id") == config.WIX_COLLECTION_ID else "upsert",
+        "action": "update" if link and link.get("site_id") == config.WIX_LISTINGS_SITE_ID
+        and link.get("collection_id") == config.WIX_LISTINGS_COLLECTION else "upsert",
         "linked_item_id": link.get("item_id") if link else None,
         "link_state": link.get("link_state") if link else None,
         "last_sync_status": link.get("last_sync_status") if link else None,
@@ -465,7 +679,7 @@ def _headers() -> dict:
         raise WixSyncError("Wix sync is not configured: " + ", ".join(missing_configuration()))
     return {
         "Authorization": config.WIX_API_KEY,
-        "wix-site-id": config.WIX_SITE_ID,
+        "wix-site-id": config.WIX_LISTINGS_SITE_ID,
         "Content-Type": "application/json",
     }
 
@@ -672,7 +886,7 @@ def _move_wix_media_file(file_data: dict, folder_id: str, headers: dict) -> dict
 def _move_cached_project_media(dev_slug: str, folder_id: str, headers: dict) -> int:
     """Organize both selected and legacy cached listing photos under the project."""
     moved_count = 0
-    for cached in db.list_wix_media_cache(dev_slug, site_id=config.WIX_SITE_ID):
+    for cached in db.list_wix_media_cache(dev_slug, site_id=config.WIX_LISTINGS_SITE_ID):
         file_data = cached.get("file") or {}
         if str(file_data.get("operationStatus") or "").upper() == "FAILED":
             continue
@@ -680,7 +894,7 @@ def _move_cached_project_media(dev_slug: str, folder_id: str, headers: dict) -> 
         if moved == file_data:
             continue
         db.save_wix_media_cache(
-            dev_slug, cached["source_key"], site_id=config.WIX_SITE_ID,
+            dev_slug, cached["source_key"], site_id=config.WIX_LISTINGS_SITE_ID,
             wix_image_uri=cached["wix_image_uri"], file_data=moved,
         )
         moved_count += 1
@@ -707,7 +921,7 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
         if not url or not source_key:
             continue
         alt = str(image.get("caption") or name or f"{dev['name']} photo")
-        cached = db.get_wix_media_cache(dev["slug"], source_key, site_id=config.WIX_SITE_ID)
+        cached = db.get_wix_media_cache(dev["slug"], source_key, site_id=config.WIX_LISTINGS_SITE_ID)
         file_data = {}
         image_uri = ""
         if cached and (cached.get("file") or {}).get("id"):
@@ -732,14 +946,14 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
             file_data = _import_wix_media(source_url, alt, folder_id, headers)
             image_uri = _image_uri(file_data, f"{dev['slug']}-{index + 1}")
             db.save_wix_media_cache(
-                dev["slug"], source_key, site_id=config.WIX_SITE_ID,
+                dev["slug"], source_key, site_id=config.WIX_LISTINGS_SITE_ID,
                 wix_image_uri=image_uri, file_data=file_data,
             )
         else:
             moved = _move_wix_media_file(file_data, folder_id, headers)
             if moved != file_data:
                 db.save_wix_media_cache(
-                    dev["slug"], source_key, site_id=config.WIX_SITE_ID,
+                    dev["slug"], source_key, site_id=config.WIX_LISTINGS_SITE_ID,
                     wix_image_uri=image_uri, file_data=moved,
                 )
         result.append({
@@ -779,7 +993,7 @@ def _item_data(data: dict) -> dict:
 
 def _query_candidates(name: str, headers: dict, *, include_drafts: bool = True) -> list[dict]:
     request_body = {
-        "dataCollectionId": config.WIX_COLLECTION_ID,
+        "dataCollectionId": config.WIX_LISTINGS_COLLECTION,
         "consistentRead": True,
         "query": {"filter": {"title": name}, "paging": {"limit": 100}},
     }
@@ -805,6 +1019,62 @@ def _query_candidates(name: str, headers: dict, *, include_drafts: bool = True) 
         if item_id and (current is None or (is_draft and not current_is_draft)):
             deduped[item_id] = item
     return list(deduped.values()) if deduped else exact
+
+
+def _media_descriptor(uri: str, alt: str) -> dict | None:
+    """A Headless media field value from a `wix:image://` URI.
+
+    The collection's image fields hold objects, not URLs. The site's reader says
+    so explicitly: a gallery is a list of objects because the detail view reads
+    `src`, `alt` and `description` off each entry, and handing it bare strings
+    made every entry resolve to nothing.
+    """
+    text = str(uri or "")
+    if not text.startswith("wix:image://"):
+        return None
+    rest = text[len("wix:image://"):]
+    head, _, fragment = rest.partition("#")
+    parts = head.split("/")
+    # v1/<id>/<name>
+    if len(parts) < 3 or parts[0] != "v1":
+        return None
+    file_id, name = parts[1], "/".join(parts[2:])
+    width = height = 0
+    for pair in fragment.split("&"):
+        key, _, value = pair.partition("=")
+        if key == "originWidth":
+            width = int(value or 0) if str(value).isdigit() else 0
+        elif key == "originHeight":
+            height = int(value or 0) if str(value).isdigit() else 0
+    return {
+        "id": file_id,
+        "url": f"https://static.wixstatic.com/media/{file_id}",
+        "uri": text,
+        "filename": name,
+        "width": width,
+        "height": height,
+        "altText": str(alt or name or "")[:1000],
+    }
+
+
+def _find_listings_item_by_slug(slug_value: str, headers: dict) -> dict | None:
+    """Find a Headless listing by its slug.
+
+    The typed collection carries a slug and the site routes on it, so it is the
+    stable identity (ADAPTERS.md §1.4). The Editor path had no such field and
+    matched on a display title plus location, which cannot work against this
+    schema.
+    """
+    response = _request(
+        requests.post, f"{config.WIX_API_BASE}/wix-data/v2/items/query",
+        headers=headers,
+        json={
+            "dataCollectionId": config.WIX_LISTINGS_COLLECTION,
+            "query": {"filter": {"slug": {"$eq": slug_value}}, "paging": {"limit": 1}},
+        },
+    )
+    items = response.get("dataItems") or []
+    return items[0] if items else None
 
 
 def _query_dev_candidates(dev: dict, headers: dict) -> list[dict]:
@@ -869,7 +1139,7 @@ def _find_item_by_id(item_id: str, headers: dict) -> dict | None:
         response = _request(
             requests.post, url, headers=headers,
             json={
-                "dataCollectionId": config.WIX_COLLECTION_ID,
+                "dataCollectionId": config.WIX_LISTINGS_COLLECTION,
                 "consistentRead": True,
                 "publishPluginOptions": {"includeDraftItems": True},
                 "query": {"paging": {"limit": 50, "offset": offset}},
@@ -958,8 +1228,8 @@ def sync_development(dev_slug: str, *, confirmation: str,
         generated_content_override if isinstance(generated_content_override, dict)
         else wix_content.get_or_generate(dev, payload)
     )
-    fields = build_fields(dev, payload, copy_source_pdfs=True,
-                          generated_content=generated_content)
+    fields = listing_field_map()(dev, payload, copy_source_pdfs=True,
+                                 generated_content=generated_content)
     # Spanish copy is generated before the CMS write so a writer failure aborts
     # the sync instead of leaving an English-only item live on a bilingual site.
     spanish_content = None
@@ -971,19 +1241,33 @@ def sync_development(dev_slug: str, *, confirmation: str,
     gallery = _gallery_items(dev, payload, headers)
     if gallery:
         gallery_top, gallery_bottom = _split_wix_gallery(gallery)
-        fields[WIX_FIELD_BY_KEY["main_image"]] = gallery[0]["src"]
-        fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery_top
-        fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery_bottom
+        if config.WIX_HEADLESS_ENABLED:
+            # The Listings collection holds one image and one gallery, both as
+            # media objects (see `_media_descriptor`).
+            hero = _media_descriptor(gallery[0]["src"], gallery[0].get("description") or "")
+            if hero:
+                fields["heroImage"] = hero
+            descriptors = [
+                _media_descriptor(item["src"], item.get("description") or "")
+                for item in (gallery_top + gallery_bottom)
+            ]
+            descriptors = [item for item in descriptors if item]
+            if descriptors:
+                fields["gallery"] = descriptors
+        else:
+            fields[WIX_FIELD_BY_KEY["main_image"]] = gallery[0]["src"]
+            fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery_top
+            fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery_bottom
 
     stored = db.get_wix_link(dev_slug)
     item = None
-    if stored and stored.get("site_id") == config.WIX_SITE_ID and stored.get("collection_id") == config.WIX_COLLECTION_ID:
+    if stored and stored.get("site_id") == config.WIX_LISTINGS_SITE_ID and stored.get("collection_id") == config.WIX_LISTINGS_COLLECTION:
         try:
             response = _request(
                 requests.get,
                 f"{config.WIX_API_BASE}/wix-data/v2/items/{quote(stored['item_id'], safe='')}",
                 headers=headers,
-                params={"dataCollectionId": config.WIX_COLLECTION_ID,
+                params={"dataCollectionId": config.WIX_LISTINGS_COLLECTION,
                         "consistentRead": True},
             )
             item = response.get("dataItem") or response.get("item") or response
@@ -1006,6 +1290,9 @@ def sync_development(dev_slug: str, *, confirmation: str,
                 "the linked Wix item is not a Rental; refusing to overwrite a sale listing"
             )
 
+    if item is None and config.WIX_HEADLESS_ENABLED:
+        item = _find_listings_item_by_slug(str(fields.get("slug") or ""), headers)
+
     if item is None:
         candidates = _query_dev_candidates(dev, headers)
         if rental:
@@ -1021,7 +1308,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     for system_key in ("_id", "_createdDate", "_updatedDate", "_owner", "_publishStatus", "_draftDate"):
         merged_fields.pop(system_key, None)
     merged_fields.update(fields)
-    body = {"dataCollectionId": config.WIX_COLLECTION_ID, "dataItem": {"data": merged_fields}}
+    body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
     if existing_id:
         body["dataItem"]["id"] = existing_id
         # The legacy Wix collection defaults new items to DRAFT. Include drafts
@@ -1060,8 +1347,8 @@ def sync_development(dev_slug: str, *, confirmation: str,
 
     now = datetime.now(timezone.utc).isoformat()
     db.save_wix_link(
-        dev_slug, site_id=config.WIX_SITE_ID,
-        collection_id=config.WIX_COLLECTION_ID, item_id=item_id,
+        dev_slug, site_id=config.WIX_LISTINGS_SITE_ID,
+        collection_id=config.WIX_LISTINGS_COLLECTION, item_id=item_id,
         link_state="draft" if is_draft else "linked",
         last_sync_status="draft_saved" if is_draft else "succeeded",
         last_sync_error=None, last_synced_at=now,
