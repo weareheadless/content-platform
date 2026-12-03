@@ -724,7 +724,7 @@ def sync_translation(dev: dict, payload: dict, item_id: str, *,
         from . import wix_service  # local import: wix_service imports this module
         english = wix_content.get_or_generate(dev, payload)
         fields = wix_service.build_fields(
-            dev, payload, copy_source_pdfs=True, generated_content=english,
+            dev, payload, generated_content=english,
         )
     source = wix_content.legacy_source_payload(dev, payload)
     values = translation_fields(fields, content, source=source)

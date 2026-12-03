@@ -168,7 +168,26 @@ def _property_types(value: object) -> list[str]:
     return resolved
 
 
-def _public_document_links(dev: dict, payload: dict, *, copy_files: bool) -> list[dict]:
+# Only a brochure is ever linked from a listing. A price list and a developer
+# profile are evidence: we extract the facts and publish those, so the source
+# file never needs to be reachable. Price lists routinely carry an explicit
+# "information is confidential, distribution prohibited" clause — NAMAS Tulum's
+# says exactly that — and a CV is the developer's own material, not ours to
+# redistribute. The lead magnet is the brochure, which the developer writes to be
+# handed out.
+PUBLISHABLE_DOCUMENT_TYPES = frozenset({"brochure"})
+
+
+def _public_document_links(dev: dict, payload: dict) -> list[dict]:
+    """Brochures a buyer may ask for, as expiring signed URLs.
+
+    Deliberately *not* a static copy under a permanent public directory: a link
+    anyone can forward is not a lead magnet, and it never expires. The signed URL
+    comes from the store's own signer, the same one the gallery uses, so the file
+    stays behind the storage perimeter and the owner can revoke it by rotating
+    the key. `links.make_document_url` also accepts a `lead_id`, which is how a
+    delivered brochure ties back to the form submission that earned it.
+    """
     source_docs = payload.get("documents") or {}
     names = {
         str(row.get("name") or "").strip()
@@ -176,29 +195,29 @@ def _public_document_links(dev: dict, payload: dict, *, copy_files: bool) -> lis
         for row in (source_docs.get(category) or [])
         if row.get("name")
     }
-    links = []
+    brochures: list[dict] = []
     for document in db.get_documents(dev["slug"]):
-        if len(links) >= 8:
+        if len(brochures) >= 3:
             break
+        if catalog.effective_document_type(dev["slug"], document) not in PUBLISHABLE_DOCUMENT_TYPES:
+            continue
+        # Default-deny: the column defaults to 1, so an unset flag is not consent.
+        if document.get("publicly_shareable") in (0, "0", False):
+            continue
         local = Path(document.get("local_path") or "")
         name = str(document.get("drive_name") or local.name)
         if name not in names or local.suffix.lower() != ".pdf" or not local.is_file():
             continue
-        digest = hashlib.sha1(str(local).encode("utf-8")).hexdigest()[:10]
-        target = config.WIRE_DOC_DIR / f"{dev['slug']}-{digest}.pdf"
-        if copy_files:
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if not target.exists():
-                    shutil.copyfile(local, target)
-            except OSError as exc:
-                raise WixSyncError("could not stage a source PDF for the Wix listing") from exc
-        links.append({"name": name, "url": f"{config.WIRE_DOC_BASE_URL}/{target.name}"})
-    return links
+        url = links.make_document_url(local)
+        if not url.startswith("http"):
+            # No signer configured means no safe public URL; a listing must not
+            # fall back to serving the file from a permanent path.
+            continue
+        brochures.append({"name": name, "url": url})
+    return brochures
 
 
 def build_fields(dev: dict, payload: dict | None = None, *,
-                 copy_source_pdfs: bool = False,
                  generated_content: dict | None = None) -> dict:
     """Map supported current-catalog fields to the legacy Wix collection.
 
@@ -379,15 +398,18 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     financing = structured.get("financing_plan")
     if financing:
         rich_sections.append("<h2>Financing</h2>" + _html_block("p", financing))
-    source_links = [] if rental else _public_document_links(
-        dev, payload, copy_files=copy_source_pdfs,
-    )
+    source_links = [] if rental else _public_document_links(dev, payload)
+    # The brochure is a call to action, not a source citation: it is appended to
+    # whatever body the writer produced, so it survives when `amenities_html` is
+    # supplied. The previous version built the links into `rich_sections` and then
+    # discarded the whole list whenever generated content existed, which is why a
+    # listing with six PDFs in its payload published none of them.
+    amenities_html = generated_content.get("amenities_html") or "".join(rich_sections)
     if source_links:
-        rich_sections.append("<h2>Source documents</h2><ul>" + "".join(
+        amenities_html += "<h2>Brochure</h2><ul>" + "".join(
             f'<li><a href="{html.escape(item["url"], quote=True)}" target="_blank" rel="noopener">'
             f'{html.escape(item["name"])}</a></li>' for item in source_links
-        ) + "</ul>")
-    amenities_html = generated_content.get("amenities_html") or "".join(rich_sections)
+        ) + "</ul>"
     fact_structured = dict(structured)
     for key in (
         "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
@@ -427,7 +449,6 @@ def _city_slug(value: object) -> str:
 
 
 def build_listings_fields(dev: dict, payload: dict | None = None, *,
-                 copy_source_pdfs: bool = False,
                  generated_content: dict | None = None) -> dict:
     """Map the canonical MCP payload to the Headless `Listings` collection.
 
@@ -709,7 +730,7 @@ def preview(dev_slug: str) -> dict:
         ),
         "notes": [
             "Wix sync writes only supported non-empty fields; omitted data is preserved.",
-            "Source PDFs are linked from persistent public static URLs in the rich-text content; they are not uploaded as Wix file fields.",
+            "The brochure is linked as an expiring signed URL; price lists and developer profiles are never linked because their facts are already extracted.",
             "Wix writes require Wix confirmation, or are queued after a verified "
             "Webflow listing publication; rentals are excluded from automatic sync.",
         ],
@@ -1442,8 +1463,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
         generated_content_override if isinstance(generated_content_override, dict)
         else wix_content.get_or_generate(dev, payload)
     )
-    fields = listing_field_map()(dev, payload, copy_source_pdfs=True,
-                                 generated_content=generated_content)
+    fields = listing_field_map()(dev, payload, generated_content=generated_content)
     # Spanish copy is generated before the CMS write so a writer failure aborts
     # the sync instead of leaving an English-only item live on a bilingual site.
     spanish_content = None

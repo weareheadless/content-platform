@@ -185,7 +185,13 @@ class WixFieldMappingTest(unittest.TestCase):
         self.assertIn("<li>Pool</li>", fields["introduction22"])
         self.assertEqual(fields["link-recipes-title"], "/real-estate-listings/villas-tulum---tulum")
 
-    def test_preview_uses_stable_pdf_urls_without_copying_until_sync(self):
+    def test_a_brochure_is_a_signed_link_and_never_a_public_copy(self):
+        """The brochure is a lead magnet, so its URL must expire.
+
+        A permanent static copy under a public directory is not a lead magnet: it
+        can be forwarded, it never expires, and nothing ties it to the submission
+        that earned it. The link now comes from the store's own signer.
+        """
         dev = {"slug": "manual-villas", "name": "Manual Villas", "location": "Tulum"}
         payload = {
             "documents": {"primary": [{"name": "Brochure.pdf"}], "secondary": []},
@@ -195,17 +201,55 @@ class WixFieldMappingTest(unittest.TestCase):
             local = Path(temp_dir) / "source.pdf"
             local.write_bytes(b"source pdf")
             public_dir = Path(temp_dir) / "public"
-            document = {"drive_name": "Brochure.pdf", "local_path": str(local)}
+            document = {"drive_name": "Brochure.pdf", "local_path": str(local),
+                        "doc_type": "brochure", "publicly_shareable": 1}
             with mock.patch.object(wix_service.db, "get_documents", return_value=[document]), \
                  mock.patch.object(wix_service.config, "WIRE_DOC_DIR", public_dir), \
-                 mock.patch.object(wix_service.config, "WIRE_DOC_BASE_URL", "https://static.example/docs"):
-                preview_fields = wix_service.build_fields(dev, payload)
-                self.assertFalse(public_dir.exists())
-                sync_fields = wix_service.build_fields(dev, payload, copy_source_pdfs=True)
-            self.assertIn("Source documents", preview_fields["introduction22"])
-            self.assertIn("https://static.example/docs/manual-villas-", preview_fields["introduction22"])
-            self.assertTrue(public_dir.exists())
-            self.assertIn("Source documents", sync_fields["introduction22"])
+                 mock.patch.object(wix_service.links, "make_document_url",
+                                   return_value="https://cdn.example/mcp/x.pdf?md5=s&exp=1"):
+                fields = wix_service.build_fields(dev, payload)
+            self.assertFalse(public_dir.exists(), "no copy may be staged for publication")
+            self.assertIn("Brochure", fields["introduction22"])
+            self.assertIn("exp=1", fields["introduction22"])
+
+    def test_a_price_list_or_developer_profile_is_never_linked(self):
+        """Their facts are extracted; the file itself carries a legal clause.
+
+        NAMAS Tulum's price list says "all the information is confidential,
+        distribution prohibited", and a CV is the developer's own material.
+        """
+        dev = {"slug": "namas", "name": "Namas", "location": "Tulum"}
+        payload = {"documents": {"primary": [{"name": "Prices.pdf"},
+                                             {"name": "CV.pdf"}], "secondary": []},
+                   "structured": {}}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            docs = []
+            for name, kind in (("Prices.pdf", "price_list"), ("CV.pdf", "developer_profile")):
+                local = Path(temp_dir) / name
+                local.write_bytes(b"pdf")
+                docs.append({"drive_name": name, "local_path": str(local),
+                             "doc_type": kind, "publicly_shareable": 1})
+            with mock.patch.object(wix_service.db, "get_documents", return_value=docs), \
+                 mock.patch.object(wix_service.links, "make_document_url",
+                                   return_value="https://cdn.example/x.pdf?exp=1"):
+                fields = wix_service.build_fields(dev, payload)
+        body = fields.get("introduction22") or ""
+        self.assertNotIn("Prices.pdf", body)
+        self.assertNotIn("CV.pdf", body)
+
+    def test_a_brochure_without_a_signer_is_omitted_rather_than_exposed(self):
+        dev = {"slug": "manual-villas", "name": "Manual Villas", "location": "Tulum"}
+        payload = {"documents": {"primary": [{"name": "Brochure.pdf"}]}, "structured": {}}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local = Path(temp_dir) / "source.pdf"
+            local.write_bytes(b"source pdf")
+            document = {"drive_name": "Brochure.pdf", "local_path": str(local),
+                        "doc_type": "brochure", "publicly_shareable": 1}
+            with mock.patch.object(wix_service.db, "get_documents", return_value=[document]), \
+                 mock.patch.object(wix_service.links, "make_document_url",
+                                   return_value=str(local)):
+                fields = wix_service.build_fields(dev, payload)
+        self.assertNotIn("Brochure", fields.get("introduction22") or "")
 
     def test_wix_legacy_bed_bath_and_meta_fields_are_populated(self):
         dev = {"slug": "magia-102g", "name": "Magia 102G", "location": "Playa del Carmen"}

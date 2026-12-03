@@ -207,7 +207,7 @@ def main() -> int:
             if fields is None:
                 english = wix_content.get_or_generate(dev, payload)
                 fields = wix_service.build_fields(
-                    dev, payload, copy_source_pdfs=True,
+                    dev, payload,
                     generated_content=english,
                 )
             spanish = wix_translation.generate_spanish_content(dev, payload)
