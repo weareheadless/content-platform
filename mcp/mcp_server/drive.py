@@ -14,6 +14,7 @@ news_processor.list_recent_files() but without the 31-day recency filter.
 import io
 import logging
 import re
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,7 +132,22 @@ def extract_file_id(drive_url: str) -> str | None:
 
 
 def _error_code(exc: Exception) -> str | None:
-    status = getattr(getattr(exc, "resp", None), "status", None)
+    """The HTTP status of a Drive error, from wherever the client put it.
+
+    `googleapiclient` returns `e.resp` as a dict-like with `status`, and a bare
+    `AttributeError` on `.status` silently degraded every unreachable folder to
+    `failed` — which is why the state machine never reached `unreachable` for a
+    404 and the development was never frozen.
+    """
+    resp = getattr(exc, "resp", None)
+    status = None
+    if isinstance(resp, dict):
+        status = resp.get("status")
+    elif resp is not None:
+        status = getattr(resp, "status", None)
+    if status is None:
+        match = re.search(r"\b(4\d\d|5\d\d)\b", str(exc))
+        status = match.group(1) if match else None
     return str(status) if status is not None else exc.__class__.__name__
 
 
@@ -161,6 +177,28 @@ def list_folder_snapshot(folder_id: str) -> DriveSnapshot:
     folders_to_scan = [(folder_id, "", [folder_id])]
     seen_folders = set()
     errors: list[tuple[str, Exception]] = []
+
+    # Prove the root exists before listing by parent. A deleted or unshared
+    # folder returns **zero results and no error** from a `'<id>' in parents`
+    # query, so the snapshot used to report `complete` with no files: a revoked
+    # share was indistinguishable from an empty folder. 195 of 202 developments
+    # marked "empty" are 404s because of this.
+    try:
+        service.files().get(
+            fileId=folder_id, fields="id,name,mimeType,trashed", supportsAllDrives=True,
+        ).execute()
+    except Exception as error:  # noqa: BLE001 - classified below
+        code = _error_code(error)
+        status = "unreachable" if code in {"403", "404"} else "failed"
+        return DriveSnapshot(
+            status=status,
+            folder_id=folder_id,
+            folder_name=None,
+            files=[],
+            subfolders=[],
+            error_code=code,
+            error=f"root folder is not reachable ({code})",
+        )
 
     while folders_to_scan:
         current_id, current_path, lineage = folders_to_scan.pop()
