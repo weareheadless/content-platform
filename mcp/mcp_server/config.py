@@ -350,14 +350,23 @@ WIX_SYNC_ENABLED = os.getenv(
 WIX_API_BASE = os.getenv("WIX_API_BASE", "https://www.wixapis.com").rstrip("/")
 WIX_SITE_BASE_URL = os.getenv("WIX_SITE_BASE_URL", "https://www.susimacdonald.com").rstrip("/")
 
-# Wix Multilingual: the site serves English as the primary locale and Spanish
-# under /es. Spanish listing copy is written as `es` translation content for the
-# same CMS item; disabling this leaves /es pages falling back to English.
+# Wix Multilingual: off, and it cannot be turned on for this site.
+#
+# Spanish listing copy does **not** live in the Translation Manager. The headless
+# project — the one that publishes the site — has no Multilingual property and no
+# `Listings` translation schema, so a write there can only ever fail. The Spanish
+# is carried on the row (`titleEs`, `summaryEs`, `descriptionEs`,
+# `metaDescriptionEs`) and recovered from the legacy Editor project by
+# `scripts/migrate-listing-spanish.mjs` on the site side; the Astro views choose
+# the language per render. This writer targeted the retired Editor `Recipes`
+# collection and its field names.
+#
+# Leaving it enabled made every sync burn a model call, fail, and report
+# `Spanish: failed` on 200+ listings — a permanent false alarm that trains people
+# to ignore the one status that matters. Set it only if a site is moved back to a
+# project with Multilingual enabled and a matching schema.
 WIX_SPANISH_LOCALE = os.getenv("MCP_WIX_SPANISH_LOCALE", "es")
-WIX_SPANISH_ENABLED = os.getenv(
-    "MCP_WIX_SPANISH_ENABLED",
-    "true" if WIX_API_KEY and WIX_SITE_ID else "false",
-).lower() == "true"
+WIX_SPANISH_ENABLED = os.getenv("MCP_WIX_SPANISH_ENABLED", "false").lower() == "true"
 # Mark written Spanish fields as ready to publish so the /es pages serve them.
 # Set false to stage copy in the Translation Manager for human review instead.
 WIX_SPANISH_PUBLISH = os.getenv("MCP_WIX_SPANISH_PUBLISH", "true").lower() == "true"
