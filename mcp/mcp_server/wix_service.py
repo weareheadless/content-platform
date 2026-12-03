@@ -507,17 +507,24 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         raw_status = str(dev.get("status") or development.get("status") or "").strip()
         raw_type = raw_status if raw_status.casefold() in {
             "resale", "re-sale", "presale", "pre-sale", "pre sale", "rental", "rent",
+            "for-sale", "forsale", "completed",
         } else None
     resolved_type = normalize.resolve_listing_type(
         raw_type, default=config.DEFAULT_LISTING_TYPE) or ""
     # House convention: a listing with no presale/resale/rental category is a
-    # presale. Resales are the exception and are stated.
+    # presale. A resale is the exception and is stated.
     # Compare the resolved category exactly: "presale" contains "resale" as a
     # substring, which quietly labelled every presale as a resale.
+    #
+    # `ForSale` is a real third class, not a synonym for presale: the building is
+    # finished and the developer is selling its own unsold units. The site already
+    # renders that state (`for-sale`), so collapsing it into `presale` loses the
+    # one distinction a buyer of a completed unit cares about.
     category = resolved_type.casefold().replace("-", "").replace(" ", "")
     fields["saleStatus"] = (
         "for-rent" if rental else
         "resale" if category == "resale" else
+        "for-sale" if category in {"forsale", "completed"} else
         "presale"
     )
 

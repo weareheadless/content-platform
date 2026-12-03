@@ -786,6 +786,21 @@ def init_db() -> None:
             payload_json TEXT NOT NULL,
             updated_at   TEXT NOT NULL
         );
+        /* How a development is being sold, read from its own documents.
+           A fact with provenance, like any other: the class, the evidence it was
+           read from and the prompt that read it, so a changed reader is visible
+           rather than silently re-interpreting the catalogue. */
+        CREATE TABLE IF NOT EXISTS development_sale_class (
+            dev_slug       TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,
+            sale_class     TEXT NOT NULL,
+            confidence     TEXT,
+            reasoning      TEXT,
+            evidence_json  TEXT NOT NULL,
+            prompt_version TEXT NOT NULL,
+            documents_json TEXT NOT NULL,
+            as_of          TEXT NOT NULL,
+            updated_at     TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS market_trends (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             city_name     TEXT NOT NULL,
@@ -1282,6 +1297,49 @@ def update_development_fields(slug: str, fields: dict,
     )
     get_conn().commit()
     return cur.rowcount > 0
+
+
+def get_development_sale_class(slug: str) -> dict | None:
+    """The document-read sale class for a development, or None if never read."""
+    row = get_conn().execute(
+        "SELECT * FROM development_sale_class WHERE dev_slug=?", (slug,)
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["evidence"] = _decode_json(result.pop("evidence_json", None)) or []
+    result["documents"] = _decode_json(result.pop("documents_json", None)) or []
+    return result
+
+
+def save_development_sale_class(slug: str, *, sale_class: str, confidence: str | None,
+                                reasoning: str | None, evidence: list | dict | None,
+                                prompt_version: str, documents: list | None = None,
+                                as_of: str | None = None) -> dict:
+    """Record what the documents said. Re-running replaces the verdict and its date."""
+    if not sale_class:
+        raise ValueError("sale_class is required")
+    if not db_development_exists(slug):
+        raise ValueError(f"unknown development: {slug}")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO development_sale_class
+               (dev_slug, sale_class, confidence, reasoning, evidence_json,
+                prompt_version, documents_json, as_of, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 sale_class=excluded.sale_class, confidence=excluded.confidence,
+                 reasoning=excluded.reasoning, evidence_json=excluded.evidence_json,
+                 prompt_version=excluded.prompt_version,
+                 documents_json=excluded.documents_json,
+                 as_of=excluded.as_of, updated_at=excluded.updated_at""",
+            (slug, sale_class, confidence, reasoning,
+             json.dumps(evidence, sort_keys=True) if evidence is not None else "[]",
+             prompt_version, json.dumps(documents or [], sort_keys=True),
+             as_of or now, now),
+        )
+    return get_development_sale_class(slug) or {}
 
 
 def get_development_fact_overrides(slug: str) -> dict:

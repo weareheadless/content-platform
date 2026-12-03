@@ -1698,6 +1698,27 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         if listing_type else []
     )
 
+    # The sale class is a reading judgement, not a label lookup: rules on the same
+    # catalogue produced both false resales (a salesbook's "on-resale prices") and
+    # missed ones (a single-unit resale filed under an unclassified document). A
+    # document-reading verdict replaces the rules only when it quotes the source,
+    # and it names three classes because "built but unsold" is neither a presale
+    # nor a resale (§5.9).
+    sale_class_fact = db.get_development_sale_class(slug)
+    if sale_class_fact and sale_class_fact.get("sale_class"):
+        listing_type = {
+            "presale": "Presale", "completed": "ForSale", "resale": "Resale",
+        }.get(str(sale_class_fact["sale_class"]).casefold(), listing_type)
+        listing_type_evidence = [{
+            "value": listing_type,
+            "basis": f"document_reading_{sale_class_fact.get('confidence') or 'low'}",
+            "source_kind": "document_reading",
+            "source_document": (sale_class_fact.get("evidence") or [{}])[0].get("document"),
+            "source_quote": (sale_class_fact.get("evidence") or [{}])[0].get("quote"),
+            "reasoning": sale_class_fact.get("reasoning"),
+        }]
+        listing_type_conflicts = []
+
     return {
         "price_range": price_range,
         "currency": currency,

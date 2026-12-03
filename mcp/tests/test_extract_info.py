@@ -165,10 +165,16 @@ class SourceFactsTest(unittest.TestCase):
             facts["listing_type_basis"], "conflicting_source_signals",
         )
 
-    def test_normalizes_presale_before_resale_and_does_not_infer_from_delivery(self):
+    def test_normalizes_presale_before_resale_and_reads_a_stated_delivery(self):
         self.assertEqual(extract_info.normalize_listing_type("Pre-sale"), "Presale")
         self.assertEqual(extract_info.normalize_listing_type("Resale"), "Resale")
-        self.assertIsNone(extract_info.normalize_listing_type("Inmediata"))
+        # A source that states immediate delivery is describing a completed
+        # development, which is its own class — not a presale and not a resale.
+        # The old rule deliberately returned None here, which pushed every
+        # completed unsold unit into "presale" and lost the distinction.
+        self.assertEqual(extract_info.normalize_listing_type("Inmediata"), "ForSale")
+        # Delivery is still never *inferred*: a date passing is not a statement.
+        self.assertIsNone(extract_info.normalize_listing_type("2026-01-01"))
 
     def test_document_extraction_overrides_model_type_with_verified_source_result(self):
         text = (

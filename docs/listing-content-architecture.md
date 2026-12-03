@@ -967,6 +967,70 @@ and an owner-approval gate. Proving the revision contract on Susi means the
 Casamigo work starts from a contract that already ran in production, instead of
 adding receipts to two adapters at once.
 
+### 5.10 Sale class: read it, do not infer it
+
+This was the last assumption in the pipeline that a rule could not carry, and the
+measurement is clean: **the same rule set was wrong in both directions on the same
+catalogue.**
+
+| Development | Rule said | Truth | Why the rule failed |
+| --- | --- | --- | --- |
+| `cardinal-tulum` | Resale | new development, delivering June 2026 | its salesbook says *"On-resale prices based on market demand"* — a market argument |
+| `sunrise-residences` | Resale | new development | an investment diagram lists *"Future Resale"* as an exit strategy |
+| `maki-tulum-district` | Presale | one owner's resale | the evidence is `VILLA REVENTA.pdf`, filed as doc type `other` |
+| `torre-48`, `aak-g01`, `magia-102g` | Resale | completed, developer still selling | the `ready + unit for sale` rule — the delivery-in-the-past inference |
+
+The four cases have nothing in common except that the decision is a reading task.
+What separates the classes is **the shape of the evidence**, not a keyword:
+
+- a developer sells many units from one sheet, and shows renders of buildings that
+  do not exist yet;
+- a completed development sells its remaining stock the same way, but says
+  immediate delivery;
+- an owner sells one unit, photographs the actual furnished apartment, and has no
+  delivery schedule because it already exists.
+
+So the class is read by the model, from the documents, and stored as a fact with
+its evidence. The rules stay only as the fallback for a development the reader
+cannot read. Precedent: `structure_classifier` and `image_caption` already use the
+model to decide a classification, with the deterministic path as fallback.
+
+**Three classes, not two.** The pipeline had presale and resale, and collapsed
+everything else into presale. That loses the distinction a buyer of a finished unit
+cares about. The live site already renders a third state:
+
+| Class | Means | The site's value |
+| --- | --- | --- |
+| `presale` | not finished, or sold before completion | `presale` |
+| `completed` | finished, developer selling its own unsold units as new | `for-sale` |
+| `resale` | one owner's existing unit | `resale` |
+| `rental` | monthly | `for-rent` |
+
+**The honest part: verification.** Every verdict must quote the source, and a quote
+that is not in the text rejects the verdict — an invented sale class changes the
+copy, the analysis and the page, so no answer is better than a guessed one. Measured
+the day it was built: given an empty `DOCUMENTS` section the reader produced a
+confident `presale` with three fabricated quotes. The call is now refused before it
+is made when a development has no readable document, and the quote check catches
+the rest.
+
+Measured across the catalogue (2026-12-03): of 730 active developments, **417 have
+readable documents** and the rest do not, so they keep the deterministic class. The
+reader returns `no verdict` for those and the batch reports it rather than guessing.
+
+Why this matters beyond the label — the three classes change the analysis:
+
+- a **presale** carries construction and delivery risk, so the memo discusses
+  delivery, the developer and the payment schedule;
+- a **completed but unsold** unit has neither, and its honest case is what exists
+  today versus what the money buys elsewhere — that is the case the old pipeline
+  could not express at all;
+- a **resale** inverts the evidence: no developer, one owner, and the comparables
+  are other resales rather than the developer's sheet.
+
+That is the different research modules concatenating into one listing: the class
+decides which modules are even relevant.
+
 ### 5.9 Automating the last human step
 
 The pipeline's remaining manual step is the map point, and it is manual for a
@@ -1711,6 +1775,23 @@ Read a price sheet or brochure and pull the numbers: price, unit mix, m², HOA,
 delivery date, financing plans, closing cost line items. Rule-based where the
 source is structured; model-assisted only for reading, never for deciding. Output
 is typed values. Re-running it must be safe and idempotent.
+
+*Corrected 2026-12-03 (§5.10).* "Never for deciding" was one rule too absolute.
+Two things are decided today and must be: **sale class** (`presale` / `completed` /
+`resale`) and document class. Both are readings of how the evidence is shaped, not
+lookups, and rules produced wrong answers in both directions on the same catalogue.
+The distinction that keeps this honest is not *who decides* but *what supports the
+decision*:
+
+- a numeric fact (a price, a surface, a bedroom count) is extracted and checked
+  against the text, because a wrong number is silent;
+- a **classification** may be decided by the model, must quote the source, and is
+  rejected when the quote is not there. It is stored with its evidence and its
+  prompt version, so a changed reader is visible;
+- a classification with no readable source is refused, never guessed.
+
+What stays forbidden is unchanged: the model does not decide a *price*, invent a
+fact, or write prose into a fact table.
 
 **2. Asset classification — per asset, once, independent.**
 Is this image a photograph, a render, a showroom, or a construction photo? Written

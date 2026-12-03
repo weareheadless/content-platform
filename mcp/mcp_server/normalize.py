@@ -402,6 +402,14 @@ def normalize_listing_type(value: object) -> str | None:
         return "Presale"
     if _RESALE_LISTING_RE.search(text) or text in {"resale", "re sale", "re-sale"}:
         return "Resale"
+    # A completed development still selling its own unsold units as new. It is not
+    # a presale (nothing is being built) and not a resale (no owner is selling), and
+    # the live site already carries it as its own state, `for-sale`.
+    if text in {
+        "forsale", "for sale", "for-sale", "completed", "ready", "delivered",
+        "entregado", "inmediata", "entrega inmediata", "move in ready",
+    }:
+        return "ForSale"
     if text in {"development", "new development", "new build", "new construction"}:
         return "Development"
     if text in {"rental", "rent", "for rent", "long term rental", "short term rental"}:
@@ -417,7 +425,7 @@ def resolve_listing_type(value: object, *, default: str | None = None) -> str | 
     value (or the non-sale "Development" label) falls back to the default.
     """
     normalized = normalize_listing_type(value)
-    if normalized in {"Presale", "Resale", "Rental"}:
+    if normalized in {"Presale", "Resale", "Rental", "ForSale"}:
         return normalized
     resolved_default = normalize_listing_type(default or DEFAULT_LISTING_TYPE)
     return resolved_default if resolved_default in {"Presale", "Resale", "Rental"} else normalized
