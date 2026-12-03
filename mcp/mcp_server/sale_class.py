@@ -37,7 +37,7 @@ from . import config, db, extractor, llm_provider
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "sale-class-v1"
+PROMPT_VERSION = "sale-class-v2"
 
 # How much of each document the reader sees. The opening pages carry the cover,
 # the "entregamos en" stamp and the pricing table; the tail is legal boilerplate.
@@ -85,6 +85,13 @@ DECISION ORDER — stop at the first that applies:
 2. Is the development finished and selling its own unsold units as new? Then
    "completed".
 3. Otherwise it is being sold before completion: "presale".
+
+The strongest single signal is how many units are actually for sale. A document
+that names ONE unit ("Unit For Sale: G1", "Departamento 102", "Villa C"), states
+that unit's price, and mentions the project's total unit count separately, is
+selling that one unit — that is a resale even when the whole building is finished
+and furnished. A document that prices MANY units from one sheet is the developer
+selling stock, which rules a resale out.
 
 Judge only from the documents. Do not use general knowledge about the developer or
 the area. If the documents genuinely do not say, answer "presale" with confidence

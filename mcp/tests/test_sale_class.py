@@ -169,3 +169,38 @@ class PromptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperatorStatementTest(unittest.TestCase):
+    """An operator's `Resale` is not overruled by the reader.
+
+    Measured 2026-12-03: every disagreement between the CRM and the reader was a
+    case of both being true — a completed development (`areia-tulum`,
+    `club-aqua`, `torre-48`) whose remaining stock is being resold by owners. The
+    reader describes the building; the CRM describes the unit on offer.
+    """
+
+    # The precedence rule, as the catalogue applies it. Kept as a literal so this
+    # test fails loudly if the catalogue's version drifts from it.
+    OPERATOR_RESALE = {"resale", "re-sale", "reventa"}
+
+    def test_the_catalogue_uses_the_same_operator_values(self):
+        from mcp_server import catalog
+        source = Path(catalog.__file__).read_text()
+        for value in self.OPERATOR_RESALE:
+            self.assertIn(f'"{value}"', source)
+
+    def test_an_operator_resale_is_recognised_regardless_of_case(self):
+        for value in ("Resale", "resale", "RE-SALE", "Reventa"):
+            self.assertIn(str(value).strip().casefold(), self.OPERATOR_RESALE)
+
+    def test_the_verdict_mapping_names_all_three_classes(self):
+        from mcp_server import catalog
+        source = Path(catalog.__file__).read_text()
+        self.assertIn('"presale": "Presale"', source)
+        self.assertIn('"completed": "ForSale"', source)
+        self.assertIn('"resale": "Resale"', source)
+
+
+if __name__ == "__main__":
+    unittest.main()

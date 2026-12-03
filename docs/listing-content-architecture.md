@@ -1014,9 +1014,29 @@ confident `presale` with three fabricated quotes. The call is now refused before
 is made when a development has no readable document, and the quote check catches
 the rest.
 
-Measured across the catalogue (2026-12-03): of 730 active developments, **417 have
-readable documents** and the rest do not, so they keep the deterministic class. The
-reader returns `no verdict` for those and the batch reports it rather than guessing.
+**An operator's `Resale` outranks the reader.** When the CRM and the reader
+disagreed (6 of 24 cases with a stated status), every single one was a case of both
+being true: a completed development whose remaining stock is being resold by
+owners (`areia-tulum`, `club-aqua`, `torre-48`). The reader describes *the
+building*; the CRM describes *the unit on offer*. So the CRM wins and the reading
+is kept as evidence of what the building is. That is also the useful discovery:
+the catalogue is development-level, so a true single-unit resale is rare — measured
+one in the first 36 and two in the first 23 under the improved prompt — and most
+"resales" in the CRM are completed developments selling resold stock.
+
+**The single strongest signal is how many units are for sale**, and the prompt says
+so. `aak-g01` was first read as `completed` because the unit is furnished and
+turnkey; the document actually says *"Total Units in Project: 30, Unit For Sale:
+G1"* — one named unit with its own price and HOA, which is a resale. `torre-48`
+carries documents literally titled *"Torre 48 Reventa 401"* and *"...403"*, with a
+price and HOA for each: resale. A sheet pricing many units is the developer selling
+stock.
+
+Measured across the catalogue (2026-12-03): of 730 active developments, **472 have
+readable documents** and the other 258 do not, so those keep the deterministic
+class. The reader returns `no verdict` for them and the batch reports it rather
+than guessing. A development with no documents is refused before the model is
+called at all.
 
 Why this matters beyond the label — the three classes change the analysis:
 

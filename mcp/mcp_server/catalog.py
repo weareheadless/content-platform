@@ -1704,8 +1704,19 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # document-reading verdict replaces the rules only when it quotes the source,
     # and it names three classes because "built but unsold" is neither a presale
     # nor a resale (§5.9).
+    #
+    # A human-entered `Resale` is not overruled by the reader. Measured 2026-12-03,
+    # every disagreement was a real case of both being true: a completed
+    # development whose remaining stock is being resold by owners (`areia-tulum`,
+    # `club-aqua`, `torre-48`). The reader was describing the building; the CRM was
+    # describing the unit on offer. An operator statement wins, and the reading is
+    # kept as evidence of what the building is.
     sale_class_fact = db.get_development_sale_class(slug)
-    if sale_class_fact and sale_class_fact.get("sale_class"):
+    development_row = db.get_development(slug) or {}
+    operator_resale = str(development_row.get("status") or "").strip().casefold() in {
+        "resale", "re-sale", "reventa",
+    }
+    if sale_class_fact and sale_class_fact.get("sale_class") and not operator_resale:
         listing_type = {
             "presale": "Presale", "completed": "ForSale", "resale": "Resale",
         }.get(str(sale_class_fact["sale_class"]).casefold(), listing_type)

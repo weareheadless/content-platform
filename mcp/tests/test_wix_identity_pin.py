@@ -134,3 +134,32 @@ class FieldsHashTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SaleStatusTest(unittest.TestCase):
+    """The three sale classes reach the site as three different states."""
+
+    def _status(self, listing_type=None):
+        from mcp_server import catalog, catalog as cat
+        dev = {"slug": "x", "name": "X", "location": "Tulum"}
+        if listing_type:
+            dev["listing_type"] = listing_type
+        payload = {"structured": {"listing_type": listing_type} if listing_type else {},
+                   "development": {"location": "Tulum"}}
+        with mock.patch.object(wix_service, "_city_label", return_value="Tulum", create=True):
+            fields = wix_service.build_listings_fields(dev, payload, generated_content={})
+        return fields.get("saleStatus")
+
+    def test_unclassified_is_a_presale(self):
+        self.assertEqual(self._status(), "presale")
+
+    def test_a_stated_resale_stays_a_resale(self):
+        self.assertEqual(self._status("Resale"), "resale")
+
+    def test_a_completed_development_is_for_sale_not_presale(self):
+        """Collapsing it into presale is the defect the class exists to fix."""
+        self.assertEqual(self._status("ForSale"), "for-sale")
+
+    def test_a_presale_is_not_a_resale(self):
+        """`"resale" in "presale"` labelled every presale a resale once."""
+        self.assertEqual(self._status("Presale"), "presale")

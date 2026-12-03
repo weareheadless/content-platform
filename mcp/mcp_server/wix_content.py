@@ -881,6 +881,18 @@ def _sale_type_context(listing_type: str) -> str:
             "source explicitly states that exact claim. Preserve delivery and "
             "turnkey qualifiers exactly as sourced."
         )
+    if listing_type == "ForSale":
+        # Finished and still the developer's stock. It is not a presale (nothing is
+        # being built) and not a resale (no owner is selling), and writing it as
+        # either is the defect this class exists to stop (§5.10).
+        return (
+            "CONTEXT: This development is completed and the developer is selling its "
+            "remaining unsold units. It is not a presale: do not describe construction, "
+            "a future delivery schedule, or pre-completion payment plans unless the "
+            "source explicitly states them. It is not a resale: no owner is selling. "
+            "Use only facts stated in SOURCE DATA; describe what exists now and do not "
+            "imply appreciation, demand, or investment returns."
+        )
     if listing_type == "Presale":
         return (
             "CONTEXT: This is a presale listing. Use only facts stated in SOURCE DATA. "
@@ -1748,7 +1760,7 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
             "No shareable source text is available for detailed Wix copy; refusing to invent listing content"
         )
     listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
-    if listing_type not in {"Resale", "Presale"}:
+    if listing_type not in {"Resale", "Presale", "ForSale"}:
         raise WixContentError(
             "Only sale listings can be written to Wix; this listing is "
             f"{listing_type or 'unclassified'}"
