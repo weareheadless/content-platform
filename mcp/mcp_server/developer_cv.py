@@ -26,7 +26,7 @@ import logging
 import re
 from pathlib import Path
 
-from . import config, db, extract_info, extractor, llm_provider
+from . import config, db, extract_info, llm_chain
 
 log = logging.getLogger(__name__)
 
@@ -83,38 +83,70 @@ Rules:
 
 
 def _complete(prompt: str) -> dict | None:
-    """One model call, walking the provider chain (credits rotate between them).
+    """One model call through the canonical chain.
 
-    Mirrors the sale-class reader: the same helper, the same JSON contract, and
-    the same willingness to try the next provider when one is out of credit.
+    `llm_chain` is the host standard: commandcode, then openrouter, then opencode,
+    all keyed from `/SOCIAL/configs/llm.env`, and only an *account* failure moves
+    to the next provider. Entrim is legacy and is not in that chain. It also sends
+    a browser User-Agent, because two of those gateways answer a library default
+    with an opaque Cloudflare 1010 that reads exactly like a rejected key.
     """
-    for provider in llm_provider.providers():
-        try:
-            content, finish = extractor.chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                model=provider.model,
-                max_tokens=2000,
-                response_format={"type": "json_object"},
-                timeout=180,
-                api_key=provider.api_key,
-                base_url=provider.base_url,
-            )
-        except Exception as exc:  # noqa: BLE001 - decide by status below
-            if not llm_provider.is_provider_failure(exc):
-                raise
-            log.warning("developer CV reader: %s unavailable (%s)",
-                        provider.name, str(exc)[:80])
+    try:
+        response, _provider = llm_chain.chat(
+            messages=[{"role": "user", "content": prompt}],
+            # A CV with many projects overruns a small budget and the provider
+            # truncates the JSON mid-object, which reads as "not a CV". The
+            # schema is bounded (12 projects, 12 directors), so this is sized to
+            # the schema rather than to a guess.
+            payload={"response_format": {"type": "json_object"}, "max_tokens": 6000},
+            timeout=240,
+        )
+    except llm_chain.LLMUnavailable as error:
+        log.warning("developer CV reader: %s", str(error)[:300])
+        return None
+    content = _answer_text(response)
+    if not content:
+        log.warning("developer CV reader returned no content")
+        return None
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        # A truncated answer is a budget problem, not a verdict about the
+        # document. Say so, so a run reports it rather than classifying the CV
+        # as "not a developer CV".
+        raise DeveloperCVError(
+            f"model answer was not valid JSON (likely truncated): {content[-120:]}") from None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _json_fragment(text: str) -> str:
+    """The outermost JSON object in a string, ignoring prose around it."""
+    start = text.find("{")
+    end = text.rfind("}")
+    return text[start:end + 1] if start >= 0 and end > start else ""
+
+
+def _answer_text(response: dict) -> str:
+    """The assistant's JSON, wherever the provider put it.
+
+    CommandCode returns the answer in `reasoning_content` and leaves `content`
+    empty once its reasoning budget is spent, so reading only `content` silently
+    discarded a correct answer. The same fallback covers a model that wraps its
+    JSON in prose, which the extractor's smaller prompt does not provoke but a
+    CV-length one can.
+    """
+    choice = (response.get("choices") or [{}])[0] or {}
+    message = choice.get("message") or {}
+    for key in ("content", "reasoning_content"):
+        value = str(message.get(key) or "").strip()
+        if not value:
             continue
-        if not content:
-            continue
-        try:
-            parsed = json.loads(content)
-        except ValueError:
-            log.warning("developer CV reader returned non-JSON from %s", provider.name)
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+        if value.startswith("{"):
+            return value
+        fragment = _json_fragment(value)
+        if fragment:
+            return fragment
+    return ""
 
 
 class DeveloperCVError(RuntimeError):

@@ -57,10 +57,14 @@ CANDIDATES = (
     },
     {
         "name": "commandcode",
+        # The default base URL was missing, so a key with no COMMANDCODE_BASE_URL
+        # was dropped from the chain and the next provider was promoted into it —
+        # which is how a request reached the retired Entrim account.
+        "base_url": "https://api.commandcode.ai/provider/v1",
         "base_url_env": "COMMANDCODE_BASE_URL",
         "key_env": "COMMANDCODE",
         "model_env": "COMMANDCODE_TEXT_MODEL",
-        "default_model": "deepseek-v4.1-flash",
+        "default_model": "deepseek/deepseek-v4.1-flash",
     },
     {
         "name": "openrouter",
@@ -69,13 +73,8 @@ CANDIDATES = (
         "model_env": "OPENROUTER_TEXT_MODEL",
         "default_model": "deepseek/deepseek-chat",
     },
-    {
-        "name": "entrim",
-        "base_url": "https://api.entrim.ai/v1",
-        "key_env": "ENTRIM_API_KEY",
-        "model_env": "ENTRIM_TEXT_MODEL",
-        "default_model": "deepseek-flash",
-    },
+    # Entrim is retired. It stays out of this chain so an exhausted key can never
+    # route work back to a legacy account; `llm_chain` is the host standard.
 )
 
 _loaded = False

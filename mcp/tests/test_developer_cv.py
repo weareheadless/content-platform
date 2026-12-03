@@ -82,6 +82,25 @@ class QuoteVerificationTest(unittest.TestCase):
             {"isDeveloperCV": True, "companyName": "Unknown Co"}, CV_TEXT))
 
 
+class ResponseShapeTest(unittest.TestCase):
+    def test_an_answer_in_reasoning_content_is_not_discarded(self):
+        """CommandCode leaves `content` empty once the reasoning budget is spent.
+
+        Reading only `content` silently dropped a correct answer, which would have
+        zeroed every CV read on that provider while reporting success.
+        """
+        response = {"choices": [{"message": {"role": "assistant", "content": "",
+                                             "reasoning_content": '{"companyName": "GRUPO R4"}'}}]}
+        self.assertEqual(developer_cv._answer_text(response), '{"companyName": "GRUPO R4"}')
+
+    def test_json_wrapped_in_prose_is_recovered(self):
+        response = {"choices": [{"message": {"content": 'Here is the result:\n{"companyName": "X"}\nDone.'}}]}
+        self.assertEqual(developer_cv._answer_text(response), '{"companyName": "X"}')
+
+    def test_an_empty_response_yields_nothing(self):
+        self.assertEqual(developer_cv._answer_text({"choices": [{"message": {"content": ""}}]}), "")
+
+
 class FilingDocumentTest(unittest.TestCase):
     def test_a_tax_certificate_is_refused_by_name(self):
         """Publishing one would expose a company's tax identity."""
