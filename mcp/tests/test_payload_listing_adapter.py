@@ -177,6 +177,42 @@ class UpdateTest(unittest.TestCase):
                       if isinstance(c.args[1], dict) and "operation" in c.args[1]]
         self.assertIn("create", operations)
 
+    def test_a_refused_image_upload_fails_the_listing(self):
+        """A tenant that refuses media must fail loudly, not publish empty.
+
+        `upload` returned None on any HTTP error, so `write_listing` recorded a
+        successful draft with `images=0` while nothing had reached the media
+        library. Casamigo served listings with no gallery for ten days because of
+        it, and the only signal was a zero in a log line.
+        """
+        with mock.patch.object(payload_listing, "_existing_product", return_value=None), \
+             mock.patch.object(payload_listing, "read", return_value={"documentHash": "h"}), \
+             mock.patch.object(payload_listing, "call",
+                               return_value=(200, {"document": {"id": "prod-new"}})), \
+             mock.patch.object(payload_listing.urllib.request, "urlopen",
+                               side_effect=_refuse_upload_after_source), \
+             mock.patch("mcp_server.db.record_publication", return_value={"id": 1}):
+            with self.assertRaises(RuntimeError) as caught:
+                payload_listing.write_listing(
+                    _dev(), _payload(),
+                    [{"url": "https://example.test/photo.webp", "caption": "A photo"}],
+                    "bearer", publish=False, logger=lambda *_: None,
+                )
+        self.assertIn("media upload failed", str(caught.exception))
+        self.assertIn(":gallery:0", str(caught.exception))
+
+
+def _refuse_upload_after_source(request, *args, **kwargs):
+    """Serve the source image, then refuse the tenant upload."""
+    import io
+    if request.full_url.startswith("https://example.test/"):
+        response = io.BytesIO(b"\x89PNG\r\n\x1a\nphoto")
+        response.__enter__ = lambda: response
+        response.__exit__ = lambda *_: False
+        return response
+    raise payload_listing.urllib.error.HTTPError(
+        request.full_url, 500, "Server Error", {}, None)
+
 
 if __name__ == "__main__":
     unittest.main()

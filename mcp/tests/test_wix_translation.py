@@ -176,19 +176,48 @@ class SpanishCopyTest(unittest.TestCase):
 
 
 class SpanishContentApiTest(unittest.TestCase):
-    def test_missing_translation_schema_is_a_clear_error(self):
+    def test_a_missing_schema_is_created_not_refused(self):
+        """Wix never creates a schema for a custom collection — we must.
+
+        There is no "add the collection" control in the Translation Manager for a
+        Headless collection, so the old message sent operators to a screen that
+        could not satisfy it. Confirmed 2026-12-03: 1000 schemas returned, every
+        one GLOBAL, zero SITE. The schema is now created on first use.
+        """
         wix_translation._SCHEMA_CACHE.clear()
-        with mock.patch.object(
-            wix_translation, "_request",
-            return_value={"schemas": []},
-        ):
+        seen = {}
+
+        def fake_request(method, url, **kwargs):
+            if method is wix_translation.requests.post and url.endswith("/schemas"):
+                seen["body"] = kwargs.get("json")
+                return {"schema": {"id": "created-schema"}}
+            return {"schemas": []}
+
+        with mock.patch.object(wix_translation, "_request", side_effect=fake_request):
+            schema_id = wix_translation.listings_schema_id()
+
+        self.assertEqual(schema_id, "created-schema")
+        key = seen["body"]["schema"]["key"]
+        self.assertEqual(key["scope"], "SITE")
+        self.assertEqual(key["entityType"], wix_translation.config.WIX_LISTINGS_COLLECTION)
+        self.assertIn("title", seen["body"]["schema"]["fields"])
+
+    def test_schema_creation_can_be_refused_without_creating_it(self):
+        wix_translation._SCHEMA_CACHE.clear()
+
+        def fake_request(method, url, **kwargs):
+            if method is wix_translation.requests.post:
+                raise AssertionError("create=False must never create a schema")
+            return {"schemas": []}
+
+        with mock.patch.object(wix_translation, "_request", side_effect=fake_request):
             with self.assertRaisesRegex(
-                wix_translation.WixTranslationError, "Translation Manager",
+                wix_translation.WixTranslationError, "no translation schema",
             ):
-                wix_translation.listings_schema_id()
+                wix_translation.listings_schema_id(create=False)
 
     def test_existing_content_is_updated_by_key_instead_of_duplicated(self):
-        wix_translation._SCHEMA_CACHE["Recipes"] = "schema-1"
+        wix_translation._SCHEMA_CACHE["Listings"] = "schema-1"
         calls = []
 
         def fake_request(method, url, **kwargs):
@@ -213,7 +242,7 @@ class SpanishContentApiTest(unittest.TestCase):
         self.assertFalse(any(url.endswith("/contents") for url in calls))
 
     def test_new_item_creates_translation_content(self):
-        wix_translation._SCHEMA_CACHE["Recipes"] = "schema-1"
+        wix_translation._SCHEMA_CACHE["Listings"] = "schema-1"
         seen = {}
 
         def fake_request(method, url, **kwargs):

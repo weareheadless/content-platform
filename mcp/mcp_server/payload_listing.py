@@ -241,7 +241,13 @@ def build_facts(dev: dict, payload: dict, price_minor: int | None) -> list[dict]
 
 
 def upload(source_url: str, alt: str, source_id: str, bearer: str) -> int | None:
-    """Copy one MCP gallery photo into the tenant media library."""
+    """Copy one MCP gallery photo into the tenant media library.
+
+    Returns ``None`` only when the source bytes are empty. A tenant that refuses
+    the upload raises: swallowing the HTTP error is how a listing reached the
+    site with no gallery and a success line, which hid a broken media table
+    behind ``images=0`` for ten days.
+    """
     request = urllib.request.Request(source_url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=180) as response:
         data = response.read()
@@ -262,8 +268,11 @@ def upload(source_url: str, alt: str, source_id: str, bearer: str) -> int | None
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
             return (json.load(response).get("attachment") or {}).get("asset_id")
-    except urllib.error.HTTPError:
-        return None
+    except urllib.error.HTTPError as error:
+        body = error.read()[:300].decode("utf-8", "replace")
+        raise RuntimeError(
+            f"media upload failed {error.code} for {source_id}: {body or '(empty body)'}"
+        ) from error
 
 
 def _existing_product(slug: str, bearer: str) -> dict | None:

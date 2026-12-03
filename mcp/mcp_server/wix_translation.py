@@ -31,7 +31,10 @@ class WixTranslationError(RuntimeError):
 
 LOCALE = "es"
 WRITER_VERSION = "wix-es-writer-v1"
-SCHEMA_ENTITY_TYPE = "Recipes"
+# The collection this schema translates. It was "Recipes" — the retired Editor
+# collection — so even a successful lookup would have pointed at the wrong CMS.
+# It must match what `wix_service` writes.
+SCHEMA_ENTITY_TYPE = config.WIX_LISTINGS_COLLECTION
 
 # Wix shows the primary-locale value for any field we leave untranslated, so only
 # values that actually change language are mapped. Vocabulary follows the copy
@@ -122,34 +125,89 @@ def _request(method, url: str, **kwargs) -> dict:
 
 _SCHEMA_CACHE: dict[str, str] = {}
 
+# The fields of `Listings` whose value changes language. Typed, language-neutral
+# values (price, area, bedrooms, images) are carried over from the English item and
+# are deliberately absent: translating a number is how a price drifts.
+TRANSLATABLE_FIELDS: dict[str, dict] = {
+    "title": {"type": "SHORT_TEXT", "displayName": "Listing title", "maxLength": 200},
+    "summary": {"type": "LONG_TEXT", "displayName": "Summary", "maxLength": 1000},
+    "description": {"type": "HTML", "displayName": "Description"},
+    "metaDescription": {"type": "LONG_TEXT", "displayName": "Meta description", "maxLength": 320},
+    "priceNote": {"type": "SHORT_TEXT", "displayName": "Price note", "maxLength": 300},
+    "warning": {"type": "LONG_TEXT", "displayName": "Buyer warning", "maxLength": 2000},
+}
 
-def listings_schema_id() -> str:
-    """Return the translation schema GUID for the Wix Listings collection."""
-    cached = _SCHEMA_CACHE.get("Recipes")
+
+def listings_schema_id(*, create: bool = True) -> str:
+    """The translation schema GUID for the `Listings` collection.
+
+    Wix creates schemas for its own apps only. A custom CMS collection has **no**
+    translation schema until one is defined through the API, which is why
+    "add the collection under CMS > Manage translations" could never be satisfied
+    from the Wix UI for a Headless collection — there is no such control. Confirmed
+    2026-12-03: zero `SITE`-scoped schemas existed across 1000 returned, for any
+    collection.
+
+    The schema is created once, with the translatable fields only, and cached for
+    the process. Re-creating it is safe: Wix rejects a duplicate entityType and the
+    lookup path handles it.
+    """
+    cached = _SCHEMA_CACHE.get("Listings")
     if cached:
         return cached
+
+    found = _find_schema()
+    if found:
+        _SCHEMA_CACHE["Listings"] = found
+        return found
+
+    if not create:
+        raise WixTranslationError(
+            "The Listings collection has no translation schema yet; "
+            "run scripts/setup_wix_translation.py to create it"
+        )
+
     payload = _request(
-        requests.get,
-        f"{config.WIX_API_BASE}/translation-schema/v1/schemas/site",
-        params={"entityType": SCHEMA_ENTITY_TYPE, "paging.limit": 50},
+        requests.post,
+        f"{config.WIX_API_BASE}/translation-schema/v1/schemas",
+        json={"schema": {
+            "key": {"entityType": SCHEMA_ENTITY_TYPE, "scope": "SITE"},
+            "displayName": "Listings",
+            "fields": TRANSLATABLE_FIELDS,
+        }},
     )
-    schemas = [
-        schema for schema in payload.get("schemas") or []
-        if (schema.get("key") or {}).get("entityType") == SCHEMA_ENTITY_TYPE
-    ]
-    site_scoped = [
-        schema for schema in schemas
-        if (schema.get("key") or {}).get("scope") == "SITE"
-    ]
-    for schema in site_scoped + schemas:
-        schema_id = str(schema.get("id") or "").strip()
-        if schema_id:
-            _SCHEMA_CACHE["Recipes"] = schema_id
-            return schema_id
-    raise WixTranslationError(
-        "The Listings collection is not in the Wix Translation Manager; "
-        "add it under CMS > Manage translations before syncing Spanish"
-    )
+    schema_id = str((payload.get("schema") or {}).get("id") or "").strip()
+    if not schema_id:
+        # A duplicate entityType is the expected race; fall back to a re-read.
+        schema_id = _find_schema() or ""
+    if not schema_id:
+        raise WixTranslationError(
+            "Wix accepted the translation schema request but returned no schema id"
+        )
+    _SCHEMA_CACHE["Listings"] = schema_id
+    return schema_id
+
+
+def _find_schema() -> str | None:
+    """Look the schema up across pages — page 1 is all GLOBAL widget schemas."""
+    offset = 0
+    for _ in range(20):
+        payload = _request(
+            requests.get,
+            f"{config.WIX_API_BASE}/translation-schema/v1/schemas/site",
+            params={"entityType": SCHEMA_ENTITY_TYPE, "paging.limit": 100,
+                    **({"paging.offset": offset} if offset else {})},
+        )
+        schemas = payload.get("schemas") or []
+        for schema in schemas:
+            if (schema.get("key") or {}).get("entityType") == SCHEMA_ENTITY_TYPE:
+                schema_id = str(schema.get("id") or "").strip()
+                if schema_id:
+                    return schema_id
+        if len(schemas) < 100:
+            return None
+        offset += len(schemas)
+    return None
 
 
 def existing_content(item_id: str) -> dict | None:
