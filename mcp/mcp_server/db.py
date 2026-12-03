@@ -830,6 +830,31 @@ def init_db() -> None:
            only while the development's marketer still normalises to it, so a
            corrected spelling moves the development rather than duplicating the
            developer. */
+        /* What a source says about a developer. One row per source, never an
+           aggregate: a finding with no single URL cannot be defended. The URL is
+           part of the key so a re-run refreshes rather than duplicates, and an
+           unpublished finding stays stored and invisible until the owner
+           releases it. See docs/developer-reputation-evidence.md. */
+        CREATE TABLE IF NOT EXISTS developer_findings (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            developer_slug TEXT NOT NULL REFERENCES developers(slug) ON DELETE CASCADE,
+            category      TEXT NOT NULL,
+            source_kind   TEXT NOT NULL,
+            source_url    TEXT NOT NULL,
+            source_title  TEXT NOT NULL,
+            observed_at   TEXT NOT NULL,
+            summary       TEXT NOT NULL,
+            quote         TEXT,
+            language      TEXT DEFAULT 'en',
+            published     INTEGER NOT NULL DEFAULT 0,
+            reviewed_by   TEXT,
+            metadata_json TEXT,
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL,
+            UNIQUE(developer_slug, source_url)
+        );
+        CREATE INDEX IF NOT EXISTS idx_developer_findings_dev
+            ON developer_findings(developer_slug, published);
         CREATE TABLE IF NOT EXISTS market_trends (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             city_name     TEXT NOT NULL,
@@ -4376,6 +4401,82 @@ def backfill_developer_columns() -> None:
         if column not in existing:
             conn.execute(f"ALTER TABLE developers ADD COLUMN {column} {definition}")
     conn.commit()
+
+
+def save_developer_finding(record: dict) -> dict:
+    """Store one validated finding. Refuses a developer that does not exist.
+
+    The validation itself lives in `developer_reputation.validate`, so the rules
+    are in one place; this only persists a record that already passed them.
+    """
+    slug = str(record.get("developer_slug") or "")
+    if not get_developer(slug):
+        raise ValueError(f"unknown developer: {slug}")
+    url = str(record.get("source_url") or "")
+    if not url:
+        raise ValueError("a finding needs a source_url")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO developer_findings
+               (developer_slug, category, source_kind, source_url, source_title,
+                observed_at, summary, quote, language, published, reviewed_by,
+                metadata_json, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(developer_slug, source_url) DO UPDATE SET
+                 category=excluded.category, source_kind=excluded.source_kind,
+                 source_title=excluded.source_title, observed_at=excluded.observed_at,
+                 summary=excluded.summary, quote=excluded.quote,
+                 language=excluded.language, metadata_json=excluded.metadata_json,
+                 updated_at=excluded.updated_at""",
+            (slug, record["category"], record["source_kind"], url,
+             record["source_title"], record["observed_at"], record["summary"],
+             record.get("quote") or None, record.get("language") or "en",
+             1 if record.get("published") else 0, record.get("reviewed_by"),
+             json.dumps(record.get("metadata") or {}, sort_keys=True), now, now),
+        )
+    return get_developer_finding(slug, url) or {}
+
+
+def get_developer_finding(slug: str, url: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM developer_findings WHERE developer_slug=? AND source_url=?",
+        (slug, url)).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    item["metadata"] = _decode_json(item.pop("metadata_json", None)) or {}
+    item["published"] = bool(item.get("published"))
+    return item
+
+
+def list_developer_findings(slug: str, *, published_only: bool = False) -> list[dict]:
+    sql = "SELECT * FROM developer_findings WHERE developer_slug=?"
+    if published_only:
+        sql += " AND published=1"
+    sql += " ORDER BY observed_at DESC"
+    result = []
+    for row in get_conn().execute(sql, (slug,)):
+        item = dict(row)
+        item["metadata"] = _decode_json(item.pop("metadata_json", None)) or {}
+        item["published"] = bool(item.get("published"))
+        result.append(item)
+    return result
+
+
+def release_developer_finding(slug: str, url: str, *, reviewer: str) -> dict:
+    """Mark one finding publishable. The reviewer is recorded, never inferred."""
+    if not str(reviewer or "").strip():
+        raise ValueError("releasing a finding requires the reviewer's identity")
+    conn = get_conn()
+    cur = conn.execute(
+        "UPDATE developer_findings SET published=1, reviewed_by=?, updated_at=?"
+        " WHERE developer_slug=? AND source_url=?",
+        (str(reviewer).strip(), _now(), slug, url))
+    conn.commit()
+    if not cur.rowcount:
+        raise ValueError(f"no finding for {slug} at {url}")
+    return get_developer_finding(slug, url) or {}
 
 
 def db_development_exists(dev_slug: str) -> bool:
