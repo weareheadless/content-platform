@@ -1034,9 +1034,11 @@ stock.
 
 Measured across the catalogue (2026-12-03): of 730 active developments, **472 have
 readable documents** and the other 258 do not, so those keep the deterministic
-class. The reader returns `no verdict` for them and the batch reports it rather
-than guessing. A development with no documents is refused before the model is
-called at all.
+class. The batch read 435 and returned `no verdict` for the rest, rather than
+guessing; every stored verdict carries a quote that was verified against the text.
+A development with no documents is refused before the model is called at all.
+
+The distribution is itself a finding: **presale 301, completed 123, resale 11**.
 
 Why this matters beyond the label — the three classes change the analysis:
 
