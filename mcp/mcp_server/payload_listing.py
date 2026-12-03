@@ -174,6 +174,51 @@ def listing_slug(dev: dict, bearer: str | None = None) -> str:
     return conventional
 
 
+def _lexical_body(paragraphs: list[str]) -> dict | None:
+    """A Lexical document for the product `body` rich-text field.
+
+    The field is `richText`, which Payload stores as Lexical JSON, not HTML. No
+    product has ever carried one, so there is no stored shape to copy; this is
+    the minimal editor state the site's own `<RichText>` renders. Paragraphs
+    keep a blank line as a separate node, which is what the extracted copy uses
+    to separate sections.
+    """
+    text_lines = [line.strip() for line in paragraphs if line and line.strip()]
+    if not text_lines:
+        return None
+
+    def paragraph(value: str) -> dict:
+        return {
+            "type": "paragraph",
+            "version": 1,
+            "format": "",
+            "indent": 0,
+            "direction": "ltr",
+            "textFormat": 0,
+            "textStyle": "",
+            "children": [{
+                "type": "text",
+                "version": 1,
+                "detail": 0,
+                "format": 0,
+                "mode": "normal",
+                "style": "",
+                "text": value,
+            }],
+        }
+
+    return {
+        "root": {
+            "type": "root",
+            "version": 1,
+            "format": "",
+            "indent": 0,
+            "direction": "ltr",
+            "children": [paragraph(line) for line in text_lines],
+        }
+    }
+
+
 def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str | None = None) -> dict:
     structured = payload.get("structured") or {}
     name = text(dev.get("name"))
@@ -195,10 +240,22 @@ def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str |
         product["currency"] = "USD"
     city = text(dev.get("location") or dev.get("city"))
     region = text(dev.get("zone") or dev.get("region") or structured.get("region"))
-    location = {key: value for key, value in (("city", city or None), ("region", region or None),
+    # The geocoded street address is already on the development row and was
+    # never carried across, so a listing could show a city and a zone but not
+    # where the building actually is.
+    address = text(dev.get("gmaps_formatted_address"))
+    location = {key: value for key, value in (("address", address or None),
+                                              ("city", city or None),
+                                              ("region", region or None),
                                               ("countryCode", "MX")) if value}
     if location:
         product["location"] = location
+    # The long description only ever reached `summary` (1,000 chars) and the SEO
+    # meta. The page's own body field stayed empty, which is why a full listing
+    # read as a paragraph.
+    body = _lexical_body(str(description).split("\n\n")) if description else None
+    if body:
+        product["body"] = body
     return {key: value for key, value in product.items() if value is not None}
 
 

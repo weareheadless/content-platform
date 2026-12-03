@@ -58,6 +58,37 @@ class PureFieldMapTest(unittest.TestCase):
         # The source is MXN; the product states USD minor units.
         self.assertEqual(product["priceMinor"], 500_000_00)
 
+    def test_the_geocoded_address_reaches_the_product(self):
+        """It was on the development row and never carried across.
+
+        A listing could name a city and a zone but not where the building is.
+        """
+        dev = _dev(gmaps_formatted_address="Aldea Zamá Premium, 77760 Tulum, Q.R.")
+        product = payload_listing.build_product(dev, _payload(), None)
+        self.assertEqual(product["location"]["address"],
+                         "Aldea Zamá Premium, 77760 Tulum, Q.R.")
+
+    def test_the_description_becomes_a_lexical_body(self):
+        """`body` is richText, so it must be EditorState, not HTML.
+
+        Only `summary` (1,000 chars) and the SEO meta were ever written, so the
+        page's own body stayed empty and a full listing read as a paragraph.
+        """
+        payload = _payload(description="First paragraph.\n\nSecond paragraph.")
+        product = payload_listing.build_product(_dev(), payload, None)
+        root = product["body"]["root"]
+        self.assertEqual(root["type"], "root")
+        paragraphs = root["children"]
+        self.assertEqual(len(paragraphs), 2)
+        self.assertEqual(paragraphs[0]["type"], "paragraph")
+        self.assertEqual(paragraphs[0]["children"][0]["text"], "First paragraph.")
+        self.assertEqual(paragraphs[1]["children"][0]["text"], "Second paragraph.")
+
+    def test_a_missing_description_omits_the_body(self):
+        payload = _payload(description="")
+        product = payload_listing.build_product(_dev(), payload, None)
+        self.assertNotIn("body", product)
+
     def test_missing_price_is_omitted(self):
         payload = _payload()
         payload["structured"].pop("price_range")
