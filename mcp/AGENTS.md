@@ -180,9 +180,11 @@ its prompt changes, bump `investment_analysis_service.WRITER_VERSION` so the
 source-fingerprinted brief is regenerated.
 
 Wix gallery mapping keeps the final three selected photos in
-`mediaGalleryBottom` and sends all preceding selected photos to `mediagallery`.
-Thus a 10-photo listing maps to 7 + 3; a 30-photo listing maps to 27 + 3. The
-main Wix image uses the first curated photo. Wix may remain a draft; its CMS
+`mediaGalleryBottom` and sends all preceding selected photos to `mediagallery`
+only on the **Editor** target. The Headless `Listings` collection instead holds one
+`heroImage` (the first curated photo) and one `gallery`, both as media objects —
+`_media_descriptor` builds them from the imported file, and bare URL strings make
+every gallery entry resolve to nothing on the site. Wix may remain a draft; its CMS
 publish status must be verified from Wix readback rather than inferred from a
 successful sync response. Media assets are stored in the Wix Media Manager
 folder for the verified parent project (AAK G01 uses `AAK`); existing cached
@@ -205,6 +207,47 @@ Spanish are backfilled with
 `scripts/backfill_wix_spanish.py` (`--dry-run`, `--dev`, `--limit`, `--force`);
 items with no MCP source are reported as unmapped and left untouched. Bump
 `wix_translation.WRITER_VERSION` when the Spanish prompts change.
+
+**Measured blocker (2026-12-02):** Spanish does not reach the Headless collection,
+for two independent reasons.
+
+1. Wix reports *"The Listings collection is not in the Wix Translation Manager"*.
+   That is a site setting: register the collection under CMS → Manage translations.
+2. `wix_translation.translation_fields()` still maps to **Editor** field names
+   (`title1`, `introduction2`, `shortDescription`, `priceRange`). Called with a
+   Headless field map it produces those keys and silently drops the values the
+   typed schema actually has. Registering the collection alone would therefore
+   write nothing usable. The map must be repointed at the `Listings` fields —
+   including `warningEs`, which the site reads straight off the collection rather
+   than from translation content — before Spanish is considered working.
+
+The schema lookup itself is already correct: `listings_schema_id()` queries the
+Headless site.
+
+### What the Wix target actually is (measured 2026-12-02)
+
+The runbook above describes the Webflow-triggered path. Two facts supersede it;
+`docs/listing-content-architecture.md` §5.6 is the authority.
+
+- **The listing target is the Headless project's typed `Listings` collection,**
+  not the Editor project's `Recipes`. `wix_service.listing_field_map()` chooses it
+  from config; `build_fields` keeps the Editor map only for its tests. A listing
+  written to `Recipes` is published into a page nothing renders.
+- **The sync has a catalog-driven trigger.** `scripts/sync_wix_catalog.py`
+  enqueues `sync_wix_listing` directly, so it no longer waits for a Webflow
+  publication (that stopped 2026-09-07). Eligibility is
+  `wix_service.sync_blockers`, shared with the job.
+
+**Four fields an update must never write:** `slug`, `city`, `saleStatus`,
+`currency`. Deriving them from the catalog produced 9 duplicate pages, 13 flipped
+categories, 28 blanked cities and 128 moved prices across the 214 live items
+(`docs/listing-content-architecture.md` §5.6). They are written once on create and
+read from the remote item on update. `priceFrom` is frozen until the source price
+range moves; a re-converted USD figure tracks the exchange rate, not the sheet.
+
+Do not run a batch over the catalogue until the read-only validation report exists
+and its defects are zero. `wix_service.sync_development()` writes; nothing
+currently checks what it would change.
 
 ## Rental listings: separate Wix-only pipeline
 

@@ -791,52 +791,221 @@ which last ran 2026-09-07 — the sync was starved, not retired. Eligibility reu
 Measured: **386 of 730** active developments are eligible; the rest lack current
 data or a verified Drive mapping.
 
-**3. A Headless adapter, with a diff instead of a blind write.**
-`mcp/mcp_server/wix_headless.py` maps catalog facts onto the typed `Listings`
-schema and matches items on `slug`, because Wix's data API always creates new
-ids and a slug match is the only safe identity. `mcp/scripts/sync_wix_headless.py`
-defaults to a dry run that prints what differs.
+**3. The Headless target lives in the one adapter.**
+`wix_service.py` writes the typed `Listings` collection when a Headless project is
+configured (`WIX_LISTINGS_SITE_ID` / `WIX_LISTINGS_COLLECTION`), and the legacy
+`Recipes` map stays beside it as `build_fields` for its existing tests. A second
+module was written first and deleted: it duplicated `_fresh_media_url`,
+`_import_wix_media`, `_wait_for_wix_media`, the media cache and the gallery split,
+against `ADAPTERS.md` §3.3 ("no network, no database"). Net −414 lines.
 
-Three rules it enforces, each from a measured near-miss:
+What the port changed, each from a measured near-miss:
 
-- **Generated prose is not overwritten.** The live `summary` is written copy; the
-  catalog holds the developer's raw description. Writing the raw text over it
-  replaces a summary with a brochure sentence, so `summary`, `metaDescription` and
-  `description` are set only for a new item.
-- **Prices follow the collection's convention.** Sales convert to USD, rentals
-  stay MXN per month. Verified against live items: the catalog and the site agree
-  to within exchange-rate drift (235,000 vs 234,972).
-- **Classification is preserved, not derived.** `saleStatus` cannot be derived
-  reliably — the catalog has `delivery_status`, not presale/resale — so an
-  existing item keeps its own. Deriving it would flip hundreds of live listings
-  on a guess.
+- **Items match on slug** (`ADAPTERS.md` §1.4). The Editor path matched a display
+  title plus location, which cannot work on this schema.
+- **Image fields are media objects, not URLs.** The site's reader says so: a
+  gallery of bare strings made every entry resolve to nothing.
+- **`"resale" in resolved_type` is true for `"presale"`**, so every presale was
+  labelled a resale. Compared exactly.
+- **The rental price is a dict, not a string.**
 
-**First run, dry:**
+Verified on `jade` through `wix_service`: succeeded, 23 fields, 9 images; the live
+page shows 13 images, $168,644 and the generated sections.
 
-```
-canopia-villa---tulum   update  4 field(s) differ
-    priceFrom   live=645000.0    catalog=634785.21
-    priceTo     live=671000.0    catalog=660176.62
-    baths       live=None        catalog=4.5
-    builtArea   live=None        catalog=429.27
-ensamble---tulum        update  3 field(s) differ
-jade---tulum            create  no changes
-```
+#### What the port has to prove before a batch (measured 2026-12-02)
 
-That is the shape working: agreement where the catalog is right, an honest diff
-where it differs, and `jade` correctly identified as not yet published.
+The field map is correct. A **batch over the whole catalogue is not yet safe**, and
+this is the reason the MVP order below is validate-then-write rather than write.
+
+Measured against the 214 live items, matching each to its catalog development:
+
+| Symptom | Count | Cause | Consequence |
+| --- | --- | --- | --- |
+| catalogue says `create` for a name already live | **9** | slug is `name---city`; the live city differs (`akasha---playa-del-carmen` vs `akasha---tulum`) | a second page for one development, the old one orphaned |
+| `saleStatus` would change | **13** | derived from a label the catalog does not reliably have | 8 resales published as presales |
+| `city` would become empty | **28** | `zone` promoted over `location` | the site's city pages lose the listing |
+| `priceFrom` would move | **128**, several by −5 % | MXN→USD recomputed at today's rate | a live price changes for no source reason |
+
+**None of these is a mapping bug; all four are the same missing input.** The
+adapter is handed a catalog row and asked to produce identity and class, and the
+catalog does not hold them: `developments` has `location`, not the live city slug;
+no field for presale/resale; and the price is a source-stated MXN range that the
+adapter converts on every run.
+
+So the rule this section already stated for classification applies to all four:
+**an existing item keeps its own value.** Concretely, for an update the adapter must
+not write `slug`, `city`, `saleStatus`, or `currency` — it reads them from the
+remote item and writes only facts whose source actually moved. "What the catalog
+knows" and "what the site already decided" are different things, and a sync may
+only reconcile the first.
+
+Two of those four then need a home, not a workaround:
+
+- **Identity** — the live slug is the URL. `slug` becomes write-once (create, then
+  immutable) and the catalog stops deriving it from `location` on every run.
+  A development whose live city differs from its catalog city is a **data defect
+  in the catalog**, fixed once, not a sync behaviour.
+- **Classification** — presale/resale is an owner-stated fact (`ADAPTERS.md` §1:
+  "if a value is wrong, fix it where the fact is derived"). It belongs in the
+  catalog, so both consumers and the site read one answer. Until it is there, the
+  adapter copies it from the live item.
+
+**Exchange rate is not a sync trigger.** The price is stated in MXN by the
+developer; `priceFrom` is a USD conversion. Writing a new USD figure whenever the
+rate moves makes the site's price drift with the currency instead of the sheet.
+The published number is frozen until the source range changes — the rate is part
+of the receipt, not part of every run.
 
 #### What remains for the MVP
+
+The order is **isolate → validate → write**, and the middle step is not a formality:
+§5.6's measured defects are what a batch would publish if the adapter wrote
+everything it can compute.
 
 | # | Work | Why |
 | --- | --- | --- |
 | W1 | Top up Entrim credits, or point `TEXT_*` at OpenRouter (deepseek works there) | the 402 blocks all prose generation |
-| W2 | Media: import `heroImage`/`gallery` into Wix Media, matched by source URL | the only field the adapter does not write yet |
-| W3 | One real `--apply` on a live listing, then on `jade` | proves the write path before a batch |
-| W4 | Batch `--all` over the 386 eligible, watched in groups of 20 | the MVP delivery |
-| W5 | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | one adapter per consumer (§7) |
+| W2 | Media: import `heroImage`/`gallery` into Wix Media, matched by source URL | done — `_gallery_items`, `_media_descriptor` |
+| **W3** | **Isolate the read path**: the Sync reads a pinned MCP revision, never a live extraction (§5.7) | 174 of 386 still extract on read inside the publish path |
+| **W4** | **Validate**: one read-only report over the 386 eligible, per-field, against the live items | the four defects above are invisible until measured |
+| **W5** | **Write-once fields**: `slug`, `city`, `saleStatus`, `currency` copied from the live item on update | stops 9 duplicate pages and 13 flipped classes |
+| **W6** | One real `--apply` on a live listing, then on `jade` | proves the write path before a batch |
+| **W7** | Batch over the truly new only, watched in groups of 20 | 295 genuinely new; the 9 name-collisions are catalog defects, fixed first |
+| **W8** | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | one adapter per consumer (§7) |
 
-W1 is a decision (spend), not engineering. W2 is the remaining code.
+W1 is a decision (spend), not engineering. W2 is done. W3–W5 are the "cleanly
+isolate and validate" the owner asked for, and they are cheap because nothing is
+being built: the pieces exist, they are being put in the right order.
+
+### 5.7 Isolating extraction from publication
+
+`catalog.build_payload(dev)` returns the last approved `mcp` publication when one
+exists, and otherwise **runs extraction on the read**. That fallback is why the MCP
+server carries `extract_info` (1,675 lines) and `extractor` (538), and why the
+publish path does too.
+
+Measured on what it means for Susi: of the 386 eligible developments, **212 read a
+pinned revision and 174 extract live inside the sync**. Those 174 are not a
+different class of listing — they are the ones whose `mcp` publication was never
+created, and the sync silently paid for an extraction to cover it.
+
+That is the coupling to remove, and it is a boundary rather than a rewrite (§7.3):
+
+| Read | Before | Target |
+| --- | --- | --- |
+| MCP tools, Wix sync, any consumer | pinned revision **or** live extraction | pinned revision only |
+| Unpublished development | extracted on read | `not_published`, and the caller says so |
+| Extraction | reachable from every reader | only from the ingestion worker |
+
+The consequence is honest and has to be stated: **174 of the 386 currently eligible
+would become "not published"**. That is not a regression the sync should hide — it
+is the work W3 does first: publish the facts the catalog already has, so the
+number is zero before the fallback is deleted.
+
+For Susi specifically this closes a real hole. The sync currently extracts inside a
+`sync_wix_listing` job, so the same development can be extracted twice in one day
+with different results, and the copy written to Wix depends on when the job ran
+rather than on an approved source.
+
+### 5.8 The Casamigo adapter: same boundary, new target
+
+Casamigo is the next target and it is the same shape (§5.6: "the same thing, just
+with more tentacles"). `payload_listing.py` already is the adapter's writer —
+`build_product`, `build_facts`, `listing_slug`, `write_listing` — and it is the one
+adapter that already passes the isolation test: its import closure is **1 module**,
+with no extraction in it.
+
+What it is missing is the contract every other adapter has (`ADAPTERS.md` §3):
+
+| Requirement | Wix | Payload |
+| --- | --- | --- |
+| Pure field map: payload → dict | `build_listings_fields` | absent; `build_product` reads a live API |
+| Upsert by stable identity | slug | `listing_slug` **reads the tenant API** to decide |
+| `publication_revisions` row | **also absent** | **absent** |
+| Target in `PUBLICATION_TARGETS` | `wix` | **absent** (`mcp`, `webflow`, `wix`) |
+
+So both adapters are missing the same thing, and the fix is one thing done twice:
+a `publication_revisions` row with `base_revision`, `content_hash` and
+`remote_item_id`. There is no third store and no new table — `payload_listing`
+records plain receipts today only because nothing calls it (there is no
+`wix_links` equivalent, and no `casamigo` target at all).
+
+Two things must **not** be built here, because the doc already rejects them:
+
+- **not a second content path.** `ops/push_listing_preview.py` bypasses the adapter
+  and reads the frozen Webflow export; it is migration-only and is retired, not
+  mirrored (§8.5, `ADAPTERS.md` §6).
+- **not a Casamigo-local publisher.** The site reads its own D1 copy (§8.5). The
+  adapter writes the copy; it does not decide what the site renders.
+
+**The order is deliberately Wix first.** Susi is 386 listings onto one collection
+with a working writer; Casamigo is the same adapter plus facts, media, two locales
+and an owner-approval gate. Proving the revision contract on Susi means the
+Casamigo work starts from a contract that already ran in production, instead of
+adding receipts to two adapters at once.
+
+### 5.9 Automating the last human step
+
+The pipeline's remaining manual step is the map point, and it is manual for a
+measured reason: an automatic geocoder cannot tell a development from a
+neighbouring one with the same name, and a wrong pin is worse than no pin.
+`mcp/scripts/backfill_gmaps.py`'s own docstring says the pipeline "deliberately
+does NOT auto-geocode".
+
+Measured on the 730 active developments:
+
+| State | Count |
+| --- | --- |
+| has coordinates | 474 |
+| **has coordinates, no formatted address** | **281** |
+| **no coordinates** | **256** |
+| …of those, city *and* zone known | 222 |
+| …of those, with an address-like string in a document | 85 |
+
+Two different problems hide in that table, and only one of them needs a human:
+
+**1. The 281 with a pin and no address are not blocked at all.** They already pass
+`_has_confirmed_location` (`operations_service.py:205`), and Wix writes their
+`latitude`/`longitude`. What is missing is the *formatted address*, which is a
+reverse-geocode of a point that is already trusted. That is a lookup with one
+correct answer — no judgement, no false positives — and it is currently counted as
+"location incomplete" only because no step ever filled it.
+
+**2. The 256 with no pin are the real review.** The address is not usually in the
+document as text; it is in the brochure as a map, a site plan, or a landmark
+("sobre la 5a Avenida", "manzana 23"). A geocoder guesses and is wrong in exactly
+the way that made this manual. This is where an agent belongs, and the reason it
+can now work is that it has what the geocoder does not: the development's own
+documents, its city and zone, its neighbours' confirmed coordinates, and the ability
+to say "I cannot tell".
+
+So the design is three outcomes, not two:
+
+| Outcome | Condition | Action |
+| --- | --- | --- |
+| **resolve** | a pin is already confirmed, or the address resolves unambiguously | write it, with the evidence quoted |
+| **propose** | a candidate exists and is plausible but not provable | leave a review case with the candidate and the quote; the owner confirms in one click |
+| **escalate** | nothing in the sources locates it | stays a review case, and the listing publishes without a map |
+
+The rule that keeps this honest is the one already in the catalog: a resolved
+coordinate carries its **evidence** (`gmaps_formatted_address`, the source
+document and the quote), exactly as `extract_info` does for other facts. A value
+without evidence is not a resolution, it is a guess — which is what "too many false
+positives" meant.
+
+That also fixes the thing that makes the current gate feel arbitrary: a listing
+**does not need a pin to publish**, and today it does (`location_required` blocks
+`validate_mcp_payload`). A pin is one optional fact with a designed empty state
+(no map), not a precondition. Blocking publication on it is why the last mile
+needed a human for every listing rather than for the ones that were genuinely
+ambiguous.
+
+This is **not** new machinery. It is `catalog_review_cases` (already the review
+store), `operations_service.save_location` (already the write with provenance),
+`mcp/web/admin.py`'s existing Google search and map-URL parsing (already the
+lookup), and the extraction's existing evidence pattern. The work is an agent step
+that uses them and records which of the three outcomes it reached.
+
 
 
 ## 6. Legibility: why nobody can tell what is live
@@ -1798,11 +1967,38 @@ D3. VERIFY     no cron, PM2, path or import references it; the legibility
 TRACK U — SUSI MVP (first build: live consumer, smallest surface)       (§5.6)
 U1. WRITER     done - the Wix writer no longer loads from reaiupdate
 U2. TRIGGER    done - catalog-driven sync, 386 of 730 eligible
-U3. ADAPTER    done - catalog -> Headless `Listings`, dry-run diff
+U3. ADAPTER    done - catalog -> Headless `Listings`, one adapter, media objects
 U4. CREDITS    unblock the 402, or point TEXT_* at OpenRouter
-U5. MEDIA      import heroImage/gallery into Wix Media, matched by source URL
-U6. APPLY      one live listing, then `jade`, then a batch of 20
-U7. RETIRE     wix_service's Editor path and migrate-payload-to-wix.mjs
+U5. ISOLATE    the sync reads a pinned revision; 174 eligible get published
+               first, then the extract-on-read fallback is deleted       (§5.7)
+U6. VALIDATE   write-once slug/city/saleStatus/currency, frozen price,
+               one read-only report over the 386, fix the 9 city defects (§5.6)
+U7. APPLY      one live listing, then a batch of the genuinely new        (§5.6)
+U8. RETIRE     wix_service's Editor path and migrate-payload-to-wix.mjs
+
+TRACK W — CASAMIGO (the same adapter, proven second)                    (§5.8)
+W1. CONTRACT   add `casamigo` to PUBLICATION_TARGETS; both adapters write a
+               publication_revisions row with base_revision + remote_item_id
+W2. FIELD MAP  payload_listing.build_product/build_facts become a pure
+               payload -> dict; listing_slug stops reading the tenant API
+W3. PROVE      one Casamigo listing, revision recorded, then the batch
+W4. RETIRE     ops/push_listing_preview.py (it reads the frozen Webflow export)
+
+TRACK A — AUTOMATE THE LAST STEP (the map point)                        (§5.9)
+A1. ADDRESS    281 developments have a trusted pin and no formatted address:
+               reverse-geocode it. No judgement, no human, one answer.   (§5.9)
+A2. UNBLOCK    a missing pin stops blocking publication (it is an optional
+               fact with an empty state, not a precondition)             (§5.9)
+A3. RESOLVE    an agent step over the 256 without a pin: resolve, propose or
+               escalate, each with its evidence; review cases for the rest  (§5.9)
+A4. MEASURE    report resolved / proposed / escalated per batch; the target is
+               that every listing publishes and only ambiguity waits for a human
+
+TRACK R — RESEARCH (its own system, not per-listing)
+R1. CITY BRIEFS  one module writes city_briefs rows; Wix city guides and
+                 Casamigo both read them.                               (§8.1)
+R2. DEVELOPER    developer profiles as a keyed research document.        (§8.1)
+R3. SCHEDULES    research jobs get their own timer and names.           (§8.1)
 
 TRACK P — PUBLISH (Casamigo; the customer-visible win, parallel with M and R)
 P1. ROUTE      retire public/property/ snapshots; /property/<slug>/ serves the
@@ -1899,17 +2095,24 @@ measurements behind each row.
 | U1.1 | Move the Wix writer out of `reaiupdate` into `mcp_server/wix_writer.py` | **done** | importing the Wix path loads no `reaiupdate` module |
 | U1.2 | Freeze `FIELD_MAPPING` and the boundary in a test | **done** | `tests/test_wix_writer_isolation.py` |
 | U2.1 | Catalog-driven `sync_wix_catalog.py` (no Webflow dependency) | **done** | 386 of 730 eligible, reported with blockers |
-| U3.1 | `wix_headless.py`: catalog facts → typed `Listings`, matched on slug | **done** | dry run resolves an existing item by slug |
-| U3.2 | Pin the mapping rules in a test | **done** | `tests/test_wix_headless.py` — 8 tests |
-| U4.1 | Unblock prose generation: top up Entrim, or point `TEXT_*` at OpenRouter | **blocked (spend)** | one listing's copy generates without a 402 |
-| U5.1 | Import `heroImage` and `gallery` into Wix Media, matched by source URL | todo | a listing's images appear without duplicates on re-run |
-| U6.1 | `--apply` on one listing that is already live, then verify the page | todo | the public page shows the new values |
-| U6.2 | `--apply` on `jade` (create), then verify the new route | todo | a new listing appears at `/real-estate-listings/jade---tulum` |
-| U6.3 | Batch `--all` in groups of 20, checking the diff each time | todo | 386 eligible published, no orphaned items |
-| U7.1 | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | todo | one adapter per consumer |
+| U3.1 | One adapter: `wix_service.build_listings_fields` → typed `Listings`, matched on slug | **done** | the second module is deleted; 46 adapter tests pass |
+| U3.2 | Pin the mapping rules in a test | **done** | `tests/test_wix_listings_fields.py` — 9 tests, `ADAPTERS.md` §3.6 |
+| U3.3 | Media: `heroImage`/`gallery` import, media objects | **done** | jade live with 13 images, no duplicates on re-run |
+| U4.1 | Unblock prose: top up Entrim, or point `TEXT_*` at OpenRouter | **blocked (spend)** | one listing's copy generates without a 402 |
+| **U5.1** | **`catalog.build_payload` stops extracting on read for a sync** (§5.7) | todo | the Wix path imports no `extract_info`/`extractor` |
+| **U5.2** | **Publish the 174 eligible that have facts but no `mcp` revision** | todo | eligible-without-revision reaches 0, then the fallback is deleted |
+| **U6.1** | **Write-once fields on update: `slug`, `city`, `saleStatus`, `currency`** (§5.6) | todo | re-syncing the 82 matched live items changes none of the four |
+| **U6.2** | **Price frozen unless the source range moved; rate recorded in the receipt** | todo | a rate-only change produces no write |
+| **U6.3** | **Read-only validation report over the 386, per field, vs the live items** | todo | the four defect counts in §5.6 are reproduced exactly |
+| **U6.5** | **Repoint the Spanish field map at `Listings`** (`wix_translation.translation_fields`) | todo | a Spanish write populates the typed schema, not Editor keys |
+| U7.1 | `--apply` on one live listing, then verify the page | todo | the public page shows the new values |
+| U7.2 | `--apply` on `jade`, then verify the new route | **done** | live at `/real-estate-listings/jade---tulum`, 13 images |
+| U7.3 | Batch the genuinely-new only, in groups of 20 | todo | 295 published, no orphaned or duplicate items |
+| U8.1 | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | todo | one adapter per consumer |
 
-U1–U3 are done and reversible. U4 is a decision, not a task: the writer works and
-is simply out of credit.
+U1–U3 are done and reversible. U4 is a decision, not a task. **U5 and U6 are the
+"isolate and validate" step**: they build nothing, they move a read off the publish
+path and stop the adapter writing values it did not receive.
 
 ### L — legibility (hours; do this first)
 
@@ -1996,6 +2199,37 @@ kind of thing this document got wrong by measuring the URL instead of the lookup
 **S is where "clean pipeline writing to a DB that feeds Casamigo, other sites and
 MCP" becomes true** — and most of it is wiring an existing store to an existing
 publisher, not building either.
+
+### W — Casamigo adapter (second consumer, same contract)
+
+Proves that the revision contract generalises instead of being a Wix special case.
+§5.8 has the measured state of `payload_listing.py`.
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| W1.1 | `casamigo` in `PUBLICATION_TARGETS`; a `wix_links`-equivalent link table | a second publish is an update, not a duplicate |
+| W1.2 | Both adapters write `publication_revisions` (`base_revision`, `content_hash`, `remote_item_id`) | a succeeded publish is explainable from the store alone |
+| W2.1 | `build_product`/`build_facts` become a pure payload → dict | they import nothing that performs I/O |
+| W2.2 | `listing_slug` stops reading the tenant API at build time | the field map is deterministic for a given payload |
+| W3.1 | One Casamigo listing end to end, revision recorded | the product exists and its fact count matches the payload |
+| W3.2 | `ops/push_listing_preview.py` retired | 0 readers of the frozen Webflow export on the publish path |
+
+### A — automate the last human step
+
+§5.9 has the measurement. The point is *not* to remove the human; it is to stop
+asking the human about listings where the answer is already known.
+
+| # | Work | Acceptance |
+| --- | --- | --- |
+| A1.1 | Reverse-geocode the 281 trusted pins that lack a formatted address | 281 → 0, each row carrying its evidence and `as_of` |
+| A2.1 | A missing pin stops being a publication blocker | a listing publishes with a designed "no map" state |
+| A3.1 | An agent step over the 256 without a pin: resolve / propose / escalate | every outcome recorded in `catalog_review_cases` with its quote |
+| A3.2 | A resolved coordinate carries its source document and quote | no coordinate exists without provenance |
+| A4.1 | Report the three outcomes per batch | the escalated set is small and named, not "all of them" |
+
+A1 is arithmetic and can ship alone. A2 is a one-line predicate change that removes
+the artificial block on ~256 listings. A3 is the only part that is judgement, and it
+is bounded to what the sources cannot answer.
 
 ### E — editorial (parallel, ~1 week)
 
@@ -2257,6 +2491,13 @@ sheet links, the dead engine still in the tree). Revised:
 | S1 Name the store as the record | S | schema keys, `as_of`, provenance | **2–3 days** |
 | S2 Scheduled publisher | S | store → tenant D1, idempotent, receipted | **3–5 days** |
 | S4 Typed facts, E0→E5 | S | 1,148 HTML values, retire `RichBlock` | **1–2 weeks** |
+| **U5 Isolate the sync** | U | publish 174 eligible, delete extract-on-read from the publish path | **3–4 days** |
+| **U6 Validate before writing** | U | write-once identity/class, frozen price, one read-only report, 9 city fixes | **2–3 days** |
+| **U7 Batch Susi** | U | 295 genuinely new, groups of 20 | **2–3 days** |
+| **W Casamigo adapter** | W | revisions on both adapters, pure field map, one listing proven | **3–5 days** |
+| **A1 Address backfill** | A | reverse-geocode 281 trusted pins | **1 day** |
+| **A2 Unblock** | A | a missing pin stops blocking publication | **hours** |
+| **A3 Agent resolution** | A | resolve / propose / escalate the 256 without a pin | **3–5 days** |
 | E1–E3 Editorial | E | seam, `payload` adapter, state doc | **1 week** |
 | C1 Synthesis | C | per-listing prose from typed facts | **1 week** |
 | C2 Design rebuild | C | delete 505 lines of repair, rewire | **1 week** |
@@ -2274,6 +2515,18 @@ are missing and its refreshes fail on an empty body (§5.5).
 
 **Track S (contract) follows M,** because typing facts is only safe once
 publication is automatic and the read path no longer extracts.
+
+**Tracks U → W → A are one line of work, in that order, and they are the owner's
+three goals.** U isolates and validates the extraction-to-Wix path on the site that
+is already live; W repeats the proven contract on Casamigo; A removes the human from
+the places where the answer is already known and leaves them only where it is not.
+Each is days, not weeks, because none of them builds a component that does not exist:
+U moves a read, W adds a receipt, A fills a field and relaxes a block.
+
+The one thing that **cannot** be reordered is U5 before U7. A batch today would
+publish 9 duplicate pages, flip 13 categories, blank 28 cities and move 128 prices
+(§5.6). Those are not reasons to rewrite the adapter — they are the reason to run the
+validation step the doc asks for before the write step.
 
 **Track C is 3 weeks and should not start until P has shipped**, because C
 improves pages that currently nobody sees.
@@ -2462,4 +2715,12 @@ callers, and deleting it is the proof the boundary is real (§7).
 disabled on 2026-10-06 and the only record is one comment in a host crontab,
 pointing at a document that does not exist. That is why the code looked live to a
 reader with full access. Live or deleted, documented in the repository (§6.1).
+
+**The three next goals are a migration, not a build.** Susi's extraction-to-Wix
+path is isolated and validated (U5, U6), Casamigo repeats the same adapter contract
+(W), and the last human step — the map point — is automated where the answer is
+already known and escalated only where it is not (A). The adapter is one per
+consumer; the receipts are the same table; nothing is rebuilt. The only ordering
+constraint that matters is that a batch waits for the validation that came before it
+(§5.6, §5.7, §5.9, §17.1).
 

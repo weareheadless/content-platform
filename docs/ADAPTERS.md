@@ -31,7 +31,14 @@ migration, the equivalent `catalog.build_payload(dev)` dict.
 4. **Stable identity.** Upsert by a stable `sourceId` or slug, never by title.
 5. **Fail closed.** A missing required field is an error or an omitted field
    with a designed empty state. It is never a guessed value.
-6. **Tenant overrides stay separate.** Copy, gallery order and branding belong
+6. **Identity and classification are write-once.** A field that decides the
+   record's URL, its place in the target's navigation, or its category is written
+   once on create and never recomputed on update. On update it is read from the
+   remote record. These are values the target decided; a sync reconciles facts, it
+   does not re-decide identity. Anything derived on every run (a currency
+   conversion, a slug built from a mutable address) drifts without a source
+   change, which is indistinguishable from a bug to a reader.
+7. **Tenant overrides stay separate.** Copy, gallery order and branding belong
    to the tenant copy; canonical facts are read-only.
 7. **Record a receipt.** Every publication writes a revision with the MCP
    `base_revision` and the remote id.
@@ -157,9 +164,42 @@ Use a fixture MCP payload and assert the exact target fields. Test:
 | `listing_slug(dev, bearer)` | `<mcp-slug>-<city>` |
 | `write_listing(dev, payload, images, bearer, publish=False)` | Create/update the product and facts |
 
-Current exception: this adapter is not yet a `publication_revisions` target.
-The Casamigo preview push (`ops/push_listing_preview.py`) bypasses it and reads
-the Webflow export. That path is migration-only and must be retired.
+**Measured 2026-12-02.** This adapter is the cleanest of the three — its import
+closure is one module, with no extraction in it — and the least conformant to §1:
+
+- it writes **no `publication_revisions` row**, and `casamigo` is not in
+  `PUBLICATION_TARGETS`;
+- `listing_slug` performs an HTTP read of the tenant API to choose a slug, so field
+  mapping is not pure (§3.3);
+- there is no `wix_links`-equivalent local record of what was published, so
+  "which product is this development" is only answerable by the remote API.
+
+The Casamigo preview push (`ops/push_listing_preview.py`) bypasses it and reads the
+Webflow export. That path is migration-only and must be retired, not mirrored.
+
+### Wix — Susi Macdonald and rentals
+
+`mcp/mcp_server/wix_content.py`, `mcp/mcp_server/wix_service.py`
+
+| Function | Role |
+|---|---|
+| `usd_price_display(structured)` | Convert the source range for display |
+| `build_listings_fields(dev, payload, generated_content=...)` | Field map for the Headless `Listings` collection |
+| `build_fields(...)` | The retired Editor `Recipes` map, kept for its tests |
+| `listing_field_map()` | Which of the two the configured target uses |
+| `sync_development(dev_slug, confirmation=...)` | Publish the Wix listing |
+| `sync_blockers(dev_slug)` | The eligibility predicate the trigger and the job share |
+
+Wix is a downstream integration: a Wix failure does not roll back a Webflow
+publication that already passed its live gate.
+
+**Four fields an update must not write** (§5.6 of the architecture doc, measured):
+`slug`, `city`, `saleStatus` and `currency`. They are identity and classification,
+which the catalog does not hold reliably: deriving them produced 9 duplicate pages,
+13 flipped categories, 28 blanked cities and 128 moved prices against the 214 live
+items. On update the adapter copies them from the remote item; on create it writes
+them once and they become immutable. `priceFrom` is likewise frozen until the source
+range moves — a re-computed USD figure follows the exchange rate, not the sheet.
 
 ### Webflow — legacy Casamigo
 
@@ -177,18 +217,6 @@ value. That is why the same development can show two different sizes. Resolve
 the size once in `structured`; both adapters should read it.
 
 Webflow is transitional. Do not add new features to this adapter.
-
-### Wix — Susi Macdonald and rentals
-
-`mcp/mcp_server/wix_content.py`, `mcp/mcp_server/wix_service.py`
-
-| Function | Role |
-|---|---|
-| `usd_price_display(structured)` | Convert the source range for Wix |
-| `sync_development(dev_slug, confirmation=...)` | Publish the Wix listing |
-
-Wix is a downstream integration: a Wix failure does not roll back a Webflow
-publication that already passed its live gate.
 
 ## 5. Tenant formats
 
@@ -224,6 +252,10 @@ catalog.
 - Using a tenant copy as the LLM source of truth.
 - Adding a tenant-local schema or a second content store.
 - Treating a single unit's surface as the development range.
+- Recomputing identity (`slug`, city, category, currency) on every update, so a
+  live URL or category moves with no change to the source.
+- Letting an exchange rate trigger a write; the source axis is the sheet, not the
+  currency market.
 
 ## 7. Checklist
 
@@ -231,6 +263,8 @@ catalog.
 - [ ] Field map is written down.
 - [ ] Adapter reads `structured` and `price_per_sqm` as separate facts.
 - [ ] Missing/conflicted fields are omitted, not guessed.
+- [ ] Identity and classification are write-once; an update reads them from the
+      remote record.
 - [ ] Publication writes a revision with `base_revision`.
 - [ ] Re-publish is idempotent.
 - [ ] Fixture tests cover full, thin and conflicted data.
