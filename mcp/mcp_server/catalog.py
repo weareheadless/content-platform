@@ -604,13 +604,38 @@ def freshest_document(slug: str, doc_type: str) -> dict | None:
     return max(docs, key=_construction_timestamp)
 
 
+class DevelopmentNotPublished(RuntimeError):
+    """A read required approved facts, but this development has no publication.
+
+    Raised instead of extracting on read. Extraction belongs to ingestion
+    (`docs/listing-content-architecture.md` §5.7): a publisher that extracts
+    produces a different answer depending on when it ran, so the same listing
+    could be written twice in one day with different facts. The caller reports
+    "not published" and the ingestion worker publishes the facts the catalog
+    already has.
+    """
+
+    def __init__(self, dev_slug: str):
+        self.dev_slug = dev_slug
+        super().__init__(
+            f"{dev_slug} has no approved MCP publication; publish it from "
+            "ingestion before reading it for a consumer"
+        )
+
+
 def build_payload(dev: dict, lead_id: int | None = None, *,
-                  include_published: bool = True) -> dict:
+                  include_published: bool = True,
+                  require_published: bool = False) -> dict:
     """Assemble the full payload for a development.
 
     Public, non-lead reads use the last approved MCP publication when one
     exists. Draft generation passes ``include_published=False`` so preview
     composition never accidentally reads its own published snapshot.
+
+    ``require_published=True`` is the consumer read path (publication, adapters):
+    it returns the approved facts or raises, and never falls through to a live
+    extraction. Without it the behaviour is unchanged, because the draft and
+    ingestion paths legitimately compose facts that are not published yet.
     """
     if include_published and lead_id is None:
         try:
@@ -625,6 +650,10 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             # The publication tables are additive; a legacy process may call
             # the catalog before the migration has run.
             pass
+        if require_published:
+            raise DevelopmentNotPublished(dev["slug"])
+    elif require_published:
+        raise DevelopmentNotPublished(dev["slug"])
     slug = dev["slug"]
     docs = [
         {**doc, "doc_type": effective_document_type(slug, doc)}

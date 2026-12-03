@@ -49,8 +49,14 @@ log = logging.getLogger("sync_wix_catalog")
 
 
 def eligible(slug: str) -> tuple[bool, list[str]]:
-    """Whether the catalog would accept a Wix sync for this development."""
+    """Whether the catalog would accept a Wix sync for this development.
+
+    Includes the publication gate: a sync reads approved facts, so a development
+    whose facts were never published cannot be synced (§5.7).
+    """
     blockers = wix_service.sync_blockers(slug)
+    if not blockers and db.get_latest_publication_revision(slug, "mcp") is None:
+        blockers = ["no approved MCP publication; run scripts/publish_mcp_facts.py"]
     return (not blockers), blockers
 
 

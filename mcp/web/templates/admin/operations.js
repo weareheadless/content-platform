@@ -221,7 +221,7 @@
   function issueLabel(issue) {
     const labels = {
       city_required: "Set city",
-      location_required: "Confirm map location",
+      location_optional: "Add map location (optional)",
       region_required: "Set region",
       price_required: "Add price",
       description_required: "Add description",
@@ -239,7 +239,7 @@
 
   function issueTarget(issue) {
     const code = issue?.code || "";
-    if (code === "location_required" || code === "city_required") return "#location";
+    if (code === "location_optional" || code === "city_required") return "#location";
     if (code === "price_required" || code === "description_required" || code === "images_required") return "#mcp-draft-heading";
     if (code.startsWith("webflow_")) return "#webflow-match-review";
     if (code === "mapping_required" || code.startsWith("source_") || code === "local_data_stale") return "#source-detail-heading";
@@ -267,8 +267,8 @@
   function isLocationOnlyFix(row) {
     const issues = actionIssues(row);
     const codes = new Set(issues.map((issue) => issue?.code).filter(Boolean));
-    const locationCodes = new Set(["location_required", "latitude_required", "longitude_required"]);
-    return codes.has("location_required")
+    const locationCodes = new Set(["location_optional", "latitude_required", "longitude_required"]);
+    return codes.has("location_optional")
       && [...codes].every((code) => locationCodes.has(code) || code === "mcp_not_ready");
   }
 

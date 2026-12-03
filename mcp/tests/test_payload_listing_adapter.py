@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""The Casamigo adapter's field map is pure and its receipts are real.
+
+`payload_listing.py` was the only adapter with no extraction in its import
+closure, and the only one with no publication receipt. These tests pin both, per
+`ADAPTERS.md` §1 and §3.6: a field map that performs no I/O, a stable identity, and
+a revision recorded for everything sent.
+"""
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from mcp_server import payload_listing
+
+
+def _dev(**over):
+    dev = {"slug": "test-dev", "name": "Test Dev", "location": "Playa del Carmen",
+           "delivery": "2027", "property_type": "Condo"}
+    dev.update(over)
+    return dev
+
+
+def _payload(**structured_over):
+    structured = {
+        "price_range": "5,000,000 - 6,000,000",
+        "currency": "MXN",
+        "description": "A development in Playa del Carmen.",
+        "size_m2_min": 80,
+        "size_m2_max": 120,
+        "bedrooms_min": 2,
+        "bedrooms_max": 3,
+        "delivery_status": "ready",
+        "listing_type": "Presale",
+    }
+    structured.update(structured_over)
+    return {"structured": structured, "size_m2_min": 80, "size_m2_max": 120,
+            "price_per_sqm": {"currency": "MXN", "values": {"2_bed": 60000}}}
+
+
+class PureFieldMapTest(unittest.TestCase):
+    def test_slug_is_computed_without_network(self):
+        """No bearer means no probe: the field map must work offline."""
+        self.assertEqual(payload_listing.listing_slug(_dev()), "test-dev-playa-del-carmen")
+
+    def test_slug_falls_back_to_the_base_when_no_city(self):
+        self.assertEqual(payload_listing.listing_slug(_dev(location="")), "test-dev")
+
+    def test_product_reads_only_the_payload(self):
+        product = payload_listing.build_product(_dev(), _payload(), 500_000_00)
+        self.assertEqual(product["slug"], "test-dev")
+        self.assertEqual(product["title"], "Test Dev")
+        self.assertEqual(product["currency"], "USD")
+        self.assertEqual(product["location"]["city"], "Playa del Carmen")
+
+    def test_price_is_converted_not_copied(self):
+        product = payload_listing.build_product(_dev(), _payload(), 500_000_00)
+        # The source is MXN; the product states USD minor units.
+        self.assertEqual(product["priceMinor"], 500_000_00)
+
+    def test_missing_price_is_omitted(self):
+        payload = _payload()
+        payload["structured"].pop("price_range")
+        low, _ = payload_listing.usd_price(payload["structured"], _dev())
+        self.assertIsNone(low)
+
+    def test_facts_carry_the_typed_values(self):
+        facts = payload_listing.build_facts(_dev(), _payload(), 500_000_00)
+        keys = {fact["key"] for fact in facts}
+        self.assertIn("size-m2-min", keys)
+        self.assertIn("bedrooms-min", keys)
+        for fact in facts:
+            self.assertIsNotNone(fact["value"])
+            self.assertIn(fact["type"], {"number", "text"})
+
+    def test_facts_omit_missing_values(self):
+        payload = _payload()
+        for key in ("bedrooms_min", "bedrooms_max", "size_m2_min", "size_m2_max"):
+            payload["structured"].pop(key, None)
+            payload.pop(key, None)
+        keys = {fact["key"] for fact in payload_listing.build_facts(_dev(), payload, None)}
+        self.assertNotIn("bedrooms-min", keys)
+
+    def test_hash_is_stable_and_content_addressed(self):
+        product = payload_listing.build_product(_dev(), _payload(), 500_000_00)
+        facts = payload_listing.build_facts(_dev(), _payload(), 500_000_00)
+        first = payload_listing.payload_hash(product, facts)
+        second = payload_listing.payload_hash(dict(product), list(facts))
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, payload_listing.payload_hash({**product, "title": "Other"}, facts))
+
+
+class ReceiptTest(unittest.TestCase):
+    def test_a_publish_records_what_it_sent(self):
+        with mock.patch.object(payload_listing, "call",
+                               return_value=(200, {"document": {"id": "prod-1"}})), \
+             mock.patch.object(payload_listing, "read",
+                               return_value={"documentHash": "h"}), \
+             mock.patch.object(payload_listing, "upload", return_value=None), \
+             mock.patch("mcp_server.db.record_publication",
+                        return_value={"id": 7}) as record:
+            result = payload_listing.write_listing(
+                _dev(), _payload(), [], "bearer", publish=False, logger=lambda *_: None,
+            )
+        self.assertEqual(result["productId"], "prod-1")
+        self.assertEqual(result["receiptId"], 7)
+        args, kwargs = record.call_args
+        self.assertEqual(args[0], "test-dev")
+        self.assertEqual(args[1], "casamigo")
+        self.assertTrue(kwargs["content_hash"])
+        self.assertEqual(kwargs["remote_item_id"], "prod-1")
+
+    def test_a_draft_is_receipted_as_drafted_not_published(self):
+        with mock.patch.object(payload_listing, "call",
+                               return_value=(200, {"document": {"id": "prod-2"}})), \
+             mock.patch.object(payload_listing, "read",
+                               return_value={"documentHash": "h"}), \
+             mock.patch.object(payload_listing, "upload", return_value=None), \
+             mock.patch("mcp_server.db.record_publication",
+                        return_value={"id": 8}) as record:
+            payload_listing.write_listing(
+                _dev(), _payload(), [], "bearer", publish=False, logger=lambda *_: None,
+            )
+        self.assertEqual(record.call_args.kwargs["status"], "drafted")
+
+    def test_a_receipt_failure_does_not_undo_a_written_product(self):
+        with mock.patch.object(payload_listing, "call",
+                               return_value=(200, {"document": {"id": "prod-3"}})), \
+             mock.patch.object(payload_listing, "read",
+                               return_value={"documentHash": "h"}), \
+             mock.patch.object(payload_listing, "upload", return_value=None), \
+             mock.patch("mcp_server.db.record_publication",
+                        side_effect=RuntimeError("db down")):
+            result = payload_listing.write_listing(
+                _dev(), _payload(), [], "bearer", publish=False, logger=lambda *_: None,
+            )
+        self.assertEqual(result["productId"], "prod-3")
+        self.assertIn("receiptError", result)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -789,36 +789,15 @@ _READY_UNIT_RE = re.compile(
 )
 
 
-def normalize_listing_type(value: object) -> str | None:
-    """Normalize known sale-listing labels without guessing from delivery."""
-    text = " ".join(str(value or "").strip().casefold().split())
-    if not text:
-        return None
-    if _PRESALE_LISTING_RE.search(text) or text in {
-        "preventa", "pre venta", "presale", "pre sale", "pre-sale",
-    }:
-        return "Presale"
-    if _RESALE_LISTING_RE.search(text) or text in {"resale", "re sale", "re-sale"}:
-        return "Resale"
-    if text in {"development", "new development", "new build", "new construction"}:
-        return "Development"
-    if text in {"rental", "rent", "for rent", "long term rental", "short term rental"}:
-        return "Rental"
-    return None
+# Classification moved to `normalize` so consumers can name a listing's category
+# without importing the document extractor (docs/listing-content-architecture.md
+# §5.7). Kept here as aliases because this module is the historical importer.
+normalize_listing_type = normalize.normalize_listing_type
 
 
 def resolve_listing_type(value: object) -> str | None:
-    """Return the listing type used for copy, defaulting to presale.
-
-    Operators treat a listing with no presale/rental/resale category as a
-    presale. Anything the source does state is preserved; only an unclassified
-    value (or the non-sale "Development" label) falls back to the default.
-    """
-    normalized = normalize_listing_type(value)
-    if normalized in {"Presale", "Resale", "Rental"}:
-        return normalized
-    default = normalize_listing_type(config.DEFAULT_LISTING_TYPE)
-    return default if default in {"Presale", "Resale", "Rental"} else normalized
+    """Return the listing type used for copy, defaulting to config's value."""
+    return normalize.resolve_listing_type(value, default=config.DEFAULT_LISTING_TYPE)
 
 
 def _listing_type_facts(text: str) -> dict:

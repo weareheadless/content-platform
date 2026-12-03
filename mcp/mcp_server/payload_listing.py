@@ -140,23 +140,38 @@ def city_slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")
 
 
-def listing_slug(dev: dict, bearer: str) -> str:
+def payload_hash(product: dict, facts: list[dict]) -> str:
+    """Hash of exactly what was sent, for the publication receipt."""
+    import hashlib
+    encoded = json.dumps({"product": product, "facts": facts},
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def listing_slug(dev: dict, bearer: str | None = None) -> str:
     """The site's listing slug, not the MCP name.
 
     The catalogue addresses a development as `<mcp-slug>-<city>`; a new listing
-    keeps that convention so its URL matches the rest of the site, and an
-    existing listing resolves to itself instead of becoming a second product.
+    keeps that convention so its URL matches the rest of the site.
+
+    Without a bearer this is pure and computes the convention, which is what a
+    field map needs (ADAPTERS.md §3.3: no network). With a bearer it probes for an
+    existing product so a publish updates instead of duplicating — an identity
+    resolution that belongs at publish time, not in the map.
     """
     base = text(dev.get("slug"))
     city = city_slug(text(dev.get("location") or ""))
-    for candidate in ([f"{base}-{city}"] if city else []) + [base]:
+    conventional = f"{base}-{city}" if city else base
+    if not bearer:
+        return conventional
+    for candidate in ([conventional] if city else []) + [base]:
         try:
             read(f"/api/workspace/content?collection=products&slug={urllib.parse.quote(candidate)}&locale=en", bearer)
             return candidate
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
-    return f"{base}-{city}" if city else base
+    return conventional
 
 
 def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str | None = None) -> dict:
@@ -317,5 +332,23 @@ def write_listing(dev: dict, payload: dict, images: list[dict], bearer: str,
         published = True
 
     logger(f"  {product['slug']}: facts={written} images={len(gallery)} published={published}")
-    return {"slug": product["slug"], "productId": product_id, "facts": written,
-            "images": len(gallery), "published": published, "priceMinor": price_minor}
+    result = {"slug": product["slug"], "productId": product_id, "facts": written,
+              "images": len(gallery), "published": published, "priceMinor": price_minor}
+    # The receipt is what makes "what does Casamigo serve, and from which facts"
+    # answerable from the store (ADAPTERS.md §3.5). A publish that cannot record
+    # itself is not a publish, so a failure here is reported, not swallowed.
+    try:
+        from mcp_server import db
+        receipt = db.record_publication(
+            dev["slug"], "casamigo",
+            payload={"product": product, "facts": build_facts(dev, payload, price_minor)},
+            content_hash=payload_hash(product, build_facts(dev, payload, price_minor)),
+            remote_item_id=product_id,
+            status="succeeded" if published else "drafted",
+            requested_by="payload-listing",
+        )
+        result["receiptId"] = receipt.get("id")
+    except Exception as exc:  # noqa: BLE001 - report, do not fail a written product
+        logger(f"  receipt not recorded: {exc}")
+        result["receiptError"] = str(exc)[:200]
+    return result

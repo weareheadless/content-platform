@@ -53,7 +53,7 @@ SCANNER_TRIGGERS = {"scheduled", "manual", "retry"}
 SOURCE_MEMBERSHIP_STATUSES = {
     "observed", "new_upstream", "mapped", "changed", "absent", "ignored",
 }
-PUBLICATION_TARGETS = {"mcp", "webflow", "wix"}
+PUBLICATION_TARGETS = {"mcp", "webflow", "wix", "casamigo"}
 PUBLICATION_DRAFT_STATUSES = {"draft", "ready", "stale", "published"}
 
 
@@ -729,6 +729,19 @@ def init_db() -> None:
             last_sync_status  TEXT,
             last_sync_error   TEXT,
             last_synced_at    TEXT,
+            /* Identity and classification as the target decided them. Written
+               once, when the item is created, and never recomputed from the
+               catalog: the slug is the live URL and saleStatus/city decide where
+               the item appears. Deriving them on every sync moved 9 URLs, 13
+               categories and 28 cities on the first measured batch. */
+            pinned_slug       TEXT,
+            pinned_city       TEXT,
+            pinned_sale_status TEXT,
+            pinned_currency   TEXT,
+            /* The source price range that produced the published price. The
+               price is frozen while this matches, so an exchange-rate move
+               cannot republish a listing; a changed sheet always writes. */
+            pinned_price_source TEXT,
             created_at        TEXT NOT NULL,
             updated_at        TEXT NOT NULL
         );
@@ -954,6 +967,16 @@ def init_db() -> None:
         conn.execute(
             "ALTER TABLE drive_scan_state ADD COLUMN last_structure_plan TEXT"
         )
+
+    # Identity/classification pins on the Wix link. An older database has the
+    # link but not the pinned values, so a sync would otherwise start deriving
+    # them again.
+    wix_link_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(wix_links)").fetchall()}
+    for column in ("pinned_slug", "pinned_city", "pinned_sale_status",
+                   "pinned_currency", "pinned_price_source"):
+        if wix_link_cols and column not in wix_link_cols:
+            conn.execute(f"ALTER TABLE wix_links ADD COLUMN {column} TEXT")
 
     # Add callback columns to leads if missing (older DBs lack them).
     cols = {r[1] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
@@ -2236,29 +2259,64 @@ def save_wix_link(dev_slug: str, *, site_id: str, collection_id: str,
                   item_id: str, link_state: str = "linked",
                   last_sync_status: str | None = None,
                   last_sync_error: str | None = None,
-                  last_synced_at: str | None = None) -> dict:
+                  last_synced_at: str | None = None,
+                  pinned: dict | None = None) -> dict:
     if not all((dev_slug, site_id, collection_id, item_id)):
         raise ValueError("development, Wix site, collection, and item IDs are required")
     now = _now()
+    pinned = pinned or {}
     with transaction() as conn:
         conn.execute(
             """INSERT INTO wix_links
                (dev_slug, site_id, collection_id, item_id, link_state,
-                last_sync_status, last_sync_error, last_synced_at, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
+                last_sync_status, last_sync_error, last_synced_at,
+                pinned_slug, pinned_city, pinned_sale_status, pinned_currency,
+                pinned_price_source, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(dev_slug) DO UPDATE SET
                  site_id=excluded.site_id, collection_id=excluded.collection_id,
                  item_id=excluded.item_id, link_state=excluded.link_state,
                  last_sync_status=excluded.last_sync_status,
                  last_sync_error=excluded.last_sync_error,
-                 last_synced_at=excluded.last_synced_at, updated_at=excluded.updated_at""",
+                 last_synced_at=excluded.last_synced_at,
+                 /* A pin is written once. COALESCE keeps the first value even if
+                    a later call passes a different one, so a changed catalog
+                    cannot silently move a live URL. */
+                 pinned_slug=COALESCE(wix_links.pinned_slug, excluded.pinned_slug),
+                 pinned_city=COALESCE(wix_links.pinned_city, excluded.pinned_city),
+                 pinned_sale_status=COALESCE(
+                     wix_links.pinned_sale_status, excluded.pinned_sale_status),
+                 pinned_currency=COALESCE(
+                     wix_links.pinned_currency, excluded.pinned_currency),
+                 pinned_price_source=COALESCE(
+                     wix_links.pinned_price_source, excluded.pinned_price_source),
+                 updated_at=excluded.updated_at""",
             (dev_slug, site_id, collection_id, item_id, link_state,
-             last_sync_status, last_sync_error, last_synced_at, now, now),
+             last_sync_status, last_sync_error, last_synced_at,
+             pinned.get("slug"), pinned.get("city"),
+             pinned.get("sale_status"), pinned.get("currency"),
+             pinned.get("price_source"), now, now),
         )
         row = conn.execute(
             "SELECT * FROM wix_links WHERE dev_slug=?", (dev_slug,)
         ).fetchone()
     return dict(row)
+
+
+def clear_wix_link_pins(dev_slug: str) -> None:
+    """Drop the pinned identity so the next sync re-reads it from the target.
+
+    Only for an operator who has deliberately changed the live item's slug or
+    category; the sync never clears a pin on its own.
+    """
+    with transaction() as conn:
+        conn.execute(
+            """UPDATE wix_links SET pinned_slug=NULL, pinned_city=NULL,
+                      pinned_sale_status=NULL, pinned_currency=NULL,
+                      pinned_price_source=NULL, updated_at=?
+               WHERE dev_slug=?""",
+            (_now(), dev_slug),
+        )
 
 
 def get_wix_media_cache(dev_slug: str, source_key: str, *, site_id: str) -> dict | None:
@@ -4487,6 +4545,86 @@ def get_publication_revision(dev_slug: str, target: str, *, draft_id: int,
              AND content_hash=? AND status=?
            ORDER BY id DESC LIMIT 1""",
         (dev_slug, target, draft_id, draft_revision, content_hash, status),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+def record_publication(dev_slug: str, target: str, *, payload: dict,
+                       content_hash: str, remote_item_id: str | None = None,
+                       remote_revision: str | None = None,
+                       status: str = "succeeded",
+                       requested_by: str | None = None,
+                       job_id: int | None = None,
+                       error: str | None = None) -> dict:
+    """Record a completed publish for a target that has no editable draft.
+
+    Adapters publish a computed field map straight to the target; they never
+    produce a reviewable draft the way MCP and Webflow do. Their receipt still
+    has to answer the two questions `ADAPTERS.md` §1 asks: what was sent
+    (`content_hash` + `payload`) and where it landed (`remote_item_id`).
+
+    `publication_revisions.draft_id` is a non-null foreign key to a draft, so the
+    receipt carries the immutable record it was built from: a single-row draft that
+    is the field map itself. That keeps the schema honest — every revision points
+    at exactly what was published — instead of inventing a sentinel id.
+    """
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    if not content_hash:
+        raise ValueError("content_hash is required")
+    if not db_development_exists(dev_slug):
+        raise ValueError(f"unknown development: {dev_slug}")
+    now = _now()
+    with transaction() as conn:
+        latest = conn.execute(
+            """SELECT revision FROM publication_drafts
+               WHERE dev_slug=? AND target=? ORDER BY revision DESC LIMIT 1""",
+            (dev_slug, target),
+        ).fetchone()
+        revision = (latest["revision"] if latest else 0) + 1
+        cur = conn.execute(
+            """INSERT INTO publication_drafts
+               (dev_slug, target, revision, base_revision, generated_payload_json,
+                overrides_json, effective_payload_json, validation_json, content_hash,
+                status, created_by, updated_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, target, revision, None,
+             json.dumps(payload, sort_keys=True), json.dumps({}, sort_keys=True),
+             json.dumps(payload, sort_keys=True),
+             json.dumps({"valid": status == "succeeded", "adapter": target}, sort_keys=True),
+             content_hash, "published", requested_by, requested_by, now, now),
+        )
+        draft_id = cur.lastrowid
+        cur = conn.execute(
+            """INSERT INTO publication_revisions
+               (dev_slug, target, draft_id, draft_revision, content_hash, payload_json,
+                status, remote_item_id, remote_revision, requested_by, job_id,
+                error, published_at, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, target, draft_id, revision, content_hash,
+             json.dumps(payload, sort_keys=True), status, remote_item_id,
+             remote_revision, requested_by, job_id, error,
+             now if status == "succeeded" else None, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+def get_latest_publication_for_target(dev_slug: str, target: str) -> dict | None:
+    """The most recent succeeded receipt for an adapter target, or None."""
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    row = get_conn().execute(
+        """SELECT * FROM publication_revisions
+           WHERE dev_slug=? AND target=? AND status='succeeded'
+           ORDER BY id DESC LIMIT 1""",
+        (dev_slug, target),
     ).fetchone()
     if not row:
         return None

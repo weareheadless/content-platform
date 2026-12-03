@@ -368,3 +368,56 @@ def extract_location_raw(text: str | None) -> str | None:
     if not m:
         return None
     return m.group(0).strip()
+
+
+# ── Listing type ───────────────────────────────────────────────────────────
+# Classification, not extraction: these read a label an operator or a source
+# already stated. They lived in `extract_info`, which forced every consumer that
+# needed to name a listing's category to import the document extractor. Moving
+# them here is what lets the publish path import nothing that extracts
+# (docs/listing-content-architecture.md §5.7).
+
+_PRESALE_LISTING_RE = re.compile(
+    r"\b(?:pre[\s-]?sale|pre[\s-]?venta|preventa|off[\s-]?plan)\b",
+    re.IGNORECASE,
+)
+_RESALE_LISTING_RE = re.compile(
+    r"\b(?:re[\s-]?sale|reventa|reventas|second[\s-]?hand|pre[\s-]?owned|"
+    r"used\s+(?:home|house|condo|condominium|apartment|property)|"
+    r"propiedad\s+usada|de\s+segunda\s+mano)\b",
+    re.IGNORECASE,
+)
+
+DEFAULT_LISTING_TYPE = "Presale"
+
+
+def normalize_listing_type(value: object) -> str | None:
+    """Normalize known sale-listing labels without guessing from delivery."""
+    text = " ".join(str(value or "").strip().casefold().split())
+    if not text:
+        return None
+    if _PRESALE_LISTING_RE.search(text) or text in {
+        "preventa", "pre venta", "presale", "pre sale", "pre-sale",
+    }:
+        return "Presale"
+    if _RESALE_LISTING_RE.search(text) or text in {"resale", "re sale", "re-sale"}:
+        return "Resale"
+    if text in {"development", "new development", "new build", "new construction"}:
+        return "Development"
+    if text in {"rental", "rent", "for rent", "long term rental", "short term rental"}:
+        return "Rental"
+    return None
+
+
+def resolve_listing_type(value: object, *, default: str | None = None) -> str | None:
+    """Return the listing type used for copy, defaulting to presale.
+
+    Operators treat a listing with no presale/rental/resale category as a
+    presale. Anything the source does state is preserved; only an unclassified
+    value (or the non-sale "Development" label) falls back to the default.
+    """
+    normalized = normalize_listing_type(value)
+    if normalized in {"Presale", "Resale", "Rental"}:
+        return normalized
+    resolved_default = normalize_listing_type(default or DEFAULT_LISTING_TYPE)
+    return resolved_default if resolved_default in {"Presale", "Resale", "Rental"} else normalized

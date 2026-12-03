@@ -90,14 +90,20 @@ class OperationsDbTest(unittest.TestCase):
         self.assertFalse(result["valid"])
         self.assertIn("images_required", {item["code"] for item in result["blockers"]})
 
-    def test_readiness_requires_confirmed_map_location(self):
+    def test_readiness_does_not_require_a_map_location(self):
+        """A pin is an optional fact with an empty state, not a precondition.
+
+        Blocking publication on it made the last mile need a human for every
+        listing instead of only the ambiguous ones (§5.9 A2).
+        """
         dev = self.add_ready_dev()
         db.clear_development_gmaps(dev["slug"])
         result = operations_service.validate_mcp_payload(
             dev["slug"], operations_service.build_mcp_generated_payload(dev["slug"]),
         )
-        self.assertFalse(result["valid"])
-        self.assertIn("location_required", {item["code"] for item in result["blockers"]})
+        codes = {item["code"] for item in result["blockers"]}
+        self.assertNotIn("location_required", codes)
+        self.assertIn("location_optional", {item["code"] for item in result["warnings"]})
 
     def test_owner_fact_override_is_typed_auditable_and_applied_over_document_extracts(self):
         dev = self.add_ready_dev()

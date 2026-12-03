@@ -862,20 +862,43 @@ The order is **isolate → validate → write**, and the middle step is not a fo
 §5.6's measured defects are what a batch would publish if the adapter wrote
 everything it can compute.
 
-| # | Work | Why |
-| --- | --- | --- |
-| W1 | Top up Entrim credits, or point `TEXT_*` at OpenRouter (deepseek works there) | the 402 blocks all prose generation |
-| W2 | Media: import `heroImage`/`gallery` into Wix Media, matched by source URL | done — `_gallery_items`, `_media_descriptor` |
-| **W3** | **Isolate the read path**: the Sync reads a pinned MCP revision, never a live extraction (§5.7) | 174 of 386 still extract on read inside the publish path |
-| **W4** | **Validate**: one read-only report over the 386 eligible, per-field, against the live items | the four defects above are invisible until measured |
-| **W5** | **Write-once fields**: `slug`, `city`, `saleStatus`, `currency` copied from the live item on update | stops 9 duplicate pages and 13 flipped classes |
-| **W6** | One real `--apply` on a live listing, then on `jade` | proves the write path before a batch |
-| **W7** | Batch over the truly new only, watched in groups of 20 | 295 genuinely new; the 9 name-collisions are catalog defects, fixed first |
-| **W8** | Retire `wix_service`'s Editor path and `migrate-payload-to-wix.mjs` | one adapter per consumer (§7) |
+**Implemented 2026-12-03.** The isolation and validation steps are done, and two
+measurements changed what they do:
 
-W1 is a decision (spend), not engineering. W2 is done. W3–W5 are the "cleanly
-isolate and validate" the owner asked for, and they are cheap because nothing is
-being built: the pieces exist, they are being put in the right order.
+| Step | What was built | Effect |
+| --- | --- | --- |
+| Isolate (U5) | `catalog.require_published`; the sync refuses an unpublished development before reading; classification moved to `normalize` | a publish can no longer extract; 174 eligible were extracting on read |
+| Validate (U6) | `scripts/validate_wix_sync.py` | reproduces every defect below, read-only |
+| Write-once (U6) | `wix_links.pinned_*`; `_pinned_identity`, `_pinned_copy`, `_pinned_classification` | a re-sync of a live item changes no URL, category, city or prose |
+| Freeze price (U6) | `pinned_price_source` | 77 live prices kept instead of rewritten by the rate |
+| Duplicates (U6) | `scripts/link_wix_duplicates.py`, `scripts/pin_wix_identity.py` | 9 duplicate pages → 0; 136 links adopted |
+| Publish facts (U1) | `scripts/publish_mcp_facts.py` | 14 published; 496 are genuinely missing content |
+
+Two things the implementation proved that the measurement could not:
+
+- **The 174 were not a publish step that never ran.** 160 of them are missing a
+  price, images or a description. Only 14 had facts to publish. So the isolation is
+  safe and the rest is a content problem, which is now named per development
+  instead of appearing as a silent extraction.
+- **The catalogue uses a different property-type vocabulary than the collection.**
+  It says "Casas", "Town", "Apartment"; the live collection uses `condo`,
+  `townhouse`, `house`. Aliasing across them moved 66 items between filter pages,
+  so `propertyTypes` is now read from the live item too.
+
+| # | Work | State | Acceptance |
+| --- | --- | --- | --- |
+| W1 | Unblock prose: top up Entrim, or point `TEXT_*` at OpenRouter | **blocked (spend)** | copy generates without a 402 |
+| W2 | Media: `heroImage`/`gallery` import, media objects | **done** | jade live with 13 images |
+| W3 | Isolate the read path (§5.7) | **done** | the sync refuses an unpublished development; `_build_structured` is not called |
+| W4 | Read-only validation report | **done** | `validate_wix_sync.py` reproduces the §5.6 table |
+| W5 | Write-once identity, classification, copy, price | **done** | a dry run of a live item writes no identity or prose |
+| W6 | One `--apply` on a live listing, then the page | **done** | `akasha` re-synced: URL, $184,000, copy and 14 images preserved |
+| W7 | Batch the genuinely new only | todo | 294 creates, after the 9 duplicates are resolved |
+| W8 | Retire the Editor path and `migrate-payload-to-wix.mjs` | todo | one adapter per consumer |
+
+W1 is a decision (spend), not engineering. W7 is the first step that writes at
+scale, and it is only safe now because W5 exists.
+
 
 ### 5.7 Isolating extraction from publication
 
@@ -952,7 +975,29 @@ neighbouring one with the same name, and a wrong pin is worse than no pin.
 `mcp/scripts/backfill_gmaps.py`'s own docstring says the pipeline "deliberately
 does NOT auto-geocode".
 
-Measured on the 730 active developments:
+**Implemented 2026-12-03**, and the measurement held: the two problems are
+different sizes and only one needs a human.
+
+| Work | Result |
+| --- | --- |
+| A1 `backfill_addresses.py` | **281 → 0.** Every trusted pin now has its formatted address. No judgement was needed, as expected. |
+| A2 a pin is optional | `location_required` became the warning `location_optional`; publishable developments went 14 → 56 |
+| A3 `resolve_locations.py` | 222 attempted: **14 resolved, 205 proposed with evidence, 3 escalated** |
+
+The resolver's honest distribution is the point. It proposed 205 rather than
+resolving them, because a candidate that does not name the development is a
+suggestion, not a fact. Each proposal is a `catalog_review_cases` row carrying the
+candidate and the quote, so the owner confirms in one click instead of researching
+from scratch. Fourteen resolved because a quoted street was corroborated by the
+lookup — two sources agreeing on a street is a fact.
+
+One rule worth recording, because it is what separates this from the geocoder that
+failed: **resolution requires corroboration.** A source coordinate, or a street the
+lookup echoes back, resolves. Everything else proposes. A `beds`-style alias guess
+would have resolved more and been wrong, which is exactly the failure that made
+this manual.
+
+Measured on the 730 active developments (before the work):
 
 | State | Count |
 | --- | --- |
@@ -2205,31 +2250,37 @@ publisher, not building either.
 Proves that the revision contract generalises instead of being a Wix special case.
 §5.8 has the measured state of `payload_listing.py`.
 
-| # | Work | Acceptance |
-| --- | --- | --- |
-| W1.1 | `casamigo` in `PUBLICATION_TARGETS`; a `wix_links`-equivalent link table | a second publish is an update, not a duplicate |
-| W1.2 | Both adapters write `publication_revisions` (`base_revision`, `content_hash`, `remote_item_id`) | a succeeded publish is explainable from the store alone |
-| W2.1 | `build_product`/`build_facts` become a pure payload → dict | they import nothing that performs I/O |
-| W2.2 | `listing_slug` stops reading the tenant API at build time | the field map is deterministic for a given payload |
-| W3.1 | One Casamigo listing end to end, revision recorded | the product exists and its fact count matches the payload |
-| W3.2 | `ops/push_listing_preview.py` retired | 0 readers of the frozen Webflow export on the publish path |
+| # | Work | State | Acceptance |
+| --- | --- | --- | --- |
+| W1.1 | `casamigo` in `PUBLICATION_TARGETS`; `db.record_publication` | **done** | a succeeded publish is explainable from the store alone |
+| W1.2 | Both adapters write a revision with `content_hash` and `remote_item_id` | **done** | Wix receipts are live (id 1128); Casamigo writes one per publish |
+| W2.1 | `build_product`/`build_facts` are a pure payload → dict | **done** | 11 tests; no I/O in the field map |
+| W2.2 | `listing_slug` is pure without a bearer | **done** | deterministic for a given payload; the probe is publish-time only |
+| W3.1 | One Casamigo listing end to end, revision recorded | todo | the product exists and its fact count matches the payload |
+| W3.2 | `ops/push_listing_preview.py` retired | todo | 0 readers of the frozen Webflow export on the publish path |
+
+The Casamigo path now also reads approved facts only
+(`scripts/create_listing_in_payload.py`), and names the command that fixes a
+missing publication instead of extracting.
 
 ### A — automate the last human step
 
 §5.9 has the measurement. The point is *not* to remove the human; it is to stop
 asking the human about listings where the answer is already known.
 
-| # | Work | Acceptance |
-| --- | --- | --- |
-| A1.1 | Reverse-geocode the 281 trusted pins that lack a formatted address | 281 → 0, each row carrying its evidence and `as_of` |
-| A2.1 | A missing pin stops being a publication blocker | a listing publishes with a designed "no map" state |
-| A3.1 | An agent step over the 256 without a pin: resolve / propose / escalate | every outcome recorded in `catalog_review_cases` with its quote |
-| A3.2 | A resolved coordinate carries its source document and quote | no coordinate exists without provenance |
-| A4.1 | Report the three outcomes per batch | the escalated set is small and named, not "all of them" |
+| # | Work | State | Acceptance |
+| --- | --- | --- | --- |
+| A1.1 | Reverse-geocode the 281 trusted pins lacking a formatted address | **done** | 281 → 0 |
+| A2.1 | A missing pin stops being a publication blocker | **done** | `location_optional`; publishable 14 → 56 |
+| A3.1 | An agent step over the 256 without a pin: resolve / propose / escalate | **done** — 14 / 205 / 3 |
+| A3.2 | A resolved coordinate carries its source document and quote | **done** — `evidence()` returns the document and the quote |
+| A4.1 | Report the three outcomes per batch | **done** — `resolve_locations.py` prints all three |
 
-A1 is arithmetic and can ship alone. A2 is a one-line predicate change that removes
-the artificial block on ~256 listings. A3 is the only part that is judgement, and it
-is bounded to what the sources cannot answer.
+A1 is arithmetic and shipped alone. A2 removed the artificial block on 256 listings.
+A3 is the only part that is judgement, and it stayed bounded: 205 of 222 were
+proposed rather than resolved, because a candidate that does not name the
+development is a suggestion. The 205 review cases are the owner's queue, each with
+its candidate already attached.
 
 ### E — editorial (parallel, ~1 week)
 

@@ -39,7 +39,13 @@ def main() -> int:
     if not dev:
         print(f"no MCP development named {args.dev}", file=sys.stderr)
         return 2
-    payload = catalog.build_payload(dev)
+    # A publish is a consumer: it reads approved facts or refuses (§5.7).
+    try:
+        payload = catalog.build_payload(dev, require_published=True)
+    except catalog.DevelopmentNotPublished as exc:
+        print(f"{exc}\nrun: python scripts/publish_mcp_facts.py --dev {dev['slug']} --apply",
+              file=sys.stderr)
+        return 3
     structured = payload.get("structured") or {}
     images = image_documents(payload.get("gallery") or [])
 

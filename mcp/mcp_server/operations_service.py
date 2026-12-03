@@ -937,10 +937,15 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
         blocker("city_required", "development.location", "City is required")
     has_location = _has_confirmed_location(dev)
     if not has_location:
-        blocker(
-            "location_required", "development.location_coordinates",
-            "A confirmed map location is required",
-        )
+        # A map point is one optional fact with a designed empty state, not a
+        # precondition. Blocking publication on it is why the last mile needed a
+        # human for every listing instead of only the ambiguous ones
+        # (docs/listing-content-architecture.md §5.9). The page renders without a
+        # map; a wrong pin would be worse than none.
+        warnings.append({
+            "code": "location_optional", "field": "development.location_coordinates",
+            "message": "No confirmed map point; the listing publishes without a map",
+        })
     if not str(development.get("zone") or dev.get("zone") or "").strip():
         blocker("region_required", "development.zone", "Region is required")
     price = structured.get("price_range") or development.get("price_range") or dev.get("price_range")
@@ -1748,7 +1753,9 @@ def list_development_states(**filters) -> dict:
     if missing_field and missing_field != "any":
         allowed = {
             "city": {"city_required"},
-            "location": {"location_required"},
+            # A missing map point no longer blocks publication, so it is offered
+            # as an optional enrichment rather than a "missing field".
+            "location": {"location_optional"},
             "region": {"region_required"},
             "price": {"price_required"},
             "description": {"description_required"},

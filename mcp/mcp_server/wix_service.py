@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import hashlib
+import json
 import logging
 import os
 import re
@@ -20,7 +21,7 @@ from urllib.parse import quote
 
 import requests
 
-from . import catalog, config, db, extract_info, links, payload_listing, rental_listing, wix_content, wix_translation
+from . import catalog, config, db, links, normalize, payload_listing, rental_listing, wix_content, wix_translation
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +136,36 @@ def _unit_type_values(value) -> list[str]:
     if isinstance(value, str) and value.strip():
         return [value.strip()]
     return []
+
+
+# The collection's `propertyTypes` vocabulary, measured from the 214 live items:
+# condo 157, penthouse 50, beachfront 35, villa 23, house 23, studio 6, loft 5,
+# commercial 5, land 4, townhouse 3. A catalog value outside it (the CRM says
+# "Casas", "Town", "Apartment") is not a new category — the site has no page for
+# it, so writing it would quietly move 66 listings out of every filter.
+_PROPERTY_TYPE_ALIASES = {
+    "casa": "house", "casas": "house", "house": "house", "houses": "house",
+    "town": "townhouse", "townhouse": "townhouse", "townhouses": "townhouse",
+    "apartment": "condo", "apartments": "condo", "departamento": "condo",
+    "departamentos": "condo", "condo": "condo", "condominio": "condo",
+    "villa": "villa", "villas": "villa", "studio": "studio", "estudio": "studio",
+    "loft": "loft", "penthouse": "penthouse", "ph": "penthouse",
+    "commercial": "commercial", "local": "commercial",
+    "land": "land", "terreno": "land", "lot": "land", "lote": "land",
+    "beachfront": "beachfront", "frente al mar": "beachfront",
+}
+
+
+def _property_types(value: object) -> list[str]:
+    """Map a source property type onto the collection's own vocabulary."""
+    raw = _unit_type_values(value)
+    resolved: list[str] = []
+    for item in raw:
+        key = re.sub(r"[^a-z ]", "", str(item).casefold()).strip()
+        mapped = _PROPERTY_TYPE_ALIASES.get(key)
+        if mapped and mapped not in resolved:
+            resolved.append(mapped)
+    return resolved
 
 
 def _public_document_links(dev: dict, payload: dict, *, copy_files: bool) -> list[dict]:
@@ -263,7 +294,8 @@ def build_fields(dev: dict, payload: dict | None = None, *,
         } else None
     # A listing with no presale/resale/rental category is a presale by house
     # convention, so the CMS item always carries a usable type.
-    resolved_type = extract_info.resolve_listing_type(raw_type)
+    resolved_type = normalize.resolve_listing_type(
+        raw_type, default=config.DEFAULT_LISTING_TYPE)
     if resolved_type:
         fields[WIX_FIELD_BY_KEY["listing_type"]] = resolved_type
 
@@ -476,7 +508,8 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         raw_type = raw_status if raw_status.casefold() in {
             "resale", "re-sale", "presale", "pre-sale", "pre sale", "rental", "rent",
         } else None
-    resolved_type = extract_info.resolve_listing_type(raw_type) or ""
+    resolved_type = normalize.resolve_listing_type(
+        raw_type, default=config.DEFAULT_LISTING_TYPE) or ""
     # House convention: a listing with no presale/resale/rental category is a
     # presale. Resales are the exception and are stated.
     # Compare the resolved category exactly: "presale" contains "resale" as a
@@ -492,7 +525,9 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     if not housing_type and rental:
         housing_type = rental_listing.extract_rental_property_type(dev, db.get_documents(slug))
     if housing_type:
-        fields["propertyTypes"] = [str(housing_type).strip().casefold()]
+        types = _property_types(housing_type)
+        if types:
+            fields["propertyTypes"] = types
 
     # ── dimensions ───────────────────────────────────────────────────────────
     unit_types = _unit_type_values(structured.get("unit_types"))
@@ -1170,7 +1205,7 @@ def _webflow_listing_type(dev: dict) -> str | None:
     if not link or link.get("link_state") != "verified" or not link.get("item_id"):
         return None
     try:
-        from . import extract_info, webflow, webflow_service
+        from . import webflow, webflow_service
 
         response = requests.get(
             f"{webflow.API_BASE}/collections/{config.WEBFLOW_PROPERTY_COLLECTION_ID}"
@@ -1190,7 +1225,7 @@ def _webflow_listing_type(dev: dict) -> str | None:
             name = (item.get("fieldData") or {}).get("name")
             if item.get("id") and name:
                 type_names[item["id"]] = name
-        return extract_info.normalize_listing_type(type_names.get(type_id))
+        return normalize.normalize_listing_type(type_names.get(type_id))
     except Exception:
         log.warning("Could not read Webflow listing type for %s", slug, exc_info=True)
         return None
@@ -1211,16 +1246,171 @@ def _inherit_webflow_listing_type(dev: dict, payload: dict) -> str | None:
     return listing_type
 
 
+IDENTITY_FIELDS = ("slug", "city", "saleStatus", "currency")
+
+
+def _fields_hash(fields: dict) -> str:
+    """Hash of exactly what was sent, for the publication receipt."""
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _pinned_copy(live_data: dict, fields: dict) -> dict:
+    """Copy that is written by a writer, not by the facts.
+
+    `summary`, `description` and `metaDescription` are sentences. The live item
+    holds prose a writer produced for this listing; the catalog holds the
+    developer's raw description and a generated fallback. Measured 2026-12-02:
+    writing the catalog's version would replace the copy on 89 of the 138 live
+    items a sync can match. So on update the live prose stands, exactly as it does
+    for identity — a refresh may not silently rewrite what a reader is reading.
+    """
+    kept: dict = {}
+    for key in ("summary", "description", "metaDescription"):
+        live_value = live_data.get(key)
+        if isinstance(live_value, str) and live_value.strip():
+            kept[key] = live_value
+    return kept
+
+
+def _pinned_classification(live_data: dict) -> dict:
+    """Which property-type pages the listing belongs to.
+
+    `propertyTypes` is navigation, not a measurement: it decides which filters a
+    listing appears in. The collection has its own vocabulary (condo, penthouse,
+    beachfront, villa, house, studio, loft, commercial, land, townhouse) and the
+    CRM speaks another ("Casas", "Town", "Apartment"). Aliasing across the two is a
+    guess, and measured 2026-12-02 it would have moved 66 live items between
+    filters — Akasha's live `condo` would have become `house` although its own
+    summary calls it a condo development.
+    """
+    live_types = live_data.get("propertyTypes")
+    if isinstance(live_types, list) and live_types:
+        return {"propertyTypes": live_types}
+    return {}
+
+
+def _price_source_range(structured: dict, dev: dict) -> str:
+    """The source-stated range a published USD price was derived from.
+
+    Not the converted figure: that moves with the exchange rate. This is the
+    developer's own words, so it only changes when the sheet changes.
+    """
+    return " ".join(str(
+        structured.get("price_range") or dev.get("price_range") or ""
+    ).split())
+
+
+def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str) -> bool:
+    """Whether the live price must be kept rather than recomputed.
+
+    A price follows its source sheet, not the currency market. While the source
+    range is the one that produced the published figure, the published figure
+    stands — otherwise every sync rewrites 128 live prices as the rate drifts
+    (`docs/listing-content-architecture.md` §5.6).
+    """
+    if live_data.get("priceFrom") in (None, ""):
+        return False
+    return bool(pinned_source) and pinned_source == source_range
+
+
+def _differs(live: object, candidate: object) -> bool:
+    """Whether writing ``candidate`` would visibly change ``live``.
+
+    Numbers are compared with a tolerance so a stored 168644.05 is not a change
+    against a recomputed 168644.0499; media objects and lists are compared by
+    content, not identity, because the API returns fresh dicts on every read.
+    """
+    if isinstance(live, (int, float)) and isinstance(candidate, (int, float)):
+        return abs(float(live) - float(candidate)) > 0.5
+    if isinstance(live, (dict, list)) or isinstance(candidate, (dict, list)):
+        return _slim(live) != _slim(candidate)
+    return live != candidate
+
+
+def _slim(value: object) -> object:
+    """A comparable form of a media field or gallery."""
+    if isinstance(value, list):
+        return [_slim(item) for item in value]
+    if isinstance(value, dict):
+        # `uri` and `altText` are what the site reads; ids and dimensions are
+        # derivable, and the API fills them in, so they are not a content change.
+        return {key: value.get(key) for key in ("uri", "altText", "url") if value.get(key)}
+    return value
+
+
+def _pinned_identity(item: dict | None, fields: dict, *,
+                     pinned: dict | None = None) -> dict:
+    """The identity/classification values an update must not recompute.
+
+    Measured 2026-12-02, against the 214 live Susi items: deriving these from the
+    catalog would have moved 9 URLs, flipped 13 categories, blanked 28 cities and
+    rewritten the price currency on every run (`docs/listing-content-architecture.md`
+    §5.6). They are the target's decisions, not the catalog's facts, so an update
+    reads them from the remote item and a create writes them once.
+
+    Precedence: what the remote item already holds, then the pin recorded when the
+    link was created, then the catalog's value. A pin outranks the catalog so a
+    catalog edit cannot move a live URL; the remote item outranks both because it
+    is what the page is actually serving.
+    """
+    pinned = pinned or {}
+    remote = _item_data(item or {})
+    resolved: dict = {}
+    for field in IDENTITY_FIELDS:
+        remote_value = remote.get(field)
+        if remote_value not in (None, "", []):
+            resolved[field] = remote_value
+            continue
+        key = "sale_status" if field == "saleStatus" else field
+        pin = pinned.get(key) or pinned.get(field)
+        if pin not in (None, "", []):
+            resolved[field] = pin
+            continue
+        if fields.get(field) not in (None, "", []):
+            resolved[field] = fields[field]
+    return resolved
+
+
+def _pin_link_values(resolved: dict) -> dict:
+    """The subset of identity values a link stores, so the next sync reuses them."""
+    return {
+        "slug": resolved.get("slug"),
+        "city": resolved.get("city"),
+        "sale_status": resolved.get("saleStatus"),
+        "currency": resolved.get("currency"),
+    }
+
+
 def sync_development(dev_slug: str, *, confirmation: str,
                      payload_override: dict | None = None,
-                     generated_content_override: dict | None = None) -> dict:
-    """Create or update one Wix CMS item after explicit operator confirmation."""
+                     generated_content_override: dict | None = None,
+                     dry_run: bool = False,
+                     payload_approved: bool = False) -> dict:
+    """Create or update one Wix CMS item after explicit operator confirmation.
+
+    ``payload_approved`` marks a payload read from an approved MCP publication.
+    Without it the payload is extracted on read, which is what ``dry_run`` exists
+    to reveal before anything is written.
+    """
     if confirmation != confirmation_token(dev_slug):
         raise WixSyncError("Wix sync confirmation is required")
     blockers = sync_blockers(dev_slug)
     if blockers:
         raise WixSyncError("Wix sync is blocked: " + "; ".join(blockers))
     dev = db.get_development(dev_slug)
+    # A sync is a consumer: it reads approved facts, or it refuses — checked before
+    # the read, because the read is what extracts. Extracting here made the same
+    # development produce a different listing depending on when the job ran
+    # (§5.7). The exception names the development so the caller publishes it from
+    # ingestion instead of guessing.
+    if not payload_approved and payload_override is None:
+        if db.get_latest_publication_revision(dev_slug, "mcp") is None:
+            raise WixSyncError(
+                f"{dev_slug} has no approved MCP publication; publish its facts "
+                "before syncing it to Wix (scripts/publish_mcp_facts.py)"
+            )
+        payload_approved = True
     payload = payload_override if isinstance(payload_override, dict) else catalog.build_payload(dev)
     payload = _rental_payload(dev, payload)
     _inherit_webflow_listing_type(dev, payload)
@@ -1284,14 +1474,29 @@ def sync_development(dev_slug: str, *, confirmation: str,
 
     rental = wix_content.is_rental_listing(dev, payload.get("structured") or {})
     if item is not None and rental:
-        current_type = str(_item_data(item).get(WIX_FIELD_BY_KEY["listing_type"]) or "").strip()
-        if current_type.casefold() != "rental":
+        # On the Headless collection the category is `saleStatus`, not the Editor
+        # map's `type`. Reading the Editor key found nothing and refused every
+        # rental sync against its own live item.
+        if config.WIX_HEADLESS_ENABLED:
+            current_type = str(_item_data(item).get("saleStatus") or "").strip()
+            is_rental_item = current_type.casefold() in {"for-rent", "rental", "rent"}
+        else:
+            current_type = str(_item_data(item).get(WIX_FIELD_BY_KEY["listing_type"]) or "").strip()
+            is_rental_item = current_type.casefold() == "rental"
+        if not is_rental_item:
             raise WixSyncError(
                 "the linked Wix item is not a Rental; refusing to overwrite a sale listing"
             )
 
     if item is None and config.WIX_HEADLESS_ENABLED:
-        item = _find_listings_item_by_slug(str(fields.get("slug") or ""), headers)
+        # A linked item is authoritative even when its slug differs from the
+        # catalog's: the live slug is the URL, and nine developments are live
+        # under a city the catalog disagrees with. Creating a second page would
+        # orphan the indexed one.
+        if stored and stored.get("item_id"):
+            item = _find_item_by_id(str(stored["item_id"]), headers)
+        if item is None:
+            item = _find_listings_item_by_slug(str(fields.get("slug") or ""), headers)
 
     if item is None:
         candidates = _query_dev_candidates(dev, headers)
@@ -1304,11 +1509,62 @@ def sync_development(dev_slug: str, *, confirmation: str,
         item = _select_candidate(candidates, dev)
 
     existing_id = _item_id(item or {})
-    merged_fields = dict(_item_data(item or {}))
+    # Identity and classification are the target's decisions, not the catalog's.
+    # Pin the title too: the live slug was derived from it, so rewriting the title
+    # without the slug leaves the URL contradicting the page.
+    identity = _pinned_identity(item, fields, pinned=stored or {})
+    if item is not None:
+        remote_title = str(_item_data(item).get("title") or "").strip()
+        if remote_title:
+            identity["title"] = remote_title
+
+    live_data = _item_data(item or {})
+    source_range = _price_source_range(payload.get("structured") or {}, dev)
+    frozen = _price_is_frozen(
+        live_data, str((stored or {}).get("pinned_price_source") or ""), source_range,
+    )
+    if frozen:
+        # Keep the published figure and the pin that justified it.
+        for key in ("priceFrom", "priceTo", "priceNote", "priceOnRequest"):
+            if key in live_data:
+                identity[key] = live_data[key]
+            else:
+                fields.pop(key, None)
+    if item is not None:
+        identity.update(_pinned_copy(live_data, fields))
+        identity.update(_pinned_classification(live_data))
+    if dry_run:
+        # Report what the facts would write, and separately what identity is
+        # deliberately kept, so neither hides the other.
+        changes = {
+            key: {"live": live_data.get(key), "would_write": value}
+            for key, value in fields.items()
+            if key not in identity and _differs(live_data.get(key), value)
+        }
+        kept = {
+            key: {"live": live_data.get(key), "kept": value}
+            for key, value in identity.items()
+            if _differs(live_data.get(key), value)
+        }
+        return {
+            "status": "dry_run",
+            "action": "update" if item is not None else "create",
+            "item_id": _item_id(item or {}),
+            "changes": changes,
+            "kept": kept,
+            "fields_written": len(fields),
+            "identity_pinned": identity,
+            "images_available": len(gallery),
+            "payload_source": "approved_publication" if payload_approved else "extracted_on_read",
+        }
+
+    merged_fields = dict(live_data)
     for system_key in ("_id", "_createdDate", "_updatedDate", "_owner", "_publishStatus", "_draftDate"):
         merged_fields.pop(system_key, None)
     merged_fields.update(fields)
+    merged_fields.update(identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
+
     if existing_id:
         body["dataItem"]["id"] = existing_id
         # The legacy Wix collection defaults new items to DRAFT. Include drafts
@@ -1352,7 +1608,22 @@ def sync_development(dev_slug: str, *, confirmation: str,
         link_state="draft" if is_draft else "linked",
         last_sync_status="draft_saved" if is_draft else "succeeded",
         last_sync_error=None, last_synced_at=now,
+        pinned={**_pin_link_values(identity), "price_source": source_range},
     )
+    # The receipt is what makes "what is Susi serving, and from which facts"
+    # answerable without asking Wix (ADAPTERS.md §3.5).
+    receipt = None
+    if config.WIX_HEADLESS_ENABLED:
+        try:
+            receipt = db.record_publication(
+                dev_slug, "wix", payload=fields,
+                content_hash=_fields_hash(fields), remote_item_id=item_id,
+                remote_revision=str(_item_data(remote_item).get("_updatedDate") or "") or None,
+                status="succeeded", requested_by="wix-service",
+            )
+        except Exception:  # noqa: BLE001 - a receipt must not fail a live write
+            log.warning("Wix receipt not recorded for %s", dev_slug, exc_info=True)
+
     spanish = None
     if spanish_content is not None:
         # The English item is already live, so a Spanish write failure is
@@ -1368,4 +1639,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     return {"status": "succeeded", "action": action, "item_id": item_id,
             "published": not is_draft, "draft": is_draft,
             "fields_written": len(fields), "images_imported_or_reused": len(gallery),
+            "identity_pinned": _pin_link_values(identity),
+            "receipt_id": (receipt or {}).get("id"),
+            "payload_source": "approved_publication" if payload_approved else "extracted_on_read",
             "spanish": spanish}

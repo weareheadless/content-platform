@@ -340,7 +340,16 @@ def _run_wix_sync(job: dict) -> dict:
     stage = "wix_sync"
     job_service.update(job["id"], stage=stage,
                        progress=_with_progress(job, stage=stage))
-    result = wix_service.sync_development(dev["slug"], confirmation=confirmation)
+    try:
+        result = wix_service.sync_development(dev["slug"], confirmation=confirmation)
+    except wix_service.WixSyncError as exc:
+        # "Not published" is a state, not a crash: the development's facts have
+        # not been published from ingestion yet, so the sync has nothing approved
+        # to read. Reported as a stage the operator can act on.
+        if "no approved MCP publication" in str(exc):
+            return _with_progress(job, stage="awaiting_publication",
+                                  blockers=[str(exc)])
+        raise
     return _with_progress(job, stage="wix_sync_complete", wix_sync=result)
 
 
