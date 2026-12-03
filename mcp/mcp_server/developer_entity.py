@@ -159,6 +159,64 @@ def collect(slug: str) -> dict | None:
     }
 
 
+def rebuild_from_cv_reads(*, apply: bool = False, logger=print) -> dict:
+    """Build developer entities from the CVs that have been read.
+
+    A CV is the developer describing itself, so it is a better source for the
+    entity than a brochure credit: it names the company, states the history and
+    lists what it has built. Every name here was verified against the CV text by
+    `developer_cv.parse_answer`, so this only assembles what is already proven.
+
+    Identity is the normalised company name, so two CVs from the same company -
+    in different projects' folders - resolve to one developer.
+    """
+    reads = db.list_developer_cv_reads()
+    by_key: dict[str, dict] = {}
+    attributed: dict[str, str] = {}
+    for read in reads:
+        payload = read.get("payload") or {}
+        name = _clean_name(payload.get("company_name"))
+        if not name:
+            continue
+        key = developer_key(name)
+        if not key:
+            continue
+        attributed[str(read.get("dev_slug"))] = key
+        existing = by_key.get(key)
+        record = {
+            "slug": developer_slug(name),
+            "name": name,
+            "key": key,
+            "evidence": {
+                "source": "developer_cv",
+                "document": read.get("document_name"),
+                "dev_slug": read.get("dev_slug"),
+                "years_experience": payload.get("years_experience"),
+                "years_experience_quote": payload.get("years_experience_quote"),
+                "completed_projects": len(payload.get("completed_projects") or []),
+                "summary": payload.get("summary"),
+            },
+        }
+        # The longer spelling is the more precise company name.
+        if existing is None or len(record["name"]) > len(existing["name"]):
+            by_key[key] = record
+
+    logger(f"CV reads: {len(reads)} | developments: {len(attributed)} | "
+           f"developers: {len(by_key)}")
+
+    created = 0
+    if apply:
+        before = {d["slug"] for d in db.list_developers()}
+        for record in by_key.values():
+            db.upsert_developer_entity(
+                key=record["key"], slug=record["slug"], name=record["name"],
+                evidence=record["evidence"])
+        created = len({d["slug"] for d in db.list_developers()} - before)
+    return {"reads": len(reads), "developments": len(attributed),
+            "developers": len(by_key), "created": created,
+            "records": list(by_key.values())}
+
+
 def rebuild(*, apply: bool = False, logger=print) -> dict:
     """Build developer entities for every development whose documents name one.
 

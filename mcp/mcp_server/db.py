@@ -830,6 +830,19 @@ def init_db() -> None:
            only while the development's marketer still normalises to it, so a
            corrected spelling moves the development rather than duplicating the
            developer. */
+        /* A developer CV, read once per prompt version. Kept separate from
+           `extracted` because a CV describes the company, not the development,
+           and it is evidence for the developer entity rather than a listing fact. */
+        CREATE TABLE IF NOT EXISTS developer_cv_reads (
+            drive_file_id  TEXT PRIMARY KEY,
+            dev_slug       TEXT NOT NULL,
+            document_name  TEXT NOT NULL,
+            payload_json   TEXT NOT NULL,
+            prompt_version TEXT NOT NULL,
+            read_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_developer_cv_reads_dev
+            ON developer_cv_reads(dev_slug);
         /* What a source says about a developer. One row per source, never an
            aggregate: a finding with no single URL cannot be defended. The URL is
            part of the key so a re-run refreshes rather than duplicates, and an
@@ -4401,6 +4414,41 @@ def backfill_developer_columns() -> None:
         if column not in existing:
             conn.execute(f"ALTER TABLE developers ADD COLUMN {column} {definition}")
     conn.commit()
+
+
+def save_developer_cv_read(*, dev_slug: str, drive_file_id: str, document_name: str,
+                           payload: dict, prompt_version: str) -> dict:
+    """Record one CV read, replacing a previous read of the same document."""
+    if not drive_file_id:
+        raise ValueError("a CV read needs the document it came from")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO developer_cv_reads
+               (drive_file_id, dev_slug, document_name, payload_json, prompt_version, read_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(drive_file_id) DO UPDATE SET
+                 dev_slug=excluded.dev_slug, document_name=excluded.document_name,
+                 payload_json=excluded.payload_json,
+                 prompt_version=excluded.prompt_version, read_at=excluded.read_at""",
+            (drive_file_id, dev_slug, document_name,
+             json.dumps(payload, sort_keys=True), prompt_version, now),
+        )
+    return {"drive_file_id": drive_file_id, "dev_slug": dev_slug}
+
+
+def list_developer_cv_reads(*, prompt_version: str | None = None) -> list[dict]:
+    sql = "SELECT * FROM developer_cv_reads"
+    params: tuple = ()
+    if prompt_version:
+        sql += " WHERE prompt_version=?"
+        params = (prompt_version,)
+    result = []
+    for row in get_conn().execute(sql + " ORDER BY read_at DESC", params):
+        item = dict(row)
+        item["payload"] = _decode_json(item.pop("payload_json", None)) or {}
+        result.append(item)
+    return result
 
 
 def save_developer_finding(record: dict) -> dict:
