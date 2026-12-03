@@ -15,6 +15,7 @@ Covers:
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -245,11 +246,15 @@ class ApplyDeliveryTest(_WithTempDb):
         self.assertEqual(row["delivery_status"], "ready")
 
     def test_sets_status_under_construction_for_future(self):
+        # Relative to today: a hardcoded future month stops being future, and the
+        # test then fails for a reason that has nothing to do with the code.
+        now = datetime.now(timezone.utc)
+        future = now.year + 2
         self._insert_dev(delivery=None)
         dev = db.get_development("test-dev")
-        sync._apply_delivery(dev, {"delivery": "dic-2026"})
+        sync._apply_delivery(dev, {"delivery": f"dic-{future}"})
         row = db.get_development("test-dev")
-        self.assertEqual(row["delivery_date"], "2026-12-01")
+        self.assertEqual(row["delivery_date"], f"{future}-12-01")
         self.assertEqual(row["delivery_status"], "under_construction")
 
     def test_does_not_clobber_parseable_existing(self):

@@ -1788,6 +1788,12 @@ def list_development_states(**filters) -> dict:
             except (KeyError, ValueError):
                 continue
             codes = {item.get("code") for item in validation_result.get("blockers", [])}
+            # A field can also be reported as a warning: a missing map point is
+            # optional, so it is an enrichment the operator may still want to do
+            # rather than a reason the listing cannot publish.
+            codes |= {item.get("code")
+                      for item in validation_result.get("warnings", [])
+                      if str(item.get("code") or "").endswith("_optional")}
             if codes.intersection(allowed[missing_field]):
                 matching.append(row)
         start = (requested_page - 1) * requested_size

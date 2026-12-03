@@ -126,12 +126,17 @@ class OperationsDbTest(unittest.TestCase):
         )
 
     def test_detail_state_reconciles_location_projection_changes(self):
+        """A missing map point no longer blocks, but the state must still refresh.
+
+        The projection records whether a pin exists; losing one is a real change
+        even though publication is allowed without it.
+        """
         dev = self.add_ready_dev()
         self.assertEqual(operations_service.get_state(dev["slug"])["mcp_state"], "ready")
         db.clear_development_gmaps(dev["slug"])
         state = operations_service.get_state(dev["slug"])
-        self.assertEqual(state["mcp_state"], "blocked")
-        self.assertGreaterEqual(state["mcp_blocker_count"], 1)
+        self.assertEqual(state["mcp_state"], "ready")
+        self.assertGreaterEqual(state["mcp_warning_count"], 1)
 
     def test_drafts_keep_overrides_separate_and_reject_stale_saves(self):
         dev = self.add_ready_dev()
