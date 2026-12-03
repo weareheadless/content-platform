@@ -37,13 +37,22 @@ PROMPT_VERSION = "developer-cv-v1"
 _HEAD_CHARS = 6000
 _TAIL_CHARS = 1500
 
-# A filing document that was misclassified as a developer profile. These are
-# refused by name because publishing one would expose a company's tax identity.
-_FILING_MARKERS = (
-    "constancia de situacion fiscal", "constancia de situación fiscal",
-    "csf ", "csf.", "cedula de identificacion fiscal", "cédula de identificación fiscal",
-    "registro federal de contribuyentes", "rfc:", "opinion de cumplimiento",
-    "opinión de cumplimiento", "acta constitutiva",
+# A filing document that was misclassified as a developer profile. What
+# distinguishes them is the *opening*: a CV says "curriculum vitae" or names the
+# company and its mission, while a filing opens with a fiscal heading. Presence
+# of an RFC alone is not a discriminator — a legitimate developer CV prints its
+# RFC and is still a CV.
+_FILING_OPENING = re.compile(
+    r"^\s*(p[aá]gina\s*\[?\d|cedula de identificacion fiscal|c[eé]dula de identificaci[oó]n fiscal"
+    r"|constancia de situaci[oó]n fiscal|registro federal de contribuyentes|opinion de cumplimiento"
+    r"|opini[oó]n de cumplimiento|acta constitutiva|datos bancarios|estado de cuenta)",
+    re.I,
+)
+# A CV announces itself. If none of these appear anywhere, it is not one.
+_CV_MARKERS = re.compile(
+    r"curriculum|c\.v\.|trayectoria|experiencia|misi[oó]n|visi[oó]n|nosotros"
+    r"|quienes somos|qui[eé]nes somos|proyectos|obras|servicios|company profile|about us",
+    re.I,
 )
 
 MAX_SUMMARY = 1200
@@ -60,7 +69,7 @@ Return ONLY JSON with this exact schema:
   "foundedYear": null,
   "completedProjects": [
     {{"name": "project name exactly as printed", "location": "if printed, or null",
-      "year": null, "quote": "the exact text naming this project"}}
+      "year": null, "quote": "at most 120 characters copied from the document"}}
   ],
   "locations": ["cities or regions where it states it builds"],
   "directors": [{{"name": "person name exactly as printed", "role": "if printed, or null"}}],
@@ -77,7 +86,9 @@ Rules:
 - `yearsExperience` only when the document states a number. Do not calculate it
   from a founding year.
 - `completedProjects` only for projects the document presents as delivered or built,
-  not for the current development being marketed.
+  not for the current development being marketed. Return at most 12, the most
+  significant, and keep every quote under 120 characters. A long list is why an
+  answer is cut off mid-object, which loses the whole reading.
 - Every project and the years claim must carry the exact text it came from.
 """
 
@@ -94,11 +105,13 @@ def _complete(prompt: str) -> dict | None:
     try:
         response, _provider = llm_chain.chat(
             messages=[{"role": "user", "content": prompt}],
-            # A CV with many projects overruns a small budget and the provider
-            # truncates the JSON mid-object, which reads as "not a CV". The
-            # schema is bounded (12 projects, 12 directors), so this is sized to
-            # the schema rather than to a guess.
-            payload={"response_format": {"type": "json_object"}, "max_tokens": 6000},
+            # This budget covers *reasoning plus answer* on the models in the
+            # chain, and one CV was observed spending ~7.7 KB on reasoning alone
+            # before emitting a single brace. A small ceiling therefore truncates
+            # the JSON mid-object and loses the whole reading, which is why the
+            # first pass kept reporting "not valid JSON". Sized to the reasoning
+            # behaviour actually measured, not to the output schema's length.
+            payload={"response_format": {"type": "json_object"}, "max_tokens": 32000},
             timeout=240,
         )
     except llm_chain.LLMUnavailable as error:
@@ -154,9 +167,25 @@ class DeveloperCVError(RuntimeError):
 
 
 def looks_like_filing(text: str, name: str = "") -> bool:
-    """Whether a "developer profile" is really a tax or filing document."""
-    probe = f"{name}\n{text}".casefold()[:8000]
-    return any(marker in probe for marker in _FILING_MARKERS)
+    """Whether a "developer profile" is really a tax or filing document.
+
+    Narrow on purpose, and only used to skip the *obvious* misfile. A tax record
+    opens with a fiscal heading; nothing else here is guessed, because a broad
+    rule refused real CVs such as `CV CENTURMEX.pdf` (which prints an RFC) and
+    `ID DESARROLLADOR.pdf` (a profile whose text opens on images).
+
+    A document this cannot settle is read normally: the prompt already refuses a
+    non-CV with `isDeveloperCV: false`, and the model sees the whole page rather
+    than a keyword list. Failing open is right here — the cost of reading a
+    filing is one wasted call, and the answer is dropped; the cost of wrongly
+    refusing a CV is a lost developer.
+    """
+    opening = " ".join(str(text or "").split())[:400]
+    if _FILING_OPENING.match(opening):
+        # The filename can only save a document that announces itself as a CV.
+        return not re.search(r"\bc\.?v\.?\b|curriculum|curriculo|curr[ií]culum",
+                             str(name or ""), re.I)
+    return False
 
 
 def _load_text(document: dict) -> str:
@@ -228,7 +257,7 @@ def parse_answer(answer: dict, text: str) -> dict | None:
             "name": name[:160],
             "location": " ".join(str(item.get("location") or "").split())[:120] or None,
             "year": item.get("year") if isinstance(item.get("year"), int) else None,
-            "quote": quote[:400],
+            "quote": quote[:160],
         })
 
     directors = []
@@ -256,7 +285,9 @@ def parse_answer(answer: dict, text: str) -> dict | None:
         "years_experience": years,
         "years_experience_quote": years_quote,
         "founded_year": answer.get("foundedYear") if isinstance(answer.get("foundedYear"), int) else None,
-        "completed_projects": projects,
+        # Bounded on write as well as in the prompt: the entity needs the count
+        # and a few names, not an exhaustive portfolio.
+        "completed_projects": projects[:12],
         "locations": [" ".join(str(v).split())[:80] for v in (answer.get("locations") or [])
                       if str(v).strip()][:12],
         "directors": directors[:12],

@@ -1400,6 +1400,51 @@ def get_developer(slug: str) -> dict | None:
     return result
 
 
+def delete_developers(slugs: list[str]) -> int:
+    """Delete developer rows by slug. Findings and CV reads cascade with them."""
+    if not slugs:
+        return 0
+    removed = 0
+    with transaction() as conn:
+        for slug in slugs:
+            cur = conn.execute("DELETE FROM developers WHERE slug=?", (str(slug),))
+            removed += cur.rowcount
+    return removed
+
+
+def fold_developer_entities(folds: list[dict]) -> int:
+    """Point duplicate developer rows at the entity that keeps their key.
+
+    The row is deleted, not merged: it was created by a spelling the merge rule
+    now rejects, and nothing references it yet — findings and CV reads never
+    existed for it. The canonical row keeps its key and its evidence, and its
+    aliases record the spelling that folded into it, so the fold is visible.
+    """
+    if not folds:
+        return 0
+    folded = 0
+    now = _now()
+    with transaction() as conn:
+        for fold in folds:
+            duplicate = str(fold.get("duplicate") or "")
+            keep_slug = str(fold.get("keep") or "")
+            if not duplicate or not keep_slug or duplicate == keep_slug:
+                continue
+            keep = conn.execute("SELECT aliases_json FROM developers WHERE slug=?",
+                                (keep_slug,)).fetchone()
+            if not keep:
+                continue
+            aliases = _decode_json(keep["aliases_json"]) or []
+            for name in fold.get("names") or []:
+                if name and name not in aliases:
+                    aliases.append(name)
+            conn.execute("UPDATE developers SET aliases_json=?, updated_at=? WHERE slug=?",
+                         (json.dumps(sorted(aliases), sort_keys=True), now, keep_slug))
+            conn.execute("DELETE FROM developers WHERE slug=?", (duplicate,))
+            folded += 1
+    return folded
+
+
 def get_developer_by_key(key: str) -> dict | None:
     row = get_conn().execute(
         "SELECT slug FROM developers WHERE normalized_name=?", (key,)

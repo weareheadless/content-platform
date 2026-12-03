@@ -55,6 +55,48 @@ class IdentityTest(unittest.TestCase):
             self.assertEqual(developer._clean_name(name), name)
 
 
+class MergeTest(unittest.TestCase):
+    """Two spellings of one company merge; two companies sharing a place do not."""
+
+    def test_an_expanded_name_is_one_company(self):
+        for left, right in (
+            ("ACU Desarrollos", "ACU Developments"),
+            ("GIRA®", "GIRA® Capital Inmobiliario"),
+            ("EKAB TULUM", "Grupo Ekab Tulum"),
+            ("Mangrove", "Mangrove Partners"),
+        ):
+            self.assertTrue(developer.same_developer(left, right),
+                            f"{left!r} and {right!r} are one company")
+
+    def test_a_name_made_only_of_business_words_is_not_an_entity(self):
+        """`Inversiones Capital` reduces to `capital` and named nobody.
+
+        An earlier merge folded 3L.CAPITAL, Blanca Capital, Eleva Capital and GIRA
+        onto it, which is how four real companies became one.
+        """
+        self.assertIsNone(developer._clean_name("Inversiones Capital"))
+        self.assertFalse(developer.same_developer("Inversiones Capital",
+                                                  "GIRA® Capital Inmobiliario"))
+
+    def test_a_business_word_alone_does_not_identify(self):
+        self.assertFalse(developer.same_developer("GRUPO URBANA",
+                                                  "GRUPO CONTRATA URBANA"))
+
+    def test_a_shared_place_name_does_not_merge_two_companies(self):
+        """`Tulum Real Estate` and `Tulum Developments` are not the same business.
+
+        The write-path matcher (`developer.developer_names_match`) is permissive on
+        purpose and would merge these; creating entities needs the stricter rule.
+        """
+        for left, right in (
+            ("Tulum Real Estate", "Tulum Developments"),
+            ("Tulum", "Tulum Developments"),
+            ("Grupo Ekab Tulum", "Grupo MDC"),
+        ):
+            self.assertFalse(developer.same_developer(left, right),
+                             f"{left!r} and {right!r} must stay apart")
+
+
 class EvidenceTest(unittest.TestCase):
     def test_a_developer_never_comes_from_a_marketer(self):
         """The marketer column is never read as a developer name.
