@@ -13,9 +13,11 @@ only by the crawler / scanner / extractor scripts and read by the MCP server.
 """
 import json
 import hashlib
+import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -801,6 +803,33 @@ def init_db() -> None:
             as_of          TEXT NOT NULL,
             updated_at     TEXT NOT NULL
         );
+        /* A developer is an entity derived from `developments.marketer`, not a
+           second source of truth. The raw string stays on the development so a
+           re-extraction never loses what the document actually said; this table
+           is the normalised identity that lets one developer own many listings.
+
+           `slug` is deliberately stable and derived from the name, because it
+           becomes a public URL and a relation target. */
+        CREATE TABLE IF NOT EXISTS developers (
+            slug            TEXT PRIMARY KEY,
+            name            TEXT NOT NULL,
+            /* The identifying words of the name, sorted. Equality here is what
+               merges "SIMCA" with "SIMCA Desarrollos" into one developer. */
+            normalized_name TEXT NOT NULL,
+            aliases_json    TEXT NOT NULL DEFAULT '[]',
+            /* Which document first stated this name, and how. A wrong
+               attribution must be traceable rather than silently applied. */
+            evidence_json   TEXT,
+            as_of           TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_developers_normalized
+            ON developers(normalized_name);
+        /* `developments.marketer` is the evidence; this is the link. A row exists
+           only while the development's marketer still normalises to it, so a
+           corrected spelling moves the development rather than duplicating the
+           developer. */
         CREATE TABLE IF NOT EXISTS market_trends (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             city_name     TEXT NOT NULL,
@@ -1297,6 +1326,58 @@ def update_development_fields(slug: str, fields: dict,
     )
     get_conn().commit()
     return cur.rowcount > 0
+
+
+def upsert_developer_entity(*, key: str, slug: str, name: str, evidence: dict | None = None) -> dict:
+    """Create or refresh one developer derived from a document.
+
+    Keyed on the identifying words of the name, so a re-extraction that changes
+    the spelling ("SIMCA" -> "SIMCA Desarrollos") updates the same entity instead
+    of creating a second one. The first non-empty evidence is kept: it records
+    which document first established the attribution.
+    """
+    if not key or not slug or not name:
+        raise ValueError("a developer needs a key, a slug and a name")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO developers (slug, name, normalized_name, aliases_json, evidence_json, as_of, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(slug) DO UPDATE SET
+                 name=excluded.name, normalized_name=excluded.normalized_name,
+                 updated_at=excluded.updated_at""",
+            (slug, name, key, json.dumps([], sort_keys=True),
+             json.dumps(evidence, sort_keys=True) if evidence else None, now, now, now),
+        )
+    return get_developer(slug) or {}
+
+
+def get_developer(slug: str) -> dict | None:
+    row = get_conn().execute("SELECT * FROM developers WHERE slug=?", (slug,)).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["aliases"] = _decode_json(result.pop("aliases_json", None)) or []
+    result["evidence"] = _decode_json(result.pop("evidence_json", None)) or {}
+    return result
+
+
+def get_developer_by_key(key: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT slug FROM developers WHERE normalized_name=?", (key,)
+    ).fetchone()
+    return get_developer(row["slug"]) if row else None
+
+
+def list_developers() -> list[dict]:
+    rows = get_conn().execute("SELECT * FROM developers ORDER BY name COLLATE NOCASE").fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["aliases"] = _decode_json(item.pop("aliases_json", None)) or []
+        item["evidence"] = _decode_json(item.pop("evidence_json", None)) or {}
+        result.append(item)
+    return result
 
 
 def get_development_sale_class(slug: str) -> dict | None:
@@ -4278,6 +4359,23 @@ def record_market_signal(item: dict) -> bool:
             ),
         )
     return cur.rowcount > 0
+
+
+def backfill_developer_columns() -> None:
+    """Add the developer columns to a table created before they existed.
+
+    `CREATE TABLE IF NOT EXISTS` in `init_db` cannot add a column, so a shape
+    change on an existing database needs its own pass. Kept separate and
+    idempotent so it is safe to call on every start.
+    """
+    conn = get_conn()
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(developers)")}
+    if not existing:
+        return
+    for column, definition in (("evidence_json", "TEXT"), ("as_of", "TEXT")):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE developers ADD COLUMN {column} {definition}")
+    conn.commit()
 
 
 def db_development_exists(dev_slug: str) -> bool:
