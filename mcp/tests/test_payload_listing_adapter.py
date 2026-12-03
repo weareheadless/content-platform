@@ -138,5 +138,45 @@ class ReceiptTest(unittest.TestCase):
         self.assertIn("receiptError", result)
 
 
+class UpdateTest(unittest.TestCase):
+    def test_a_second_publish_updates_instead_of_colliding(self):
+        """The product is keyed by slug; a re-publish must not fail on 409."""
+        existing = {"id": "prod-9", "slug": "test-dev-playa-del-carmen"}
+        with mock.patch.object(payload_listing, "_existing_product", return_value=existing), \
+             mock.patch.object(payload_listing, "read",
+                               return_value={"documentHash": "h"}), \
+             mock.patch.object(payload_listing, "call",
+                               return_value=(200, {"document": {"id": "prod-9"}})) as call, \
+             mock.patch("mcp_server.db.record_publication", return_value={"id": 1}):
+            payload_listing.write_listing(
+                _dev(), _payload(), [], "bearer", publish=False, logger=lambda *_: None,
+            )
+        operations = [c.args[1]["operation"] for c in call.call_args_list
+                      if isinstance(c.args[1], dict) and "operation" in c.args[1]]
+        self.assertIn("update", operations)
+        # The product is updated, never re-created; attribute creates are expected.
+        product_operations = [
+            c.args[1]["operation"] for c in call.call_args_list
+            if isinstance(c.args[1], dict)
+            and (c.args[1].get("data") or {}).get("collection") is None
+            and (c.args[1].get("data") or {}).get("slug") == existing["slug"]
+        ]
+        self.assertEqual(product_operations, ["update"])
+
+    def test_a_new_listing_is_created(self):
+        with mock.patch.object(payload_listing, "_existing_product", return_value=None), \
+             mock.patch.object(payload_listing, "read",
+                               return_value={"documentHash": "h"}), \
+             mock.patch.object(payload_listing, "call",
+                               return_value=(200, {"document": {"id": "prod-new"}})) as call, \
+             mock.patch("mcp_server.db.record_publication", return_value={"id": 1}):
+            payload_listing.write_listing(
+                _dev(), _payload(), [], "bearer", publish=False, logger=lambda *_: None,
+            )
+        operations = [c.args[1]["operation"] for c in call.call_args_list
+                      if isinstance(c.args[1], dict) and "operation" in c.args[1]]
+        self.assertIn("create", operations)
+
+
 if __name__ == "__main__":
     unittest.main()

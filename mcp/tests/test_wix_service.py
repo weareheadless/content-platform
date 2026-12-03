@@ -454,6 +454,45 @@ class WixSyncWorkflowTest(unittest.TestCase):
         self.assertEqual(result[0]["alt"], "Furnished living room")
         save_cache.assert_called_once()
 
+    def test_one_failed_photo_does_not_block_the_rest_of_the_gallery(self):
+        """A listing with nine good images is publishable.
+
+        Measured 2026-12-03: `bojo-luxury` failed the whole sync because Wix could
+        not import one photo, although the file served 200 from the asset origin.
+        A gallery is a selection — refusing the listing leaves the page worse than
+        a partial gallery, and the failure is reported instead of hidden.
+        """
+        dev = {"slug": "bojo", "name": "Bojo"}
+        payload = {"gallery": [
+            {"name": "good-1.jpg", "url": "https://static.example/1.jpg", "caption": "One"},
+            {"name": "bad.jpg", "url": "https://static.example/bad.jpg", "caption": "Bad"},
+            {"name": "good-2.jpg", "url": "https://static.example/2.jpg", "caption": "Two"},
+        ]}
+        documents = [
+            {"drive_name": "good-1.jpg", "drive_file_id": "d1", "local_path": "/s/1.webp"},
+            {"drive_name": "bad.jpg", "drive_file_id": "d2", "local_path": "/s/bad.webp"},
+            {"drive_name": "good-2.jpg", "drive_file_id": "d3", "local_path": "/s/2.webp"},
+        ]
+
+        def import_media(url, alt, folder_id, headers, *, attempts=3):
+            if "bad" in url:
+                raise wix_service.WixSyncError("Wix could not import listing photo")
+            return {"id": f"file-{alt}", "url": "https://static.wixstatic.com/media/x.jpg",
+                    "displayName": alt, "parentFolderId": folder_id,
+                    "media": {"width": 10, "height": 10},
+                    "operationStatus": "READY", "sizeInBytes": 1}
+
+        with mock.patch.object(wix_service, "_ensure_wix_media_folder", return_value="f"), \
+             mock.patch.object(wix_service.db, "list_wix_media_cache", return_value=[]), \
+             mock.patch.object(wix_service.db, "get_documents", return_value=documents), \
+             mock.patch.object(wix_service.db, "get_wix_media_cache", return_value=None), \
+             mock.patch.object(wix_service.db, "save_wix_media_cache"), \
+             mock.patch.object(wix_service, "_import_wix_media", side_effect=import_media):
+            result = wix_service._gallery_items(dev, payload, {"Authorization": "t"})
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual([item["alt"] for item in result], ["One", "Two"])
+
     def test_cached_gallery_media_is_moved_and_cache_kept_in_project_folder(self):
         dev = {"slug": "aak-g01", "name": "AAK G01"}
         payload = {"gallery": [{

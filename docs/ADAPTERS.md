@@ -164,18 +164,26 @@ Use a fixture MCP payload and assert the exact target fields. Test:
 | `listing_slug(dev, bearer)` | `<mcp-slug>-<city>` |
 | `write_listing(dev, payload, images, bearer, publish=False)` | Create/update the product and facts |
 
-**Measured 2026-12-02.** This adapter is the cleanest of the three — its import
-closure is one module, with no extraction in it — and the least conformant to §1:
+**Measured 2026-12-03.** This adapter is the cleanest of the three — its import
+closure is one module, with no extraction in it — and it now conforms:
 
-- it writes **no `publication_revisions` row**, and `casamigo` is not in
-  `PUBLICATION_TARGETS`;
-- `listing_slug` performs an HTTP read of the tenant API to choose a slug, so field
-  mapping is not pure (§3.3);
-- there is no `wix_links`-equivalent local record of what was published, so
-  "which product is this development" is only answerable by the remote API.
+- `casamigo` is in `PUBLICATION_TARGETS` and every publish writes a
+  `publication_revisions` row with `content_hash` and `remote_item_id`;
+- `listing_slug` is pure without a bearer, so the field map does no I/O; the probe
+  for an existing product happens at publish time;
+- the CLI reads approved facts only (`build_payload(require_published=True)`);
+- a second publish **updates** the product instead of failing on the site's route
+  conflict, and re-signs gallery URLs so an expired payload does not 410.
 
-The Casamigo preview push (`ops/push_listing_preview.py`) bypasses it and reads the
-Webflow export. That path is migration-only and must be retired, not mirrored.
+One limitation worth knowing: **`productAttributes` cannot be queried on the
+gateway.** Listing the collection returns 500, `where[...]` and `slug=` are
+rejected, and a duplicate create returns 409 with no id. So attribute writes are
+create-or-already-exists: the fact is correct the first time and is not updated
+afterwards. Fixing that needs a gateway query, not an adapter change — reported
+here so the next person does not read 409 as a bug.
+
+`ops/push_listing_preview.py` bypasses the adapter and reads the Webflow export.
+That path is migration-only and must be retired, not mirrored.
 
 ### Wix — Susi Macdonald and rentals
 

@@ -266,19 +266,48 @@ def upload(source_url: str, alt: str, source_id: str, bearer: str) -> int | None
         return None
 
 
+def _existing_product(slug: str, bearer: str) -> dict | None:
+    """The draft product already published under this slug, if any."""
+    try:
+        body = read(f"/api/workspace/content?collection=products&slug={urllib.parse.quote(slug)}"
+                    "&locale=en&draft=true", bearer)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    document = body.get("document") or body
+    return document if document.get("id") else None
+
+
 def write_listing(dev: dict, payload: dict, images: list[dict], bearer: str,
                   publish: bool = False, logger=print) -> dict:
-    """Create or refresh the listing as a draft; publish only when asked."""
+    """Create or refresh the listing as a draft; publish only when asked.
+
+    The product is keyed by slug, so a second publish updates the draft that
+    already exists instead of failing on the site's route-conflict check.
+    """
     price_minor, price_max = usd_price(payload.get("structured") or {}, dev)
     product = build_product(dev, payload, price_minor, listing_slug(dev, bearer))
-    status, body = call("/api/workspace/content", {
-        "operation": "create", "collection": "products", "locale": "en", "data": product}, bearer)
-    if status not in (200, 201):
-        raise RuntimeError(f"product create failed {status}: {text(body.get('message'))[:200]}")
+    existing = _existing_product(product["slug"], bearer)
+    if existing:
+        status, body = call("/api/workspace/content", {
+            "operation": "update", "collection": "products", "locale": "en",
+            "id": existing["id"],
+            "expectedHash": (read(
+                f"/api/workspace/content?collection=products&id={existing['id']}"
+                "&locale=en&draft=true", bearer))["documentHash"],
+            "data": product}, bearer)
+        if status != 200:
+            raise RuntimeError(f"product update failed {status}: {text(body.get('message'))[:200]}")
+    else:
+        status, body = call("/api/workspace/content", {
+            "operation": "create", "collection": "products", "locale": "en", "data": product}, bearer)
+        if status not in (200, 201):
+            raise RuntimeError(f"product create failed {status}: {text(body.get('message'))[:200]}")
     document = body.get("document") or {}
-    product_id = document.get("id")
+    product_id = document.get("id") or (existing or {}).get("id")
     if not product_id:
-        raise RuntimeError("product create returned no id")
+        raise RuntimeError("product write returned no id")
 
     gallery: list[int] = []
     for index, image in enumerate(images[:10]):
@@ -299,11 +328,19 @@ def write_listing(dev: dict, payload: dict, images: list[dict], bearer: str,
 
     written = 0
     for fact in build_facts(dev, payload, price_minor):
-        payload = {"product": product_id, "key": fact["key"], "label": fact["en"],
-                   "valueType": fact["type"], "group": "facts", "filterable": fact["filterable"],
-                   "unit": fact["unit"], ("valueText" if fact["type"] == "text" else "valueNumber"): fact["value"]}
+        attribute = {"product": product_id, "key": fact["key"], "label": fact["en"],
+                     "valueType": fact["type"], "group": "facts", "filterable": fact["filterable"],
+                     "unit": fact["unit"], ("valueText" if fact["type"] == "text" else "valueNumber"): fact["value"]}
+        # Attributes are keyed by (product, key) on the gateway, but the site does
+        # not expose a working query for them — listing the collection returns 500
+        # and every filter shape is rejected. So a create is attempted and a route
+        # collision means the fact is already there, which is the correct state.
         status, body = call("/api/workspace/content", {
-            "operation": "create", "collection": "productAttributes", "locale": "en", "data": payload}, bearer)
+            "operation": "create", "collection": "productAttributes", "locale": "en",
+            "data": attribute}, bearer)
+        if status == 409:
+            logger(f"  attribute {fact['key']} already exists; left unchanged")
+            continue
         if status not in (200, 201):
             raise RuntimeError(f"attribute {fact['key']} failed {status}: {text(body.get('message'))[:200]}")
         attribute_id = (body.get("document") or {}).get("id")

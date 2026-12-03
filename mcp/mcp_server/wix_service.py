@@ -948,6 +948,7 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
     documents = db.get_documents(dev["slug"])
     by_name = {str(doc.get("drive_name") or ""): doc for doc in documents if doc.get("local_path")}
     result = []
+    failed_media: list[str] = []
     for index, image in enumerate(images[:config.LISTING_GALLERY_IMAGE_LIMIT]):
         name = str(image.get("name") or "").strip()
         url = str(image.get("url") or "").strip()
@@ -978,7 +979,17 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
                     name, dev["slug"],
                 )
                 continue
-            file_data = _import_wix_media(source_url, alt, folder_id, headers)
+            file_data = {}
+            try:
+                file_data = _import_wix_media(source_url, alt, folder_id, headers)
+            except WixSyncError as exc:
+                # One unimportable photo must not block a listing that has others.
+                # The gallery is a selection, and a listing with nine good images
+                # is publishable; refusing it leaves the page worse than a partial
+                # gallery, and the failure is reported instead of hidden.
+                log.warning("Skipping Wix photo %r for %s: %s", alt, dev["slug"], exc)
+                failed_media.append(alt)
+                continue
             image_uri = _image_uri(file_data, f"{dev['slug']}-{index + 1}")
             db.save_wix_media_cache(
                 dev["slug"], source_key, site_id=config.WIX_LISTINGS_SITE_ID,
@@ -997,6 +1008,12 @@ def _gallery_items(dev: dict, payload: dict, headers: dict) -> list[dict]:
             "slug": re.sub(r"[^a-zA-Z0-9]+", "-", f"{dev['slug']}-{index + 1}").strip("-").lower(),
             "settings": {},
         })
+    if failed_media:
+        log.warning(
+            "%s: %d of %d Wix photos could not be imported (%s)",
+            dev["slug"], len(failed_media), len(result) + len(failed_media),
+            "; ".join(failed_media[:3]),
+        )
     return result
 
 

@@ -22,9 +22,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import catalog, db, payload_listing  # noqa: E402
 
 
-def image_documents(gallery: list[dict]) -> list[dict]:
-    """The MCP gallery, already filtered to marketing renders and photos."""
-    return [item for item in gallery if str(item.get("url") or "").strip()]
+def image_documents(gallery: list[dict], slug: str = "") -> list[dict]:
+    """The MCP gallery, with a source URL that can be fetched right now.
+
+    The gallery's `url` is signed with a short expiry, so a job that reuses a
+    pinned payload later gets HTTP 410 and a missing photo. That is the same bug
+    the Wix adapter hits (`_fresh_media_url`); the fix is to re-sign from the
+    local file, and only fall back to the stored URL while its signature is valid.
+    """
+    import re
+    import time
+    from mcp_server import db, links
+
+    by_name = {str(doc.get("drive_name") or ""): doc
+               for doc in db.get_documents(slug) if doc.get("local_path")} if slug else {}
+    fresh = []
+    for item in gallery:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        doc = by_name.get(str(item.get("name") or "")) or {}
+        local = str(doc.get("local_path") or "").strip()
+        if local:
+            signed = links.make_document_url(local)
+            if signed.startswith("http"):
+                fresh.append({**item, "url": signed})
+                continue
+        expiry = re.search(r"[?&]exp=(\d+)", url)
+        if expiry and int(expiry.group(1)) <= time.time() + 60:
+            continue
+        fresh.append(item)
+    return fresh
 
 
 def main() -> int:
@@ -47,7 +75,7 @@ def main() -> int:
               file=sys.stderr)
         return 3
     structured = payload.get("structured") or {}
-    images = image_documents(payload.get("gallery") or [])
+    images = image_documents(payload.get("gallery") or [], dev["slug"])
 
     price_minor, _ = payload_listing.usd_price(structured, dev)
     bearer = payload_listing.token()
