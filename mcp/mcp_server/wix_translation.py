@@ -41,6 +41,10 @@ LISTING_TYPE_LABELS = {
     "preventa": "Preventa",
     "resale": "Reventa", "re-sale": "Reventa", "re sale": "Reventa",
     "reventa": "Reventa",
+    # Finished and sold by the developer: "Entrega inmediata" is the phrase the
+    # Spanish market uses, not "Reventa", which would mean an owner is selling.
+    "forsale": "Entrega inmediata", "for-sale": "Entrega inmediata",
+    "for sale": "Entrega inmediata", "completed": "Entrega inmediata",
     "rental": "Renta", "rent": "Renta", "renta": "Renta",
 }
 CATEGORY_LABELS = {"luxury": "LUJO", "lujo": "LUJO"}
@@ -487,7 +491,7 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
             "refusing to invent listing content"
         )
     listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
-    if listing_type not in {"Resale", "Presale", "Rental"}:
+    if listing_type not in {"Resale", "Presale", "ForSale", "Rental"}:
         raise WixTranslationError(
             "Only sale or rental listings can be translated; this listing is "
             f"{listing_type or 'unclassified'}"

@@ -1648,7 +1648,14 @@ def _seo_title(dev: dict, source: dict) -> str:
 def _seo_meta(dev: dict, source: dict) -> str:
     details = str(source.get("details") or "")
     name, city = source["development_name"], source["city"]
-    status = str(source.get("listing_type") or "").strip().lower()
+    # A reader-facing sentence, so the class is spelled the way the market writes
+    # it: "forsale" is an internal value, and printing it produced
+    # "Akua forsale condo in Tulum".
+    status = {
+        "presale": "presale", "resale": "resale",
+        "forsale": "move-in ready", "for-sale": "move-in ready",
+        "rental": "rental",
+    }.get(str(source.get("listing_type") or "").strip().casefold(), "")
     size = source.get("size_m2_min")
     lot_size = source.get("lot_area_m2_min")
     unit_types = str(source.get("unit_types") or "")

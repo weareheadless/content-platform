@@ -360,6 +360,12 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
                 catalog.extract_info,
                 "get_extractions_for_dev",
                 return_value=extractions,
+            ), mock.patch.object(
+                # The catalogue is not isolated from these tests: a slug that
+                # collides with a real development picks up its stored sale class,
+                # which is a *later* reading of the same documents and correctly
+                # outranks this fixture. Clear it so the fixture is what is tested.
+                catalog.db, "get_development_sale_class", return_value=None,
             ):
                 structured = catalog._build_structured("musa-del-puerto", [technical])
 

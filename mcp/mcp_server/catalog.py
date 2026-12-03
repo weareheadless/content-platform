@@ -623,6 +623,39 @@ class DevelopmentNotPublished(RuntimeError):
         )
 
 
+def _apply_sale_class(slug: str, payload: dict) -> dict:
+    """Overlay the document-read sale class on a pinned payload.
+
+    A publication is an immutable snapshot of what was sent, so it cannot carry a
+    class that was read afterwards. Sale class is a *reading* of the same source
+    documents, not a new extraction: re-running it does not make the payload stale,
+    but leaving it out of the pinned copy makes the adapter disagree with the
+    catalogue. Measured on `akua`: the catalogue said `completed`, the pinned
+    payload had no class, and the site would have been told `presale`.
+
+    Applied on read rather than by rewriting the publication, so a re-read never
+    looks like a republish.
+    """
+    fact = db.get_development_sale_class(slug)
+    if not fact or not fact.get("sale_class"):
+        return payload
+    structured = dict(payload.get("structured") or {})
+    development_row = db.get_development(slug) or {}
+    operator_resale = str(development_row.get("status") or "").strip().casefold() in {
+        "resale", "re-sale", "reventa",
+    }
+    if operator_resale:
+        return payload
+    structured["listing_type"] = {
+        "presale": "Presale", "completed": "ForSale", "resale": "Resale",
+    }.get(str(fact["sale_class"]).casefold())
+    structured["sale_class"] = fact["sale_class"]
+    structured["sale_class_evidence"] = fact.get("evidence") or []
+    result = dict(payload)
+    result["structured"] = structured
+    return result
+
+
 def build_payload(dev: dict, lead_id: int | None = None, *,
                   include_published: bool = True,
                   require_published: bool = False) -> dict:
@@ -645,7 +678,9 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                     key: value for key, value in published["payload"].items()
                     if key != "_source_manifest"
                 }
-                return _filter_private_source_files(dev["slug"], payload)
+                return _filter_private_source_files(
+                    dev["slug"], _apply_sale_class(dev["slug"], payload),
+                )
         except Exception:
             # The publication tables are additive; a legacy process may call
             # the catalog before the migration has run.
@@ -1141,7 +1176,7 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
             and data.get("listing_type_basis")
             == "unit_for_sale_ready_for_occupancy"
         )
-        if (listing_type_value in {"Resale", "Presale"}
+        if (listing_type_value in {"Resale", "Presale", "ForSale"}
                 and source_text
                 and (extraction_type in {
                     "brochure", "price_list", "availability_map",
@@ -1686,7 +1721,7 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     confidence = min(confidences) if confidences else None
     listing_type_values = {
         item.get("value") for item in listing_type_observations
-        if item.get("value") in {"Resale", "Presale"}
+        if item.get("value") in {"Resale", "Presale", "ForSale"}
     }
     listing_type = next(iter(listing_type_values)) if len(listing_type_values) == 1 else None
     listing_type_conflicts = list(source_listing_type_conflicts)
