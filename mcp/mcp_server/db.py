@@ -830,6 +830,17 @@ def init_db() -> None:
            only while the development's marketer still normalises to it, so a
            corrected spelling moves the development rather than duplicating the
            developer. */
+        /* Whether a development's own source is still sharing it. Separate from
+           `lifecycle_state` on purpose: a source going quiet is not an owner
+           decision to retire the listing, and the two must never be conflated. */
+        CREATE TABLE IF NOT EXISTS development_source_state (
+            dev_slug         TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,
+            state            TEXT NOT NULL,
+            reason           TEXT,
+            as_of            TEXT NOT NULL,
+            canonical_source TEXT,
+            updated_at       TEXT NOT NULL
+        );
         /* A developer CV, read once per prompt version. Kept separate from
            `extracted` because a CV describes the company, not the development,
            and it is evidence for the developer entity rather than a listing fact. */
@@ -4570,6 +4581,78 @@ def release_developer_finding(slug: str, url: str, *, reviewer: str) -> dict:
     if not cur.rowcount:
         raise ValueError(f"no finding for {slug} at {url}")
     return get_developer_finding(slug, url) or {}
+
+
+def mark_development_source_stale(slug: str, *, reason: str, as_of: str | None,
+                                  canonical_source: str) -> dict:
+    """Record that a development's source stopped sharing. Never removes it.
+
+    `data_state` becomes `frozen`, which is what the freshness gate reads to say
+    "current information is not available". `lifecycle_state`, `seed_policy` and
+    the drive mapping are deliberately untouched: the listing stays published and
+    can recover the moment the source shares again.
+    """
+    now = _now()
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT data_state, lifecycle_state FROM developments WHERE slug=?", (slug,)
+        ).fetchone()
+        if not row:
+            raise ValueError(f"unknown development: {slug}")
+        # Never resurrect an archived row: archival is an owner decision, and a
+        # sync that flipped it back to active would undo one silently.
+        if (row["lifecycle_state"] or "active") == "archived":
+            return {"changed": False, "data_state": row["data_state"],
+                    "reason": "archived by an owner; a source sync has no opinion"}
+        conn.execute(
+            """UPDATE developments SET data_state='frozen', updated_at=?
+               WHERE slug=? AND COALESCE(data_state,'') != 'frozen'""",
+            (now, slug),
+        )
+        conn.execute(
+            """INSERT INTO development_source_state
+               (dev_slug, state, reason, as_of, canonical_source, updated_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 state=excluded.state, reason=excluded.reason, as_of=excluded.as_of,
+                 canonical_source=excluded.canonical_source, updated_at=excluded.updated_at""",
+            (slug, "stale", reason, as_of or now, canonical_source, now),
+        )
+    return {"changed": True, "data_state": "frozen", "reason": reason}
+
+
+def mark_development_source_present(slug: str) -> dict:
+    """Record that a development's source is sharing again, and unfreeze it."""
+    now = _now()
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT data_state FROM developments WHERE slug=?", (slug,)
+        ).fetchone()
+        if not row:
+            raise ValueError(f"unknown development: {slug}")
+        previous = str(row["data_state"] or "")
+        if previous == "frozen":
+            conn.execute(
+                "UPDATE developments SET data_state='current', updated_at=? WHERE slug=?",
+                (now, slug))
+        conn.execute(
+            """INSERT INTO development_source_state
+               (dev_slug, state, reason, as_of, canonical_source, updated_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 state=excluded.state, reason=excluded.reason, as_of=excluded.as_of,
+                 updated_at=excluded.updated_at""",
+            (slug, "present", "shared again in the latest crawl", now,
+             str(conn.execute("SELECT COALESCE(canonical_source, source, '') FROM developments WHERE slug=?",
+                              (slug,)).fetchone()[0] or ""), now),
+        )
+    return {"changed": previous == "frozen", "data_state": "current" if previous == "frozen" else previous}
+
+
+def get_development_source_state(slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM development_source_state WHERE dev_slug=?", (slug,)).fetchone()
+    return dict(row) if row else None
 
 
 def db_development_exists(dev_slug: str) -> bool:

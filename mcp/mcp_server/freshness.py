@@ -96,8 +96,26 @@ def newest_evidence(slug: str) -> dict:
 
 
 def state_for(slug: str, *, now: datetime | None = None) -> dict:
-    """The freshness state of one development, with the date it rests on."""
+    """The freshness state of one development, with the date it rests on.
+
+    A development whose source stopped sharing is expired regardless of the age of
+    its documents: we cannot know whether what we hold is still true, and pretending
+    a recent-looking file is current is the failure this gate exists to prevent.
+    """
     now = now or datetime.now(timezone.utc)
+    source = db.get_development_source_state(slug) or {}
+    if source.get("state") == "stale":
+        return {
+            "state": EXPIRED,
+            "as_of": source.get("as_of"),
+            "age_days": None,
+            "document": None,
+            "doc_type": None,
+            "reason": source.get("reason") or "the source is not sharing this development",
+            "verdict_allowed": False,
+            "source_state": "stale",
+            "text": STATE_TEXT[EXPIRED].format(as_of=source.get("as_of") or ""),
+        }
     evidence = newest_evidence(slug)
     if not evidence:
         return {"state": EXPIRED, "as_of": None, "age_days": None,
