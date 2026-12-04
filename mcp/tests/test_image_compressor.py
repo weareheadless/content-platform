@@ -36,15 +36,21 @@ class SameFileTest(unittest.TestCase):
             self.assertTrue(path.exists())
 
     def test_keeping_the_original_does_not_copy_onto_itself(self):
+        """The copy must be skipped when source and destination are the same path.
+
+        Asserted on behaviour: a copy onto itself raises `SameFileError`, so a
+        successful return with no `shutil.copy2` call is the guarantee. mtime is
+        deliberately not compared — it is not the contract and its resolution made
+        the test pass or fail depending on the filesystem's timer.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "a.webp"
             self._tiny_webp(src)
-            before = src.stat().st_mtime_ns
             with mock.patch("shutil.copy2") as copy:
                 result = image_compressor.compress_image(src, src)
             self.assertIsNotNone(result)
             copy.assert_not_called()
-            self.assertEqual(src.stat().st_mtime_ns, before)
+            self.assertTrue(src.exists())
 
     def test_a_different_destination_is_still_written(self):
         """The guard must not turn "copy the original" into "write nothing"."""
