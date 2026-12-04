@@ -54,8 +54,13 @@ def compress_image(src: Path, dst: Path) -> Path | None:
         log.info(f"Compressed {src.name}: {orig_size // 1024}KB -> {comp_size // 1024}KB (webp)")
     else:
         tmp.unlink()
-        # Not worth converting — copy original as-is.
-        import shutil
-        shutil.copy2(src, dst)
+        # Not worth converting — keep the original. The source may already be the
+        # destination: a Drive file that arrives as `.webp` gives
+        # `result.with_suffix(".webp") == result`, and copying a file onto itself
+        # raises SameFileError. That one file then failed every scan cycle for
+        # days and turned healthy runs into failures.
+        if src != dst:
+            import shutil
+            shutil.copy2(src, dst)
         log.info(f"Kept original {src.name} (webp not smaller)")
     return dst

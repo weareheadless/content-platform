@@ -68,5 +68,53 @@ class NoticeTest(unittest.TestCase):
         self.assertNotEqual(source_presence.notice("en"), source_presence.notice("es"))
 
 
+class PartialCrawlTest(unittest.TestCase):
+    """A crawl that did not look must not be read as sources going quiet.
+
+    This is not hypothetical: reconciling against a one-slug set marked 634
+    developments stale in the live catalog. The damage looked exactly like a real
+    finding, which is what makes a coverage floor necessary rather than a
+    convention.
+    """
+
+    def _rows(self, count):
+        return [{"slug": f"dev-{i}", "canonical_source": "basetotal",
+                 "source": "basetotal", "data_state": "current"} for i in range(count)]
+
+    def test_a_partial_crawl_is_refused_and_writes_nothing(self):
+        from unittest import mock
+        with mock.patch.object(source_presence.db, "get_conn") as conn, \
+             mock.patch.object(source_presence.db, "mark_development_source_stale") as stale, \
+             mock.patch.object(source_presence.db, "mark_development_source_present") as present:
+            conn.return_value.execute.return_value = self._rows(100)
+            with self.assertRaises(source_presence.SourceStateError):
+                source_presence.refresh_from_root({"dev-0"})
+        stale.assert_not_called()
+        present.assert_not_called()
+
+    def test_a_full_crawl_is_accepted(self):
+        from unittest import mock
+        rows = self._rows(10)
+        with mock.patch.object(source_presence.db, "get_conn") as conn, \
+             mock.patch.object(source_presence.db, "mark_development_source_stale"), \
+             mock.patch.object(source_presence.db, "mark_development_source_present"):
+            conn.return_value.execute.return_value = rows
+            result = source_presence.refresh_from_root({r["slug"] for r in rows})
+        self.assertEqual(result["counts"]["present"], 10)
+        self.assertEqual(result["counts"]["stale"], 0)
+
+    def test_dry_run_never_writes(self):
+        from unittest import mock
+        rows = self._rows(10)
+        with mock.patch.object(source_presence.db, "get_conn") as conn, \
+             mock.patch.object(source_presence.db, "mark_development_source_stale") as stale, \
+             mock.patch.object(source_presence.db, "mark_development_source_present") as present:
+            conn.return_value.execute.return_value = rows
+            result = source_presence.refresh_from_root({"dev-0"}, dry_run=True)
+        stale.assert_not_called()
+        present.assert_not_called()
+        self.assertEqual(result["counts"]["stale"], 9)
+
+
 if __name__ == "__main__":
     unittest.main()

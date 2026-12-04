@@ -1856,7 +1856,24 @@ def summary() -> dict:
                 "states": _counts(all_rows, "source_state"),
             },
             "mcp_states": _counts(all_rows, "mcp_state"),
-            "webflow_states": _counts(all_rows, "webflow_state")}
+            "webflow_states": _counts(all_rows, "webflow_state"),
+            "funnel": _funnel_safe()}
+
+
+def _funnel_safe() -> dict | None:
+    """The funnel, or None if it cannot be computed.
+
+    Monitoring must never take the Operations overview down: the funnel is the
+    best description of where the pipeline stands, and a failure inside it is a
+    reason to show no funnel, not a reason to hide every other count.
+    """
+    try:
+        from . import pipeline_funnel
+        return {**pipeline_funnel.funnel(),
+                "monotonic_problems": pipeline_funnel.monotonic_problems()}
+    except Exception:
+        log.exception("pipeline funnel unavailable")
+        return None
 
 
 def _counts(rows: list[dict], key: str) -> dict:

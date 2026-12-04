@@ -97,13 +97,41 @@ def mark_stale(slug: str, *, reason: str, as_of: str | None = None) -> dict:
     return {"slug": slug, "state": STALE, **state}
 
 
-def refresh_from_root(root_slugs: set[str], *, as_of: str | None = None) -> dict:
+def refresh_from_root(root_slugs: set[str], *, as_of: str | None = None,
+                      minimum_coverage: float = 0.5,
+                      dry_run: bool = False) -> dict:
     """Reconcile every development against one BrokerCenter crawl.
 
     `root_slugs` is the set of developments the root crawl found. Only rows whose
     authority is BrokerCenter are considered; everything else is left alone. This
     is a pure reconciliation — it never removes, so running it twice is safe.
+
+    **A partial crawl is refused.** "Absent from the crawl" is a claim about the
+    source, and it is only true if the crawl actually looked. Passing a handful of
+    slugs marks every other development stale, which is indistinguishable from a
+    developer going quiet and is exactly the kind of silent mass-write this
+    pipeline must not permit. `minimum_coverage` is the fraction of root-sourced
+    developments the crawl must account for; below it the call raises and writes
+    nothing. `dry_run` reports the plan without writing.
     """
+    rows = []
+    for row in db.get_conn().execute(
+        "SELECT slug, canonical_source, source, data_state FROM developments"
+    ):
+        development = dict(row)
+        if root_sourced(development):
+            rows.append(development)
+
+    coverage = (len(root_slugs) / len(rows)) if rows else 1.0
+    if rows and coverage < minimum_coverage and not dry_run:
+        raise SourceStateError(
+            f"refusing to reconcile against a partial crawl: {len(root_slugs)} of "
+            f"{len(rows)} root-sourced developments are accounted for "
+            f"({coverage:.0%}, minimum {minimum_coverage:.0%}). A crawl that did "
+            "not look is not evidence that a source stopped sharing. Pass the full "
+            "root listing, or `dry_run=True` to inspect the plan."
+        )
+
     present, stale, untouched = [], [], []
     for row in db.get_conn().execute(
         "SELECT slug, canonical_source, source, data_state FROM developments"
@@ -115,18 +143,22 @@ def refresh_from_root(root_slugs: set[str], *, as_of: str | None = None) -> dict
             continue
         if slug in root_slugs:
             present.append(slug)
-            db.mark_development_source_present(slug)
+            if not dry_run:
+                db.mark_development_source_present(slug)
         else:
             stale.append(slug)
-            db.mark_development_source_stale(
-                slug, reason="absent from the latest BrokerCenter crawl", as_of=as_of,
-                canonical_source=str(development.get("canonical_source") or ""),
-            )
+            if not dry_run:
+                db.mark_development_source_stale(
+                    slug, reason="absent from the latest BrokerCenter crawl", as_of=as_of,
+                    canonical_source=str(development.get("canonical_source") or ""),
+                )
     return {
         "present": present,
         "stale": stale,
         "untouched": untouched,
         "counts": {"present": len(present), "stale": len(stale), "untouched": len(untouched)},
+        "coverage": coverage,
+        "dry_run": dry_run,
     }
 
 
