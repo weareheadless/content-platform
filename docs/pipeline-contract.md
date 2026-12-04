@@ -183,7 +183,7 @@ Folder scanned       626
 Documents            515
 Extracted            463
 Facts                412
-  ├ MCP published    233 / 412
+  ├ MCP published    284 / 412
   ├ Wix listing       84 / 412
   └ Casamigo product   2 / 412
 ```
@@ -191,13 +191,13 @@ Facts                412
 Every drop names a reason and the reasons sum to the drop. Two structural facts
 it exposes:
 
-- **The consumer half is manual.** Nothing schedules `publish_mcp_facts.py`,
-  `sync_wix_catalog.py` or `create_listing_in_payload.py`. 56 developments are
-  publishable right now and nothing publishes them.
-- **The automatic path is Webflow-gated.** `queue_automatic_listing_update`
-  requires a live Property Listing, and `sync_wix_listing` is only enqueued
-  after a Webflow publish. Webflow publishing stopped 2026-09-07, so the chain is
-  starved: the catalog scans hourly and nothing downstream follows.
+- **Publication is still manual.** Nothing schedules `publish_mcp_facts.py`,
+  `sync_wix_catalog.py` or `create_listing_in_payload.py`.
+- **The automatic path used to be Webflow-gated.** `sync_wix_listing` was only
+  enqueued by a Webflow publish, and Webflow publishing stopped 2026-09-07, so
+  the chain was starved: the catalog scanned hourly and nothing downstream
+  followed. An MCP publication now queues the Wix update directly, and only for a
+  listing that already exists — first publication stays an operator action.
 
 "Facts" (412) is the real ceiling the consumers can project from. A development
 below it lacks a price or a size, and no adapter can invent one.
