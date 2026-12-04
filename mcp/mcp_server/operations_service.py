@@ -2587,8 +2587,13 @@ def complete_mcp_publication(job: dict) -> dict:
         details={"revision": draft["revision"]},
         dedupe_key=f"mcp_published:{job['dev_slug']}:{draft['revision']}",
     )
+    # Consumers follow the approved facts, not the Webflow chain. This is the
+    # trigger that was missing: without it nothing updates a live Wix item when
+    # the catalog publishes a new revision.
+    wix_sync = _queue_wix_sync_after_mcp_publish(job, revision)
     rebuild_pipeline_state(job["dev_slug"])
-    return {"publication_revision": revision, "draft_revision": draft["revision"]}
+    return {"publication_revision": revision, "draft_revision": draft["revision"],
+            "wix_sync": wix_sync}
 
 
 def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict) -> dict:
@@ -2683,6 +2688,92 @@ def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict)
         "job_id": wix_job.get("id"),
         "publication_revision_id": revision_id,
     }
+
+
+def _queue_wix_sync_after_mcp_publish(job: dict, publication_revision: dict) -> dict:
+    """Queue a Wix update when an already-linked listing's facts are published.
+
+    The consumer half of this pipeline was starved: `sync_wix_listing` was only
+    ever enqueued by a **Webflow** publication, and Webflow publishing stopped on
+    2026-09-07. The catalog kept scanning hourly and nothing downstream followed,
+    so a Wix item went stale while every surface reported healthy.
+
+    An MCP publication is the honest trigger because it is the point at which a
+    development's facts become the approved set a consumer may read (§5.7). The
+    rules are deliberately narrow:
+
+    - **Update only.** A development with no Wix link is not published here. The
+      first publication stays the explicit operator action it was, so a batch
+      cannot silently put 392 new listings live.
+    - **Publication required.** The adapter refuses an unapproved development, so
+      queueing before this point would only produce a guaranteed failure.
+    - Identity is never recomputed: the existing `wix_links` row decides the
+      target item, exactly as a manual sync does.
+
+    Blockers are reported, never raised: a Wix integration problem must not fail
+    a publication that has already been recorded.
+    """
+    dev_slug = job.get("dev_slug")
+    revision_id = publication_revision.get("id")
+    if not dev_slug or not revision_id:
+        return {"status": "not_queued",
+                "reason": "published MCP revision is unavailable"}
+
+    from . import wix_content, wix_service
+
+    link = db.get_wix_link(dev_slug)
+    if not link or link.get("link_state") != "linked":
+        return {"status": "skipped", "reason": "no live Wix listing to update",
+                "publication_revision_id": revision_id}
+
+    payload = publication_revision.get("payload") or {}
+    dev = _dev(dev_slug)
+    source_dev = {**dev, **(payload.get("development") or {})}
+    if wix_content.is_rental_listing(source_dev, payload.get("structured") or {}):
+        return {"status": "skipped",
+                "reason": "rental listings are not automatically synchronized to Wix",
+                "publication_revision_id": revision_id}
+
+    idempotency_key = f"wix-after-mcp:{dev_slug}:{revision_id}"
+    prior = db.get_job_by_idempotency_key(idempotency_key)
+    if prior and prior.get("status") in {"queued", "running", "succeeded"}:
+        return {"status": f"already_{prior['status']}", "job_id": prior.get("id"),
+                "publication_revision_id": revision_id}
+
+    blockers = wix_service.sync_blockers(dev_slug)
+    if blockers:
+        return {"status": "blocked", "reason": "; ".join(blockers)[:500],
+                "publication_revision_id": revision_id}
+
+    try:
+        wix_job = job_service.enqueue(
+            "sync_wix_listing", dev_slug,
+            requested_by=job.get("requested_by") or "mcp-publication",
+            progress={
+                "confirmation": wix_service.confirmation_token(dev_slug),
+                "trigger": "mcp_publication",
+                "mcp_publication_revision_id": revision_id,
+                "wix_item_id": link.get("item_id"),
+            },
+            idempotency_key=idempotency_key,
+        )
+    except ValueError as exc:
+        return {"status": "blocked", "reason": str(exc)[:500],
+                "publication_revision_id": revision_id}
+
+    status = ("already_active" if wix_job.get("idempotency_key") != idempotency_key
+              else "queued" if wix_job.get("status") == "queued"
+              else wix_job.get("status") or "queued")
+    if status == "queued":
+        db.record_change_event(
+            "wix_sync_queued", "info", "operations",
+            f"Wix update queued after MCP publication for {dev_slug}",
+            dev_slug=dev_slug, job_id=wix_job.get("id"),
+            details={"mcp_publication_revision_id": revision_id},
+            dedupe_key=f"wix_after_mcp:{dev_slug}:{revision_id}",
+        )
+    return {"status": status, "job_id": wix_job.get("id"),
+            "publication_revision_id": revision_id}
 
 
 def complete_webflow_publication(job: dict) -> dict:

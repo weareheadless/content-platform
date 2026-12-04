@@ -258,12 +258,18 @@ def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str |
     region = text(dev.get("zone") or dev.get("region") or structured.get("region"))
     # The geocoded street address is already on the development row and was
     # never carried across, so a listing could show a city and a zone but not
-    # where the building actually is.
+    # where the building actually is. The coordinates are on the same row and the
+    # schema's `location` group has carried `latitude`/`longitude` all along, so
+    # they arrive as numbers rather than as a label nobody can map.
     address = text(dev.get("gmaps_formatted_address"))
     location = {key: value for key, value in (("address", address or None),
                                               ("city", city or None),
                                               ("region", region or None),
                                               ("countryCode", "MX")) if value}
+    latitude, longitude = dev.get("gmaps_lat"), dev.get("gmaps_lng")
+    if latitude is not None and longitude is not None:
+        location["latitude"] = float(latitude)
+        location["longitude"] = float(longitude)
     if location:
         product["location"] = location
     # The long description only ever reached `summary` (1,000 chars) and the SEO
