@@ -67,8 +67,17 @@ _PLACE_NAMES = {
 # A price list occasionally names one development as the *reference* for another
 # ("AKUA reference"), and a model reading it returns that phrase where a company
 # name belongs. These are not companies and never become entities.
-_NOT_A_COMPANY = {"reference", "ref", "n/a", "sample", "example", "model", "plan",
-                  "project", "development", "condo", "condos", "apartment", "villa"}
+# Words that are never a company name on their own. "development" and "group"
+# used to be here, which rejected real builders called "PRESTIGIA DEVELOPMENT" and
+# "BLACK DEVELOPMENT GROUP" — two CVs that named their company and were discarded.
+# A document or property term is only disqualifying when it is the *whole* name;
+# inside a longer name it is ordinary company vocabulary. See `_clean_name`.
+_NOT_A_COMPANY_ALONE = {"reference", "ref", "n/a", "sample", "example", "model", "plan",
+                        "project", "development", "condo", "condos", "apartment", "villa",
+                        "desarrolladora", "desarrollador", "developer"}
+# Words that end a cross-reference ("AKUA reference"), never a company name.
+_TRAILING_DOCUMENT_WORDS = {"reference", "ref", "n/a", "sample", "example", "plan",
+                            "project", "condo", "condos", "apartment", "villa"}
 
 # A name longer than this is a sentence, not a company. Guards against a model
 # returning a paragraph of introduction where a name belongs.
@@ -178,10 +187,16 @@ def _clean_name(value: Any) -> str | None:
     # A name made only of business words names no company in particular.
     if all(word in _BUSINESS_WORDS for word in identifying):
         return None
-    # A name is rejected when *any* identifying word is a document or property
-    # term. "AKUA reference" is a cross-reference in a price list, not a company;
-    # a real builder is not called "reference".
-    if any(word in _NOT_A_COMPANY for word in identifying):
+    # A name is rejected when it ends in a document label: "AKUA reference" and
+    # "AKUA plan" are cross-references in a price list, not companies, and a real
+    # builder never puts those last. Rejecting on *any* such word instead discarded
+    # real builders — "PRESTIGIA DEVELOPMENT", "BLACK DEVELOPMENT GROUP" — because
+    # "development" is both a document label and ordinary company vocabulary.
+    if identifying[-1] in _TRAILING_DOCUMENT_WORDS:
+        return None
+    # A name that identifies nobody is not a company: all business words, or a
+    # single word that is only a document label.
+    if all(word in _NOT_A_COMPANY_ALONE for word in identifying) and len(identifying) == 1:
         return None
     return name
 

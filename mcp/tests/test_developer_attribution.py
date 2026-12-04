@@ -132,3 +132,28 @@ class AdapterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NameGuardTest(unittest.TestCase):
+    """A document label must not disqualify a real company name.
+
+    `development` sat in the "not a company" set, so `PRESTIGIA DEVELOPMENT` and
+    `BLACK DEVELOPMENT GROUP` — two CVs that named their company outright — were
+    discarded before they could be attributed.
+    """
+
+    def test_a_company_whose_name_contains_a_document_word_is_kept(self):
+        from mcp_server import developer_entity as de
+        for name in ("PRESTIGIA DEVELOPMENT", "BLACK DEVELOPMENT GROUP",
+                     "GRUPO CONTRATA URBANA", "DESUR"):
+            self.assertEqual(de._clean_name(name), name)
+
+    def test_a_bare_document_word_is_not_a_company(self):
+        from mcp_server import developer_entity as de
+        for name in ("development", "desarrolladora", "developer", "project"):
+            self.assertIsNone(de._clean_name(name))
+
+    def test_a_trailing_document_word_is_a_cross_reference(self):
+        from mcp_server import developer_entity as de
+        for name in ("AKUA reference", "ACK project", "SOL plan"):
+            self.assertIsNone(de._clean_name(name))
