@@ -12,6 +12,12 @@ from unittest import mock
 from mcp_server import wix_service
 
 
+def _fresh(days=10):
+    return {"state": "fresh", "as_of": "2026-11-23", "age_days": days,
+            "document": "Prices.pdf", "doc_type": "price_list",
+            "reason": "", "verdict_allowed": True, "text": "Prices current."}
+
+
 def _dev(**over):
     dev = {"slug": "test-dev", "name": "Test Dev", "location": "Playa del Carmen",
            "zone": "Centro", "property_type": "Condo"}
@@ -36,10 +42,15 @@ def _payload(**structured_over):
 
 
 class ListingsFieldMapTest(unittest.TestCase):
-    def build(self, dev=None, payload=None, generated=None):
-        return wix_service.build_listings_fields(
-            dev or _dev(), payload or _payload(), generated_content=generated or {},
-        )
+    def build(self, dev=None, payload=None, generated=None, freshness=None):
+        # The field map is gated on evidence age (§11): a fixture with no dated
+        # evidence is an expired listing and correctly drops its price, so these
+        # tests state the freshness they are exercising.
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=freshness or _fresh()):
+            return wix_service.build_listings_fields(
+                dev or _dev(), payload or _payload(), generated_content=generated or {},
+            )
 
     def test_full_facts_map_to_the_typed_schema(self):
         fields = self.build()

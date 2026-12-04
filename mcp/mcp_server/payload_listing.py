@@ -219,7 +219,8 @@ def _lexical_body(paragraphs: list[str]) -> dict | None:
     }
 
 
-def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str | None = None) -> dict:
+def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str | None = None,
+                  *, freshness: dict | None = None) -> dict:
     structured = payload.get("structured") or {}
     name = text(dev.get("name"))
     slug = slug or text(dev.get("slug"))
@@ -235,9 +236,24 @@ def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str |
         "seo": {"title": f"{name}: {text(dev.get('property_type') or 'Property')} in {text(dev.get('location'))}".strip(),
                 "description": description[:300] or None},
     }
-    if price_minor is not None:
+    # A price is a present-tense claim; when the evidence is expired the product
+    # asks for a current price instead of asserting one (§11). The reason is never
+    # guessed: a source we cannot reach is not a statement about the company.
+    #
+    # `freshness` is passed in, not read here: this module is a pure field map and
+    # must not query the store. `create_listing_in_payload.py` supplies it.
+    freshness = freshness or {}
+    if freshness.get("state") == "expired":
+        product["availability"] = (
+            f"{product['availability']} · current price on request"
+            if product.get("availability") else "Current price on request")
+    elif price_minor is not None:
         product["priceMinor"] = price_minor
         product["currency"] = "USD"
+        if freshness.get("state") == "stale":
+            product["availability"] = (
+                f"{product['availability']} · {freshness['text']}"
+                if product.get("availability") else freshness["text"])
     city = text(dev.get("location") or dev.get("city"))
     region = text(dev.get("zone") or dev.get("region") or structured.get("region"))
     # The geocoded street address is already on the development row and was

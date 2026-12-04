@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""Freshness: a listing has exactly as much standing as the evidence under it.
+
+A listing asserts a position *in the present tense* — this price, this availability,
+this judgement. An article may be a little stale and still be a good article; a
+listing with a two-year-old price is not stale prose, it is a false claim. That
+asymmetry is why this predicate exists (`docs/listing-content-architecture.md` §11).
+
+The rule is about **evidence age, not cause**. A development whose Drive folder
+stopped being shared, one whose developer simply never sent a new sheet, and one
+whose price list is a year old all reach the same state by the same route: nobody
+can show that the figure is current. So the gate never asserts *why* — "the
+developer stopped sharing" is a fact about a folder we can prove, while
+"the developer went bankrupt" is a guess we must never publish.
+
+Three states, and `absent` is not a failure:
+
+- `fresh`   — evidence under 90 days: full analysis, verdict, rating.
+- `stale`   — 3–12 months: the analysis stands, every figure carries its date, and
+              a verdict reads as a position *as of* that date.
+- `expired` — over a year, or no dated sheet: the verdict and rating are withdrawn.
+              The page says it cannot assess the listing until a current price
+              exists, and invites the reader to ask for one.
+
+That last state is commercially useful rather than a liability: a listing that
+asks for a current price is a reason to contact.
+
+This module is pure. It reads the dates already stored and returns a state; it
+writes nothing and calls nothing.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from . import db
+
+# The thresholds are the document's, not tuned to today's corpus.
+FRESH_DAYS = 90
+STALE_DAYS = 365
+
+FRESH = "fresh"
+STALE = "stale"
+EXPIRED = "expired"
+
+# Evidence kinds a listing's claims rest on, strongest first. A price list is the
+# one that decides the price; availability decides what is still for sale.
+EVIDENCE_TYPES = ("price_list", "availability_map", "brochure", "technical_specs")
+
+STATE_TEXT = {
+    FRESH: "Prices current.",
+    STALE: "Prices as published on {as_of}; confirm before relying on them.",
+    EXPIRED: ("We cannot assess this listing until a current price is provided. "
+              "The developer is not sharing current documentation."),
+}
+
+
+class FreshnessError(ValueError):
+    """A date that cannot be read, named so an operator can fix it."""
+
+
+def _parse(value: str | None) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text.replace("+00:00", "Z"), fmt)
+        except ValueError:
+            continue
+        return parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def newest_evidence(slug: str) -> dict:
+    """The most recent dated evidence for a development, and what kind it is.
+
+    A `modified_time` is the file's own date in the source drive, which is the
+    closest thing to "when the developer issued this" that we hold. `extracted_at`
+    is deliberately not used: when we read a document says nothing about how old
+    its contents are.
+    """
+    rows = db.get_conn().execute(
+        f"""SELECT doc_type, drive_name, modified_time FROM documents
+            WHERE dev_slug=? AND doc_type IN ({",".join("?" * len(EVIDENCE_TYPES))})
+              AND modified_time IS NOT NULL AND modified_time <> ''
+            ORDER BY modified_time DESC""",
+        (slug, *EVIDENCE_TYPES),
+    ).fetchall()
+    for row in rows:
+        when = _parse(row["modified_time"])
+        if when:
+            return {"document": row["drive_name"], "doc_type": row["doc_type"],
+                    "as_of": when.date().isoformat(), "when": when}
+    return {}
+
+
+def state_for(slug: str, *, now: datetime | None = None) -> dict:
+    """The freshness state of one development, with the date it rests on."""
+    now = now or datetime.now(timezone.utc)
+    evidence = newest_evidence(slug)
+    if not evidence:
+        return {"state": EXPIRED, "as_of": None, "age_days": None,
+                "document": None, "reason": "no dated price list or brochure",
+                "verdict_allowed": False, "text": STATE_TEXT[EXPIRED].format(as_of="")}
+
+    age_days = (now - evidence["when"]).days
+    if age_days <= FRESH_DAYS:
+        state = FRESH
+    elif age_days <= STALE_DAYS:
+        state = STALE
+    else:
+        state = EXPIRED
+    return {
+        "state": state,
+        "as_of": evidence["as_of"],
+        "age_days": age_days,
+        "document": evidence["document"],
+        "doc_type": evidence["doc_type"],
+        "reason": f"newest evidence is {age_days} days old",
+        # A verdict is a claim about the present tense; it cannot survive
+        # evidence older than a year, and it must not be asserted without one.
+        "verdict_allowed": state != EXPIRED,
+        "text": STATE_TEXT[state].format(as_of=evidence["as_of"]),
+    }
+
+
+def state_from_date(as_of: str | None, *, now: datetime | None = None) -> str:
+    """The state implied by one evidence date, for callers holding only the date."""
+    now = now or datetime.now(timezone.utc)
+    when = _parse(as_of)
+    if when is None:
+        return EXPIRED
+    age_days = (now - when).days
+    if age_days <= FRESH_DAYS:
+        return FRESH
+    if age_days <= STALE_DAYS:
+        return STALE
+    return EXPIRED
+
+
+def summary(*, now: datetime | None = None) -> dict:
+    """Every development's state, for a coverage report.
+
+    Counting by state is how "how much of the catalogue can we stand behind?"
+    becomes a number instead of an argument.
+    """
+    counts = {FRESH: 0, STALE: 0, EXPIRED: 0}
+    worst: list[dict] = []
+    for row in db.get_conn().execute("SELECT slug FROM developments"):
+        result = state_for(row["slug"], now=now)
+        counts[result["state"]] += 1
+        worst.append({"slug": row["slug"], **{k: result[k] for k in ("state", "as_of", "age_days")}})
+    worst.sort(key=lambda item: (item["age_days"] is None, -(item["age_days"] or 0)))
+    return {"counts": counts, "total": sum(counts.values()), "oldest": worst[:20]}

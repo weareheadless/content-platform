@@ -79,7 +79,10 @@ def main() -> int:
 
     price_minor, _ = payload_listing.usd_price(structured, dev)
     bearer = payload_listing.token()
-    product = payload_listing.build_product(dev, payload, price_minor, payload_listing.listing_slug(dev, bearer))
+    from mcp_server import freshness as freshness_module
+    product = payload_listing.build_product(
+        dev, payload, price_minor, payload_listing.listing_slug(dev, bearer),
+        freshness=freshness_module.state_for(dev["slug"]))
     facts = payload_listing.build_facts(dev, payload, price_minor)
 
     if args.dry_run:

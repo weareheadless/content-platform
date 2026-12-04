@@ -21,7 +21,8 @@ from urllib.parse import quote
 
 import requests
 
-from . import catalog, config, db, links, normalize, payload_listing, rental_listing, wix_content, wix_translation
+from . import (catalog, config, db, freshness as freshness_module, links, normalize,
+               payload_listing, rental_listing, wix_content, wix_translation)
 
 log = logging.getLogger(__name__)
 
@@ -518,9 +519,24 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
             fields["priceFrom"] = round(low_minor / 100, 2)
         if high_minor is not None and high_minor != low_minor:
             fields["priceTo"] = round(high_minor / 100, 2)
-    fields["priceOnRequest"] = "priceFrom" not in fields
-    if price_display:
-        fields["priceNote"] = price_display
+    # ── freshness ────────────────────────────────────────────────────────────
+    # A price is a present-tense claim (docs/listing-content-architecture.md §11).
+    # When the evidence is expired the listing says so instead of asserting a
+    # figure nobody can stand behind, and the reason is never guessed: we can
+    # prove a source stopped being shared, not why.
+    freshness = freshness_module.state_for(slug)
+    if freshness["state"] == freshness_module.EXPIRED:
+        fields["priceOnRequest"] = True
+        for stale in ("priceFrom", "priceTo"):
+            fields.pop(stale, None)
+        fields["priceNote"] = freshness["text"]
+    else:
+        fields["priceOnRequest"] = "priceFrom" not in fields
+        if price_display:
+            note = price_display
+            if freshness["state"] == freshness_module.STALE:
+                note = f"{price_display} · {freshness['text']}"
+            fields["priceNote"] = note
 
     # ── classification ───────────────────────────────────────────────────────
     raw_type = "Rental" if rental else (dev.get("listing_type") or structured.get("listing_type"))
