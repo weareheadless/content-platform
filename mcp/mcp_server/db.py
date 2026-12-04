@@ -792,6 +792,19 @@ def init_db() -> None:
            A fact with provenance, like any other: the class, the evidence it was
            read from and the prompt that read it, so a changed reader is visible
            rather than silently re-interpreting the catalogue. */
+        /* Which developer builds a development, and the evidence for it.
+           The attribution was recomputed on every `developer_entity.rebuild()`
+           and then discarded, so a CV-proven developer never reached the listing
+           payload. One row per development, provenance kept, so a wrong link is
+           reviewable rather than invisible. */
+        CREATE TABLE IF NOT EXISTS development_developer (
+            dev_slug      TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,
+            developer_slug TEXT NOT NULL,
+            evidence_kind TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            as_of         TEXT NOT NULL,
+            updated_at    TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS development_sale_class (
             dev_slug       TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,
             sale_class     TEXT NOT NULL,
@@ -1377,6 +1390,59 @@ def update_development_fields(slug: str, fields: dict,
     return cur.rowcount > 0
 
 
+def set_development_developer(dev_slug: str, *, developer_slug: str,
+                              evidence_kind: str, evidence: dict | None = None,
+                              as_of: str | None = None) -> dict:
+    """Record which developer builds a development, with its provenance.
+
+    Separate from `developers` on purpose: the entity is who the company is, this
+    is which building it built. The attribution used to be recomputed by
+    `developer_entity.rebuild()` and then dropped on the floor, so a developer
+    proven from a CV never reached the listing payload that consumers read.
+    """
+    if not db_development_exists(dev_slug):
+        raise ValueError(f"unknown development: {dev_slug}")
+    if not evidence_kind:
+        raise ValueError("evidence kind is required")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO development_developer
+               (dev_slug, developer_slug, evidence_kind, evidence_json, as_of, updated_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(dev_slug) DO UPDATE SET
+                 developer_slug=excluded.developer_slug,
+                 evidence_kind=excluded.evidence_kind,
+                 evidence_json=excluded.evidence_json,
+                 as_of=excluded.as_of, updated_at=excluded.updated_at""",
+            (dev_slug, developer_slug, evidence_kind,
+             json.dumps(evidence or {}, sort_keys=True, ensure_ascii=False),
+             as_of or now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM development_developer WHERE dev_slug=?", (dev_slug,)
+        ).fetchone()
+    return dict(row)
+
+
+def get_development_developer(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM development_developer WHERE dev_slug=?", (dev_slug,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_development_developers() -> list[dict]:
+    rows = get_conn().execute("SELECT * FROM development_developer").fetchall()
+    return [dict(row) for row in rows]
+
+
+def clear_development_developer(dev_slug: str) -> bool:
+    with transaction() as conn:
+        cur = conn.execute("DELETE FROM development_developer WHERE dev_slug=?", (dev_slug,))
+    return cur.rowcount > 0
+
+
 def upsert_developer_entity(*, key: str, slug: str, name: str, evidence: dict | None = None) -> dict:
     """Create or refresh one developer derived from a document.
 
@@ -1426,10 +1492,11 @@ def delete_developers(slugs: list[str]) -> int:
 def fold_developer_entities(folds: list[dict]) -> int:
     """Point duplicate developer rows at the entity that keeps their key.
 
-    The row is deleted, not merged: it was created by a spelling the merge rule
-    now rejects, and nothing references it yet — findings and CV reads never
-    existed for it. The canonical row keeps its key and its evidence, and its
-    aliases record the spelling that folded into it, so the fold is visible.
+    The row is merged into the canonical one, not dropped: a fold moves any
+    development link onto the surviving entity before deleting the duplicate.
+    Assuming nothing referenced it was true before developer links existed and is
+    false now — folding without this left 9 developments pointing at a developer
+    slug that no longer existed, so their listings silently lost the developer.
     """
     if not folds:
         return 0
@@ -1451,6 +1518,13 @@ def fold_developer_entities(folds: list[dict]) -> int:
                     aliases.append(name)
             conn.execute("UPDATE developers SET aliases_json=?, updated_at=? WHERE slug=?",
                          (json.dumps(sorted(aliases), sort_keys=True), now, keep_slug))
+            # Re-point before deleting, so a fold never orphans a development.
+            conn.execute(
+                """UPDATE OR REPLACE development_developer
+                      SET developer_slug=?, updated_at=?
+                    WHERE developer_slug=?""",
+                (keep_slug, now, duplicate),
+            )
             conn.execute("DELETE FROM developers WHERE slug=?", (duplicate,))
             folded += 1
     return folded

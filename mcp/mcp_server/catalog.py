@@ -857,10 +857,36 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "max": structured.get("size_m2_max") or structured.get("size_m2_min"),
         }
 
+    # A developer named by an explicit document field wins, then the attribution
+    # persisted from a read developer CV. The CV branch is what makes the link
+    # reachable at all: `developer_entity.rebuild()` proved the company from the
+    # CV text and then discarded which development it belonged to, so 102
+    # developments had a developer entity and no developer on their listing.
     public_developer = (
         developer.explicit_developer_name(dev)
         or structured.get("developer_name")
     )
+    # The slug is attached whenever a link exists, even when the name came from an
+    # extraction field: the two are different facts and a consumer that links to a
+    # developer page needs the identity, not the spelling.
+    developer_record = None
+    link = db.get_development_developer(dev["slug"])
+    if link and not public_developer:
+        entity = db.get_developer_entity(link["developer_slug"]) \
+            if hasattr(db, "get_developer_entity") else None
+        name = (entity or {}).get("name")
+        if not name:
+            name = next((d.get("name") for d in db.list_developers()
+                         if d.get("slug") == link["developer_slug"]), None)
+        if name:
+            public_developer = name
+    if link:
+        developer_record = {
+            "name": public_developer,
+            "slug": link.get("developer_slug"),
+            "evidence": link.get("evidence_kind"),
+            "as_of": link.get("as_of"),
+        }
 
     return {
         "development": {
@@ -871,6 +897,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "delivery_status": dev.get("delivery_status"),
             "zone": dev.get("zone"),
             "developer": public_developer,
+            "developer_evidence": developer_record,
             "status": listing_type or dev.get("status"),
             "listing_type": listing_type,
             "last_verified": dev.get("last_verified"),

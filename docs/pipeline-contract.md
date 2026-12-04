@@ -73,6 +73,7 @@ extraction. Both consumer entry points use it:
 | Bedrooms | `structured.bedrooms_*` | parsed from `unit_types`, then description |
 | Bathrooms | `structured.bathrooms` | `developments.bathrooms`, then description |
 | Sale class | `sale_class` (read from documents, quoted) | default `presale` |
+| Developer | `development_developer` (a read CV, name verified against its text) | `structured.developer_name`, then omitted |
 | Freshness | `freshness.state_for(slug)` | — |
 | Description | `structured.description` | `development.summary` |
 
@@ -108,13 +109,18 @@ Numeric facts go to `productAttributes` rows, not to fields on the product:
 `productAttributes` cannot be filtered through the gateway (500/400 on every
 shape), so a re-publish attempts create and treats `409` as already present.
 
+**Developer.** Casamigo carries it as the `developer` attribute; the payload's
+resolved developer outranks `structured.developer_name`, because 124 developments
+are attributed from a read CV rather than from an extraction field.
+
 **Known gaps, named rather than hidden:**
 
 - **Brochure relation.** `products` has no field relating to `media`, so the
   brochure lead magnet is currently Wix-only. Real schema gap, not a defect.
-- **Developer on the product.** `developer_name` is a `productAttributes` row; the
-  developer entity lives in the catalog (`developers`), deliberately not in the
-  shared Payload schema.
+- **Developer as an entity on the product.** The *name* is a `productAttributes`
+  row and is published. The developer *entity* (history, CV, reputation) lives in
+  the catalog (`developers`), deliberately not in the shared Payload schema, so a
+  product cannot yet link to a developer page.
 - **Amenities as chips.** They arrive inside `body` HTML; the schema has no
   amenity field.
 
@@ -132,6 +138,8 @@ the retired Editor collection and renders nothing.
 | `priceFrom`, `priceTo` | number | USD major, not minor |
 | `currency`, `pricePeriod` | text | `USD`, `total` or `month` |
 | `priceOnRequest` | boolean | true when freshness expired |
+| `developer` | text | the developer's name (added 2026-12-04) |
+| `developerSlug` | text | the catalogue identity, for a future developer page |
 | `priceNote` | text | display price + date, or the expired notice |
 | `saleStatus` | text | `presale` \| `for-sale` \| `resale` \| `for-rent` |
 | `propertyTypes` | text[] | from `property_type` |

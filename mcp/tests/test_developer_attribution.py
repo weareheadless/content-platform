@@ -1,0 +1,134 @@
+# -*- coding: utf-8 -*-
+"""A developer proven from a CV has to reach the listing, not stop at a table row.
+
+The attribution was computed on every `developer_entity.rebuild()` and then
+discarded: `attributed = {slug: key}` was built, used for logging, and thrown away.
+So `developers` held 155 entities while 102 developments whose CV named a company
+still published no developer at all, and the Wix collection had no field to receive
+one.
+
+These pin the whole path: attribution is persisted, the payload resolves it, and
+both adapters emit it.
+"""
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from mcp_server import catalog, db, payload_listing, wix_service
+
+
+class AttributionTest(unittest.TestCase):
+    SLUG = "developer-link-test"
+    DEV_SLUG = "developer-link-fixture"
+
+    def setUp(self):
+        if not db.get_development(self.SLUG):
+            db.insert_development({"slug": self.SLUG, "name": "Link Test Dev"},
+                                  lifecycle_state="active", canonical_source="test")
+        db.upsert_developer_entity(key="fixture builder", slug=self.DEV_SLUG,
+                                   name="Fixture Builder")
+
+    def tearDown(self):
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM development_developer WHERE dev_slug=?", (self.SLUG,))
+            conn.execute("DELETE FROM developers WHERE slug=?", (self.DEV_SLUG,))
+            conn.execute("DELETE FROM developments WHERE slug=?", (self.SLUG,))
+
+    def test_a_link_is_persisted_and_read_back(self):
+        db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
+                                     evidence_kind="developer_cv",
+                                     evidence={"document": "CV.pdf"})
+        link = db.get_development_developer(self.SLUG)
+        self.assertEqual(link["developer_slug"], self.DEV_SLUG)
+        self.assertEqual(link["evidence_kind"], "developer_cv")
+
+    def test_the_payload_resolves_the_developer_from_the_link(self):
+        db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
+                                     evidence_kind="developer_cv")
+        payload = catalog.build_payload(db.get_development(self.SLUG),
+                                        include_published=False)
+        self.assertEqual((payload.get("development") or {}).get("developer"),
+                         "Fixture Builder")
+
+    def test_an_explicit_document_name_outranks_the_link(self):
+        """The development's own document is the more direct evidence."""
+        db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
+                                     evidence_kind="developer_cv")
+        dev = dict(db.get_development(self.SLUG), developer="Stated In Brochure")
+        payload = catalog.build_payload(dev, include_published=False)
+        self.assertEqual((payload.get("development") or {}).get("developer"),
+                         "Stated In Brochure")
+
+    def test_deleting_a_link_removes_the_developer_from_the_payload(self):
+        db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
+                                     evidence_kind="developer_cv")
+        db.clear_development_developer(self.SLUG)
+        payload = catalog.build_payload(db.get_development(self.SLUG),
+                                        include_published=False)
+        self.assertIsNone((payload.get("development") or {}).get("developer"))
+
+
+class FoldingTest(unittest.TestCase):
+    """Folding duplicates must move links, not orphan them.
+
+    `fold_developer_entities` deleted the duplicate on the assumption nothing
+    referenced it. Once development links existed that assumption was false and
+    folding left 9 developments pointing at a developer slug that no longer
+    existed.
+    """
+
+    def test_a_fold_repoints_development_links(self):
+        keep, duplicate, slug = "fold-keep", "fold-dupe", "fold-dev"
+        if not db.get_development(slug):
+            db.insert_development({"slug": slug, "name": "Fold Dev"},
+                                  lifecycle_state="active", canonical_source="test")
+        db.upsert_developer_entity(key="fold keep", slug=keep, name="Fold Keep")
+        db.upsert_developer_entity(key="fold dupe", slug=duplicate, name="Fold Dupe")
+        db.set_development_developer(slug, developer_slug=duplicate,
+                                     evidence_kind="developer_cv")
+        db.fold_developer_entities([{"duplicate": duplicate, "keep": keep,
+                                     "key": "fold", "names": ["Fold Dupe"]}])
+        link = db.get_development_developer(slug)
+        self.assertEqual(link["developer_slug"], keep,
+                         "the link must survive the fold")
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM development_developer WHERE dev_slug=?", (slug,))
+            conn.execute("DELETE FROM developers WHERE slug IN (?,?)", (keep, duplicate))
+            conn.execute("DELETE FROM developments WHERE slug=?", (slug,))
+
+
+class AdapterTest(unittest.TestCase):
+    def _dev_and_payload(self):
+        return ({"slug": "x", "name": "X", "location": "Tulum"},
+                {"structured": {"description": "A development."},
+                 "development": {"developer": "Fixture Builder",
+                                 "developer_evidence": {"slug": "fixture-builder"}}})
+
+    def test_wix_emits_the_developer_and_its_slug(self):
+        dev, payload = self._dev_and_payload()
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value={"state": "fresh", "text": "", "as_of": "2026-12-01"}):
+            fields = wix_service.build_listings_fields(dev, payload, generated_content={})
+        self.assertEqual(fields["developer"], "Fixture Builder")
+        self.assertEqual(fields["developerSlug"], "fixture-builder")
+
+    def test_wix_omits_the_developer_when_none_is_known(self):
+        dev = {"slug": "x", "name": "X", "location": "Tulum"}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value={"state": "fresh", "text": "", "as_of": "2026-12-01"}):
+            fields = wix_service.build_listings_fields(
+                dev, {"structured": {"description": "d"}, "development": {}},
+                generated_content={})
+        self.assertNotIn("developer", fields)
+
+    def test_casamigo_emits_the_developer_attribute(self):
+        dev, payload = self._dev_and_payload()
+        facts = payload_listing.build_facts(dev, payload, None)
+        developer = [f for f in facts if f["key"] == "developer"]
+        self.assertEqual(len(developer), 1)
+        self.assertEqual(developer[0]["value"], "Fixture Builder")
+
+
+if __name__ == "__main__":
+    unittest.main()

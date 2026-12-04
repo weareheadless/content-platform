@@ -135,6 +135,10 @@ TRANSLATABLE_FIELDS: dict[str, dict] = {
     "metaDescription": {"type": "LONG_TEXT", "displayName": "Meta description", "maxLength": 320},
     "priceNote": {"type": "SHORT_TEXT", "displayName": "Price note", "maxLength": 300},
     "warning": {"type": "LONG_TEXT", "displayName": "Buyer warning", "maxLength": 2000},
+    # A developer is a company name and does not translate, but Spanish pages
+    # carry the locally used spelling where one exists, so the field belongs here
+    # rather than being copied English-only.
+    "developer": {"type": "SHORT_TEXT", "displayName": "Developer", "maxLength": 200},
 }
 
 

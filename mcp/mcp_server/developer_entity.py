@@ -221,9 +221,52 @@ def name_from_extractions(slug: str) -> tuple[str, dict] | None:
     return best
 
 
+def name_from_cv_reads(slug: str) -> tuple[str, dict] | None:
+    """The developer a read CV for this development states, with its evidence.
+
+    A CV is the developer describing itself, so its answer outranks a brochure
+    credit. `developer_cv_reads` holds one row per document already read and
+    verified against the CV text; it was used to build entities but never to
+    attribute a development, which is why 105 developments with a named CV had no
+    developer on their listing.
+    """
+    import json as _json
+    rows = db.get_conn().execute(
+        "SELECT document_name, payload_json FROM developer_cv_reads WHERE dev_slug=?",
+        (slug,),
+    ).fetchall()
+    best: tuple[str, dict] | None = None
+    for row in rows:
+        try:
+            payload = _json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        name = _clean_name(payload.get("company_name"))
+        if not name:
+            continue
+        evidence = {
+            "source": "developer_cv",
+            "document": row["document_name"],
+            "prompt_field": "company_name",
+            "as_stated": name,
+            "years_experience": payload.get("years_experience"),
+            "completed_projects": payload.get("completed_projects") or [],
+        }
+        if best is None or len(name) > len(best[0]):
+            best = (name, evidence)
+    return best
+
+
 def collect(slug: str) -> dict | None:
-    """The developer record for one development, without writing anything."""
-    found = name_from_extractions(slug)
+    """The developer record for one development, without writing anything.
+
+    A read CV wins over an extraction field: the CV is the company's own account
+    of itself, and its name was verified against the CV text. The extraction
+    path stays as the fallback for developments with no CV.
+    """
+    found = name_from_cv_reads(slug) or name_from_extractions(slug)
     if not found:
         return None
     name, evidence = found
@@ -387,10 +430,37 @@ def rebuild(*, apply: bool = False, logger=print) -> dict:
                 name=record["name"],
                 evidence=record["evidence"],
             )
+        # Persist the attribution, not just the entities. Without this a developer
+        # proven from a CV existed as a row and never reached the development, so
+        # the listing payload the consumers read carried no developer at all —
+        # 102 developments were affected. A development whose documents no longer
+        # name anyone has its link removed rather than keeping a stale one.
+        entity_slug = {}
+        for developer in db.list_developers():
+            if developer.get("normalized_name"):
+                entity_slug[str(developer["normalized_name"])] = str(developer["slug"])
+        for slug, key in attributed.items():
+            target = entity_slug.get(key)
+            if not target:
+                continue
+            record = found.get(key) or {}
+            db.set_development_developer(
+                slug,
+                developer_slug=target,
+                evidence_kind="developer_cv",
+                evidence={
+                    "developer": record.get("name"),
+                    "document": (record.get("evidence") or {}).get("document"),
+                    "source": (record.get("evidence") or {}).get("source"),
+                },
+            )
+        for slug in missing:
+            db.clear_development_developer(slug)
     return {
         "developments": len(slugs),
         "named": len(attributed),
         "developers": len(found),
         "missing": missing,
+        "attributed": attributed,
         "records": list(found.values()),
     }

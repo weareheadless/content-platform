@@ -302,7 +302,13 @@ def build_facts(dev: dict, payload: dict, price_minor: int | None) -> list[dict]
         "listing_type": text(structured.get("listing_type") or dev.get("status")) or None,
         "property_types": types or None,
         "total_units": number(structured.get("total_units")),
-        "developer_name": text(structured.get("developer_name")) or None,
+        # The developers are usually known from a read CV rather than from the
+        # extraction fields, so the payload's resolved developer is the value to
+        # use. Reading only `structured.developer_name` published nothing for the
+        # 124 developments whose developer came from a CV.
+        "developer_name": (text(structured.get("developer_name"))
+                           or text((payload.get("development") or {}).get("developer"))
+                           or None),
     }
     facts = []
     for key, en, es, kind, unit, filterable, field in FACTS:

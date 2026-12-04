@@ -663,6 +663,23 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     if dev.get("gmaps_formatted_address"):
         fields["address"] = str(dev["gmaps_formatted_address"])
 
+    # ── developer ────────────────────────────────────────────────────────────
+    # The collection had no developer field, so the one fact a buyer uses to judge
+    # a building's track record never reached the site — even though 173
+    # developments have a developer proven from a CV. `developer` is the display
+    # name; `developerSlug` is the catalogue identity a future developer page can
+    # link to without matching on a name.
+    developer_name = str(
+        development.get("developer")
+        or structured.get("developer_name")
+        or ""
+    ).strip()
+    if developer_name:
+        fields["developer"] = developer_name
+        evidence = development.get("developer_evidence") or {}
+        if evidence.get("slug"):
+            fields["developerSlug"] = str(evidence["slug"])
+
     return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
 
 
