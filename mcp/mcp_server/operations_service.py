@@ -922,6 +922,30 @@ def queue_extraction(dev_slug: str, *, actor: str = "admin") -> dict:
     return {"status": "queued", "job": _public_extraction_job(job)}
 
 
+# A sale price below these is almost always a misread (a parking space, a
+# deposit, a per-m² figure, USD labelled MXN), and a range wider than this
+# usually mixes products or currencies. Neither is rejected: publication waits
+# for a person, and the price already live stays live until then.
+_SALE_PRICE_FLOOR = {"USD": 40_000, "MXN": 700_000}
+_MAX_PRICE_SPREAD = 6
+
+
+def implausible_price(parsed: dict, currency: str, listing_type: str | None = None) -> str | None:
+    """Why a parsed price range should be confirmed by a person, or None."""
+    low = parsed.get("min")
+    if low is None:
+        return None
+    low = float(low)
+    high = float(parsed.get("max") or low)
+    rental = "rent" in str(listing_type or "").casefold()
+    floor = _SALE_PRICE_FLOOR.get(str(currency or "").upper())
+    if not rental and floor and low < floor:
+        return f"starts at {low:,.0f} {currency.upper()}, below a plausible sale price"
+    if low > 0 and high / low > _MAX_PRICE_SPREAD:
+        return f"top of the range is {high / low:.0f}x the bottom"
+    return None
+
+
 def validate_mcp_payload(dev_slug: str, payload: dict, *,
                          source_state: str | None = None) -> dict:
     dev = _dev(dev_slug)
@@ -953,6 +977,11 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
     currency = (structured.get("currency") or parsed.get("currency") or "").strip()
     if parsed.get("min") is None or not currency:
         blocker("price_required", "structured.price_range", "A meaningful price with currency is required")
+    else:
+        reason = implausible_price(parsed, currency, structured.get("listing_type") or dev.get("listing_type"))
+        if reason:
+            blocker("price_review", "structured.price_range",
+                    f"The price needs a person to confirm it before publication: {reason}")
     description = structured.get("description") or development.get("summary") or dev.get("summary")
     if not str(description or "").strip():
         blocker("description_required", "structured.description", "A meaningful description is required")

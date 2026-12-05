@@ -71,3 +71,14 @@ class UnreadDocumentTest(unittest.TestCase):
     def test_an_unread_document_writes_no_delivery(self):
         from mcp_server import sync
         self.assertFalse(sync._apply_delivery({"slug": "x"}, None))
+
+
+class PlausiblePriceTest(unittest.TestCase):
+    def test_review_cases(self):
+        from mcp_server.operations_service import implausible_price as f
+        self.assertIsNone(f({"min": 244621, "max": 325316}, "USD"))
+        self.assertIsNone(f({"min": 2_449_894, "max": 5_074_650}, "MXN"))
+        self.assertIn("below", f({"min": 36190, "max": 342000}, "USD"))
+        self.assertIn("below", f({"min": 232096, "max": 275400}, "MXN"))
+        self.assertIn("x the bottom", f({"min": 124083, "max": 2329744}, "USD"))
+        self.assertIsNone(f({"min": 1500, "max": 3000}, "USD", "Rental"))
