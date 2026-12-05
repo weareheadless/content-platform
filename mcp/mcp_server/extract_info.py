@@ -326,6 +326,8 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
                 if finish == "length":
                     log.warning(f"vision full-doc batch {bidx} empty (finish=length), retrying with budget {budget * 2}")
                     continue
+                if finish == extractor.PROVIDER_ERROR:
+                    raise extractor.ProviderUnavailable("no vision provider answered")
                 break
             try:
                 result = json.loads(content)
@@ -415,6 +417,8 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
             if finish == "length":
                 log.warning("vision single-image empty (finish=length), retrying with budget %s", budget * 2)
                 continue
+            if finish == extractor.PROVIDER_ERROR:
+                raise extractor.ProviderUnavailable("no vision provider answered")
             return None
         try:
             result = json.loads(content)
