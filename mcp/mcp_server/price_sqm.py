@@ -258,6 +258,10 @@ Rules:
 - NEVER invent values. If price or size data is missing, say so in notes and leave
   the field empty/null.
 - Do NOT count deposits, reservation fees, or payment-plan amounts as prices.
+- When one unit has several prices for different payment schemes (columns such
+  as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
+  the FULL LIST PRICE: the highest price for that unit, the one paid without a
+  large upfront payment. Never use a cash or upfront-discount column.
 - Use the median/typical unit, not the cheapest or most expensive extreme.
 
 DOCUMENT TEXT:
@@ -471,6 +475,10 @@ Rules:
 - NEVER invent values. If price or size data is missing, say so in notes and leave
   the field empty/null.
 - Do NOT count deposits, reservation fees, or payment-plan amounts as prices.
+- When one unit has several prices for different payment schemes (columns such
+  as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
+  the FULL LIST PRICE: the highest price for that unit, the one paid without a
+  large upfront payment. Never use a cash or upfront-discount column.
 - Use the median/typical unit, not the cheapest or most expensive extreme.
 """
 
@@ -533,7 +541,9 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
             if finish == "length":
                 log.warning(f"vision price-data empty (finish=length), retrying with budget {budget * 2}")
                 continue
-            return None
+            # No model answered, or it answered with nothing. Neither is "this
+            # sheet has no price"; only a parsed answer with a null price is.
+            raise extractor.ProviderUnavailable(f"no vision answer (finish={finish})")
         try:
             return json.loads(content)
         except json.JSONDecodeError:
@@ -542,7 +552,9 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
                 return repaired
             log.warning("vision price-data returned malformed JSON — retrying")
             continue
-    return None
+    # Every attempt was truncated or unreadable: the sheet was not read, which is
+    # not the same as a sheet with no price.
+    raise extractor.ProviderUnavailable("no usable vision answer")
 
 
 def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | None:
@@ -583,7 +595,9 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
             if finish == "length":
                 log.warning(f"vision price-data image empty (finish=length), retrying with budget {budget * 2}")
                 continue
-            return None
+            # No model answered, or it answered with nothing. Neither is "this
+            # sheet has no price"; only a parsed answer with a null price is.
+            raise extractor.ProviderUnavailable(f"no vision answer (finish={finish})")
         try:
             return json.loads(content)
         except json.JSONDecodeError:
@@ -592,7 +606,7 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
                 return repaired
             log.warning("vision price-data image returned malformed JSON — retrying")
             continue
-    return None
+    raise extractor.ProviderUnavailable("no usable vision answer")
 
 
 def _bounded_text(text: str, max_chars: int = 6000) -> str:

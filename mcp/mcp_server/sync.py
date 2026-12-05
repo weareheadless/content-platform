@@ -32,7 +32,7 @@ import re
 import time
 from pathlib import Path
 
-from . import catalog, config, db, extract_info, image_caption, normalize, price_sqm
+from . import catalog, config, db, extract_info, extractor, image_caption, normalize, price_sqm
 from . import webflow_service
 
 log = logging.getLogger(__name__)
@@ -492,24 +492,30 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
         and (_no_price_range_marked(slug, doc) or _no_price_size_marked(slug, doc))
     )
 
-    if override_vision:
-        log.info(f"[{slug}] marker + PDF present — one-time vision price attempt: {doc.get('drive_name')}")
-        result = price_sqm._extract_price_data_via_vision(
-            dev.get("name") or slug, local_path)
-        used_vision = True
-    else:
-        result = price_sqm._extract_price_sqm_with_fallback(
-            dev.get("name") or slug, slug, text_path or "", extra_docs,
-            pdf_path=local_path,
-        )
-        # The fallback goes to vision when the text file is missing OR when
-        # the text path yielded no price data but a PDF exists (image-only
-        # floormaps/scans). Detect that via the VISION_USED marker so the
-        # attempt is bounded to one shot (mark vision_tried).
-        used_vision = not has_text or (
-            result is not None
-            and price_sqm.VISION_USED_MARKER in (result.get("notes") or "")
-        )
+    try:
+        if override_vision:
+            log.info(f"[{slug}] marker + PDF present — one-time vision price attempt: {doc.get('drive_name')}")
+            result = price_sqm._extract_price_data_via_vision(
+                dev.get("name") or slug, local_path)
+            used_vision = True
+        else:
+            result = price_sqm._extract_price_sqm_with_fallback(
+                dev.get("name") or slug, slug, text_path or "", extra_docs,
+                pdf_path=local_path,
+            )
+            # The fallback goes to vision when the text file is missing OR when
+            # the text path yielded no price data but a PDF exists (image-only
+            # floormaps/scans). Detect that via the VISION_USED marker so the
+            # attempt is bounded to one shot (mark vision_tried).
+            used_vision = not has_text or (
+                result is not None
+                and price_sqm.VISION_USED_MARKER in (result.get("notes") or "")
+            )
+    except extractor.ProviderUnavailable:
+        # No model answered. Leave the document unmarked so the next run asks
+        # again; marking it would record a billing outage as "no price".
+        log.warning(f"[{slug}] no vision provider answered; {doc.get('drive_name')} left for the next run")
+        return None
     if not result:
         if used_vision:
             _mark_vision_tried(slug, doc)
@@ -590,9 +596,13 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
         "text_path": text_path,
         "local_path": local_path,
     }
-    result = extract_info.extract_document_info(
-        dev.get("name") or slug, doc_dict,
-    )
+    try:
+        result = extract_info.extract_document_info(
+            dev.get("name") or slug, doc_dict,
+        )
+    except extractor.ProviderUnavailable:
+        log.warning(f"[{slug}] no vision provider answered; {doc.get('drive_name')} left for the next run")
+        return None
     if result:
         result["listing_type_source_fingerprint"] = (
             doc.get("md5") or doc.get("modified_time")

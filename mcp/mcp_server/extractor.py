@@ -16,6 +16,7 @@ selected as the MCP vision provider.
 import base64
 import io
 import logging
+import json
 import os
 import re
 import subprocess
@@ -28,6 +29,25 @@ from . import config
 log = logging.getLogger(__name__)
 
 _PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
+
+# `chat_completion` returns this as the finish reason when no provider answered.
+# Callers must treat it as "unknown", never as "the document has no data":
+# recording a provider outage as an empty result is how readable price lists
+# became permanent "no price" markers.
+PROVIDER_ERROR = "provider_error"
+
+
+class ProviderUnavailable(RuntimeError):
+    """No model answered; the question is still open, not answered with nothing."""
+
+
+def _has_image(messages: list) -> bool:
+    for message in messages or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "image_url" for part in content):
+            return True
+    return False
 
 
 def _provider_status(exc: Exception) -> int | None:
@@ -111,18 +131,60 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
         {"thinking": {"type": "disabled"}} to turn off chain-of-thought on
         reasoning models (huge speed + token saving).
 
-    Returns (None, None) on any failure so callers can retry/escalate.
+    Returns (None, PROVIDER_ERROR) when no provider answered. An image call whose
+    provider is unavailable is retried over the host chain (`llm_chain`:
+    commandcode, openrouter, opencode on DeepSeek 4.1, which reads images).
+    Entrim ran out of credits on 2026-12-03 and every image-only price list read
+    after that was recorded as "no price".
     """
+    content, finish = _chat_completion_once(
+        messages, model, max_tokens, temperature, response_format, timeout,
+        api_key, base_url, extra_body)
+    if finish != PROVIDER_ERROR or not _has_image(messages):
+        return content, finish
+    from . import llm_chain
+
+    payload: dict = {"max_tokens": max_tokens, "temperature": temperature}
+    if response_format:
+        payload["response_format"] = response_format
+    try:
+        response, provider = llm_chain.chat(messages=messages, payload=payload,
+                                            timeout=float(timeout))
+    except llm_chain.LLMUnavailable as exc:
+        log.warning("vision fallback over the host chain failed: %s", exc)
+        return None, PROVIDER_ERROR
+    choice = (response.get("choices") or [{}])[0] or {}
+    message = choice.get("message") or {}
+    # CommandCode can return the answer in `reasoning_content` with empty content.
+    # Only a JSON object found there counts; the reasoning prose itself is not an
+    # answer and would read as malformed JSON.
+    text = message.get("content") or ""
+    if not text.strip():
+        reasoning = message.get("reasoning_content") or ""
+        start, end = reasoning.rfind("{"), reasoning.rfind("}")
+        candidate = reasoning[reasoning.find("{"):end + 1] if start != -1 and end > start else ""
+        try:
+            json.loads(candidate)
+            text = candidate
+        except ValueError:
+            text = ""
+    log.info("vision answered by %s/%s after %s was unavailable",
+             provider.name, provider.model, _provider_key(base_url))
+    return text, choice.get("finish_reason")
+
+
+def _chat_completion_once(messages, model, max_tokens, temperature, response_format,
+                          timeout, api_key, base_url, extra_body):
     from openai import OpenAI
 
     if not api_key:
         log.warning("No API key — skipping chat completion")
-        return None, None
+        return None, PROVIDER_ERROR
 
     if _provider_on_cooldown(base_url):
         log.debug("chat completion skipped while provider cooldown is active: %s",
                   _provider_key(base_url))
-        return None, None
+        return None, PROVIDER_ERROR
 
     client = OpenAI(api_key=api_key, base_url=base_url)
     try:
@@ -155,7 +217,7 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
             log.error("chat completion disabled for this provider after HTTP 402 "
                       "until credits are restored")
         log.warning(f"chat completion failed: {e}")
-        return None, None
+        return None, PROVIDER_ERROR
 
 
 # ── OCR (configured Qwen vision model) ─────────────────────────────────────

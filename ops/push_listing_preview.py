@@ -332,14 +332,37 @@ def full_summary(slug: str) -> str:
 
 
 def mcp_payload(slug: str) -> dict:
-    """The current MCP facts, never the frozen export."""
+    """The approved MCP facts, never the frozen export and never a draft.
+
+    This is a consumer, so it reads what was published through the MCP
+    publication gate, the same as the Wix adapter. It used to read the live
+    extraction (`include_published=False`), which put unreviewed figures on the
+    page. A development with no publication returns `{"unpublished": True}` so
+    the caller leaves its price alone instead of clearing it.
+    """
     try:
         sys.path.insert(0, '/srv/content-platform/mcp')
         from mcp_server import catalog, db
         base = mcp_dev_slug(slug)
         if not base:
             return {}
-        return catalog.build_payload(db.get_development(base), include_published=False) or {}
+        try:
+            return catalog.build_payload(db.get_development(base), require_published=True) or {}
+        except catalog.DevelopmentNotPublished:
+            return {'unpublished': True}
+    except Exception:
+        return {}
+
+
+def mcp_freshness(slug: str) -> dict:
+    """The freshness state of the MCP development behind a Casamigo listing."""
+    base = mcp_dev_slug(slug)
+    if not base:
+        return {}
+    try:
+        sys.path.insert(0, '/srv/content-platform/mcp')
+        from mcp_server import freshness
+        return freshness.state_for(base)
     except Exception:
         return {}
 
@@ -661,6 +684,8 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
         raise SystemExit('the listing is not in Payload yet')
 
     payload = mcp_payload(slug)
+    unpublished = bool(payload.pop('unpublished', False))
+    fresh = mcp_freshness(slug)
     structured = payload.get('structured') or {}
     development = payload.get('development') or {}
     price_list_url, price_list_updated = mcp_price_list(payload)
@@ -685,6 +710,10 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
     typology = (mcp_typology(payload, price_list_updated)
                 or price_by_typology(str(data.get('slug') or ''), source_currency(structured)))
     entry = source_price(structured)
+    # A price is a present-tense claim: an expired listing withdraws it and the
+    # page shows the "no recent information" call to action instead.
+    if fresh.get('state') == 'expired':
+        entry = None
     analysis = researched_analysis(slug)
     summary_html = analysis.get('summary') or str(data.get('investment-summary-html') or '')
     thesis_html = analysis.get('thesis') or str(data.get('investment-thesis') or '')
@@ -704,7 +733,9 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
               'analysisSources': analysis.get('sources', 0),
               'introduction': bool(introduction.strip()),
               'source': 'mcp' if structured else 'export',
-              'timeline': len(timeline(data, name)), 'uploaded': 0, 'attributes': 0, 'applied': apply}
+              'timeline': len(timeline(data, name)), 'uploaded': 0, 'attributes': 0, 'applied': apply,
+              'freshness': fresh.get('state'), 'asOf': fresh.get('as_of'),
+              'price': 'left as is (facts not published)' if unpublished else entry}
     if apply:
         asset_ids = []
         for index, path in enumerate(gallery):
@@ -721,7 +752,11 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
             # cover); only fill it when the product has none.
             if not product.get('featuredImage'):
                 product_data['featuredImage'] = asset_ids[0]
-        if entry is not None:
+        if unpublished and fresh.get('state') != 'expired':
+            # No approved facts: the live price stays as it is. Clearing it here
+            # would wipe a published price because a review has not happened yet.
+            pass
+        elif entry is not None:
             product_data['priceMinor'] = entry * 100
             product_data['currency'] = 'USD'
         else:
@@ -765,6 +800,19 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
             attribute(product_id, 'price-from', 'Price from', 'Precio desde',
                       entry, 'USD', bearer, 'number')
             report['attributes'] += 1
+        # How recent the information is. The page turns this into its own
+        # sentence in the reader's language ("no recent information, contact us
+        # for an update"); a fresh listing clears both so no old notice lingers.
+        state = fresh.get('state')
+        if state in ('stale', 'expired'):
+            attribute(product_id, 'information-status', 'Information status',
+                      'Estado de la información', state, None, bearer)
+            attribute(product_id, 'information-as-of', 'Information as of',
+                      'Información al', str(fresh.get('as_of') or ''), None, bearer)
+            report['attributes'] += 2
+        else:
+            clear_attribute(product_id, 'information-status', bearer, 'text')
+            clear_attribute(product_id, 'information-as-of', bearer, 'text')
         if price_list_url:
             attribute(product_id, 'price-list-url', 'Price list', 'Lista de precios',
                       price_list_url, None, bearer)

@@ -402,8 +402,8 @@ class ProviderCooldownTest(unittest.TestCase):
                 "api_key": "test-key",
                 "base_url": "https://provider.invalid/v1",
             }
-            self.assertEqual(extractor.chat_completion(**kwargs), (None, None))
-            self.assertEqual(extractor.chat_completion(**kwargs), (None, None))
+            self.assertEqual(extractor.chat_completion(**kwargs), (None, extractor.PROVIDER_ERROR))
+            self.assertEqual(extractor.chat_completion(**kwargs), (None, extractor.PROVIDER_ERROR))
 
         client.chat.completions.create.assert_called_once()
 

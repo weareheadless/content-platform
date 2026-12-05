@@ -54,10 +54,22 @@ class WhyTest(unittest.TestCase):
         bankrupted" is a guess about a company, and publishing it would be the one
         claim this pipeline must never make.
         """
-        claim = freshness.STATE_TEXT[freshness.EXPIRED].lower()
-        for guess in ("bankrupt", "closed", "stopped trading", "went under", "abandoned"):
-            self.assertNotIn(guess, claim)
-        self.assertIn("not sharing", claim)
+        for table in (freshness.STATE_TEXT, freshness.STATE_TEXT_ES):
+            claim = table[freshness.EXPIRED].lower()
+            for guess in ("bankrupt", "closed", "stopped trading", "went under",
+                          "abandoned", "not sharing", "quiebra", "cerr", "abandon"):
+                self.assertNotIn(guess, claim)
+
+    def test_not_fresh_is_a_call_to_action_in_both_languages(self):
+        stale = freshness.notice({"state": freshness.STALE, "as_of": "2026-06-01"})
+        expired = freshness.notice({"state": freshness.EXPIRED, "as_of": None})
+        self.assertIn("2026-06-01", stale["en"])
+        self.assertIn("2026-06-01", stale["es"])
+        self.assertIn("contact us", expired["en"].lower())
+        self.assertIn("contáctanos", expired["es"].lower())
+        self.assertEqual(freshness.notice({"state": freshness.FRESH}), {})
+        # A stale state without a date cannot say "as published on".
+        self.assertNotIn("{as_of}", freshness.notice({"state": freshness.STALE})["en"])
 
 
 if __name__ == "__main__":

@@ -124,3 +124,37 @@ class ListingsFieldMapTest(unittest.TestCase):
         fields = self.build(payload=payload)
         for key, value in fields.items():
             self.assertNotIn(value, ("", [], {}), f"{key} should have been omitted")
+
+
+class InformationNoticeTest(unittest.TestCase):
+    """Not-fresh listings carry a bilingual call to action, never a buyer warning."""
+
+    def build(self, state, as_of="2026-06-01"):
+        freshness = {"state": state, "as_of": as_of, "text": "", "verdict_allowed": True}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=freshness):
+            return wix_service.build_listings_fields(_dev(), _payload(), generated_content={})
+
+    def test_fresh_has_no_notice_and_the_sync_clears_an_old_one(self):
+        fields = self.build("fresh")
+        self.assertFalse(fields.get("notice"))
+        self.assertFalse(fields.get("noticeEs"))
+        # Absent from the facts means cleared on the live item, not kept.
+        self.assertIn("notice", wix_service._FACT_OWNED_CLEARABLE)
+        self.assertIn("priceFrom", wix_service._FACT_OWNED_CLEARABLE)
+
+    def test_stale_keeps_the_price_and_dates_it_in_both_languages(self):
+        fields = self.build("stale")
+        self.assertIn("priceFrom", fields)
+        self.assertIn("2026-06-01", fields["notice"])
+        self.assertIn("2026-06-01", fields["noticeEs"])
+        # The price detail is the price, not an English sentence on the ES page.
+        self.assertNotIn("contact", fields.get("priceNote", "").lower())
+
+    def test_expired_withdraws_the_price_and_asks_for_contact(self):
+        fields = self.build("expired", as_of=None)
+        self.assertTrue(fields["priceOnRequest"])
+        self.assertNotIn("priceFrom", fields)
+        self.assertIn("contact us", fields["notice"].lower())
+        self.assertIn("contáctanos", fields["noticeEs"].lower())
+        self.assertNotIn("warning", fields)

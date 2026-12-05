@@ -524,19 +524,26 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     # When the evidence is expired the listing says so instead of asserting a
     # figure nobody can stand behind, and the reason is never guessed: we can
     # prove a source stopped being shared, not why.
+    #
+    # The freshness statement is its own pair of fields, `notice` / `noticeEs`,
+    # rendered as a call to action ("no recent information, contact us for an
+    # update"). It used to be appended to `priceNote`, which is English-only and
+    # printed under the price on the Spanish page too, and it was never the
+    # `warning` band: that band is titled "Buyer beware", and an old price list is
+    # not a reason to warn anyone about a developer.
     freshness = freshness_module.state_for(slug)
+    notice = freshness_module.notice(freshness)
+    fields["notice"] = notice.get("en", "")
+    fields["noticeEs"] = notice.get("es", "")
     if freshness["state"] == freshness_module.EXPIRED:
         fields["priceOnRequest"] = True
         for stale in ("priceFrom", "priceTo"):
             fields.pop(stale, None)
-        fields["priceNote"] = freshness["text"]
+        fields["priceNote"] = ""
     else:
         fields["priceOnRequest"] = "priceFrom" not in fields
         if price_display:
-            note = price_display
-            if freshness["state"] == freshness_module.STALE:
-                note = f"{price_display} · {freshness['text']}"
-            fields["priceNote"] = note
+            fields["priceNote"] = price_display
 
     # ── classification ───────────────────────────────────────────────────────
     raw_type = "Rental" if rental else (dev.get("listing_type") or structured.get("listing_type"))
@@ -1379,6 +1386,11 @@ def _price_source_range(structured: dict, dev: dict) -> str:
     ).split())
 
 
+# Fields the catalogue facts own outright. When the facts omit one, the live
+# value is cleared rather than kept (see the merge in `sync_development`).
+_FACT_OWNED_CLEARABLE = ("notice", "noticeEs", "priceNote", "priceFrom", "priceTo")
+
+
 def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str) -> bool:
     """Whether the live price must be kept rather than recomputed.
 
@@ -1597,7 +1609,11 @@ def sync_development(dev_slug: str, *, confirmation: str,
 
     live_data = _item_data(item or {})
     source_range = _price_source_range(payload.get("structured") or {}, dev)
-    frozen = _price_is_frozen(
+    # A freeze protects a price from exchange-rate drift; it never protects a
+    # price that freshness has withdrawn. Expired removes `priceFrom` from the
+    # fields, and an expired listing must not get its old figure back from the
+    # live item.
+    frozen = "priceFrom" in fields and _price_is_frozen(
         live_data, str((stored or {}).get("pinned_price_source") or ""), source_range,
     )
     if frozen:
@@ -1639,6 +1655,13 @@ def sync_development(dev_slug: str, *, confirmation: str,
     for system_key in ("_id", "_createdDate", "_updatedDate", "_owner", "_publishStatus", "_draftDate"):
         merged_fields.pop(system_key, None)
     merged_fields.update(fields)
+    # The write is a merge over the live item, so a field the facts no longer
+    # carry would keep its old value: a listing back to fresh would keep its
+    # notice, and an expired one its old `priceFrom` — which the site's price
+    # filters read. These are owned by the facts; absent means empty.
+    for owned in _FACT_OWNED_CLEARABLE:
+        if owned not in fields:
+            merged_fields[owned] = None
     merged_fields.update(identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
 

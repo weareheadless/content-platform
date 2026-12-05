@@ -18,9 +18,9 @@ Three states, and `absent` is not a failure:
 - `fresh`   — evidence under 90 days: full analysis, verdict, rating.
 - `stale`   — 3–12 months: the analysis stands, every figure carries its date, and
               a verdict reads as a position *as of* that date.
-- `expired` — over a year, or no dated sheet: the verdict and rating are withdrawn.
-              The page says it cannot assess the listing until a current price
-              exists, and invites the reader to ask for one.
+- `expired` — over a year, or no dated sheet: the verdict, rating and price are
+              withdrawn. The page says no recent information is available and
+              asks the reader to contact us for an update.
 
 That last state is commercially useful rather than a liability: a listing that
 asks for a current price is a reason to contact.
@@ -46,12 +46,41 @@ EXPIRED = "expired"
 # one that decides the price; availability decides what is still for sale.
 EVIDENCE_TYPES = ("price_list", "availability_map", "brochure", "technical_specs")
 
+# What a listing says about its own information, in each published language.
+# Not fresh is a call to action, not a caution: the reader is asked to contact us
+# for an update. It states the age of what we hold and never a cause — "the
+# developer is not sharing" was a guess for every listing whose documents are
+# merely old, and a cause is exactly what this gate must not assert.
 STATE_TEXT = {
     FRESH: "Prices current.",
-    STALE: "Prices as published on {as_of}; confirm before relying on them.",
-    EXPIRED: ("We cannot assess this listing until a current price is provided. "
-              "The developer is not sharing current documentation."),
+    STALE: ("Prices as published on {as_of}. "
+            "Please contact us to confirm current prices and availability."),
+    EXPIRED: ("No recent information is available for this development. "
+              "Please contact us for an update."),
 }
+STATE_TEXT_ES = {
+    FRESH: "Precios vigentes.",
+    STALE: ("Precios publicados el {as_of}. "
+            "Contáctanos para confirmar precios y disponibilidad actuales."),
+    EXPIRED: ("No hay información reciente de este desarrollo. "
+              "Contáctanos para recibir una actualización."),
+}
+
+
+def notice(state: dict) -> dict[str, str]:
+    """The listing notice for a freshness state: `{"en": ..., "es": ...}`, or empty.
+
+    Fresh listings carry no notice. Stale and expired carry the same call to
+    action on every consumer, so Wix and Casamigo cannot drift apart.
+    """
+    kind = state.get("state")
+    if kind not in (STALE, EXPIRED):
+        return {}
+    as_of = state.get("as_of") or ""
+    if kind == STALE and not as_of:
+        kind = EXPIRED
+    return {"en": STATE_TEXT[kind].format(as_of=as_of),
+            "es": STATE_TEXT_ES[kind].format(as_of=as_of)}
 
 
 class FreshnessError(ValueError):
@@ -115,12 +144,14 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
             "verdict_allowed": False,
             "source_state": "stale",
             "text": STATE_TEXT[EXPIRED].format(as_of=source.get("as_of") or ""),
+            "text_es": STATE_TEXT_ES[EXPIRED].format(as_of=source.get("as_of") or ""),
         }
     evidence = newest_evidence(slug)
     if not evidence:
         return {"state": EXPIRED, "as_of": None, "age_days": None,
                 "document": None, "reason": "no dated price list or brochure",
-                "verdict_allowed": False, "text": STATE_TEXT[EXPIRED].format(as_of="")}
+                "verdict_allowed": False, "text": STATE_TEXT[EXPIRED].format(as_of=""),
+                "text_es": STATE_TEXT_ES[EXPIRED].format(as_of="")}
 
     age_days = (now - evidence["when"]).days
     if age_days <= FRESH_DAYS:
@@ -140,6 +171,7 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
         # evidence older than a year, and it must not be asserted without one.
         "verdict_allowed": state != EXPIRED,
         "text": STATE_TEXT[state].format(as_of=evidence["as_of"]),
+        "text_es": STATE_TEXT_ES[state].format(as_of=evidence["as_of"]),
     }
 
 
