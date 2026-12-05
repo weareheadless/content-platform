@@ -364,7 +364,7 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
     return changed
 
 
-def _apply_delivery(dev: dict, result: dict) -> bool:
+def _apply_delivery(dev: dict, result: dict | None) -> bool:
     """Write a delivery extracted from a full-doc result back to the dev.
 
     Conservative (avoid churn between seed and doc sources):
@@ -373,6 +373,9 @@ def _apply_delivery(dev: dict, result: dict) -> bool:
         an explicit immediacy/pre-sale keyword);
       - otherwise persist the RAW string + derived date/status.
     """
+    if not result:
+        # The document was not read (no answer, or nothing to read).
+        return False
     raw = (result.get("delivery") or "").strip()
     if not raw:
         return False

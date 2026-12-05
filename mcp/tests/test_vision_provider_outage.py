@@ -65,3 +65,9 @@ class OutageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnreadDocumentTest(unittest.TestCase):
+    def test_an_unread_document_writes_no_delivery(self):
+        from mcp_server import sync
+        self.assertFalse(sync._apply_delivery({"slug": "x"}, None))
