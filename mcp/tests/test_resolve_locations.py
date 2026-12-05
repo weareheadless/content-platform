@@ -129,3 +129,60 @@ class OutcomeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AccuracyGateTest(unittest.TestCase):
+    """Accuracy over filling: a lookup result is saved only if it is provably this one."""
+
+    def _others(self, *rows):
+        return [{"slug": s, "name": n, "gmaps_lat": la, "gmaps_lng": lo} for s, n, la, lo in rows]
+
+    def test_a_point_outside_the_town_is_only_proposed(self):
+        # petrus (Puerto Morelos) was pinned on "Petrus Condos" in Playa del Carmen.
+        dev = _dev(slug="petrus", name="Petrus", location="Puerto Morelos")
+        hit = {"outcome": "resolve", "latitude": 20.6262, "longitude": -87.0734,
+               "candidate": {"name": "Petrus Condos"}, "evidence": {}}
+        with mock.patch.object(resolve_locations, "_resolve", return_value=hit):
+            result = resolve_locations.resolve(dev, "k", [])
+        self.assertEqual(result["outcome"], "propose")
+        self.assertIn("outside", result["reason"])
+
+    def test_a_point_already_used_by_another_project_is_only_proposed(self):
+        dev = _dev(slug="rio", name="Rio", location="Tulum")
+        others = self._others(("akua", "Akua", 20.2100, -87.4600))
+        hit = {"outcome": "resolve", "latitude": 20.2100, "longitude": -87.4600,
+               "candidate": {"name": "Rio"}, "evidence": {}}
+        with mock.patch.object(resolve_locations, "_resolve", return_value=hit):
+            result = resolve_locations.resolve(dev, "k", others)
+        self.assertEqual(result["outcome"], "propose")
+
+    def test_phases_of_one_project_may_share_a_point(self):
+        dev = _dev(slug="narai-tulum", name="Narai Tulum", location="Tulum")
+        others = self._others(("narai", "Narai", 20.2100, -87.4600))
+        self.assertIsNone(resolve_locations.conflicts(dev, 20.2100, -87.4600, None, others))
+
+    def test_a_place_named_more_completely_by_another_development(self):
+        dev = _dev(slug="petrus", name="Petrus", location="Playa del Carmen")
+        others = self._others(("petrus-condos", "Petrus Condos", None, None))
+        reason = resolve_locations.conflicts(dev, 20.63, -87.07,
+                                             {"name": "Petrus Condos"}, others)
+        self.assertIn("petrus-condos", reason or "")
+
+    def test_exact_name_rules(self):
+        dev = _dev(name="Tuane")
+        ok = {"name": "Tuane Tulum", "types": ["establishment"]}
+        self.assertTrue(resolve_locations.exact_name(ok, dev))
+        for bad in (
+            {"name": "Tuane Desarrollos", "types": ["establishment"]},   # extra word
+            {"name": "Tuane", "types": ["route"]},                       # a street
+            {"name": "Tuane", "types": ["establishment", "restaurant"]}, # a business
+            {"name": "Tuane", "types": ["establishment", "lodging"]},    # a hotel
+        ):
+            self.assertFalse(resolve_locations.exact_name(bad, dev), bad)
+        self.assertTrue(resolve_locations.exact_name(
+            {"name": "Tuane Condos", "types": ["establishment", "lodging"]}, _dev(name="Tuane Condos")))
+
+    def test_a_price_list_number_pair_is_not_a_location(self):
+        dev = _dev(location="Tulum")
+        self.assertFalse(resolve_locations.in_town(dev, 12.50, 100.00))
+        self.assertFalse(resolve_locations.in_town(_dev(location=""), 20.21, -87.46))

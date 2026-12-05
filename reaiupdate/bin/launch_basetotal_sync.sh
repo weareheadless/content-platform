@@ -5,6 +5,11 @@
 #
 #   1. sync_basetotal.py   fetch brokercenter.net/basetotal/ -> data/basetotal_snapshot.json
 #   2. reconcile_brokercenter.py --apply   record source presence in the catalog
+#   3. resolve_locations.py --audit --apply, then --apply
+#                          map points for developments that have none; a point is
+#                          saved only when it is provably that development (in its
+#                          own town, not another project's spot), otherwise it is a
+#                          review case. Accuracy over filling.
 #
 # The reconciliation used to not exist at all, which is why a development leaving
 # BrokerCenter left no trace: the sync counted it (`Removed (not on basetotal)`)
@@ -31,3 +36,12 @@ cd /MCP || exit 1
 PYTHONPATH=/MCP:/REAIupdate/reai-venv/lib/python3.10/site-packages \
     /REAIupdate/reai-venv/bin/python scripts/reconcile_brokercenter.py --apply \
     >> /REAIupdate/data/logs/basetotal_reconcile.log 2>&1
+
+# Map points. Independent of the reconcile result: a failed reconcile must not
+# stop pins, and a failed lookup must not undo the reconcile.
+PYTHONPATH=/MCP:/REAIupdate/reai-venv/lib/python3.10/site-packages \
+    /REAIupdate/reai-venv/bin/python scripts/resolve_locations.py --audit --apply \
+    >> /REAIupdate/data/logs/resolve_locations.log 2>&1
+PYTHONPATH=/MCP:/REAIupdate/reai-venv/lib/python3.10/site-packages \
+    /REAIupdate/reai-venv/bin/python scripts/resolve_locations.py --apply \
+    >> /REAIupdate/data/logs/resolve_locations.log 2>&1
