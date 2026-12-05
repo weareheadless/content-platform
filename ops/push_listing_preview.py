@@ -617,6 +617,16 @@ def clear_attribute(product: int, key: str, bearer: str, kind: str = 'number') -
     identifier = existing_attribute(product, key, bearer)
     if identifier is None:
         return
+    if kind != 'number':
+        # A text fact cannot hold an empty value (the schema requires exactly
+        # one), and the gateway has no delete. Unpublishing withdraws it from the
+        # page, which reads published facts only; a later push republishes it.
+        status, body = settled({'operation': 'unpublish', 'collection': 'productAttributes',
+                                'locale': 'en', 'id': identifier},
+                               identifier, bearer, 'productAttributes', 'en')
+        if status != 200:
+            raise RuntimeError(f"{key} unpublish: {status} {str(body.get('message') or body)[:160]}")
+        return
     field = 'valueNumber' if kind == 'number' else 'valueText'
     status, body = settled({'operation': 'update', 'collection': 'productAttributes', 'locale': 'en',
                             'id': identifier, 'data': {field: None}},
@@ -735,7 +745,8 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
               'source': 'mcp' if structured else 'export',
               'timeline': len(timeline(data, name)), 'uploaded': 0, 'attributes': 0, 'applied': apply,
               'freshness': fresh.get('state'), 'asOf': fresh.get('as_of'),
-              'price': 'left as is (facts not published)' if unpublished else entry}
+              'price': ('withdrawn (expired)' if fresh.get('state') == 'expired'
+                        else 'left as is (facts not published)' if unpublished else entry)}
     if apply:
         asset_ids = []
         for index, path in enumerate(gallery):
@@ -791,7 +802,17 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
             ('developer', 'Developer', 'Desarrollador', structured.get('developer_name') or data.get('developer'), None, 'text'),
             ('amenities', 'Amenities', 'Amenidades', amenities or data.get('amenities-search-field'), None, 'text'),
         ]
+        # A rating or verdict is a present-tense judgement; it does not survive
+        # expired evidence (freshness §11), so both are withdrawn, not kept.
+        expired = fresh.get('state') == 'expired'
+        if expired:
+            clear_attribute(product_id, 'analyst-rating', bearer, 'text')
+            clear_attribute(product_id, 'analyst-verdict', bearer, 'text')
+            # The memo carries the rating as a badge in its own HTML.
+            clear_attribute(product_id, 'investment-memo', bearer, 'text')
         for key, en, es, value, unit, kind in facts:
+            if expired and key == 'analyst-rating':
+                continue
             if value in (None, ''):
                 continue
             attribute(product_id, key, en, es, value, unit, bearer, kind)
@@ -807,9 +828,15 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
         if state in ('stale', 'expired'):
             attribute(product_id, 'information-status', 'Information status',
                       'Estado de la información', state, None, bearer)
-            attribute(product_id, 'information-as-of', 'Information as of',
-                      'Información al', str(fresh.get('as_of') or ''), None, bearer)
-            report['attributes'] += 2
+            report['attributes'] += 1
+            # An expired listing may have no dated evidence at all; the site
+            # rejects an empty text fact, so the date is written only when known.
+            if fresh.get('as_of'):
+                attribute(product_id, 'information-as-of', 'Information as of',
+                          'Información al', str(fresh['as_of']), None, bearer)
+                report['attributes'] += 1
+            else:
+                clear_attribute(product_id, 'information-as-of', bearer, 'text')
         else:
             clear_attribute(product_id, 'information-status', bearer, 'text')
             clear_attribute(product_id, 'information-as-of', bearer, 'text')
@@ -840,7 +867,7 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
                       json.dumps(brief, ensure_ascii=False), None, bearer)
             report['attributes'] += 1
         verdict = analyst_verdict(thesis_html)
-        if verdict:
+        if verdict and not expired:
             attribute(product_id, 'analyst-verdict', 'Analyst verdict', 'Veredicto del analista',
                       verdict, None, bearer)
             report['attributes'] += 1
@@ -863,6 +890,8 @@ def push(slug: str, data: dict, bearer: str, *, apply: bool) -> dict:
             ('financing-plans-html', 'Financing', 'Financiamiento',
              str(data.get('financing-plans-html') or '')),
         ):
+            if expired and key == 'investment-memo':
+                continue
             if value.strip():
                 attribute(product_id, key, label_en, label_es, value, None, bearer)
                 report['attributes'] += 1
