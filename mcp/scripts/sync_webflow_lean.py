@@ -95,8 +95,8 @@ def _core(s: str | None) -> set[str]:
 
 
 def match_score(dev_name: str, dev_slug: str, l_name: str | None, l_slug: str | None) -> int:
-    """Same conservative matching as sync_webflow_listing_prices.py — never
-    cross-match sibling developments (Amari vs Amari Cosmos)."""
+    """Conservative matching — never cross-match sibling developments
+    (Amari vs Amari Cosmos)."""
     if _squash(dev_name) and _squash(dev_name) == _squash(l_name):
         return 100
     if not dev_slug or not l_slug:

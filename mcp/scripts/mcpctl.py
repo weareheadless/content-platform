@@ -120,12 +120,6 @@ def main() -> int:
     wf_docs.add_argument("--confirm-publish", action="store_true",
                          help="Publish changed documentation items")
 
-    wf_prices = webflow_sub.add_parser("sync-prices", help="Sync price-list URLs")
-    add_dev(wf_prices)
-    wf_prices.add_argument("--dry-run", action="store_true")
-    wf_prices.add_argument("--confirm-publish", action="store_true",
-                           help="Publish changed listings")
-
     reset = commands.add_parser("reset", help="Show or perform a derived-data reset")
     reset.add_argument("--yes", action="store_true")
     reset.add_argument("--keep-developments", action="store_true")
@@ -241,10 +235,10 @@ def main() -> int:
     if args.command == "webflow":
         command = args.webflow_command
         forwarded = []
-        if command in {"sync", "sync-docs", "sync-prices"} and args.dev:
+        if command in {"sync", "sync-docs"} and args.dev:
             for dev in args.dev:
                 forwarded += ["--dev", dev]
-        if command in {"sync", "sync-docs", "sync-prices", "update", "create"}:
+        if command in {"sync", "sync-docs", "update", "create"}:
             if getattr(args, "dry_run", False):
                 forwarded.append("--dry-run")
             if getattr(args, "confirm_publish", False):
@@ -275,9 +269,7 @@ def main() -> int:
             if args.no_publish:
                 forwarded.append("--no-publish")
             return run("create_listing_from_mcp.py", forwarded)
-        if command == "sync-docs":
-            return run("sync_webflow_price_docs.py", forwarded)
-        return run("sync_webflow_listing_prices.py", forwarded)
+        return run("sync_webflow_price_docs.py", forwarded)
     parser.error("unknown command")
     return 2
 

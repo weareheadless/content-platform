@@ -123,16 +123,6 @@ python scripts/mcpctl.py locations import-webflow --apply
 python scripts/mcpctl.py locations import-webflow --dev zonna --apply
 ```
 
-#### MCPs collection linked-content sync
-
-This is the direct backfill for the MCPs collection. It updates only reviewed,
-existing links and never creates or publishes Property Listings:
-
-```bash
-python scripts/sync_webflow.py --dry-run
-python scripts/sync_webflow.py --all
-```
-
 #### Property Listings routine field sync
 
 This patches existing reviewed Property Listings links. It writes staged changes
@@ -170,12 +160,11 @@ python scripts/mcpctl.py webflow create --dev zonna --confirm-publish
 python scripts/mcpctl.py webflow update --dev zonna --confirm-publish
 ```
 
-Synchronize related price-list data. Both commands stage changes by default;
-pass `--confirm-publish` only after review:
+Synchronize related price-list documents. It stages changes by default; pass
+`--confirm-publish` only after review:
 
 ```bash
 python scripts/mcpctl.py webflow sync-docs --dev zonna
-python scripts/mcpctl.py webflow sync-prices --dev zonna
 ```
 
 ## Existing Scripts
@@ -187,7 +176,7 @@ scripts for now:
 - Extract: `smart_re_extract.py`, `extract_basetotal_text.py`, `extract_price_data.py`, `re_extract_text.py`, `re_ocr_price_lists.py`, `backfill_price_sqm.py`
 - Repair: `fix_cluster_folders.py`, `audit_document_relevance.py`, `trim_excess_documents.py`
 - Audit: `audit_drive_folders.py`, `probe_crawl_targets.py`, `inspect_catalog.py`, `ask_price_questions.py`
-- Webflow: `sync_webflow.py` (MCPs collection), `sync_webflow_lean.py` (reviewed Property Listings links), `complete_listing_from_mcp.py`, `create_listing_from_mcp.py`, `sync_webflow_price_docs.py`, `sync_webflow_listing_prices.py`
+- Webflow: `sync_webflow_lean.py` (reviewed Property Listings links), `complete_listing_from_mcp.py`, `create_listing_from_mcp.py`, `sync_webflow_price_docs.py`
 - Special operations: `backfill_gmaps.py`, `import_webflow_locations.py`, `reset_catalog.py`
 
 `reuse_components.py` is shared library code, not a user-facing command.
@@ -220,10 +209,3 @@ python web/admin.py
 The PM2 processes are named `mcp_admin` and `mcp_jobs` and are configured in
 `ecosystem.config.js`.
 
-## Compatibility Modules
-
-`sync_webflow.py` and `sync_webflow_listing_prices.py` are retained as the
-implementation modules behind the new MCP commands. Use `webflow sync`,
-`webflow update`, and `webflow sync-docs` for new work. Routine sync does not
-publish by default; pass `--confirm-publish` only after reviewing the generated
-changes. These scripts are not the legacy Qdrant synchronizer.
