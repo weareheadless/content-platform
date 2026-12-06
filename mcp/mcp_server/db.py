@@ -942,6 +942,36 @@ def init_db() -> None:
             ON price_observations(dev_slug, unit_type, captured_at DESC);
         CREATE INDEX IF NOT EXISTS idx_price_obs_captured
             ON price_observations(captured_at);
+        -- Price per m² by typology at each approved publication (see
+        -- mcp_server/price_history.py). One row per approval, and only when a
+        -- typology's price per m² moved in the developer's own currency: a range
+        -- that moves with the unit mix, or a drifting exchange rate, is not a
+        -- price change.
+        CREATE TABLE IF NOT EXISTS listing_price_history (
+            id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug               TEXT NOT NULL REFERENCES developments(slug),
+            approved_at            TEXT NOT NULL,
+            revision_id            INTEGER,
+            price_range            TEXT,
+            currency               TEXT,
+            price_min              REAL,
+            price_max              REAL,
+            price_min_usd          REAL,
+            price_max_usd          REAL,
+            exchange_rate          REAL,
+            price_per_sqm          TEXT NOT NULL DEFAULT '{}',
+            size_m2_min            REAL,
+            size_m2_max            REAL,
+            change_pct             REAL,
+            change_pct_usd         REAL,
+            compared_typologies    INTEGER NOT NULL DEFAULT 0,
+            suspect_typologies     TEXT NOT NULL DEFAULT '[]',
+            source_documents       TEXT NOT NULL DEFAULT '[]',
+            created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
+            UNIQUE(dev_slug, approved_at, revision_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_listing_price_dev
+            ON listing_price_history(dev_slug, approved_at);
         CREATE TABLE IF NOT EXISTS market_snapshots (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             scope        TEXT NOT NULL,

@@ -656,6 +656,26 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
     return result
 
 
+def _price_history(slug: str) -> dict:
+    """The recorded price points and the headline change for a listing page."""
+    try:
+        from . import price_history
+
+        summary = price_history.summary(slug)
+        if not summary:
+            return {}
+        points = [
+            {"approved_at": row["approved_at"], "price_range": row["price_range"],
+             "currency": row.get("currency"), "price_min": row.get("price_min"),
+             "price_min_usd": row.get("price_min_usd")}
+            for row in price_history.history(slug)
+        ]
+        return {**summary, "history": points}
+    except Exception:  # noqa: BLE001 - history never blocks a listing read
+        log.exception("price history not available for %s", slug)
+        return {}
+
+
 def build_payload(dev: dict, lead_id: int | None = None, *,
                   include_published: bool = True,
                   require_published: bool = False) -> dict:
@@ -904,6 +924,10 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "summary": dev.get("summary"),
             "price_range": dev.get("price_range"),
             "unit_configs": dev.get("unit_configs"),
+            # The asking price as published over time (mcp_server/price_history).
+            # Empty when nothing has been approved yet; a consumer shows the
+            # evolution only when there is more than one point to show.
+            "price_history": _price_history(dev["slug"]),
         },
         "price_per_sqm": {"values": price_per_sqm, "currency": psqm_currency},
         "size_m2_min": size_range["min"],

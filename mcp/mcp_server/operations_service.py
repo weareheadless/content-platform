@@ -2616,6 +2616,17 @@ def complete_mcp_publication(job: dict) -> dict:
         details={"revision": draft["revision"]},
         dedupe_key=f"mcp_published:{job['dev_slug']}:{draft['revision']}",
     )
+    # The price this approval publishes becomes a point in the development's
+    # history, so a listing can show how its asking price moved (§5.6). Written
+    # from the revision, never from a scan: a scan is a reading, a revision is
+    # what was published.
+    try:
+        from . import price_history
+        price_history.record(job["dev_slug"], draft["effective_payload"],
+                             approved_at=revision.get("created_at") or db._now(),
+                             revision_id=revision.get("id"))
+    except Exception:  # noqa: BLE001 - history must not fail a publication
+        log.exception("price history not recorded for %s", job["dev_slug"])
     # Consumers follow the approved facts, not the Webflow chain. This is the
     # trigger that was missing: without it nothing updates a live Wix item when
     # the catalog publishes a new revision.
