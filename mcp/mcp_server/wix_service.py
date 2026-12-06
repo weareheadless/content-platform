@@ -121,6 +121,21 @@ def configured() -> bool:
     return not missing_configuration()
 
 
+def is_listing_target(link: dict | None) -> bool:
+    """True when the stored link points at the configured live listings target.
+
+    `wix_links` still holds rows from before the Editor `Recipes` collection was
+    retired. Such a row names an item the site does not render, so treating it as
+    a live listing lets a write fall through to a create and put a second item in
+    `Listings` — the one thing an automatic update must never do.
+    """
+    return bool(
+        link
+        and link.get("site_id") == config.WIX_LISTINGS_SITE_ID
+        and link.get("collection_id") == config.WIX_LISTINGS_COLLECTION
+    )
+
+
 def confirmation_token(dev_slug: str) -> str:
     return f"sync-wix:{dev_slug}"
 
@@ -753,8 +768,7 @@ def preview(dev_slug: str) -> dict:
         "configuration_missing": missing_configuration(),
         "can_sync": not sync_blockers(dev_slug),
         "blockers": sync_blockers(dev_slug),
-        "action": "update" if link and link.get("site_id") == config.WIX_LISTINGS_SITE_ID
-        and link.get("collection_id") == config.WIX_LISTINGS_COLLECTION else "upsert",
+        "action": "update" if is_listing_target(link) else "upsert",
         "linked_item_id": link.get("item_id") if link else None,
         "link_state": link.get("link_state") if link else None,
         "last_sync_status": link.get("last_sync_status") if link else None,

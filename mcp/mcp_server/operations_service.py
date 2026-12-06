@@ -2792,6 +2792,10 @@ def _queue_wix_sync_after_mcp_publish(job: dict, publication_revision: dict) -> 
     if not link or link.get("link_state") != "linked":
         return {"status": "skipped", "reason": "no live Wix listing to update",
                 "publication_revision_id": revision_id}
+    if not wix_service.is_listing_target(link):
+        return {"status": "skipped",
+                "reason": "linked to a retired Wix collection, not the live listings",
+                "publication_revision_id": revision_id}
 
     payload = publication_revision.get("payload") or {}
     dev = _dev(dev_slug)
