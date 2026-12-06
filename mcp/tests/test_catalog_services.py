@@ -286,21 +286,38 @@ class ScanHealthTest(_CatalogDbTest):
 
 
 class JobServiceTest(_CatalogDbTest):
-    def test_property_pipeline_enqueue_is_single_flight(self):
+    def test_retired_job_types_refuse_enqueue(self):
         self.add_dev("alpha")
-        with mock.patch.object(
-            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            first = job_service.enqueue(
-                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-                "alpha", requested_by="test",
+        for job_type in sorted(db.RETIRED_JOB_TYPES):
+            with self.assertRaisesRegex(ValueError, f"{job_type} is retired"):
+                db.enqueue_job(job_type, "alpha", requested_by="test")
+            with self.assertRaisesRegex(ValueError, f"{job_type} is retired"):
+                job_service.enqueue(job_type, "alpha", requested_by="test")
+        self.assertEqual(db.list_jobs(dev_slug="alpha"), [])
+
+    def test_worker_fails_a_leftover_retired_row(self):
+        self.add_dev("alpha")
+        for index, job_type in enumerate(sorted(db.RETIRED_JOB_TYPES)):
+            # A historical row may still be queued (or requeued by an old
+            # worker). The worker must fail it with a clear reason.
+            self.conn.execute(
+                """INSERT INTO pipeline_jobs
+                       (dev_slug, job_type, status, stage, requested_by,
+                        created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                ("alpha", job_type, "queued", "queued", "test",
+                 f"2026-12-01T00:00:0{index}+00:00",
+                 f"2026-12-01T00:00:0{index}+00:00"),
             )
-            second = job_service.enqueue(
-                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-                "alpha", requested_by="test",
-            )
-        self.assertEqual(second["id"], first["id"])
-        self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 1)
+            self.conn.commit()
+        for job in db.list_jobs(dev_slug="alpha", limit=10):
+            with self.assertRaisesRegex(
+                run_catalog_jobs.JobExecutionError, "is retired: Webflow is disengaged",
+            ):
+                run_catalog_jobs.execute(job)
+        result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("is retired: Webflow is disengaged", result["error"])
 
     def test_wix_sync_requires_confirmation_and_runs_as_a_durable_job(self):
         self.add_dev("alpha")
@@ -325,43 +342,6 @@ class JobServiceTest(_CatalogDbTest):
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
         sync.assert_called_once_with("alpha", confirmation=token)
-
-    def test_property_listing_image_refresh_uses_image_only_path(self):
-        self.add_dev("alpha")
-        job = {
-            "id": 99, "dev_slug": "alpha", "requested_by": "test",
-            "job_type": "property_listing_pipeline",
-            "progress_json": json.dumps({"images_only": True}),
-        }
-        with mock.patch.object(
-            run_catalog_jobs.webflow_service, "refresh_property_listing_images",
-            return_value={"status": "updated", "changed": ["slider-images"]},
-        ) as refresh:
-            result = run_catalog_jobs._run_property_listing_pipeline(job)
-
-        self.assertEqual(result["property_listing"]["status"], "updated")
-        self.assertEqual(result["stage"], "property_listing_images_complete")
-        refresh.assert_called_once_with(
-            "alpha", actor="test", publish=False, confirmation=None,
-        )
-
-    def test_property_listing_image_refresh_publish_requires_slug_confirmation(self):
-        self.add_dev("alpha")
-        with mock.patch.object(
-            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            with self.assertRaisesRegex(ValueError, "image refresh publication confirmation"):
-                job_service.enqueue(
-                    "property_listing_pipeline", "alpha", requested_by="test",
-                    progress={"images_only": True, "publish": True},
-                )
-            job = job_service.enqueue(
-                "property_listing_pipeline", "alpha", requested_by="test",
-                progress={"images_only": True, "publish": True,
-                          "confirmation": "refresh-images:alpha"},
-                idempotency_key="refresh-images:alpha",
-            )
-        self.assertEqual(job["status"], "queued")
 
     def test_jobs_are_queued_claimed_and_retryable(self):
         self.add_dev("alpha")
@@ -408,19 +388,6 @@ class JobServiceTest(_CatalogDbTest):
         self.assertGreaterEqual(process.call_args.kwargs["max_files"], 40)
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
 
-    def test_worker_rejects_publish_without_confirmation(self):
-        self.add_dev("alpha")
-        with self.assertRaises(ValueError):
-            job_service.enqueue("publish_webflow", "alpha", requested_by="test")
-        job = job_service.enqueue(
-            "publish_webflow", "alpha", requested_by="test",
-            progress={"confirmation": "publish:alpha"},
-        )
-        result = run_catalog_jobs.run_once()
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(db.get_job(job["id"])["status"], "failed")
-        self.assertIn("current validated MCP data", db.get_job(job["id"])["error"])
-
     def test_worker_accepts_full_republish_confirmation(self):
         self.add_dev("alpha")
         job = job_service.enqueue(
@@ -440,51 +407,6 @@ class JobServiceTest(_CatalogDbTest):
         self.assertFalse(result["progress"]["ready"])
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
         self.assertEqual(len(db.list_review_cases(dev_slug="alpha")), 1)
-
-    def test_worker_runs_full_property_listing_pipeline(self):
-        self.add_dev("alpha")
-        with mock.patch.object(
-            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            job = job_service.enqueue(
-                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-                "alpha", requested_by="test",
-            )
-        pipeline_result = {
-            "dev_slug": "alpha", "status": "created", "item_id": "property-1",
-            "published": False,
-        }
-        with mock.patch.object(
-            run_catalog_jobs.webflow_service,
-            "run_property_listing_pipeline",
-            return_value=pipeline_result,
-        ) as pipeline:
-            result = run_catalog_jobs.run_once()
-
-        self.assertEqual(result["status"], "succeeded")
-        pipeline.assert_called_once_with("alpha", actor="test")
-        self.assertEqual(
-            result["progress"]["property_listing"], pipeline_result,
-        )
-        self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
-
-    def test_worker_forwards_explicit_force_full_to_property_pipeline(self):
-        self.add_dev("alpha")
-        with mock.patch.object(
-            webflow_service, "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            job = job_service.enqueue(
-                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-                "alpha", requested_by="test", progress={"force_full": True},
-            )
-        with mock.patch.object(
-            run_catalog_jobs.webflow_service,
-            "run_property_listing_pipeline",
-            return_value={"dev_slug": "alpha", "status": "updated", "published": False},
-        ) as pipeline:
-            result = run_catalog_jobs.run_once()
-        self.assertEqual(result["status"], "succeeded")
-        pipeline.assert_called_once_with("alpha", actor="test", force_full=True)
 
 
 class WebflowLinkSafetyTest(_CatalogDbTest):

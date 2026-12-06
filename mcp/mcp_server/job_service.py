@@ -15,27 +15,10 @@ def enqueue(job_type: str, dev_slug: str | None = None, *,
         if not dev:
             raise ValueError(f"unknown development: {dev_slug}")
         lifecycle = dev.get("lifecycle_state") or "active"
-        if lifecycle == "archived" and job_type not in {"sync_webflow_status", "archive_development"}:
+        if lifecycle == "archived" and job_type not in {"archive_development"}:
             raise ValueError("archived developments cannot receive this job")
         if lifecycle == "quarantined" and job_type not in {"verify_mapping", "full_drive_audit"}:
             raise ValueError("quarantined developments require an explicit verification job")
-        if job_type == "property_listing_pipeline":
-            # Treat the full listing run as a single-flight operation. The
-            # database also enforces this for callers that bypass this service.
-            active = db.get_active_job(job_type, dev_slug)
-            if active:
-                return active
-            from . import webflow_service
-            if (progress or {}).get("images_only") is True and (progress or {}).get("publish") is True:
-                if (progress or {}).get("confirmation") != f"refresh-images:{dev_slug}":
-                    raise ValueError("image refresh publication confirmation is required")
-            reason = webflow_service.property_listing_pipeline_block_reason(dev_slug)
-            if reason:
-                raise ValueError(f"Property Listing pipeline is blocked: {reason}")
-        if job_type == "publish_webflow":
-            confirmation = (progress or {}).get("confirmation")
-            if confirmation not in (True, f"publish:{dev_slug}", f"confirm:{dev_slug}"):
-                raise ValueError("Webflow publication confirmation is required")
         if job_type == "publish_listing":
             confirmation = (progress or {}).get("confirmation")
             prefix = (

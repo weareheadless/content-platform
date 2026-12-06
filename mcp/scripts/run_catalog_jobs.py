@@ -35,11 +35,11 @@ logging.basicConfig(
 )
 log = logging.getLogger("catalog-jobs")
 
-# The complete listing pipeline runs two subprocesses, each of which can invoke
-# several LLM and Webflow calls. Keep its worker lease longer than both stages.
-WORKER_LEASE_SECONDS = max(
-    1800, webflow_service.PROPERTY_LISTING_PIPELINE_TIMEOUT * 2 + 300,
-)
+# Keep the worker lease longer than the longest single job. It used to cover
+# two Webflow pipeline stages (`PROPERTY_LISTING_PIPELINE_TIMEOUT * 2 + 300`
+# with a 1800s stage = 3900s); the retired pipeline is gone and this literal
+# preserves the same lease.
+WORKER_LEASE_SECONDS = 3900
 
 
 class JobExecutionError(RuntimeError):
@@ -230,42 +230,6 @@ def _run_validate(job: dict) -> dict:
     return _with_progress(job, stage="validation_complete", ready=result["valid"], validation=result)
 
 
-def _run_sync_webflow(job: dict) -> dict:
-    dev = _development(job)
-    result = webflow_service.patch_linked_content(dev["slug"])
-    return _with_progress(job, stage="webflow_sync_complete", webflow=result)
-
-
-def _run_property_listing_pipeline(job: dict) -> dict:
-    """Run the complete staged Property Listings create/update pipeline."""
-    dev = _development(job)
-    requested = _job_progress(job)
-    if requested.get("images_only") is True:
-        result = webflow_service.refresh_property_listing_images(
-            dev["slug"], actor=job.get("requested_by") or "worker",
-            publish=bool(requested.get("publish")),
-            confirmation=requested.get("confirmation"),
-        )
-        if result.get("status") in {"blocked", "ambiguous"}:
-            raise JobExecutionError(result.get("reason") or result["status"])
-        return _with_progress(
-            job, stage="property_listing_images_complete", property_listing=result,
-        )
-    progress = _with_progress(job, stage="property_listing_create")
-    job_service.update(job["id"], stage="property_listing_create", progress=progress)
-    options = {"actor": job.get("requested_by") or "worker"}
-    if requested.get("force_full") is True:
-        options["force_full"] = True
-    result = webflow_service.run_property_listing_pipeline(
-        dev["slug"], **options,
-    )
-    if result.get("status") in {"blocked", "ambiguous"}:
-        raise JobExecutionError(result.get("reason") or result["status"])
-    return _with_progress(
-        job, stage="property_listing_complete", property_listing=result,
-    )
-
-
 def _run_verify_mapping(job: dict) -> dict:
     progress = _job_progress(job)
     mapping_id = progress.get("mapping_id")
@@ -298,22 +262,6 @@ def _run_audit(job: dict) -> dict:
         command.extend(["--dev", job["dev_slug"]])
     subprocess.run(command, check=True, timeout=1800)
     return _with_progress(job, stage="audit_complete", command=command)
-
-
-def _run_publish_preflight(job: dict) -> dict:
-    """Run the legacy preflight or an approved operations draft publication."""
-    dev = _development(job)
-    progress = _job_progress(job)
-    if progress.get("draft_id") is not None:
-        return _with_progress(
-            job, stage="webflow_publish_complete",
-            publication=operations_service.complete_webflow_publication(job),
-        )
-    confirmation = _job_progress(job).get("confirmation")
-    result = webflow_service.publish_preflight(dev["slug"], confirmation=confirmation)
-    result["publication"] = "preflight_passed"
-    result["note"] = "No Webflow publication was performed by this worker."
-    return _with_progress(job, stage="publish_preflight_complete", **result)
 
 
 def _run_publish_mcp(job: dict) -> dict:
@@ -355,6 +303,8 @@ def _run_wix_sync(job: dict) -> dict:
 
 def execute(job: dict) -> dict:
     job_type = job["job_type"]
+    if job_type in db.RETIRED_JOB_TYPES:
+        raise JobExecutionError(f"{job_type} is retired: Webflow is disengaged")
     if job_type == "verify_mapping":
         return _run_verify_mapping(job)
     if job_type == "initial_ingest":
@@ -365,12 +315,6 @@ def execute(job: dict) -> dict:
         return _run_extract(job)
     if job_type == "validate_ready":
         return _run_validate(job)
-    if job_type == "sync_webflow_status":
-        return _run_sync_webflow(job)
-    if job_type == "property_listing_pipeline":
-        return _run_property_listing_pipeline(job)
-    if job_type == "publish_webflow":
-        return _run_publish_preflight(job)
     if job_type == "publish_mcp":
         return _run_publish_mcp(job)
     if job_type == "publish_listing":

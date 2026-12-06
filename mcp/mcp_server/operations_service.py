@@ -431,13 +431,6 @@ def _publication_action(dev_slug: str, preflight: dict | None = None) -> dict:
             "job_id": automatic.get("id"), "stage": automatic.get("stage") or progress.get("stage"),
             "review_section": None, "issues": [], "automatic": True,
         }
-    legacy = db.get_active_job(webflow_service.PROPERTY_LISTING_PIPELINE_JOB, dev_slug)
-    if legacy:
-        return {
-            "state": "publishing", "label": "Publishing...", "issue_count": 0,
-            "job_id": legacy.get("id"), "stage": legacy.get("stage"),
-            "review_section": None, "issues": [],
-        }
 
     property_link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
     already_live = _property_listing_has_been_published(dev_slug, property_link)
@@ -1418,7 +1411,7 @@ def _state_for_dev(dev: dict) -> dict:
     wf_payload = preflight["webflow_effective"]
     wf_validation = preflight["webflow_validation"]
     if any(job.get("job_type") in {
-        "publish_listing", "auto_update_listing", "publish_webflow", "property_listing_pipeline",
+        "publish_listing", "auto_update_listing",
     } for job in active_jobs):
         wf_state = "processing"
     elif (
@@ -1768,18 +1761,8 @@ def _resume_publication_match_review(dev_slug: str, *, item_id: str,
 
 
 def stage_webflow_listing(dev_slug: str, *, actor: str = "admin") -> dict:
-    """Queue the explicit create-and-complete Property Listing pipeline."""
-    _dev(dev_slug)
-    reason = webflow_service.property_listing_pipeline_block_reason(dev_slug)
-    if reason:
-        raise ValueError(f"Property Listing pipeline is blocked: {reason}")
-    job = job_service.enqueue(
-        webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-        dev_slug,
-        requested_by=actor,
-        progress={"publish": False, "pipeline": "full_property_listing"},
-    )
-    return {"job": job}
+    """Retired with Webflow (W1b)."""
+    raise ValueError("Webflow is disengaged")
 
 
 def decide_webflow_candidate(dev_slug: str, item_id: str, decision: str,
@@ -2494,26 +2477,8 @@ def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
 
 def publish_webflow(dev_slug: str, *, draft_id: int, revision: int,
                    payload_hash: str, confirmation, actor: str = "admin") -> dict:
-    draft = db.get_publication_draft(dev_slug, "webflow", draft_id=draft_id)
-    if not draft:
-        raise ValueError("Webflow draft not found")
-    if draft["revision"] != revision or draft["content_hash"] != payload_hash:
-        raise db.RevisionConflict(draft["revision"])
-    if _published_revision(dev_slug, "mcp") != draft.get("base_revision"):
-        raise ValueError("Webflow draft is stale relative to the published MCP revision")
-    validation_result = validate_webflow_payload(
-        dev_slug, draft["effective_payload"], mcp_draft=get_mcp_draft(dev_slug),
-    )
-    if not validation_result["valid"]:
-        raise ValueError("Webflow draft is blocked: " + "; ".join(
-            item["message"] for item in validation_result["blockers"]
-        ))
-    job = job_service.enqueue(
-        "publish_webflow", dev_slug, requested_by=actor,
-        progress={"confirmation": confirmation, "draft_id": draft_id,
-                  "revision": revision, "content_hash": payload_hash},
-    )
-    return {"job": job, "draft": draft}
+    """Retired with Webflow (W1b); deleted in W3."""
+    raise ValueError("Webflow is disengaged")
 
 
 def complete_mcp_publication(job: dict) -> dict:

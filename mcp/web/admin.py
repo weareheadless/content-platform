@@ -1666,8 +1666,6 @@ async def enqueue_job_form(request: Request, slug: str):
         mapping = next((item for item in mappings if item.get("is_current")), None) or (mappings[0] if mappings else None)
         if mapping:
             progress["mapping_id"] = mapping["id"]
-    if values.get("job_type") == "publish_webflow":
-        progress["confirmation"] = values.get("confirmation")
     try:
         job_service.enqueue(
             values.get("job_type", ""), slug, requested_by="local-admin",

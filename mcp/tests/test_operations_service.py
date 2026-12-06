@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Isolated tests for operations projections, drafts, and publication guards."""
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -11,6 +12,27 @@ from mcp_server import investment_analysis_service, webflow_service, wix_service
 
 
 class OperationsDbTest(unittest.TestCase):
+    def _historical_webflow_job(self, dev_slug: str, draft: dict) -> dict:
+        """Insert the pipeline row a pre-retirement `publish_webflow` job left.
+
+        `publish_webflow` refuses to enqueue now (W1b), but the publication it
+        started must still be completable and verifiable from its history row.
+        """
+        now = "2026-12-01T00:00:00+00:00"
+        cursor = self.conn.execute(
+            """INSERT INTO pipeline_jobs
+                   (dev_slug, job_type, status, stage, progress_json, requested_by,
+                    created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (dev_slug, "publish_webflow", "running", "publish_webflow",
+             json.dumps({
+                 "confirmation": True, "draft_id": draft["id"],
+                 "revision": draft["revision"], "content_hash": draft["content_hash"],
+             }), "test", now, now),
+        )
+        self.conn.commit()
+        return {"job": db.get_job(cursor.lastrowid)}
+
     def setUp(self):
         handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         handle.close()
@@ -604,24 +626,10 @@ class OperationsDbTest(unittest.TestCase):
 
         rebuild.assert_not_called()
 
-    def test_stage_webflow_listing_queues_staged_pipeline(self):
+    def test_stage_webflow_listing_is_retired(self):
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason",
-            return_value=None,
-        ), mock.patch.object(
-            operations_service.job_service,
-            "enqueue",
-            return_value={"id": 17, "job_type": "property_listing_pipeline"},
-        ) as enqueue:
-            result = operations_service.stage_webflow_listing(dev["slug"], actor="test")
-
-        self.assertEqual(result["job"]["id"], 17)
-        enqueue.assert_called_once_with(
-            "property_listing_pipeline", dev["slug"], requested_by="test",
-            progress={"publish": False, "pipeline": "full_property_listing"},
-        )
+        with self.assertRaisesRegex(ValueError, "Webflow is disengaged"):
+            operations_service.stage_webflow_listing(dev["slug"], actor="test")
 
     def test_webflow_draft_revalidates_after_linking(self):
         dev = self.add_ready_dev()
@@ -639,7 +647,15 @@ class OperationsDbTest(unittest.TestCase):
                 "webflow_link_pending",
                 {item["code"] for item in draft["validation"]["warnings"]},
             )
-            with self.assertRaisesRegex(ValueError, "reviewed Property Listing link"):
+        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
+            draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
+            self.assertTrue(draft["validation"]["valid"])
+            self.assertFalse(draft["validation"]["direct_publishable"])
+            self.assertIn(
+                "webflow_link_pending",
+                {item["code"] for item in draft["validation"]["warnings"]},
+            )
+            with self.assertRaisesRegex(ValueError, "Webflow is disengaged"):
                 operations_service.publish_webflow(
                     dev["slug"], draft_id=draft["id"], revision=draft["revision"],
                     payload_hash=draft["content_hash"], confirmation=True, actor="test",
@@ -772,10 +788,7 @@ class OperationsDbTest(unittest.TestCase):
         )
         with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
             webflow_draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
-            queued = operations_service.publish_webflow(
-                dev["slug"], draft_id=webflow_draft["id"], revision=webflow_draft["revision"],
-                payload_hash=webflow_draft["content_hash"], confirmation=True, actor="test",
-            )
+        queued = self._historical_webflow_job(dev["slug"], webflow_draft)
 
         class Response:
             status_code = 200
@@ -861,10 +874,7 @@ class OperationsDbTest(unittest.TestCase):
         )
         with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
             draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
-            queued = operations_service.publish_webflow(
-                dev["slug"], draft_id=draft["id"], revision=draft["revision"],
-                payload_hash=draft["content_hash"], confirmation=True, actor="test",
-            )
+        queued = self._historical_webflow_job(dev["slug"], draft)
 
         class DraftResponse:
             status_code = 200

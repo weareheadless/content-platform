@@ -45,11 +45,14 @@ SEED_POLICIES = {"bootstrap", "protected", "suppressed"}
 JOB_STATUSES = {"queued", "running", "succeeded", "failed", "review_required", "cancelled"}
 JOB_TYPES = {
     "verify_mapping", "initial_ingest", "remap_and_reingest", "extract",
-    "validate_ready", "sync_webflow_status", "publish_webflow",
-    "publish_mcp", "publish_listing", "auto_update_listing",
-    "property_listing_pipeline", "sync_wix_listing", "archive_development",
-    "full_drive_audit",
+    "validate_ready", "publish_mcp", "publish_listing", "auto_update_listing",
+    "sync_wix_listing", "archive_development", "full_drive_audit",
 }
+# Webflow was disengaged entirely by owner decision on 2026-12-06. Historical
+# rows of these types stay readable; only new work is refused.
+RETIRED_JOB_TYPES = frozenset({
+    "sync_webflow_status", "publish_webflow", "property_listing_pipeline",
+})
 SCANNER_STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}
 SCANNER_TRIGGERS = {"scheduled", "manual", "retry"}
 SOURCE_MEMBERSHIP_STATUSES = {
@@ -411,6 +414,7 @@ def init_db() -> None:
             ON pipeline_jobs(dev_slug, job_type)
             WHERE job_type = 'property_listing_pipeline'
               AND status IN ('queued', 'running');
+        -- Covers only retired rows: property_listing_pipeline cannot be enqueued.
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_jobs_publish_listing_active
             ON pipeline_jobs(dev_slug, job_type)
             WHERE job_type = 'publish_listing'
@@ -2814,11 +2818,13 @@ def enqueue_job(job_type: str, dev_slug: str | None = None, *,
                 requested_by: str | None = None,
                 progress: dict | None = None,
                 idempotency_key: str | None = None) -> dict:
+    if job_type in RETIRED_JOB_TYPES:
+        raise ValueError(f"{job_type} is retired: Webflow is disengaged")
     _require(job_type, JOB_TYPES, "job type")
     now = _now()
     progress_json = json.dumps(progress, sort_keys=True) if progress is not None else None
     with transaction() as conn:
-        if job_type in {"property_listing_pipeline", "publish_listing", "auto_update_listing", "sync_wix_listing"} and dev_slug:
+        if job_type in {"publish_listing", "auto_update_listing", "sync_wix_listing"} and dev_slug:
             existing = conn.execute(
                 """SELECT * FROM pipeline_jobs
                    WHERE dev_slug=? AND job_type=?
