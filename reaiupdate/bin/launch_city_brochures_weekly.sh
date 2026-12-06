@@ -82,10 +82,11 @@ status=0
     # Independent of brochure listing/publication gates: guides use current
     # grounded research, including a labelled Riviera Maya regional packet.
     guide_status=0
-    # Spanish is refreshed from the same grounded research as English, then the
-    # site is published: Wix serves dynamic pages from the published snapshot, so
-    # CMS and translation writes are not visible on the live pages until then.
-    "${PROJECT_ROOT}/reai-venv/bin/python" scripts/sync_wix_city_guide.py --all-cities --apply --spanish --publish-site --report "${PROJECT_ROOT}/data/wix_city_guides_weekly_run.json" || guide_status=$?
+    # Spanish is refreshed from the same grounded research as English. The guides
+    # live in the headless Wix project (WIX_CMS_SITE_ID), which the site reads at
+    # request time, so no publish step: --publish-site would publish the retired
+    # Editor site (WIX_SITE_ID), which serves no page.
+    "${PROJECT_ROOT}/reai-venv/bin/python" scripts/sync_wix_city_guide.py --all-cities --apply --spanish --report "${PROJECT_ROOT}/data/wix_city_guides_weekly_run.json" || guide_status=$?
     if [[ "${guide_status}" -ne 0 ]]; then
         status="${guide_status}"
     fi
