@@ -78,3 +78,26 @@ class PlausiblePriceTest(unittest.TestCase):
         self.assertIn("below", f({"min": 232096, "max": 275400}, "MXN"))
         self.assertIn("x the bottom", f({"min": 124083, "max": 2329744}, "USD"))
         self.assertIsNone(f({"min": 1500, "max": 3000}, "USD", "Rental"))
+
+
+class DescriptionGapTest(unittest.TestCase):
+    def test_a_document_saying_it_has_nothing_is_not_a_description(self):
+        from mcp_server.operations_service import description_gap as f
+        self.assertIsNotNone(f("No Matching Project in Source Data The supplied source does not "
+                               "identify a development named Galia"))
+        self.assertIsNotNone(f("The document is a portfolio of Amaranto. No specific development "
+                               "named 'Galia' is mentioned."))
+        self.assertIsNone(f("Hygge is a boutique residence in La Veleta, Tulum, offering "
+                            "2-bedroom apartments of 74.74 m² with a rooftop."))
+
+
+class DescriptionGapRegressionTest(unittest.TestCase):
+    """The phrase list covers what the extractor actually wrote for `galia`."""
+
+    def test_the_galia_summary_is_caught(self):
+        from mcp_server.operations_service import description_gap as f
+        summary = ("The document is a portfolio of architectural and interior design projects "
+                   "by Amaranto, including commercial projects (beach club, restaurant, store) "
+                   "and residential projects, all located in Cozumel, Q.Roo, with dates from "
+                   "2017 to 2020. No specific development named 'Galia' is mentioned.")
+        self.assertIsNotNone(f(summary))

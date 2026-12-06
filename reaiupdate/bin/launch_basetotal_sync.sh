@@ -5,7 +5,8 @@
 #
 #   1. sync_basetotal.py   fetch brokercenter.net/basetotal/ -> data/basetotal_snapshot.json
 #   2. reconcile_brokercenter.py --apply   record source presence in the catalog
-#   3. resolve_locations.py --apply
+#   3. publish_listings.sh  publish the facts that pass every gate; Wix updates follow
+#   4. resolve_locations.py --apply
 #                          map points only for developments never looked up (a
 #                          saved pin is never re-checked: a location does not
 #                          move); a point is
@@ -38,6 +39,15 @@ cd /MCP || exit 1
 PYTHONPATH=/MCP:/REAIupdate/reai-venv/lib/python3.10/site-packages \
     /REAIupdate/reai-venv/bin/python scripts/reconcile_brokercenter.py --apply \
     >> /REAIupdate/data/logs/basetotal_reconcile.log 2>&1
+
+# Publication: what the scan just produced, through the same gates an operator
+# runs, with Wix updates queued for items that are already live. Its own exit
+# status is recorded, and a publish failure does not stop the map-point step.
+/REAIupdate/bin/publish_listings.sh
+publish_status=$?
+if [ $publish_status -ne 0 ]; then
+    echo "publish_listings.sh failed ($publish_status)" >> /REAIupdate/data/logs/basetotal_sync.log
+fi
 
 # Map points for new developments only. Independent of the reconcile result: a failed reconcile must not
 # stop pins, and a failed lookup must not undo the reconcile.

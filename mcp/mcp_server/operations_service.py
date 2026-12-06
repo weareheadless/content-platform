@@ -922,6 +922,25 @@ def queue_extraction(dev_slug: str, *, actor: str = "admin") -> dict:
     return {"status": "queued", "job": _public_extraction_job(job)}
 
 
+# Phrases with which a document says it does not describe this development. A
+# listing whose only description is one of these has no description.
+_DESCRIPTION_GAPS = (
+    "no matching project", "does not identify a development",
+    "no specific development", "not mentioned in the source",
+    "specific details are not available", "the supplied source does not",
+    "not identified in the source", "no information about this development",
+)
+
+
+def description_gap(description: str) -> str | None:
+    """The phrase showing a description is not about this development, or None."""
+    folded = " ".join(description.casefold().split())
+    for phrase in _DESCRIPTION_GAPS:
+        if phrase in folded:
+            return f'the description contains "{phrase}"'
+    return None
+
+
 # A sale price below these is almost always a misread (a parking space, a
 # deposit, a per-m² figure, USD labelled MXN), and a range wider than this
 # usually mixes products or currencies. Neither is rejected: publication waits
@@ -985,6 +1004,14 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
     description = structured.get("description") or development.get("summary") or dev.get("summary")
     if not str(description or "").strip():
         blocker("description_required", "structured.description", "A meaningful description is required")
+    else:
+        gap = description_gap(str(description))
+        if gap:
+            # The extraction said so itself. `galia` went live with "No Matching
+            # Project in Source Data … a portfolio of … Amaranto" as its summary:
+            # a true reading of a contractor's CV used as the listing's copy.
+            blocker("description_review", "structured.description",
+                    f"The description is not about this development: {gap}")
     gallery = payload.get("gallery") or []
     if len(gallery) < 5:
         blocker("images_required", "gallery", f"At least 5 usable marketing images are required; {len(gallery)} selected")
