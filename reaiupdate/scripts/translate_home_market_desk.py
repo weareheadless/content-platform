@@ -109,7 +109,7 @@ def translate_values(values: list[str], *, model: str | None, depth: int = 0) ->
     from webflow.city_research_gemini import translate_text_batch_to_spanish
 
     try:
-        return translate_text_batch_to_spanish(values, model=model)
+        return translate_text_batch_to_spanish(values, model=model, localize=True)
     except Exception:
         if len(values) <= 1 or depth >= 3:
             raise

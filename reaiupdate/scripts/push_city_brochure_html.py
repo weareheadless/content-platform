@@ -215,13 +215,18 @@ def _cms_html(city: str, main_html: str, package: Mapping[str, Any], *, locale: 
     )
 
 
+def _localize_to_spanish(values):
+    """Spanish written in a Mexican advisor's voice, not a literal translation."""
+    return translate_text_batch_to_spanish(values, localize=True)
+
+
 def _localized_cms_html(
     city: str,
     main_html: str,
     package: Mapping[str, Any],
     *,
     locale: str,
-    translator=translate_text_batch_to_spanish,
+    translator=_localize_to_spanish,
 ) -> str:
     localized_middle = _prepare_cms_main_html(main_html)
     language = "es" if locale.lower().startswith("es") else "en"
@@ -244,7 +249,7 @@ def stage_city_html_locales(
     api_key: str | None = None,
     session: requests.Session | None = None,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
-    translator=translate_text_batch_to_spanish,
+    translator=_localize_to_spanish,
     include_archived: bool = False,
     publish: bool = False,
 ) -> dict[str, Any]:
