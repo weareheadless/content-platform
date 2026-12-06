@@ -888,11 +888,11 @@ class ListCrawlTargetsResumeTest(_WithTempDb):
 
 
 class SyncCatalogWebflowGuardTest(_WithTempDb):
-    """sync_catalog no longer patches Webflow after the Webflow retirement.
+    """sync_catalog only fills the local MCP catalog.
 
-    Webflow was disengaged (W1a): sync_catalog only fills the local MCP catalog;
-    the scanner queues the durable automatic listing update for already-live
-    items. There is no Webflow write anywhere on this path.
+    The scanner queues the durable automatic listing update for already-live
+    items, so there is no CMS write on this path and the module holds no
+    integration client.
     """
 
     def test_sync_catalog_never_patches_webflow(self):
@@ -902,10 +902,10 @@ class SyncCatalogWebflowGuardTest(_WithTempDb):
                                return_value={"price_range": 0, "price_sqm": 0,
                                              "amenities": 0, "description": 0,
                                              "delivery": 0, "financing_plan": 0,
-                                             "captions": 0}), \
-             mock.patch("mcp_server.webflow_service.patch_linked_content") as mservice:
-            sync.sync_catalog(dev_slug="has-docs")
-        mservice.assert_not_called()
+                                             "captions": 0}):
+            totals = sync.sync_catalog(dev_slug="has-docs")
+        self.assertIsInstance(totals, dict)
+        self.assertFalse(hasattr(sync, "webflow_service"))
 
 
 if __name__ == "__main__":

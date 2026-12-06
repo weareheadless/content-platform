@@ -242,22 +242,6 @@ LEAD_EMAIL_DEDUP_DAYS = int(os.getenv("MCP_LEAD_EMAIL_DEDUP_DAYS", "7"))
 # Reject dummy emails (case-insensitive substring match).
 DUMMY_EMAIL_PATTERNS = ["test@", "example.com", "your@email", "user@", "foo@", "bar@", "@test"]
 
-# ── Webflow CMS sync ───────────────────────────────────────────────────────
-# Routine ingestion patches only reviewed links in the "Developments" CMS
-# collection. New Webflow items and publication require explicit reviewed jobs.
-# Only TEXT fields are synced — gallery images stay in the dynamic iframe
-# (they're signed, expiring URLs). No-op unless enabled.
-WEBFLOW_ENABLED = os.getenv("MCP_WEBFLOW_ENABLED", "false").lower() == "true"
-WEBFLOW_API_KEY = os.getenv("WEBFLOW_API_KEY", "")
-WEBFLOW_SITE_ID = os.getenv("WEBFLOW_SITE_ID", "")
-# The "Developments" CMS collection id. `WEBFLOW_MCP_ID` is the legacy name for
-# the same value — keep reading it as a fallback.
-WEBFLOW_COLLECTION_ID = os.getenv("WEBFLOW_COLLECTION_ID") or os.getenv("WEBFLOW_MCP_ID", "")
-# The "Property Listings" collection — MCP developments link to an EXISTING
-# listing here via the `listing-reference` field (never a fabricated URL).
-WEBFLOW_PROPERTY_COLLECTION_ID = os.getenv(
-    "WEBFLOW_PROPERTY_COLLECTION_ID", "686dd0050aa32faae154834b")
-
 # ── SQLite / DB ─────────────────────────────────────────────────────────────
 # Connection timeout & busy-wait for cross-process writes (WAL). Prevents
 # 'database is locked' failures when the scanner and a backfill/script write

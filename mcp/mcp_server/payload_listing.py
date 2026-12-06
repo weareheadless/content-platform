@@ -1,6 +1,6 @@
 """Write an MCP development to the site's own catalogue instead of Webflow.
 
-`create_listing_from_mcp.py` writes the Webflow CMS item that the retired mirror
+The retired listing scripts wrote the Webflow CMS item that the old mirror
 rendered. The site now reads Payload, so a listing created there has no page and
 no facts. This module is the destination change: the same MCP development is
 written as a Payload product draft, with its facts as product attributes and its
