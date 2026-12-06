@@ -258,19 +258,13 @@ class OperationsWebTest(unittest.TestCase):
             "alpha", "property-one", replace=True, actor="local-admin",
         )
 
-    def test_webflow_stage_endpoint_queues_staged_listing_pipeline(self):
-        with mock.patch.object(admin, "_ops_init"), \
-             mock.patch.object(
-                 admin.operations_service, "stage_webflow_listing",
-                 return_value={"job": {"id": 17}},
-             ) as stage:
-            response = self.client.post(
-                "/api/ops/developments/alpha/webflow-stage",
-                json={},
-            )
-        self.assertEqual(response.status_code, 202)
-        self.assertEqual(response.json()["job"]["id"], 17)
-        stage.assert_called_once_with("alpha", actor="local-admin")
+    def test_retired_webflow_endpoints_are_gone(self):
+        for path in (
+            "/api/ops/developments/alpha/webflow-stage",
+            "/api/ops/developments/alpha/drafts/webflow/publish",
+        ):
+            response = self.client.post(path, json={})
+            self.assertIn(response.status_code, (404, 405), path)
 
     def test_publish_listing_endpoint_requires_and_forwards_confirmation(self):
         with mock.patch.object(admin, "_ops_init"), \
@@ -384,13 +378,15 @@ class OperationsWebTest(unittest.TestCase):
         self.assertIn("confirmation: `publish-listing:${slug}`", response.text)
         self.assertNotIn("Publish this reviewed listing to MCP and Webflow?", response.text)
 
-    def test_detail_webflow_control_uses_composite_workflow_until_link_exists(self):
+    def test_detail_webflow_control_never_posts_to_the_retired_endpoint(self):
         response = self.client.get("/operations-detail.js")
         self.assertEqual(response.status_code, 200)
+        # The Webflow button is now the reviewed Publish listing flow only.
         self.assertIn("canPublishWebflowThroughListingWorkflow", response.text)
-        self.assertIn('button.textContent = listingWorkflow ? "Publish listing" : "Publish Webflow"', response.text)
-        self.assertIn("if (canPublishWebflowThroughListingWorkflow())", response.text)
-        self.assertIn("await publishListing();", response.text)
+        self.assertIn('button.textContent = "Publish listing";', response.text)
+        self.assertNotIn("/drafts/webflow/publish", response.text)
+        self.assertNotIn("/webflow-stage", response.text)
+        self.assertNotIn("Create staged listing", response.text)
         self.assertIn('(target === "webflow" && dirtyTargets.has("mcp"))', response.text)
         self.assertIn("updatePublishButtons();", response.text)
 

@@ -73,7 +73,7 @@ class AdminPageTest(unittest.TestCase):
         self.assertNotIn("Link Webflow", response.text)
         self.assertIn("/dev/demo?return_to=%2Foperations#drive", response.text)
 
-    def test_dashboard_shows_sync_button_when_ready(self):
+    def test_dashboard_shows_operations_handoff_when_ready(self):
         dev = {
             "slug": "demo", "name": "Demo", "location": "Tulum",
             "lifecycle_state": "active", "data_state": "current",
@@ -99,8 +99,10 @@ class AdminPageTest(unittest.TestCase):
              mock.patch.object(admin.validation, "validate_development", return_value=validation_result):
             response = self.client.get("/catalog-maintenance")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("Run full pipeline", response.text)
-        self.assertIn('action="/dev/demo/sync"', response.text)
+        self.assertIn("Open Operations", response.text)
+        # The retired pipeline forms must be gone from the queue page.
+        self.assertNotIn('action="/dev/demo/sync"', response.text)
+        self.assertNotIn("/dashboard/property-listings/sync", response.text)
 
     def test_dashboard_uses_operations_publication_action_and_keeps_queue_context(self):
         dev = {
@@ -186,7 +188,7 @@ class AdminPageTest(unittest.TestCase):
         self.assertIn("/dev/demo/property-listing/remap", response.text)
         self.assertIn("remap:demo:property-1", response.text)
 
-    def test_dashboard_shows_create_for_ready_development_without_property_link(self):
+    def test_dashboard_hands_publication_to_operations_without_property_link(self):
         dev = {
             "slug": "demo", "name": "Demo", "location": "Tulum",
             "lifecycle_state": "active", "data_state": "current",
@@ -216,43 +218,9 @@ class AdminPageTest(unittest.TestCase):
             response = self.client.get("/catalog-maintenance")
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn("Full pipeline will create a staged draft", response.text)
-        self.assertIn("Create complete listing", response.text)
-        self.assertIn('name="dev_slug" value="demo"', response.text)
-
-    def test_dashboard_shows_active_pipeline_and_disables_duplicate_selection(self):
-        dev = {
-            "slug": "demo", "name": "Demo", "location": "Tulum",
-            "lifecycle_state": "active", "data_state": "current",
-            "gmaps_lat": 20.21, "gmaps_lng": -87.46,
-        }
-        mapping = {
-            "id": 1, "is_current": True, "mapping_state": "verified",
-            "folder_kind": "development_root",
-        }
-        validation_result = {
-            "checks": {"price_or_description": True, "amenities": True},
-        }
-        pipeline_job = {
-            "id": 9, "dev_slug": "demo",
-            "job_type": admin.webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-            "status": "running", "stage": "property_listing_create",
-        }
-        with mock.patch.object(admin.db, "list_developments", return_value=[dev]), \
-             mock.patch.object(admin.db, "list_review_cases", return_value=[]), \
-             mock.patch.object(admin.db, "list_jobs", return_value=[pipeline_job]), \
-             mock.patch.object(admin.db, "get_drive_scan_state", return_value={"source_health": "healthy"}), \
-             mock.patch.object(admin.db, "get_documents", return_value=[{"id": 1}]), \
-             mock.patch.object(admin.db, "list_drive_mappings", return_value=[mapping]), \
-             mock.patch.object(admin.db, "get_webflow_link", return_value=None), \
-             mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
-             mock.patch.object(admin.validation, "validate_development", return_value=validation_result):
-            response = self.client.get("/catalog-maintenance")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("Pipeline Running", response.text)
-        self.assertIn("property_listing_create", response.text)
-        self.assertIn("disabled", response.text)
+        self.assertIn("Open Operations", response.text)
+        self.assertNotIn("Create complete listing", response.text)
+        self.assertNotIn('name="dev_slug" value="demo"', response.text)
 
     def test_dashboard_surfaces_source_review_instead_of_manual_verification(self):
         dev = {
@@ -283,32 +251,31 @@ class AdminPageTest(unittest.TestCase):
         self.assertIn("shared_parent", response.text)
         self.assertNotIn("Verify source", response.text)
 
-    def test_sync_form_queues_full_property_listing_pipeline(self):
-        with mock.patch.object(admin.db, "get_development", return_value={"slug": "demo"}), \
-             mock.patch.object(admin.webflow_service, "property_listing_pipeline_block_reason", return_value=None), \
-             mock.patch.object(
-                 admin.job_service, "enqueue",
-                 return_value={"id": 42, "status": "queued"},
-             ) as enqueue:
-            response = self.client.post("/dev/demo/sync", follow_redirects=False)
-        self.assertEqual(response.status_code, 303)
-        self.assertIn("Full%20Property%20Listing%20pipeline%20queued", response.headers["location"])
-        self.assertEqual(enqueue.call_args.args[:2], (
-            admin.webflow_service.PROPERTY_LISTING_PIPELINE_JOB, "demo",
-        ))
+    def test_retired_pipeline_routes_are_gone(self):
+        for path in (
+            "/dev/demo/sync",
+            "/dashboard/property-listings/sync",
+            "/api/ops/developments/demo/webflow-stage",
+            "/api/ops/developments/demo/drafts/webflow/publish",
+        ):
+            response = self.client.post(
+                path, content=b"", follow_redirects=False,
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            self.assertIn(response.status_code, (404, 405), path)
 
-    def test_sync_form_blocks_incomplete_development_without_queueing(self):
-        with mock.patch.object(admin.db, "get_development", return_value={"slug": "demo"}), \
-             mock.patch.object(
-                 admin.webflow_service, "property_listing_pipeline_block_reason",
-                 return_value="no verified Drive source",
-             ), \
-             mock.patch.object(admin.job_service, "enqueue") as enqueue:
-            response = self.client.post("/dev/demo/sync", follow_redirects=False)
+    def test_generic_job_form_refuses_a_retired_type(self):
+        with mock.patch.object(admin.db, "get_development", return_value={
+            "slug": "demo", "lifecycle_state": "active",
+        }):
+            response = self.client.post(
+                "/dev/demo/job",
+                data={"job_type": "sync_webflow_status", "return_to": "/dev/demo"},
+                follow_redirects=False,
+            )
 
         self.assertEqual(response.status_code, 303)
-        self.assertIn("pipeline%20is%20blocked", response.headers["location"])
-        enqueue.assert_not_called()
+        self.assertIn("Webflow%20is%20disengaged", response.headers["location"])
 
     def test_property_listing_remap_requires_confirmation(self):
         with mock.patch.object(admin.webflow_service, "remap_property_listing") as remap:
@@ -389,30 +356,6 @@ class AdminPageTest(unittest.TestCase):
         decide.assert_called_once_with(
             "demo", "property-1", "distinct", actor="local-admin",
         )
-
-    def test_bulk_property_listing_sync_queues_selected_slugs(self):
-        with mock.patch.object(
-            admin.webflow_service, "property_listing_pipeline_block_reason",
-            return_value=None,
-        ), mock.patch.object(
-            admin.job_service, "enqueue", side_effect=[{"id": 1}, {"id": 2}],
-        ) as enqueue:
-            response = self.client.post(
-                "/dashboard/property-listings/sync",
-                content=b"dev_slug=alpha&dev_slug=beta&return_to=%2Fdashboard%3Fview%3Dready%26q%3Dalpha",
-                headers={"content-type": "application/x-www-form-urlencoded"},
-                follow_redirects=False,
-            )
-        self.assertEqual(response.status_code, 303)
-        self.assertEqual(enqueue.call_count, 2)
-        self.assertEqual(
-            [call.args[1] for call in enqueue.call_args_list], ["alpha", "beta"],
-        )
-        self.assertTrue(response.headers["location"].startswith(
-            "/operations?q=alpha&mcp_state=ready&notice="
-        ))
-        self.assertIn("Property%20Listings%3A%202%20full%20pipeline%20jobs%20queued",
-                      response.headers["location"])
 
     def test_quick_publish_uses_operations_publication_job(self):
         with mock.patch.object(admin, "_ops_init"), \

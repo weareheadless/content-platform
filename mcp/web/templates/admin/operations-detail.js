@@ -502,17 +502,6 @@
     if (!payload.current && !candidates.length && !excluded.length) {
       results.appendChild(make("p", "ops-empty", "No similar Property Listing was found. A new staged listing can be considered after MCP readiness review."));
     }
-    if (!payload.current) {
-      const stage = make("div", "webflow-stage-action");
-      stage.appendChild(make("strong", "", "No reviewed Property Listing yet"));
-      stage.appendChild(make("small", "", "Create the complete listing as a staged Webflow item. It will not publish automatically."));
-      const button = make("button", "button secondary small-button", "Create staged listing");
-      button.id = "webflow-stage";
-      button.type = "button";
-      button.addEventListener("click", stageWebflowListing);
-      stage.appendChild(button);
-      results.appendChild(stage);
-    }
   }
 
   function renderMatchCandidate(candidate, excluded) {
@@ -609,21 +598,16 @@
       const button = $(`#${target}-publish`);
       const draft = drafts[target];
       if (!button) return;
-      const directPublishable = target !== "webflow"
-        || draft?.validation?.direct_publishable === true;
-      const listingWorkflow = target === "webflow"
-        && canPublishWebflowThroughListingWorkflow();
+      // Webflow has no direct publication endpoint any more; the only owner
+      // action is the reviewed Publish listing flow in the Operations desk.
+      const canPublish = target === "mcp"
+        ? draft?.validation?.valid === true
+        : canPublishWebflowThroughListingWorkflow();
       if (target === "webflow") {
-        button.textContent = listingWorkflow ? "Publish listing" : "Publish Webflow";
-        if (listingWorkflow) {
-          button.title = "Create or resolve the Property Listing, then publish Webflow.";
-        } else {
-          button.removeAttribute("title");
-        }
+        button.textContent = "Publish listing";
+        button.title = "Publish the reviewed listing through the Operations desk.";
       }
-      button.disabled = draft?.validation?.valid !== true
-        || (!directPublishable && !listingWorkflow)
-        || hasUnsavedPublishChanges(target);
+      button.disabled = !canPublish || hasUnsavedPublishChanges(target);
     });
   }
 
@@ -1340,29 +1324,6 @@
     }
   }
 
-  async function stageWebflowListing() {
-    const button = $("#webflow-stage");
-    if (button) {
-      button.disabled = true;
-      button.textContent = "Queueing...";
-    }
-    try {
-      const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/webflow-stage`, {
-        method: "POST",
-        body: JSON.stringify({ actor: "local-admin" }),
-      });
-      showNotice(`Staged Property Listing pipeline queued as job #${payload.job?.id || "?"}. It will not publish automatically.`);
-      await Promise.allSettled([loadState(), loadTimeline()]);
-    } catch (error) {
-      showNotice(error.message, "error");
-    } finally {
-      if (button) {
-        button.disabled = false;
-        button.textContent = "Create staged listing";
-      }
-    }
-  }
-
   async function publishListing() {
     const action = currentState?.publication_action || {};
     if (["review_required", "auto_blocked"].includes(action.state)) {
@@ -1519,18 +1480,6 @@
       showNotice(`Save ${name} changes before publishing.`, "error");
       return;
     }
-    if (target === "webflow"
-        && drafts[target]?.validation?.direct_publishable !== true) {
-      if (canPublishWebflowThroughListingWorkflow()) {
-        // A Webflow draft without a reviewed Property Listing identity cannot
-        // be sent to the direct endpoint. Use the explicit composite workflow
-        // instead; it creates/resolves that identity before publishing Webflow.
-        await publishListing();
-        return;
-      }
-      showNotice("Webflow publication requires a reviewed Property Listing link. Use Publish listing to create it first.", "error");
-      return;
-    }
     if (!row) {
       if (drafts[target]?.validation?.valid !== true) {
         showNotice(`${name} is not ready to publish. Review the blockers below.`, "error");
@@ -1561,7 +1510,6 @@
       draft_id: row.id, revision: row.revision, content_hash: row.content_hash,
       actor: "local-admin",
     };
-    if (target === "webflow") body.confirmation = true;
     try {
       const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/drafts/${target}/publish`, {
         method: "POST", body: JSON.stringify(body),
@@ -1605,10 +1553,8 @@
   $("#mcp-publish")?.addEventListener("click", () => publish("mcp"));
   $("#webflow-generate")?.addEventListener("click", () => draftAction("webflow", "generate"));
   $("#webflow-save")?.addEventListener("click", () => draftAction("webflow", "save"));
-  $("#webflow-publish")?.addEventListener("click", () => publish("webflow"));
   $("#webflow-diff-link")?.addEventListener("click", loadDiff);
   $("#webflow-discover")?.addEventListener("click", loadWebflowMatch);
-  $("#webflow-stage")?.addEventListener("click", stageWebflowListing);
   $("#publish-listing")?.addEventListener("click", publishListing);
   $("#full-republish-listing")?.addEventListener("click", fullRepublishListing);
   $("#wix-preview")?.addEventListener("click", loadWixPreview);

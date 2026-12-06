@@ -107,13 +107,6 @@ def _dev_view(dev: dict) -> dict:
         link for link in webflow_links
         if link.get("collection_kind") == webflow_service.MCP_COLLECTION
     ]
-    property_pipeline_job = next(
-        (
-            job for job in db.list_jobs(dev_slug=dev["slug"], limit=25)
-            if job.get("job_type") == webflow_service.PROPERTY_LISTING_PIPELINE_JOB
-        ),
-        None,
-    )
     return {
         "dev": dev,
         "docs": docs,
@@ -126,7 +119,6 @@ def _dev_view(dev: dict) -> dict:
         "mcp_links": mcp_links,
         "property_sync_configured": webflow_service.property_configured(),
         "property_listing_match": webflow_service.property_listing_match_data(dev["slug"]),
-        "property_pipeline_job": property_pipeline_job,
         "readiness": readiness,
         "location_url": _location_url(dev),
         "map_embed_url": _map_embed_url(dev),
@@ -203,8 +195,7 @@ def _pipeline_state_map() -> dict[str, dict]:
     return states
 
 
-def _dashboard_row(dev: dict, review_cases: list[dict] | None = None,
-                   property_pipeline_job: dict | None = None, *,
+def _dashboard_row(dev: dict, review_cases: list[dict] | None = None, *,
                    publication_state: dict | None = None,
                    return_to: str = "/dashboard") -> dict:
     """Build the small set of decisions the operator needs in the queue."""
@@ -243,8 +234,6 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None,
         property_link
         and property_link.get("link_state") in webflow_service.REVIEWED_LINK_STATES
     )
-    pipeline_status = (property_pipeline_job or {}).get("status")
-    pipeline_active = pipeline_status in {"queued", "running"}
     lifecycle_ok = (dev.get("lifecycle_state") or "active") in {"candidate", "active"}
     # A missing Property Listing is an actionable create operation, not a
     # readiness failure. Data, location, and lifecycle remain the safety gate.
@@ -311,12 +300,8 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None,
     else:
         location_detail = "Coordinates needed"
 
-    if pipeline_active:
-        sync_detail = f"Full pipeline {pipeline_status}; worker will leave a staged draft"
-    elif pipeline_status == "failed":
-        sync_detail = "Full pipeline failed; retry is available"
-    elif ready:
-        sync_detail = "Property Listing linked" if property_linked else "Full pipeline will create a staged draft"
+    if ready:
+        sync_detail = "Property Listing linked" if property_linked else "Ready to publish"
     elif property_linked:
         sync_detail = "Property Listing linked; blocked by readiness"
     elif not lifecycle_ok:
@@ -340,16 +325,7 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None,
             mcp_link and mcp_link.get("link_state") in webflow_service.REVIEWED_LINK_STATES
         ),
         "ready": ready,
-         "sync_label": (
-             "Retry full pipeline" if property_link and property_link.get("link_state") == "sync_error"
-             else "Retry full pipeline" if pipeline_status == "failed"
-             else "Run full pipeline" if property_link else "Create complete listing"
-         ),
         "sync_detail": sync_detail,
-        "pipeline_status": pipeline_status,
-        "pipeline_stage": (property_pipeline_job or {}).get("stage"),
-        "pipeline_active": pipeline_active,
-         "pipeline_job_id": (property_pipeline_job or {}).get("id"),
          "last_sync_status": (property_link or {}).get("last_sync_status"),
          "publication_action": publication_action,
          "detail_href": detail_href,
@@ -397,17 +373,9 @@ def _dashboard_context(request: Request | None, *, error: str | None = None,
     data_state = {}
     all_rows = []
     cases_by_dev = {}
-    pipeline_jobs_by_dev = {}
     for case in cases:
         if case.get("dev_slug"):
             cases_by_dev.setdefault(case["dev_slug"], []).append(case)
-    for job in jobs:
-        if (
-            job.get("job_type") == webflow_service.PROPERTY_LISTING_PIPELINE_JOB
-            and job.get("dev_slug")
-            and job["dev_slug"] not in pipeline_jobs_by_dev
-        ):
-            pipeline_jobs_by_dev[job["dev_slug"]] = job
     for dev in devs:
         state = dev.get("lifecycle_state") or "active"
         lifecycle[state] = lifecycle.get(state, 0) + 1
@@ -420,7 +388,6 @@ def _dashboard_context(request: Request | None, *, error: str | None = None,
         all_rows.append(_dashboard_row(
             dev,
             cases_by_dev.get(dev["slug"], []),
-            pipeline_jobs_by_dev.get(dev["slug"]),
             publication_state=pipeline_states.get(dev["slug"]),
             return_to=return_to,
         ))
@@ -1109,19 +1076,6 @@ async def ops_webflow_match_link_api(request: Request, slug: str) -> dict:
     return operations_service.envelope(result)
 
 
-@app.post("/api/ops/developments/{slug}/webflow-stage")
-async def ops_webflow_stage_api(request: Request, slug: str) -> JSONResponse:
-    _ops_init()
-    payload = await _json_body(request)
-    try:
-        result = operations_service.stage_webflow_listing(
-            slug, actor=payload.get("actor") or "local-admin",
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-    return JSONResponse(operations_service.envelope(result), status_code=202)
-
-
 @app.post("/api/ops/developments/{slug}/webflow-match/decision")
 async def ops_webflow_match_decision_api(request: Request, slug: str) -> dict:
     _ops_init()
@@ -1510,23 +1464,6 @@ def ops_webflow_diff_api(slug: str) -> dict:
         raise _ops_http_error(exc) from exc
 
 
-@app.post("/api/ops/developments/{slug}/drafts/webflow/publish")
-async def ops_webflow_publish_api(request: Request, slug: str) -> JSONResponse:
-    _ops_init()
-    payload = await _json_body(request)
-    try:
-        result = operations_service.publish_webflow(
-            slug, draft_id=int(payload.get("draft_id")),
-            revision=int(payload.get("revision")),
-            payload_hash=payload.get("content_hash") or payload.get("payload_hash", ""),
-            confirmation=payload.get("confirmation"),
-            actor=payload.get("actor") or "local-admin",
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-    return JSONResponse(operations_service.envelope(result), status_code=202)
-
-
 @app.post("/api/ops/developments/{slug}/publish-listing")
 async def ops_publish_listing_api(request: Request, slug: str) -> JSONResponse:
     _ops_init()
@@ -1680,43 +1617,6 @@ async def enqueue_job_form(request: Request, slug: str):
         return _redirect_error(f"/dev/{slug}", exc)
 
 
-@app.post("/dashboard/property-listings/sync")
-async def sync_property_listings_form(request: Request):
-    _init()
-    values = parse_qs((await request.body()).decode("utf-8"), keep_blank_values=True)
-    return_to = _return_path((values.get("return_to") or [""])[0], "/dashboard")
-    slugs = list(dict.fromkeys(
-        slug.strip() for slug in values.get("dev_slug", []) if slug.strip()
-    ))
-    if not slugs:
-        return _redirect_error(return_to, ValueError("select at least one development"))
-    queued = blocked = failed = 0
-    for slug in slugs:
-        try:
-            reason = webflow_service.property_listing_pipeline_block_reason(slug)
-            if reason:
-                blocked += 1
-                continue
-            job_service.enqueue(
-                webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-                slug,
-                requested_by="local-admin",
-                progress={"publish": False, "pipeline": "full_property_listing"},
-            )
-            queued += 1
-        except (TypeError, ValueError, RuntimeError):
-            failed += 1
-    summary = [f"{queued} full pipeline job{'s' if queued != 1 else ''} queued"]
-    if blocked:
-        summary.append(f"{blocked} blocked")
-    if failed:
-        summary.append(f"{failed} failed to queue")
-    return RedirectResponse(
-        f"{return_to}{'&' if '?' in return_to else '?'}notice={quote('Property Listings: ' + ', '.join(summary))}",
-        status_code=303,
-    )
-
-
 @app.post("/dashboard/property-listings/publish")
 async def quick_publish_property_listings_form(request: Request):
     """Queue the same reviewed publication job used by the Operations desk."""
@@ -1757,39 +1657,6 @@ async def quick_publish_property_listings_form(request: Request):
         f"{return_to}{'&' if '?' in return_to else '?'}notice={quote('Listings: ' + ', '.join(summary))}",
         status_code=303,
     )
-
-
-@app.post("/dev/{slug}/sync")
-async def sync_webflow_form(request: Request, slug: str):
-    _init()
-    if not db.get_development(slug):
-        raise HTTPException(status_code=404, detail=f"Development '{slug}' not found")
-    values = _form_values(await request.body())
-    return_to = _return_path(values.get("return_to"), "/dashboard")
-    try:
-        reason = webflow_service.property_listing_pipeline_block_reason(slug)
-        if reason:
-            message = f"Property Listing pipeline is blocked: {reason}"
-            return RedirectResponse(
-                f"{return_to}{'&' if '?' in return_to else '?'}error={quote(message)}",
-                status_code=303,
-            )
-        job = job_service.enqueue(
-            webflow_service.PROPERTY_LISTING_PIPELINE_JOB,
-            slug,
-            requested_by="local-admin",
-            progress={"publish": False, "pipeline": "full_property_listing"},
-        )
-        message = (
-            f"Full Property Listing pipeline queued (job {job['id']}); "
-            "it will create all fields as a staged draft without publishing"
-        )
-        return RedirectResponse(
-            f"{return_to}{'&' if '?' in return_to else '?'}notice={quote(message)}",
-            status_code=303,
-        )
-    except Exception as exc:
-        return _redirect_error(return_to, exc)
 
 
 @app.post("/dev/{slug}/webflow-link")

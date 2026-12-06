@@ -17,7 +17,7 @@
     </div>
     <div class="ready-callout">
       <strong>{{ ready_count }}</strong>
-       <span>ready for full pipeline</span>
+       <span>ready to publish</span>
     </div>
   </header>
 
@@ -52,14 +52,6 @@
     <a class="quiet" href="/operations">Operations desk</a>
   </form>
 
-  <div class="bulk-toolbar">
-    <form id="property-bulk-form" method="post" action="/dashboard/property-listings/sync">
-       <input type="hidden" name="return_to" value="{{ return_to }}">
-       <label class="bulk-select"><input id="select-all-ready" type="checkbox" aria-label="Select all rows eligible for the full pipeline"> Select rows for full pipeline</label>
-      <span id="selected-count" class="bulk-count">0 selected</span>
-       <button id="bulk-sync-button" class="button sync-button" type="submit" disabled>Run full pipeline</button>
-    </form>
-  </div>
 
   <section class="queue-list" aria-label="Development sync queue">
     <div class="queue-columns" aria-hidden="true">
@@ -70,7 +62,6 @@
       {% set property_review = row.property_listing_match|default({}, true) %}
       {% set publication_action = row.publication_action|default({}, true) %}
       <div class="record-cell">
-        <input class="row-select" type="checkbox" name="dev_slug" value="{{ row.slug }}" form="property-bulk-form" data-property-select{% if not row.ready or row.pipeline_active or publication_action.state %} disabled{% endif %} aria-label="Select {{ row.name }}">
          <a class="record-link" href="{{ row.detail_href }}">
           <span class="record-name">{{ row.name }}</span>
           <span class="record-meta">{{ row.location }} / {{ row.document_count }} docs / {{ row.lifecycle_state }}</span>
@@ -88,15 +79,13 @@
       </div>
 
       <div class="status-cell status-sync">
-         <span class="status-mark{% if row.ready and not row.pipeline_active %} good{% endif %}" aria-hidden="true">{% if row.ready %}&#10003;{% else %}!{% endif %}</span>
-          <span class="status-copy"><strong>Webflow</strong><b>{% if property_review.candidates %}Potential duplicate{% elif row.pipeline_active %}Pipeline {{ row.pipeline_status|capitalize }}{% elif publication_action.state %}{{ publication_action.label }}{% elif row.ready %}Ready{% elif row.webflow_linked %}Blocked{% else %}Needs link{% endif %}</b><small>{% if property_review.candidates %}{{ property_review.candidates|length }} existing candidate{{ '' if property_review.candidates|length == 1 else 's' }} to review. {% elif property_review.status == 'error' %}Duplicate review unavailable. {% endif %}{{ row.sync_detail }}{% if row.pipeline_stage %} ({{ row.pipeline_stage }}){% endif %}</small></span>
+         <span class="status-mark{% if row.ready %} good{% endif %}" aria-hidden="true">{% if row.ready %}&#10003;{% else %}!{% endif %}</span>
+          <span class="status-copy"><strong>Webflow</strong><b>{% if property_review.candidates %}Potential duplicate{% elif publication_action.state %}{{ publication_action.label }}{% elif row.ready %}Ready{% elif row.webflow_linked %}Blocked{% else %}Needs link{% endif %}</b><small>{% if property_review.candidates %}{{ property_review.candidates|length }} existing candidate{{ '' if property_review.candidates|length == 1 else 's' }} to review. {% elif property_review.status == 'error' %}Duplicate review unavailable. {% endif %}{{ row.sync_detail }}</small></span>
       </div>
 
       <div class="action-cell">
         {% if row.ready %}
-         {% if row.pipeline_active %}
-          <button class="button sync-button" type="button" disabled>{{ row.pipeline_status|capitalize }} <span aria-hidden="true">&hellip;</span></button>
-           {% elif property_review.candidates|length == 1 %}
+         {% if property_review.candidates|length == 1 %}
            {% set primary_candidate = property_review.candidates[0] %}
             <form method="post" action="/dev/{{ row.slug }}/property-listing/remap" onsubmit="return confirm('Use this existing Property Listing for this development?');">
               <input type="hidden" name="item_id" value="{{ primary_candidate.item_id }}">
@@ -129,10 +118,7 @@
             <small class="action-meta">The Operations desk will update this state automatically.</small>
             {% endif %}
            {% else %}
-           <form method="post" action="/dev/{{ row.slug }}/sync">
-            <input type="hidden" name="return_to" value="{{ return_to }}">
-            <button class="button sync-button" type="submit">{{ row.sync_label }} <span aria-hidden="true">&#8594;</span></button>
-         </form>
+           <a class="button sync-button" href="{{ row.operations_href }}">Open Operations <span aria-hidden="true">&#8594;</span></a>
          {% endif %}
         {% if row.last_sync_status %}<small class="action-meta">{{ row.last_sync_status|replace('_', ' ') }}</small>{% endif %}
         {% else %}
@@ -239,36 +225,5 @@
   </section>
 
 </main>
-<script>
-(() => {
-  const form = document.querySelector("#property-bulk-form");
-  const selectAll = document.querySelector("#select-all-ready");
-  const count = document.querySelector("#selected-count");
-  const button = document.querySelector("#bulk-sync-button");
-  const boxes = [...document.querySelectorAll("[data-property-select]")];
-  if (!form || !selectAll || !count || !button) return;
-
-  function updateSelection() {
-    const available = boxes.filter((box) => !box.disabled);
-    const selected = available.filter((box) => box.checked);
-    selectAll.disabled = available.length === 0;
-    selectAll.checked = available.length > 0 && selected.length === available.length;
-    selectAll.indeterminate = selected.length > 0 && selected.length < available.length;
-    count.textContent = `${selected.length} selected`;
-    button.disabled = selected.length === 0;
-  }
-
-  selectAll.addEventListener("change", () => {
-    boxes.filter((box) => !box.disabled).forEach((box) => { box.checked = selectAll.checked; });
-    updateSelection();
-  });
-  boxes.forEach((box) => box.addEventListener("change", updateSelection));
-  form.addEventListener("submit", (event) => {
-    if (!boxes.some((box) => !box.disabled && box.checked)) event.preventDefault();
-  });
-  updateSelection();
-})();
-
-</script>
 </body>
 </html>

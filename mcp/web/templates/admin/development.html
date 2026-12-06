@@ -92,7 +92,7 @@
        <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="initial_ingest"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Queue initial ingest</button></form>
        <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="extract"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Queue extraction</button></form>
        <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="validate_ready"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Validate readiness</button></form>
-       <form method="post" action="/dev/{{ dev.slug }}/job" class="admin-form compact-form"><input type="hidden" name="job_type" value="sync_webflow_status"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button secondary" type="submit">Sync linked Webflow</button></form>
+
     </div>
   </section>
 
@@ -122,19 +122,19 @@
   </section>
 
    <section id="webflow" class="card">
-     <div class="section-head"><div><p class="eyebrow">Webflow connection</p><h2>{{ property_links|length }} Property Listings / {{ mcp_links|length }} MCP links</h2></div>{% if property_sync_configured %}{% if property_pipeline_job and property_pipeline_job.status in ['queued', 'running'] %}<button class="button" type="button" disabled>Pipeline {{ property_pipeline_job.status|capitalize }} <span aria-hidden="true">&hellip;</span></button>{% else %}<form method="post" action="/dev/{{ dev.slug }}/sync"><input type="hidden" name="return_to" value="{{ detail_return_to }}"><button class="button" type="submit">{% if property_links %}Run full listing pipeline{% else %}Create complete listing{% endif %}</button></form>{% endif %}{% endif %}</div>
-      {% if property_sync_configured %}<p class="hint">This explicit action queues the full create-and-complete Property Listings pipeline. It writes a staged draft with rich content, references, assets, financial analysis, and related fields; it does not publish the site or change the MCP collection.</p>{% else %}<p class="hint">Property Listings sync is not configured. Existing links below remain read-only.</p>{% endif %}
-      {% if property_pipeline_job %}<p class="action-meta">Latest full pipeline job #{{ property_pipeline_job.id }}: {{ property_pipeline_job.status }}{% if property_pipeline_job.stage %} / {{ property_pipeline_job.stage }}{% endif %}</p>{% endif %}
+    <div class="section-head"><div><p class="eyebrow">Webflow connection (retired)</p><h2>{{ property_links|length }} Property Listings / {{ mcp_links|length }} MCP links</h2></div></div>
+      <p class="hint">Webflow is disengaged. Existing links are read-only history; listing publication runs through the Operations desk.</p>
+
       {% if property_listing_match.status == 'error' %}<p class="notice error">{{ property_listing_match.reason }}</p>{% endif %}
       {% if property_listing_match.current %}
       <p class="eyebrow section-label">Current Property Listing</p>
       <div class="mapping-row"><span><b>{{ property_listing_match.current.name }}</b><small>{{ property_listing_match.current.location or "Location unavailable" }}{% if property_listing_match.current.slug %} / {{ property_listing_match.current.slug }}{% endif %}</small></span><span class="badge status-{{ property_listing_match.current.link_state }}">{{ property_listing_match.current.link_state }}</span><small>{{ property_listing_match.current.item_id }}</small></div>
       {% elif property_listing_match.status == 'ok' %}
-      <p class="muted">No Property Listing link yet. Review an existing candidate below before running the create pipeline.</p>
+      <p class="muted">No Property Listing link yet.</p>
       {% endif %}
       {% if property_listing_match.status == 'ok' and property_listing_match.candidates %}
       <p class="eyebrow section-label">Potential duplicate matches</p>
-       <p class="hint">These are existing Webflow items ranked from normalized names and known locations. Map a match, or keep it separate if this development deserves its own listing.</p>
+       <p class="hint">These are existing Webflow items ranked from normalized names and known locations.</p>
       <div class="candidate-list">
         {% for candidate in property_listing_match.candidates %}
         <div class="candidate-row">
