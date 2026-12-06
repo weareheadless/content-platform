@@ -339,7 +339,7 @@ class ExtractPriceDataTest(_WithTempDb):
         )
 
     def test_deterministic_table_values_override_model_transcription(self):
-        def fake_llm(prompt, max_tokens=4000):
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
             return {
                 "price_range": "x",
                 "currency": "USD",
@@ -381,7 +381,7 @@ class ExtractPriceDataTest(_WithTempDb):
         """One call transcribes the unit rows; the median per type is computed."""
         calls = []
 
-        def fake_llm(prompt, max_tokens=4000):
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
             calls.append(prompt)
             return {
                 "price_range": "2,000,000 - 3,000,000 MXN",
@@ -414,7 +414,7 @@ class ExtractPriceDataTest(_WithTempDb):
     def test_legacy_model_price_per_sqm_without_units_is_ignored(self):
         """A legacy answer has no unit rows: its arithmetic is never stored."""
 
-        def fake_llm(prompt, max_tokens=4000):
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
             return {
                 "price_range": None,
                 "currency": "MXN",
@@ -434,7 +434,7 @@ class ExtractPriceDataTest(_WithTempDb):
         self.assertIn("no unit rows", result["notes"])
 
     def test_drops_unsubstantiated_surface_range(self):
-        def fake_llm(prompt, max_tokens=4000):
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
             return {
                 "price_range": "2,000,000 MXN",
                 "currency": "MXN",
@@ -464,7 +464,7 @@ class ExtractPriceDataTest(_WithTempDb):
         self.assertIsNone(result)
 
     def test_markdown_table_supplies_exact_surface_range(self):
-        def fake_llm(prompt, max_tokens=4000):
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
             return {
                 "price_range": "2,000,000 - 3,000,000 MXN",
                 "currency": "MXN",
@@ -596,6 +596,102 @@ class ExtractPriceDataTest(_WithTempDb):
             "| A | 68 | $2,000,000 |\n"
         )
         self.assertIsNone(price_sqm.extract_size_range_from_markdown(text))
+
+
+class UnitRowShapeTest(unittest.TestCase):
+    """The answer shape is compact arrays; the older object form still parses."""
+
+    def test_compact_array_rows_are_computed_like_object_rows(self):
+        rows = [
+            ["D1", "1_bed", 2_000_000, 68, "available"],
+            ["D2", "1_bed", 3_000_000, 90, "available"],
+            ["D3", "1_bed", 9_000_000, 70, "sold"],
+        ]
+        self.assertEqual(
+            price_sqm.price_sqm_from_units(rows),
+            ({"1_bed": 31372.55}, {"1_bed": 2}),
+        )
+
+    def test_object_rows_still_parse(self):
+        rows = [
+            {"unit": "D1", "type": "1_bed", "price": 2_000_000,
+             "area_m2": 68, "status": "available"},
+            {"unit": "D2", "type": "1_bed", "price": 3_000_000,
+             "area_m2": 90, "status": "available"},
+        ]
+        self.assertEqual(
+            price_sqm.price_sqm_from_units(rows),
+            ({"1_bed": 31372.55}, {"1_bed": 2}),
+        )
+
+    def test_normalize_unit_rows_keeps_both_forms_and_drops_noise(self):
+        rows = price_sqm.normalize_unit_rows([
+            ["A", "studio", 1_000_000, 50, None],
+            {"unit": "B", "type": "2_bed", "price": 2_000_000,
+             "area_m2": 80, "status": "available"},
+            ["C", "villa"],
+            None,
+            "junk",
+        ])
+        self.assertEqual(rows, [
+            {"unit": "A", "type": "studio", "price": 1_000_000,
+             "area_m2": 50, "status": None},
+            {"unit": "B", "type": "2_bed", "price": 2_000_000,
+             "area_m2": 80, "status": "available"},
+            {"unit": "C", "type": "villa", "price": None,
+             "area_m2": None, "status": None},
+        ])
+
+    def test_extract_price_data_computes_from_array_rows(self):
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
+            return {
+                "price_range": "2,000,000 - 3,000,000 MXN",
+                "currency": "MXN",
+                "units": [
+                    ["D1", "1_bed", 2_000_000, 68, "available"],
+                    ["D2", "1_bed", 3_000_000, 90, "available"],
+                ],
+                "notes": "transcribed",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(
+                "PRICE LIST TULUM availability\n"
+                "D1 68 m2 2,000,000 MXN DISPONIBLE\n"
+                "D2 90 m2 3,000,000 MXN DISPONIBLE\n"
+                "prices in MXN", encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                result = price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        self.assertEqual(result["price_per_sqm"], {"1_bed": 31372.55})
+        self.assertIn("computed from units: 1_bed=2", result["notes"])
+
+    def test_prompt_asks_for_priced_units_only_in_compact_arrays(self):
+        prompts = []
+
+        def fake_llm(prompt, max_tokens=4000, **_kwargs):
+            prompts.append(prompt)
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(
+                "PRICE LIST TULUM\nD1 68 m2 2,000,000 MXN\nprices in MXN",
+                encoding="utf-8")
+            with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
+                price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+        prompt = prompts[0]
+        self.assertIn("BOTH a list price and a total", prompt)
+        self.assertIn("[unit, type, price, area_m2, status]", prompt)
+        self.assertIn(
+            '["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa"',
+            prompt)
+        self.assertIn("sold or reserved is still wanted", prompt)
+        # No per-row objects, and no request to transcribe unpriced units.
+        self.assertNotIn('"unit":', prompt)
+        self.assertNotIn("every unit row you can read", prompt)
 
 
 class ExtractPriceRangeFromPricesTest(unittest.TestCase):
@@ -750,6 +846,84 @@ class CallLlmJsonEscalationTest(unittest.TestCase):
             result = price_sqm._call_llm_json("prompt", max_tokens=4000)
         self.assertIsNone(result)
         self.assertEqual(calls, [4000, 8000, 16000])
+
+    def test_truncation_is_reported_to_the_caller_only_on_request(self):
+        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
+
+        def fake_chat(*, messages, payload, timeout):
+            return ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}, provider)
+
+        with mock.patch("mcp_server.llm_chain.chat", side_effect=fake_chat), \
+             mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
+            flag: dict = {}
+            self.assertIsNone(
+                price_sqm._call_llm_json("prompt", max_tokens=1000, truncated=flag))
+        self.assertEqual(flag, {"truncated": True})
+
+
+class PriceDataBudgetTest(unittest.TestCase):
+    """A dense price list needs room to answer: 8000 -> 16000 -> 32000.
+
+    An answer that is still empty at the top budget is an UNREAD sheet, not a
+    sheet without a price: it must not be stored as "no price".
+    """
+
+    TEXT = (
+        "PRICE LIST TULUM availability\n"
+        + "".join(
+            f"D{i} {60 + i} m2 ${2_000_000 + i * 1000:,} MXN DISPONIBLE\n"
+            for i in range(1, 30)
+        )
+        + "prices in MXN"
+    )
+
+    def _truncated_chat(self, budgets):
+        provider = mock.Mock()
+        provider.name = "commandcode"
+        provider.model = "deepseek"
+
+        def fake_chat(*, messages, payload, timeout):
+            budgets.append(payload["max_tokens"])
+            return ({"choices": [{"message": {"content": ""},
+                                  "finish_reason": "length"}]}, provider)
+
+        return fake_chat
+
+    def test_price_data_budgets_escalate_and_truncation_is_unread(self):
+        budgets: list[int] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(self.TEXT, encoding="utf-8")
+            with mock.patch("mcp_server.llm_chain.chat",
+                            side_effect=self._truncated_chat(budgets)), \
+                 mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
+                result = price_sqm.extract_price_data("Tulum Dev", str(pl), [])
+
+        self.assertEqual(budgets, [8000, 16000, 32000])
+        self.assertIsNotNone(result)
+        self.assertIn(price_sqm.UNITS_TRUNCATED_MARKER, result["notes"])
+        # No per-m² figure from a partial answer, and no "no price" claim.
+        self.assertEqual(result["price_per_sqm"], {})
+        self.assertIsNone(result["price_range"])
+
+    def test_truncated_read_does_not_route_to_the_vision_fallback(self):
+        truncated = {
+            "price_range": None, "currency": None, "price_per_sqm": {},
+            "units": [],
+            "notes": f"{price_sqm.UNITS_TRUNCATED_MARKER}: answer truncated",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "price_list.txt"
+            txt.write_text("x" * 60, encoding="utf-8")
+            pdf = Path(tmp) / "price_list.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            with mock.patch.object(price_sqm, "extract_price_data",
+                                   return_value=dict(truncated)), \
+                 mock.patch.object(price_sqm, "_extract_price_data_via_vision") as vision:
+                result = price_sqm._extract_price_sqm_with_fallback(
+                    "Tulum Dev", "tulum-dev", str(txt), [], pdf_path=str(pdf))
+        vision.assert_not_called()
+        self.assertIn(price_sqm.UNITS_TRUNCATED_MARKER, result["notes"])
 
 
 class VisionPriceDataFallbackTest(unittest.TestCase):

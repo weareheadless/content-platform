@@ -331,6 +331,51 @@ class MarkerLogicTest(_WithTempDb):
         doc = db.get_document_by_drive_id("test-dev", "fid1")
         self.assertFalse(sync.needs_price_sqm("test-dev", doc))
 
+    def test_truncated_read_is_unread_not_no_price(self):
+        """An answer that ran out of budget is not "this sheet has no price"."""
+        self._insert_dev()
+        payload = {"price_range": None, "currency": None, "price_per_sqm": {},
+                   "units": [],
+                   "notes": f"{price_sqm.UNITS_TRUNCATED_MARKER}: truncated"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "price_list.txt"
+            tp.write_text(
+                "PRICE LIST\nD1 68 m2 $2,000,000 MXN\nD2 90 m2 $3,000,000 MXN",
+                encoding="utf-8")
+            self._insert_doc("test-dev", "fid1", "price_list", text_path=str(tp))
+            doc = db.get_document_by_drive_id("test-dev", "fid1")
+            dev = db.get_development("test-dev")
+            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                                   return_value=payload):
+                result = sync._do_price_data(dev, doc)
+
+        self.assertIsNone(result)
+        self.assertIsNone(db.get_price_sqm("test-dev", "fid1"))
+        # Nothing stored, nothing marked: the next run asks again.
+        self.assertTrue(sync.needs_price_sqm("test-dev", doc))
+        self.assertTrue(sync.needs_price_range("test-dev", doc))
+
+    def test_truncated_read_does_not_clear_an_existing_value(self):
+        self._insert_dev()
+        db.upsert_price_sqm("test-dev", "fid1", "MXN", {"studio": 73500})
+        payload = {"price_range": None, "currency": "MXN", "price_per_sqm": {},
+                   "units": [],
+                   "notes": f"{price_sqm.UNITS_TRUNCATED_MARKER}: truncated"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "price_list.txt"
+            tp.write_text(
+                "PRICE LIST\nD1 68 m2 $2,000,000 MXN\nD2 90 m2 $3,000,000 MXN",
+                encoding="utf-8")
+            self._insert_doc("test-dev", "fid1", "price_list", text_path=str(tp))
+            doc = db.get_document_by_drive_id("test-dev", "fid1")
+            dev = db.get_development("test-dev")
+            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                                   return_value=payload):
+                result = sync._do_price_data(dev, doc, force_sqm=True)
+
+        self.assertIsNone(result)
+        self.assertEqual(db.get_price_sqm("test-dev", "fid1")["studio"], 73500)
+
 
 class DoPriceDataTest(_WithTempDb):
     def test_fills_only_missing_fields(self):

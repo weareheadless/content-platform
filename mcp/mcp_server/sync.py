@@ -523,9 +523,24 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
             _mark_vision_tried(slug, doc)
         return None
     price_sqm.normalize_size_range(result)
+    truncated = price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or "")
+    if truncated and not any(
+        value and value > 0 for value in (result.get("price_per_sqm") or {}).values()
+    ):
+        # The model never finished its answer inside the output budget: the
+        # sheet was not read. Same contract as a provider outage — store
+        # nothing (an empty row would clear a value from an earlier read) and
+        # mark nothing, so the next run asks again instead of recording this
+        # sheet as "no price".
+        log.warning(
+            f"[{slug}] price list not read (answer truncated): "
+            f"{doc.get('drive_name')} — left for the next run"
+        )
+        return None
 
-    # 1. Price range — only if missing (or forced).
-    if needs_range:
+    # 1. Price range — only if missing (or forced), and only from a read that
+    #    actually finished.
+    if needs_range and not truncated:
         pr = result.get("price_range")
         if pr and str(pr).strip() and str(pr) != "null":
             _merge_price_range(slug, doc, pr, result.get("currency"))
