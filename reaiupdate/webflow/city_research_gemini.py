@@ -488,8 +488,12 @@ def translate_text_batch_to_spanish(
     api_key: str | None = None,
     client: Any = None,
     model: str | None = None,
+    localize: bool = False,
 ) -> list[str]:
     """Translate one bounded batch of visible City Brief text to Mexican Spanish.
+
+    ``localize=True`` asks for a rewrite in a Mexican writer's own voice rather
+    than a translation: same facts, natural Mexican phrasing and vocabulary.
 
     The caller sends plain strings rather than HTML so markup and link targets
     cannot be rewritten by the model. Missing translations fail closed.
@@ -525,6 +529,37 @@ Rules:
 JSON:
 {json.dumps(inputs, ensure_ascii=False)}
 """.strip()
+    if localize:
+        prompt = f"""
+You are a Mexican real-estate writer who lives in the Riviera Maya. Rewrite every
+value in this JSON object in Mexican Spanish, as you would have written it
+yourself for Mexican and Latin American readers of a property-investment guide.
+It must read as original Spanish written by a Mexican, never as a translation.
+Return only a JSON object with exactly the same string keys and one string per key.
+
+Rules:
+- Write naturally: restructure sentences, change word order and rhythm freely.
+  Avoid calques and anglicisms ("aplicar" for apply, "basado en", "hacer
+  sentido", "en orden de", stacked passives, English punctuation habits).
+- Use Mexican vocabulary, not Spain's: departamento, recámara, predio,
+  fraccionamiento, enganche, escrituración, fideicomiso, plusvalía, preventa,
+  reventa, renta vacacional; never piso, ordenador, coger, vosotros.
+- You are the local advisor, not a buyer: write about buyers in the third person
+  ("los compradores extranjeros"), never "nosotros" for them.
+- Address the reader as usted: warm, direct and professional, like a trusted
+  local advisor, not a brochure.
+- Keep every fact exact: numbers, dates, prices, currencies, percentages, units.
+- Keep development names, city/neighborhood names, brand names and official
+  organization names unchanged unless they have a well-known Spanish form.
+- Do not add claims, opinions or information that is not in the source, and do
+  not drop any.
+- Values are fragments of one document, split around links and emphasis; a value
+  may start or end mid-sentence. Keep each one joinable with its neighbours and
+  keep short labels short.
+
+JSON:
+{json.dumps(inputs, ensure_ascii=False)}
+""".strip()
     last_error: Exception | None = None
     for attempt in range(TRANSLATION_ATTEMPTS):
         try:
@@ -533,7 +568,7 @@ JSON:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0,
+                    temperature=0.4 if localize else 0,
                 ),
             )
             translated = _parse_json_object(_value(response, "text"))

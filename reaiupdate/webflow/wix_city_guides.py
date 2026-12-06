@@ -743,7 +743,10 @@ class WixCityGuideSync:
         from .city_brochure_localization import translate_html_fields
 
         if translator is None:
-            from .city_research_gemini import translate_text_batch_to_spanish as translator
+            from functools import partial
+            from .city_research_gemini import translate_text_batch_to_spanish
+            # Rewritten in a Mexican writer's voice, not translated literally.
+            translator = partial(translate_text_batch_to_spanish, localize=True)
         translated = translate_html_fields(
             {"title": title or "", "cityGuideContent": content or ""},
             translator,
