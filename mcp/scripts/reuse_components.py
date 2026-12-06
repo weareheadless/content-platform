@@ -3,14 +3,13 @@
 Reuse the PROVEN heavy-pipeline components inside the lean MCP pipeline —
 without re-implementing them.
 
-These five components come straight from /REAIupdate (the original pipeline)
+These four components come straight from /REAIupdate (the original pipeline)
 and are wired to MCP-derived data:
 
   1. Investment thesis + buyer summary     intelligence/generate_investment_brief.py
   2. Closing cost simulator                seo/seo_listings_sync.create_closing_costs_html
   3. 5-Year outlook investment calculator  (extracted from ListingGenerator)
   4. Neighborhood / POI                    pipeline/geospatial_agent.discover_and_write_neighborhood_section
-  5. Related properties                    (Qdrant-free: same city+type via MCP catalog)
 
 Most reused components use the MCP provider configuration: Entrim's DeepSeek
 text route for writing and Entrim's Qwen route for vision. The investment brief
@@ -846,70 +845,3 @@ def neighborhood_html(development_name: str, coords: tuple[float, float],
         return "<p>Neighborhood information is currently being updated.</p>"
     finally:
         _save_geospatial_cache(cache)
-
-
-# ── 5. Related properties (Qdrant-free via MCP catalog) ─────────────────
-def related_property_ids(dev_slug: str, city: str | None, property_type: str | None,
-                         mcp_devs: list[dict], existing_live: list[dict],
-                         session=None) -> list[str]:
-    """Find up to 5 related live listings: same city (token match on slug/name),
-    ranked by shared property-type and name-overlap. Verifies each against
-    Webflow. No Qdrant involved."""
-    from webflow import webflow_sync as ws
-
-    def _tokens(s: str | None) -> set[str]:
-        return {t for t in re.split(r"[^a-z0-9]+", (s or "").lower()) if t}
-
-    city_tokens = _tokens(city) if city else set()
-    ptype_tokens = _tokens(property_type) if property_type else set()
-
-    def _norm(s: str | None) -> str:
-        return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
-
-    scored = []
-    for it in existing_live:
-        if it.get("isArchived") or it.get("isDraft"):
-            continue
-        fd = it.get("fieldData", {})
-        name = fd.get("name") or ""
-        slug = fd.get("slug") or ""
-        if not name or _norm(name) == _norm(dev_slug) or slug == f"{dev_slug}-" and False:
-            continue
-        # Same city: any city token in the listing's name or slug.
-        hay = _tokens(name) | _tokens(slug)
-        city_hits = len(city_tokens & hay)
-        if city_hits == 0:
-            continue
-        score = city_hits * 2
-        # Property-type overlap on name tokens (e.g. "Condo" appears in name).
-        ptype_hits = len(ptype_tokens & hay)
-        score += ptype_hits
-        # Shared non-city name tokens (brand similarity).
-        dev_toks = _tokens(dev_slug)
-        shared = len(dev_toks & hay) if dev_toks else 0
-        score += shared
-        scored.append((score, it))
-    scored.sort(key=lambda x: x[0], reverse=True)
-
-    out = []
-    for score, it in scored[:10]:
-        if len(out) >= 5:
-            break
-        try:
-            if session is None:
-                import requests
-                h = {"Authorization": f"Bearer {os.getenv('WEBFLOW_API_KEY')}",
-                     "api-version": "2.0.0", "accept": "application/json"}
-                r = requests.get(f"https://api.webflow.com/v2/collections/"
-                                 f"{os.getenv('WEBFLOW_COLLECTION_ID')}/items/{it['id']}",
-                                 headers=h, timeout=20)
-                if r.status_code == 200 and not r.json().get("isArchived") \
-                        and not r.json().get("isDraft"):
-                    out.append(it["id"])
-            else:
-                if ws.verify_webflow_item_id(session, os.getenv("WEBFLOW_COLLECTION_ID"),
-                                             it["id"]):
-                    out.append(it["id"])
-        except Exception:
-            continue
-    return out

@@ -271,69 +271,6 @@ class StaleDocumentSafetyTest(unittest.TestCase):
         m_remove.assert_called_once_with("safe-dev", "missing")
 
 
-class ScannerSnapshotReuseTest(unittest.TestCase):
-    def test_cycle_uses_one_snapshot_for_ingest_and_reconciliation(self):
-        dev = {"slug": "one-pass", "drive_folder_id": "root"}
-        snapshot = scanner.drive.DriveSnapshot(
-            status="complete",
-            folder_id="root",
-            folder_name=None,
-            files=[{"id": "current"}],
-            subfolders=[],
-        )
-        with mock.patch.object(scanner.seeds, "seed_catalog", return_value={}), \
-             mock.patch.object(scanner.drive, "check_access", return_value=(True, None)), \
-             mock.patch.object(scanner.db, "list_developments", return_value=[dev]), \
-             mock.patch.object(scanner.drive, "list_folder_snapshot", return_value=snapshot) as m_list, \
-             mock.patch.object(scanner, "process_new_files", return_value=0) as m_process, \
-              mock.patch.object(scanner, "remove_stale_documents", return_value=0) as m_remove, \
-              mock.patch.object(scanner, "recompute_delivery_statuses", return_value=0), \
-              mock.patch.object(scanner.webflow_service, "patch_linked_content") as m_patch, \
-              mock.patch("mcp_server.operations_service.queue_automatic_listing_update",
-                         return_value={"status": "unlinked"}), \
-              mock.patch.object(scanner.db, "count_documents", return_value=0):
-            scanner.run_cycle()
-
-        m_list.assert_called_once_with("root")
-        m_process.assert_called_once_with(dev, snapshot)
-        m_remove.assert_called_once_with(dev, snapshot)
-
-    def test_global_drive_failure_stops_before_project_scans(self):
-        with mock.patch.object(scanner.seeds, "seed_catalog", return_value={"total": 1}), \
-             mock.patch.object(scanner.drive, "check_access", return_value=(False, "expired")), \
-             mock.patch.object(scanner.db, "list_developments") as m_devs, \
-             mock.patch.object(scanner.drive, "list_folder_snapshot") as m_list:
-            result = scanner.run_cycle()
-
-        self.assertEqual(result["scanned"], 0)
-        self.assertEqual(result["drive_error"], "expired")
-        m_devs.assert_not_called()
-        m_list.assert_not_called()
-
-    def test_incomplete_snapshot_does_not_patch_webflow(self):
-        dev = {"slug": "frozen", "drive_folder_id": "root"}
-        snapshot = scanner.drive.DriveSnapshot(
-            status="partial",
-            folder_id="root",
-            folder_name=None,
-            files=[{"id": "observed"}],
-            subfolders=[],
-        )
-        with mock.patch.object(scanner.seeds, "seed_catalog", return_value={}), \
-             mock.patch.object(scanner.drive, "check_access", return_value=(True, None)), \
-             mock.patch.object(scanner.db, "list_developments", return_value=[dev]), \
-             mock.patch.object(scanner.drive, "list_folder_snapshot", return_value=snapshot), \
-             mock.patch.object(scanner, "process_new_files", return_value=0), \
-             mock.patch.object(scanner, "remove_stale_documents", return_value=0), \
-             mock.patch.object(scanner, "recompute_delivery_statuses", return_value=0), \
-             mock.patch.object(scanner.webflow_service, "patch_linked_content") as m_patch, \
-             mock.patch.object(scanner.db, "get_documents", return_value=[{"id": 1}]), \
-             mock.patch.object(scanner.db, "count_documents", return_value=1):
-            scanner.run_cycle()
-
-        m_patch.assert_not_called()
-
-
 class ScannerIngestEventTest(unittest.TestCase):
     def test_parent_content_subfolder_is_ingested_and_event_emits_after_upsert(self):
         with tempfile.NamedTemporaryFile(suffix=".pdf") as source:

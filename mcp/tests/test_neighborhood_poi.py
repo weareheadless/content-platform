@@ -16,9 +16,8 @@ def _load_script(name: str):
     return module
 
 
-complete_listing_from_mcp = _load_script("complete_listing_from_mcp")
+rc = _load_script("reuse_components")
 geo = importlib.import_module("pipeline.geospatial_agent")
-rc = complete_listing_from_mcp.rc
 
 
 class _Quota:

@@ -16,11 +16,10 @@ cd /MCP
 ## Pipeline Map
 
 ```text
-seed -> crawl/scan -> extract -> audit/repair -> locations
-                                             +--> MCP publication (immutable revision)
-                                                    +--> Payload adapter  (Casamigo)
-                                                    +--> Wix adapter      (Susi / rentals)
-                                                    +--> Webflow adapter  (legacy, transitional)
+seed -> crawl/scan -> extract -> audit/repair
+                       +--> MCP publication (immutable revision)
+                              +--> Payload adapter  (Casamigo)
+                              +--> Wix adapter      (Susi / rentals)
 ```
 
 ### Seed and Ingest
@@ -91,82 +90,6 @@ python scripts/mcpctl.py reset
 python scripts/mcpctl.py reset --yes
 ```
 
-### Webflow (transitional)
-
-Webflow is the legacy Casamigo destination. Do not add new features here; new
-work belongs in the Payload adapter.
-
-The MCP has two separate Webflow surfaces. The MCPs collection sync updates
-reviewed linked catalog items. The Property Listings commands write staged
-listing-related content by default; publication is opt-in and explicit. The
-compatibility-only `mcp_server/webflow.py::upsert_development_item` helper can
-create and publish MCPs items, but is not used by routine ingestion.
-
-Reconcile existing Drive crawl evidence and existing Webflow items into durable
-MCP state. The default is report-only; `--apply` writes only local MCP mapping,
-scan, review, and link rows. It never creates, edits, archives, or publishes
-Webflow items:
-
-```bash
-python scripts/mcpctl.py reconcile
-python scripts/mcpctl.py reconcile --apply
-python scripts/mcpctl.py reconcile --dev zonna --apply
-```
-
-Import coordinates already present in Webflow. Conservative matching supports
-exact slugs/names, approved name variants, and document-name corroboration;
-the default is a dry run and existing MCP coordinates are preserved:
-
-```bash
-python scripts/mcpctl.py locations import-webflow
-python scripts/mcpctl.py locations import-webflow --apply
-python scripts/mcpctl.py locations import-webflow --dev zonna --apply
-```
-
-#### Property Listings routine field sync
-
-This patches existing reviewed Property Listings links. It writes staged changes
-by default and does not call the Webflow publish endpoint:
-
-```bash
-python scripts/mcpctl.py webflow sync --dev zonna --skip-gmaps
-```
-
-After reviewing the staged diff, publish the changed, already-linked listing:
-
-```bash
-python scripts/mcpctl.py webflow sync --dev zonna --skip-gmaps --confirm-publish
-```
-
-#### Full Property Listing regeneration
-
-Full create/update commands require an explicit publication choice. Use
-`--no-publish` for a staged write:
-
-```bash
-python scripts/mcpctl.py webflow update --dev zonna --no-publish
-```
-
-Create a new listing as staged content:
-
-```bash
-python scripts/mcpctl.py webflow create --dev zonna --no-publish
-```
-
-Publish only after reviewing the staged result:
-
-```bash
-python scripts/mcpctl.py webflow create --dev zonna --confirm-publish
-python scripts/mcpctl.py webflow update --dev zonna --confirm-publish
-```
-
-Synchronize related price-list documents. It stages changes by default; pass
-`--confirm-publish` only after review:
-
-```bash
-python scripts/mcpctl.py webflow sync-docs --dev zonna
-```
-
 ## Existing Scripts
 
 These remain the implementation modules behind `mcpctl.py` or direct operational
@@ -176,8 +99,7 @@ scripts for now:
 - Extract: `smart_re_extract.py`, `extract_basetotal_text.py`, `extract_price_data.py`, `re_extract_text.py`, `re_ocr_price_lists.py`, `backfill_price_sqm.py`
 - Repair: `fix_cluster_folders.py`, `audit_document_relevance.py`, `trim_excess_documents.py`
 - Audit: `audit_drive_folders.py`, `probe_crawl_targets.py`, `inspect_catalog.py`, `ask_price_questions.py`
-- Webflow: `sync_webflow_lean.py` (reviewed Property Listings links), `complete_listing_from_mcp.py`, `create_listing_from_mcp.py`, `sync_webflow_price_docs.py`
-- Special operations: `backfill_gmaps.py`, `import_webflow_locations.py`, `reset_catalog.py`
+- Special operations: `backfill_gmaps.py`, `reset_catalog.py`
 
 `reuse_components.py` is shared library code, not a user-facing command.
 
@@ -192,13 +114,8 @@ http://127.0.0.1:8767/
 
 It reads MCP development data, uses the existing server-side Google Maps key
 for candidate search, and writes only after a human selects and confirms a
-result. It does not edit Google Drive or publish the Webflow site. From the
-dashboard, explicit actions can create or update Property Listings after the
-development is ready. The CLI remains available for the new MCP linked-content sync:
-
-```bash
-python scripts/mcpctl.py webflow sync --dev <slug>
-```
+result. It does not edit Google Drive or publish a consumer listing; listing
+publication runs through the Operations desk.
 
 Start it manually when needed:
 

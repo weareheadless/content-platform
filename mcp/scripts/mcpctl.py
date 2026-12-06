@@ -55,26 +55,6 @@ def main() -> int:
     repair.add_argument("--override", action="append", default=[])
     repair.add_argument("--remove", action="store_true")
 
-    locations = commands.add_parser("locations", help="Import and review development locations")
-    locations_sub = locations.add_subparsers(dest="locations_command", required=True)
-    import_locations = locations_sub.add_parser(
-        "import-webflow", help="Import conservative Webflow coordinates into MCP"
-    )
-    add_dev(import_locations)
-    import_locations.add_argument("--apply", action="store_true",
-                                  help="Write matches to MCP (default is dry-run)")
-    import_locations.add_argument("--overwrite", action="store_true",
-                                  help="Overwrite existing MCP coordinates")
-
-    reconcile = commands.add_parser(
-        "reconcile", help="Reconcile legacy Drive/Webflow evidence into MCP state"
-    )
-    add_dev(reconcile)
-    reconcile.add_argument("--apply", action="store_true",
-                           help="Write unambiguous local matches; default is dry-run")
-    reconcile.add_argument("--skip-source", action="store_true")
-    reconcile.add_argument("--skip-webflow", action="store_true")
-
     audit = commands.add_parser("audit", help="Inspect catalog quality")
     audit.add_argument("kind", choices=["folders", "documents", "catalog"])
     add_dev(audit)
@@ -86,39 +66,6 @@ def main() -> int:
 
     inspect = commands.add_parser("inspect", help="Read catalog data")
     inspect.add_argument("args", nargs=argparse.REMAINDER)
-
-    webflow = commands.add_parser("webflow", help="Publish MCP data to Webflow")
-    webflow_sub = webflow.add_subparsers(dest="webflow_command", required=True)
-
-    wf_sync = webflow_sub.add_parser("sync", help="Sync routine fields on reviewed links")
-    add_dev(wf_sync)
-    wf_sync.add_argument("--dry-run", action="store_true")
-    wf_sync.add_argument("--skip-gmaps", action="store_true")
-    wf_sync.add_argument("--confirm-publish", action="store_true",
-                         help="Publish changed, already-linked listings")
-
-    wf_update = webflow_sub.add_parser("update", help="Regenerate one reviewed listing")
-    add_dev(wf_update, required=True)
-    wf_update.add_argument("--dry-run", action="store_true")
-    wf_update.add_argument("--confirm-publish", action="store_true",
-                           help="Publish the updated listing")
-    wf_update.add_argument("--no-publish", action="store_true",
-                           help="Write a staged draft without publishing")
-
-    wf_create = webflow_sub.add_parser("create", help="Create one Property Listing")
-    wf_create.add_argument("--dev", required=True)
-    wf_create.add_argument("--dry-run", action="store_true")
-    wf_create.add_argument("--skip-images", action="store_true")
-    wf_create.add_argument("--confirm-publish", action="store_true",
-                           help="Publish the new listing")
-    wf_create.add_argument("--no-publish", action="store_true",
-                           help="Write a staged draft without publishing")
-
-    wf_docs = webflow_sub.add_parser("sync-docs", help="Sync price-list document assets")
-    add_dev(wf_docs)
-    wf_docs.add_argument("--dry-run", action="store_true")
-    wf_docs.add_argument("--confirm-publish", action="store_true",
-                         help="Publish changed documentation items")
 
     reset = commands.add_parser("reset", help="Show or perform a derived-data reset")
     reset.add_argument("--yes", action="store_true")
@@ -138,11 +85,12 @@ def main() -> int:
             forwarded.append("--reset")
         return run("crawl_basetotal_pdfs.py", forwarded)
     if args.command == "scan":
+        # The tracked scanner owns the scan cycle and its observability.
+        forwarded = []
         if args.once:
-            return run("scan_mcp_updates.py", ["--once"])
-        # Daemon mode is owned by the tracked scanner; the old
-        # scan_mcp_updates.py loop is deprecated (would duplicate scans).
-        forwarded = ["--poll-seconds", "2"]
+            forwarded.append("--once")
+        else:
+            forwarded += ["--poll-seconds", "2"]
         if args.cycle_seconds is not None:
             forwarded += ["--cycle-seconds", str(args.cycle_seconds)]
         return run("run_mcp_scanner.py", forwarded)
@@ -185,24 +133,6 @@ def main() -> int:
                 forwarded.append("--remove")
             return run("audit_document_relevance.py", forwarded)
         return run("trim_excess_documents.py", ["--dry-run"] if args.dry_run else [])
-    if args.command == "locations":
-        if args.locations_command == "import-webflow":
-            forwarded = []
-            for dev in args.dev or []:
-                forwarded += ["--dev", dev]
-            if args.apply:
-                forwarded.append("--apply")
-            if args.overwrite:
-                forwarded.append("--overwrite")
-            return run("import_webflow_locations.py", forwarded)
-    if args.command == "reconcile":
-        forwarded = []
-        for dev in args.dev or []:
-            forwarded += ["--dev", dev]
-        for flag in ("apply", "skip_source", "skip_webflow"):
-            if getattr(args, flag):
-                forwarded.append("--" + flag.replace("_", "-"))
-        return run("reconcile_catalog.py", forwarded)
     if args.command == "audit":
         if args.kind == "folders":
             forwarded = []
@@ -232,44 +162,6 @@ def main() -> int:
         if args.keep_developments:
             forwarded.append("--keep-developments")
         return run("reset_catalog.py", forwarded)
-    if args.command == "webflow":
-        command = args.webflow_command
-        forwarded = []
-        if command in {"sync", "sync-docs"} and args.dev:
-            for dev in args.dev:
-                forwarded += ["--dev", dev]
-        if command in {"sync", "sync-docs", "update", "create"}:
-            if getattr(args, "dry_run", False):
-                forwarded.append("--dry-run")
-            if getattr(args, "confirm_publish", False):
-                forwarded.append("--confirm-publish")
-            if getattr(args, "no_publish", False):
-                forwarded.append("--no-publish")
-        if command == "sync":
-            if args.skip_gmaps:
-                forwarded.append("--skip-gmaps")
-            return run("sync_webflow_lean.py", forwarded)
-        if command == "update":
-            forwarded = ["--dev", args.dev[0]]
-            if args.dry_run:
-                forwarded.append("--dry-run")
-            if args.confirm_publish:
-                forwarded.append("--confirm-publish")
-            if args.no_publish:
-                forwarded.append("--no-publish")
-            return run("complete_listing_from_mcp.py", forwarded)
-        if command == "create":
-            forwarded = ["--dev", args.dev]
-            if args.dry_run:
-                forwarded.append("--dry-run")
-            if args.skip_images:
-                forwarded.append("--skip-images")
-            if args.confirm_publish:
-                forwarded.append("--confirm-publish")
-            if args.no_publish:
-                forwarded.append("--no-publish")
-            return run("create_listing_from_mcp.py", forwarded)
-        return run("sync_webflow_price_docs.py", forwarded)
     parser.error("unknown command")
     return 2
 
