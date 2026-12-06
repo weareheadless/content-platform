@@ -4,7 +4,7 @@ This is the canonical operator/agent runbook for the MCP development catalog.
 Choose the workflow by listing type. Sale/presale listings use the durable
 Operations pipeline below. Rentals use the distinct Wix-only rental workflow
 described under **Rental listings**; do not send rentals through the sale
-investment-thesis or Webflow publication flow. Do not improvise by writing CMS
+investment-thesis or consumer publication flow. Do not improvise by writing CMS
 fields, choosing media, or calling low-level publication scripts directly.
 
 ## Add a development or unit
@@ -65,8 +65,9 @@ extraction**. This calls `operations_service.queue_extraction(slug)` and queues 
 durable `extract` job with `force_full` and `force_price`. The job worker runs
 `sync.sync_development`; it refreshes catalog extraction and the MCP draft, but
 does not publish anything. Before the `extract` job can succeed, it also runs
-the existing research-backed investment brief generator through the
-`complete_listing_from_mcp.py --analysis-only` stage and caches the result for
+the existing research-backed investment brief generator through
+`investment_analysis_service.run_stage` (which runs
+`scripts/refresh_investment_analysis.py`) and caches the result for
 the exact extracted source fingerprint. A missing research brief, empty output,
 or the source-only fallback fails the extraction job; fix the research/model
 failure and rerun it rather than treating a source summary as a thesis.
@@ -84,20 +85,23 @@ that CLI dispatches the separate gap-only sweep. Save document-category changes
 before forcing extraction. If the job fails or readiness remains blocked, repair
 the source/category or the pipeline gate and rerun—do not skip the gate.
 
-## Publish to Webflow and Wix
+## Publish to MCP, then Wix
 
 For a standard operator request to publish, use MCP Operations **Publish listing**
-or the equivalent service call below. The durable `publish_listing` job validates
-and publishes the MCP snapshot, runs `webflow_service.run_property_listing_pipeline`,
-publishes and verifies the Webflow item, and then queues the downstream
-`sync_wix_listing` job. Before any Webflow CMS write, the Webflow pipeline checks
-the matching researched investment brief; it regenerates only if the cache is
-missing or does not match the current source. A missing/empty brief or the
-source-only fallback is not publishable analysis; failure stops the pipeline
-before Webflow staging/publication. The remaining Webflow stages are
-`create_listing_from_mcp.py`, `sync_webflow_price_docs.py`, and
-`complete_listing_from_mcp.py`. That Wix job runs automated Wix copy and media
-mapping.
+or the equivalent service call below. The durable `publish_listing` job verifies
+the approved MCP snapshot and records the publication
+(`complete_listing_publication` → `complete_mcp_publication`), then refreshes
+Casamigo's researched investment brief through
+`investment_analysis_service.run_stage`, which runs
+`scripts/refresh_investment_analysis.py`. Recording the MCP revision is also what
+queues the Wix update for a development that already has a live `Listings` link;
+the parent job reports that child as `wix_sync`.
+
+Automatic updates are gated by `operations_service.live_consumer_items`: a source
+change may update a development that has a live Susi Wix `Listings` link or a
+Casamigo identity in `webflow_development_links`, and is otherwise refused with
+`first_publish_required`. No consumer item is created automatically; the first
+publication of a development stays an operator action.
 
 ```python
 from mcp_server import db, operations_service
@@ -114,41 +118,11 @@ result = operations_service.publish_listing(
 )
 publication_job_id = result["job"]["id"]
 # Wait for the parent job and its sync_wix_listing child to finish.
-# Verify both job results and the remote Webflow/Wix publish states.
+# Verify both job results and the remote Wix item state.
 ```
-
-For an explicitly requested complete rebuild of all rich sections, use
-`full_republish=True` with confirmation `full-republish:<slug>`. Do not use this
-as a shortcut around source validation.
-
-For an explicitly requested Overview-only correction on an existing sale or
-presale listing, use the durable `publish_listing` workflow with
-`refresh_overview=True`, confirmation `refresh-overview:<slug>`, and
-`sync_wix=False` when Wix must not be updated. This runs the source-grounded
-Overview stage only, then publishes and verifies the Webflow item; it does not
-regenerate the investment brief, other rich sections, or gallery, and it does
-not enqueue a Wix child job. Do not use `full_republish=True` for this narrow
-correction.
-
-For an explicitly requested neighborhood/POI correction, use the durable
-`publish_listing` workflow with `refresh_neighborhood=True`, confirmation
-`refresh-neighborhood:<slug>`, and `sync_wix=False` when Wix must not be
-updated. It regenerates only the Webflow neighborhood section. Neighborhood
-lookups intentionally use one Google Text Search per phase (doorstep and wider
-neighborhood) plus one Distance Matrix call per phase, with a shared 90-day
-cache at `/REAIupdate/data/geospatial_api_cache.json`. Do not replace this with
-per-keyword fan-out without accounting for catalog-wide API cost.
-
-For an explicitly requested brochure-style presentation refresh, use the
-durable `publish_listing` workflow with `refresh_brochure=True`, confirmation
-`refresh-brochure:<slug>`, and `sync_wix=False` when Wix must not be updated.
-It reformats the existing Overview, Vision, amenities, and neighborhood HTML
-with the shared `mcp_server.brochure_html` templates; it does not regenerate
-copy, media, pricing, or investment analysis.
 
 Copy, CMS fields, and gallery/media are generated and selected by the pipeline.
 Do not hand-write or patch listing copy, pick replacement photos, or call
-`mcpctl webflow create`, `complete_listing_from_mcp.py`, or
 `wix_service.sync_development()` in place of the integrated flow. If generated
 content or media is wrong, correct its source data or generator, invalidate its
 cache as appropriate, then republish through this pipeline.
@@ -159,7 +133,7 @@ neighborhood-level facts, but not citywide market, pricing, rental-demand, yield
 appreciation, or buyer/investment claims; those belong in the researched
 investment brief and dedicated neighborhood section.
 
-Always verify the Wix child job: a successful Webflow parent does not by itself
+Always verify the Wix child job: a successful MCP publication does not by itself
 prove Wix ran. If the parent succeeds without a Wix child, treat it as an
 orchestration failure. Check parent progress and worker freshness; do not patch
 Wix directly. The persistent `mcp_jobs` worker runs `scripts/run_catalog_jobs.py`
@@ -171,8 +145,8 @@ For sale listings, propagate `Resale`/`Presale` when the source supports it. A
 listing with no presale/resale/rental category is treated as a `Presale` by
 house convention (`MCP_DEFAULT_LISTING_TYPE`, resolved by
 `extract_info.resolve_listing_type`), so Wix copy and the CMS `type` field are
-never blocked on a missing label; this matches the Webflow listing pipeline,
-which already falls back to `Presale` for an unclassified sale. If Wix
+never blocked on a missing label; this matches the fallback the historical
+Webflow listing pipeline used for an unclassified sale. If Wix
 copy-generation prompts or mappings change, bump the `writer_version` used in
 `wix_content._source_hash`, then restart `mcp_jobs` before running publication so
 cached copy is regenerated. If the researched investment brief generator or
@@ -226,17 +200,17 @@ Headless site.
 
 ### What the Wix target actually is (measured 2026-12-02)
 
-The runbook above describes the Webflow-triggered path. Two facts supersede it;
-`docs/listing-content-architecture.md` §5.6 is the authority.
+The runbook above describes the MCP-publication-triggered path. Two facts pin how
+Wix is addressed; `docs/listing-content-architecture.md` §5.6 is the authority.
 
 - **The listing target is the Headless project's typed `Listings` collection,**
   not the Editor project's `Recipes`. `wix_service.listing_field_map()` chooses it
   from config; `build_fields` keeps the Editor map only for its tests. A listing
   written to `Recipes` is published into a page nothing renders.
-- **The sync has a catalog-driven trigger.** `scripts/sync_wix_catalog.py`
-  enqueues `sync_wix_listing` directly, so it no longer waits for a Webflow
-  publication (that stopped 2026-09-07). Eligibility is
-  `wix_service.sync_blockers`, shared with the job.
+- **The sync has its own catalog-driven trigger.** `scripts/sync_wix_catalog.py`
+  enqueues `sync_wix_listing` directly, so it does not depend on another system's
+  publication; an MCP publication also queues it for an already-linked listing.
+  Eligibility is `wix_service.sync_blockers`, shared with the job.
 
 **Four fields an update must never write:** `slug`, `city`, `saleStatus`,
 `currency`. Deriving them from the catalog produced 9 duplicate pages, 13 flipped
@@ -252,8 +226,8 @@ currently checks what it would change.
 ## Rental listings: separate Wix-only pipeline
 
 Rentals are not sale/presale listings. Use the dedicated Drive-to-Wix rental
-workflow, not `publish_listing` and not the Casamigo Webflow Property Listing
-pipeline. The workflow is implemented by
+workflow, not `publish_listing` and not the Casamigo product publication. The
+workflow is implemented by
 `scripts/create_rental_listing_from_drive.py`:
 
 ```bash
@@ -273,7 +247,7 @@ verifies/maps the folder, ingests and extracts source documents, deduplicates
 and captions rental photos, requires one unambiguous source-quoted monthly rent
 with explicit currency, and uses rental-specific Wix content that excludes sale
 price and investment/ROI copy. It synchronizes to Wix only: it deliberately
-does not run the scanner, publish a Casamigo MCP/Webflow listing, create
+does not run the scanner, publish a Casamigo MCP product, create
 Casamigo document references, or generate a sale investment thesis. Verify the
 returned Wix item ID and read the remote CMS publish status; a successful sync
 response alone does not prove that the item is live.
@@ -300,8 +274,9 @@ remote commit.
 ## Repository layout
 
 The repository is `weareheadless/content-platform` (renamed from `casamigo` on
-2026-10-30 — "Casamigo" is the Webflow destination, not the repo). It holds the
-systems that publish to two destinations: Casamigo (Webflow) and Wix.
+2026-10-30 — "Casamigo" is the Payload consumer migrated from Webflow, not the
+repo). It holds the systems that publish to two destinations: Casamigo (Payload)
+and Susi (Wix Headless `Listings`).
 
 `main` uses the monorepo layout (`mcp/`, `ops/`, `reaiupdate/`) and **is what
 runs on the host**: `/MCP` and `/REAIupdate` are symlinks into the checkout at

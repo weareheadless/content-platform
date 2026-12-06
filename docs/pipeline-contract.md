@@ -42,7 +42,13 @@ The two rules that keep this honest, both enforceable by grep:
 | `price_sqm` | 1,108 rows: sampled price per m² per unit type |
 | `development_source_state` | Whether the source still shares it, and when we looked |
 | `publication_revisions` | The approved fact set per target, with a content hash |
-| `wix_links`, `webflow_development_links` | Durable remote identity, write-once |
+| `wix_links` | Susi's remote identity (the Headless `Listings` item), write-once |
+| `webflow_development_links` | Casamigo's migrated identity: the old Webflow item id per development. Kept as identity, not as an integration |
+
+`webflow_development_links` outlives Webflow: it holds the migrated Webflow item
+id per development, which `wire.py` maps to the Casamigo product slug through the
+migrated export snapshot. It is Casamigo identity, not an integration — the Wix
+adapter no longer reads it to inherit the listing type.
 
 The canonical payload is `catalog.build_payload(dev, require_published=True)`.
 Its keys are fixed: `development`, `structured`, `price_per_sqm`, `gallery`,
@@ -197,15 +203,13 @@ Facts                412
   └ Casamigo product   2 / 412
 ```
 
-Every drop names a reason and the reasons sum to the drop. Two structural facts
-it exposes:
+Every drop names a reason and the reasons sum to the drop. The one structural
+fact it exposes:
 
-- **Publication is still manual.** Nothing schedules `publish_mcp_facts.py`,
-  `sync_wix_catalog.py` or `create_listing_in_payload.py`.
-- **The automatic path used to be Webflow-gated.** `sync_wix_listing` was only
-  enqueued by a Webflow publish, and Webflow publishing stopped 2026-09-07, so
-  the chain was starved: the catalog scanned hourly and nothing downstream
-  followed. An MCP publication now queues the Wix update directly, and only for a
+- **Publication runs weekly, not continuously.** The Monday BrokerCenter wrapper
+  (`/REAIupdate/bin/launch_basetotal_sync.sh`) runs
+  `/REAIupdate/bin/publish_listings.sh`, which is `publish_mcp_facts.py --apply`.
+  Recording an MCP revision queues the Wix update directly, and only for a
   listing that already exists — first publication stays an operator action.
 
 "Facts" (412) is the real ceiling the consumers can project from. A development
@@ -215,15 +219,14 @@ below it lacks a price or a size, and no adapter can invent one.
 
 | Thing | State | Evidence |
 | --- | --- | --- |
-| Webflow publishing | **dead** | last `publish_webflow` job 2026-09-07; 529 revisions, none since |
+| Webflow publishing | **deleted 2026-12-06** | the client, service and scripts are deleted and the job types are retired; last `publish_webflow` job 2026-09-07, 529 revisions, none since |
 | `Recipes` Wix collection | **retired** | 15 links, Editor-era; Headless renders `Listings` |
 | `price_updater` | **disabled 2026-10-06** | one crontab comment is the only record |
 | `POST_FIELDS` static reasons | legacy | superseded by adapter blockers |
 | `pipeline_jobs` of type `publish_webflow` | historical | 2 rows, both September |
 
-The Wix adapter still reads `webflow_development_links` to inherit the listing
-type — that dependency outlives Webflow itself and must move to the catalog
-before `webflow_service` is deleted.
+The Wix adapter no longer reads `webflow_development_links` to inherit the listing
+type; the table stays because it is Casamigo's migrated identity (§2).
 
 ## 9. The three things that must be true before a batch
 
