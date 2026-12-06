@@ -261,7 +261,7 @@ def inspect_health(
         from reaiupdate.webflow.wix_city_guides import REQUIRED_CITIES
         rows = guide_report.get("results") or []
         if [row.get("city") for row in rows if isinstance(row, dict)] != list(REQUIRED_CITIES):
-            issues.append("Wix City Guides: weekly report does not cover the exact required eight cities")
+            issues.append("Wix City Guides: weekly report does not cover the exact required cities")
         completed = _timestamp(guide_report.get("completed_at"))
         if (not completed or not -3600 <= (now - completed).total_seconds() <= max_age_hours * 3600
                 or guide_report.get("mode") != "apply"):

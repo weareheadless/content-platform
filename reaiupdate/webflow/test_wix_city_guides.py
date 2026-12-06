@@ -72,23 +72,46 @@ class Response:
 
 
 class Session:
+    """A multi-item collection keyed by id, like the real one.
+
+    It used to hold a single item and answer every PUT into it. That was fine
+    while the writer could only update; once it can create, a fake that ignores
+    ids lets a new row overwrite an existing one and a test fails on identity
+    rather than on the behaviour it is checking.
+    """
+
     def __init__(self):
         self.item = {"id": "guide", "data": {"title": "Tulum — Homes for Sale",
             "pageSlug": "homes-for-sale-in-tulum", "cityGuideContent": "old",
             "custom": "preserve", "_publishStatus": "PUBLISHED"}}
+        self.items = {"guide": self.item}
         self.calls = []
         self.corrupt = False
+        self._next_id = 2
+
     def request(self, method, url, **kwargs):
         self.calls.append((method, kwargs))
         if "/collections/" in url:
             return Response({"collection": {"id": "CityGuides", "fields": [
                 {"key": k, "type": v} for k, v in guides.CITY_GUIDE_FIELDS.items()]}})
         if url.endswith("/query"):
-            return Response({"dataItems": [self.item]})
+            return Response({"dataItems": list(self.items.values())})
+        if method == "POST" and url.endswith("/items"):
+            item_id = f"guide-{self._next_id}"
+            self._next_id += 1
+            self.items[item_id] = {
+                "id": item_id, "data": copy.deepcopy(kwargs["json"]["dataItem"]["data"])}
+            return Response({"dataItem": self.items[item_id]})
         if method == "PUT":
-            self.item["data"] = copy.deepcopy(kwargs["json"]["dataItem"]["data"])
+            item_id = url.rsplit("/", 1)[-1].split("?")[0]
+            target = self.items.setdefault(item_id, {"id": item_id, "data": {}})
+            target["data"] = copy.deepcopy(kwargs["json"]["dataItem"]["data"])
             if self.corrupt:
-                self.item["data"]["title"] = "wrong"
+                target["data"]["title"] = "wrong"
+            return Response({"dataItem": target})
+        if method == "GET":
+            item_id = url.rsplit("/", 1)[-1].split("?")[0]
+            return Response({"dataItem": self.items.get(item_id, self.item)})
         return Response({"dataItem": self.item})
 
 
@@ -302,10 +325,27 @@ class GenerationTest(unittest.TestCase):
         sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
         with patch.object(sync, "_list_items", return_value=[session.item, {**session.item, "id": "other"}]):
             self.assertEqual(sync.sync("Tulum", self.packet)["status"], "ambiguous")
-        self.assertEqual(sync.sync("Bacalar", self.packet)["status"], "skipped_not_found")
+        # A city with no item now gets one, named the way the other guides are.
+        # Creating it still runs the full validation and verifies the readback.
+        packet = research()
+        packet["city_name"] = "Bacalar"
+        with patch.object(guides, "_writer", Mock(return_value=json.dumps(editorial("Bacalar")))):
+            created = sync.sync("Bacalar", packet)
+        self.assertEqual(created["status"], "updated")
+        self.assertTrue(created["created"])
+        self.assertEqual(created["page_slug"], "bacalar-real-estate")
+        self.assertEqual(created["title"], "Bacalar — Homes for Sale")
+        self.assertTrue(bytes(json.dumps(created), "utf-8"))
         session.corrupt = True
         with self.assertRaisesRegex(guides.WixCityGuideError, "identity fields changed"):
             sync.sync("Tulum", self.packet)
+
+    def test_a_new_city_keeps_its_accented_name_and_route(self):
+        """Cancún's research packet says `Cancun`; the city, its guide and its
+        page say `Cancún`."""
+        self.assertEqual(guides._display_city("Cancun"), "Cancún")
+        self.assertEqual(guides._existing_slug_for_city("Cancun"), "homes-for-sale-in-cancun")
+        self.assertEqual(guides._city_key("Cancún"), guides._city_key("Cancun"))
 
     def test_title_mismatch_never_writes(self):
         session = Session()
@@ -405,7 +445,7 @@ class WeeklySelectionTest(unittest.TestCase):
             (root / "data" / "akumal_city_research.json").write_text("[]")
             with patch.object(cli, "REPO_ROOT", root):
                 jobs = cli._city_jobs(root / "missing-summary.json")
-            self.assertEqual(len(jobs), 8)
+            self.assertEqual(len(jobs), len(guides.REQUIRED_CITIES))
             self.assertEqual(jobs[0]["status"], "failed")
             self.assertIn("JSON object", jobs[0]["error"])
 
@@ -439,6 +479,31 @@ class SpanishSession(Session):
             self.writes.append(content)
             return Response({"results": [{"itemMetadata": {"success": True}}]})
         return super().request(method, url, **kwargs)
+
+
+class HeadlessSpanishSession(Session):
+    """The Headless collection: Spanish lives in the item's `translation` field."""
+
+    def __init__(self):
+        super().__init__()
+        # The Headless item carries `slug` (not the Editor's `pageSlug`) and the
+        # Spanish body in `translation`.
+        data = self.item["data"]
+        data["slug"] = data.pop("pageSlug")
+        data["translation"] = ""
+        self.puts = []
+        self.writes = []
+
+    def request(self, method, url, **kwargs):
+        if "/collections/" in url:
+            return Response({"collection": {"id": "CityGuides", "fields": [
+                {"key": "title", "type": "TEXT"}, {"key": "slug", "type": "TEXT"},
+                {"key": "content", "type": "RICH_TEXT"},
+                {"key": "translation", "type": "RICH_TEXT"}]}})
+        response = super().request(method, url, **kwargs)
+        if method == "PUT":
+            self.puts.append(copy.deepcopy(kwargs["json"]["dataItem"]["data"]))
+        return response
 
 
 class SpanishVariantTest(unittest.TestCase):
@@ -496,6 +561,20 @@ class SpanishVariantTest(unittest.TestCase):
         self.assertEqual(result["spanish"]["status"], "failed")
         self.assertIn("model unavailable", result["spanish"]["error"])
         self.assertFalse(session.writes)
+
+    def test_headless_collection_writes_spanish_to_its_own_field(self):
+        session = HeadlessSpanishSession()
+        sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
+
+        result = sync.sync("Tulum", self.packet, spanish=True, translator=self.translator)
+
+        self.assertEqual(result["spanish"]["status"], "updated")
+        self.assertEqual(result["spanish"]["field"], "translation")
+        self.assertTrue(session.item["data"]["translation"])
+        self.assertFalse(session.writes)  # no translation-content call
+
+        again = sync.sync("Tulum", self.packet, spanish=True, translator=self.translator)
+        self.assertEqual(again["spanish"]["status"], "unchanged")
 
     def test_missing_translation_schema_is_a_clear_error(self):
         class NoSchemaSession(SpanishSession):

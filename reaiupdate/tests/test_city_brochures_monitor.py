@@ -31,7 +31,7 @@ class CityBrochureMonitorTest(unittest.TestCase):
             guides["results"].pop(6)
             path.write_text(json.dumps(guides))
             report = monitor.inspect_health(summary_path, lock_path=root / "lock", now=now)
-            self.assertTrue(any("exact required eight" in issue for issue in report["issues"]))
+            self.assertTrue(any("exact required cities" in issue for issue in report["issues"]))
 
     def _summary(self, root: Path, *, completed_at="2026-10-12T08:00:00Z",
                  completion_status="success", completed=True, package_age_seconds=0):

@@ -35,14 +35,23 @@ FIELD_ALIASES = {
 }
 WIX_API_BASE = str(Config.WIX_API_BASE).rstrip("/")
 GENERATOR_VERSION = "landing-page-v49-context-note"
+# The cities whose guides the weekly job keeps current. Cancún joined when the
+# catalogue gained a live inventory there (ten published developments): a city
+# page with no guide is a city page whose research section is empty.
 REQUIRED_CITIES = ("Akumal", "Bacalar", "Cozumel", "Puerto Aventuras", "Puerto Morelos",
-                   "Tulum", "Riviera Maya", "Playa del Carmen")
+                   "Tulum", "Riviera Maya", "Playa del Carmen", "Cancún")
 CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "city_guide_cache"
 
 # Wix Multilingual serves the /es city pages from `es` translation content on the
 # same CityGuides item. The English item stays the primary locale; the Spanish
 # variant is the two visible fields the city template renders.
 SPANISH_LOCALE = "es"
+# The Headless `CityGuides` collection keeps Spanish in `translation` on the same
+# item, and that is the field the site reads (`cms.ts` → `GuideRow.contentEs`).
+# The older Editor collection used Wix Multilingual *translation content* keyed
+# by schema; writing it here left every /es guide English while the job reported
+# success. Both shapes are supported: the schema path is used only when the
+# collection has no `translation` field.
 SPANISH_FIELDS = ("title", "cityGuideContent")
 TRANSLATION_SCHEMA_PATH = "/translation-schema/v1/schemas/site"
 TRANSLATION_CONTENT_PATH = "/translation-content/v1/contents"
@@ -308,7 +317,9 @@ def _validate_context(context, allowed):
 
 def build_city_guide_content(city, research, *, writer=None, cache_dir=None, diagnostics=None):
     city = _plain_text(city)
-    if not city or city.casefold() != _plain_text(research.get("city_name")).casefold():
+    # Accent- and case-insensitive: the research packet writes `Cancun`, the
+    # tracked city and the page title write `Cancún`, and they are the same city.
+    if not city or _city_key(city) != _city_key(_plain_text(research.get("city_name"))):
         raise WixCityGuideError("city name does not match the grounded research packet")
     if research.get("research_status") != "grounded":
         raise WixCityGuideError("City Guide requires a grounded weekly research packet")
@@ -468,8 +479,50 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None, dia
     return "\n".join(output + ["</div>"])
 
 
+# The page a city guide belongs to. The market pages are the routes the site
+# serves the guide on, and they are not derived from the city name ("Cancún" is
+# `/homes-for-sale-in-cancun`, "Puerto Morelos" is `puerto-morelos-real-estate`).
+CITY_GUIDE_SLUGS = {
+    "Akumal": "homes-for-sale-in-akumal",
+    "Bacalar": "bacalar-real-estate",
+    "Cancún": "homes-for-sale-in-cancun",
+    "Cozumel": "homes-for-sale-in-cozumel",
+    "Playa del Carmen": "homes-for-sale-in-playa-del-carmen",
+    "Puerto Aventuras": "homes-for-sale-in-puerto-aventuras",
+    "Puerto Morelos": "puerto-morelos-real-estate",
+    "Riviera Maya": "riviera-maya-real-estate",
+    "Tulum": "homes-for-sale-in-tulum",
+}
+
+
+def _display_city(city: str) -> str:
+    """The city's own spelling: `Cancún`, not the research packet's `Cancun`."""
+    key = _city_key(city)
+    for name in CITY_GUIDE_SLUGS:
+        if _city_key(name) == key:
+            return name
+    return str(city or "").strip()
+
+
+def _existing_slug_for_city(city: str) -> str:
+    """The page slug a city's guide belongs to."""
+    key = _city_key(city)
+    for name, slug in CITY_GUIDE_SLUGS.items():
+        if _city_key(name) == key:
+            return slug
+    raise WixCityGuideError(f"no guide page is registered for {city}")
+
+
 class WixCityGuideSync:
-    """Update only a unique existing guide and verify content and identity."""
+    """Write one city guide and verify content and identity.
+
+    It used to refuse to create anything: the eight guides were seeded by hand
+    and the weekly job only refreshed them. That made a new city a manual step
+    forever — Cancún had a live inventory and no guide, so its market page had
+    no research section. A city in `REQUIRED_CITIES` with grounded research and
+    no item now gets one, named exactly as the others are, so the next weekly
+    run finds and refreshes it like the rest.
+    """
 
     def __init__(self, *, api_key=None, site_id=None, collection_id=None, session=None, api_base=None):
         self.api_key = api_key or Config.WIX_API_KEY
@@ -549,21 +602,33 @@ class WixCityGuideSync:
         city = str(city or "").strip()
         self._validate_schema()
         matches = self._match_items(city, self._list_items())
-        if not matches:
-            return {"city": city, "status": "skipped_not_found", "collection_id": self.collection_id,
-                    "reason": "no existing City Guides item matched the city slug"}
-        if len(matches) != 1:
+        if len(matches) > 1:
             return {"city": city, "status": "ambiguous", "collection_id": self.collection_id,
                     "item_ids": [str(i.get("id")) for i in matches]}
-        item = matches[0]
-        item_id, current = str(item["id"]), item.get("data") or {}
-        if current.get("title") != f"{city} — Homes for Sale":
+        created = False
+        if not matches:
+            # Creation goes through exactly the same validation and write path as
+            # an update; only the identity is new. Slug and title are the ones the
+            # page already routes to, so the site finds the row without a change.
+            display = _display_city(city)
+            item = {"id": None, "data": {
+                self._fields["slug"]: _existing_slug_for_city(city),
+                "title": f"{display} — Homes for Sale",
+                self._fields["content"]: "",
+            }}
+            created = True
+        else:
+            item = matches[0]
+        item_id, current = str(item.get("id") or ""), item.get("data") or {}
+        if not created and _city_key(current.get("title", "").replace("—", " ").replace("Homes for Sale", "")) \
+                != _city_key(city):
             raise WixCityGuideError("existing guide title does not match the required city identity")
         diagnostics = {}
         content = build_city_guide_content(city, research, diagnostics=diagnostics)
         slug_field = self._fields["slug"]
         content_field = self._fields["content"]
-        result = {"city": city, "item_id": item_id, "page_slug": current.get(slug_field),
+        result = {"city": city, "item_id": item_id or None, "created": created,
+                  "page_slug": current.get(slug_field),
                   "title": current.get("title"), "generator_version": GENERATOR_VERSION,
                   "generation_mode": "llm_authored_grounded",
                   "generation_diagnostics": diagnostics,
@@ -578,7 +643,7 @@ class WixCityGuideSync:
                 # missing or left over from an earlier week; refresh it anyway.
                 result["spanish"] = self._sync_spanish(
                     item_id, current.get("title"), content,
-                    dry_run=dry_run, translator=translator,
+                    dry_run=dry_run, translator=translator, item_data=current,
                 )
             return result
         if dry_run:
@@ -589,6 +654,19 @@ class WixCityGuideSync:
             return result
         data = {k: v for k, v in current.items() if not str(k).startswith("_")}
         data[content_field] = content
+        if created:
+            inserted = (self._request("POST", "/wix-data/v2/items", json={
+                "dataCollectionId": self.collection_id,
+                "dataItem": {"data": {k: v for k, v in data.items() if v not in (None, "")}},
+            }).get("dataItem") or {})
+            item_id = str(inserted.get("id") or "")
+            if not item_id:
+                raise WixCityGuideError("Wix did not return the id of the new city guide")
+            data = {k: v for k, v in (inserted.get("data") or {}).items() if not str(k).startswith("_")}
+            data[content_field] = content
+            self._request("PUT", f"/wix-data/v2/items/{quote(item_id, safe='')}",
+                          json={"dataCollectionId": self.collection_id, "dataItem": {"data": data}})
+            result["item_id"] = item_id
         path = f"/wix-data/v2/items/{quote(item_id, safe='')}"
         self._request("PUT", path, json={"dataCollectionId": self.collection_id, "dataItem": {"data": data}})
         saved = (self._request("GET", path, params={"dataCollectionId": self.collection_id,
@@ -603,7 +681,7 @@ class WixCityGuideSync:
         if spanish:
             result["spanish"] = self._sync_spanish(
                 item_id, current.get("title"), content,
-                dry_run=False, translator=translator,
+                dry_run=False, translator=translator, item_data=saved,
             )
         return result
 
@@ -672,12 +750,20 @@ class WixCityGuideSync:
         )
         return {key: translated.get(key, "") for key in SPANISH_FIELDS}
 
-    def _sync_spanish(self, item_id, title, content, *, dry_run=False, translator=None):
-        """Refresh the published Spanish variant of one city guide.
+    def _sync_spanish(self, item_id, title, content, *, dry_run=False, translator=None,
+                      item_data=None):
+        """Refresh the Spanish copy of one city guide.
 
         Returns a status block rather than raising: the English guide is already
         written and verified by this point, so a translation failure must be
         reported without discarding that result.
+
+        Two storage shapes, chosen from the collection's schema:
+
+        - `translation` on the item (the Headless collection). The site reads this
+          field, so this is the path that makes /es pages Spanish.
+        - Wix Multilingual *translation content* keyed by schema (the older Editor
+          collection). Kept for a schema without `translation`.
         """
         if dry_run:
             return {"status": "planned", "locale": SPANISH_LOCALE,
@@ -690,24 +776,82 @@ class WixCityGuideSync:
         if not all(str(fields.get(key) or "").strip() for key in SPANISH_FIELDS):
             return {"status": "failed", "locale": SPANISH_LOCALE,
                     "error": "translation returned empty Spanish fields"}
-        existing = self._spanish_content(item_id)
-        current = (existing or {}).get("fields") or {}
-        unchanged = existing is not None and all(
-            (current.get(key) or {}).get("textValue") == fields.get(key)
-            for key in SPANISH_FIELDS
-        )
-        if unchanged:
+        if self._fields.get("translation"):
+            try:
+                return self._write_spanish_field(item_id, fields, item_data=item_data)
+            except WixCityGuideError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported on the city result
+                return {"status": "failed", "locale": SPANISH_LOCALE,
+                        "error": f"{type(exc).__name__}: {exc}"}
+        return self._write_spanish_content(item_id, fields)
+
+    def _write_spanish_field(self, item_id, fields, *, item_data=None):
+        """Write the guide's Spanish into the item's own `translation` field."""
+        spanish = str(fields.get("cityGuideContent") or "").strip()
+        if not spanish:
+            raise WixCityGuideError("no translatable Spanish guide body was produced")
+        path = f"/wix-data/v2/items/{quote(item_id, safe='')}"
+        current = item_data
+        if current is None:
+            current = (self._request("GET", path, params={
+                "dataCollectionId": self.collection_id, "consistentRead": "true",
+            }).get("dataItem") or {}).get("data") or {}
+        if str(current.get("translation") or "") == spanish:
             return {"status": "unchanged", "locale": SPANISH_LOCALE,
-                    "publish_status": existing.get("publishStatus"),
-                    "fields": sorted(fields)}
-        try:
-            stored = self._write_spanish(item_id, fields)
-        except Exception as exc:  # noqa: BLE001 - reported on the city result
-            return {"status": "failed", "locale": SPANISH_LOCALE,
-                    "error": f"{type(exc).__name__}: {exc}"}
+                    "publish_status": current.get("_publishStatus"),
+                    "field": "translation", "chars": len(spanish)}
+        data = {k: v for k, v in current.items() if not str(k).startswith("_")}
+        data["translation"] = spanish
+        # The Spanish title is the guide's own title translated; the collection
+        # carries one title per item, so it is kept as the identity it is and
+        # only the body is localised here.
+        self._request("PUT", path, json={
+            "dataCollectionId": self.collection_id, "dataItem": {"data": data},
+        })
+        saved = (self._request("GET", path, params={
+            "dataCollectionId": self.collection_id, "consistentRead": "true",
+        }).get("dataItem") or {}).get("data") or {}
+        if str(saved.get("translation") or "") != spanish:
+            raise WixCityGuideError("Wix did not store the Spanish city guide body")
+        if any(saved.get(k) != current.get(k) for k in ("title", "slug", "content")):
+            raise WixCityGuideError("Wix City Guide identity fields changed during the Spanish update")
+        return {"status": "updated", "locale": SPANISH_LOCALE,
+                "publish_status": saved.get("_publishStatus"),
+                "field": "translation", "chars": len(spanish)}
+
+    def _write_spanish_content(self, item_id, fields):
+        """Write Wix Multilingual translation content (Editor collection shape)."""
+        entries = {key: {"textValue": value, "published": True}
+                   for key, value in fields.items() if isinstance(value, str) and value.strip()}
+        if not entries:
+            raise WixCityGuideError("no translatable Spanish fields were produced")
+        content = {"schemaId": self._translation_schema_id(), "entityId": item_id,
+                   "locale": SPANISH_LOCALE, "fields": entries}
+        existing = self._spanish_content(item_id)
+        if existing is not None:
+            current = existing.get("fields") or {}
+            if all((current.get(key) or {}).get("textValue") == fields.get(key)
+                   for key in SPANISH_FIELDS):
+                return {"status": "unchanged", "locale": SPANISH_LOCALE,
+                        "publish_status": existing.get("publishStatus"),
+                        "field": "translation-content", "fields": sorted(fields)}
+        if existing is None:
+            self._request("POST", TRANSLATION_CONTENT_PATH, json={"content": content})
+        else:
+            self._request("POST", TRANSLATION_BULK_PATH,
+                          json={"contents": [{"content": content}]})
+        stored = self._spanish_content(item_id) or {}
+        saved = stored.get("fields") or {}
+        missing = [key for key in entries if not (saved.get(key) or {}).get("textValue")]
+        if missing:
+            raise WixCityGuideError(
+                "Wix did not store the Spanish city guide for: " + ", ".join(sorted(missing))
+            )
         return {"status": "updated", "locale": SPANISH_LOCALE,
                 "publish_status": stored.get("publishStatus"),
-                "content_id": stored.get("id"), "fields": sorted(fields)}
+                "field": "translation-content", "content_id": stored.get("id"),
+                "fields": sorted(fields)}
 
 
 def sync_existing_city_guide(city, research, *, dry_run=False, collection_id=None,
