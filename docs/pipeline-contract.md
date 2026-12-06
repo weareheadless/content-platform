@@ -74,6 +74,7 @@ extraction. Both consumer entry points use it:
 | Bathrooms | `structured.bathrooms` | `developments.bathrooms`, then description |
 | Sale class | `sale_class` (read from documents, quoted) | default `presale` |
 | Developer | `development_developer` (a read CV, name verified against its text) | `structured.developer_name`, then omitted |
+| Price history | `listing_price_history` (price/m² per typology per issued price list, EN+ES neutral) | not published to Wix or Casamigo yet |
 | Freshness | `freshness.state_for(slug)` | — |
 | Description | `structured.description` | `development.summary` |
 
@@ -241,3 +242,12 @@ sections, design or routes: those are the design pipeline
 
 Anything a consumer cannot receive is listed in §4 as a named gap. A gap is an
 issue, not something an adapter improvises.
+
+## Price evolution
+
+`mcp_server/price_history.py` records price per m² by typology at each approved
+publication, in the developer's currency and in USD with the rate used, and only
+when a new price list was issued and a typology's figure moved. It is exposed as
+`development.price_history` in the payload. Displaying it is open item 3 in
+`pipeline-status-2026-12-06.md`; computing the figure from per-unit prices is
+item 2, and comes first.
