@@ -44,9 +44,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import requests
 from dotenv import load_dotenv
 
-from mcp_server import catalog, config, currency as cur, db, developer, normalize, price_sqm, publication_snapshot  # noqa: E402
-from mcp_server import extract_info  # noqa: E402
+from mcp_server import catalog, config, currency as cur, db, developer, normalize, publication_snapshot  # noqa: E402
 from mcp_server import investment_analysis_service  # noqa: E402
+from mcp_server.investment_analysis_inputs import (  # noqa: E402
+    analysis_age_days,
+    analysis_change_is_urgent,
+    build_analysis_generator,
+    build_analysis_inputs,
+    developer_profile_sources,
+    structured_with_source_facts,
+)
 from mcp_server import webflow_service  # noqa: E402
 from mcp_server.html_utils import normalize_markdown_bold  # noqa: E402
 
@@ -187,23 +194,7 @@ def build_prices_item_payload(dev: dict, structured: dict) -> dict | None:
     return payload
 
 
-def _developer_profile_sources(slug: str, documents: list[dict]) -> list[str]:
-    """Return current local/remote developer-profile sources, newest first."""
-    candidates = []
-    for document in documents:
-        if (catalog.effective_document_type(slug, document) != "developer_profile"
-                or document.get("relevance") == "mismatch"):
-            continue
-        local_path = document.get("local_path")
-        source = local_path or document.get("public_url")
-        if not source or (local_path and not Path(local_path).exists()):
-            continue
-        timestamp = (document.get("modified_time") or document.get("extracted_at")
-                     or document.get("created_at") or "")
-        candidates.append((timestamp, str(source), source))
-    return [source for _timestamp, _name, source in sorted(
-        candidates, reverse=True,
-    )]
+_developer_profile_sources = developer_profile_sources
 
 
 def prices_item_write_body(payload: dict) -> dict:
@@ -276,33 +267,12 @@ Reply with the phrase only (3-4 words)."""
 
 def _analysis_age_days(updated_at: str | None) -> int:
     """Whole days since the last successful brief, or a large number."""
-    if not updated_at:
-        return 9999
-    try:
-        stamp = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=timezone.utc)
-        return max(0, (datetime.now(timezone.utc) - stamp).days)
-    except (TypeError, ValueError):
-        return 9999
+    return analysis_age_days(updated_at)
 
 
 def _analysis_change_is_urgent(previous: dict, current: dict) -> bool:
     """A gross change that should bypass the 30-day analysis cadence."""
-    if not previous:
-        return True
-    if previous.get("delivery_class") != current.get("delivery_class"):
-        return True
-    if previous.get("listing_type") != current.get("listing_type"):
-        return True
-    old_price = previous.get("price_usd_min")
-    new_price = current.get("price_usd_min")
-    try:
-        if old_price and new_price:
-            return abs(float(new_price) - float(old_price)) / float(old_price) > 0.25
-    except (TypeError, ValueError):
-        pass
-    return False
+    return analysis_change_is_urgent(previous, current)
 
 
 def main() -> None:
@@ -513,34 +483,9 @@ def main() -> None:
     structured = publication_snapshot.structured(
         snapshot, catalog._build_structured(slug, docs),
     )
-    # Older pinned snapshots do not contain the explicit identity/unit facts.
-    # Recover missing values from the same pinned source documents without
-    # replacing any newer structured fields.
-    fact_text = [str(structured.get("description") or "")]
-    for document in docs:
-        if (catalog.effective_document_type(slug, document) not in catalog.DOC_TYPES
-                or document.get("relevance") == "mismatch"):
-            continue
-        text_path = document.get("text_path")
-        if text_path and Path(text_path).exists():
-            try:
-                fact_text.append(extract_info.public_document_text(
-                    Path(text_path).read_text(encoding="utf-8", errors="ignore"),
-                ))
-            except OSError:
-                pass
-    source_facts = extract_info.extract_document_facts(
-        "\n".join(fact_text), dev.get("name") or slug,
+    structured = structured_with_source_facts(
+        slug, dev.get("name"), docs, structured,
     )
-    structured = dict(structured)
-    for field in (
-        "developer_name", "total_units", "total_units_source",
-        "developer_experience_years",
-    ):
-        if structured.get(field) in (None, "", "unknown") and source_facts.get(field) is not None:
-            structured[field] = source_facts[field]
-    if not structured.get("completed_projects") and source_facts.get("completed_projects"):
-        structured["completed_projects"] = source_facts["completed_projects"]
     psqm_rows = publication_snapshot.price_sqm_rows(
         snapshot, db.get_price_sqm_for_dev(slug),
     )
@@ -616,105 +561,21 @@ def main() -> None:
         target["bedrooms-min"] = bedroom_range["min"]
         target["bedrooms-max"] = bedroom_range["max"]
 
-    # FINANCIAL ANALYSIS tab — ORIGINAL investment-brief script (verbatim)
-    # Developer credibility: pass the dev's own developer-profile doc (relevance
-    # 'developer' = kept for credibility). Corporate decks flagged 'mismatch'
-    # (e.g. an unrelated developer's portfolio) are excluded.
-    profile_sources = _developer_profile_sources(slug, docs)
-    dev_profile_path = profile_sources[0] if profile_sources else None
-    canonical_listing_type = (
-        extract_info.normalize_listing_type(dev.get("status"))
-        or extract_info.normalize_listing_type(args.listing_type)
-    )
-    listing_type = (
-        canonical_listing_type
-        if canonical_listing_type in {"Resale", "Presale", "Rental"}
-        else structured.get("listing_type") or canonical_listing_type
-        or dev.get("status") or "UNKNOWN"
-    )
-    listing_type_evidence = structured.get("listing_type_evidence") or []
-    listing_type_evidence = listing_type_evidence[0] if listing_type_evidence else {}
-    # The brief needs the delivery class (ready / presale / under construction),
-    # not a raw date. A date that has passed does not mean the asset is late.
-    delivery_class = dev.get("delivery_status") or dev.get("delivery")
+    # FINANCIAL ANALYSIS tab — the brief's inputs and cache key are built by the
+    # neutral input builder that the analysis stage also uses.
     city_research = rc._gib.load_city_research(dev.get("location") or "Riviera Maya")
     market_comparison = db.get_development_market_stats(slug) or {}
-
-    # Hash only the facts that can change the thesis. Delivery date, document
-    # metadata, gallery and POIs are facts, not analysis inputs.
-    analysis_input = {
-        "name": dev.get("name"),
-        "city": dev.get("location"),
-        "zone": dev.get("zone"),
-        "property_type": dev.get("property_type"),
-        "listing_type": listing_type,
-        "price_range": structured.get("price_range"),
-        "currency": structured.get("currency"),
-        "price_usd_min": pmin_usd if parsed["min"] else None,
-        "price_usd_max": pmax_usd if parsed["min"] else None,
-        "size_m2_min": structured.get("size_m2_min"),
-        "size_m2_max": structured.get("size_m2_max"),
-        "bedrooms_min": structured.get("bedrooms_min"),
-        "bedrooms_max": structured.get("bedrooms_max"),
-        "unit_types": structured.get("unit_types"),
-        "amenities": amenities,
-        "developer_name": structured.get("developer_name") or developer.explicit_developer_name(dev),
-        "delivery_class": delivery_class,
-        "operating_costs": structured.get("operating_costs") or [],
-        "investment_metrics": structured.get("investment_metrics") or [],
-        "market_comparison": {
-            "price_pps": market_comparison.get("price_pps"),
-            "benchmark_pps": market_comparison.get("benchmark_pps"),
-            "benchmark_scope": market_comparison.get("benchmark_scope"),
-            "delta_pct": market_comparison.get("delta_pct"),
-            "category": market_comparison.get("category"),
-            "captured_at": market_comparison.get("captured_at"),
-        },
-        "city_research_hash": investment_analysis_service.source_hash("city", city_research),
-    }
-    analysis_fingerprint = investment_analysis_service.source_hash(slug, analysis_input)
-
-    def generate_investment_analysis():
-        result = rc.investment_analysis(
-            dev["name"], dev.get("location") or "Riviera Maya",
-            dev.get("property_type") or "Condominium",
-            price_display, pmin_usd if parsed["min"] else None,
-            structured.get("unit_types") or "",
-            amenities,
-            structured.get("description") or "",
-            structured.get("developer_name") or developer.explicit_developer_name(dev),
-            delivery_class,
-            location_features=[dev.get("zone") or dev.get("location") or ""],
-            price_usd_max=pmax_usd if parsed["min"] else None,
-            psqm_rows=psqm_rows,
-            surface_m2=(structured.get("size_m2_min")
-                        if structured.get("size_m2_min") == structured.get("size_m2_max")
-                        else None),
-            lot_area_m2=(structured.get("lot_area_m2_min")
-                         if structured.get("lot_area_m2_min") == structured.get("lot_area_m2_max")
-                         else None),
-            bedrooms=(structured.get("bedrooms_min")
-                      if structured.get("bedrooms_min") == structured.get("bedrooms_max")
-                      else None),
-            bathrooms=structured.get("bathrooms"),
-            garage_spaces=structured.get("garage_spaces"),
-            listing_type=listing_type,
-            listing_type_source_quote=listing_type_evidence.get("source_quote"),
-            listing_type_supporting_quote=listing_type_evidence.get("supporting_quote"),
-            operating_costs=structured.get("operating_costs") or [],
-            investment_metrics=structured.get("investment_metrics") or [],
-            market_comparison=market_comparison,
-            zone=dev.get("zone"),
-            developer_profile_path=dev_profile_path,
-            developer_profile_paths=profile_sources,
-            total_units=structured.get("total_units"),
-            total_units_source=structured.get("total_units_source"),
-            completed_projects=structured.get("completed_projects") or [],
-            developer_experience_years=structured.get("developer_experience_years"),
-        )
-        if isinstance(result, dict):
-            result["analysis_input"] = analysis_input
-        return result
+    analysis = build_analysis_inputs(
+        slug=slug, dev=dev, docs=docs, structured=structured,
+        psqm_rows=psqm_rows, amenities=amenities,
+        city_research=city_research, market_comparison=market_comparison,
+        listing_type_override=args.listing_type,
+    )
+    analysis_input = analysis.analysis_input
+    analysis_fingerprint = analysis.fingerprint
+    generate_investment_analysis = build_analysis_generator(
+        analysis, dev, market_comparison, rc.investment_analysis,
+    )
 
     latest_analysis = db.get_latest_investment_analysis_cache(slug) or {}
     reuse_latest = False
