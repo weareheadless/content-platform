@@ -656,6 +656,53 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
     return result
 
 
+def _preferred_price_list(priced: list[dict], modified) -> dict:
+    """The price sheet a listing should be quoted from.
+
+    USD first (the currency every consumer publishes), then the newest of the
+    rest. A sheet whose currency could not be read is not preferred over a
+    readable one, but is still considered when nothing else exists.
+    """
+    def currency(extraction: dict) -> str:
+        data = extraction.get("data") or {}
+        value = str(data.get("currency") or "").strip().upper()
+        if value in {"USD", "MXN", "EUR", "CAD"}:
+            return value
+        # "5,005,000 - 8,917,350 MXN" carries its currency in the range text.
+        from . import normalize
+
+        parsed = normalize.parse_price_range(str(data.get("price_range") or "")) or {}
+        return str(parsed.get("currency") or "").strip().upper()
+
+    # An unlabelled figure that cannot be a unit price is not a candidate at all.
+    plausible = [e for e in priced if currency(e) or _looks_like_a_sale_price(e)]
+    priced = plausible or priced
+    dollars = [e for e in priced if currency(e) == "USD"]
+    if dollars:
+        return max(dollars, key=modified)
+    readable = [e for e in priced if currency(e)]
+    # A sheet whose currency could not be read is the last resort even when it
+    # is the newest: quoting an unknown currency as the listing's price is worse
+    # than quoting an older readable one.
+    return max(readable or priced, key=modified)
+
+
+def _looks_like_a_sale_price(extension: dict) -> bool:
+    """Whether a price range is a whole unit price, at any plausible rate.
+
+    A sheet with no readable currency that says "from 1,000" is a rent or a
+    per-m² figure, not a listing's starting price; the same figure in pesos is a
+    deposit. Below 300,000 in an unstated currency it is never the sale price of
+    a unit in this market.
+    """
+    from . import normalize
+
+    data = extension.get("data") or {}
+    parsed = normalize.parse_price_range(str(data.get("price_range") or "")) or {}
+    low = parsed.get("min")
+    return low is not None and float(low) >= 300_000
+
+
 def _price_history(slug: str) -> dict:
     """The recorded price points and the headline change for a listing page."""
     try:
@@ -1084,8 +1131,13 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     price_list_exts = [e for e in extractions if _extraction_type(e) == "price_list"]
     priced_exts = [e for e in price_list_exts if e["data"].get("price_range")]
     if priced_exts:
-        # Prefer the most recently modified priced price list.
-        best_ext = max(priced_exts, key=lambda e: _modified(e))
+        # A development that publishes both a peso and a dollar sheet must use
+        # the dollar one: the listing is quoted in USD, so taking the newer peso
+        # sheet mixes a converted peso minimum with a dollar maximum (galia
+        # showed 253,256-451,224 USD against a 275,000-489,964 USD sheet; torre-10
+        # showed one converted unit instead of the peso range). Only when there is
+        # no dollar sheet does the newest priced sheet decide.
+        best_ext = _preferred_price_list(priced_exts, _modified)
         price_list = best_ext["data"]
     else:
         price_list = price_list_exts[0]["data"] if price_list_exts else None
