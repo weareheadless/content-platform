@@ -332,23 +332,26 @@ class SourceFactsTest(unittest.TestCase):
 
 
 class CallLlmJsonBudgetTest(unittest.TestCase):
-    @staticmethod
-    def _fake_stream(content: str, finish: str = "stop"):
-        """Build a mock SSE stream (chunks) like the provider sends.
+    def setUp(self):
+        # _call_llm_json -> extractor.chat_completion -> llm_chain.chat ->
+        # requests.post. Every test here must mock llm_chain.chat; if one
+        # doesn't, fail loudly instead of making a live model call.
+        # (_call_llm_json swallows Exception, so tearDown asserts the count.)
+        self._http_calls = []
+        patcher = mock.patch("mcp_server.llm_chain.requests.post",
+                             side_effect=self._record_http_call)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-        _call_llm_json now uses the streaming helper, so the mocked response
-        must be an iterable of chunks with `choices[0].delta.content` and a
-        final chunk carrying `finish_reason`.
-        """
-        mid = max(1, len(content) // 2)
-        return [
-            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=content[:mid]),
-                                         finish_reason=None)]),
-            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=content[mid:]),
-                                         finish_reason=None)]),
-            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""),
-                                         finish_reason=finish)]),
-        ]
+    def _record_http_call(self, *args, **kwargs):
+        self._http_calls.append((args, kwargs))
+        raise AssertionError("test made a live HTTP call")
+
+    def tearDown(self):
+        self.assertEqual(
+            self._http_calls, [],
+            "test reached requests.post; mock mcp_server.llm_chain.chat instead",
+        )
 
     def test_uses_config_budget_and_escalates_on_length(self):
         """On finish_reason='length' the budget must double, up to 4x."""
@@ -375,12 +378,19 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
 
     def test_returns_none_when_always_length(self):
         """Repeated truncation must not return a repaired-but-garbage dict."""
+        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
+
+        def always_truncated(*, messages, payload, timeout):
+            return ({"choices": [{"message": {"content": '{"price_range": "x'},
+                                  "finish_reason": "length"}]}, provider)
+
         with mock.patch.object(config, "LLM_MAX_TOKENS", 1000), \
-             mock.patch("openai.OpenAI") as m_openai:
-            m_openai.return_value.chat.completions.create.return_value = \
-                self._fake_stream('{"price_range": "x', finish="length")
+             mock.patch.object(config, "TEXT_API_KEY", "llm.env"), \
+             mock.patch("mcp_server.llm_chain.chat", side_effect=always_truncated) as chat:
             result = extract_info._call_llm_json("prompt")
         self.assertIsNone(result)
+        # All three escalating budgets were tried before giving up.
+        self.assertEqual(chat.call_count, 3)
 
     def test_skips_when_no_key(self):
         with mock.patch.object(config, "TEXT_API_KEY", ""):
