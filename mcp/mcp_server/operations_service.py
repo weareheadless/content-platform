@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from . import catalog, config, db, development_service, extract_info, job_service, links, normalize
+from . import investment_analysis_service
 from . import publication_snapshot
 from . import webflow_service
 from .html_utils import escape_html_text
@@ -2435,7 +2436,7 @@ def complete_listing_publication(job: dict) -> dict:
             "Refreshing the researched investment brief",
         )
         try:
-            investment_analysis = webflow_service.run_investment_analysis_stage(
+            investment_analysis = investment_analysis_service.run_stage(
                 dev_slug,
                 mcp_payload=mcp_draft.get("effective_payload") or {},
                 force=False,

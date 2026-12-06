@@ -996,8 +996,10 @@ class PropertyListingSyncTest(_CatalogDbTest):
         self.assertEqual(result["verification"], {"image_count": 0})
         self.assertEqual(run.call_count, 4)
         analysis_command = run.call_args_list[0].args[0]
-        self.assertIn("--analysis-only", analysis_command)
+        self.assertTrue(analysis_command[1].endswith(
+            "refresh_investment_analysis.py"))
         self.assertNotIn("--force-analysis", analysis_command)
+        self.assertNotIn("--analysis-only", analysis_command)
         for call in run.call_args_list[1:]:
             self.assertEqual(call.args[0][-3:], ["--dev", "alpha", "--no-publish"])
         self.assertEqual(

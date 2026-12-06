@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Focused tests for the neutral investment-analysis inputs."""
+"""Focused tests for the neutral investment-analysis inputs and stage."""
 import unittest
 from unittest import mock
 
@@ -102,6 +102,61 @@ class AnalysisFingerprintPinTest(unittest.TestCase):
         self.assertEqual(built.fingerprint, investment_analysis_service.source_hash(
             "zonna", built.analysis_input,
         ))
+
+
+class RunStageTest(unittest.TestCase):
+    def test_stage_spawns_the_neutral_refresh_script(self):
+        completed = mock.Mock(returncode=0, stdout="ready", stderr="")
+        with mock.patch.object(
+            investment_analysis_service.subprocess, "run", return_value=completed,
+        ) as run, mock.patch.object(
+            investment_analysis_service, "latest_status",
+            return_value={"status": "succeeded", "source_hash": "abc"},
+        ):
+            result = investment_analysis_service.run_stage(
+                "zonna", mcp_payload={"development": {"name": "Zonna"}},
+                force=False,
+            )
+
+        command = run.call_args.args[0]
+        self.assertTrue(command[1].endswith("refresh_investment_analysis.py"))
+        self.assertEqual(command[-2:], ["--dev", "zonna"])
+        self.assertNotIn("--force-analysis", command)
+        self.assertNotIn("--analysis-only", command)
+        self.assertEqual(
+            run.call_args.kwargs["env"][
+                investment_analysis_service.publication_snapshot.PAYLOAD_ENV
+            ],
+            '{"development": {"name": "Zonna"}}',
+        )
+        self.assertEqual(result, {"status": "succeeded", "source_hash": "abc"})
+
+    def test_stage_forwards_force_and_raises_on_a_failed_result(self):
+        completed = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(
+            investment_analysis_service.subprocess, "run", return_value=completed,
+        ) as run, mock.patch.object(
+            investment_analysis_service, "latest_status",
+            return_value={"status": "failed", "error": "no grounded sources"},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no grounded sources"):
+                investment_analysis_service.run_stage("zonna", force=True)
+
+        self.assertIn("--force-analysis", run.call_args.args[0])
+        self.assertNotIn(
+            investment_analysis_service.publication_snapshot.PAYLOAD_ENV,
+            run.call_args.kwargs["env"],
+        )
+
+    def test_stage_surfaces_the_script_failure(self):
+        failed = mock.Mock(returncode=2, stdout="", stderr="Development not found")
+        with mock.patch.object(
+            investment_analysis_service.subprocess, "run", return_value=failed,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "refresh_investment_analysis.py failed for nope",
+            ):
+                investment_analysis_service.run_stage("nope")
 
 
 if __name__ == "__main__":

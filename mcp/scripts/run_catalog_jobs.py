@@ -25,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp_server import catalog, config, db, development_service  # noqa: E402
 from mcp_server import change_detection, change_events, drive, job_service, mapping_service, scan_service  # noqa: E402
-from mcp_server import sync, validation, webflow_service  # noqa: E402
+from mcp_server import sync, validation  # noqa: E402
+from mcp_server import investment_analysis_service  # noqa: E402
 from mcp_server import operations_service, wix_service  # noqa: E402
 
 
@@ -205,7 +206,7 @@ def _run_extract(job: dict) -> dict:
     stats = sync.sync_development(
         dev, force_price=force_price, force_full=force_full,
     )
-    investment_analysis = webflow_service.run_investment_analysis_stage(
+    investment_analysis = investment_analysis_service.run_stage(
         dev["slug"], force=True,
     )
     return _with_progress(

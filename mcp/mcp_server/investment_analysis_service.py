@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
+import subprocess
+import sys
 from collections.abc import Callable
+from pathlib import Path
 
-from . import db
+from . import db, publication_snapshot
+
+log = logging.getLogger(__name__)
 
 WRITER_VERSION = "generate-investment-brief-v2"
+
+STAGE_SCRIPT = "refresh_investment_analysis.py"
+# One isolated subprocess. The retired pipeline stage's timeout setting stays
+# honoured as a fallback so an operator's tuned value keeps applying.
+STAGE_TIMEOUT_SECONDS = int(
+    os.getenv("MCP_INVESTMENT_ANALYSIS_TIMEOUT")
+    or os.getenv("MCP_PROPERTY_LISTING_PIPELINE_TIMEOUT")
+    or "1800"
+)
 
 
 class InvestmentAnalysisError(RuntimeError):
@@ -139,3 +155,52 @@ def latest_status(dev_slug: str) -> dict | None:
         ),
         "rating": result.get("rating"),
     }
+
+
+def _run_stage_script(dev_slug: str, *, mcp_payload: dict | None,
+                      force: bool) -> None:
+    """Run the research stage in an isolated process with its pinned payload."""
+    script = Path(__file__).resolve().parent.parent / "scripts" / STAGE_SCRIPT
+    command = [sys.executable, str(script), "--dev", dev_slug]
+    if force:
+        command.append("--force-analysis")
+    environment = os.environ.copy()
+    # Do not let a stale process-level value influence an ordinary/manual run.
+    environment.pop(publication_snapshot.PAYLOAD_ENV, None)
+    if isinstance(mcp_payload, dict):
+        environment[publication_snapshot.PAYLOAD_ENV] = json.dumps(
+            mcp_payload, sort_keys=True, ensure_ascii=True,
+        )
+    result = subprocess.run(
+        command,
+        cwd=str(script.parent.parent),
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=STAGE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+    if output:
+        log.info("Investment analysis %s output for %s:\n%s",
+                 STAGE_SCRIPT, dev_slug, output[-4000:])
+    if result.returncode:
+        detail = output[-2000:] if output else f"exit code {result.returncode}"
+        raise RuntimeError(f"{STAGE_SCRIPT} failed for {dev_slug}: {detail}")
+
+
+def run_stage(dev_slug: str, *, mcp_payload: dict | None = None,
+              force: bool = True) -> dict:
+    """Refresh the researched brief from the catalog; write no CMS content.
+
+    ``mcp_payload`` is the pinned publication snapshot whose facts and source
+    manifest the brief must describe. The stage records its outcome in
+    ``investment_analysis_cache``; this returns that recorded status and raises
+    when the stage did not produce a successful brief.
+    """
+    _run_stage_script(dev_slug, mcp_payload=mcp_payload, force=force)
+    status = latest_status(dev_slug)
+    if not status or status.get("status") != "succeeded":
+        reason = (status or {}).get("error") or "investment analysis did not produce a successful result"
+        raise RuntimeError(reason)
+    return status

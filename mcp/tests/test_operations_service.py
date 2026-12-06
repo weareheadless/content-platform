@@ -271,7 +271,7 @@ class OperationsDbTest(unittest.TestCase):
             worker.sync, "sync_development",
             return_value={"price_range": 1, "description": 1},
         ) as sync_run, mock.patch.object(
-            worker.webflow_service, "run_investment_analysis_stage",
+            worker.investment_analysis_service, "run_stage",
             return_value={"status": "succeeded", "research_sources": 2},
         ) as analysis_run:
             result = worker.run_once()
@@ -980,7 +980,7 @@ class OperationsDbTest(unittest.TestCase):
             )
 
         with mock.patch.object(
-            operations_service.webflow_service, "run_investment_analysis_stage",
+            operations_service.investment_analysis_service, "run_stage",
             return_value={"status": "succeeded", "research_sources": 1},
         ) as analysis, mock.patch.object(
             operations_service.webflow_service, "run_property_listing_pipeline",
@@ -1019,7 +1019,7 @@ class OperationsDbTest(unittest.TestCase):
             )
 
         with mock.patch.object(
-            operations_service.webflow_service, "run_investment_analysis_stage",
+            operations_service.investment_analysis_service, "run_stage",
             return_value={"status": "succeeded", "research_sources": 2},
         ) as analysis, mock.patch.object(
             operations_service.webflow_service, "run_property_listing_pipeline",
@@ -1053,7 +1053,7 @@ class OperationsDbTest(unittest.TestCase):
         )
 
         with mock.patch.object(
-            operations_service.webflow_service, "run_investment_analysis_stage",
+            operations_service.investment_analysis_service, "run_stage",
         ) as analysis, mock.patch.object(
             operations_service.webflow_service, "run_property_listing_pipeline",
         ) as pipeline:
@@ -1077,7 +1077,7 @@ class OperationsDbTest(unittest.TestCase):
             )
 
         with mock.patch.object(
-            operations_service.webflow_service, "run_investment_analysis_stage",
+            operations_service.investment_analysis_service, "run_stage",
             side_effect=RuntimeError("analysis exploded"),
         ), mock.patch.object(
             operations_service.webflow_service, "run_property_listing_pipeline",
@@ -1120,7 +1120,7 @@ class OperationsDbTest(unittest.TestCase):
             "md5": "changed-md5", "is_real_estate": 1,
         })
         with mock.patch.object(
-            operations_service.webflow_service, "run_investment_analysis_stage",
+            operations_service.investment_analysis_service, "run_stage",
         ) as analysis:
             import importlib.util
             worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"

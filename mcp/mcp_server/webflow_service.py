@@ -16,6 +16,7 @@ from pathlib import Path
 import requests
 
 from . import catalog, config, currency, db, developer, normalize, price_sqm, publication_snapshot, validation, webflow
+from . import investment_analysis_service
 from .html_utils import escape_markdown_text, unescape_html_entities
 
 log = logging.getLogger(__name__)
@@ -1166,18 +1167,14 @@ def _run_property_listing_stage(script_name: str, dev_slug: str,
 def run_investment_analysis_stage(dev_slug: str, *,
                                   mcp_payload: dict | None = None,
                                   force: bool = True) -> dict:
-    """Generate/review a researched investment brief without writing to Webflow."""
-    _run_property_listing_stage(
-        "complete_listing_from_mcp.py", dev_slug, mcp_payload=mcp_payload,
-        analysis_only=True, force_analysis=force,
-    )
-    from . import investment_analysis_service
+    """Deprecated alias for the neutral investment-analysis stage.
 
-    status = investment_analysis_service.latest_status(dev_slug)
-    if not status or status.get("status") != "succeeded":
-        reason = (status or {}).get("error") or "investment analysis did not produce a successful result"
-        raise RuntimeError(reason)
-    return status
+    The stage lives in ``investment_analysis_service.run_stage``; this wrapper
+    only keeps old callers working until the Webflow modules are deleted.
+    """
+    return investment_analysis_service.run_stage(
+        dev_slug, mcp_payload=mcp_payload, force=force,
+    )
 
 
 def _mark_property_pipeline_error(dev_slug: str, error: str) -> None:
@@ -1340,6 +1337,8 @@ def run_property_listing_pipeline(
             }
             pipeline_stages = ["refresh_brochure"]
         else:
+            # The retired pipeline still calls the deprecated wrapper so W3 can
+            # delete this branch and webflow_service together.
             investment_analysis = run_investment_analysis_stage(
                 dev_slug, mcp_payload=mcp_payload, force=force_full,
             )
