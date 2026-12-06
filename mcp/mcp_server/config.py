@@ -109,55 +109,34 @@ LLM_MAX_INPUT_CHARS = int(os.getenv("MCP_LLM_MAX_INPUT_CHARS", "4000"))
 TEXT_DISABLE_THINKING = os.getenv("MCP_TEXT_DISABLE_THINKING", "true").lower() == "true"
 
 # ── API providers ──────────────────────────────────────────────────────────
-# Two providers: Entrim (default) and OpenRouter (alternative).
-# Each model type (vision, text) can be routed to either provider.
-#
-# Entrim (default):
-ENTRIM_API_KEY = os.getenv("ENTRIM_API_KEY", "")
-ENTRIM_BASE_URL = "https://api.entrim.ai/v1"
-#
-# OpenRouter (fallback):
+# Every model call (text, vision, OCR, captions, copy) goes through one chain:
+# `/SOCIAL/configs/llm.env` via `llm_chain` — commandcode, then openrouter, then
+# opencode, each on DeepSeek V4.1 Flash, first provider with credit answers.
+# Entrim is gone (out of credits since 2026-12-03, and a single vendor per call
+# type is what let it stop every read silently). There is no per-purpose
+# provider or model to configure here any more.
+from .llm_chain import available as _llm_chain_available
+
+LLM_CHAIN = "llm.env"
+# Kept for the callers that check "is a model configured?" before calling. They
+# hold a marker, not a key: the keys are read from llm.env at call time.
+TEXT_API_KEY = VISION_API_KEY = LLM_CHAIN if _llm_chain_available() else ""
+TEXT_BASE_URL = VISION_BASE_URL = None
+TEXT_MODEL_ACTUAL = "deepseek-v4.1-flash (llm.env chain)"
+
+# OpenRouter stays only for non-model integrations that still read it directly.
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-# Model routing — which provider for each purpose.
-# Set MCP_VISION_PROVIDER="openrouter" or MCP_TEXT_PROVIDER="openrouter" to switch.
-# Default: both use Entrim.
-VISION_PROVIDER = os.getenv("MCP_VISION_PROVIDER", "entrim")
-TEXT_PROVIDER = os.getenv("MCP_TEXT_PROVIDER", "entrim")
-
 # Google Gemini is reserved for the small, grounded web-search pass used by
-# the investment brief. Final writing and document extraction stay on the
-# configured Entrim text model below.
+# the investment brief (search grounding is not something the chain offers).
 GEMINI_SEARCH_MODEL = os.getenv("MCP_GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
-
-# Resolved API key, base URL, and model name for each purpose.
-if VISION_PROVIDER == "entrim":
-    VISION_API_KEY = ENTRIM_API_KEY
-    VISION_BASE_URL = ENTRIM_BASE_URL
-else:
-    VISION_API_KEY = OPENROUTER_API_KEY
-    VISION_BASE_URL = OPENROUTER_BASE_URL
-
-if TEXT_PROVIDER == "entrim":
-    TEXT_API_KEY = ENTRIM_API_KEY
-    TEXT_BASE_URL = ENTRIM_BASE_URL
-    # Entrim renamed DeepSeek-V4-Flash -> DeepSeek-V4.1-Flash (the old id now
-    # returns HTTP 400 "Invalid model name"). Overridable via env so a future
-    # rename does not require a code change.
-    TEXT_MODEL_ACTUAL = os.getenv(
-        "MCP_ENTRIM_TEXT_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash"
-    )
-else:
-    TEXT_API_KEY = OPENROUTER_API_KEY
-    TEXT_BASE_URL = OPENROUTER_BASE_URL
-    TEXT_MODEL_ACTUAL = LLM_TEXT_MODEL
 
 # ── OCR / text extraction ──────────────────────────────────────────────────
 # OCR engine: "zerox" (OpenRouter vision model) or "none".
 OCR_ENGINE = os.getenv("MCP_OCR_ENGINE", "zerox")
 # Vision model used by Zerox OCR (OpenRouter: qwen/qwen3.7-plus; Entrim: Qwen/Qwen3.8-27B).
-OCR_VISION_MODEL = os.getenv("MCP_OCR_VISION_MODEL", "Qwen/Qwen3.8-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen3.7-plus")
+OCR_VISION_MODEL = None  # the llm.env chain decides
 # DPI for rendering PDF pages before OCR (higher = better tables, more tokens).
 OCR_DPI = int(os.getenv("MCP_OCR_DPI", "300"))
 # Max pages to OCR per document (cost control).
@@ -238,7 +217,7 @@ IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
 # finish='length' as a safety net.
 IMAGE_CAPTION_MAX_TOKENS = int(os.getenv("MCP_IMAGE_CAPTION_MAX_TOKENS", "8000"))
 # Vision model used for captioning (same as OCR).
-IMAGE_CAPTION_MODEL = os.getenv("MCP_IMAGE_CAPTION_MODEL", "Qwen/Qwen3.8-27B" if VISION_PROVIDER == "entrim" else "qwen/qwen-2.5-vl-72b-instruct")
+IMAGE_CAPTION_MODEL = None  # the llm.env chain decides
 
 # Max PDF pages the full-document vision extractor renders for the model.
 # Many project brochures are long decks (20-30+ pages) where the real content

@@ -14,16 +14,14 @@ from mcp_server import extractor, price_sqm
 
 
 class OutageTest(unittest.TestCase):
-    def test_an_image_call_falls_back_to_the_host_chain(self):
+    def test_an_image_call_is_answered_by_the_host_chain(self):
         messages = [{"role": "user", "content": [
             {"type": "text", "text": "read"},
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA"}}]}]
         provider = mock.Mock(name="p"); provider.name = "commandcode"; provider.model = "deepseek"
         answer = {"choices": [{"message": {"content": '{"price_range": "1 - 2 USD"}'},
                                "finish_reason": "stop"}]}
-        with mock.patch.object(extractor, "_chat_completion_once",
-                               return_value=(None, extractor.PROVIDER_ERROR)), \
-             mock.patch("mcp_server.llm_chain.chat", return_value=(answer, provider)):
+        with mock.patch("mcp_server.llm_chain.chat", return_value=(answer, provider)):
             content, finish = extractor.chat_completion(messages, model="m", api_key="k",
                                                         base_url="https://entrim.example/v1")
         self.assertIn("price_range", content)
@@ -35,9 +33,7 @@ class OutageTest(unittest.TestCase):
         provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
         answer = {"choices": [{"message": {"content": "", "reasoning_content": "Let me think {"},
                                "finish_reason": "length"}]}
-        with mock.patch.object(extractor, "_chat_completion_once",
-                               return_value=(None, extractor.PROVIDER_ERROR)), \
-             mock.patch("mcp_server.llm_chain.chat", return_value=(answer, provider)):
+        with mock.patch("mcp_server.llm_chain.chat", return_value=(answer, provider)):
             content, _ = extractor.chat_completion(messages, model="m", api_key="k",
                                                    base_url="https://entrim.example/v1")
         self.assertEqual(content, "")

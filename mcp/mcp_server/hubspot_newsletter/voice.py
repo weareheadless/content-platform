@@ -106,18 +106,10 @@ class CopyWriter:
     def __init__(self, settings: Settings, *, client: OpenAI | None = None):
         self.settings = settings
         self.client = client
+        # The shared `llm.env` chain, resolved lazily so a test that injects a
+        # client never reads the host key file. This used to pin one provider
+        # (OpenRouter's glm-5.3-flash) despite saying it used the chain.
         self._providers: list[llm_chain.Provider] | None = None
-        if client is None:
-            # A pinned provider still works, but the default is the shared chain:
-            # one exhausted account must not skip the week's letter. The chain is
-            # resolved lazily so a test that injects a client never reads the
-            # host key file.
-            key, base, model = settings.copy_credentials()
-            self._providers = [
-                llm_chain.Provider(
-                    name=settings.copy_provider, base_url=base, api_key=key, model=model
-                )
-            ]
 
     @property
     def providers(self) -> list[llm_chain.Provider]:

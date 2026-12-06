@@ -726,21 +726,14 @@ class CallLlmJsonEscalationTest(unittest.TestCase):
         """_call_llm_json retries 1x->2x->4x on empty content (finish=length)."""
         calls = []
 
-        def fake_stream():
-            # Streaming chunks: empty content, finish='length' on the last chunk.
-            return [
-                mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""), finish_reason=None)]),
-                mock.Mock(choices=[mock.Mock(delta=mock.Mock(content=""), finish_reason="length")]),
-            ]
+        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
 
-        def fake_create(**kwargs):
-            calls.append(kwargs["max_tokens"])
-            return fake_stream()
+        def fake_chat(*, messages, payload, timeout):
+            calls.append(payload["max_tokens"])
+            return ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}, provider)
 
-        client = mock.MagicMock()
-        client.chat.completions.create.side_effect = fake_create
-        with mock.patch("openai.OpenAI", return_value=client), \
-             mock.patch.object(config, "TEXT_API_KEY", "test-key"):
+        with mock.patch("mcp_server.llm_chain.chat", side_effect=fake_chat), \
+             mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
             result = price_sqm._call_llm_json("prompt", max_tokens=4000)
         self.assertIsNone(result)
         self.assertEqual(calls, [4000, 8000, 16000])

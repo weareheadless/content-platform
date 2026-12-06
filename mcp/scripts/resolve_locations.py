@@ -24,8 +24,9 @@ Usage:
     python scripts/resolve_locations.py --apply --limit 25
     python scripts/resolve_locations.py --audit [--apply]
 
-Runs weekly from `reaiupdate/bin/launch_basetotal_sync.sh`: audit first, then
-resolve only developments that have no point.
+Runs weekly from `reaiupdate/bin/launch_basetotal_sync.sh` for developments that
+have never been looked up (no pin, no review case). `--audit` is a one-off
+operator check, not part of the schedule: a saved location does not change.
 """
 from __future__ import annotations
 
@@ -426,8 +427,13 @@ def main() -> int:
                 raise SystemExit(f"unknown development: {slug}")
             devs.append(dev)
     else:
+        # A location does not move. A development is looked up once: one with a
+        # pin is never re-checked, and one already proposed or escalated waits
+        # for a person instead of being searched again every week.
+        attempted = already_attempted()
         devs = [d for d in db.list_developments(limit=100_000)
-                if d.get("lifecycle_state") == "active" and d.get("gmaps_lat") is None]
+                if d.get("lifecycle_state") == "active" and d.get("gmaps_lat") is None
+                and d["slug"] not in attempted]
         devs = [d for d in devs if (d.get("location") or "").strip()]
         if args.limit:
             devs = devs[: args.limit]
@@ -503,6 +509,16 @@ def main() -> int:
 
     print(f"\nresolved {resolved}, proposed {proposed}, escalated {escalated}")
     return 0
+
+
+def already_attempted() -> set[str]:
+    """Developments that already have a location review case, open or resolved."""
+    return {
+        str(row[0]) for row in db.get_conn().execute(
+            "SELECT DISTINCT dev_slug FROM catalog_review_cases "
+            "WHERE case_type IN ('location_proposed', 'location_unresolved') AND dev_slug IS NOT NULL"
+        )
+    }
 
 
 def _operator_confirmed() -> set[str]:

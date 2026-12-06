@@ -66,7 +66,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        provider = os.getenv("MCP_TEXT_PROVIDER", mcp_config.TEXT_PROVIDER)
+        provider = mcp_config.LLM_CHAIN
         model = os.getenv("MCP_LLM_TEXT_MODEL", mcp_config.LLM_TEXT_MODEL)
         return cls(
             access_token=os.getenv("HUBSPOT_ACCESS_TOKEN", "").strip(),
@@ -88,19 +88,6 @@ class Settings:
             copy_provider=os.getenv("HUBSPOT_NEWSLETTER_COPY_PROVIDER", "openrouter"),
             copy_model=os.getenv("HUBSPOT_NEWSLETTER_COPY_MODEL", "z-ai/glm-5.3-flash"),
         )
-
-    def copy_credentials(self) -> tuple[str, str, str]:
-        """(api_key, base_url, model) for the newsletter copy model."""
-        if self.copy_provider == "entrim":
-            key, base = mcp_config.ENTRIM_API_KEY, mcp_config.ENTRIM_BASE_URL
-        else:
-            key, base = mcp_config.OPENROUTER_API_KEY, mcp_config.OPENROUTER_BASE_URL
-        if not key:
-            raise RuntimeError(
-                f"No API key for copy provider {self.copy_provider!r}; "
-                "set OPENROUTER_API_KEY or ENTRIM_API_KEY in .env"
-            )
-        return key, base, self.copy_model
 
     def require_token(self) -> str:
         if not self.access_token:

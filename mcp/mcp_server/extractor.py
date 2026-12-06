@@ -28,8 +28,6 @@ from . import config
 
 log = logging.getLogger(__name__)
 
-_PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
-
 # `chat_completion` returns this as the finish reason when no provider answered.
 # Callers must treat it as "unknown", never as "the document has no data":
 # recording a provider outage as an empty result is how readable price lists
@@ -39,53 +37,6 @@ PROVIDER_ERROR = "provider_error"
 
 class ProviderUnavailable(RuntimeError):
     """No model answered; the question is still open, not answered with nothing."""
-
-
-def _has_image(messages: list) -> bool:
-    for message in messages or []:
-        content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list) and any(
-                isinstance(part, dict) and part.get("type") == "image_url" for part in content):
-            return True
-    return False
-
-
-def _provider_status(exc: Exception) -> int | None:
-    """Extract an HTTP status from OpenAI-compatible provider exceptions."""
-    for owner in (exc, getattr(exc, "response", None), getattr(exc, "resp", None)):
-        if owner is None:
-            continue
-        for attr in ("status_code", "status"):
-            value = getattr(owner, attr, None)
-            try:
-                if value is not None:
-                    return int(value)
-            except (TypeError, ValueError):
-                pass
-    return None
-
-
-def _provider_key(base_url: str | None) -> str:
-    return (base_url or "default").rstrip("/")
-
-
-def _set_provider_cooldown(base_url: str | None, status: int | None) -> None:
-    if status == 402:
-        seconds = float(os.getenv("MCP_LLM_PAYMENT_COOLDOWN_SECONDS", "3600"))
-    elif status in {401, 403}:
-        seconds = float(os.getenv("MCP_LLM_AUTH_COOLDOWN_SECONDS", "300"))
-    else:
-        return
-    _PROVIDER_COOLDOWN_UNTIL[_provider_key(base_url)] = time.monotonic() + seconds
-
-
-def _provider_on_cooldown(base_url: str | None) -> bool:
-    key = _provider_key(base_url)
-    until = _PROVIDER_COOLDOWN_UNTIL.get(key, 0.0)
-    if until <= time.monotonic():
-        _PROVIDER_COOLDOWN_UNTIL.pop(key, None)
-        return False
-    return True
 
 
 # ── PyMuPDF text layer ─────────────────────────────────────────────────────
@@ -110,7 +61,7 @@ def extract_text_fitz(pdf_path: Path, max_pages: int | None = None) -> str:
 
 # ── Streaming chat helper ──────────────────────────────────────────────────
 
-def chat_completion(messages: list, model: str, max_tokens: int = 2000,
+def chat_completion(messages: list, model: str | None = None, max_tokens: int = 2000,
                     temperature: float = 0.0,
                     response_format: dict | None = None,
                     timeout: int = 180,
@@ -118,30 +69,21 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
                     base_url: str | None = None,
                     extra_body: dict | None = None,
                     ) -> tuple[str | None, str | None]:
-    """Call the provider with STREAMING, returning (content, finish_reason).
+    """Every model call in the catalogue, text and image: (content, finish_reason).
 
-    Why streaming: reasoning models (e.g. deepseek-v4-flash) with large token
-    budgets can generate for minutes. On a non-streaming call the API gateway
-    hits its read timeout and returns 504 to us — even though the provider's
-    upstream already completed the request (their logs show 200). With
-    stream=True the connection stays active as tokens arrive, so the gateway
-    never sees an idle connection and the full response reaches us.
+    One path: the host chain in `/SOCIAL/configs/llm.env` (`llm_chain`:
+    commandcode, then openrouter, then opencode, each on DeepSeek V4.1 Flash,
+    which also reads images). The first provider with a key and credit answers.
 
-    extra_body: extra provider-specific body params, e.g.
-        {"thinking": {"type": "disabled"}} to turn off chain-of-thought on
-        reasoning models (huge speed + token saving).
+    `model`, `api_key`, `base_url` and `extra_body` are accepted so existing
+    callers need no change, and are ignored: a per-call vendor is how Entrim
+    (dead since 2026-12-03, HTTP 402) silently stopped every text and image read
+    while other keys had credit. Provider-specific body flags are dropped for the
+    same reason — a flag one gateway accepts, another rejects.
 
-    Returns (None, PROVIDER_ERROR) when no provider answered. An image call whose
-    provider is unavailable is retried over the host chain (`llm_chain`:
-    commandcode, openrouter, opencode on DeepSeek 4.1, which reads images).
-    Entrim ran out of credits on 2026-12-03 and every image-only price list read
-    after that was recorded as "no price".
+    Returns (None, PROVIDER_ERROR) when no provider answered, which callers must
+    treat as "not read", never as "nothing there".
     """
-    content, finish = _chat_completion_once(
-        messages, model, max_tokens, temperature, response_format, timeout,
-        api_key, base_url, extra_body)
-    if finish != PROVIDER_ERROR or not _has_image(messages):
-        return content, finish
     from . import llm_chain
 
     payload: dict = {"max_tokens": max_tokens, "temperature": temperature}
@@ -151,7 +93,7 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
         response, provider = llm_chain.chat(messages=messages, payload=payload,
                                             timeout=float(timeout))
     except llm_chain.LLMUnavailable as exc:
-        log.warning("vision fallback over the host chain failed: %s", exc)
+        log.warning("no provider in llm.env answered: %s", str(exc)[:300])
         return None, PROVIDER_ERROR
     choice = (response.get("choices") or [{}])[0] or {}
     message = choice.get("message") or {}
@@ -161,63 +103,15 @@ def chat_completion(messages: list, model: str, max_tokens: int = 2000,
     text = message.get("content") or ""
     if not text.strip():
         reasoning = message.get("reasoning_content") or ""
-        start, end = reasoning.rfind("{"), reasoning.rfind("}")
-        candidate = reasoning[reasoning.find("{"):end + 1] if start != -1 and end > start else ""
+        start, end = reasoning.find("{"), reasoning.rfind("}")
+        candidate = reasoning[start:end + 1] if start != -1 and end > start else ""
         try:
             json.loads(candidate)
             text = candidate
         except ValueError:
             text = ""
-    log.info("vision answered by %s/%s after %s was unavailable",
-             provider.name, provider.model, _provider_key(base_url))
+    log.debug("answered by %s/%s", provider.name, provider.model)
     return text, choice.get("finish_reason")
-
-
-def _chat_completion_once(messages, model, max_tokens, temperature, response_format,
-                          timeout, api_key, base_url, extra_body):
-    from openai import OpenAI
-
-    if not api_key:
-        log.warning("No API key — skipping chat completion")
-        return None, PROVIDER_ERROR
-
-    if _provider_on_cooldown(base_url):
-        log.debug("chat completion skipped while provider cooldown is active: %s",
-                  _provider_key(base_url))
-        return None, PROVIDER_ERROR
-
-    client = OpenAI(api_key=api_key, base_url=base_url)
-    try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            response_format=response_format,
-            stream=True,
-            timeout=timeout,
-            extra_body=extra_body or {},
-        )
-        parts: list[str] = []
-        finish = None
-        for chunk in resp:
-            choices = getattr(chunk, "choices", None)
-            if not choices:
-                continue
-            delta = choices[0].delta
-            if delta and getattr(delta, "content", None):
-                parts.append(delta.content)
-            if choices[0].finish_reason:
-                finish = choices[0].finish_reason
-        return "".join(parts), finish
-    except Exception as e:
-        status = _provider_status(e)
-        _set_provider_cooldown(base_url, status)
-        if status == 402:
-            log.error("chat completion disabled for this provider after HTTP 402 "
-                      "until credits are restored")
-        log.warning(f"chat completion failed: {e}")
-        return None, PROVIDER_ERROR
 
 
 # ── OCR (configured Qwen vision model) ─────────────────────────────────────

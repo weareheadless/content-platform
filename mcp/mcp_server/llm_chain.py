@@ -112,6 +112,11 @@ def chain(*, keys_file: str | None = None, order: Iterable[str] | None = None) -
     return providers
 
 
+def available() -> bool:
+    """Whether at least one provider in ``llm.env`` has a key."""
+    return bool(chain())
+
+
 def is_exhausted(status: int, body: str) -> bool:
     text = (body or "").casefold()
     if any(hint in text for hint in _EXHAUSTED_HINTS):

@@ -99,41 +99,16 @@ def _load_host_env() -> None:
 
 
 def providers() -> list[Provider]:
-    """Every usable provider, in preference order.
+    """The host chain from `llm_chain`: one order and one model for every caller.
 
-    `MCP_TEXT_PROVIDER` pins one by name (comma-separated for an explicit order),
-    which is how a run can be forced onto a provider with known credit.
+    This module used to keep its own candidate list (opencode first, OpenRouter on
+    `deepseek-chat`), so two parts of the pipeline asked different accounts for
+    different models. It now returns exactly `llm_chain.chain()`.
     """
-    _load_host_env()
-    pinned = [
-        name.strip().lower()
-        for name in str(os.getenv("MCP_TEXT_PROVIDER") or "").split(",")
-        if name.strip()
-    ]
-    ordered = (
-        [c for name in pinned for c in CANDIDATES if c["name"] == name]
-        if pinned else list(CANDIDATES)
-    )
+    from . import llm_chain
 
-    resolved: list[Provider] = []
-    for candidate in ordered:
-        key = os.environ.get(candidate["key_env"], "").strip()
-        if not key:
-            continue
-        base_url = (
-            os.environ.get(candidate.get("base_url_env") or "", "").strip()
-            or candidate.get("base_url", "")
-        ).rstrip("/")
-        if not base_url:
-            log.info("provider %s has a key but no base URL; skipped", candidate["name"])
-            continue
-        model = (
-            os.environ.get(candidate["model_env"], "").strip()
-            or candidate["default_model"]
-        )
-        resolved.append(Provider(candidate["name"], base_url, key, model))
-    return resolved
-
+    return [Provider(name=p.name, base_url=p.base_url, api_key=p.api_key, model=p.model)
+            for p in llm_chain.chain()]
 
 def primary() -> Provider | None:
     chain = providers()

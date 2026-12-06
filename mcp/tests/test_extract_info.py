@@ -354,16 +354,20 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         """On finish_reason='length' the budget must double, up to 4x."""
         attempts = {"budgets": []}
 
-        def fake_create(**kwargs):
-            attempts["budgets"].append(kwargs["max_tokens"])
+        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
+
+        def fake_chat(*, messages, payload, timeout):
+            attempts["budgets"].append(payload["max_tokens"])
             # First two attempts truncate; third succeeds.
             if len(attempts["budgets"]) < 3:
-                return self._fake_stream('{"price_range": "x', finish="length")
-            return self._fake_stream('{"price_range": "from 2M MXN"}', finish="stop")
+                return ({"choices": [{"message": {"content": '{"price_range": "x'},
+                                      "finish_reason": "length"}]}, provider)
+            return ({"choices": [{"message": {"content": '{"price_range": "from 2M MXN"}'},
+                                  "finish_reason": "stop"}]}, provider)
 
         with mock.patch.object(config, "LLM_MAX_TOKENS", 1500), \
-             mock.patch("openai.OpenAI") as m_openai:
-            m_openai.return_value.chat.completions.create.side_effect = fake_create
+             mock.patch.object(config, "TEXT_API_KEY", "llm.env"), \
+             mock.patch("mcp_server.llm_chain.chat", side_effect=fake_chat):
             result = extract_info._call_llm_json("prompt")
 
         self.assertEqual(attempts["budgets"], [1500, 3000, 6000])
@@ -383,29 +387,27 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
             self.assertIsNone(extract_info._call_llm_json("prompt"))
 
 
-class ProviderCooldownTest(unittest.TestCase):
-    def setUp(self):
-        extractor._PROVIDER_COOLDOWN_UNTIL.clear()
+class SingleProviderPathTest(unittest.TestCase):
+    """Every call goes through the llm.env chain, whatever vendor a caller names."""
 
-    def tearDown(self):
-        extractor._PROVIDER_COOLDOWN_UNTIL.clear()
+    def test_caller_provider_arguments_are_ignored(self):
+        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
+        answer = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        with mock.patch("mcp_server.llm_chain.chat", return_value=(answer, provider)) as chat, \
+             mock.patch("openai.OpenAI") as m_openai:
+            result = extractor.chat_completion(
+                [{"role": "user", "content": "prompt"}], model="Qwen/Entrim",
+                api_key="dead-key", base_url="https://api.entrim.ai/v1",
+                extra_body={"thinking": {"type": "disabled"}})
+        self.assertEqual(result, ("ok", "stop"))
+        m_openai.assert_not_called()
+        self.assertNotIn("thinking", chat.call_args.kwargs["payload"])
 
-    def test_payment_failure_suppresses_repeated_network_calls(self):
-        error = RuntimeError("payment required")
-        error.status_code = 402
-        with mock.patch("openai.OpenAI") as m_openai:
-            client = m_openai.return_value
-            client.chat.completions.create.side_effect = error
-            kwargs = {
-                "messages": [{"role": "user", "content": "prompt"}],
-                "model": "test-model",
-                "api_key": "test-key",
-                "base_url": "https://provider.invalid/v1",
-            }
-            self.assertEqual(extractor.chat_completion(**kwargs), (None, extractor.PROVIDER_ERROR))
-            self.assertEqual(extractor.chat_completion(**kwargs), (None, extractor.PROVIDER_ERROR))
-
-        client.chat.completions.create.assert_called_once()
+    def test_no_provider_answering_is_unanswered(self):
+        from mcp_server import llm_chain
+        with mock.patch("mcp_server.llm_chain.chat", side_effect=llm_chain.LLMUnavailable("all refused")):
+            self.assertEqual(extractor.chat_completion([{"role": "user", "content": "p"}]),
+                             (None, extractor.PROVIDER_ERROR))
 
 
 class VisionFullDocFallbackTest(unittest.TestCase):
