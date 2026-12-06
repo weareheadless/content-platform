@@ -1246,8 +1246,6 @@ class OperationsDbTest(unittest.TestCase):
              mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
              mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
              mock.patch("mcp_server.sync.sync_development", return_value={}), \
-             mock.patch.object(scanner_service.webflow_service, "patch_linked_content",
-                               return_value={"status": "unlinked"}), \
              mock.patch.object(operations_service, "queue_automatic_listing_update",
                                return_value={"status": "unchanged"}):
             result = scanner_service.run_cycle(run["id"])
@@ -1307,7 +1305,7 @@ class OperationsDbTest(unittest.TestCase):
             "mapped",
         )
 
-    def test_changed_files_refresh_only_verified_mcp_webflow_link(self):
+    def test_changed_files_queue_automatic_update_without_patching_webflow(self):
         dev = self.add_ready_dev()
         mapping = db.get_current_drive_mapping(dev["slug"])
         snapshot = drive.DriveSnapshot(
@@ -1329,15 +1327,14 @@ class OperationsDbTest(unittest.TestCase):
              mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
              mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
              mock.patch("mcp_server.sync.sync_development", return_value={}), \
-             mock.patch.object(scanner_service.webflow_service, "patch_linked_content",
-                                return_value={"status": "updated"}) as patch_webflow, \
+             mock.patch("mcp_server.webflow_service.patch_linked_content") as patch_webflow, \
              mock.patch.object(operations_service, "queue_automatic_listing_update",
-                               return_value={"status": "unlinked"}):
+                               return_value={"status": "queued"}):
             result = scanner_service.run_cycle(run["id"])
 
         self.assertEqual(result["status"], "succeeded")
-        self.assertEqual(result["webflow_updated"], 1)
-        patch_webflow.assert_called_once_with("alpha")
+        self.assertEqual(result["auto_updates_queued"], 1)
+        patch_webflow.assert_not_called()
 
     def test_missing_field_filter_uses_validation_codes(self):
         dev = self.add_ready_dev()

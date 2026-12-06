@@ -888,27 +888,14 @@ class ListCrawlTargetsResumeTest(_WithTempDb):
 
 
 class SyncCatalogWebflowGuardTest(_WithTempDb):
-    """sync_catalog must NOT create or patch Webflow without documents.
+    """sync_catalog no longer patches Webflow after the Webflow retirement.
 
-    A dev that was never crawled (no documents) has no data to show — creating
-    an empty Webflow item pollutes the CMS with blank listings (and, if
-    localization isn't enabled, non-localized items that can't be fixed later).
+    Webflow was disengaged (W1a): sync_catalog only fills the local MCP catalog;
+    the scanner queues the durable automatic listing update for already-live
+    items. There is no Webflow write anywhere on this path.
     """
 
-    def test_skips_webflow_for_dev_without_documents(self):
-        self._insert_dev("no-docs")
-        with mock.patch.object(sync, "sync_development",
-                               return_value={"price_range": 0, "price_sqm": 0,
-                                             "amenities": 0, "description": 0,
-                                             "delivery": 0, "financing_plan": 0,
-                                             "captions": 0}), \
-             mock.patch.object(sync, "db") as mdb, \
-             mock.patch.object(sync, "webflow_service") as mservice:
-             mdb.get_documents.return_value = []
-             sync.sync_catalog(dev_slug="no-docs")
-        mservice.patch_linked_content.assert_not_called()
-
-    def test_pushes_webflow_for_dev_with_documents(self):
+    def test_sync_catalog_never_patches_webflow(self):
         self._insert_dev("has-docs")
         self._insert_doc("has-docs", "fid1", "brochure")
         with mock.patch.object(sync, "sync_development",
@@ -916,12 +903,9 @@ class SyncCatalogWebflowGuardTest(_WithTempDb):
                                              "amenities": 0, "description": 0,
                                              "delivery": 0, "financing_plan": 0,
                                              "captions": 0}), \
-             mock.patch.object(sync, "db") as mdb, \
-             mock.patch.object(sync, "webflow_service") as mservice:
-             mdb.get_documents.return_value = [{"id": 1}]
-             mservice.patch_linked_content.return_value = {"status": "updated"}
-             sync.sync_catalog(dev_slug="has-docs")
-        mservice.patch_linked_content.assert_called_once()
+             mock.patch("mcp_server.webflow_service.patch_linked_content") as mservice:
+            sync.sync_catalog(dev_slug="has-docs")
+        mservice.assert_not_called()
 
 
 if __name__ == "__main__":

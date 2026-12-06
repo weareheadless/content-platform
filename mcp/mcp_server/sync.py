@@ -33,7 +33,6 @@ import time
 from pathlib import Path
 
 from . import catalog, config, db, extract_info, extractor, image_caption, normalize, price_sqm
-from . import webflow_service
 
 log = logging.getLogger(__name__)
 
@@ -852,25 +851,6 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
                                  force_full=force_full)
             for k in totals:
                 totals[k] += s.get(k, 0)
-            # Reconcile only explicitly linked Webflow items. The linked MCP
-            # record is updated here; the scanner queues the durable automatic
-            # Property Listing update for items that already passed their first
-            # publication gate. New listings still require operator review.
-            #
-            # IMPORTANT: only reconcile devs that were actually crawled/processed
-            # (have documents). A dev with NO documents has no data to show —
-            # creating an empty Webflow item for it pollutes the CMS with
-            # hundreds of blank listings (and, if localization isn't enabled,
-            # non-localized items that can't be fixed later). We check the
-            # document count directly (not the stats) so a dev whose data is
-            # already filled still gets its linked Webflow item reconciled.
-            if not dry_run and db.get_documents(dev["slug"]):
-                try:
-                    wf = webflow_service.patch_linked_content(dev["slug"])
-                    if wf.get("status") not in {"unlinked", "unchanged", "disabled"}:
-                        log.info(f"[{dev.get('slug')}] webflow: {wf.get('status')}")
-                except Exception as e:
-                    log.exception(f"[{dev.get('slug')}] webflow sync failed: {e}")
         except Exception as e:
             log.exception(f"[{dev.get('slug')}] sync failed: {e}")
 

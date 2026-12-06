@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import change_detection, classifier, config, db, drive, scan_service, seeds, webflow_service
+from . import change_detection, classifier, config, db, drive, scan_service, seeds
 
 SOURCE_KIND = "basetotal_drive"
 _LEGACY_SCANNER = None
@@ -284,7 +284,7 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
               "files_removed": 0, "files_failed": 0, "roots_completed": 0}
     listing_totals = {"images_added": 0, "price_lists_added": 0,
                       "price_lists_changed": 0}
-    webflow_updated = 0
+    auto_updates_queued = 0
     for index, dev in enumerate(targets, start=1):
         mapping = scan_service.mapping_for_scan(dev)
         folder_id = (mapping or {}).get("folder_id") or dev.get("drive_folder_id")
@@ -374,25 +374,17 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                     # automatic Property Listing update. The publication
                     # worker should consume the completed source snapshot.
                     scan_service.mark_ingestion_complete(dev["slug"])
-                    # Keep the MCP collection current, then queue a durable
-                    # update for an already-live Property Listing. The helper
-                    # refuses to create or first-publish an item; that remains
-                    # behind the explicit Operations publication gate.
-                    try:
-                        webflow_result = webflow_service.patch_linked_content(dev["slug"])
-                        if webflow_result.get("status") == "updated":
-                            webflow_updated += 1
-                    except Exception:
-                        # A Webflow failure must not turn a successful Drive
-                        # ingestion into a failed scanner target.
-                        log.exception("linked Webflow sync failed for %s", dev["slug"])
+                    # Queue a durable automatic update for an already-live
+                    # listing. The helper refuses to create or first-publish an
+                    # item; that remains behind the explicit Operations
+                    # publication gate.
                     try:
                         from . import operations_service
                         auto_result = operations_service.queue_automatic_listing_update(
                             dev["slug"], actor="scanner",
                         )
                         if auto_result.get("status") in {"queued", "already_active"}:
-                            webflow_updated += 1
+                            auto_updates_queued += 1
                         elif auto_result.get("status") != "unchanged":
                             reason = auto_result.get("reason") or auto_result.get("status") or "unknown"
                             log.warning(
@@ -461,6 +453,6 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
     )
     return {"run_id": run_id, "status": run_status, **totals,
             **listing_totals,
-            "webflow_updated": webflow_updated,
+            "auto_updates_queued": auto_updates_queued,
             "developments_observed": len(memberships),
             "seed": seed_summary}
