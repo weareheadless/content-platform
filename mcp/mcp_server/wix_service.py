@@ -515,10 +515,12 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         low_minor, high_minor = payload_listing.usd_price(structured, dev)
         fields["currency"] = "USD"
         fields["pricePeriod"] = "total"
+        # Whole dollars: a converted figure carries cents ($253,256.15) that read
+        # as false precision on a listing page and in the card price string.
         if low_minor is not None:
-            fields["priceFrom"] = round(low_minor / 100, 2)
+            fields["priceFrom"] = float(round(low_minor / 100))
         if high_minor is not None and high_minor != low_minor:
-            fields["priceTo"] = round(high_minor / 100, 2)
+            fields["priceTo"] = float(round(high_minor / 100))
     # ── freshness ────────────────────────────────────────────────────────────
     # A price is a present-tense claim (docs/listing-content-architecture.md §11).
     # When the evidence is expired the listing says so instead of asserting a
