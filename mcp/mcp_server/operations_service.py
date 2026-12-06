@@ -14,7 +14,6 @@ import json
 import logging
 import socket
 import threading
-import time
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -22,7 +21,6 @@ from urllib.parse import quote, urlparse
 from . import catalog, config, db, development_service, extract_info, job_service, links, normalize
 from . import investment_analysis_service
 from . import publication_snapshot
-from . import webflow_service
 from . import wix_service
 from .html_utils import escape_html_text
 
@@ -42,13 +40,13 @@ BROCHURE_REFRESH_CONFIRMATION_PREFIX = "refresh-brochure:"
 OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
-# Casamigo's per-development identity: the historical link row that records the
-# slug a development had when it was migrated off Webflow. Local identity only;
-# it is not a Webflow integration and is never fetched or rewritten.
-CASAMIGO_PROPERTY_COLLECTION = "property_listings"
-_AUTO_LINK_ITEMS_TTL_SECONDS = 30.0
-_AUTO_LINK_ITEMS_AT = 0.0
-_AUTO_LINK_ITEMS: list[dict] = []
+# Local link-table identity. ``webflow_development_links`` keeps its historical
+# name: it records each development's migrated Webflow collection item, and
+# Casamigo's public slugs are those migrated slugs. It is local identity only;
+# nothing here fetches, creates or rewrites a remote item.
+MCP_COLLECTION = "mcp_developments"
+PROPERTY_COLLECTION = "property_listings"
+REVIEWED_LINK_STATES = {"verified", "sync_error"}
 SOURCE_EVENTS = {
     "source_changes_available", "file_added", "file_changed", "file_removed",
     "images_added", "price_list_added", "price_list_changed",
@@ -58,10 +56,6 @@ FATAL_REVIEW_CASES = {
     "pipeline_failure", "validation_failure",
 }
 MCP_RICH_KEYS = {"description", "summary"}
-WEBFLOW_RICH_KEYS = {
-    "introduction", "investment_summary", "financing_html", "neighborhood",
-    "investment_thesis", "related_properties_html",
-}
 _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 _VIDEO_SUFFIXES = (".mp4", ".mov", ".webm", ".avi", ".mpeg")
 _DOCUMENT_TYPES = {
@@ -176,7 +170,7 @@ def _sanitize(value, key: str | None = None):
         return {str(k): _sanitize(v, str(k)) for k, v in value.items()}
     if isinstance(value, list):
         return [_sanitize(item, key) for item in value]
-    if isinstance(value, str) and key in (MCP_RICH_KEYS | WEBFLOW_RICH_KEYS):
+    if isinstance(value, str) and key in MCP_RICH_KEYS:
         return sanitize_rich_html(value)
     return value
 
@@ -254,20 +248,6 @@ def _draft_effective_payload(draft: dict | None, fallback: dict | None = None) -
     return fallback if isinstance(fallback, dict) else {}
 
 
-def _mcp_draft_view(draft: dict | None, effective: dict, validation: dict) -> dict:
-    """Provide the shape accepted by Webflow validation for an unsaved draft."""
-    if draft:
-        view = dict(draft)
-        view["validation"] = validation
-        return view
-    return {
-        "draft": None,
-        "revision": 0,
-        "effective_payload": effective,
-        "validation": validation,
-    }
-
-
 def _materialize_mcp_draft(dev_slug: str, *, actor: str = "admin") -> dict:
     """Freeze the current generated/overridden MCP payload as a draft revision."""
     current = db.get_publication_draft(dev_slug, "mcp")
@@ -300,10 +280,8 @@ def _unique_blockers(blockers: list[dict]) -> list[dict]:
 def _publication_blockers(dev_slug: str, preflight: dict) -> list[dict]:
     """Return the MCP validation blockers that stop a publication.
 
-    Webflow is disengaged: whether the development has a live consumer item is
-    the automatic-update gate (``live_consumer_items``), not a publication
-    blocker. The preflight packet still carries ``webflow_validation`` for the
-    Operations views until W3b replaces those columns; it does not block.
+    Whether the development has a live consumer item is the automatic-update
+    gate (``live_consumer_items``), not a publication blocker.
     """
     return _unique_blockers(
         list(preflight.get("mcp_validation", {}).get("blockers") or [])
@@ -327,26 +305,12 @@ def listing_publication_preflight(dev_slug: str, *, materialize: bool = False,
     )
     mcp_effective = _draft_effective_payload(mcp_draft, generated_mcp)
     mcp_validation = validate_mcp_payload(dev_slug, mcp_effective)
-    mcp_view = _mcp_draft_view(mcp_draft, mcp_effective, mcp_validation)
-
-    current_webflow = db.get_publication_draft(dev_slug, "webflow")
-    generated_webflow = build_webflow_generated_payload(dev_slug, mcp_view)
-    webflow_overrides = (current_webflow or {}).get("overrides") or {}
-    webflow_effective = _sanitize(_merge(generated_webflow, webflow_overrides))
-    webflow_validation = validate_webflow_payload(
-        dev_slug, webflow_effective, mcp_draft=mcp_view,
-        require_reviewed_link=False,
-    )
     preflight = {
         "dev": dev,
         "mcp_draft": mcp_draft,
         "mcp_generated": generated_mcp,
         "mcp_effective": mcp_effective,
         "mcp_validation": mcp_validation,
-        "webflow_draft": current_webflow,
-        "webflow_generated": generated_webflow,
-        "webflow_effective": webflow_effective,
-        "webflow_validation": webflow_validation,
     }
     preflight["blockers"] = _publication_blockers(dev_slug, preflight)
     preflight["ready"] = not preflight["blockers"]
@@ -355,29 +319,13 @@ def listing_publication_preflight(dev_slug: str, *, materialize: bool = False,
 
 def _published_snapshot_is_current(dev_slug: str, preflight: dict) -> bool:
     mcp_draft = preflight.get("mcp_draft")
-    webflow_draft = preflight.get("webflow_draft")
-    if not mcp_draft or not webflow_draft:
+    if not mcp_draft:
         return False
     mcp_revision = _draft_revision(mcp_draft)
     mcp_publication = db.get_latest_publication_revision(dev_slug, "mcp")
     if not mcp_publication or mcp_publication.get("draft_revision") != mcp_revision:
         return False
-    if mcp_draft.get("generated_payload") != preflight.get("mcp_generated"):
-        return False
-    webflow_publication = db.get_latest_publication_revision(dev_slug, "webflow")
-    if not webflow_publication:
-        return False
-    if webflow_publication.get("draft_revision") != _draft_revision(webflow_draft):
-        return False
-    if webflow_draft.get("base_revision") != mcp_revision:
-        return False
-    if any(
-        item.get("code") not in {"mcp_publication_required", "webflow_link_required"}
-        for item in (preflight.get("webflow_validation", {}).get("blockers") or [])
-    ):
-        return False
-    link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    return bool(link and link.get("link_state") in webflow_service.REVIEWED_LINK_STATES)
+    return mcp_draft.get("generated_payload") == preflight.get("mcp_generated")
 
 
 def _casamigo_item_is_live(dev_slug: str) -> bool:
@@ -386,10 +334,9 @@ def _casamigo_item_is_live(dev_slug: str) -> bool:
     Casamigo's per-development identity is the local
     ``webflow_development_links`` row (``collection_kind='property_listings'``)
     that records the migrated slug. It is read from the local DB only: no
-    Webflow configuration, HTTP call or link recovery is involved, so a
-    development whose migrated item is live stays eligible after retirement.
+    integration configuration, HTTP call or link recovery is involved.
     """
-    link = db.get_webflow_link(dev_slug, CASAMIGO_PROPERTY_COLLECTION)
+    link = db.get_webflow_link(dev_slug, PROPERTY_COLLECTION)
     return _property_listing_has_been_published(dev_slug, link)
 
 
@@ -488,7 +435,7 @@ def _with_consumer_states(rows: list[dict], active: dict[str, list[dict]] | None
 
 
 def _property_listing_has_been_published(dev_slug: str, link: dict | None = None) -> bool:
-    """Return whether a Property Listing is already a live, operator-approved item.
+    """Return whether the migrated Property Listing is a live, operator-approved item.
 
     New staged items are linked before their first publication so the pipeline
     can resume safely. They must not be auto-published just because a later
@@ -498,8 +445,8 @@ def _property_listing_has_been_published(dev_slug: str, link: dict | None = None
     """
     if db.get_latest_publication_revision(dev_slug, "webflow"):
         return True
-    link = link or db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    if not link or link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
+    link = link or db.get_webflow_link(dev_slug, PROPERTY_COLLECTION)
+    if not link or link.get("link_state") not in REVIEWED_LINK_STATES:
         return False
     return link.get("match_method") not in {
         "property_pipeline_create", "property_pipeline_update",
@@ -525,8 +472,9 @@ def _publication_action(dev_slug: str, preflight: dict | None = None) -> dict:
             "review_section": None, "issues": [], "automatic": True,
         }
 
-    property_link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    already_live = _property_listing_has_been_published(dev_slug, property_link)
+    # Any live consumer item means automatic updates apply to this development;
+    # the migrated Casamigo link and the Wix `Listings` link are both consumers.
+    already_live = any(live_consumer_items(dev_slug).values())
     if _published_snapshot_is_current(dev_slug, preflight):
         return {
             "state": "published", "label": "Published", "issue_count": 0,
@@ -537,8 +485,6 @@ def _publication_action(dev_slug: str, preflight: dict | None = None) -> dict:
     blockers = preflight.get("blockers") or []
     if blockers:
         section = "readiness"
-        if any(item.get("code", "").startswith("webflow_") for item in blockers):
-            section = "webflow"
         if already_live:
             return {
                 "state": "auto_blocked",
@@ -613,7 +559,7 @@ def _publication_action(dev_slug: str, preflight: dict | None = None) -> dict:
 def _operator_issue_count(action: dict) -> int:
     """Count distinct operator fixes rather than internal validation echoes.
 
-    Webflow correctly repeats a missing map point as missing latitude,
+    Validation correctly repeats a missing map point as missing latitude,
     longitude, and MCP readiness. Those are useful diagnostics in the full
     record, but they are one human task in the quick-win queue.
     """
@@ -1268,195 +1214,6 @@ def save_mcp_gallery(dev_slug: str, *, revision: int, images: list,
     return {"draft": draft, "images": get_mcp_image_review(dev_slug)}
 
 
-def build_webflow_generated_payload(dev_slug: str, mcp_draft: dict | None = None) -> dict:
-    dev = _dev(dev_slug)
-    mcp_draft = mcp_draft or get_mcp_draft(dev_slug)
-    mcp_revision = _draft_revision(mcp_draft)
-    mcp_payload = _draft_effective_payload(mcp_draft)
-    field_map = dict(webflow_service._PROPERTY_FIELD_FALLBACKS)
-    fields = webflow_service.property_listing_fields(
-        dev, field_map=field_map, mcp_payload=mcp_payload,
-    )
-    return {
-        "mcp_revision": mcp_revision,
-        "fields": fields,
-        "field_manifest": webflow_service.property_field_manifest(field_map),
-    }
-
-
-def validate_webflow_payload(dev_slug: str, payload: dict, *,
-                             mcp_draft: dict | None = None,
-                             require_reviewed_link: bool = True) -> dict:
-    mcp_draft = mcp_draft or get_mcp_draft(dev_slug)
-    blockers = []
-    warnings = []
-    mcp_validation = mcp_draft.get("validation") or {}
-    if not mcp_validation.get("valid"):
-        blockers.append({"code": "mcp_not_ready", "field": "mcp", "message": "MCP draft must be ready before Webflow publication"})
-    mcp_revision = (mcp_draft.get("draft") or {}).get("revision") or mcp_draft.get("revision") or 0
-    if _published_revision(dev_slug, "mcp") != mcp_revision:
-        blockers.append({
-            "code": "mcp_publication_required", "field": "mcp.published_revision",
-            "message": "The current MCP revision must be published before Webflow publication",
-        })
-    fields = payload.get("fields") or {}
-    manifest = payload.get("field_manifest") or webflow_service.property_field_manifest(
-        dict(webflow_service._PROPERTY_FIELD_FALLBACKS),
-    )
-    for entry in manifest:
-        if entry.get("kind") != "required":
-            continue
-        field = entry.get("field_name")
-        if not field or webflow_service._has_value(fields.get(field)):
-            continue
-        logical = entry.get("logical_name") or field
-        blockers.append({
-            "code": f"{logical}_required", "field": f"fields.{field}",
-            "message": f"Webflow {logical} is required",
-        })
-    if not webflow_service.property_configured():
-        blockers.append({"code": "webflow_not_configured", "field": "integration", "message": "Property Listings integration is not configured"})
-    link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    reviewed_link = bool(
-        link and link.get("link_state") in webflow_service.REVIEWED_LINK_STATES
-    )
-    if not reviewed_link:
-        if require_reviewed_link:
-            blockers.append({"code": "webflow_link_required", "field": "link", "message": "A reviewed Property Listing link is required"})
-        else:
-            warnings.append({
-                "code": "webflow_link_pending", "field": "link",
-                "message": "The listing publication pipeline will create the Property Listing link before Webflow publication",
-            })
-    if fields.get("introduction") and "<script" in fields["introduction"].lower():
-        blockers.append({"code": "unsafe_html", "field": "fields.introduction", "message": "Rich HTML contains unsafe content"})
-    return {
-        "valid": not blockers, "blockers": blockers, "warnings": warnings,
-        "direct_publishable": bool(reviewed_link and not blockers),
-        "field_manifest": manifest,
-    }
-
-
-def get_webflow_draft(dev_slug: str) -> dict:
-    _dev(dev_slug)
-    draft = db.get_publication_draft(dev_slug, "webflow")
-    mcp_draft = get_mcp_draft(dev_slug)
-    if not draft:
-        generated = build_webflow_generated_payload(dev_slug, mcp_draft)
-        validation_result = validate_webflow_payload(
-            dev_slug, generated, mcp_draft=mcp_draft,
-            require_reviewed_link=False,
-        )
-        return {"draft": None, "generated_payload": generated,
-                "effective_payload": generated, "overrides": {},
-                "validation": validation_result,
-                "mcp_revision": generated.get("mcp_revision"),
-                "field_manifest": generated.get("field_manifest") or [],
-                }
-    draft["field_manifest"] = (
-        (draft.get("effective_payload") or {}).get("field_manifest")
-        or (draft.get("validation") or {}).get("field_manifest")
-        or webflow_service.property_field_manifest(
-            dict(webflow_service._PROPERTY_FIELD_FALLBACKS),
-        )
-    )
-    draft["validation"] = validate_webflow_payload(
-        dev_slug, draft.get("effective_payload") or {}, mcp_draft=mcp_draft,
-        require_reviewed_link=False,
-    )
-    return draft
-
-
-def generate_webflow_draft(dev_slug: str, *, actor: str = "admin",
-                           expected_revision: int | None = None,
-                           mcp_draft: dict | None = None) -> dict:
-    current_mcp = mcp_draft or get_mcp_draft(dev_slug)
-    generated = build_webflow_generated_payload(dev_slug, current_mcp)
-    current = db.get_publication_draft(dev_slug, "webflow")
-    overrides = (current or {}).get("overrides") or {}
-    effective = _sanitize(_merge(generated, overrides))
-    validation_result = validate_webflow_payload(
-        dev_slug, effective, mcp_draft=current_mcp,
-        require_reviewed_link=False,
-    )
-    draft = db.save_publication_draft(
-        dev_slug, "webflow", generated_payload=generated, overrides=overrides,
-        effective_payload=effective, validation_result=validation_result,
-        content_hash=content_hash(effective),
-        status="ready" if validation_result["valid"] else "draft",
-        expected_revision=expected_revision,
-        base_revision=_draft_revision(current_mcp),
-        actor=actor,
-    )
-    db.record_change_event(
-        "webflow_draft_generated", "info", "operations", f"Webflow draft generated for {dev_slug}",
-        dev_slug=dev_slug, details={"revision": draft["revision"], "mcp_revision": generated.get("mcp_revision")},
-        dedupe_key=f"webflow_draft:{dev_slug}:{draft['revision']}",
-    )
-    rebuild_pipeline_state(dev_slug)
-    return draft
-
-
-def materialize_webflow_draft(dev_slug: str, mcp_draft: dict, *,
-                              actor: str = "admin", force_new: bool = False) -> dict:
-    """Reuse or create the Webflow revision for one pinned MCP revision."""
-    current = db.get_publication_draft(dev_slug, "webflow")
-    generated = build_webflow_generated_payload(dev_slug, mcp_draft)
-    overrides = (current or {}).get("overrides") or {}
-    effective = _sanitize(_merge(generated, overrides))
-    validation_result = validate_webflow_payload(
-        dev_slug, effective, mcp_draft=mcp_draft,
-        require_reviewed_link=False,
-    )
-    mcp_revision = _draft_revision(mcp_draft)
-    if (
-        current
-        and not force_new
-        and current.get("base_revision") == mcp_revision
-        and current.get("generated_payload") == generated
-        and current.get("overrides") == overrides
-    ):
-        current["validation"] = validation_result
-        current["field_manifest"] = generated.get("field_manifest") or []
-        return current
-    return generate_webflow_draft(
-        dev_slug, actor=actor, mcp_draft=mcp_draft,
-    )
-
-
-def save_webflow_draft(dev_slug: str, *, revision: int, overrides: dict,
-                       actor: str = "admin") -> dict:
-    current = db.get_publication_draft(dev_slug, "webflow")
-    if not current:
-        if revision != 0:
-            raise db.RevisionConflict(0)
-        current = {"revision": 0, "generated_payload": build_webflow_generated_payload(dev_slug), "overrides": {}}
-    if int(revision) != int(current.get("revision") or 0):
-        raise db.RevisionConflict(int(current.get("revision") or 0))
-    mcp_draft = get_mcp_draft(dev_slug)
-    generated = current["generated_payload"]
-    overrides = _sanitize(overrides or {})
-    effective = _sanitize(_merge(generated, overrides))
-    validation_result = validate_webflow_payload(
-        dev_slug, effective, mcp_draft=mcp_draft,
-        require_reviewed_link=False,
-    )
-    draft = db.save_publication_draft(
-        dev_slug, "webflow", generated_payload=generated, overrides=overrides,
-        effective_payload=effective, validation_result=validation_result,
-        content_hash=content_hash(effective),
-        status="ready" if validation_result["valid"] else "draft",
-        expected_revision=revision, base_revision=generated.get("mcp_revision"), actor=actor,
-    )
-    db.record_change_event(
-        "webflow_draft_saved", "info", "operations", f"Webflow draft edited for {dev_slug}",
-        dev_slug=dev_slug, details={"revision": draft["revision"]},
-        dedupe_key=f"webflow_draft:{dev_slug}:{draft['revision']}",
-    )
-    rebuild_pipeline_state(dev_slug)
-    return draft
-
-
 def _published_revision(dev_slug: str, target: str) -> int | None:
     row = db.get_latest_publication_revision(dev_slug, target)
     return row.get("draft_revision") if row else None
@@ -1469,22 +1226,19 @@ def _state_for_dev(dev: dict) -> dict:
     preflight = listing_publication_preflight(slug)
     mcp_generated = preflight["mcp_generated"]
     mcp_draft = preflight["mcp_draft"]
-    mcp_review = _mcp_draft_view(
-        mcp_draft, preflight["mcp_effective"], preflight["mcp_validation"],
-    )
     mcp_payload = preflight["mcp_effective"]
     mcp_validation = validate_mcp_payload(slug, mcp_payload, source_state=source_state)
     mcp_published = _published_revision(slug, "mcp")
     active_jobs = [job for job in db.list_jobs(dev_slug=slug, limit=50)
                    if job.get("status") in {"queued", "running"}]
     active_job = active_jobs[0] if active_jobs else None
-    mcp_link = db.get_webflow_link(slug, webflow_service.MCP_COLLECTION)
+    mcp_link = db.get_webflow_link(slug, MCP_COLLECTION)
     # A verified MCP link is the durable record that this development already
-    # has an item in the MCP Webflow collection.  The publication_revisions
+    # has an item in the migrated MCP collection. The publication_revisions
     # table was added later, so legacy items can have no local revision row at
     # all. Treating those rows as blocked made Operations hide every existing
     # MCP listing after the projection was introduced.
-    if mcp_link and mcp_link.get("link_state") in webflow_service.REVIEWED_LINK_STATES:
+    if mcp_link and mcp_link.get("link_state") in REVIEWED_LINK_STATES:
         mcp_state = "published"
     elif not db.get_documents(slug):
         mcp_state = "absent"
@@ -1498,9 +1252,6 @@ def _state_for_dev(dev: dict) -> dict:
         mcp_state = "ready"
     else:
         mcp_state = "blocked"
-    wf_draft = preflight["webflow_draft"]
-    wf_published = _published_revision(slug, "webflow")
-    wf_validation = preflight["webflow_validation"]
     events_count = db.count_change_events(dev_slug=slug, event_types=SOURCE_EVENTS)
     latest_event = db.get_latest_change_event(dev_slug=slug)
     last_change = (latest_event or {}).get("occurred_at") or dev.get("updated_at")
@@ -1519,9 +1270,6 @@ def _state_for_dev(dev: dict) -> dict:
         "mcp_state": mcp_state,
         "mcp_draft_revision": (mcp_draft or {}).get("revision"),
         "mcp_published_revision": mcp_published,
-        "webflow_blocker_count": len(wf_validation.get("blockers") or []),
-        "webflow_draft_revision": (wf_draft or {}).get("revision"),
-        "webflow_published_revision": wf_published,
         "active_job_id": active_job.get("id") if active_job else None,
         "publication_action": publication_action,
         "publication_issue_count": _operator_issue_count(publication_action),
@@ -1618,7 +1366,7 @@ def _initialize_locked() -> None:
                         AND l.link_state IN ('verified', 'sync_error')
                  ))
               LIMIT 1""",
-             (webflow_service.MCP_COLLECTION,),
+             (MCP_COLLECTION,),
         ).fetchone()
         if projection_drift:
             rebuild_pipeline_state()
@@ -1731,109 +1479,6 @@ def save_source_fact_overrides(dev_slug: str, facts: dict, *, source_label: str,
     structured = catalog._build_structured(dev_slug, db.get_documents(dev_slug))
     rebuild_pipeline_state(dev_slug)
     return {"fact_overrides": overrides, "structured": structured}
-
-
-def webflow_match_data(dev_slug: str, *, limit: int = 10) -> dict:
-    """Discover Property Listing matches only when an operator opens a record."""
-    _dev(dev_slug)
-    result = webflow_service.property_listing_match_data(
-        dev_slug, limit=max(1, min(int(limit), 50)),
-    )
-    if result.get("status") != "ok":
-        result["match_state"] = result.get("status") or "unavailable"
-        return result
-    current = result.get("current")
-    if current and current.get("name") == "Missing Property Listing":
-        match_state = "stale_link"
-    elif current:
-        match_state = "linked"
-    elif len(result.get("candidates") or []) > 1:
-        match_state = "ambiguous"
-    elif result.get("candidates"):
-        match_state = "candidate"
-    else:
-        match_state = "unmatched"
-    result["match_state"] = match_state
-    return result
-
-
-def link_webflow_candidate(dev_slug: str, item_id: str, *, replace: bool = False,
-                           actor: str = "admin") -> dict:
-    result = webflow_service.remap_property_listing(
-        dev_slug, item_id, replace=replace, actor=actor,
-    )
-    db.record_change_event(
-        "webflow_link_reviewed", "info", "operations",
-        f"Property Listing linked for {dev_slug}", dev_slug=dev_slug,
-        details={"item_id": item_id, "replace_existing": replace},
-    )
-    result["resumed_jobs"] = _resume_publication_match_review(
-        dev_slug, item_id=item_id, decision="link", match_ready=True, actor=actor,
-    )
-    rebuild_pipeline_state(dev_slug)
-    return result
-
-
-def _resume_publication_match_review(dev_slug: str, *, item_id: str,
-                                     decision: str, match_ready: bool,
-                                     actor: str) -> list[dict]:
-    """Resolve and resume the latest listing job paused for match review."""
-    if not match_ready:
-        return []
-    review_job = next(
-        (
-            job for job in db.list_jobs(dev_slug=dev_slug, limit=100)
-            if job.get("job_type") == LISTING_PUBLICATION_JOB
-            and job.get("status") == "review_required"
-        ),
-        None,
-    )
-    if not review_job:
-        return []
-    progress = db._decode_json(review_job.get("progress_json")) or {}
-    if progress.get("review_section") != "matches":
-        return []
-
-    case_id = progress.get("review_case_id")
-    open_cases = db.list_review_cases(status="open", dev_slug=dev_slug, limit=100)
-    if case_id and any(case.get("id") == case_id for case in open_cases):
-        db.resolve_review_case(
-            case_id,
-            {"decision": decision, "item_id": item_id},
-            resolved_by=actor,
-        )
-    progress["match_resolution"] = {
-        "decision": decision, "item_id": item_id, "resolved_by": actor,
-    }
-    if not job_service.resume_review(review_job["id"], progress=progress):
-        return []
-    return [{"id": review_job["id"], "status": "queued"}]
-
-
-def stage_webflow_listing(dev_slug: str, *, actor: str = "admin") -> dict:
-    """Retired with Webflow (W1b)."""
-    raise ValueError("Webflow is disengaged")
-
-
-def decide_webflow_candidate(dev_slug: str, item_id: str, decision: str,
-                             *, actor: str = "admin") -> dict:
-    result = webflow_service.set_property_listing_match_decision(
-        dev_slug, item_id, decision, actor=actor,
-    )
-    db.record_change_event(
-        "webflow_match_decided", "info", "operations",
-        f"Property Listing match decision for {dev_slug}: {decision}",
-        dev_slug=dev_slug, details={"item_id": item_id, "decision": decision},
-    )
-    result["resumed_jobs"] = _resume_publication_match_review(
-        dev_slug,
-        item_id=item_id,
-        decision=decision,
-        match_ready=decision == "distinct" and result.get("match_review_ready") is True,
-        actor=actor,
-    )
-    rebuild_pipeline_state(dev_slug)
-    return result
 
 
 def list_development_states(**filters) -> dict:
@@ -2133,52 +1778,6 @@ def retry_job(job_id: int) -> dict:
     return job_detail(job_id)
 
 
-def _auto_link_property_items() -> list[dict]:
-    """Reuse the expensive full listing read during a scanner update burst."""
-    global _AUTO_LINK_ITEMS_AT, _AUTO_LINK_ITEMS
-    now = time.monotonic()
-    if now - _AUTO_LINK_ITEMS_AT < _AUTO_LINK_ITEMS_TTL_SECONDS:
-        return _AUTO_LINK_ITEMS
-    items = webflow_service._fetch_property_items()
-    _AUTO_LINK_ITEMS = items
-    _AUTO_LINK_ITEMS_AT = now
-    return items
-
-
-def _recover_exact_published_property_link(dev_slug: str, *, actor: str) -> tuple[dict | None, str | None]:
-    """Recover a lost migration link only for one exact, already-live listing."""
-    dev = _dev(dev_slug)
-    items = _auto_link_property_items()
-    item, match_error = webflow_service._property_item_match(dev, items, None)
-    if match_error:
-        return None, match_error
-    if not item:
-        return None, "no unique exact Property Listing slug/name match"
-    if item.get("isArchived") or item.get("isDraft") or not item.get("lastPublished"):
-        return None, "exact Property Listing exists but has not been published"
-
-    fields = item.get("fieldData") or {}
-    expected_slug = webflow_service.webflow.public_slug(dev)
-    match_method = (
-        "scanner_exact_slug"
-        if fields.get("slug") in {expected_slug, dev_slug}
-        else "scanner_exact_name"
-    )
-    link = webflow_service.link_existing(
-        dev_slug, webflow_service.PROPERTY_COLLECTION,
-        webflow_service.config.WEBFLOW_PROPERTY_COLLECTION_ID,
-        item["id"], match_method=match_method, actor=actor,
-    )
-    db.record_change_event(
-        "property_listing_link_recovered", "info", "scanner",
-        f"Recovered exact Property Listing link for {dev_slug}",
-        dev_slug=dev_slug,
-        details={"item_id": item["id"], "match_method": match_method},
-        dedupe_key=f"property_listing_link_recovered:{dev_slug}:{item['id']}",
-    )
-    return link, None
-
-
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> dict:
     """Queue a source-driven update for a development with a live consumer item.
 
@@ -2186,8 +1785,7 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     source change may refresh MCP and the live consumer item, but it must never
     create or publish a new consumer item without the original operator gate.
     Eligibility is the local ``live_consumer_items`` read (Susi ``Listings``
-    link or Casamigo product), not a Webflow listing: Webflow is disengaged and
-    nothing here calls it.
+    link or Casamigo product); nothing here publishes a new consumer item.
     """
     _dev(dev_slug)
     consumers = live_consumer_items(dev_slug)
@@ -2262,7 +1860,7 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     })
     db.record_change_event(
         "listing_auto_update_queued", "info", "operations",
-        f"Automatic Webflow update queued for {dev_slug}", dev_slug=dev_slug,
+        f"Automatic listing update queued for {dev_slug}", dev_slug=dev_slug,
         job_id=job.get("id"), details={"reason": "source_change", "mcp_revision": draft["revision"]},
         dedupe_key=f"listing_auto_update:{dev_slug}:{draft['revision']}",
     )
@@ -2275,7 +1873,7 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
                     refresh_neighborhood: bool = False,
                     refresh_brochure: bool = False,
                     sync_wix: bool = True) -> dict:
-    """Queue the explicit MCP-to-Webflow publication workflow."""
+    """Queue the explicit MCP-to-consumer publication workflow."""
     _dev(dev_slug)
     if full_republish and refresh_overview:
         raise ValueError("overview-only refresh cannot be combined with full republish")
@@ -2336,7 +1934,7 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
         progress=progress,
         idempotency_key=(
             f"{LISTING_PUBLICATION_JOB}:{dev_slug}:{publication_mode}:"
-            f"{'wix' if sync_wix else 'webflow-only'}:"
+            f"{'wix' if sync_wix else 'no-wix'}:"
             f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"
         ),
     )
@@ -2393,37 +1991,6 @@ def _publication_review(dev_slug: str, job: dict, progress: dict, summary: str,
     raise PublicationReviewRequired(
         summary, progress=progress, review_case=case,
     )
-
-
-def _publish_supporting_collection_item(collection_id: str, item_id: str) -> dict:
-    """Publish and verify a CMS item referenced by the live listing."""
-    if not collection_id or not item_id:
-        raise ValueError("a supporting collection and item are required")
-
-    published = webflow_service._request_with_retry(
-        webflow_service.requests.post,
-        f"{webflow_service.webflow.API_BASE}/collections/{collection_id}/items/publish",
-        headers=webflow_service.webflow._headers(),
-        json={"itemIds": [item_id]}, timeout=30,
-    )
-    published.raise_for_status()
-
-    live = webflow_service._request_with_retry(
-        webflow_service.requests.get,
-        f"{webflow_service.webflow.API_BASE}/collections/{collection_id}/items/{item_id}/live",
-        headers=webflow_service.webflow._headers(), timeout=30,
-    )
-    live.raise_for_status()
-    remote = live.json()
-    if remote.get("isDraft"):
-        raise RuntimeError(
-            f"supporting CMS item {item_id} remained a draft after publication"
-        )
-    return {
-        "collection_id": collection_id,
-        "item_id": item_id,
-        "published": True,
-    }
 
 
 def complete_listing_publication(job: dict) -> dict:
@@ -2491,11 +2058,10 @@ def complete_listing_publication(job: dict) -> dict:
         progress["mcp_publication"] = mcp_publication
     _publication_checkpoint(job, progress, "mcp_publish", "MCP publication verified")
 
-    # Webflow is retired from the publication path. The MCP facts are already
-    # recorded above; what remains is refreshing Casamigo's researched
-    # investment brief so the product pages it reads keep the latest analysis.
-    # An analysis failure is recorded in the job progress and must not fail or
-    # reopen review for a publication that has already been recorded.
+    # The MCP facts are already recorded above; what remains is refreshing
+    # Casamigo's researched investment brief so the product pages it reads keep
+    # the latest analysis. An analysis failure is recorded in the job progress
+    # and must not fail or reopen review for a publication already recorded.
     if not progress.get("investment_analysis"):
         _publication_checkpoint(
             job, progress, "investment_analysis",
@@ -2542,12 +2108,6 @@ def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
     return {"job": job, "draft": draft}
 
 
-def publish_webflow(dev_slug: str, *, draft_id: int, revision: int,
-                   payload_hash: str, confirmation, actor: str = "admin") -> dict:
-    """Retired with Webflow (W1b); deleted in W3."""
-    raise ValueError("Webflow is disengaged")
-
-
 def complete_mcp_publication(job: dict) -> dict:
     progress = db._decode_json(job.get("progress_json")) or {}
     draft = db.get_publication_draft(job["dev_slug"], "mcp", draft_id=progress.get("draft_id"))
@@ -2587,116 +2147,21 @@ def complete_mcp_publication(job: dict) -> dict:
                              revision_id=revision.get("id"))
     except Exception:  # noqa: BLE001 - history must not fail a publication
         log.exception("price history not recorded for %s", job["dev_slug"])
-    # Consumers follow the approved facts, not the Webflow chain. This is the
-    # trigger that was missing: without it nothing updates a live Wix item when
-    # the catalog publishes a new revision.
+    # Consumers follow the approved facts. This is the trigger that was missing:
+    # without it nothing updates a live Wix item when the catalog publishes a
+    # new revision.
     wix_sync = _queue_wix_sync_after_mcp_publish(job, revision)
     rebuild_pipeline_state(job["dev_slug"])
     return {"publication_revision": revision, "draft_revision": draft["revision"],
             "wix_sync": wix_sync}
 
 
-def _queue_wix_sync_after_webflow_publish(job: dict, publication_revision: dict) -> dict:
-    """Queue one Wix upsert for each verified, non-rental Webflow publication.
-
-    Wix is a downstream integration: configuration or source-readiness blockers
-    are reported in the publication result, but do not roll back or fail a
-    Webflow publication that has already been verified live.
-    """
-    dev_slug = job.get("dev_slug")
-    revision_id = publication_revision.get("id")
-    if not dev_slug or not revision_id:
-        return {
-            "status": "not_queued",
-            "reason": "verified Webflow publication revision is unavailable",
-        }
-
-    progress = db._decode_json(job.get("progress_json")) or {}
-    if progress.get("sync_wix") is False:
-        return {
-            "status": "skipped",
-            "reason": "Wix synchronization was explicitly disabled for this publication",
-            "publication_revision_id": revision_id,
-        }
-
-    from . import wix_content, wix_service
-
-    dev = _dev(dev_slug)
-    mcp_draft = None
-    if progress.get("mcp_draft_id") is not None:
-        mcp_draft = db.get_publication_draft(
-            dev_slug, "mcp", draft_id=progress["mcp_draft_id"],
-        )
-    if not mcp_draft:
-        mcp_draft = db.get_publication_draft(dev_slug, "mcp")
-    mcp_payload = (mcp_draft or {}).get("effective_payload") or {}
-    source_dev = {**dev, **(mcp_payload.get("development") or {})}
-    structured = mcp_payload.get("structured") or {}
-    if wix_content.is_rental_listing(source_dev, structured):
-        return {
-            "status": "skipped",
-            "reason": "rental listings are not automatically synchronized to Wix",
-            "publication_revision_id": revision_id,
-        }
-
-    idempotency_key = f"wix-after-webflow:{dev_slug}:{revision_id}"
-    prior = db.get_job_by_idempotency_key(idempotency_key)
-    if prior and prior.get("status") in {"queued", "running", "succeeded"}:
-        return {
-            "status": f"already_{prior['status']}",
-            "job_id": prior.get("id"),
-            "publication_revision_id": revision_id,
-        }
-
-    confirmation = wix_service.confirmation_token(dev_slug)
-    try:
-        wix_job = job_service.enqueue(
-            "sync_wix_listing", dev_slug,
-            requested_by=job.get("requested_by") or "webflow-publication",
-            progress={
-                "confirmation": confirmation,
-                "trigger": "webflow_publication",
-                "webflow_publication_revision_id": revision_id,
-                "webflow_item_id": publication_revision.get("remote_item_id"),
-            },
-            idempotency_key=idempotency_key,
-        )
-    except ValueError as exc:
-        return {
-            "status": "blocked",
-            "reason": str(exc)[:500],
-            "publication_revision_id": revision_id,
-        }
-
-    status = (
-        "already_active"
-        if wix_job.get("idempotency_key") != idempotency_key
-        else "queued"
-        if wix_job.get("status") == "queued"
-        else wix_job.get("status") or "queued"
-    )
-    if status == "queued":
-        db.record_change_event(
-            "wix_sync_queued", "info", "operations",
-            f"Wix sync queued after Webflow publication for {dev_slug}",
-            dev_slug=dev_slug, job_id=wix_job.get("id"),
-            details={"webflow_publication_revision_id": revision_id},
-            dedupe_key=f"wix_after_webflow:{dev_slug}:{revision_id}",
-        )
-    return {
-        "status": status,
-        "job_id": wix_job.get("id"),
-        "publication_revision_id": revision_id,
-    }
-
-
 def _queue_wix_sync_after_mcp_publish(job: dict, publication_revision: dict) -> dict:
     """Queue a Wix update when an already-linked listing's facts are published.
 
-    The consumer half of this pipeline was starved: `sync_wix_listing` was only
-    ever enqueued by a **Webflow** publication, and Webflow publishing stopped on
-    2026-09-07. The catalog kept scanning hourly and nothing downstream followed,
-    so a Wix item went stale while every surface reported healthy.
+    The consumer half of this pipeline was once starved: `sync_wix_listing` was
+    only enqueued by the retired Webflow publication, so a Wix item went stale
+    while every surface reported healthy.
 
     An MCP publication is the honest trigger because it is the point at which a
     development's facts become the approved set a consumer may read (§5.7). The
@@ -2779,95 +2244,3 @@ def _queue_wix_sync_after_mcp_publish(job: dict, publication_revision: dict) -> 
     return {"status": status, "job_id": wix_job.get("id"),
             "publication_revision_id": revision_id}
 
-
-def complete_webflow_publication(job: dict) -> dict:
-    progress = db._decode_json(job.get("progress_json")) or {}
-    dev_slug = job["dev_slug"]
-    draft = db.get_publication_draft(dev_slug, "webflow", draft_id=progress.get("draft_id"))
-    if not draft or draft.get("revision") != progress.get("revision") or draft.get("content_hash") != progress.get("content_hash"):
-        raise ValueError("approved Webflow draft changed before publication")
-    existing = db.get_publication_revision(
-        dev_slug, "webflow", draft_id=draft["id"],
-        draft_revision=draft["revision"], content_hash=draft["content_hash"],
-    )
-    if existing:
-        db.update_publication_draft_status(draft["id"], "published")
-        wix_sync = _queue_wix_sync_after_webflow_publish(job, existing)
-        rebuild_pipeline_state(dev_slug)
-        return {
-            "publication_revision": existing,
-            "draft_revision": draft["revision"],
-            "item_id": existing.get("remote_item_id"),
-            "already_published": True,
-            "wix_sync": wix_sync,
-        }
-    link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    if not link or link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
-        raise ValueError("a reviewed Property Listing link is required")
-    if not webflow_service.property_configured():
-        raise ValueError("Property Listings integration is not configured")
-    collection_id = link["collection_id"]
-    item_id = link["item_id"]
-    fields = {key: value for key, value in (draft["effective_payload"].get("fields") or {}).items()
-              if value not in (None, "", [], {})}
-    # The Property Listing pipeline has already resolved or created this item.
-    # Preserve its remote identity: archived items can retain their slugs, so
-    # rewriting name/slug can reject an otherwise valid content publication.
-    fields.pop("name", None)
-    fields.pop("slug", None)
-
-    def require_success(response, operation: str) -> None:
-        try:
-            response.raise_for_status()
-        except Exception as exc:
-            detail = str(getattr(response, "text", "") or "").strip()
-            status_code = getattr(response, "status_code", "unknown")
-            if detail:
-                raise RuntimeError(
-                    f"{operation} failed ({status_code}): {detail[:1000]}"
-                ) from exc
-            raise
-
-    response = webflow_service._request_with_retry(
-        webflow_service.requests.patch,
-        f"{webflow_service.webflow.API_BASE}/collections/{collection_id}/items/{item_id}",
-        headers=webflow_service.webflow._headers(),
-        json={"fieldData": fields}, timeout=30,
-    )
-    require_success(response, "Webflow listing update")
-    published = webflow_service._request_with_retry(
-        webflow_service.requests.post,
-        f"{webflow_service.webflow.API_BASE}/collections/{collection_id}/items/publish",
-        headers=webflow_service.webflow._headers(),
-        json={"items": [{"id": item_id}]}, timeout=30,
-    )
-    require_success(published, "Webflow listing publish")
-    verify = webflow_service._request_with_retry(
-        webflow_service.requests.get,
-        f"{webflow_service.webflow.API_BASE}/collections/{collection_id}/items/{item_id}",
-        headers=webflow_service.webflow._headers(), timeout=30,
-    )
-    require_success(verify, "Webflow listing verification")
-    remote = verify.json()
-    if remote.get("isDraft"):
-        raise RuntimeError("Webflow item remained a draft after publication")
-    revision = db.create_publication_revision(
-        dev_slug, "webflow", draft_id=draft["id"], draft_revision=draft["revision"],
-        content_hash=draft["content_hash"], payload=draft["effective_payload"],
-        status="succeeded", remote_item_id=item_id, requested_by=job.get("requested_by"),
-        job_id=job["id"],
-    )
-    db.update_publication_draft_status(draft["id"], "published")
-    db.record_change_event(
-        "webflow_published", "info", "operations", f"Webflow draft published for {dev_slug}",
-        dev_slug=dev_slug, job_id=job["id"], details={"revision": draft["revision"], "item_id": item_id},
-        dedupe_key=f"webflow_published:{dev_slug}:{draft['revision']}",
-    )
-    wix_sync = _queue_wix_sync_after_webflow_publish(job, revision)
-    rebuild_pipeline_state(dev_slug)
-    return {
-        "publication_revision": revision,
-        "draft_revision": draft["revision"],
-        "item_id": item_id,
-        "wix_sync": wix_sync,
-    }

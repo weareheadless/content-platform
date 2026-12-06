@@ -8,31 +8,10 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import db, drive, extract_info, job_service, operations_service, scanner_service
-from mcp_server import config, investment_analysis_service, webflow_service, wix_service
+from mcp_server import config, investment_analysis_service, wix_service
 
 
 class OperationsDbTest(unittest.TestCase):
-    def _historical_webflow_job(self, dev_slug: str, draft: dict) -> dict:
-        """Insert the pipeline row a pre-retirement `publish_webflow` job left.
-
-        `publish_webflow` refuses to enqueue now (W1b), but the publication it
-        started must still be completable and verifiable from its history row.
-        """
-        now = "2026-12-01T00:00:00+00:00"
-        cursor = self.conn.execute(
-            """INSERT INTO pipeline_jobs
-                   (dev_slug, job_type, status, stage, progress_json, requested_by,
-                    created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (dev_slug, "publish_webflow", "running", "publish_webflow",
-             json.dumps({
-                 "confirmation": True, "draft_id": draft["id"],
-                 "revision": draft["revision"], "content_hash": draft["content_hash"],
-             }), "test", now, now),
-        )
-        self.conn.commit()
-        return {"job": db.get_job(cursor.lastrowid)}
-
     def setUp(self):
         handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         handle.close()
@@ -483,26 +462,6 @@ class OperationsDbTest(unittest.TestCase):
                 dev["slug"], revision=0, images=[{"id": "image-0"}], actor="test",
             )
 
-    def test_webflow_payload_exposes_explicit_field_manifest(self):
-        dev = self.add_ready_dev()
-        payload = operations_service.build_webflow_generated_payload(dev["slug"])
-        manifest = payload["field_manifest"]
-        self.assertEqual(
-            {entry["field_name"] for entry in manifest if entry["kind"] == "required"},
-            {"name", "slug", "latitude", "longitude"},
-        )
-        self.assertIn("preserved-historical", {entry["kind"] for entry in manifest})
-        validation = operations_service.validate_webflow_payload(dev["slug"], payload)
-        self.assertEqual(validation["field_manifest"], manifest)
-
-    def test_webflow_payload_does_not_overwrite_pipeline_owned_rich_fields(self):
-        dev = self.add_ready_dev()
-        payload = operations_service.build_webflow_generated_payload(dev["slug"])
-
-        self.assertNotIn("introduction", payload["fields"])
-        self.assertNotIn("investment-summary-html", payload["fields"])
-        self.assertNotIn("financing-plans-html", payload["fields"])
-
     def test_mcp_text_sanitization_does_not_encode_apostrophes(self):
         value = "Tulum's Region 15"
 
@@ -512,36 +471,6 @@ class OperationsDbTest(unittest.TestCase):
 
         self.assertEqual(sanitized["structured"]["description"], value)
 
-    def test_webflow_match_data_classifies_ambiguous_remote_candidates(self):
-        dev = self.add_ready_dev()
-        remote = {
-            "status": "ok", "dev_slug": dev["slug"], "current": None,
-            "candidates": [{"item_id": "one"}, {"item_id": "two"}],
-            "excluded_candidates": [], "property_items": 2,
-        }
-        with mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_match_data", return_value=remote,
-        ):
-            result = operations_service.webflow_match_data(dev["slug"])
-        self.assertEqual(result["match_state"], "ambiguous")
-        self.assertEqual(result["property_items"], 2)
-
-    def test_webflow_match_data_flags_a_missing_current_link(self):
-        dev = self.add_ready_dev()
-        remote = {
-            "status": "ok", "dev_slug": dev["slug"],
-            "current": {"name": "Missing Property Listing", "item_id": "gone"},
-            "candidates": [{"item_id": "replacement"}],
-            "excluded_candidates": [], "property_items": 1,
-        }
-        with mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_match_data", return_value=remote,
-        ):
-            result = operations_service.webflow_match_data(dev["slug"])
-        self.assertEqual(result["match_state"], "stale_link")
-
     def test_pipeline_state_reports_consumer_states_not_a_webflow_state(self):
         dev = self.add_ready_dev()
         operations_service.rebuild_pipeline_state(dev["slug"])
@@ -550,7 +479,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(state["casamigo_state"], "absent")
         self.assertNotIn("webflow_state", state)
         db.save_webflow_link(
-            dev["slug"], operations_service.webflow_service.PROPERTY_COLLECTION,
+            dev["slug"], operations_service.PROPERTY_COLLECTION,
             "collection", "item", link_state="verified", verified_by="test",
         )
         state = operations_service.get_state(dev["slug"])
@@ -645,24 +574,6 @@ class OperationsDbTest(unittest.TestCase):
             operations_service.list_development_states(wix_state="draft")["total"], 0,
         )
 
-    def test_pipeline_state_reports_webflow_diagnostics_without_blocking(self):
-        """Webflow is disengaged: its validation is reported, never blocking.
-
-        The Operations detail surfaces no longer show a Webflow state (W3b), but
-        the preflight packet still carries its diagnostics and they must not stop
-        a publication.
-        """
-        dev = self.add_ready_dev()
-        preflight = operations_service.listing_publication_preflight(dev["slug"])
-        self.assertNotIn(
-            "webflow_link_required",
-            {item["code"] for item in preflight["webflow_validation"]["blockers"]},
-        )
-        self.assertFalse(
-            [item for item in preflight["blockers"] if str(item.get("code") or "").startswith("webflow_")],
-            preflight["blockers"],
-        )
-
     def test_pipeline_state_exposes_one_click_publication_action(self):
         dev = self.add_ready_dev()
         state = operations_service.get_state(dev["slug"])
@@ -673,7 +584,7 @@ class OperationsDbTest(unittest.TestCase):
     def test_verified_legacy_mcp_link_is_published_in_operations_filter(self):
         dev = self.add_ready_dev()
         db.save_webflow_link(
-            dev["slug"], operations_service.webflow_service.MCP_COLLECTION,
+            dev["slug"], operations_service.MCP_COLLECTION,
             "mcp-collection", "mcp-item", link_state="verified", verified_by="test",
         )
 
@@ -683,22 +594,6 @@ class OperationsDbTest(unittest.TestCase):
         rows = db.list_pipeline_states(mcp_state="published")
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["rows"][0]["dev_slug"], dev["slug"])
-
-    def test_publication_action_does_not_block_on_a_webflow_pipeline_reason(self):
-        """The missing-amenities fact used to arrive as a Webflow blocker.
-
-        It is no longer a publication blocker: Webflow is disengaged and the
-        MCP validation packet decides readiness.
-        """
-        dev = self.add_ready_dev()
-        state = operations_service.get_state(dev["slug"])
-
-        action = state["publication_action"]
-        self.assertNotIn(
-            "webflow_pipeline_blocked",
-            {item.get("code") for item in action["issues"]},
-        )
-        self.assertNotEqual(action["state"], "review_required")
 
     def test_initialize_rebuilds_rows_missing_publication_action(self):
         dev = self.add_ready_dev()
@@ -711,7 +606,7 @@ class OperationsDbTest(unittest.TestCase):
         dev = self.add_ready_dev()
         db.clear_development_gmaps(dev["slug"])
         db.save_webflow_link(
-            dev["slug"], operations_service.webflow_service.MCP_COLLECTION,
+            dev["slug"], operations_service.MCP_COLLECTION,
             "mcp-collection", "mcp-item", link_state="verified", verified_by="test",
         )
         operations_service.rebuild_pipeline_state()
@@ -720,97 +615,6 @@ class OperationsDbTest(unittest.TestCase):
             operations_service.initialize()
 
         rebuild.assert_not_called()
-
-    def test_stage_webflow_listing_is_retired(self):
-        dev = self.add_ready_dev()
-        with self.assertRaisesRegex(ValueError, "Webflow is disengaged"):
-            operations_service.stage_webflow_listing(dev["slug"], actor="test")
-
-    def test_webflow_draft_revalidates_after_linking(self):
-        dev = self.add_ready_dev()
-        mcp_draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
-        mcp_job = operations_service.publish_mcp(
-            dev["slug"], draft_id=mcp_draft["id"], revision=mcp_draft["revision"],
-            payload_hash=mcp_draft["content_hash"], actor="test",
-        )
-        operations_service.complete_mcp_publication(mcp_job["job"])
-        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
-            draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
-            self.assertTrue(draft["validation"]["valid"])
-            self.assertFalse(draft["validation"]["direct_publishable"])
-            self.assertIn(
-                "webflow_link_pending",
-                {item["code"] for item in draft["validation"]["warnings"]},
-            )
-        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
-            draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
-            self.assertTrue(draft["validation"]["valid"])
-            self.assertFalse(draft["validation"]["direct_publishable"])
-            self.assertIn(
-                "webflow_link_pending",
-                {item["code"] for item in draft["validation"]["warnings"]},
-            )
-            with self.assertRaisesRegex(ValueError, "Webflow is disengaged"):
-                operations_service.publish_webflow(
-                    dev["slug"], draft_id=draft["id"], revision=draft["revision"],
-                    payload_hash=draft["content_hash"], confirmation=True, actor="test",
-                )
-            db.save_webflow_link(
-                dev["slug"], operations_service.webflow_service.PROPERTY_COLLECTION,
-                "collection", "item", link_state="verified", verified_by="test",
-            )
-            refreshed = operations_service.get_webflow_draft(dev["slug"])
-        self.assertTrue(refreshed["validation"]["valid"])
-        self.assertTrue(refreshed["validation"]["direct_publishable"])
-
-    def test_distinct_match_decision_resolves_and_resumes_publication_review(self):
-        dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            queued = operations_service.publish_listing(
-                dev["slug"], confirmation="publish-listing:alpha", actor="test",
-            )
-
-        progress = db._decode_json(db.get_job(queued["job"]["id"])["progress_json"])
-        case = db.open_review_case(
-            "webflow_match_ambiguous", "high", "Multiple listings need review",
-            dev_slug=dev["slug"], evidence={"item_id": "candidate"},
-            dedupe_key="match-review:alpha",
-        )
-        progress.update({
-            "stage": "review_required", "review_section": "matches",
-            "review_case_id": case["id"],
-        })
-        db.update_job(
-            queued["job"]["id"], stage="review_required", progress=progress,
-            error="Multiple listings need review", status="review_required",
-        )
-
-        with mock.patch.object(
-            operations_service.webflow_service,
-            "set_property_listing_match_decision",
-            return_value={
-                "status": "excluded", "match_review_ready": True,
-            },
-        ):
-            result = operations_service.decide_webflow_candidate(
-                dev["slug"], "candidate", "distinct", actor="test",
-            )
-
-        self.assertEqual(
-            result["resumed_jobs"],
-            [{"id": queued["job"]["id"], "status": "queued"}],
-        )
-        self.assertEqual(db.get_job(queued["job"]["id"])["status"], "queued")
-        self.assertEqual(db.list_review_cases(status="open", dev_slug=dev["slug"]), [])
-        resumed_progress = db._decode_json(
-            db.get_job(queued["job"]["id"])["progress_json"]
-        )
-        self.assertEqual(resumed_progress["match_resolution"]["decision"], "distinct")
 
     def test_rich_text_is_sanitized_before_draft_persistence(self):
         self.assertEqual(
@@ -868,147 +672,14 @@ class OperationsDbTest(unittest.TestCase):
         self.assertIsNone(public["structured"].get("developer_name"))
         self.assertIsNone(public["structured"].get("total_units"))
 
-    def test_webflow_publication_uses_reviewed_link_and_verifies_remote_item(self):
-        dev = self.add_ready_dev()
-        db.update_development_fields(dev["slug"], {"status": "Presale"})
-        mcp_draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
-        mcp_job = operations_service.publish_mcp(
-            dev["slug"], draft_id=mcp_draft["id"], revision=mcp_draft["revision"],
-            payload_hash=mcp_draft["content_hash"], actor="test",
-        )
-        operations_service.complete_mcp_publication(mcp_job["job"])
-        db.save_webflow_link(
-            dev["slug"], "property_listings", "collection", "item",
-            link_state="verified", verified_by="test",
-        )
-        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
-            webflow_draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
-        queued = self._historical_webflow_job(dev["slug"], webflow_draft)
-
-        class Response:
-            status_code = 200
-            headers = {}
-
-            def raise_for_status(self):
-                return None
-
-            def json(self):
-                return {"id": "item", "isDraft": False, "fieldData": {}}
-
-        with mock.patch.object(
-            operations_service.webflow_service, "_request_with_retry",
-            side_effect=[Response(), Response(), Response()],
-        ) as publication_requests, mock.patch.object(
-            wix_service, "sync_blockers", return_value=[],
-        ):
-            result = operations_service.complete_webflow_publication(queued["job"])
-        self.assertEqual(result["item_id"], "item")
-        self.assertEqual(result["draft_revision"], webflow_draft["revision"])
-        self.assertEqual(result["wix_sync"]["status"], "queued")
-        self.assertEqual(result["wix_sync"]["publication_revision_id"],
-                         result["publication_revision"]["id"])
-        wix_jobs = [j for j in db.list_jobs(dev_slug=dev["slug"])
-                    if j["job_type"] == "sync_wix_listing"]
-        self.assertEqual(len(wix_jobs), 1)
-        wix_progress = db._decode_json(wix_jobs[0]["progress_json"])
-        self.assertEqual(wix_progress["trigger"], "webflow_publication")
-        self.assertEqual(wix_progress["webflow_item_id"], "item")
-        written_fields = publication_requests.call_args_list[0].kwargs["json"]["fieldData"]
-        self.assertNotIn("name", written_fields)
-        self.assertNotIn("slug", written_fields)
-        job_service.succeed(wix_jobs[0]["id"])
-        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
-            again = operations_service.complete_webflow_publication(queued["job"])
-        self.assertTrue(again["already_published"])
-        self.assertEqual(again["wix_sync"]["status"], "already_succeeded")
-        self.assertEqual(
-            len([j for j in db.list_jobs(dev_slug=dev["slug"])
-                 if j["job_type"] == "sync_wix_listing"]),
-            1,
-        )
-
-    def test_post_publish_wix_dispatch_skips_rentals_and_reports_blockers(self):
-        dev = self.add_ready_dev()
-        db.update_development_fields(dev["slug"], {"status": "Rental"})
-        job = {
-            "dev_slug": dev["slug"], "requested_by": "test",
-            "progress_json": "{}",
-        }
-        publication = {"id": 91, "remote_item_id": "webflow-item"}
-
-        skipped = operations_service._queue_wix_sync_after_webflow_publish(
-            job, publication,
-        )
-        self.assertEqual(skipped["status"], "skipped")
-        self.assertIn("rental listings", skipped["reason"])
-        self.assertEqual(db.list_jobs(dev_slug=dev["slug"]), [])
-
-        db.update_development_fields(dev["slug"], {"status": "Resale"})
-        with mock.patch.object(
-            wix_service, "sync_blockers", return_value=["Wix integration is not configured"],
-        ):
-            blocked = operations_service._queue_wix_sync_after_webflow_publish(
-                job, publication,
-            )
-        self.assertEqual(blocked["status"], "blocked")
-        self.assertIn("Wix sync is blocked", blocked["reason"])
-        self.assertEqual(db.list_jobs(dev_slug=dev["slug"]), [])
-
-    def test_unverified_webflow_draft_does_not_trigger_wix(self):
-        dev = self.add_ready_dev()
-        db.update_development_fields(dev["slug"], {"status": "Resale"})
-        mcp_draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
-        mcp_job = operations_service.publish_mcp(
-            dev["slug"], draft_id=mcp_draft["id"], revision=mcp_draft["revision"],
-            payload_hash=mcp_draft["content_hash"], actor="test",
-        )
-        operations_service.complete_mcp_publication(mcp_job["job"])
-        db.save_webflow_link(
-            dev["slug"], "property_listings", "collection", "item",
-            link_state="verified", verified_by="test",
-        )
-        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
-            draft = operations_service.generate_webflow_draft(dev["slug"], actor="test")
-        queued = self._historical_webflow_job(dev["slug"], draft)
-
-        class DraftResponse:
-            status_code = 200
-            headers = {}
-
-            def raise_for_status(self):
-                return None
-
-            def json(self):
-                return {"id": "item", "isDraft": True, "fieldData": {}}
-
-        with mock.patch.object(
-            operations_service.webflow_service, "_request_with_retry",
-            side_effect=[DraftResponse(), DraftResponse(), DraftResponse()],
-        ), mock.patch.object(wix_service, "sync_blockers", return_value=[]):
-            with self.assertRaisesRegex(RuntimeError, "remained a draft"):
-                operations_service.complete_webflow_publication(queued["job"])
-
-        self.assertIsNone(db.get_latest_publication_revision(dev["slug"], "webflow"))
-        self.assertEqual(
-            [j for j in db.list_jobs(dev_slug=dev["slug"])
-             if j["job_type"] == "sync_wix_listing"],
-            [],
-        )
-
     def test_publish_listing_queues_one_immutable_snapshot_and_is_single_flight(self):
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            first = operations_service.publish_listing(
-                dev["slug"], confirmation="publish-listing:alpha", actor="test",
-            )
-            second = operations_service.publish_listing(
-                dev["slug"], confirmation="publish-listing:alpha", actor="test",
-            )
+        first = operations_service.publish_listing(
+            dev["slug"], confirmation="publish-listing:alpha", actor="test",
+        )
+        second = operations_service.publish_listing(
+            dev["slug"], confirmation="publish-listing:alpha", actor="test",
+        )
 
         self.assertEqual(first["status"], "queued")
         self.assertEqual(second["status"], "already_active")
@@ -1027,16 +698,10 @@ class OperationsDbTest(unittest.TestCase):
 
     def test_full_republish_queues_force_flag_with_distinct_confirmation(self):
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            queued = operations_service.publish_listing(
-                dev["slug"], confirmation="full-republish:alpha", actor="test",
-                full_republish=True,
-            )
+        queued = operations_service.publish_listing(
+            dev["slug"], confirmation="full-republish:alpha", actor="test",
+            full_republish=True,
+        )
 
         self.assertEqual(queued["status"], "queued")
         progress = db._decode_json(db.get_job(queued["job"]["id"])["progress_json"])
@@ -1044,42 +709,21 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(progress["confirmation"], "full-republish:alpha")
         self.assertIn(":full:", db.get_job(queued["job"]["id"])["idempotency_key"])
 
-    def test_full_republish_forces_a_new_webflow_draft_revision(self):
-        dev = self.add_ready_dev()
-        mcp_draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
-        first = operations_service.generate_webflow_draft(
-            dev["slug"], actor="test", mcp_draft=mcp_draft,
-        )
-        second = operations_service.materialize_webflow_draft(
-            dev["slug"], mcp_draft, actor="test", force_new=True,
-        )
-
-        self.assertEqual(second["revision"], first["revision"] + 1)
-        self.assertEqual(second["generated_payload"], first["generated_payload"])
-
     def test_full_republish_worker_runs_analysis_without_forcing_webflow(self):
         dev = self.add_ready_dev()
         db.save_webflow_link(
-            dev["slug"], operations_service.webflow_service.PROPERTY_COLLECTION,
+            dev["slug"], operations_service.PROPERTY_COLLECTION,
             "collection", "item", link_state="verified", verified_by="test",
         )
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            queued = operations_service.publish_listing(
-                dev["slug"], confirmation="full-republish:alpha", actor="test",
-                full_republish=True,
-            )
+        queued = operations_service.publish_listing(
+            dev["slug"], confirmation="full-republish:alpha", actor="test",
+            full_republish=True,
+        )
 
         with mock.patch.object(
             operations_service.investment_analysis_service, "run_stage",
             return_value={"status": "succeeded", "research_sources": 1},
-        ) as analysis, mock.patch.object(
-            operations_service.webflow_service, "run_property_listing_pipeline",
-        ) as pipeline:
+        ) as analysis:
             import importlib.util
             worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
             spec = importlib.util.spec_from_file_location("full_republish_worker", worker_path)
@@ -1093,32 +737,24 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(analysis.call_args.args[0], "alpha")
         self.assertIs(analysis.call_args.kwargs["force"], False)
         self.assertIn("development", analysis.call_args.kwargs["mcp_payload"])
-        pipeline.assert_not_called()
+        self.assertFalse(hasattr(operations_service, "webflow_service"))
 
     def test_publish_listing_worker_runs_analysis_and_skips_webflow(self):
         dev = self.add_ready_dev()
         db.update_development_fields(dev["slug"], {"status": "Resale"})
         db.save_webflow_link(
-            dev["slug"], operations_service.webflow_service.PROPERTY_COLLECTION,
+            dev["slug"], operations_service.PROPERTY_COLLECTION,
             "collection", "item", link_state="verified", verified_by="test",
         )
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            queued = operations_service.publish_listing(
-                dev["slug"], confirmation="refresh-overview:alpha", actor="test",
-                refresh_overview=True, sync_wix=False,
-            )
+        queued = operations_service.publish_listing(
+            dev["slug"], confirmation="refresh-overview:alpha", actor="test",
+            refresh_overview=True, sync_wix=False,
+        )
 
         with mock.patch.object(
             operations_service.investment_analysis_service, "run_stage",
             return_value={"status": "succeeded", "research_sources": 2},
-        ) as analysis, mock.patch.object(
-            operations_service.webflow_service, "run_property_listing_pipeline",
-        ) as pipeline:
+        ) as analysis:
             import importlib.util
             worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
             spec = importlib.util.spec_from_file_location("operations_test_worker", worker_path)
@@ -1130,7 +766,6 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(db.get_job(queued["job"]["id"])["status"], "succeeded")
         analysis.assert_called_once()
         self.assertIs(analysis.call_args.kwargs["force"], False)
-        pipeline.assert_not_called()
         self.assertEqual(result["progress"]["stage"], "complete")
         self.assertEqual(result["progress"]["investment_analysis"]["research_sources"], 2)
         self.assertEqual(len(db.list_jobs(dev_slug="alpha")), 1)
@@ -1149,34 +784,23 @@ class OperationsDbTest(unittest.TestCase):
 
         with mock.patch.object(
             operations_service.investment_analysis_service, "run_stage",
-        ) as analysis, mock.patch.object(
-            operations_service.webflow_service, "run_property_listing_pipeline",
-        ) as pipeline:
+        ) as analysis:
             resumed = operations_service.complete_listing_publication(
                 db.get_job(queued["job"]["id"]),
             )
         self.assertEqual(resumed["stage"], "complete")
         analysis.assert_not_called()
-        pipeline.assert_not_called()
 
     def test_publish_listing_worker_records_analysis_failure_without_review(self):
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            queued = operations_service.publish_listing(
-                dev["slug"], confirmation="publish-listing:alpha", actor="test",
-            )
+        queued = operations_service.publish_listing(
+            dev["slug"], confirmation="publish-listing:alpha", actor="test",
+        )
 
         with mock.patch.object(
             operations_service.investment_analysis_service, "run_stage",
             side_effect=RuntimeError("analysis exploded"),
-        ), mock.patch.object(
-            operations_service.webflow_service, "run_property_listing_pipeline",
-        ) as pipeline:
+        ):
             import importlib.util
             worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
             spec = importlib.util.spec_from_file_location("operations_analysis_failure_worker", worker_path)
@@ -1194,19 +818,12 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(db.list_review_cases(status="open", dev_slug="alpha"), [])
         self.assertIsNotNone(db.get_latest_publication_revision("alpha", "mcp"))
         self.assertIsNone(db.get_latest_publication_revision("alpha", "webflow"))
-        pipeline.assert_not_called()
 
     def test_publish_listing_worker_reviews_changed_source_snapshot(self):
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            queued = operations_service.publish_listing(
-                dev["slug"], confirmation="publish-listing:alpha", actor="test",
-            )
+        queued = operations_service.publish_listing(
+            dev["slug"], confirmation="publish-listing:alpha", actor="test",
+        )
 
         db.upsert_document({
             "dev_slug": "alpha", "drive_file_id": "image-0",
@@ -1432,14 +1049,13 @@ class OperationsDbTest(unittest.TestCase):
              mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
              mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
              mock.patch("mcp_server.sync.sync_development", return_value={}), \
-             mock.patch("mcp_server.webflow_service.patch_linked_content") as patch_webflow, \
              mock.patch.object(operations_service, "queue_automatic_listing_update",
                                return_value={"status": "queued"}):
             result = scanner_service.run_cycle(run["id"])
 
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["auto_updates_queued"], 1)
-        patch_webflow.assert_not_called()
+        self.assertFalse(hasattr(scanner_service, "webflow_service"))
 
     def test_missing_field_filter_uses_validation_codes(self):
         dev = self.add_ready_dev()
@@ -1460,7 +1076,7 @@ class OperationsDbTest(unittest.TestCase):
     def test_casamigo_only_item_is_eligible_for_automatic_update(self):
         dev = self.add_ready_dev()
         db.save_webflow_link(
-            dev["slug"], operations_service.CASAMIGO_PROPERTY_COLLECTION,
+            dev["slug"], operations_service.PROPERTY_COLLECTION,
             "property-collection", "casamigo-item", link_state="verified",
             verified_by="test",
         )
@@ -1476,7 +1092,7 @@ class OperationsDbTest(unittest.TestCase):
 
         self.assertEqual(result["status"], "queued")
         # The local identity row is read, never rewritten by the gate.
-        link = db.get_webflow_link(dev["slug"], operations_service.CASAMIGO_PROPERTY_COLLECTION)
+        link = db.get_webflow_link(dev["slug"], operations_service.PROPERTY_COLLECTION)
         self.assertEqual(link["item_id"], "casamigo-item")
 
     def test_susi_only_link_is_eligible_for_automatic_update(self):
@@ -1523,7 +1139,7 @@ class OperationsDbTest(unittest.TestCase):
         """A pipeline-created link that was never published is not live."""
         dev = self.add_ready_dev()
         db.save_webflow_link(
-            dev["slug"], operations_service.CASAMIGO_PROPERTY_COLLECTION,
+            dev["slug"], operations_service.PROPERTY_COLLECTION,
             "property-collection", "staged-item", link_state="verified",
             match_method="property_pipeline_create", verified_by="test",
         )
@@ -1531,37 +1147,25 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(consumers["casamigo"], False)
 
     def test_automatic_update_eligibility_attempts_no_http(self):
-        """Webflow is disengaged: eligibility is a local DB read only."""
+        """Eligibility is a local DB read; no integration client is involved."""
         dev = self.add_ready_dev()
         db.save_wix_link(
             dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
             collection_id=config.WIX_LISTINGS_COLLECTION,
             item_id="wix-item", link_state="linked",
         )
-
-        def _explode(*args, **kwargs):
-            raise AssertionError("an HTTP call was attempted from the publication gate")
-
-        with mock.patch.object(webflow_service, "_fetch_property_items", side_effect=_explode) as fetch, \
-             mock.patch.object(webflow_service, "_request_with_retry", side_effect=_explode), \
-             mock.patch.object(webflow_service, "_property_item_match", side_effect=_explode), \
-             mock.patch.object(operations_service, "_auto_link_property_items", side_effect=_explode), \
-             mock.patch.object(operations_service, "_recover_exact_published_property_link", side_effect=_explode), \
-             mock.patch.object(webflow_service.requests, "get", side_effect=_explode), \
-             mock.patch.object(webflow_service.requests, "post", side_effect=_explode), \
-             mock.patch.object(webflow_service.requests, "patch", side_effect=_explode), \
-             mock.patch.object(
-                 operations_service, "listing_publication_preflight",
-                 return_value={"ready": True, "mcp_draft": {
-                     "id": "draft-3", "revision": 1, "content_hash": "hash-3",
-                 }},
-             ):
+        with mock.patch.object(
+            operations_service, "listing_publication_preflight",
+            return_value={"ready": True, "mcp_draft": {
+                "id": "draft-3", "revision": 1, "content_hash": "hash-3",
+            }},
+        ):
             consumers = operations_service.live_consumer_items(dev["slug"])
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
         self.assertEqual(consumers, {"wix": True, "casamigo": False})
         self.assertEqual(result["status"], "queued")
-        fetch.assert_not_called()
+        self.assertFalse(hasattr(operations_service, "webflow_service"))
 
 
 if __name__ == "__main__":

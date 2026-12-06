@@ -2,8 +2,8 @@
 """Small local-only MCP catalog admin UI.
 
 The UI searches Google for candidate places and lets a human confirm the point
-before saving coordinates to MCP. Explicit sync actions can write Property
-Listings items to Webflow; routine catalog jobs remain read-only for Webflow.
+before saving coordinates to MCP. Listing publication runs through the
+Operations desk; this legacy surface only reviews catalog records.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import catalog, config, db  # noqa: E402
 from mcp_server import development_service, job_service, mapping_service  # noqa: E402
-from mcp_server import operations_service, price_trends, scanner_report, validation, webflow_service, wix_service  # noqa: E402
+from mcp_server import operations_service, price_trends, scanner_report, validation, wix_service  # noqa: E402
 
 
 app = FastAPI(title="MCP Admin")
@@ -97,16 +97,7 @@ def _dev_view(dev: dict) -> dict:
     scan_state = db.get_drive_scan_state(dev["slug"]) or {}
     mappings = db.list_drive_mappings(dev["slug"])
     review_cases = db.list_review_cases(dev_slug=dev["slug"], limit=100)
-    webflow_links = db.list_webflow_links(dev_slug=dev["slug"])
     readiness = validation.validate_development(dev, structured)
-    property_links = [
-        link for link in webflow_links
-        if link.get("collection_kind") == webflow_service.PROPERTY_COLLECTION
-    ]
-    mcp_links = [
-        link for link in webflow_links
-        if link.get("collection_kind") == webflow_service.MCP_COLLECTION
-    ]
     return {
         "dev": dev,
         "docs": docs,
@@ -114,11 +105,6 @@ def _dev_view(dev: dict) -> dict:
         "scan_state": scan_state,
         "mappings": mappings,
         "review_cases": review_cases,
-        "webflow_links": webflow_links,
-        "property_links": property_links,
-        "mcp_links": mcp_links,
-        "property_sync_configured": webflow_service.property_configured(),
-        "property_listing_match": webflow_service.property_listing_match_data(dev["slug"]),
         "readiness": readiness,
         "location_url": _location_url(dev),
         "map_embed_url": _map_embed_url(dev),
@@ -208,8 +194,6 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None, *,
     mappings = db.list_drive_mappings(slug)
     current_mapping = next((m for m in mappings if m.get("is_current")), None)
     latest_mapping = mappings[0] if mappings else None
-    mcp_link = db.get_webflow_link(slug, webflow_service.MCP_COLLECTION)
-    property_link = db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION)
     source_review_cases = [case for case in (review_cases or []) if case.get("case_type") in {
         "duplicate_root", "shared_parent", "identity_mismatch", "empty_source",
         "pipeline_failure", "unreachable_source",
@@ -230,13 +214,9 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None, *,
         and checks.get("amenities")
     )
     location_complete = _has_coords(dev)
-    property_linked = bool(
-        property_link
-        and property_link.get("link_state") in webflow_service.REVIEWED_LINK_STATES
-    )
     lifecycle_ok = (dev.get("lifecycle_state") or "active") in {"candidate", "active"}
-    # A missing Property Listing is an actionable create operation, not a
-    # readiness failure. Data, location, and lifecycle remain the safety gate.
+    # Publication readiness is decided by the Operations desk; this queue only
+    # reports whether the catalog record has the data a listing needs.
     ready = data_complete and location_complete and lifecycle_ok
 
     detail_href = _dev_detail_path(slug, return_to)
@@ -301,9 +281,7 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None, *,
         location_detail = "Coordinates needed"
 
     if ready:
-        sync_detail = "Property Listing linked" if property_linked else "Ready to publish"
-    elif property_linked:
-        sync_detail = "Property Listing linked; blocked by readiness"
+        sync_detail = "Ready for the Operations publication flow"
     elif not lifecycle_ok:
         sync_detail = "Lifecycle review required"
     else:
@@ -320,23 +298,16 @@ def _dashboard_row(dev: dict, review_cases: list[dict] | None = None, *,
         "location_complete": location_complete,
         "location_label": "Complete" if location_complete else "Needs location",
         "location_detail": location_detail,
-         "webflow_linked": property_linked,
-        "mcp_linked": bool(
-            mcp_link and mcp_link.get("link_state") in webflow_service.REVIEWED_LINK_STATES
-        ),
         "ready": ready,
         "sync_detail": sync_detail,
-         "last_sync_status": (property_link or {}).get("last_sync_status"),
-         "publication_action": publication_action,
-         "detail_href": detail_href,
-         "operations_href": operations_href,
-         "fixes": fixes,
+        "publication_action": publication_action,
+        "detail_href": detail_href,
+        "operations_href": operations_href,
+        "fixes": fixes,
         "next_action": fixes[0]["label"] if fixes else "Ready to sync",
         "document_count": len(docs),
         "source_health": source_health,
         "source_review_cases": [_public_row(case) for case in source_review_cases],
-        "webflow_link": property_link,
-        "mcp_webflow_link": mcp_link,
     }
 
 
@@ -351,23 +322,6 @@ def _dashboard_context(request: Request | None, *, error: str | None = None,
     # when many newer cases push it past the first page of the queue.
     cases = db.list_review_cases(status="open", limit=2000)
     jobs = db.list_jobs(limit=100000)
-    property_match_enabled = webflow_service.property_configured()
-    property_items = None
-    property_links = None
-    property_owner_map = None
-    property_match_error = None
-    if property_match_enabled:
-        try:
-            property_items = webflow_service._fetch_property_items()
-            property_links = db.list_webflow_links(
-                collection_kind=webflow_service.PROPERTY_COLLECTION,
-                limit=100000,
-            )
-            property_owner_map = webflow_service._property_listing_owner_map(
-                property_links,
-            )
-        except Exception:
-            property_match_error = "Property Listings could not be loaded right now."
     lifecycle = {}
     health = {}
     data_state = {}
@@ -406,31 +360,6 @@ def _dashboard_context(request: Request | None, *, error: str | None = None,
         not row["ready"], not row["data_complete"],
         not row["location_complete"], row["name"].lower(),
     ))
-    for row in rows:
-        if not property_match_enabled:
-            row["property_listing_match"] = {
-                "status": "disabled", "dev_slug": row["slug"],
-                "current": None, "candidates": [],
-            }
-        elif property_match_error:
-            row["property_listing_match"] = {
-                "status": "error", "dev_slug": row["slug"],
-                "current": None, "candidates": [],
-                "reason": property_match_error,
-            }
-        else:
-            try:
-                row["property_listing_match"] = webflow_service.property_listing_match_data(
-                    row["slug"], property_items=property_items,
-                    property_links=property_links, owner_map=property_owner_map,
-                    limit=3,
-                )
-            except Exception:
-                row["property_listing_match"] = {
-                    "status": "error", "dev_slug": row["slug"],
-                    "current": None, "candidates": [],
-                    "reason": "Property Listing review is unavailable for this record.",
-                }
     return {
         "request": request,
         "devs": devs,
@@ -502,14 +431,6 @@ def _return_path(value: str | None, default: str) -> str:
     query = urlencode(params)
     suffix = f"#{parsed.fragment}" if parsed.fragment else ""
     return f"/operations?{query}{suffix}" if query else f"/operations{suffix}"
-
-
-def _property_review_redirect(path: str, key: str, message: str,
-                             anchor: str = "") -> RedirectResponse:
-    separator = "&" if "?" in path else "?"
-    return RedirectResponse(
-        f"{path}{separator}{key}={quote(message)}{anchor}", status_code=303,
-    )
 
 
 def _parse_location(body: bytes) -> tuple[float, float, str | None]:
@@ -904,21 +825,6 @@ async def enqueue_job_api(request: Request, slug: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/webflow-links")
-async def link_webflow_api(request: Request) -> dict:
-    _init()
-    payload = await _json_body(request)
-    try:
-        return webflow_service.link_existing(
-            payload.get("dev_slug", ""), payload.get("collection_kind", ""),
-            payload.get("collection_id", ""), payload.get("item_id", ""),
-            match_method=payload.get("match_method") or "reviewed",
-            actor=payload.get("actor") or "local-admin",
-        )
-    except (TypeError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @app.post("/api/review-cases/{case_id}/resolve")
 async def resolve_case_api(request: Request, case_id: int) -> dict:
     _init()
@@ -1050,46 +956,6 @@ def ops_development_timeline_api(slug: str, limit: int = 200) -> dict:
         "events": db.list_change_events(dev_slug=slug, limit=limit),
         "jobs": operations_service.jobs(dev_slug=slug),
     })
-
-
-@app.get("/api/ops/developments/{slug}/webflow-match")
-def ops_webflow_match_api(slug: str, limit: int = 10) -> dict:
-    _ops_init()
-    try:
-        return operations_service.envelope(
-            operations_service.webflow_match_data(slug, limit=limit),
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-
-
-@app.post("/api/ops/developments/{slug}/webflow-match/link")
-async def ops_webflow_match_link_api(request: Request, slug: str) -> dict:
-    _ops_init()
-    payload = await _json_body(request)
-    try:
-        result = operations_service.link_webflow_candidate(
-            slug, payload.get("item_id", ""),
-            replace=payload.get("replace_existing") is True,
-            actor=payload.get("actor") or "local-admin",
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-    return operations_service.envelope(result)
-
-
-@app.post("/api/ops/developments/{slug}/webflow-match/decision")
-async def ops_webflow_match_decision_api(request: Request, slug: str) -> dict:
-    _ops_init()
-    payload = await _json_body(request)
-    try:
-        result = operations_service.decide_webflow_candidate(
-            slug, payload.get("item_id", ""), payload.get("decision", ""),
-            actor=payload.get("actor") or "local-admin",
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-    return operations_service.envelope(result)
 
 
 @app.get("/api/ops/events")
@@ -1405,67 +1271,6 @@ async def ops_mcp_publish_api(request: Request, slug: str) -> JSONResponse:
     return JSONResponse(operations_service.envelope(result), status_code=202)
 
 
-@app.get("/api/ops/developments/{slug}/drafts/webflow")
-def ops_webflow_draft_api(slug: str) -> dict:
-    _ops_init()
-    try:
-        return operations_service.envelope(operations_service.get_webflow_draft(slug))
-    except ValueError as exc:
-        raise _ops_http_error(exc) from exc
-
-
-@app.post("/api/ops/developments/{slug}/drafts/webflow/generate")
-async def ops_webflow_generate_api(request: Request, slug: str) -> dict:
-    _ops_init()
-    payload = await _json_body(request)
-    try:
-        result = operations_service.generate_webflow_draft(
-            slug, actor=payload.get("actor") or "local-admin",
-            expected_revision=payload.get("revision"),
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-    return operations_service.envelope({"draft": result})
-
-
-@app.patch("/api/ops/developments/{slug}/drafts/webflow")
-async def ops_webflow_save_api(request: Request, slug: str) -> dict:
-    _ops_init()
-    payload = await _json_body(request)
-    try:
-        result = operations_service.save_webflow_draft(
-            slug, revision=int(payload.get("revision", 0)),
-            overrides=payload.get("overrides") or {},
-            actor=payload.get("actor") or "local-admin",
-        )
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-    return operations_service.envelope({"draft": result})
-
-
-@app.get("/api/ops/developments/{slug}/drafts/webflow/diff")
-def ops_webflow_diff_api(slug: str) -> dict:
-    _ops_init()
-    try:
-        draft = operations_service.get_webflow_draft(slug)
-        link = db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION)
-        remote = None
-        if link and webflow_service.property_configured():
-            items = webflow_service._fetch_property_items()
-            remote = next((item for item in items if item.get("id") == link.get("item_id")), None)
-        proposed = (draft.get("effective_payload") or {}).get("fields") or {}
-        current = (remote or {}).get("fieldData") or {}
-        diff = {
-            key: {"proposed": value, "current": current.get(key)}
-            for key, value in proposed.items()
-            if current.get(key) != value
-        }
-        return operations_service.envelope({"draft": draft, "remote": remote,
-                                             "diff": diff})
-    except Exception as exc:
-        raise _ops_http_error(exc) from exc
-
-
 @app.post("/api/ops/developments/{slug}/publish-listing")
 async def ops_publish_listing_api(request: Request, slug: str) -> JSONResponse:
     _ops_init()
@@ -1659,97 +1464,6 @@ async def quick_publish_property_listings_form(request: Request):
         f"{return_to}{'&' if '?' in return_to else '?'}notice={quote('Listings: ' + ', '.join(summary))}",
         status_code=303,
     )
-
-
-@app.post("/dev/{slug}/webflow-link")
-async def link_webflow_form(request: Request, slug: str):
-    _init()
-    values = _form_values(await request.body())
-    return_to = _return_path(values.get("return_to"), f"/dev/{slug}")
-    try:
-        webflow_service.link_existing(
-            slug,
-            values.get("collection_kind") or webflow_service.MCP_COLLECTION,
-            values.get("collection_id", ""),
-            values.get("item_id", ""),
-            match_method="reviewed",
-            actor="local-admin",
-        )
-        return RedirectResponse(
-            f"{return_to}{'&' if '?' in return_to else '?'}notice={quote('Webflow item linked')}", status_code=303,
-        )
-    except (TypeError, ValueError, RuntimeError) as exc:
-        return _redirect_error(f"{return_to}#webflow", exc)
-
-
-@app.post("/dev/{slug}/property-listing/remap")
-async def remap_property_listing_form(request: Request, slug: str):
-    _init()
-    values = _form_values(await request.body())
-    item_id = values.get("item_id", "")
-    replace_existing = values.get("replace_existing") == "1"
-    return_to = _return_path(values.get("return_to"), f"/dev/{slug}")
-    anchor = "#webflow" if return_to == f"/dev/{slug}" else ""
-    expected_confirmation = (
-        f"replace:{slug}:{item_id}" if replace_existing
-        else f"remap:{slug}:{item_id}"
-    )
-    if values.get("confirmation") != expected_confirmation:
-        return _property_review_redirect(
-            return_to, "error", f"Type {expected_confirmation} to confirm this remap",
-            anchor,
-        )
-    try:
-        result = webflow_service.remap_property_listing(
-            slug, item_id, replace=replace_existing, actor="local-admin",
-        )
-        if result.get("reassigned_from"):
-            message = f"Property Listing reassigned from {result['reassigned_from']}"
-        else:
-            message = "Property Listing remapped"
-        return _property_review_redirect(return_to, "notice", message, anchor)
-    except (TypeError, ValueError, RuntimeError) as exc:
-        return _property_review_redirect(return_to, "error", str(exc), anchor)
-
-
-@app.post("/dev/{slug}/property-listing/decision")
-async def property_listing_decision_form(request: Request, slug: str):
-    _init()
-    values = _form_values(await request.body())
-    item_id = values.get("item_id", "")
-    decision = values.get("decision", "")
-    return_to = _return_path(values.get("return_to"), f"/dev/{slug}")
-    anchor = "#webflow" if return_to == f"/dev/{slug}" else ""
-    expected_confirmation = f"{decision}:{slug}:{item_id}"
-    if decision not in {"distinct", "restore"}:
-        return _property_review_redirect(
-            return_to, "error", "Unknown Property Listing review decision", anchor,
-        )
-    if values.get("confirmation") != expected_confirmation:
-        return _property_review_redirect(
-            return_to, "error", f"Type {expected_confirmation} to confirm this decision",
-            anchor,
-        )
-    try:
-        # Use the operations boundary here as well as from the JS operations
-        # desk. The low-level matcher records the decision, but the operations
-        # handler also resolves/resumes a publication job paused on duplicate
-        # review and refreshes the durable publication projection.
-        result = operations_service.decide_webflow_candidate(
-            slug, item_id, decision, actor="local-admin",
-        )
-        resumed = result.get("resumed_jobs") or []
-        if result.get("status") == "excluded":
-            message = (
-                "Candidate marked as a separate listing; publication resumed"
-                if resumed
-                else "Candidate marked as a separate listing; the pipeline can create a new item"
-            )
-        else:
-            message = "Candidate restored for review"
-        return _property_review_redirect(return_to, "notice", message, anchor)
-    except (TypeError, ValueError, RuntimeError) as exc:
-        return _property_review_redirect(return_to, "error", str(exc), anchor)
 
 
 @app.post("/dev/{slug}/archive")

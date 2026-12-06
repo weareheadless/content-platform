@@ -55,11 +55,10 @@
 
   <section class="queue-list" aria-label="Development sync queue">
     <div class="queue-columns" aria-hidden="true">
-      <span>Development</span><span>Data</span><span>Location</span><span>Webflow</span><span>Action</span>
+      <span>Development</span><span>Data</span><span>Location</span><span>Publication</span><span>Action</span>
     </div>
      {% for row in rows %}
     <article class="sync-row{% if row.ready %} is-ready{% else %} is-blocked{% endif %}">
-      {% set property_review = row.property_listing_match|default({}, true) %}
       {% set publication_action = row.publication_action|default({}, true) %}
       <div class="record-cell">
          <a class="record-link" href="{{ row.detail_href }}">
@@ -80,29 +79,12 @@
 
       <div class="status-cell status-sync">
          <span class="status-mark{% if row.ready %} good{% endif %}" aria-hidden="true">{% if row.ready %}&#10003;{% else %}!{% endif %}</span>
-          <span class="status-copy"><strong>Webflow</strong><b>{% if property_review.candidates %}Potential duplicate{% elif publication_action.state %}{{ publication_action.label }}{% elif row.ready %}Ready{% elif row.webflow_linked %}Blocked{% else %}Needs link{% endif %}</b><small>{% if property_review.candidates %}{{ property_review.candidates|length }} existing candidate{{ '' if property_review.candidates|length == 1 else 's' }} to review. {% elif property_review.status == 'error' %}Duplicate review unavailable. {% endif %}{{ row.sync_detail }}</small></span>
+          <span class="status-copy"><strong>Publication</strong><b>{% if publication_action.state %}{{ publication_action.label }}{% elif row.ready %}Ready{% else %}Blocked{% endif %}</b><small>{{ row.sync_detail }}</small></span>
       </div>
 
       <div class="action-cell">
         {% if row.ready %}
-         {% if property_review.candidates|length == 1 %}
-           {% set primary_candidate = property_review.candidates[0] %}
-            <form method="post" action="/dev/{{ row.slug }}/property-listing/remap" onsubmit="return confirm('Use this existing Property Listing for this development?');">
-              <input type="hidden" name="item_id" value="{{ primary_candidate.item_id }}">
-              <input type="hidden" name="return_to" value="{{ return_to }}">
-             {% if primary_candidate.linked_to_dev_slug %}
-             <input type="hidden" name="confirmation" value="replace:{{ row.slug }}:{{ primary_candidate.item_id }}">
-             <input type="hidden" name="replace_existing" value="1">
-             {% else %}
-             <input type="hidden" name="confirmation" value="remap:{{ row.slug }}:{{ primary_candidate.item_id }}">
-             {% endif %}
-             <button class="button{% if primary_candidate.linked_to_dev_slug %} danger{% else %} secondary{% endif %}" type="submit">Map candidate below</button>
-           </form>
-           <small class="action-meta">Maps the top candidate, then returns the next pipeline action.</small>
-           {% elif property_review.candidates %}
-           <a class="button secondary" href="#duplicates-{{ row.slug }}">Review candidates below</a>
-           <small class="action-meta">Choose an existing item before running the pipeline.</small>
-           {% elif publication_action.state in ['ready', 'failed', 'review_required', 'publishing', 'published'] %}
+          {% if publication_action.state in ['ready', 'failed', 'review_required', 'publishing', 'published'] %}
             {% if publication_action.state in ['ready', 'failed'] %}
             <form method="post" action="/dashboard/property-listings/publish">
               <input type="hidden" name="dev_slug" value="{{ row.slug }}">
@@ -117,10 +99,9 @@
             <button class="button sync-button" type="button" disabled>{{ publication_action.label }}</button>
             <small class="action-meta">The Operations desk will update this state automatically.</small>
             {% endif %}
-           {% else %}
-           <a class="button sync-button" href="{{ row.operations_href }}">Open Operations <span aria-hidden="true">&#8594;</span></a>
-         {% endif %}
-        {% if row.last_sync_status %}<small class="action-meta">{{ row.last_sync_status|replace('_', ' ') }}</small>{% endif %}
+          {% else %}
+          <a class="button sync-button" href="{{ row.operations_href }}">Open Operations <span aria-hidden="true">&#8594;</span></a>
+        {% endif %}
         {% else %}
         <span class="next-label">Next step</span>
         <strong class="next-action">{{ row.next_action }}</strong>
@@ -143,76 +124,6 @@
               <button class="button secondary small-button" type="submit">{{ fix.label }}</button>
             </form>
             {% endif %}
-          {% endfor %}
-        </div>
-      </div>
-      {% endif %}
-      {% if property_review.status == 'ok' and property_review.candidates %}
-      <div id="duplicates-{{ row.slug }}" class="duplicate-strip">
-        <div class="duplicate-heading">
-          <span class="fix-title">Potential duplicate</span>
-          <small>Map an existing listing, or keep it separate. Nothing is created or published by these review actions.</small>
-        </div>
-        <div class="duplicate-list">
-          {% for candidate in property_review.candidates %}
-          <div class="duplicate-candidate">
-            <div class="duplicate-main">
-              <b>{{ candidate.name }}</b>
-              <small>{{ candidate.location or "Location needs confirmation" }}{% if candidate.slug %} / {{ candidate.slug }}{% endif %}</small>
-              <small>{{ candidate.match_reason }}</small>
-              {% if candidate.linked_to_dev_slug %}<small class="candidate-warning">Currently linked to {{ candidate.linked_to_dev_name }} ({{ candidate.linked_to_dev_slug }})</small>{% endif %}
-            </div>
-            <span class="badge candidate-{{ candidate.confidence }}">{{ candidate.confidence }} / {{ (candidate.score * 100)|round|int }}%</span>
-            {% if candidate.is_current %}
-            <span class="muted">Current link</span>
-            {% else %}
-            <form method="post" action="/dev/{{ row.slug }}/property-listing/remap" class="dashboard-remap-form" onsubmit="return confirm('Use this existing Property Listing for this development?');">
-              <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
-               <input type="hidden" name="return_to" value="{{ return_to }}">
-              {% if candidate.linked_to_dev_slug %}
-              <input type="hidden" name="confirmation" value="replace:{{ row.slug }}:{{ candidate.item_id }}">
-              <input type="hidden" name="replace_existing" value="1">
-              <button class="button danger" type="submit">Replace existing link</button>
-              {% else %}
-              <input type="hidden" name="confirmation" value="remap:{{ row.slug }}:{{ candidate.item_id }}">
-              <button class="button secondary" type="submit">Map to this item</button>
-              {% endif %}
-            </form>
-            <form method="post" action="/dev/{{ row.slug }}/property-listing/decision" class="dashboard-remap-form secondary-candidate-form" onsubmit="return confirm('Keep this candidate separate and allow a new Property Listing to be created?');">
-              <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
-              <input type="hidden" name="decision" value="distinct">
-              <input type="hidden" name="confirmation" value="distinct:{{ row.slug }}:{{ candidate.item_id }}">
-               <input type="hidden" name="return_to" value="{{ return_to }}">
-              <button class="button secondary" type="submit">Keep separate</button>
-            </form>
-            {% endif %}
-          </div>
-          {% endfor %}
-        </div>
-      </div>
-      {% endif %}
-      {% if property_review.status == 'ok' and property_review.excluded_candidates %}
-      <div class="duplicate-strip excluded-strip">
-        <div class="duplicate-heading">
-          <span class="fix-title">Marked as separate</span>
-          <small>The pipeline is allowed to create a new listing for this record.</small>
-        </div>
-        <div class="duplicate-list">
-          {% for candidate in property_review.excluded_candidates %}
-          <div class="duplicate-candidate excluded-candidate">
-            <div class="duplicate-main">
-              <b>{{ candidate.name }}</b>
-              <small>{{ candidate.location or "Location needs confirmation" }}{% if candidate.slug %} / {{ candidate.slug }}{% endif %}</small>
-              <small>{{ candidate.decision_reason or "Marked as a separate listing" }}</small>
-            </div>
-            <form method="post" action="/dev/{{ row.slug }}/property-listing/decision" class="dashboard-remap-form" onsubmit="return confirm('Restore this candidate for duplicate review?');">
-              <input type="hidden" name="item_id" value="{{ candidate.item_id }}">
-              <input type="hidden" name="decision" value="restore">
-              <input type="hidden" name="confirmation" value="restore:{{ row.slug }}:{{ candidate.item_id }}">
-               <input type="hidden" name="return_to" value="{{ return_to }}">
-              <button class="button secondary" type="submit">Review again</button>
-            </form>
-          </div>
           {% endfor %}
         </div>
       </div>

@@ -174,16 +174,6 @@ class OperationsWebTest(unittest.TestCase):
         self.assertEqual(response.json()["schema_version"], "scanner.daily.v1")
         summary.assert_called_once_with(report_date="2026-09-21")
 
-    def test_webflow_match_endpoint_exposes_review_state(self):
-        with mock.patch.object(admin, "_ops_init"), \
-             mock.patch.object(
-                 admin.operations_service, "webflow_match_data",
-                 return_value={"status": "ok", "match_state": "ambiguous", "candidates": [{"item_id": "one"}]},
-             ):
-            response = self.client.get("/api/ops/developments/alpha/webflow-match")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["match_state"], "ambiguous")
-
     def test_wix_preview_endpoint_is_read_only_and_returns_fields(self):
         preview = {
             "dev_slug": "alpha", "can_sync": False,
@@ -293,21 +283,6 @@ class OperationsWebTest(unittest.TestCase):
         self.assertEqual(response.json()["draft"]["revision"], 3)
         generate.assert_called_once_with(
             "alpha", actor="local-admin", expected_revision=2,
-        )
-
-    def test_webflow_match_link_is_an_explicit_review_action(self):
-        with mock.patch.object(admin, "_ops_init"), \
-             mock.patch.object(
-                 admin.operations_service, "link_webflow_candidate",
-                 return_value={"status": "remapped", "item_id": "property-one"},
-             ) as link:
-            response = self.client.post(
-                "/api/ops/developments/alpha/webflow-match/link",
-                json={"item_id": "property-one", "replace_existing": True},
-            )
-        self.assertEqual(response.status_code, 200)
-        link.assert_called_once_with(
-            "alpha", "property-one", replace=True, actor="local-admin",
         )
 
     def test_retired_webflow_endpoints_are_gone(self):

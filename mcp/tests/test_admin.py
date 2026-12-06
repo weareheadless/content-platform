@@ -63,7 +63,6 @@ class AdminPageTest(unittest.TestCase):
              mock.patch.object(admin.db, "get_drive_scan_state", return_value={}), \
              mock.patch.object(admin.db, "get_documents", return_value=[]), \
              mock.patch.object(admin.db, "list_drive_mappings", return_value=[]), \
-             mock.patch.object(admin.db, "get_webflow_link", return_value=None), \
              mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
              mock.patch.object(admin.validation, "validate_development", return_value=validation_result):
             response = self.client.get("/catalog-maintenance")
@@ -84,7 +83,6 @@ class AdminPageTest(unittest.TestCase):
             "id": 1, "is_current": True, "mapping_state": "verified",
             "folder_kind": "development_root",
         }
-        link = {"link_state": "verified", "last_sync_status": None}
         validation_result = {
             "checks": {"price_or_description": True, "amenities": True},
         }
@@ -94,7 +92,6 @@ class AdminPageTest(unittest.TestCase):
              mock.patch.object(admin.db, "get_drive_scan_state", return_value={"source_health": "healthy"}), \
              mock.patch.object(admin.db, "get_documents", return_value=[{"id": 1}]), \
              mock.patch.object(admin.db, "list_drive_mappings", return_value=[mapping]), \
-             mock.patch.object(admin.db, "get_webflow_link", return_value=link), \
              mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
              mock.patch.object(admin.validation, "validate_development", return_value=validation_result):
             response = self.client.get("/catalog-maintenance")
@@ -130,10 +127,8 @@ class AdminPageTest(unittest.TestCase):
              mock.patch.object(admin.db, "get_drive_scan_state", return_value={"source_health": "healthy"}), \
              mock.patch.object(admin.db, "get_documents", return_value=[{"id": 1}]), \
              mock.patch.object(admin.db, "list_drive_mappings", return_value=[mapping]), \
-             mock.patch.object(admin.db, "get_webflow_link", return_value=None), \
              mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
-             mock.patch.object(admin.validation, "validate_development", return_value=validation_result), \
-             mock.patch.object(admin.webflow_service, "property_configured", return_value=False):
+             mock.patch.object(admin.validation, "validate_development", return_value=validation_result):
             response = self.client.get("/catalog-maintenance", params={"q": "Demo", "view": "ready"})
 
         self.assertEqual(response.status_code, 200)
@@ -142,7 +137,7 @@ class AdminPageTest(unittest.TestCase):
         self.assertIn('action="/dashboard/property-listings/publish"', response.text)
         self.assertNotIn("Quick actions", response.text)
 
-    def test_dashboard_shows_property_duplicate_remap(self):
+    def test_dashboard_hands_publication_to_operations(self):
         dev = {
             "slug": "demo", "name": "Demo", "location": "Tulum",
             "lifecycle_state": "active", "data_state": "current",
@@ -155,64 +150,12 @@ class AdminPageTest(unittest.TestCase):
         validation_result = {
             "checks": {"price_or_description": True, "amenities": True},
         }
-        review = {
-            "status": "ok", "current": None,
-            "candidates": [{
-                "item_id": "property-1", "name": "Demo Homes",
-                "slug": "demo-homes-tulum", "location": "Tulum",
-                "match_reason": "same normalized name; same location: Tulum",
-                "confidence": "high", "score": 0.99,
-                "is_current": False, "linked_to_dev_slug": None,
-                "linked_to_dev_name": None,
-            }],
-        }
         with mock.patch.object(admin.db, "list_developments", return_value=[dev]), \
              mock.patch.object(admin.db, "list_review_cases", return_value=[]), \
              mock.patch.object(admin.db, "list_jobs", return_value=[]), \
              mock.patch.object(admin.db, "get_drive_scan_state", return_value={"source_health": "healthy"}), \
              mock.patch.object(admin.db, "get_documents", return_value=[{"id": 1}]), \
              mock.patch.object(admin.db, "list_drive_mappings", return_value=[mapping]), \
-             mock.patch.object(admin.db, "get_webflow_link", return_value=None), \
-             mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
-             mock.patch.object(admin.validation, "validate_development", return_value=validation_result), \
-             mock.patch.object(admin.webflow_service, "property_configured", return_value=True), \
-             mock.patch.object(admin.webflow_service, "_fetch_property_items", return_value=[]), \
-             mock.patch.object(admin.db, "list_webflow_links", return_value=[]), \
-             mock.patch.object(admin.webflow_service, "property_listing_match_data", return_value=review):
-            response = self.client.get("/catalog-maintenance")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("Potential duplicate", response.text)
-        self.assertIn("Map candidate below", response.text)
-        self.assertIn("Map to this item", response.text)
-        self.assertIn("/dev/demo/property-listing/remap", response.text)
-        self.assertIn("remap:demo:property-1", response.text)
-
-    def test_dashboard_hands_publication_to_operations_without_property_link(self):
-        dev = {
-            "slug": "demo", "name": "Demo", "location": "Tulum",
-            "lifecycle_state": "active", "data_state": "current",
-            "gmaps_lat": 20.21, "gmaps_lng": -87.46,
-        }
-        mapping = {
-            "id": 1, "is_current": True, "mapping_state": "verified",
-            "folder_kind": "development_root",
-        }
-        mcp_link = {"link_state": "verified", "last_sync_status": None}
-        validation_result = {
-            "checks": {"price_or_description": True, "amenities": True},
-        }
-
-        def link_for(dev_slug, collection_kind):
-            return mcp_link if collection_kind == admin.webflow_service.MCP_COLLECTION else None
-
-        with mock.patch.object(admin.db, "list_developments", return_value=[dev]), \
-             mock.patch.object(admin.db, "list_review_cases", return_value=[]), \
-             mock.patch.object(admin.db, "list_jobs", return_value=[]), \
-             mock.patch.object(admin.db, "get_drive_scan_state", return_value={"source_health": "healthy"}), \
-             mock.patch.object(admin.db, "get_documents", return_value=[{"id": 1}]), \
-             mock.patch.object(admin.db, "list_drive_mappings", return_value=[mapping]), \
-             mock.patch.object(admin.db, "get_webflow_link", side_effect=link_for), \
              mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
              mock.patch.object(admin.validation, "validate_development", return_value=validation_result):
             response = self.client.get("/catalog-maintenance")
@@ -242,7 +185,6 @@ class AdminPageTest(unittest.TestCase):
              mock.patch.object(admin.db, "get_drive_scan_state", return_value={}), \
              mock.patch.object(admin.db, "get_documents", return_value=[]), \
              mock.patch.object(admin.db, "list_drive_mappings", return_value=[mapping]), \
-             mock.patch.object(admin.db, "get_webflow_link", return_value=None), \
              mock.patch.object(admin.catalog, "_build_structured", return_value={}), \
              mock.patch.object(admin.validation, "validate_development", return_value={"checks": {}}):
             response = self.client.get("/catalog-maintenance")
@@ -276,86 +218,6 @@ class AdminPageTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 303)
         self.assertIn("Webflow%20is%20disengaged", response.headers["location"])
-
-    def test_property_listing_remap_requires_confirmation(self):
-        with mock.patch.object(admin.webflow_service, "remap_property_listing") as remap:
-            response = self.client.post(
-                "/dev/demo/property-listing/remap",
-                data={"item_id": "property-1", "confirmation": "wrong"},
-                follow_redirects=False,
-            )
-
-        self.assertEqual(response.status_code, 303)
-        self.assertIn("Type%20remap%3Ademo%3Aproperty-1", response.headers["location"])
-        remap.assert_not_called()
-
-    def test_property_listing_remap_passes_explicit_takeover(self):
-        with mock.patch.object(
-            admin.webflow_service, "remap_property_listing",
-            return_value={"status": "remapped", "reassigned_from": "akasha-homes"},
-        ) as remap:
-            response = self.client.post(
-                "/dev/demo/property-listing/remap",
-                data={
-                    "item_id": "property-1",
-                    "confirmation": "replace:demo:property-1",
-                    "replace_existing": "1",
-                },
-                follow_redirects=False,
-            )
-
-        self.assertEqual(response.status_code, 303)
-        self.assertIn("Property%20Listing%20reassigned", response.headers["location"])
-        remap.assert_called_once_with(
-            "demo", "property-1", replace=True, actor="local-admin",
-        )
-
-    def test_property_listing_decision_can_keep_candidate_separate(self):
-        with mock.patch.object(
-            admin.operations_service, "decide_webflow_candidate",
-            return_value={"status": "excluded", "resumed_jobs": []},
-        ) as decide:
-            response = self.client.post(
-                "/dev/demo/property-listing/decision",
-                data={
-                    "item_id": "property-1",
-                    "decision": "distinct",
-                    "confirmation": "distinct:demo:property-1",
-                    "return_to": "/dashboard",
-                },
-                follow_redirects=False,
-            )
-
-        self.assertEqual(response.status_code, 303)
-        self.assertIn("Candidate%20marked%20as%20a%20separate%20listing", response.headers["location"])
-        decide.assert_called_once_with(
-            "demo", "property-1", "distinct", actor="local-admin",
-        )
-
-    def test_property_listing_decision_resumes_paused_publication(self):
-        with mock.patch.object(
-            admin.operations_service, "decide_webflow_candidate",
-            return_value={
-                "status": "excluded",
-                "resumed_jobs": [{"id": 19, "status": "queued"}],
-            },
-        ) as decide:
-            response = self.client.post(
-                "/dev/demo/property-listing/decision",
-                data={
-                    "item_id": "property-1",
-                    "decision": "distinct",
-                    "confirmation": "distinct:demo:property-1",
-                    "return_to": "/dashboard",
-                },
-                follow_redirects=False,
-            )
-
-        self.assertEqual(response.status_code, 303)
-        self.assertIn("publication%20resumed", response.headers["location"])
-        decide.assert_called_once_with(
-            "demo", "property-1", "distinct", actor="local-admin",
-        )
 
     def test_quick_publish_uses_operations_publication_job(self):
         with mock.patch.object(admin, "_ops_init"), \

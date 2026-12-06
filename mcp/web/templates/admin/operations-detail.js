@@ -175,9 +175,9 @@
     } else if (state === "review_required") {
       detail.textContent = action.issue_count
         ? `${action.issue_count} issue${action.issue_count === 1 ? "" : "s"} must be reviewed before publication.`
-        : "Review the readiness or Property Listing match before publication.";
+        : "Review the readiness blockers before publication.";
     } else {
-      detail.textContent = "The action will validate the saved MCP snapshot, stage the Property Listing, and publish only after remote verification.";
+      detail.textContent = "The action validates the saved MCP snapshot and publishes only after remote verification.";
     }
   }
 

@@ -10,7 +10,6 @@
     focusView: initialUrl.searchParams.get("focus") || "quick",
     sort: initialUrl.searchParams.get("sort") || "quick_wins",
     quickRow: null,
-    quickMatch: null,
     locationRow: null,
   };
   state.statusFilter = initialUrl.searchParams.get("status")
@@ -336,61 +335,7 @@
     return link;
   }
 
-  function renderQuickMatch(parent, row, match) {
-    const section = make("section", "quick-action-section");
-    section.appendChild(make("h3", "", "Property Listing identity"));
-    if (!match || match.loading) {
-      section.appendChild(make("p", "quick-loading", "Checking likely existing listings…"));
-      parent.appendChild(section);
-      return;
-    }
-    if (match.status !== "ok") {
-      section.appendChild(make("p", "", match.reason || "Property Listings could not be checked right now."));
-      addQuickLink(section, "Open the record", detailUrl(row.dev_slug || row.slug));
-      parent.appendChild(section);
-      return;
-    }
-
-    const current = match.current;
-    if (current) {
-      section.appendChild(make("p", "", `Current listing: ${current.name || current.item_id}${current.location ? ` / ${current.location}` : ""}.`));
-    }
-    const candidates = match.candidates || [];
-    if (!candidates.length) {
-      section.appendChild(make("p", "", current ? "No other likely listing candidates were found." : "No likely existing listing was found."));
-      addQuickLink(section, "Open the record", detailUrl(row.dev_slug || row.slug));
-      parent.appendChild(section);
-      return;
-    }
-
-    section.appendChild(make("p", "", `${candidates.length} possible existing listing${candidates.length === 1 ? "" : "s"} found.`));
-    const list = make("div", "quick-candidate-list");
-    candidates.forEach((candidate) => {
-      const card = make("article", "quick-candidate");
-      card.appendChild(make("strong", "", candidate.name || candidate.item_id));
-      const location = [candidate.location, candidate.developer].filter(Boolean).join(" / ");
-      card.appendChild(make("small", "", `${location || "Location not available"} / ${candidate.match_reason || "candidate match"}`));
-      if (candidate.linked_to_dev_name) {
-        card.appendChild(make("small", "", `Currently linked to ${candidate.linked_to_dev_name}.`));
-      }
-      const actions = make("div", "quick-action-buttons");
-      const takeover = Boolean(candidate.linked_to_dev_slug);
-      const linkButton = make("button", "button secondary", takeover ? "Take over" : "Link this listing");
-      linkButton.type = "button";
-      linkButton.addEventListener("click", () => applyQuickMatch(row, candidate, takeover ? "takeover" : "link", linkButton));
-      actions.appendChild(linkButton);
-      const distinct = make("button", "button secondary", "Keep separate");
-      distinct.type = "button";
-      distinct.addEventListener("click", () => applyQuickMatch(row, candidate, "distinct", distinct));
-      actions.appendChild(distinct);
-      card.appendChild(actions);
-      list.appendChild(card);
-    });
-    section.appendChild(list);
-    parent.appendChild(section);
-  }
-
-  function renderQuickActions(row, match) {
+  function renderQuickActions(row) {
     const body = $("#ops-quick-body");
     const subtitle = $("#ops-quick-subtitle");
     if (!body) return;
@@ -440,7 +385,6 @@
     }
     content.appendChild(states);
 
-    renderQuickMatch(content, row, match);
     const links = make("section", "quick-action-section");
     links.appendChild(make("h3", "", "Review surfaces"));
     const linkButtons = make("div", "quick-action-buttons");
@@ -452,61 +396,18 @@
     body.appendChild(content);
   }
 
-  async function applyQuickMatch(row, candidate, decision, button) {
-    const slug = row.dev_slug || row.slug;
-    const takeover = decision === "takeover";
-    const prompt = takeover
-      ? `Take over the Property Listing currently linked to ${candidate.linked_to_dev_name || candidate.linked_to_dev_slug}?`
-      : decision === "distinct"
-        ? "Keep this candidate separate and allow a new listing to be created?"
-        : "Link this Property Listing to the development?";
-    if (!window.confirm(prompt)) return;
-    button.disabled = true;
-    try {
-      const path = decision === "distinct"
-        ? `/api/ops/developments/${encodeURIComponent(slug)}/webflow-match/decision`
-        : `/api/ops/developments/${encodeURIComponent(slug)}/webflow-match/link`;
-      const body = decision === "distinct"
-        ? { item_id: candidate.item_id, decision, actor: "local-admin" }
-        : { item_id: candidate.item_id, replace_existing: takeover, actor: "local-admin" };
-      await request(path, { method: "POST", body: JSON.stringify(body) });
-      showNotice(decision === "distinct" ? "Candidate marked as separate." : "Property Listing link saved.");
-      const latest = await request(`/api/ops/developments/${encodeURIComponent(slug)}/state`);
-      state.quickRow = { ...state.quickRow, ...latest.state };
-      state.quickMatch = await request(`/api/ops/developments/${encodeURIComponent(slug)}/webflow-match`);
-      renderQuickActions(state.quickRow, state.quickMatch);
-      await Promise.allSettled([loadDevelopments(), loadSummary(), loadJobs()]);
-    } catch (error) {
-      showNotice(error.message, "error");
-      button.disabled = false;
-    }
-  }
-
   function closeQuickActions() {
     const dialog = $("#ops-quick-dialog");
     if (dialog?.open) dialog.close();
     state.quickRow = null;
-    state.quickMatch = null;
   }
 
   function openQuickActions(row) {
     const dialog = $("#ops-quick-dialog");
     if (!dialog) return;
     state.quickRow = row;
-    state.quickMatch = { loading: true };
-    renderQuickActions(row, state.quickMatch);
+    renderQuickActions(row);
     if (!dialog.open) dialog.showModal();
-    const slug = row.dev_slug || row.slug;
-    request(`/api/ops/developments/${encodeURIComponent(slug)}/webflow-match`)
-      .then((match) => {
-        if (state.quickRow !== row && state.quickRow?.dev_slug !== slug) return;
-        state.quickMatch = match;
-        renderQuickActions(state.quickRow, match);
-      })
-      .catch((error) => {
-        state.quickMatch = { status: "error", reason: error.message };
-        renderQuickActions(state.quickRow, state.quickMatch);
-      });
   }
 
   function renderDevelopments(payload) {
