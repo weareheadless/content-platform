@@ -1637,6 +1637,7 @@ def summary() -> dict:
             "mcp_states": _counts(all_rows, "mcp_state"),
             "wix_states": _counts(all_rows, "wix_state"),
             "casamigo_states": _counts(all_rows, "casamigo_state"),
+            "wix_pacing": db.automatic_wix_pacing(),
             "funnel": _funnel_safe()}
 
 

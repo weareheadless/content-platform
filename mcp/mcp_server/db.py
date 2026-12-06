@@ -2915,13 +2915,64 @@ def list_jobs(*, status: str | None = None, dev_slug: str | None = None,
     return [dict(row) for row in rows]
 
 
+# Automatic Wix updates are queued by operations_service after an MCP approval
+# (idempotency key `wix-after-mcp:<dev>:<revision>`). Operator-triggered syncs
+# use other keys, so this one predicate separates paced work from the rest.
+_AUTOMATIC_WIX_JOB_SQL = (
+    "job_type='sync_wix_listing' "
+    "AND COALESCE(idempotency_key,'') LIKE 'wix-after-mcp:%'"
+)
+
+
+def automatic_wix_pacing() -> dict:
+    """Automatic Wix updates started in the last 24h and how many are waiting.
+
+    `waiting` is the number of automatic updates still queued behind the cap;
+    operator syncs are not paced and are not counted. Read-only: the worker's
+    decision lives in :func:`claim_job`.
+    """
+    cap = config.WIX_AUTOMATIC_UPDATES_PER_DAY
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    conn = get_conn()
+    started = conn.execute(
+        f"""SELECT COUNT(*) FROM pipeline_jobs
+             WHERE started_at >= ? AND {_AUTOMATIC_WIX_JOB_SQL}""",
+        (cutoff,),
+    ).fetchone()[0]
+    waiting = conn.execute(
+        f"""SELECT COUNT(*) FROM pipeline_jobs
+             WHERE status='queued' AND {_AUTOMATIC_WIX_JOB_SQL}"""
+    ).fetchone()[0]
+    return {"cap": cap, "started_last_24h": int(started), "waiting": int(waiting)}
+
+
 def claim_job() -> dict | None:
     conn = get_conn()
     now = _now()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        # Pace automatic Wix updates: a publication can queue a sync for every
+        # listing it touched, and rewriting dozens of live pages in one day is
+        # a bulk change nobody reviewed. Count the automatic updates started in
+        # the last 24h (rolling window; ISO timestamps compare as text) and, at
+        # the cap, take the oldest queued job that is not one of them. Skipped
+        # updates stay queued for the next window — paced, never dropped.
+        # cap <= 0 disables pacing.
+        cap = config.WIX_AUTOMATIC_UPDATES_PER_DAY
+        skip_automatic_wix = False
+        if cap > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+            started = conn.execute(
+                f"""SELECT COUNT(*) FROM pipeline_jobs
+                     WHERE started_at >= ? AND {_AUTOMATIC_WIX_JOB_SQL}""",
+                (cutoff,),
+            ).fetchone()[0]
+            skip_automatic_wix = started >= cap
+        where = "status='queued'"
+        if skip_automatic_wix:
+            where += f" AND NOT ({_AUTOMATIC_WIX_JOB_SQL})"
         row = conn.execute(
-            "SELECT * FROM pipeline_jobs WHERE status='queued' ORDER BY id LIMIT 1"
+            f"SELECT * FROM pipeline_jobs WHERE {where} ORDER BY id LIMIT 1"
         ).fetchone()
         if not row:
             conn.commit()

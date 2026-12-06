@@ -310,6 +310,13 @@ WIX_LISTINGS_COLLECTION = (
 WIX_SYNC_ENABLED = os.getenv(
     "MCP_WIX_SYNC_ENABLED", "true" if WIX_API_KEY and WIX_SITE_ID else "false",
 ).lower() == "true"
+# Automatic Wix updates (queued after an MCP approval) are paced, not dropped:
+# one publication may touch many listings at once, and rewriting dozens of live
+# pages in a single day is a bulk change nobody asked to review. The worker
+# claims at most this many automatic updates in any rolling 24 hours and picks
+# other queued work meanwhile; the remainder stays queued for the next window.
+# Operator-triggered syncs are never paced. 0 or negative disables the cap.
+WIX_AUTOMATIC_UPDATES_PER_DAY = int(os.getenv("MCP_WIX_AUTOMATIC_UPDATES_PER_DAY", "25"))
 WIX_API_BASE = os.getenv("WIX_API_BASE", "https://www.wixapis.com").rstrip("/")
 WIX_SITE_BASE_URL = os.getenv("WIX_SITE_BASE_URL", "https://www.susimacdonald.com").rstrip("/")
 
