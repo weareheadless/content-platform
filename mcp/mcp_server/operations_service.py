@@ -410,6 +410,83 @@ def live_consumer_items(dev_slug: str) -> dict:
     return {"wix": wix_live, "casamigo": _casamigo_item_is_live(dev_slug)}
 
 
+# A durable publication for either consumer is one job, so both consumers report
+# `processing` while it is queued or running.
+CONSUMER_JOB_TYPES = {LISTING_PUBLICATION_JOB, AUTOMATIC_LISTING_UPDATE_JOB}
+
+
+def consumer_states(dev_slug: str, *, active_jobs: list[dict] | None = None) -> dict:
+    """Report the publication state of each consumer for one development.
+
+    Webflow is retired, so it no longer has a state of its own: ``wix_state`` and
+    ``casamigo_state`` replace the single ``webflow_state``. There is no separate
+    draft or publication ledger per consumer — the link row is the record — so
+    the possible values are:
+
+    * ``processing`` — a durable publication for this development is queued or
+      running;
+    * ``live`` — the consumer serves the item (Wix link ``linked`` at the
+      ``Listings`` target, or a published Casamigo product);
+    * ``draft`` — the Wix link points at the ``Listings`` target but the remote
+      item is still an unpublished draft;
+    * ``retired`` — a Wix link exists but names an item the site no longer
+      renders (the retired Editor ``Recipes`` collection) or a listing retired in
+      place. Reported honestly instead of as ``absent``, which would invite a
+      second automatic create;
+    * ``absent`` — no link at all. Casamigo only has ``live`` and ``absent``.
+    """
+    jobs = active_jobs if active_jobs is not None else [
+        job for job in db.list_jobs(dev_slug=dev_slug, limit=50)
+        if job.get("status") in {"queued", "running"}
+    ]
+    if any(job.get("job_type") in CONSUMER_JOB_TYPES for job in jobs):
+        return {"wix_state": "processing", "casamigo_state": "processing"}
+    live = live_consumer_items(dev_slug)
+    wix_link = db.get_wix_link(dev_slug)
+    if live["wix"]:
+        wix_state = "live"
+    elif wix_service.is_listing_target(wix_link) and wix_link.get("link_state") == "draft":
+        wix_state = "draft"
+    elif wix_link:
+        wix_state = "retired"
+    else:
+        wix_state = "absent"
+    return {
+        "wix_state": wix_state,
+        "casamigo_state": "live" if live["casamigo"] else "absent",
+    }
+
+
+def _consumer_states_by_dev() -> dict[str, list[dict]]:
+    """Group every queued/running job by development, in two queries.
+
+    Rendering one page of Operations would otherwise issue a per-development job
+    read, and the summary renders every development.
+    """
+    grouped: dict[str, list[dict]] = {}
+    for status in ("queued", "running"):
+        for job in db.list_jobs(status=status, limit=100000):
+            dev_slug = job.get("dev_slug")
+            if dev_slug:
+                grouped.setdefault(dev_slug, []).append(job)
+    return grouped
+
+
+def _with_consumer_states(rows: list[dict], active: dict[str, list[dict]] | None = None) -> list[dict]:
+    """Attach ``wix_state``/``casamigo_state`` to pipeline rows, computed on read.
+
+    The projection table has no wix/casamigo columns and adding them would be a
+    schema migration, so the states are derived from the catalog each time they
+    are read rather than persisted.
+    """
+    grouped = _consumer_states_by_dev() if active is None else active
+    for row in rows:
+        row.update(consumer_states(
+            row.get("dev_slug"), active_jobs=grouped.get(row.get("dev_slug"), []),
+        ))
+    return rows
+
+
 def _property_listing_has_been_published(dev_slug: str, link: dict | None = None) -> bool:
     """Return whether a Property Listing is already a live, operator-approved item.
 
@@ -1423,31 +1500,7 @@ def _state_for_dev(dev: dict) -> dict:
         mcp_state = "blocked"
     wf_draft = preflight["webflow_draft"]
     wf_published = _published_revision(slug, "webflow")
-    wf_link = db.get_webflow_link(slug, webflow_service.PROPERTY_COLLECTION)
-    wf_payload = preflight["webflow_effective"]
     wf_validation = preflight["webflow_validation"]
-    if any(job.get("job_type") in {
-        "publish_listing", "auto_update_listing",
-    } for job in active_jobs):
-        wf_state = "processing"
-    elif (
-        wf_published and wf_draft
-        and wf_published == _draft_revision(wf_draft)
-        and mcp_published == _draft_revision(mcp_draft)
-        and not any(
-            item.get("code") not in {"mcp_publication_required", "webflow_link_required"}
-            for item in wf_validation.get("blockers") or []
-        )
-    ):
-        wf_state = "published"
-    elif wf_draft and wf_validation.get("valid"):
-        wf_state = "ready"
-    elif wf_draft:
-        wf_state = "blocked"
-    elif wf_link and wf_link.get("link_state") in webflow_service.REVIEWED_LINK_STATES:
-        wf_state = "linked"
-    else:
-        wf_state = "absent"
     events_count = db.count_change_events(dev_slug=slug, event_types=SOURCE_EVENTS)
     latest_event = db.get_latest_change_event(dev_slug=slug)
     last_change = (latest_event or {}).get("occurred_at") or dev.get("updated_at")
@@ -1467,7 +1520,6 @@ def _state_for_dev(dev: dict) -> dict:
         "mcp_draft_revision": (mcp_draft or {}).get("revision"),
         "mcp_published_revision": mcp_published,
         "webflow_blocker_count": len(wf_validation.get("blockers") or []),
-        "webflow_state": wf_state,
         "webflow_draft_revision": (wf_draft or {}).get("revision"),
         "webflow_published_revision": wf_published,
         "active_job_id": active_job.get("id") if active_job else None,
@@ -1547,22 +1599,11 @@ def _initialize_locked() -> None:
     if have < total or missing_publication_actions:
         rebuild_pipeline_state()
     else:
+        # Consumer state is computed from the link tables on read, so drift is
+        # probed there rather than from a persisted state column (W3b removed the
+        # last consumer column from the projection).
         projection_drift = conn.execute(
             """SELECT 1
-               FROM webflow_development_links l
-               LEFT JOIN development_pipeline_state s ON s.dev_slug=l.dev_slug
-               WHERE l.collection_kind=?
-                 AND l.link_state IN ('verified', 'sync_error')
-                 AND COALESCE(s.webflow_state, 'absent')='absent'
-               UNION ALL
-               SELECT 1
-                 FROM webflow_development_links l
-                 LEFT JOIN development_pipeline_state s ON s.dev_slug=l.dev_slug
-               WHERE l.collection_kind=?
-                 AND l.link_state IN ('verified', 'sync_error')
-                  AND COALESCE(s.mcp_state, 'absent') != 'published'
-               UNION ALL
-               SELECT 1
                  FROM development_pipeline_state s
                 JOIN developments d ON d.slug = s.dev_slug
                WHERE s.source_state IN ('partial', 'frozen')
@@ -1576,20 +1617,8 @@ def _initialize_locked() -> None:
                         AND l.collection_kind=?
                         AND l.link_state IN ('verified', 'sync_error')
                  ))
-                  OR (s.webflow_state='linked'
-                AND NOT EXISTS (
-                    SELECT 1 FROM webflow_development_links l
-                     WHERE l.dev_slug=s.dev_slug
-                       AND l.collection_kind=?
-                       AND l.link_state IN ('verified', 'sync_error')
-                ))
               LIMIT 1""",
-             (
-                 webflow_service.PROPERTY_COLLECTION,
-                 webflow_service.MCP_COLLECTION,
-                 webflow_service.MCP_COLLECTION,
-                 webflow_service.PROPERTY_COLLECTION,
-             ),
+             (webflow_service.MCP_COLLECTION,),
         ).fetchone()
         if projection_drift:
             rebuild_pipeline_state()
@@ -1604,7 +1633,12 @@ def get_state(dev_slug: str) -> dict:
     fresh = _state_for_dev(dev)
     if not state or any(state.get(key) != value for key, value in fresh.items()):
         state = db.upsert_pipeline_state(dev_slug, fresh)
-    return state or fresh
+    # The consumer states are derived from the link tables on read; the
+    # projection table has no wix/casamigo columns and adding them would be a
+    # schema migration.
+    return {**(state or fresh), **_with_consumer_states([{
+        "dev_slug": dev_slug,
+    }])[0]}
 
 
 def get_location(dev_slug: str) -> dict:
@@ -1803,6 +1837,17 @@ def decide_webflow_candidate(dev_slug: str, item_id: str, decision: str,
 
 
 def list_development_states(**filters) -> dict:
+    # Consumer state is computed on read, so its filters cannot be SQL clauses.
+    # They are applied to every hydrated row *before* paging, so `total` and the
+    # page boundaries describe the filtered set.
+    consumer_filters = {
+        key: filters.pop(key) for key in ("wix_state", "casamigo_state")
+        if filters.get(key)
+    }
+
+    def select(rows: list[dict]) -> list[dict]:
+        return _filter_consumer_rows(_with_consumer_states(rows), consumer_filters)
+
     missing_field = filters.get("missing_field")
     if missing_field and missing_field != "any":
         allowed = {
@@ -1850,12 +1895,46 @@ def list_development_states(**filters) -> dict:
                       if str(item.get("code") or "").endswith("_optional")}
             if codes.intersection(allowed[missing_field]):
                 matching.append(row)
+        matching = select(matching)
         start = (requested_page - 1) * requested_size
         return {
             "total": len(matching), "page": requested_page, "page_size": requested_size,
             "rows": matching[start:start + requested_size],
         }
-    return db.list_pipeline_states(**filters)
+    if not consumer_filters:
+        result = db.list_pipeline_states(**filters)
+        result["rows"] = _with_consumer_states(result["rows"])
+        return result
+    query_filters = {
+        key: value for key, value in filters.items()
+        if key not in {"page", "page_size"}
+    }
+    query_filters.update(page=1, page_size=100)
+    all_rows = []
+    while True:
+        batch = db.list_pipeline_states(**query_filters)
+        all_rows.extend(batch["rows"])
+        if len(all_rows) >= batch["total"] or not batch["rows"]:
+            break
+        query_filters["page"] += 1
+    matching = select(all_rows)
+    requested_page = max(1, int(filters.get("page", 1)))
+    requested_size = max(1, min(int(filters.get("page_size", 50)), 100))
+    start = (requested_page - 1) * requested_size
+    return {
+        "total": len(matching), "page": requested_page, "page_size": requested_size,
+        "rows": matching[start:start + requested_size],
+    }
+
+
+def _filter_consumer_rows(rows: list[dict], filters: dict) -> list[dict]:
+    """Apply the wix_state/casamigo_state filters to hydrated rows."""
+    if not filters:
+        return rows
+    return [
+        row for row in rows
+        if all(row.get(key) == value for key, value in filters.items())
+    ]
 
 
 def summary() -> dict:
@@ -1871,6 +1950,7 @@ def summary() -> dict:
             break
         all_rows.extend(batch)
         page += 1
+    _with_consumer_states(all_rows)
     scanner = db.get_active_scanner_run() or (db.list_scanner_runs(limit=1) or [None])[0]
     jobs = db.list_jobs(limit=1000)
     counts = {
@@ -1882,8 +1962,8 @@ def summary() -> dict:
         ),
         "needs_mcp": sum(1 for row in all_rows if row.get("mcp_state") == "blocked"),
         "mcp_ready": sum(1 for row in all_rows if row.get("mcp_state") == "ready"),
-        "needs_webflow": sum(1 for row in all_rows if row.get("webflow_state") in {"absent", "blocked"}),
-        "webflow_ready": sum(1 for row in all_rows if row.get("webflow_state") == "ready"),
+        "wix_live": sum(1 for row in all_rows if row.get("wix_state") == "live"),
+        "casamigo_live": sum(1 for row in all_rows if row.get("casamigo_state") == "live"),
         "active_jobs": sum(1 for job in jobs if job.get("status") in {"queued", "running"}),
         "failed_jobs": sum(1 for job in jobs if job.get("status") == "failed"),
         "quick_fixes": sum(
@@ -1910,7 +1990,8 @@ def summary() -> dict:
                 "states": _counts(all_rows, "source_state"),
             },
             "mcp_states": _counts(all_rows, "mcp_state"),
-            "webflow_states": _counts(all_rows, "webflow_state"),
+            "wix_states": _counts(all_rows, "wix_state"),
+            "casamigo_states": _counts(all_rows, "casamigo_state"),
             "funnel": _funnel_safe()}
 
 

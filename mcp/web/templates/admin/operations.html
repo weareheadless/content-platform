@@ -32,7 +32,7 @@
     <div class="focus-deck-copy">
       <p class="section-kicker">Start here</p>
       <h2 id="focus-heading">The next safe move</h2>
-      <p id="focus-next" class="focus-next">Loading the listings ready for their first Webflow publish…</p>
+      <p id="focus-next" class="focus-next">Loading the listings ready for their first consumer publish…</p>
     </div>
     <nav class="focus-tabs" aria-label="Development queue views">
       <button class="focus-tab is-active" type="button" data-focus-view="quick">Quick wins</button>
@@ -43,7 +43,7 @@
 
   <section class="focus-metrics" aria-label="Quick-win summary">
     <button class="focus-metric is-ready" type="button" data-filter="ready_to_publish">
-      <span>First publish ready</span><strong id="metric-ready-now">--</strong><small>safe to create in Webflow</small>
+      <span>First publish ready</span><strong id="metric-ready-now">--</strong><small>safe to publish to both consumers</small>
     </button>
     <button class="focus-metric is-easy" type="button" data-filter="quick_fix">
       <span>First publish: one fix</span><strong id="metric-quick-fixes">--</strong><small>clear one blocker, then publish</small>
@@ -85,14 +85,19 @@
         <option value="published">MCP published</option>
         <option value="absent">MCP absent</option>
       </select></label>
-      <label><span class="sr-only">Webflow state</span><select id="ops-webflow-state">
-        <option value="">All Webflow states</option>
-        <option value="blocked">Webflow blocked</option>
-        <option value="ready">Webflow ready</option>
-        <option value="published">Webflow published</option>
-        <option value="linked">Webflow linked</option>
-        <option value="absent">Needs Webflow review</option>
-        <option value="processing">Webflow processing</option>
+      <label><span class="sr-only">Susi state</span><select id="ops-wix-state">
+        <option value="">All Susi states</option>
+        <option value="live">Susi live</option>
+        <option value="draft">Susi draft</option>
+        <option value="retired">Susi retired</option>
+        <option value="absent">Susi absent</option>
+        <option value="processing">Susi processing</option>
+      </select></label>
+      <label><span class="sr-only">Casamigo state</span><select id="ops-casamigo-state">
+        <option value="">All Casamigo states</option>
+        <option value="live">Casamigo live</option>
+        <option value="absent">Casamigo absent</option>
+        <option value="processing">Casamigo processing</option>
       </select></label>
       <label><span class="sr-only">Missing field</span><select id="ops-missing-field">
         <option value="">Any readiness blocker</option>
@@ -119,11 +124,11 @@
         </div>
         <span id="ops-result-count" class="ops-count">Loading...</span>
       </div>
-      <p id="quick-queue-context" class="queue-context">Listings ready for their first Webflow publish, with the fewest blockers first. Published listings update automatically.</p>
+      <p id="quick-queue-context" class="queue-context">Listings ready for their first publish, with the fewest blockers first. Published listings update automatically.</p>
       <div class="ops-table-wrap">
         <table class="ops-table quick-win-table">
-          <thead><tr><th scope="col">Development</th><th scope="col">Next step</th><th scope="col">Needs attention</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead>
-          <tbody id="ops-development-rows"><tr><td colspan="5" class="ops-empty">Loading the current projection...</td></tr></tbody>
+          <thead><tr><th scope="col">Development</th><th scope="col">Next step</th><th scope="col">Needs attention</th><th scope="col">Susi</th><th scope="col">Casamigo</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead>
+          <tbody id="ops-development-rows"><tr><td colspan="7" class="ops-empty">Loading the current projection...</td></tr></tbody>
         </table>
       </div>
       <div class="ops-pager">
@@ -159,7 +164,8 @@
           <div class="system-state" id="system-scanner"><span class="system-state-dot" aria-hidden="true"></span><div><small>Scanner</small><strong>--</strong><em>--</em></div></div>
           <div class="system-state" id="system-mcp"><span class="system-state-dot" aria-hidden="true"></span><div><small>Local MCP</small><strong>--</strong><em>--</em></div></div>
           <div class="system-state" id="system-jobs"><span class="system-state-dot" aria-hidden="true"></span><div><small>Jobs</small><strong>--</strong><em>--</em></div></div>
-          <div class="system-state" id="system-webflow"><span class="system-state-dot" aria-hidden="true"></span><div><small>Webflow</small><strong>--</strong><em>--</em></div></div>
+          <div class="system-state" id="system-wix"><span class="system-state-dot" aria-hidden="true"></span><div><small>Susi (Wix)</small><strong>--</strong><em>--</em></div></div>
+          <div class="system-state" id="system-casamigo"><span class="system-state-dot" aria-hidden="true"></span><div><small>Casamigo</small><strong>--</strong><em>--</em></div></div>
         </section>
         <section class="ops-panel ops-scanner-panel" aria-labelledby="scanner-heading">
           <div class="ops-panel-head compact-head">
@@ -245,6 +251,6 @@
     </div>
   </dialog>
 </main>
-<script src="/operations.js?v=20261003-auto-webflow"></script>
+<script src="/operations.js?v=20261206-consumer-states"></script>
 </body>
 </html>

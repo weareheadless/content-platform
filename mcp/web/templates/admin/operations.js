@@ -123,7 +123,8 @@
       status: state.statusFilter,
       source_state: $("#ops-source-state")?.value || "",
       mcp_state: $("#ops-mcp-state")?.value || "",
-      webflow_state: $("#ops-webflow-state")?.value || "",
+      wix_state: $("#ops-wix-state")?.value || "",
+      casamigo_state: $("#ops-casamigo-state")?.value || "",
       missing_field: $("#ops-missing-field")?.value || "",
       recent_change: $("#ops-recent-change")?.checked ? "true" : "false",
       sort: state.sort,
@@ -165,7 +166,8 @@
       "#ops-city": params.get("city") || "",
       "#ops-source-state": params.get("source_state") || "",
       "#ops-mcp-state": params.get("mcp_state") || "",
-      "#ops-webflow-state": params.get("webflow_state") || "",
+      "#ops-wix-state": params.get("wix_state") || "",
+      "#ops-casamigo-state": params.get("casamigo_state") || "",
       "#ops-missing-field": params.get("missing_field") || "",
     };
     Object.entries(values).forEach(([selector, value]) => {
@@ -196,9 +198,10 @@
     const mcpStates = payload.mcp_states || {};
     setSystem("system-mcp", (mcpStates.blocked || 0) ? "attention" : ((mcpStates.ready || 0) + (mcpStates.published || 0) ? "ready" : "waiting"), (mcpStates.blocked || 0) ? `${mcpStates.blocked} blocked` : `${(mcpStates.ready || 0) + (mcpStates.published || 0)} ready or published`);
     setSystem("system-jobs", (counts.failed_jobs || 0) ? "attention" : ((counts.active_jobs || 0) ? "running" : "quiet"), `${counts.active_jobs || 0} active / ${counts.failed_jobs || 0} failed`);
-    const webflowStates = payload.webflow_states || {};
-    const webflowNeedsReview = (webflowStates.blocked || 0) + (webflowStates.absent || 0);
-    setSystem("system-webflow", webflowNeedsReview ? "attention" : ((webflowStates.ready || 0) + (webflowStates.published || 0) ? "ready" : "waiting"), webflowNeedsReview ? `${webflowNeedsReview} need identity/readiness review` : `${(webflowStates.ready || 0) + (webflowStates.published || 0)} ready or published`);
+    const wixStates = payload.wix_states || {};
+    const casamigoStates = payload.casamigo_states || {};
+    setSystem("system-wix", (wixStates.processing || 0) ? "running" : (wixStates.live || 0) ? "ready" : "waiting", `${wixStates.live || 0} live / ${wixStates.draft || 0} draft / ${wixStates.retired || 0} retired`);
+    setSystem("system-casamigo", (casamigoStates.processing || 0) ? "running" : (casamigoStates.live || 0) ? "ready" : "waiting", `${casamigoStates.live || 0} live / ${casamigoStates.absent || 0} absent`);
     setText("#metric-ready-now", counts.ready_to_publish ?? 0);
     setText("#metric-quick-fixes", counts.quick_fixes ?? 0);
     setText("#metric-needs-attention", counts.needs_attention ?? 0);
@@ -231,8 +234,6 @@
       source_unavailable: "Restore source access",
       local_data_stale: "Refresh local data",
       review_required: "Resolve review blocker",
-      webflow_configuration_required: "Review Webflow configuration",
-      webflow_pipeline_blocked: "Review Webflow pipeline",
     };
     return labels[issue?.code] || "Review issue";
   }
@@ -241,7 +242,6 @@
     const code = issue?.code || "";
     if (code === "location_optional" || code === "city_required") return "#location";
     if (code === "price_required" || code === "description_required" || code === "images_required") return "#mcp-draft-heading";
-    if (code.startsWith("webflow_")) return "#webflow-match-review";
     if (code === "mapping_required" || code.startsWith("source_") || code === "local_data_stale") return "#source-detail-heading";
     return "#detail-readiness";
   }
@@ -261,7 +261,7 @@
     }
     if (isLocationOnlyFix(row)) return 1;
     if (Number.isFinite(Number(action.issue_count))) return Number(action.issue_count);
-    return (Number(row.mcp_blocker_count) || 0) + (Number(row.webflow_blocker_count) || 0);
+    return Number(row.mcp_blocker_count) || 0;
   }
 
   function isLocationOnlyFix(row) {
@@ -323,8 +323,8 @@
     if (row.mcp_state === "blocked") {
       return { kind: "link", label: "Review readiness", href: detailSectionUrl(slug, "#detail-readiness") };
     }
-    if (["absent", "blocked"].includes(row.webflow_state)) {
-      return { kind: "link", label: "Review Property Listing", href: detailSectionUrl(slug, "#webflow-match-review") };
+    if (["absent", "retired"].includes(row.wix_state) && row.casamigo_state !== "live") {
+      return { kind: "link", label: "Open consumer sync", href: detailSectionUrl(slug, "#wix-sync-heading") };
     }
     return { kind: "link", label: "Open review", href: detailUrl(slug) };
   }
@@ -346,7 +346,7 @@
     }
     if (match.status !== "ok") {
       section.appendChild(make("p", "", match.reason || "Property Listings could not be checked right now."));
-      addQuickLink(section, "Open identity review", detailSectionUrl(row.dev_slug || row.slug, "#webflow-match-review"));
+      addQuickLink(section, "Open the record", detailUrl(row.dev_slug || row.slug));
       parent.appendChild(section);
       return;
     }
@@ -357,8 +357,8 @@
     }
     const candidates = match.candidates || [];
     if (!candidates.length) {
-      section.appendChild(make("p", "", current ? "No other likely listing candidates were found." : "No likely existing listing was found; the detail view can create a staged listing when readiness allows."));
-      addQuickLink(section, "Open identity review", detailSectionUrl(row.dev_slug || row.slug, "#webflow-match-review"));
+      section.appendChild(make("p", "", current ? "No other likely listing candidates were found." : "No likely existing listing was found."));
+      addQuickLink(section, "Open the record", detailUrl(row.dev_slug || row.slug));
       parent.appendChild(section);
       return;
     }
@@ -429,7 +429,8 @@
     const stateList = make("div", "quick-state-list");
     stateList.appendChild(statusChip(row.source_state, "source unknown"));
     stateList.appendChild(statusChip(`mcp ${row.mcp_state || "unknown"}`));
-    stateList.appendChild(statusChip(`webflow ${row.webflow_state || "unknown"}`));
+    stateList.appendChild(statusChip(`susi ${row.wix_state || "unknown"}`));
+    stateList.appendChild(statusChip(`casamigo ${row.casamigo_state || "unknown"}`));
     states.appendChild(stateList);
     const action = publicationAction(row);
     if (action.issues?.length) {
@@ -515,7 +516,7 @@
     clear(body);
     if (!rows.length) {
       const cell = make("td", "ops-empty", "No developments match these filters.");
-      cell.colSpan = 5;
+      cell.colSpan = 7;
       body.appendChild(make("tr")).appendChild(cell);
     } else {
       rows.forEach((row) => {
@@ -543,10 +544,17 @@
         const systems = [
           `Source: ${label(row.source_state || "not observed")}`,
           `MCP: ${label(row.mcp_state || "blocked")}`,
-          `Webflow: ${label(row.webflow_state || "absent")}`,
         ];
         attention.appendChild(make("small", "cell-meta", systems.join(" · ")));
         tr.appendChild(attention);
+
+        const susi = make("td", "consumer-cell");
+        susi.appendChild(statusChip(row.wix_state || "absent", "absent"));
+        tr.appendChild(susi);
+
+        const casamigo = make("td", "consumer-cell");
+        casamigo.appendChild(statusChip(row.casamigo_state || "absent", "absent"));
+        tr.appendChild(casamigo);
 
         const change = make("td", "last-change", shortTime(row.last_significant_change_at));
         change.title = longTime(row.last_significant_change_at);
@@ -594,7 +602,7 @@
     const context = $("#quick-queue-context");
     if (!target || !context) return;
     const copy = {
-      quick: "Listings ready for their first Webflow publish, sorted by fewest blockers. Live listings update automatically.",
+      quick: "Listings ready for their first publish, sorted by fewest blockers. Live listings update automatically.",
       attention: "Showing first-publish blockers and any live listing whose automatic update is paused.",
       all: "Showing every development. Use the next step to see what moves each record forward.",
     };
@@ -998,7 +1006,7 @@
 
   function resetQueueFilters() {
     state.statusFilter = "";
-    ["#ops-source-state", "#ops-mcp-state", "#ops-webflow-state", "#ops-missing-field"].forEach((selector) => {
+    ["#ops-source-state", "#ops-mcp-state", "#ops-wix-state", "#ops-casamigo-state", "#ops-missing-field"].forEach((selector) => {
       const input = $(selector);
       if (input) input.value = "";
     });

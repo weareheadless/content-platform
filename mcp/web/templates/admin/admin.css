@@ -524,6 +524,7 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
 .quick-win-table .development-cell { min-width: 190px; }
 .quick-win-table .queue-next-cell { min-width: 142px; }
 .quick-win-table .queue-attention-cell { min-width: 230px; }
+.quick-win-table .consumer-cell { width: 92px; min-width: 92px; }
 .queue-attention-cell > strong { display: block; font-size: .74rem; font-weight: 700; line-height: 1.35; }
 .quick-win-table .open-cell { width: 145px; min-width: 145px; white-space: normal; }
 .quick-win-table .action-cell { display: grid; justify-items: start; gap: 5px; }
@@ -548,7 +549,7 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
 
 /* Development detail surfaces. */
 .ops-detail-head { align-items: flex-end; }
-.detail-state-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; margin-bottom: 15px; }
+.detail-state-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 9px; margin-bottom: 15px; }
 .detail-state-card { display: grid; gap: 4px; min-height: 102px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .detail-state-card > span, .detail-state-card > small { color: var(--muted); font-size: .64rem; font-weight: 850; letter-spacing: .1em; text-transform: uppercase; }
 .detail-state-card > strong { font-size: 1.45rem; letter-spacing: -.04em; text-transform: capitalize; }
@@ -594,7 +595,7 @@ button.ops-metric:hover { border-color: var(--blue); background: #fbfcfa; transf
 .document-category-select { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: #fffdf8; color: var(--ink); padding: 8px 28px 8px 9px; font-size: .72rem; }
 .document-category-select:focus { outline: 3px solid rgba(35, 104, 122, .3); outline-offset: 2px; }
 .document-current { font-size: .63rem; }
-.draft-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; margin-top: 15px; }
+.draft-grid { display: grid; gap: 15px; margin-top: 15px; }
 .draft-panel { min-width: 0; }
 .draft-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 19px 10px; }
 .draft-actions .button { padding: 8px 10px; font-size: .68rem; }

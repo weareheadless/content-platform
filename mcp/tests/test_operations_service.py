@@ -542,31 +542,122 @@ class OperationsDbTest(unittest.TestCase):
             result = operations_service.webflow_match_data(dev["slug"])
         self.assertEqual(result["match_state"], "stale_link")
 
-    def test_pipeline_state_reports_a_reviewed_webflow_link(self):
+    def test_pipeline_state_reports_consumer_states_not_a_webflow_state(self):
         dev = self.add_ready_dev()
         operations_service.rebuild_pipeline_state(dev["slug"])
-        self.assertEqual(operations_service.get_state(dev["slug"])["webflow_state"], "absent")
+        state = operations_service.get_state(dev["slug"])
+        self.assertEqual(state["wix_state"], "absent")
+        self.assertEqual(state["casamigo_state"], "absent")
+        self.assertNotIn("webflow_state", state)
         db.save_webflow_link(
             dev["slug"], operations_service.webflow_service.PROPERTY_COLLECTION,
             "collection", "item", link_state="verified", verified_by="test",
         )
-        self.assertEqual(operations_service.get_state(dev["slug"])["webflow_state"], "linked")
+        state = operations_service.get_state(dev["slug"])
+        # A reviewed Casamigo/product link is a live consumer item.
+        self.assertEqual(state["casamigo_state"], "live")
+        self.assertEqual(state["wix_state"], "absent")
+
+    def test_wix_state_is_live_for_a_linked_listings_item(self):
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
+            collection_id=config.WIX_LISTINGS_COLLECTION,
+            item_id="wix-item", link_state="linked",
+        )
+        state = operations_service.get_state(dev["slug"])
+        self.assertEqual(state["wix_state"], "live")
+        self.assertEqual(state["casamigo_state"], "absent")
+
+    def test_wix_state_is_draft_for_an_unpublished_listings_item(self):
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
+            collection_id=config.WIX_LISTINGS_COLLECTION,
+            item_id="wix-item", link_state="draft", last_sync_status="draft_saved",
+        )
+        state = operations_service.get_state(dev["slug"])
+        self.assertEqual(state["wix_state"], "draft")
+        # A draft is not a live consumer item, so it is not in the summary count.
+        self.assertNotIn(
+            "live", {r["wix_state"]
+                     for r in operations_service.list_development_states()["rows"]
+                     if r["dev_slug"] == dev["slug"]},
+        )
+
+    def test_wix_state_is_retired_for_a_recipes_link(self):
+        """A retired Editor `Recipes` row names an item the site does not render.
+
+        Reporting it as `absent` would invite a second automatic create.
+        """
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_SITE_ID, collection_id="Recipes",
+            item_id="recipes-item", link_state="retired",
+        )
+        state = operations_service.get_state(dev["slug"])
+        self.assertEqual(state["wix_state"], "retired")
+        self.assertEqual(state["casamigo_state"], "absent")
+
+    def test_every_consumer_state_is_processing_while_a_publication_is_active(self):
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
+            collection_id=config.WIX_LISTINGS_COLLECTION,
+            item_id="wix-item", link_state="linked",
+        )
+        job_service.enqueue(
+            operations_service.LISTING_PUBLICATION_JOB, dev["slug"],
+            requested_by="test", idempotency_key=f"test-publish:{dev['slug']}",
+            progress={"confirmation": f"publish-listing:{dev['slug']}"},
+        )
+        state = operations_service.get_state(dev["slug"])
+        self.assertEqual(state["wix_state"], "processing")
+        self.assertEqual(state["casamigo_state"], "processing")
+        summary = operations_service.summary()
+        self.assertEqual(summary["wix_states"].get("processing"), 1)
+        self.assertEqual(summary["casamigo_states"].get("processing"), 1)
+
+    def test_a_non_consumer_job_does_not_report_processing(self):
+        """`processing` follows today's consumer job types, not any active job."""
+        dev = self.add_ready_dev()
+        job_service.enqueue(
+            "validate_ready", dev["slug"],
+            requested_by="test", idempotency_key=f"test-validate:{dev['slug']}",
+        )
+        state = operations_service.get_state(dev["slug"])
+        self.assertEqual(state["wix_state"], "absent")
+        self.assertEqual(state["casamigo_state"], "absent")
+
+    def test_consumer_state_filters_apply_to_hydrated_rows(self):
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
+            collection_id=config.WIX_LISTINGS_COLLECTION,
+            item_id="wix-item", link_state="linked",
+        )
+        self.assertEqual(
+            [row["dev_slug"] for row in operations_service.list_development_states(
+                wix_state="live")["rows"]],
+            [dev["slug"]],
+        )
+        self.assertEqual(
+            operations_service.list_development_states(wix_state="draft")["total"], 0,
+        )
 
     def test_pipeline_state_reports_webflow_diagnostics_without_blocking(self):
         """Webflow is disengaged: its validation is reported, never blocking.
 
-        The Operations views still read `webflow_validation` and
-        `webflow_blocker_count` until W3b replaces those columns, so the packet
-        keeps producing them. They must not stop a publication.
+        The Operations detail surfaces no longer show a Webflow state (W3b), but
+        the preflight packet still carries its diagnostics and they must not stop
+        a publication.
         """
         dev = self.add_ready_dev()
         preflight = operations_service.listing_publication_preflight(dev["slug"])
-        state = operations_service.get_state(dev["slug"])
         self.assertNotIn(
             "webflow_link_required",
             {item["code"] for item in preflight["webflow_validation"]["blockers"]},
         )
-        self.assertGreaterEqual(state["webflow_blocker_count"], 1)
         self.assertFalse(
             [item for item in preflight["blockers"] if str(item.get("code") or "").startswith("webflow_")],
             preflight["blockers"],

@@ -28,15 +28,16 @@
   <section id="detail-state" class="detail-state-grid" aria-label="Development state">
     <div class="detail-state-card"><span>Source</span><strong id="detail-source-state">--</strong><small id="detail-source-meta">--</small></div>
     <div class="detail-state-card"><span>MCP</span><strong id="detail-mcp-state">--</strong><small id="detail-mcp-meta">--</small></div>
-    <div class="detail-state-card"><span>Webflow</span><strong id="detail-webflow-state">--</strong><small id="detail-webflow-meta">--</small></div>
+    <div class="detail-state-card"><span>Susi (Wix)</span><strong id="detail-wix-state">--</strong><small id="detail-wix-meta">--</small></div>
+    <div class="detail-state-card"><span>Casamigo</span><strong id="detail-casamigo-state">--</strong><small id="detail-casamigo-meta">--</small></div>
     <div class="detail-state-card"><span>Images</span><strong id="detail-images">--</strong><small id="detail-images-meta">--</small></div>
   </section>
 
   <section class="ops-panel detail-publication-action" aria-labelledby="publication-action-heading">
     <div>
-      <p class="section-kicker">First Webflow publish</p>
+      <p class="section-kicker">First consumer publish</p>
       <h2 id="publication-action-heading">Publish this listing</h2>
-      <p id="publication-action-detail" class="hint">This is the only manual publish gate. Once live, source changes update MCP and Webflow automatically.</p>
+      <p id="publication-action-detail" class="hint">This is the only manual publish gate. Once live, source changes update the MCP snapshot and both consumers automatically.</p>
       <div id="publication-action-issues" class="publication-action-issues" role="alert" hidden></div>
     </div>
     <div class="detail-publication-buttons">
@@ -139,42 +140,14 @@
       <article id="mcp-public-preview" class="public-preview"><p class="ops-empty">Loading preview...</p></article>
       <details class="payload-details"><summary>Effective payload</summary><pre id="mcp-payload" class="payload-preview">Loading...</pre></details>
     </section>
-
-    <section class="ops-panel draft-panel" aria-labelledby="webflow-draft-heading">
-      <div class="ops-panel-head compact-head">
-        <div><p class="section-kicker">Reviewed listing</p><h2 id="webflow-draft-heading">Webflow draft</h2></div>
-        <span id="webflow-draft-status" class="status-chip">--</span>
-      </div>
-      <div class="draft-actions">
-        <button id="webflow-generate" class="button secondary" type="button">Generate / refresh</button>
-        <button id="webflow-save" class="button secondary" type="button">Save overrides</button>
-      </div>
-      <p id="webflow-draft-meta" class="hint">No draft loaded.</p>
-      <div id="webflow-validation" class="validation-list"></div>
-      <div id="webflow-match-review" class="webflow-match-review">
-        <div class="webflow-match-head">
-          <div><strong>Property Listing identity</strong><small>Read-only discovery checks names, location, ownership, and prior decisions.</small></div>
-          <button id="webflow-discover" class="button secondary small-button" type="button">Discover matches</button>
-        </div>
-        <div id="webflow-match-summary" class="match-summary">Not checked yet.</div>
-        <div id="webflow-match-results" class="match-results"><p class="ops-empty">Open discovery to review possible Webflow listings.</p></div>
-      </div>
-      <div id="webflow-field-manifest" class="field-manifest"><p class="ops-empty">Loading field manifest...</p></div>
-      <label class="draft-editor"><span>Manual overrides (JSON)</span><textarea id="webflow-overrides" spellcheck="false">{}</textarea></label>
-      <div class="preview-label">Rendered field preview</div>
-      <article id="webflow-rendered-preview" class="public-preview"><p class="ops-empty">Loading preview...</p></article>
-      <details class="payload-details"><summary>Effective field payload</summary><pre id="webflow-payload" class="payload-preview">Loading...</pre></details>
-      <button id="webflow-diff-link" class="quiet draft-diff-link" type="button">Refresh remote diff</button>
-      <details id="webflow-diff-details" class="payload-details" hidden><summary>Remote fields that would change</summary><pre id="webflow-diff" class="payload-preview"></pre></details>
-    </section>
   </div>
 
   <section class="ops-panel wix-sync-panel" aria-labelledby="wix-sync-heading">
     <div class="ops-panel-head compact-head">
-      <div><p class="section-kicker">Second website</p><h2 id="wix-sync-heading">Susie Macdonald Wix sync</h2></div>
+      <div><p class="section-kicker">Consumer</p><h2 id="wix-sync-heading">Susi (Wix) sync</h2></div>
       <span id="wix-sync-state" class="status-chip">Preview required</span>
     </div>
-    <p class="hint">Review the exact MCP-to-Wix field payload first. Sync is a separate, confirmed action and does not publish or alter the Webflow listing.</p>
+    <p class="hint">Review the exact MCP-to-Wix field payload first. Sync is a separate, confirmed action; it writes the Susi listing and does not touch Casamigo.</p>
     <div class="draft-actions">
       <button id="wix-preview" class="button secondary" type="button">Preview Wix fields</button>
       <button id="wix-sync" class="button sync-button" type="button" disabled>Sync to Wix</button>
@@ -192,6 +165,6 @@
     <div id="detail-timeline" class="detail-timeline"><p class="ops-empty">No events yet.</p></div>
   </section>
 </main>
-<script src="/operations-detail.js?v=20261008-wix-publish"></script>
+<script src="/operations-detail.js?v=20261206-consumer-states"></script>
 </body>
 </html>

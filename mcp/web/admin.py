@@ -489,8 +489,8 @@ def _return_path(value: str | None, default: str) -> str:
 
     legacy = parse_qs(parsed.query, keep_blank_values=True)
     params = {}
-    for key in ("q", "city", "source_state", "mcp_state", "webflow_state",
-                "missing_field", "recent_change", "page"):
+    for key in ("q", "city", "source_state", "mcp_state", "wix_state",
+                "casamigo_state", "missing_field", "recent_change", "page"):
         if legacy.get(key):
             params[key] = legacy[key][-1]
     view = (legacy.get("view") or [""])[-1]
@@ -967,7 +967,8 @@ def operations_development_page(request: Request, slug: str,
 def ops_developments_api(
     q: str = "", city: str | None = None, status: str | None = None,
     source_state: str | None = None, mcp_state: str | None = None,
-    webflow_state: str | None = None, missing_field: str | None = None,
+    wix_state: str | None = None, casamigo_state: str | None = None,
+    missing_field: str | None = None,
     recent_change: bool = False, sort: str = "name", direction: str = "asc",
     page: int = 1, page_size: int = 50,
 ) -> dict:
@@ -976,7 +977,8 @@ def ops_developments_api(
         result = operations_service.list_development_states(
             q=q.strip() or None, city=city, status=status,
             source_state=source_state, mcp_state=mcp_state,
-            webflow_state=webflow_state, missing_field=missing_field,
+            wix_state=wix_state, casamigo_state=casamigo_state,
+            missing_field=missing_field,
             recent_change=recent_change, sort=sort, direction=direction,
             page=page, page_size=page_size,
         )

@@ -3,7 +3,7 @@
   if (!root) return;
   const slug = root.dataset.devSlug;
   const returnTo = root.dataset.returnTo || "/operations";
-  const drafts = { mcp: null, webflow: null };
+  const drafts = { mcp: null };
   const dirtyTargets = new Set();
   const dirtyJsonTargets = new Set();
   let imageReview = [];
@@ -104,15 +104,23 @@
     $("#detail-source-meta").textContent = state.source_last_success_at ? `last healthy ${shortTime(state.source_last_success_at)}` : "no healthy snapshot";
     $("#detail-mcp-state").textContent = label(state.mcp_state);
     $("#detail-mcp-meta").textContent = `${state.mcp_blocker_count || 0} blockers / revision ${state.mcp_draft_revision || "--"}`;
-    $("#detail-webflow-state").textContent = label(state.webflow_state);
-    $("#detail-webflow-meta").textContent = `${state.webflow_blocker_count || 0} blockers / revision ${state.webflow_draft_revision || "--"}`;
+    $("#detail-wix-state").textContent = label(state.wix_state);
+    $("#detail-wix-meta").textContent = state.wix_state === "processing"
+      ? "A publication job is queued or running"
+      : state.wix_state === "retired" ? "Link points at a retired collection"
+      : state.wix_state === "draft" ? "Linked but still an unpublished draft"
+      : state.wix_state === "live" ? "The listing is live on Susi" : "No Susi link";
+    $("#detail-casamigo-state").textContent = label(state.casamigo_state);
+    $("#detail-casamigo-meta").textContent = state.casamigo_state === "processing"
+      ? "A publication job is queued or running"
+      : state.casamigo_state === "live" ? "The product is live on Casamigo" : "No Casamigo product";
     $("#detail-images").textContent = `${state.usable_images_count || 0} usable`;
     $("#detail-images-meta").textContent = `${state.selected_images_count || 0} selected / ${state.discovered_images_count || 0} discovered`;
     $("#legacy-detail-link").href = `/dev/${encodeURIComponent(slug)}?return_to=${encodeURIComponent(returnTo)}`;
     renderPublicationAction(state.publication_action || {});
     // The MCP worker can finish after the draft panels have loaded. Re-evaluate
-    // the per-target controls whenever the live projection changes so the
-    // Webflow CTA does not remain stale while the top-level action is ready.
+    // the publication controls whenever the live projection changes so the CTA
+    // does not remain stale while the top-level action is ready.
     updatePublishButtons();
   }
 
@@ -155,9 +163,9 @@
         ? `The durable publication job is running: ${label(action.stage)}.`
         : "The durable publication job is running. This page will update automatically.";
     } else if (state === "published") {
-      detail.textContent = "The current reviewed MCP and Webflow snapshot has been published and remotely verified.";
+      detail.textContent = "The current reviewed MCP snapshot has been published and the consumers verified.";
     } else if (state === "auto_sync") {
-      detail.textContent = "This listing is live. New source documents and extracted values update MCP and Webflow automatically.";
+      detail.textContent = "This listing is live. New source documents and extracted values update the MCP snapshot and its consumers automatically.";
     } else if (state === "auto_blocked") {
       detail.textContent = "Automatic updates are paused until the blocker below is resolved. The current live listing remains unchanged.";
     } else if (state === "failed") {
@@ -175,11 +183,7 @@
 
   function scrollToPublicationReview() {
     const section = currentState?.publication_action?.review_section;
-    const target = section === "matches"
-      ? $("#webflow-match-review") || $("#webflow-match-results")
-      : section === "webflow"
-        ? $("#webflow-draft-heading")
-        : $("#detail-readiness");
+    const target = $("#detail-readiness");
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
       target.setAttribute("tabindex", "-1");
@@ -189,7 +193,6 @@
     showNotice(issueCount
       ? `Review ${issueCount} publication issue${issueCount === 1 ? "" : "s"} below before publishing.`
       : "Review the publication state below before publishing.", "info");
-    if (section === "matches") loadWebflowMatch().catch((error) => showNotice(error.message, "error"));
   }
 
   function renderReadiness(validation) {
@@ -430,114 +433,6 @@
     if (!blockers.length && !warnings.length) container.appendChild(make("div", "validation-item is-good", "Validation passes with no warnings."));
   }
 
-  function renderFieldManifest(manifest, fields) {
-    const container = $("#webflow-field-manifest");
-    clear(container);
-    if (!manifest?.length) {
-      container.appendChild(make("p", "ops-empty", "No Property Listing field manifest returned."));
-      return;
-    }
-    const head = make("div", "field-manifest-head");
-    head.appendChild(make("strong", "", "Property Listing field manifest"));
-    head.appendChild(make("small", "", "The publication boundary is explicit for every known field."));
-    container.appendChild(head);
-    const list = make("div", "field-manifest-list");
-    manifest.forEach((entry) => {
-      const row = make("div", "field-manifest-row");
-      const name = make("div");
-      name.appendChild(make("strong", "", entry.field_name || entry.logical_name || "Unknown field"));
-      name.appendChild(make("small", "", entry.logical_name || ""));
-      row.appendChild(name);
-      row.appendChild(statusChip(entry.kind, "optional"));
-      const present = fields && fields[entry.field_name] !== undefined && fields[entry.field_name] !== null && fields[entry.field_name] !== "";
-      row.appendChild(make("small", present ? "field-present" : "field-empty", present ? "Proposed value" : (entry.kind === "preserved-historical" ? "Preserve remote value" : "Not generated")));
-      list.appendChild(row);
-    });
-    container.appendChild(list);
-  }
-
-  function renderWebflowMatch(payload) {
-    const summary = $("#webflow-match-summary");
-    const results = $("#webflow-match-results");
-    clear(summary);
-    clear(results);
-    const state = payload.match_state || payload.status || "unavailable";
-    const stateLabels = {
-      linked: "Linked",
-      stale_link: "Stale link",
-      ambiguous: "Ambiguous",
-      candidate: "Candidate found",
-      unmatched: "No candidate",
-      disabled: "Unavailable",
-      error: "Unavailable",
-    };
-    summary.appendChild(statusChip(stateLabels[state] || state, "Unavailable"));
-    const details = payload.status === "ok"
-      ? `${payload.property_items || 0} active Property Listings checked`
-      : (payload.reason || "Property Listing discovery is unavailable.");
-    summary.appendChild(make("span", "", details));
-
-    if (payload.status !== "ok") {
-      results.appendChild(make("p", "ops-empty", details));
-      return;
-    }
-    if (payload.current) {
-      const current = make("div", "match-current");
-      current.appendChild(make("span", "match-label", "Current local link"));
-      current.appendChild(make("strong", "", payload.current.name || payload.current.item_id));
-      current.appendChild(make("small", "", [payload.current.location, payload.current.slug, payload.current.link_state].filter(Boolean).join(" / ") || "Remote item link recorded"));
-      results.appendChild(current);
-    }
-
-    const candidates = payload.candidates || [];
-    if (candidates.length) {
-      results.appendChild(make("div", "match-section-label", payload.current ? "Other possible matches" : (state === "ambiguous" ? "Review these possible matches" : "Possible match")));
-      candidates.forEach((candidate) => results.appendChild(renderMatchCandidate(candidate, false)));
-    }
-    const excluded = payload.excluded_candidates || [];
-    if (excluded.length) {
-      results.appendChild(make("div", "match-section-label", "Previously marked distinct"));
-      excluded.forEach((candidate) => results.appendChild(renderMatchCandidate(candidate, true)));
-    }
-    if (!payload.current && !candidates.length && !excluded.length) {
-      results.appendChild(make("p", "ops-empty", "No similar Property Listing was found. A new staged listing can be considered after MCP readiness review."));
-    }
-  }
-
-  function renderMatchCandidate(candidate, excluded) {
-    const item = make("article", `match-candidate ${excluded ? "is-excluded" : ""}`.trim());
-    const head = make("div", "match-candidate-head");
-    const identity = make("div");
-    identity.appendChild(make("strong", "", candidate.name || candidate.item_id));
-    identity.appendChild(make("small", "", [candidate.location, candidate.slug].filter(Boolean).join(" / ") || "Location needs confirmation"));
-    head.appendChild(identity);
-    const score = typeof candidate.score === "number" ? `${Math.round(candidate.score * 100)}% ${candidate.confidence || ""}` : label(candidate.confidence || "review");
-    head.appendChild(statusChip(score, "review"));
-    item.appendChild(head);
-    item.appendChild(make("p", "match-reason", candidate.match_reason || "Name similarity requires review."));
-    if (candidate.linked_to_dev_slug) {
-      item.appendChild(make("small", "match-owner", `Currently linked to ${candidate.linked_to_dev_name || candidate.linked_to_dev_slug}`));
-    }
-    if (candidate.decision_reason) item.appendChild(make("small", "match-owner", candidate.decision_reason));
-    const actions = make("div", "match-actions");
-    if (excluded) {
-      const restore = make("button", "button secondary small-button", "Restore for review");
-      restore.type = "button";
-      restore.addEventListener("click", () => decideWebflowCandidate(candidate, "restore"));
-      actions.appendChild(restore);
-    } else {
-      const link = make("button", "button secondary small-button", candidate.linked_to_dev_slug ? "Take over" : "Link this listing");
-      link.type = "button";
-      link.addEventListener("click", () => linkWebflowCandidate(candidate, Boolean(candidate.linked_to_dev_slug)));
-      actions.appendChild(link);
-      const distinct = make("button", "button secondary small-button", "Mark distinct");
-      distinct.type = "button";
-      distinct.addEventListener("click", () => decideWebflowCandidate(candidate, "distinct"));
-      actions.appendChild(distinct);
-    }
-    item.appendChild(actions);
-    return item;
-  }
 
   function displayValue(value) {
     if (value === null || value === undefined || value === "") return "Not set";
@@ -580,35 +475,15 @@
   function hasUnsavedPublishChanges(target) {
     return dirtyJsonTargets.has(target)
       || (target === "mcp" && imageReviewDirty)
-      || (target === "webflow" && dirtyTargets.has("mcp"))
       || dirtyTargets.has("location")
       || documentReviewDirty;
   }
 
-  function canPublishWebflowThroughListingWorkflow() {
-    const validation = drafts.webflow?.validation || {};
-    const actionState = currentState?.publication_action?.state;
-    return validation.valid === true
-      && validation.direct_publishable !== true
-      && ["ready", "failed"].includes(actionState);
-  }
-
   function updatePublishButtons() {
-    ["mcp", "webflow"].forEach((target) => {
-      const button = $(`#${target}-publish`);
-      const draft = drafts[target];
-      if (!button) return;
-      // Webflow has no direct publication endpoint any more; the only owner
-      // action is the reviewed Publish listing flow in the Operations desk.
-      const canPublish = target === "mcp"
-        ? draft?.validation?.valid === true
-        : canPublishWebflowThroughListingWorkflow();
-      if (target === "webflow") {
-        button.textContent = "Publish listing";
-        button.title = "Publish the reviewed listing through the Operations desk.";
-      }
-      button.disabled = !canPublish || hasUnsavedPublishChanges(target);
-    });
+    const button = $("#mcp-publish");
+    if (!button) return;
+    button.disabled = drafts.mcp?.validation?.valid !== true
+      || hasUnsavedPublishChanges("mcp");
   }
 
   function commitImageReview(mutator) {
@@ -840,32 +715,6 @@
     } else container.appendChild(make("p", "ops-empty", "No selected marketing images."));
   }
 
-  function plainText(value) {
-    if (typeof value !== "string") return displayValue(value);
-    const parsed = new DOMParser().parseFromString(value, "text/html");
-    return parsed.body.textContent.trim() || "Not set";
-  }
-
-  function renderWebflowPreview(payload) {
-    const container = $("#webflow-rendered-preview");
-    clear(container);
-    const fields = payload.fields || {};
-    const fieldKeys = Object.keys(fields);
-    if (!fieldKeys.length) {
-      container.appendChild(make("p", "ops-empty", "No Webflow fields generated."));
-      return;
-    }
-    const list = make("dl", "preview-fields");
-    fieldKeys.slice(0, 12).forEach((key) => {
-      const row = make("div", "preview-field");
-      row.appendChild(make("dt", "", key));
-      const value = fields[key];
-      row.appendChild(make("dd", "", /html|introduction|neighborhood|thesis|related/i.test(key) ? plainText(value) : displayValue(value)));
-      list.appendChild(row);
-    });
-    container.appendChild(list);
-  }
-
   function renderDraft(target, normalized) {
     drafts[target] = normalized;
     const row = normalized.row;
@@ -873,29 +722,20 @@
     const status = row
       ? (row.status === "draft" && validation.valid ? "ready" : (row.status || (validation.valid ? "ready" : "draft")))
       : "preview";
-    const awaitingLink = target === "webflow"
-      && validation.valid === true
-      && validation.direct_publishable === false;
     const statusElement = statusChip(status);
     statusElement.id = `${target}-draft-status`;
     $(`#${target}-draft-status`).replaceWith(statusElement);
     const revision = row?.revision || 0;
     const hash = row?.content_hash ? ` / ${row.content_hash.slice(0, 12)}` : "";
     $(`#${target}-draft-meta`).textContent = row
-      ? `Revision ${revision}${hash} / ${label(status)}${target === "webflow" && normalized.effective.mcp_revision ? ` / MCP ${normalized.effective.mcp_revision}` : ""}`
+      ? `Revision ${revision}${hash} / ${label(status)}`
       : validation.valid === true
-        ? awaitingLink
-          ? "Ready for listing publication. The pipeline will create the Property Listing link before Webflow publication."
-          : "Ready to publish. Publish will save this preview as a revision first."
+        ? "Ready to publish. Publish will save this preview as a revision first."
         : "Generated view only. Generate / refresh to create a saved revision.";
     $(`#${target}-overrides`).value = JSON.stringify(normalized.overrides || {}, null, 2);
     $(`#${target}-payload`).textContent = JSON.stringify(normalized.effective || {}, null, 2);
     renderValidation(target, validation);
     if (target === "mcp") renderMcpPreview(normalized.effective || {});
-    if (target === "webflow") {
-      renderWebflowPreview(normalized.effective || {});
-      renderFieldManifest(normalized.fieldManifest, normalized.effective?.fields || {});
-    }
     updatePublishButtons();
   }
 
@@ -1148,7 +988,7 @@
       renderLocation(payload.location || {});
       showNotice("Location saved. Refresh the drafts before publishing.");
       await Promise.allSettled([
-        loadLocation(), loadState(), loadTimeline(), loadDraft("mcp"), loadDraft("webflow"),
+        loadLocation(), loadState(), loadTimeline(), loadDraft("mcp"),
       ]);
     } catch (error) {
       showLocationStatus(error.message, "error");
@@ -1159,14 +999,9 @@
     }
   }
 
-  async function loadWebflowMatch() {
-    const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/webflow-match`);
-    renderWebflowMatch(payload);
-  }
-
   async function refresh() {
     try {
-      await Promise.all([loadState(), loadTimeline(), loadLocation(), loadDraft("mcp"), loadDraft("webflow"), loadImages(), loadDocuments(), loadWebflowMatch()]);
+      await Promise.all([loadState(), loadTimeline(), loadLocation(), loadDraft("mcp"), loadImages(), loadDocuments()]);
     } catch (error) {
       $("#detail-connection").textContent = "Connection issue";
       $("#detail-live-dot").className = "live-dot is-error";
@@ -1174,32 +1009,31 @@
     }
   }
 
-  function readOverrides(target) {
+  function readOverrides() {
     try {
-      const value = JSON.parse($(`#${target}-overrides`).value || "{}");
+      const value = JSON.parse($("#mcp-overrides").value || "{}");
       if (!value || Array.isArray(value) || typeof value !== "object") throw new Error("Overrides must be a JSON object.");
       return value;
     } catch (error) {
-      showNotice(`Invalid ${target} overrides: ${error.message}`, "error");
+      showNotice(`Invalid MCP overrides: ${error.message}`, "error");
       return null;
     }
   }
 
-  async function draftAction(target, action) {
-    const current = drafts[target];
-    const row = current?.row;
+  async function draftAction(action) {
+    const row = drafts.mcp?.row;
     let body = {};
-    const button = target === "mcp" && action === "generate" ? $("#mcp-generate") : null;
-    if (action === "generate" && (dirtyJsonTargets.has(target) || (target === "mcp" && imageReviewDirty))) {
-      showNotice(`Save ${target === "mcp" ? "MCP" : "Webflow"} changes before regenerating the draft.`, "error");
+    const button = action === "generate" ? $("#mcp-generate") : null;
+    if (action === "generate" && (dirtyJsonTargets.has("mcp") || imageReviewDirty)) {
+      showNotice("Save MCP changes before regenerating the draft.", "error");
       return;
     }
     if (action === "save") {
-      if (target === "mcp" && imageReviewDirty) {
+      if (imageReviewDirty) {
         showNotice("Save the gallery before saving MCP JSON overrides.", "error");
         return;
       }
-      const overrides = readOverrides(target);
+      const overrides = readOverrides();
       if (!overrides) return;
       body = { revision: row?.revision || 0, overrides, actor: "local-admin" };
     } else if (row?.revision) body.revision = row.revision;
@@ -1209,25 +1043,22 @@
     }
     try {
       const path = action === "save"
-        ? `/api/ops/developments/${encodeURIComponent(slug)}/drafts/${target}`
-        : `/api/ops/developments/${encodeURIComponent(slug)}/drafts/${target}/generate`;
+        ? `/api/ops/developments/${encodeURIComponent(slug)}/drafts/mcp`
+        : `/api/ops/developments/${encodeURIComponent(slug)}/drafts/mcp/generate`;
       const payload = await request(path, {
         method: action === "save" ? "PATCH" : "POST",
         body: JSON.stringify(body),
       });
-      renderDraft(target, normalizeDraft(payload.draft || payload));
-      if (target === "mcp") renderReadiness(drafts.mcp.validation);
-      dirtyTargets.delete(target);
-      if (action === "save") dirtyJsonTargets.delete(target);
-      if (action === "generate" && target === "mcp") {
+      renderDraft("mcp", normalizeDraft(payload.draft || payload));
+      renderReadiness(drafts.mcp.validation);
+      dirtyTargets.delete("mcp");
+      if (action === "save") dirtyJsonTargets.delete("mcp");
+      if (action === "generate") {
         const revision = payload.draft?.revision || drafts.mcp?.row?.revision;
         showNotice(`MCP draft refreshed${revision ? ` as revision ${revision}` : ""}. No extraction job was created.`);
-      } else showNotice(`${target === "mcp" ? "MCP" : "Webflow"} draft saved.`);
-      if (target === "mcp") await loadImages();
-      await Promise.allSettled([
-        loadState(), loadTimeline(),
-        ...(target === "mcp" ? [loadDraft("mcp"), loadDocuments()] : []),
-      ]);
+      } else showNotice("MCP draft saved.");
+      await loadImages();
+      await Promise.allSettled([loadState(), loadTimeline(), loadDraft("mcp"), loadDocuments()]);
     } catch (error) {
       showNotice(error.message, "error");
     } finally {
@@ -1298,7 +1129,7 @@
       renderDocumentReview(payload);
       showNotice("Document categories saved and the MCP draft refreshed. Review it before publishing.");
       await Promise.allSettled([
-        loadState(), loadTimeline(), loadDraft("mcp"), loadDraft("webflow"), loadDocuments(),
+        loadState(), loadTimeline(), loadDraft("mcp"), loadDocuments(),
       ]);
     } catch (error) {
       showNotice(error.message, "error");
@@ -1306,21 +1137,6 @@
     } finally {
       if (button) button.textContent = "Save category changes";
       updateDocumentSaveButton();
-    }
-  }
-
-  async function linkWebflowCandidate(candidate, replaceExisting) {
-    const action = replaceExisting ? "take over" : "link";
-    if (!window.confirm(`Confirm ${action} of Property Listing "${candidate.name || candidate.item_id}"?`)) return;
-    try {
-      await request(`/api/ops/developments/${encodeURIComponent(slug)}/webflow-match/link`, {
-        method: "POST",
-        body: JSON.stringify({ item_id: candidate.item_id, replace_existing: replaceExisting, actor: "local-admin" }),
-      });
-      showNotice("Property Listing link saved for review.");
-      await Promise.all([loadWebflowMatch(), loadState(), loadTimeline(), loadDraft("webflow")]);
-    } catch (error) {
-      showNotice(error.message, "error");
     }
   }
 
@@ -1449,55 +1265,29 @@
     }
   }
 
-  async function decideWebflowCandidate(candidate, decision) {
-    const action = decision === "distinct" ? "mark this listing as distinct" : "restore this listing for review";
-    if (!window.confirm(`Confirm: ${action}?`)) return;
-    try {
-      const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/webflow-match/decision`, {
-        method: "POST",
-        body: JSON.stringify({ item_id: candidate.item_id, decision, actor: "local-admin" }),
-      });
-      const resumed = payload.resumed_jobs || [];
-      showNotice(
-        decision === "distinct"
-          ? resumed.length
-            ? `Listing marked distinct. Publication resumed as job #${resumed[0].id}.`
-            : payload.match_review_ready === true
-              ? "Listing marked distinct. It can now be created as a new staged listing."
-              : "Listing marked distinct. Any remaining matches still need review."
-          : "Listing restored for review.",
-      );
-      await Promise.all([loadWebflowMatch(), loadState(), loadTimeline(), loadDraft("webflow")]);
-    } catch (error) {
-      showNotice(error.message, "error");
-    }
-  }
-
-  async function publish(target) {
-    let row = drafts[target]?.row;
-    const name = target === "mcp" ? "MCP" : "Webflow";
-    if (hasUnsavedPublishChanges(target)) {
+  async function publish() {
+    let row = drafts.mcp?.row;
+    const name = "MCP";
+    if (hasUnsavedPublishChanges("mcp")) {
       showNotice(`Save ${name} changes before publishing.`, "error");
       return;
     }
     if (!row) {
-      if (drafts[target]?.validation?.valid !== true) {
+      if (drafts.mcp?.validation?.valid !== true) {
         showNotice(`${name} is not ready to publish. Review the blockers below.`, "error");
         return;
       }
       if (!window.confirm(`Publish the current approved ${name} preview? This will save it as a revision first.`)) return;
       try {
-        const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/drafts/${target}/generate`, {
+        const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/drafts/mcp/generate`, {
           method: "POST",
           body: JSON.stringify({ actor: "local-admin" }),
         });
         const normalized = normalizeDraft(payload.draft || payload);
-        renderDraft(target, normalized);
-        if (target === "mcp") {
-          renderReadiness(normalized.validation);
-          await loadImages();
-        }
-        dirtyTargets.delete(target);
+        renderDraft("mcp", normalized);
+        renderReadiness(normalized.validation);
+        await loadImages();
+        dirtyTargets.delete("mcp");
         await loadState();
         row = normalized.row;
       } catch (error) {
@@ -1511,25 +1301,11 @@
       actor: "local-admin",
     };
     try {
-      const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/drafts/${target}/publish`, {
+      const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/drafts/mcp/publish`, {
         method: "POST", body: JSON.stringify(body),
       });
       showNotice(`${name} publication queued as job #${payload.job?.id || "?"}.`);
-      await Promise.allSettled([loadState(), loadTimeline(), loadDraft(target)]);
-    } catch (error) {
-      showNotice(error.message, "error");
-    }
-  }
-
-  async function loadDiff() {
-    try {
-      const payload = await request(`/api/ops/developments/${encodeURIComponent(slug)}/drafts/webflow/diff`);
-      const details = $("#webflow-diff-details");
-      const diff = payload.diff || {};
-      $("#webflow-diff").textContent = JSON.stringify(diff, null, 2);
-      details.hidden = false;
-      details.open = true;
-      showNotice(`${Object.keys(diff).length} Webflow field${Object.keys(diff).length === 1 ? "" : "s"} differ from the remote listing.`);
+      await Promise.allSettled([loadState(), loadTimeline(), loadDraft("mcp")]);
     } catch (error) {
       showNotice(error.message, "error");
     }
@@ -1545,16 +1321,12 @@
     }
   }
 
-  $("#mcp-generate")?.addEventListener("click", () => draftAction("mcp", "generate"));
-  $("#mcp-save")?.addEventListener("click", () => draftAction("mcp", "save"));
+  $("#mcp-generate")?.addEventListener("click", () => draftAction("generate"));
+  $("#mcp-save")?.addEventListener("click", () => draftAction("save"));
   $("#mcp-images-save")?.addEventListener("click", saveGallery);
   $("#document-extract")?.addEventListener("click", forceDocumentExtraction);
   $("#document-save")?.addEventListener("click", saveDocumentCategories);
-  $("#mcp-publish")?.addEventListener("click", () => publish("mcp"));
-  $("#webflow-generate")?.addEventListener("click", () => draftAction("webflow", "generate"));
-  $("#webflow-save")?.addEventListener("click", () => draftAction("webflow", "save"));
-  $("#webflow-diff-link")?.addEventListener("click", loadDiff);
-  $("#webflow-discover")?.addEventListener("click", loadWebflowMatch);
+  $("#mcp-publish")?.addEventListener("click", publish);
   $("#publish-listing")?.addEventListener("click", publishListing);
   $("#full-republish-listing")?.addEventListener("click", fullRepublishListing);
   $("#wix-preview")?.addEventListener("click", loadWixPreview);
@@ -1570,13 +1342,10 @@
       updatePublishButtons();
     });
   });
-  ["#mcp-overrides", "#webflow-overrides"].forEach((selector) => {
-    $(selector)?.addEventListener("input", () => {
-      const target = selector.includes("mcp") ? "mcp" : "webflow";
-      dirtyTargets.add(target);
-      dirtyJsonTargets.add(target);
-      updatePublishButtons();
-    });
+  $("#mcp-overrides")?.addEventListener("input", () => {
+    dirtyTargets.add("mcp");
+    dirtyJsonTargets.add("mcp");
+    updatePublishButtons();
   });
   window.addEventListener("beforeunload", (event) => {
     if (!dirtyTargets.size) return;

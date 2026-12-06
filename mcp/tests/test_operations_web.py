@@ -55,7 +55,11 @@ class OperationsWebTest(unittest.TestCase):
         self.assertIn("Document categories", response.text)
         self.assertIn("Force extraction", response.text)
         self.assertIn("does not enqueue a job", response.text)
-        self.assertIn("Susie Macdonald Wix sync", response.text)
+        self.assertIn("Susi (Wix) sync", response.text)
+        self.assertIn('id="detail-wix-state"', response.text)
+        self.assertIn('id="detail-casamigo-state"', response.text)
+        self.assertNotIn('id="detail-webflow-state"', response.text)
+        self.assertNotIn("Webflow draft", response.text)
         self.assertIn('id="wix-preview"', response.text)
         self.assertIn("/operations-detail.js", response.text)
 
@@ -86,15 +90,63 @@ class OperationsWebTest(unittest.TestCase):
              mock.patch.object(admin.db, "get_development", return_value={"slug": "alpha"}):
             response = self.client.get(
                 "/operations/alpha",
-                params={"return_to": "/operations?webflow_state=ready&page=2"},
+                params={"return_to": "/operations?wix_state=live&page=2"},
             )
         self.assertEqual(response.status_code, 200)
         self.assertIn(
-            'href="/operations?webflow_state=ready&amp;page=2"', response.text,
+            'href="/operations?wix_state=live&amp;page=2"', response.text,
         )
         self.assertIn(
-            'data-return-to="/operations?webflow_state=ready&amp;page=2"', response.text,
+            'data-return-to="/operations?wix_state=live&amp;page=2"', response.text,
         )
+
+    def test_operations_summary_reports_both_consumer_states(self):
+        summary = {
+            "counts": {"active_jobs": 2},
+            "wix_states": {"live": 3, "draft": 1, "retired": 1, "absent": 5},
+            "casamigo_states": {"live": 2, "absent": 8},
+        }
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(admin.operations_service, "summary", return_value=summary):
+            response = self.client.get("/api/ops/summary")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["wix_states"]["live"], 3)
+        self.assertEqual(payload["casamigo_states"]["live"], 2)
+        self.assertNotIn("webflow_states", payload)
+        self.assertNotIn("needs_webflow", payload["counts"])
+
+    def test_operations_development_state_reports_consumer_states(self):
+        state = {
+            "dev_slug": "alpha", "city": "Tulum", "mcp_state": "ready",
+            "wix_state": "retired", "casamigo_state": "absent",
+        }
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "get_state", return_value=state,
+             ):
+            response = self.client.get("/api/ops/developments/alpha/state")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["state"]
+        self.assertEqual(payload["wix_state"], "retired")
+        self.assertEqual(payload["casamigo_state"], "absent")
+        self.assertNotIn("webflow_state", payload)
+
+    def test_operations_developments_api_accepts_consumer_state_filters(self):
+        result = {"total": 0, "page": 1, "page_size": 50, "rows": []}
+        with mock.patch.object(admin, "_ops_init"), \
+             mock.patch.object(
+                 admin.operations_service, "list_development_states",
+                 return_value=result,
+             ) as listing:
+            response = self.client.get(
+                "/api/ops/developments",
+                params={"wix_state": "live", "casamigo_state": "absent"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["rows"], [])
+        self.assertEqual(listing.call_args.kwargs["wix_state"], "live")
+        self.assertEqual(listing.call_args.kwargs["casamigo_state"], "absent")
 
     def test_operations_summary_uses_versioned_envelope(self):
         with mock.patch.object(admin, "_ops_init"), \
@@ -378,16 +430,17 @@ class OperationsWebTest(unittest.TestCase):
         self.assertIn("confirmation: `publish-listing:${slug}`", response.text)
         self.assertNotIn("Publish this reviewed listing to MCP and Webflow?", response.text)
 
-    def test_detail_webflow_control_never_posts_to_the_retired_endpoint(self):
+    def test_detail_webflow_controls_are_gone(self):
         response = self.client.get("/operations-detail.js")
         self.assertEqual(response.status_code, 200)
-        # The Webflow button is now the reviewed Publish listing flow only.
-        self.assertIn("canPublishWebflowThroughListingWorkflow", response.text)
-        self.assertIn('button.textContent = "Publish listing";', response.text)
-        self.assertNotIn("/drafts/webflow/publish", response.text)
+        # W3b replaced the Webflow state and draft surfaces with consumer states.
+        self.assertNotIn("canPublishWebflowThroughListingWorkflow", response.text)
+        self.assertNotIn("/drafts/webflow", response.text)
+        self.assertNotIn("/webflow-match", response.text)
         self.assertNotIn("/webflow-stage", response.text)
         self.assertNotIn("Create staged listing", response.text)
-        self.assertIn('(target === "webflow" && dirtyTargets.has("mcp"))', response.text)
+        self.assertIn('$("#detail-wix-state")', response.text)
+        self.assertIn('$("#detail-casamigo-state")', response.text)
         self.assertIn("updatePublishButtons();", response.text)
 
     def test_detail_publication_panel_renders_backend_blocker_details(self):

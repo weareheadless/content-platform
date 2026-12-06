@@ -53,6 +53,10 @@ JOB_TYPES = {
 RETIRED_JOB_TYPES = frozenset({
     "sync_webflow_status", "publish_webflow", "property_listing_pipeline",
 })
+# `development_pipeline_state.webflow_state` is a retained NOT NULL column with
+# no default. Webflow is retired (W3b) and no consumer state is persisted there;
+# writes supply this inert marker and nothing reads the column back.
+RETAINED_WEBFLOW_STATE_COLUMN_VALUE = "retired"
 SCANNER_STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}
 SCANNER_TRIGGERS = {"scheduled", "manual", "retry"}
 SOURCE_MEMBERSHIP_STATUSES = {
@@ -653,6 +657,10 @@ def init_db() -> None:
             mcp_draft_revision          INTEGER,
             mcp_published_revision      INTEGER,
             webflow_blocker_count       INTEGER NOT NULL DEFAULT 0,
+            /* Retained schema, not a state: Webflow is retired (W3b). The
+               projection writes a constant so this NOT NULL column stays
+               satisfiable; nothing reads it. Consumer state is computed on read
+               from wix_links / webflow_development_links. */
             webflow_state               TEXT NOT NULL,
             webflow_draft_revision     INTEGER,
             webflow_published_revision INTEGER,
@@ -4778,6 +4786,10 @@ def get_pipeline_state(dev_slug: str) -> dict | None:
     if not row:
         return None
     result = dict(row)
+    # Retained NOT NULL schema column, not a state: Webflow is retired (W3b).
+    # Consumer state is computed on read from wix_links /
+    # webflow_development_links, so this is never returned to a caller.
+    result.pop("webflow_state", None)
     result["publication_action"] = _decode_json(result.get("publication_action"))
     return result
 
@@ -4790,7 +4802,7 @@ def upsert_pipeline_state(dev_slug: str, values: dict) -> dict:
         "source_changes_count", "usable_images_count", "selected_images_count",
         "discovered_images_count", "mcp_blocker_count", "mcp_warning_count",
         "mcp_state", "mcp_draft_revision", "mcp_published_revision",
-        "webflow_blocker_count", "webflow_state", "webflow_draft_revision",
+        "webflow_blocker_count", "webflow_draft_revision",
         "webflow_published_revision", "active_job_id", "publication_action",
         "publication_issue_count",
         "last_significant_change_at",
@@ -4803,7 +4815,12 @@ def upsert_pipeline_state(dev_slug: str, values: dict) -> dict:
     merged.update(values)
     merged["source_state"] = merged.get("source_state") or "not_observed"
     merged["mcp_state"] = merged.get("mcp_state") or "blocked"
-    merged["webflow_state"] = merged.get("webflow_state") or "blocked"
+    # `development_pipeline_state.webflow_state` is a retained NOT NULL column
+    # with no default. Webflow is retired and no consumer state is persisted
+    # (W3b), so the write supplies an inert marker rather than a state, and
+    # nothing reads it back (`get_pipeline_state` drops it, `list_pipeline_states`
+    # does not select it).
+    merged["webflow_state"] = RETAINED_WEBFLOW_STATE_COLUMN_VALUE
     for key in (
         "source_changes_count", "usable_images_count", "selected_images_count",
         "discovered_images_count", "mcp_blocker_count", "mcp_warning_count",
@@ -4836,13 +4853,13 @@ def list_pipeline_states(*, q: str | None = None, city: str | None = None,
                          status: str | None = None, missing_field: str | None = None,
                          recent_change: bool | None = None,
                          source_state: str | None = None, mcp_state: str | None = None,
-                         webflow_state: str | None = None, sort: str = "name",
+                         sort: str = "name",
                          direction: str = "asc", page: int = 1,
                          page_size: int = 50) -> dict:
     sort_map = {
         "name": "d.name", "city": "s.city", "last_change": "s.last_significant_change_at",
         "updated": "s.updated_at", "source": "s.source_state", "mcp": "s.mcp_state",
-        "webflow": "s.webflow_state", "quick_wins": None,
+        "quick_wins": None,
     }
     if sort not in sort_map:
         raise ValueError(f"unsupported pipeline sort: {sort}")
@@ -4859,8 +4876,6 @@ def list_pipeline_states(*, q: str | None = None, city: str | None = None,
         if status in LIFECYCLE_STATES:
             clauses.append("COALESCE(d.lifecycle_state, 'active')=?")
             values.append(status)
-        elif status == "webflow_needs":
-            clauses.append("s.webflow_state IN ('absent', 'blocked')")
         elif status == "source_changes":
             clauses.append("s.source_state='changes_available'")
         elif status == "ready_to_publish":
@@ -4888,14 +4903,13 @@ def list_pipeline_states(*, q: str | None = None, city: str | None = None,
                 "AND COALESCE(s.publication_issue_count, -1) > 1))"
             )
         else:
-            clauses.append("(s.mcp_state=? OR s.webflow_state=?)")
-            values.extend([status, status])
+            clauses.append("s.mcp_state=?")
+            values.append(status)
     if missing_field:
         clauses.append("s.mcp_blocker_count > 0")
     if recent_change:
         clauses.append("s.last_significant_change_at IS NOT NULL")
-    for field, value in (("s.source_state", source_state),
-                         ("s.mcp_state", mcp_state), ("s.webflow_state", webflow_state)):
+    for field, value in (("s.source_state", source_state), ("s.mcp_state", mcp_state)):
         if value:
             clauses.append(f"{field}=?")
             values.append(value)
@@ -4912,7 +4926,7 @@ def list_pipeline_states(*, q: str | None = None, city: str | None = None,
         "source_changes_count", "usable_images_count", "selected_images_count",
         "discovered_images_count", "mcp_blocker_count", "mcp_warning_count",
         "mcp_state", "mcp_draft_revision", "mcp_published_revision",
-        "webflow_blocker_count", "webflow_state", "webflow_draft_revision",
+        "webflow_blocker_count", "webflow_draft_revision",
         "webflow_published_revision", "active_job_id", "publication_action",
         "publication_issue_count",
         "last_significant_change_at",
