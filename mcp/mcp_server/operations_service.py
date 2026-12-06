@@ -12,7 +12,6 @@ import hashlib
 import html
 import json
 import logging
-import os
 import socket
 import threading
 import time
@@ -2442,133 +2441,35 @@ def complete_listing_publication(job: dict) -> dict:
         progress["mcp_publication"] = mcp_publication
     _publication_checkpoint(job, progress, "mcp_publish", "MCP publication verified")
 
-    if not progress.get("property_listing"):
+    # Webflow is retired from the publication path. The MCP facts are already
+    # recorded above; what remains is refreshing Casamigo's researched
+    # investment brief so the product pages it reads keep the latest analysis.
+    # An analysis failure is recorded in the job progress and must not fail or
+    # reopen review for a publication that has already been recorded.
+    if not progress.get("investment_analysis"):
         _publication_checkpoint(
-            job, progress, "webflow_identity", "Resolving the Property Listing identity",
+            job, progress, "investment_analysis",
+            "Refreshing the researched investment brief",
         )
-        result = webflow_service.run_property_listing_pipeline(
-            dev_slug, actor=job.get("requested_by") or "worker",
-            mcp_payload=mcp_draft.get("effective_payload") or {},
-            force_full=bool(progress.get("full_republish")),
-            refresh_overview=bool(progress.get("refresh_overview")),
-            refresh_neighborhood=bool(progress.get("refresh_neighborhood")),
-            refresh_brochure=bool(progress.get("refresh_brochure")),
-        )
-        if result.get("status") == "ambiguous":
-            _publication_review(
-                dev_slug, job, progress,
-                result.get("reason") or "Multiple Property Listings need review.",
-                section="matches", case_type="webflow_match_ambiguous",
-                evidence=result,
+        try:
+            investment_analysis = webflow_service.run_investment_analysis_stage(
+                dev_slug,
+                mcp_payload=mcp_draft.get("effective_payload") or {},
+                force=False,
             )
-        if result.get("status") == "blocked":
-            _publication_review(
-                dev_slug, job, progress,
-                result.get("reason") or "Property Listing publication is blocked.",
-                section="webflow", case_type="publication_readiness",
-                evidence=result,
-            )
-        if result.get("status") not in {"created", "updated", "unchanged"}:
-            raise RuntimeError(
-                result.get("reason") or "Property Listing pipeline did not complete"
-            )
-        progress["property_listing"] = result
-    _publication_checkpoint(
-        job, progress, "property_listing_stage", "Property Listing identity and staging verified",
-    )
-
-    if not progress.get("documentation_publication"):
-        verification = (progress.get("property_listing") or {}).get("verification") or {}
-        documentation_id = verification.get("documentation_item_id")
-        if documentation_id:
-            _publication_checkpoint(
-                job, progress, "documentation_publish",
-                "Publishing supporting listing documents",
-            )
-            documentation_publication = _publish_supporting_collection_item(
-                os.getenv("WEBFLOW_DOCS_COLLECTION_ID"), documentation_id,
-            )
-            progress["documentation_publication"] = documentation_publication
-            _publication_checkpoint(
-                job, progress, "documentation_published",
-                "Supporting listing documents ready for the live reference",
+        except Exception as exc:  # noqa: BLE001 - the MCP publication already stands
+            progress["investment_analysis"] = {
+                "status": "failed",
+                "error": str(exc)[:500],
+            }
+            log.warning(
+                "investment analysis failed after MCP publication for %s (job %s): %s",
+                dev_slug, job.get("id"), str(exc)[:500],
             )
         else:
-            documentation_publication = {
-                "published": False,
-                "skipped": True,
-                "reason": "no documentation item required by the staged listing",
-            }
-            progress["documentation_publication"] = documentation_publication
-
-    webflow_draft = None
-    if progress.get("webflow_draft_id") is not None:
-        webflow_draft = db.get_publication_draft(
-            dev_slug, "webflow", draft_id=progress["webflow_draft_id"],
-        )
-        if (
-            not webflow_draft
-            or webflow_draft.get("revision") != progress.get("webflow_revision")
-            or webflow_draft.get("content_hash") != progress.get("webflow_content_hash")
-        ):
-            raise ValueError("approved Webflow draft changed before listing publication")
-    if webflow_draft is None:
-        webflow_draft = materialize_webflow_draft(
-            dev_slug, mcp_draft, actor=job.get("requested_by") or "worker",
-            force_new=bool(
-                progress.get("full_republish") or progress.get("refresh_overview")
-            ),
-        )
-        progress.update({
-            "webflow_draft_id": webflow_draft["id"],
-            "webflow_revision": webflow_draft["revision"],
-            "webflow_content_hash": webflow_draft["content_hash"],
-        })
-    webflow_validation = validate_webflow_payload(
-        dev_slug, webflow_draft.get("effective_payload") or {},
-        mcp_draft=mcp_draft,
-    )
-    if not webflow_validation["valid"]:
-        _publication_review(
-            dev_slug, job, progress,
-            "Webflow readiness needs review before publication.",
-            section="webflow", case_type="publication_readiness",
-            evidence=webflow_validation,
-            blockers=webflow_validation.get("blockers"),
-        )
-    _publication_checkpoint(job, progress, "webflow_draft", "Webflow payload frozen")
-
-    if not progress.get("webflow_publication"):
-        _publication_checkpoint(
-            job, progress, "webflow_write", "Writing the reviewed Webflow listing",
-        )
-        existing = db.get_publication_revision(
-            dev_slug, "webflow", draft_id=webflow_draft["id"],
-            draft_revision=webflow_draft["revision"],
-            content_hash=webflow_draft["content_hash"],
-        )
-        webflow_result = (
-            {"publication_revision": existing, "draft_revision": webflow_draft["revision"],
-             "item_id": existing.get("remote_item_id"), "already_published": True}
-            if existing else
-            complete_webflow_publication(_publication_job_with_progress(
-                job, {
-                    **progress,
-                    "draft_id": webflow_draft["id"],
-                    "revision": webflow_draft["revision"],
-                    "content_hash": webflow_draft["content_hash"],
-                },
-            ))
-        )
-        progress["webflow_publication"] = webflow_result
-    _publication_checkpoint(
-        job, progress, "webflow_publish", "Webflow item publication completed",
-    )
-    _publication_checkpoint(
-        job, progress, "remote_verification", "Remote Webflow publication verified",
-    )
+            progress["investment_analysis"] = investment_analysis
     return _publication_checkpoint(
-        job, progress, "complete", "Listing published to MCP and Webflow",
+        job, progress, "complete", "Listing published to MCP",
     )
 
 
