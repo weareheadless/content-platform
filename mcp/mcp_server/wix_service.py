@@ -11,7 +11,6 @@ import html
 import hashlib
 import json
 import logging
-import os
 import re
 import shutil
 import time
@@ -728,7 +727,6 @@ def preview(dev_slug: str) -> dict:
     if not dev:
         raise ValueError(f"unknown development: {dev_slug}")
     payload = _rental_payload(dev, catalog.build_payload(dev))
-    _inherit_webflow_listing_type(dev, payload)
     generated_content = wix_content.get_or_generate(dev, payload)
     fields = listing_field_map()(dev, payload, generated_content=generated_content)
     spanish_preview = None
@@ -1277,62 +1275,6 @@ def _find_item_by_id(item_id: str, headers: dict) -> dict | None:
     return None
 
 
-def _webflow_listing_type(dev: dict) -> str | None:
-    """Read the operator-approved listing type from the linked Webflow listing.
-
-    The MCP source documents do not always state whether a sale is presale or
-    resale. When the same development already has a verified Webflow Property
-    Listing with a listing_type reference, that value is authoritative: it was
-    reviewed when the listing was published. Never invent a type here.
-    """
-    slug = dev.get("slug")
-    if not slug:
-        return None
-    link = db.get_webflow_link(slug, "property_listings")
-    if not link or link.get("link_state") != "verified" or not link.get("item_id"):
-        return None
-    try:
-        from . import webflow, webflow_service
-
-        response = requests.get(
-            f"{webflow.API_BASE}/collections/{config.WEBFLOW_PROPERTY_COLLECTION_ID}"
-            f"/items/{quote(link['item_id'], safe='')}",
-            headers=webflow._headers(), timeout=30,
-        )
-        response.raise_for_status()
-        field_data = response.json().get("fieldData") or {}
-        type_id = webflow_service._reference_id(field_data.get("listing-type"))
-        if not type_id:
-            return None
-        types_collection = os.getenv("WEBFLOW_LISTING_TYPES_COLLECTION_ID")
-        if not types_collection:
-            return None
-        type_names = {}
-        for item in webflow_service._fetch_collection_items(types_collection):
-            name = (item.get("fieldData") or {}).get("name")
-            if item.get("id") and name:
-                type_names[item["id"]] = name
-        return normalize.normalize_listing_type(type_names.get(type_id))
-    except Exception:
-        log.warning("Could not read Webflow listing type for %s", slug, exc_info=True)
-        return None
-
-
-def _inherit_webflow_listing_type(dev: dict, payload: dict) -> str | None:
-    """Fill an unclassified sale from the verified Webflow listing, if any."""
-    structured = payload.get("structured") or {}
-    if structured.get("listing_type"):
-        return structured["listing_type"]
-    if wix_content.is_rental_listing(dev, structured):
-        return "Rental"
-    listing_type = _webflow_listing_type(dev)
-    if listing_type in {"Resale", "Presale"}:
-        structured["listing_type"] = listing_type
-        payload["structured"] = structured
-        log.info("Inherited Webflow listing type %s for %s", listing_type, dev.get("slug"))
-    return listing_type
-
-
 IDENTITY_FIELDS = ("slug", "city", "saleStatus", "currency")
 
 
@@ -1505,7 +1447,6 @@ def sync_development(dev_slug: str, *, confirmation: str,
         payload_approved = True
     payload = payload_override if isinstance(payload_override, dict) else catalog.build_payload(dev)
     payload = _rental_payload(dev, payload)
-    _inherit_webflow_listing_type(dev, payload)
     generated_content = (
         generated_content_override if isinstance(generated_content_override, dict)
         else wix_content.get_or_generate(dev, payload)

@@ -115,27 +115,6 @@ class WixFieldMappingTest(unittest.TestCase):
             "",
         )
 
-    def test_webflow_listing_type_fills_an_unclassified_sale(self):
-        dev = {"slug": "studio34", "name": "Studio34"}
-        payload = {"structured": {"description": "Source-backed facts"}}
-        with mock.patch.object(
-                wix_service, "_webflow_listing_type", return_value="Presale",
-        ):
-            result = wix_service._inherit_webflow_listing_type(dev, payload)
-        self.assertEqual(result, "Presale")
-        self.assertEqual(payload["structured"]["listing_type"], "Presale")
-
-    def test_webflow_listing_type_never_overrides_source_classification(self):
-        dev = {"slug": "manual-villas", "name": "Villas"}
-        payload = {"structured": {"listing_type": "Resale"}}
-        with mock.patch.object(
-                wix_service, "_webflow_listing_type", return_value="Presale",
-        ) as lookup:
-            result = wix_service._inherit_webflow_listing_type(dev, payload)
-        self.assertEqual(result, "Resale")
-        self.assertEqual(payload["structured"]["listing_type"], "Resale")
-        lookup.assert_not_called()
-
     def test_destination_schema_is_taken_from_original_writer(self):
         legacy = wix_service.wix_content._legacy_writer_module()
         self.assertEqual(

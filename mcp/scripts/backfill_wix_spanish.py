@@ -194,7 +194,6 @@ def main() -> int:
             payload = wix_service._rental_payload(
                 dev, catalog.build_payload(dev),
             )
-            wix_service._inherit_webflow_listing_type(dev, payload)
             # Prefer the live CMS item's own values for the language-neutral
             # fields, so Spanish matches the English listing exactly instead of
             # re-deriving (and paying to regenerate) English copy.
