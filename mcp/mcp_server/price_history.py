@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from . import currency, db, normalize
@@ -76,6 +77,11 @@ def typologies(payload: dict) -> dict[str, float]:
 # published 94,437 labelled USD). Anything outside both bands is a misread — a
 # "$4/m²" general figure, a total price in the per-m² slot — and is dropped.
 PER_SQM_BANDS = {"USD": (1_000.0, 15_000.0), "MXN": (20_000.0, 300_000.0)}
+# Markers `price_sqm.extract_price_data` appends to a row's notes when its
+# per-m² figures were computed from transcribed unit rows instead of estimated
+# by the model. A point is `computed` only when every figure it records comes
+# from such a row; anything else is a legacy `estimate` and is never displayed.
+COMPUTED_MARKERS = ("computed from units", "deterministic markdown price/sqm")
 # A step larger than this in one typology between consecutive approvals is far
 # more likely a misread than a repricing; it is kept but marked, and left out of
 # the headline change.
@@ -121,6 +127,73 @@ def per_sqm_points(payload: dict) -> dict[str, dict]:
         out[key] = {"value": round(value, 2), "currency": code,
                     "usd": round(usd, 2) if usd is not None else None}
     return out
+
+
+def is_computed_notes(notes: Any) -> bool:
+    """Whether a price_sqm row's notes say its figures were computed."""
+    text = str(notes or "").lower()
+    return any(marker in text for marker in COMPUTED_MARKERS)
+
+
+def unit_counts_from_notes(notes: Any) -> dict[str, int] | None:
+    """The per-type unit counts stated by a "computed from units" note."""
+    text = str(notes or "")
+    match = re.search(r"computed from units(?:\s*\(vision\))?\s*:", text, re.I)
+    if not match:
+        return None
+    detail = text[match.end():].split("|", 1)[0]
+    counts: dict[str, int] = {}
+    for part in detail.split(","):
+        key, separator, value = part.strip().partition("=")
+        if not separator:
+            continue
+        try:
+            number = int(value.strip())
+        except ValueError:
+            continue
+        # Notes name the canonical type ("2_bed"); the stored price_per_sqm
+        # uses the price_sqm column ("price_2_bed"). Keep one key space.
+        counts[db.UNIT_TYPE_TO_COL.get(key.strip(), key.strip())] = number
+    return counts or None
+
+
+def _point_source_rows(dev_slug: str) -> dict[str, dict]:
+    """The price_sqm row each published per-m² column came from.
+
+    Mirrors ``price_sqm.merge_rows``: the newest usable source row wins per
+    type, so a figure is only attributed to the row it was actually read from.
+    """
+    from . import price_sqm as price_sqm_module
+
+    sources: dict[str, dict] = {}
+    for row in price_sqm_module._ordered_rows(db.get_price_sqm_for_dev(dev_slug)):
+        for column in db.PRICE_SQM_COLUMNS:
+            if row.get(column) is not None:
+                sources[column] = row
+    return sources
+
+
+def method_for(dev_slug: str, points: dict) -> tuple[str, dict | None]:
+    """Whether every recorded figure is computed, and its per-type unit counts.
+
+    A figure whose source row is missing, carries no computed marker, or no
+    longer holds the recorded value cannot be attributed: the whole point is
+    then a legacy estimate.
+    """
+    sources = _point_source_rows(dev_slug)
+    counts: dict[str, int] = {}
+    for key, point in points.items():
+        row = sources.get(key)
+        if row is None or not is_computed_notes(row.get("notes")):
+            return "estimate", None
+        try:
+            if round(float(row.get(key)), 2) != round(float(point.get("value")), 2):
+                return "estimate", None
+        except (TypeError, ValueError):
+            return "estimate", None
+        for unit_type, number in (unit_counts_from_notes(row.get("notes")) or {}).items():
+            counts[unit_type] = number
+    return "computed", (counts or None)
 
 
 def _median(values: list[float]) -> float | None:
@@ -193,10 +266,13 @@ def snapshot(dev: dict, payload: dict) -> dict:
     }
 
 
-def _last(dev_slug: str) -> dict | None:
+def _last(dev_slug: str, *, method: str | None = None) -> dict | None:
+    clause = " AND method=?" if method else ""
+    params = (dev_slug, method) if method else (dev_slug,)
     row = db.get_conn().execute(
-        f"SELECT * FROM {TABLE} WHERE dev_slug=? ORDER BY approved_at DESC, id DESC LIMIT 1",
-        (dev_slug,),
+        f"SELECT * FROM {TABLE} WHERE dev_slug=?{clause} "
+        "ORDER BY approved_at DESC, id DESC LIMIT 1",
+        params,
     ).fetchone()
     return dict(row) if row else None
 
@@ -237,11 +313,19 @@ def record(dev_slug: str, payload: dict, *, approved_at: str,
         # No trustworthy price per m² was published: nothing comparable to
         # chart. The range alone is not a price point (see `_changed`).
         return None
-    before = _last(dev_slug)
+    method, unit_counts = method_for(dev_slug, now["price_per_sqm"])
+    # A computed point is compared with the last computed point, not with a
+    # legacy estimate: otherwise the first computed reading of an unchanged
+    # sheet would be suppressed by an estimate for that same sheet. Estimates
+    # keep the old whole-series comparison so a re-reading is still not a point.
+    before = _last(dev_slug, method="computed") if method == "computed" \
+        else _last(dev_slug)
     if not _changed(before, now):
         return None
     change = {"native": None, "usd": None, "compared": 0, "suspect": []}
-    if before:
+    # Only computed points form the displayed series, so an estimate's change
+    # is not meaningful and is left empty.
+    if before and method == "computed":
         try:
             change = per_sqm_change(json.loads(before.get("price_per_sqm") or "{}"),
                                     now["price_per_sqm"])
@@ -254,19 +338,21 @@ def record(dev_slug: str, payload: dict, *, approved_at: str,
                price_min, price_max, price_min_usd, price_max_usd, exchange_rate,
                price_per_sqm, size_m2_min, size_m2_max,
                change_pct, change_pct_usd, compared_typologies, suspect_typologies,
-               source_documents)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               source_documents, method, unit_counts)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (dev_slug, approved_at, revision_id, now["price_range"], now["currency"],
          now["price_min"], now["price_max"], now["price_min_usd"], now["price_max_usd"],
          now["exchange_rate"], json.dumps(now["price_per_sqm"], sort_keys=True),
          now["size_m2_min"], now["size_m2_max"],
          change["native"], change["usd"], change["compared"],
-         json.dumps(change["suspect"]), json.dumps(now["source_documents"])),
+         json.dumps(change["suspect"]), json.dumps(now["source_documents"]),
+         method, json.dumps(unit_counts, sort_keys=True) if unit_counts else None),
     )
     conn.commit()
     return {**now, "id": cursor.lastrowid, "approved_at": approved_at,
             "change_pct": change["native"], "change_pct_usd": change["usd"],
-            "suspect_typologies": change["suspect"]}
+            "suspect_typologies": change["suspect"], "method": method,
+            "unit_counts": unit_counts}
 
 
 def history(dev_slug: str) -> list[dict]:
@@ -278,7 +364,7 @@ def history(dev_slug: str) -> list[dict]:
     for row in rows:
         item = dict(row)
         for key, default in (("price_per_sqm", {}), ("suspect_typologies", []),
-                             ("source_documents", [])):
+                             ("source_documents", []), ("unit_counts", None)):
             try:
                 item[key] = json.loads(item.get(key) or json.dumps(default))
             except ValueError:
@@ -290,12 +376,15 @@ def history(dev_slug: str) -> list[dict]:
 def summary(dev_slug: str) -> dict:
     """What a listing page shows: price per m² by typology, first to last.
 
-    The headline is the median change across typologies present in both the
-    first and the last point, in the developer's own currency and in USD.
+    Only `computed` points are shown. Legacy estimates stay in the table for
+    the record, but they were built from the model's own per-m² reading and
+    must not draw a line or move a headline. The headline is the median change
+    across typologies present in both the first and the last computed point;
+    with fewer than two computed points there is no change to report.
     Steps marked suspect are excluded from the headline, so one misread price
     list does not read as a market move.
     """
-    rows = history(dev_slug)
+    rows = [row for row in history(dev_slug) if row.get("method") == "computed"]
     if not rows:
         return {}
     first, last = rows[0], rows[-1]
@@ -316,14 +405,48 @@ def summary(dev_slug: str) -> dict:
         "change_pct": change["native"],
         "change_pct_usd": change["usd"],
         # Whether the change is larger than re-reading one sheet can produce.
-        # A page shows a direction only when this is true.
-        "clear_change": (change["native"] is not None
-                         and abs(change["native"]) >= NOISE_FLOOR_PCT),
+        # A page shows a direction only when this is true; with one point there
+        # is no change at all.
+        "clear_change": ((change["native"] is not None
+                          and abs(change["native"]) >= NOISE_FLOOR_PCT)
+                         if len(rows) > 1 else None),
         "compared_typologies": change["compared"],
         "points": len(rows),
         "trusted_points": len(trusted),
         "per_sqm": series,
     }
+
+
+def recompute_computed_changes(dev_slug: str) -> int:
+    """Recompute change fields across a development's computed points.
+
+    Used after a backfill inserts computed siblings: every computed point is
+    compared with the computed point before it, exactly as the writer does, so
+    the stored change always describes the series a page displays. Estimate
+    rows are not touched.
+    """
+    conn = db.get_conn()
+    rows = conn.execute(
+        f"SELECT id, price_per_sqm FROM {TABLE} WHERE dev_slug=? AND method='computed' "
+        "ORDER BY approved_at, id", (dev_slug,)).fetchall()
+    previous = None
+    for row in rows:
+        try:
+            points = json.loads(row["price_per_sqm"] or "{}")
+        except ValueError:
+            points = {}
+        if previous is None:
+            change = {"native": None, "usd": None, "compared": 0, "suspect": []}
+        else:
+            change = per_sqm_change(previous, points)
+        conn.execute(
+            f"UPDATE {TABLE} SET change_pct=?, change_pct_usd=?, "
+            "compared_typologies=?, suspect_typologies=? WHERE id=?",
+            (change["native"], change["usd"], change["compared"],
+             json.dumps(change["suspect"]), row["id"]))
+        previous = points
+    conn.commit()
+    return len(rows)
 
 
 def backfill(*, apply: bool = False, logger=print) -> dict:

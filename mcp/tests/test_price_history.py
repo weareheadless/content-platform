@@ -7,6 +7,7 @@ old table re-converted every scan, so the exchange rate drew a trend line.
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +30,17 @@ def _sheet(name, date):
     return {"documents": {"primary": [{"type": "price_list", "name": name, "modified": date}]}}
 
 
+def _seed_computed(dev_slug, values, *, drive_file_id="f1", currency="MXN"):
+    """Store the price_sqm row a payload's figures are attributed to.
+
+    `values` is keyed by canonical unit type ("2_bed"), the way the extractor
+    emits it; the note is the marker `extract_price_data` writes.
+    """
+    detail = ", ".join(f"{key}=3" for key in values)
+    db.upsert_price_sqm(dev_slug, drive_file_id, currency, values,
+                        notes=f"computed from units: {detail}")
+
+
 class SheetTest(unittest.TestCase):
     def setUp(self):
         ChangeTest.setUp(self)
@@ -38,12 +50,15 @@ class SheetTest(unittest.TestCase):
                                  side_effect=lambda a, f, t: a / 20.0)
         per = lambda v: {"values": {"price_2_bed": v}, "currency": "MXN"}
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
+            _seed_computed("d", {"2_bed": 116_404})
             price_history.record("d", {**_payload(per_sqm=per(116_404)), **_sheet("WOHA", "2026-09-03")},
                                  approved_at="2026-10-09")
             # woha's same sheet read again a week later: 4% apart, nothing changed.
+            _seed_computed("d", {"2_bed": 121_377})
             self.assertIsNone(price_history.record(
                 "d", {**_payload(per_sqm=per(121_377)), **_sheet("WOHA", "2026-09-03")},
                 approved_at="2026-10-16"))
+            _seed_computed("d", {"2_bed": 114_793})
             moved = price_history.record(
                 "d", {**_payload(per_sqm=per(114_793)), **_sheet("WOHA", "2026-12-03")},
                 approved_at="2026-12-05")
@@ -118,12 +133,14 @@ class ChangeTest(unittest.TestCase):
         conv = mock.patch.object(price_history.currency, "convert",
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
+            _seed_computed("d", {"2_bed": 80_000})
             self.assertIsNotNone(price_history.record("d", _payload(per_sqm=per(80_000)),
                                                       approved_at="2026-01-01"))
             # The range moved (units sold) but price per m² did not: no point.
             self.assertIsNone(price_history.record(
                 "d", _payload("3,600,000 - 4,300,000 MXN", per_sqm=per(80_000)),
                 approved_at="2026-02-01"))
+            _seed_computed("d", {"2_bed": 86_000})
             moved = price_history.record("d", _payload(per_sqm=per(86_000)),
                                          approved_at="2026-03-01")
         self.assertIsNotNone(moved)
@@ -138,9 +155,11 @@ class ChangeTest(unittest.TestCase):
         conv = mock.patch.object(price_history.currency, "convert",
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
+            _seed_computed("d", {"2_bed": 80_000, "3_bed": 70_000})
             price_history.record("d", _payload(per_sqm={"values": {"price_2_bed": 80_000,
                                                                    "price_3_bed": 70_000}}),
                                  approved_at="2026-01-01")
+            _seed_computed("d", {"2_bed": 160_000, "3_bed": 73_500})
             moved = price_history.record("d", _payload(per_sqm={"values": {"price_2_bed": 160_000,
                                                                            "price_3_bed": 73_500}}),
                                          approved_at="2026-02-01")
@@ -180,11 +199,168 @@ class ChangeTest(unittest.TestCase):
                VALUES ('d','mcp',2,2,'h2',?,'succeeded','2026-02-01')""",
             (json.dumps(_payload(per_sqm={"values": {"price_2_bed": 84_000}, "currency": "MXN"})),))
         db.get_conn().commit()
+        # Only the first revision's figure can be attributed to a computed
+        # price_sqm row; the second stays an estimate and is not displayed.
+        _seed_computed("d", {"2_bed": 78_467.15})
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), \
              mock.patch.object(price_history.currency, "convert", side_effect=lambda a, f, t: a / 20.0):
             result = price_history.backfill(apply=True, logger=lambda *_: None)
         self.assertEqual(result["written"], 2)
-        self.assertEqual(price_history.summary("d")["points"], 2)
+        self.assertEqual(price_history.summary("d")["points"], 1)
+        self.assertEqual({row["method"] for row in price_history.history("d")},
+                         {"computed", "estimate"})
+
+
+class _TempDbCase(unittest.TestCase):
+    """A private catalog DB with one development, for the method tests."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        from mcp_server import config
+        self.patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        db._local.conn = None if hasattr(db, "_local") else None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.upsert_development({"slug": "d", "name": "D", "location": "Tulum",
+                               "zone": "Region 8", "lifecycle_state": "active"})
+
+    def _record(self, value, *, approved_at="2026-01-01", per_sqm=None):
+        conv = mock.patch.object(price_history.currency, "convert",
+                                 side_effect=lambda a, f, t: a / 20.0)
+        with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
+            return price_history.record(
+                "d", _payload(per_sqm=per_sqm if per_sqm is not None
+                              else {"values": {"price_2_bed": value}, "currency": "MXN"}),
+                approved_at=approved_at)
+
+
+class MethodTest(_TempDbCase):
+    def test_a_point_from_computed_rows_is_computed(self):
+        _seed_computed("d", {"2_bed": 80_000})
+        row = self._record(80_000)
+        self.assertEqual(row["method"], "computed")
+        self.assertEqual(row["unit_counts"], {"price_2_bed": 3})
+
+    def test_a_point_from_an_unmarked_row_is_an_estimate(self):
+        db.upsert_price_sqm("d", "f1", "MXN", {"2_bed": 80_000}, notes="model reading")
+        row = self._record(80_000)
+        self.assertEqual(row["method"], "estimate")
+        self.assertIsNone(row["unit_counts"])
+
+    def test_a_point_with_no_source_row_is_an_estimate(self):
+        row = self._record(80_000)
+        self.assertEqual(row["method"], "estimate")
+        self.assertIsNone(row["unit_counts"])
+
+    def test_payload_excludes_estimates_and_nulls_a_single_computed_point(self):
+        from mcp_server import catalog
+
+        _seed_computed("d", {"2_bed": 80_000})
+        self._record(80_000)
+        db.get_conn().execute(
+            "INSERT INTO listing_price_history"
+            " (dev_slug, approved_at, revision_id, price_per_sqm, method, source_documents)"
+            " VALUES ('d','2026-02-01',99,?,'estimate','[]')",
+            (json.dumps({"price_2_bed": {"value": 90_000, "currency": "MXN",
+                                         "usd": 4_500}}),))
+        db.get_conn().commit()
+
+        payload = catalog._price_history("d")
+        self.assertEqual(payload["computed_points"], 1)
+        self.assertEqual(payload["points"], 1)
+        self.assertEqual(len(payload["history"]), 1)
+        self.assertEqual(payload["history"][0]["method"], "computed")
+        self.assertEqual(payload["history"][0]["unit_counts"], {"price_2_bed": 3})
+        self.assertIsNone(payload["change_pct"])
+        self.assertIsNone(payload["clear_change"])
+
+
+OLD_LISTING_PRICE_HISTORY = """
+CREATE TABLE listing_price_history (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    dev_slug               TEXT NOT NULL REFERENCES developments(slug),
+    approved_at            TEXT NOT NULL,
+    revision_id            INTEGER,
+    price_range            TEXT,
+    currency               TEXT,
+    price_min              REAL,
+    price_max              REAL,
+    price_min_usd          REAL,
+    price_max_usd          REAL,
+    exchange_rate          REAL,
+    price_per_sqm          TEXT NOT NULL DEFAULT '{}',
+    size_m2_min            REAL,
+    size_m2_max            REAL,
+    change_pct             REAL,
+    change_pct_usd         REAL,
+    compared_typologies    INTEGER NOT NULL DEFAULT 0,
+    suspect_typologies     TEXT NOT NULL DEFAULT '[]',
+    source_documents       TEXT NOT NULL DEFAULT '[]',
+    created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
+    UNIQUE(dev_slug, approved_at, revision_id)
+)
+"""
+
+
+class MigrationTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        from mcp_server import config
+        self.patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        db._local.conn = None if hasattr(db, "_local") else None
+        self.addCleanup(setattr, db._local, "conn", None)
+        # Start from a current database, then put the old table (and only that
+        # table) back so the migration path is what runs below.
+        db.init_db()
+        db.upsert_development({"slug": "d", "name": "D", "location": "Tulum",
+                               "zone": "Region 8", "lifecycle_state": "active"})
+        conn = db.get_conn()
+        conn.execute("DROP TABLE listing_price_history")
+        conn.executescript(OLD_LISTING_PRICE_HISTORY)
+        conn.execute(
+            "INSERT INTO listing_price_history"
+            " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents)"
+            " VALUES ('d','2026-01-01',7,?,'[]')",
+            (json.dumps({"price_2_bed": {"value": 80_000, "currency": "MXN"}}),))
+        conn.commit()
+
+    def test_existing_rows_become_estimates_and_siblings_are_allowed(self):
+        db.init_db()
+        columns = {row[1] for row in db.get_conn().execute(
+            "PRAGMA table_info(listing_price_history)").fetchall()}
+        self.assertIn("method", columns)
+        self.assertIn("unit_counts", columns)
+        row = db.get_conn().execute(
+            "SELECT * FROM listing_price_history").fetchone()
+        self.assertEqual(row["method"], "estimate")
+
+        # Re-running the migration is idempotent.
+        db.init_db()
+        rows = db.get_conn().execute(
+            "SELECT * FROM listing_price_history").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["method"], "estimate")
+
+        # An estimate and its computed sibling share identity.
+        db.get_conn().execute(
+            "INSERT INTO listing_price_history"
+            " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents,"
+            "  method, unit_counts) VALUES ('d','2026-01-01',7,?,'[]','computed',?)",
+            (json.dumps({"price_2_bed": {"value": 80_000, "currency": "MXN"}}),
+             json.dumps({"price_2_bed": 3})))
+        db.get_conn().commit()
+
+        # A later migration run leaves the computed row computed.
+        db.init_db()
+        methods = sorted(r["method"] for r in db.get_conn().execute(
+            "SELECT method FROM listing_price_history").fetchall())
+        self.assertEqual(methods, ["computed", "estimate"])
 
 
 if __name__ == "__main__":

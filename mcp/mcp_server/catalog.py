@@ -711,13 +711,17 @@ def _price_history(slug: str) -> dict:
         summary = price_history.summary(slug)
         if not summary:
             return {}
+        # Estimates are excluded entirely: only a figure computed from the
+        # price list's own unit rows is shown.
         points = [
             {"approved_at": row["approved_at"], "price_range": row["price_range"],
              "currency": row.get("currency"), "price_min": row.get("price_min"),
-             "price_min_usd": row.get("price_min_usd")}
+             "price_min_usd": row.get("price_min_usd"),
+             "method": row.get("method"), "unit_counts": row.get("unit_counts")}
             for row in price_history.history(slug)
+            if row.get("method") == "computed"
         ]
-        return {**summary, "history": points}
+        return {**summary, "history": points, "computed_points": len(points)}
     except Exception:  # noqa: BLE001 - history never blocks a listing read
         log.exception("price history not available for %s", slug)
         return {}

@@ -979,8 +979,14 @@ def init_db() -> None:
             compared_typologies    INTEGER NOT NULL DEFAULT 0,
             suspect_typologies     TEXT NOT NULL DEFAULT '[]',
             source_documents       TEXT NOT NULL DEFAULT '[]',
+            -- How the point was obtained: `computed` from transcribed unit
+            -- rows, or the legacy model `estimate`. An estimate and its
+            -- recomputed sibling share dev_slug/approved_at/revision_id, so
+            -- the uniqueness includes the method.
+            method                 TEXT NOT NULL DEFAULT 'estimate',
+            unit_counts            TEXT,
             created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
-            UNIQUE(dev_slug, approved_at, revision_id)
+            UNIQUE(dev_slug, approved_at, revision_id, method)
         );
         CREATE INDEX IF NOT EXISTS idx_listing_price_dev
             ON listing_price_history(dev_slug, approved_at);
@@ -1273,6 +1279,85 @@ def init_db() -> None:
         conn.execute("ALTER TABLE price_sqm_history ADD COLUMN size_m2_min REAL")
     if "size_m2_max" not in pshcols:
         conn.execute("ALTER TABLE price_sqm_history ADD COLUMN size_m2_max REAL")
+
+    # Listing price history: whether a point was computed from transcribed
+    # unit rows or estimated by the model. Rows written before this column
+    # existed were estimates; the update is idempotent so a re-run leaves
+    # computed rows untouched.
+    lph_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(listing_price_history)").fetchall()}
+    if "method" not in lph_cols:
+        conn.execute("ALTER TABLE listing_price_history ADD COLUMN method TEXT")
+    if "unit_counts" not in lph_cols:
+        conn.execute("ALTER TABLE listing_price_history ADD COLUMN unit_counts TEXT")
+    conn.execute(
+        "UPDATE listing_price_history SET method='estimate' WHERE method IS NULL")
+    lph_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' "
+        "AND name='listing_price_history'").fetchone()
+    lph_sql = (lph_sql_row[0] if lph_sql_row else "") or ""
+    if "revision_id, method" not in lph_sql:
+        # An estimate point and its recomputed sibling share dev_slug,
+        # approved_at and revision_id, so the old three-column uniqueness must
+        # admit the method too. Rebuild only the constraint; every row is
+        # copied unchanged and the estimate rows are never rewritten.
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "ALTER TABLE listing_price_history "
+                "RENAME TO listing_price_history_old")
+            conn.execute(
+                """CREATE TABLE listing_price_history (
+                    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dev_slug               TEXT NOT NULL REFERENCES developments(slug),
+                    approved_at            TEXT NOT NULL,
+                    revision_id            INTEGER,
+                    price_range            TEXT,
+                    currency               TEXT,
+                    price_min              REAL,
+                    price_max              REAL,
+                    price_min_usd          REAL,
+                    price_max_usd          REAL,
+                    exchange_rate          REAL,
+                    price_per_sqm          TEXT NOT NULL DEFAULT '{}',
+                    size_m2_min            REAL,
+                    size_m2_max            REAL,
+                    change_pct             REAL,
+                    change_pct_usd         REAL,
+                    compared_typologies    INTEGER NOT NULL DEFAULT 0,
+                    suspect_typologies     TEXT NOT NULL DEFAULT '[]',
+                    source_documents       TEXT NOT NULL DEFAULT '[]',
+                    method                 TEXT NOT NULL DEFAULT 'estimate',
+                    unit_counts            TEXT,
+                    created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
+                    UNIQUE(dev_slug, approved_at, revision_id, method)
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO listing_price_history
+                       (id, dev_slug, approved_at, revision_id, price_range,
+                        currency, price_min, price_max, price_min_usd,
+                        price_max_usd, exchange_rate, price_per_sqm,
+                        size_m2_min, size_m2_max, change_pct, change_pct_usd,
+                        compared_typologies, suspect_typologies,
+                        source_documents, method, unit_counts, created_at)
+                   SELECT id, dev_slug, approved_at, revision_id, price_range,
+                        currency, price_min, price_max, price_min_usd,
+                        price_max_usd, exchange_rate, price_per_sqm,
+                        size_m2_min, size_m2_max, change_pct, change_pct_usd,
+                        compared_typologies, suspect_typologies,
+                        source_documents, method, unit_counts, created_at
+                     FROM listing_price_history_old"""
+            )
+            conn.execute("DROP TABLE listing_price_history_old")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_listing_price_dev "
+                "ON listing_price_history(dev_slug, approved_at)")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     # Operations dashboard job leases are additive so old workers can still
     # read the current projection while the new UI starts recording events.

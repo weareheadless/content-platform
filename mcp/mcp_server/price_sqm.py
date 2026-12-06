@@ -1514,6 +1514,22 @@ def extract_price_sqm_from_markdown(text: str) -> dict[str, float] | None:
     }
 
 
+def markdown_unit_counts(text: str) -> dict[str, int] | None:
+    """How many labelled table rows each unit type's deterministic median used.
+
+    Mirrors ``extract_price_sqm_from_markdown``'s row selection so a history
+    point can state the counts behind a deterministic figure when the model
+    path did not transcribe unit rows.
+    """
+    counts: dict[str, int] = {}
+    for _label, cells, m2_value, price_value, _currency in _parse_markdown_tables(text or ""):
+        unit_type = _unit_type_from_markdown_cells(cells)
+        if unit_type is None or m2_value <= 0 or price_value <= 0:
+            continue
+        counts[unit_type] = counts.get(unit_type, 0) + 1
+    return counts or None
+
+
 def extract_size_range_from_markdown(text: str) -> dict | None:
     """Extract the min/max total unit surface from markdown price tables.
 
