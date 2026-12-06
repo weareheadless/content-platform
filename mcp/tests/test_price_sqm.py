@@ -9,6 +9,7 @@ Covers:
     inconsistencies (post-check).
   - The scanner's _update_price_sqm historises only on value change.
 """
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -337,13 +338,18 @@ class ExtractPriceDataTest(_WithTempDb):
             {"size_m2_min": 59.0, "size_m2_max": 155.0},
         )
 
-    def test_deterministic_table_values_override_llm_estimates(self):
+    def test_deterministic_table_values_override_model_transcription(self):
         def fake_llm(prompt, max_tokens=4000):
             return {
                 "price_range": "x",
                 "currency": "USD",
-                "price_per_sqm": {"1_bed": 3368, "2_bed": 9999},
-                "notes": "model estimate",
+                "units": [
+                    {"unit": "101", "type": "1_bed", "price": 175000,
+                     "area_m2": 59, "status": "available"},
+                    {"unit": "102", "type": "2_bed", "price": 240000,
+                     "area_m2": 80, "status": "available"},
+                ],
+                "notes": "model transcription",
             }
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,7 +378,7 @@ class ExtractPriceDataTest(_WithTempDb):
         })
 
     def test_single_call_returns_both_price_range_and_sqm(self):
-        """One call returns price_range + price/sqm; guard keeps real values."""
+        """One call transcribes the unit rows; the median per type is computed."""
         calls = []
 
         def fake_llm(prompt, max_tokens=4000):
@@ -380,8 +386,13 @@ class ExtractPriceDataTest(_WithTempDb):
             return {
                 "price_range": "2,000,000 - 3,000,000 MXN",
                 "currency": "MXN",
-                "price_per_sqm": {"general": 29411.76},
-                "notes": "computed from price/size",
+                "units": [
+                    {"unit": "D1", "type": "1_bed", "price": 2_000_000,
+                     "area_m2": 68, "status": "available"},
+                    {"unit": "D2", "type": "1_bed", "price": 3_000_000,
+                     "area_m2": 90, "status": "available"},
+                ],
+                "notes": "transcribed from the price list",
             }
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -395,17 +406,19 @@ class ExtractPriceDataTest(_WithTempDb):
                 result = price_sqm.extract_price_data("Test Dev", str(pl), [])
 
         self.assertEqual(result["price_range"], "2,000,000 - 3,000,000 MXN")
-        self.assertEqual(result["price_per_sqm"], {"general": 29411.76})
+        # (2,000,000/68 + 3,000,000/90) / 2 = 31,372.55 MXN/m²
+        self.assertEqual(result["price_per_sqm"], {"1_bed": 31372.55})
+        self.assertIn("computed from units: 1_bed=2", result["notes"])
         self.assertEqual(len(calls), 1)
 
-    def test_rejects_fabricated_sqm_when_doc_has_no_data(self):
-        """The guard drops price/sqm the model invented (no price+size in doc)."""
+    def test_legacy_model_price_per_sqm_without_units_is_ignored(self):
+        """A legacy answer has no unit rows: its arithmetic is never stored."""
 
         def fake_llm(prompt, max_tokens=4000):
             return {
                 "price_range": None,
                 "currency": "MXN",
-                "price_per_sqm": {"general": 35000},
+                "price_per_sqm": {"general": 35000, "1_bed": 3368},
                 "notes": "estimated from market rates",
             }
 
@@ -418,7 +431,7 @@ class ExtractPriceDataTest(_WithTempDb):
                 result = price_sqm.extract_price_data("Test Dev", str(pl), [])
 
         self.assertEqual(result["price_per_sqm"], {})
-        self.assertIn(price_sqm.NO_PRICE_SIZE_MARKER, result["notes"])
+        self.assertIn("no unit rows", result["notes"])
 
     def test_drops_unsubstantiated_surface_range(self):
         def fake_llm(prompt, max_tokens=4000):
@@ -455,8 +468,8 @@ class ExtractPriceDataTest(_WithTempDb):
             return {
                 "price_range": "2,000,000 - 3,000,000 MXN",
                 "currency": "MXN",
-                "price_per_sqm": {"general": 30000},
-                "notes": "computed from price/size",
+                "units": [],
+                "notes": "no unit rows read",
             }
 
         table = (
@@ -923,6 +936,210 @@ class WeakPriceSqmTest(unittest.TestCase):
     def test_empty_row_not_weak(self):
         self.assertFalse(price_sqm.is_weak_price_sqm(None))
         self.assertFalse(price_sqm.is_weak_price_sqm({"notes": "", "studio": None}))
+
+
+class PriceSqmFromUnitsTest(unittest.TestCase):
+    """The pure arithmetic: median of list price / total area per type."""
+
+    def test_median_per_type_excludes_sold_reserved_and_unusable_rows(self):
+        units = [
+            {"type": "2_bed", "price": 2_000_000, "area_m2": 100,
+             "status": "available"},
+            {"type": "2_bed", "price": 2_200_000, "area_m2": 100, "status": None},
+            {"type": "2_bed", "price": 2_400_000, "area_m2": 100,
+             "status": "reserved"},
+            {"type": "1_bed", "price": 1_500_000, "area_m2": 75},
+            {"type": "1_bed", "price": 1_600_000, "area_m2": 80, "status": "sold"},
+            {"type": None, "price": 2_000_000, "area_m2": 100},
+            {"type": "general", "price": 2_000_000, "area_m2": 100},
+            {"type": "studio", "price": 0, "area_m2": 100},
+            {"type": "studio", "price": 1_000_000, "area_m2": 0},
+            {"type": "studio", "price": 1_000_000},
+        ]
+
+        values, counts = price_sqm.price_sqm_from_units(units)
+
+        self.assertEqual(values, {"2_bed": 21000.0, "1_bed": 20000.0})
+        self.assertEqual(counts, {"2_bed": 2, "1_bed": 1})
+
+    def test_implausible_magnitude_is_dropped(self):
+        values, counts = price_sqm.price_sqm_from_units([
+            {"type": "villa", "price": 100_000_000, "area_m2": 100},  # 1,000,000/m²
+            {"type": "studio", "price": 50_000_000, "area_m2": 100},  # 500,000/m²
+            {"type": "studio", "price": 2_000_000, "area_m2": 100},   # 20,000/m²
+        ])
+
+        self.assertEqual(values, {"studio": 20000.0})
+        self.assertEqual(counts, {"studio": 1})
+
+    def test_formatted_strings_and_price_1_bed_alias(self):
+        values, counts = price_sqm.price_sqm_from_units([
+            {"type": "price_1_bed", "price": "2,400,000", "area_m2": "120,0"},
+            {"type": "1 bedroom", "price": 2_200_000, "area_m2": 110},
+        ])
+
+        self.assertEqual(values, {"1_bed": 20000.0})
+        self.assertEqual(counts, {"1_bed": 2})
+
+
+class TranscribedUnitTextPathTest(unittest.TestCase):
+    """The text path transcribes rows and computes the median here.
+
+    The host model chain is mocked at `llm_chain.chat`; the `requests.post`
+    guard makes a live call fail loudly instead of reaching a provider.
+    """
+
+    def setUp(self):
+        self._http_calls = []
+        patcher = mock.patch("mcp_server.llm_chain.requests.post",
+                             side_effect=self._record_http_call)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _record_http_call(self, *args, **kwargs):
+        self._http_calls.append((args, kwargs))
+        raise AssertionError("test made a live HTTP call")
+
+    def tearDown(self):
+        self.assertEqual(
+            self._http_calls, [],
+            "test reached requests.post; mock mcp_server.llm_chain.chat instead",
+        )
+
+    @staticmethod
+    def _answer(payload):
+        provider = mock.Mock(); provider.name = "test"; provider.model = "test"
+        return ({"choices": [{"message": {"content": json.dumps(payload)},
+                              "finish_reason": "stop"}]}, provider)
+
+    def _extract(self, text, payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            pl = Path(tmp) / "price_list.txt"
+            pl.write_text(text, encoding="utf-8")
+            with mock.patch("mcp_server.llm_chain.chat",
+                            side_effect=lambda **_: self._answer(payload)), \
+                 mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
+                return price_sqm.extract_price_data("Test Dev", str(pl), [])
+
+    def test_units_absent_from_the_text_are_dropped(self):
+        text = (
+            "PRICE LIST TULUM availability\n"
+            "A101 1 rec 85 m2 $3,400,000 MXN DISPONIBLE\n"
+            "B202 2 rec 120 m2 $4,800,000 MXN DISPONIBLE\n"
+            "Prices in MXN, delivery 2027.\n"
+        )
+        payload = {
+            "price_range": "3,400,000 - 4,800,000 MXN",
+            "currency": "MXN",
+            "units": [
+                {"unit": "A101", "type": "1_bed", "price": 3_400_000,
+                 "area_m2": 85, "status": "available"},
+                {"unit": "B202", "type": "2_bed", "price": 4_800_000,
+                 "area_m2": 120, "status": "available"},
+                # Neither the price nor the area is in the document.
+                {"unit": "C303", "type": "3_bed", "price": 5_200_000,
+                 "area_m2": 130, "status": "available"},
+                # The price is real; the area is not.
+                {"unit": "D404", "type": "villa", "price": 3_400_000,
+                 "area_m2": 400, "status": "available"},
+            ],
+            "notes": "transcribed",
+        }
+
+        result = self._extract(text, payload)
+
+        self.assertEqual(
+            result["price_per_sqm"], {"1_bed": 40000.0, "2_bed": 40000.0})
+        self.assertEqual([u["unit"] for u in result["units"]], ["A101", "B202"])
+        self.assertIn("computed from units: 1_bed=1, 2_bed=1", result["notes"])
+
+    def test_markdown_deterministic_medians_still_win(self):
+        payload = {
+            "price_range": "175,000 - 512,000 MXN",
+            "currency": "MXN",
+            "units": [
+                {"unit": "101", "type": "1_bed", "price": 175000,
+                 "area_m2": 59, "status": "available"},
+                {"unit": "201", "type": "2_bed", "price": 285000,
+                 "area_m2": 85, "status": "available"},
+            ],
+            "notes": "transcribed",
+        }
+
+        result = self._extract(ExtractPriceDataTest.POLO_STYLE_TABLE, payload)
+
+        # The model's rows would give 1_bed 2,966.10 and 2_bed 3,352.94; the
+        # table's exact row medians replace them.
+        self.assertEqual(result["price_per_sqm"]["1_bed"], 3131.87)
+        self.assertEqual(result["price_per_sqm"]["2_bed"], 3000.0)
+        self.assertIn("computed from units", result["notes"])
+        self.assertIn("deterministic markdown price/sqm", result["notes"])
+
+    def test_legacy_answer_without_units_stores_no_per_sqm(self):
+        text = (
+            "PRICE LIST TULUM availability\n"
+            "D1 68 m2 2,000,000 MXN DISPONIBLE\n"
+            "D2 90 m2 3,000,000 MXN DISPONIBLE\n"
+            "Prices in MXN, delivery 2027.\n"
+        )
+        payload = {
+            "price_range": "2,000,000 - 3,000,000 MXN",
+            "currency": "MXN",
+            "price_per_sqm": {"1_bed": 3368, "2_bed": 9999},
+            "notes": "model estimate",
+        }
+
+        result = self._extract(text, payload)
+
+        self.assertEqual(result["price_per_sqm"], {})
+        self.assertIn("no unit rows", result["notes"])
+
+
+class VisionTranscribedUnitsTest(unittest.TestCase):
+    """The vision path computes the same median from transcribed rows."""
+
+    def test_image_answer_computes_median_from_units(self):
+        answer = {
+            "price_range": "3,000,000 - 4,000,000 MXN",
+            "currency": "MXN",
+            "units": [
+                {"unit": "A", "type": "2_bed", "price": 3_000_000,
+                 "area_m2": 100, "status": "available"},
+                {"unit": "B", "type": "2_bed", "price": 4_000_000,
+                 "area_m2": 100, "status": "available"},
+                {"unit": "C", "type": "2_bed", "price": 2_000_000,
+                 "area_m2": 100, "status": "sold"},
+            ],
+            "notes": "read from the page",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "price_list.png"
+            image.write_bytes(b"not a real image")
+            with mock.patch.object(price_sqm.config, "VISION_API_KEY", "k"), \
+                 mock.patch.object(price_sqm.extractor, "chat_completion",
+                                   return_value=(json.dumps(answer), "stop")):
+                result = price_sqm._extract_price_data_from_image("Dev", image)
+
+        self.assertEqual(result["price_per_sqm"], {"2_bed": 35000.0})
+        self.assertIn("computed from units (vision): 2_bed=2", result["notes"])
+
+
+class PricePromptContractTest(unittest.TestCase):
+    """The prompts ask for unit rows; they no longer ask for arithmetic."""
+
+    def _assert_contract(self, prompt):
+        self.assertIn('"units"', prompt)
+        self.assertIn("area_m2", prompt)
+        self.assertIn("status", prompt)
+        self.assertNotIn("price_per_sqm", prompt)
+        self.assertNotIn("PRICE PER SQUARE METER", prompt)
+        self.assertNotIn("Compute it yourself", prompt)
+
+    def test_text_prompt_requests_unit_rows(self):
+        self._assert_contract(price_sqm.PRICE_DATA_PROMPT)
+
+    def test_vision_prompt_requests_unit_rows(self):
+        self._assert_contract(price_sqm._VISION_PRICE_DATA_PROMPT)
 
 
 if __name__ == "__main__":

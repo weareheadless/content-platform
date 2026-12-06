@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-MCP Catalog — sampled price/sqm extraction.
+MCP Catalog — price/sqm computed from transcribed unit rows.
 
 Derives a REPRESENTATIVE price-per-sqm for each unit type (studio, 1-bed,
-2-bed, penthouse, villa) from a price list — WITHOUT doing a full per-unit
-extraction (which is a maintenance nightmare).
+2-bed, penthouse, villa) from a price list without storing a per-unit
+inventory of the development.
 
-The LLM browses the price list once and estimates a typical price/sqm for
-each unit type it can identify. This gives a market-level signal (price/sqm
-by unit type per development) that is approximate but useful for global
-market stats, without the cost/fragility of parsing every unit.
+The model transcribes the sheet's unit rows; this module does the arithmetic.
+Every stored per-m² figure is the median of (list price / total area) over the
+transcribed AVAILABLE units of that type, so two reads of one sheet produce the
+same number. The model never picks a "typical" unit or returns a per-m² value
+of its own. This gives a market-level signal (price/sqm by unit type per
+development) without the cost/fragility of parsing every unit by hand.
 
 Results are stored in the dedicated `price_sqm` table (current state) plus
 `price_sqm_history` (append-only snapshots for charts / quant analysis). The
@@ -22,7 +24,7 @@ import re
 from pathlib import Path
 from statistics import median
 
-from . import config, db, extract_info, extractor
+from . import config, db, extract_info, extractor, price_history
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +89,122 @@ def _coerce_size(value) -> float | None:
     if not 0 < number <= 10_000:
         return None
     return round(number, 2)
+
+
+# Unit types that can carry a per-m² figure. `general` is deliberately absent:
+# a figure without a typology is not a typology and must never be stored as one.
+UNIT_TYPES = tuple(unit_type for unit_type in CANONICAL_TYPES if unit_type != "general")
+
+# Statuses that make a unit's asking price useless as a current-market reading.
+_UNAVAILABLE_STATUSES = frozenset({
+    "sold", "reserved", "vendido", "vendida", "reservado", "reservada",
+    "apartado", "apartada",
+})
+
+_UNIT_TYPE_ALIAS = re.compile(
+    r"^(\d)[\s_-]*(?:bed|bedroom|bdrs?|br)s?$", re.I)
+
+
+def _canonical_unit_type(value) -> str | None:
+    """Normalize a transcribed type label to a canonical key, or None."""
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower().replace(" ", "_").replace("-", "_")
+    if key.startswith("price_"):
+        key = key[len("price_"):]
+    if key in UNIT_TYPES:
+        return key
+    match = _UNIT_TYPE_ALIAS.match(key)
+    if match:
+        candidate = f"{match.group(1)}_bed"
+        if candidate in UNIT_TYPES:
+            return candidate
+    return None
+
+
+def _positive_number(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number <= 0:
+        return None
+    return number
+
+
+def _unit_price(value) -> float | None:
+    """Read a transcribed list price, tolerating a formatted string."""
+    if isinstance(value, str):
+        parsed = _parse_price_cell(value)
+        if parsed is None:
+            parsed = _parse_surface_cell(value, "")
+        return parsed if parsed is not None and parsed > 0 else None
+    return _positive_number(value)
+
+
+def _unit_area(value) -> float | None:
+    """Read a transcribed total unit area in m², tolerating a formatted string."""
+    if isinstance(value, str):
+        value = _parse_surface_cell(value, "")
+    return _coerce_size(value)
+
+
+def _status_is_unavailable(status) -> bool:
+    if not isinstance(status, str):
+        return False
+    return status.strip().lower() in _UNAVAILABLE_STATUSES
+
+
+def _plausible_per_sqm(value: float) -> bool:
+    """True when a price/m² figure sits inside a known market band.
+
+    The bands (USD 1k–15k, MXN 20k–300k, from `price_history`) do not overlap
+    at any plausible exchange rate, so a figure outside both is a misread (a
+    lot price, a total price, a per-sq-ft figure) rather than an unusual market.
+    """
+    return any(
+        low <= value <= high
+        for low, high in price_history.PER_SQM_BANDS.values()
+    )
+
+
+def price_sqm_from_units(units) -> tuple[dict[str, float], dict[str, int]]:
+    """Median price per m² per unit type, computed from transcribed unit rows.
+
+    Each usable unit contributes list price / total area. Units are skipped
+    when their type is not canonical (including ``general``), when price or
+    area is not a positive number, when the unit is sold/reserved, or when the
+    resulting figure is outside every known market band. Returns the rounded
+    median per type and the number of units each median was computed from.
+    """
+    observations: dict[str, list[float]] = {}
+    if not isinstance(units, (list, tuple)):
+        return {}, {}
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        unit_type = _canonical_unit_type(unit.get("type"))
+        if unit_type is None or _status_is_unavailable(unit.get("status")):
+            continue
+        price = _unit_price(unit.get("price"))
+        area = _unit_area(unit.get("area_m2"))
+        if price is None or area is None:
+            continue
+        per_sqm = price / area
+        if not _plausible_per_sqm(per_sqm):
+            continue
+        observations.setdefault(unit_type, []).append(per_sqm)
+    values = {
+        unit_type: round(median(samples), 2)
+        for unit_type, samples in observations.items()
+    }
+    counts = {
+        unit_type: len(samples)
+        for unit_type, samples in observations.items()
+    }
+    return values, counts
 
 
 def normalize_size_range(data: dict) -> dict:
@@ -199,12 +317,18 @@ def _reject_invented_psqm(result: dict, text: str,
     data must never be stored. The doc is marked NO_PRICE_SIZE_DATA so callers
     can skip it on later runs.
 
+    A result carrying transcribed ``units`` is already substantiated: every
+    stored figure was computed from a row whose price and area were verified
+    against the text, so it is returned untouched.
+
     text: price list text. extra_doc_texts: texts of the extra docs passed to
     Tier 2 (brochure/technical_specs/availability_map) — sizes may legitimately
     come from those.
     """
     pps = result.get("price_per_sqm") or {}
     if not _has_any_value(pps):
+        return result
+    if result.get("units"):
         return result
     all_text = [text or ""] + list(extra_doc_texts or [])
     has_prices = any(_text_has_price_markers(x) for x in all_text)
@@ -229,11 +353,18 @@ Answer exactly THREE questions from this document:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the document has NO unit prices, use null.
 
-2) PRICE PER SQUARE METER — for each unit type present, the typical price/m².
-    Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
-    4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
-    but no bedroom labels. Only include types that actually appear with BOTH a price
-    and a size. If there are no sizes, return an empty object.
+2) UNIT ROWS — transcribe every unit row you can read, including sold and reserved units.
+   Each row is an object with these fields:
+   - "unit": the unit label exactly as printed;
+   - "type": one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
+     or null when the document does not state a bedroom count or unit type;
+   - "price": the FULL LIST PRICE for that unit as a number in the document's currency;
+   - "area_m2": the TOTAL surface of that unit in square meters — interior plus terrace
+     or balcony when the document gives a total; never a lot/land area. If the document
+     uses square feet/sq ft, convert using 1 sq ft = 0.092903 m²;
+   - "status": "available", "sold", "reserved", or null when the document does not say.
+   Transcribe rows only: do not summarise, average, choose a typical unit, or return a
+   price per square meter. If there are no unit rows, return an empty list.
 
 3) UNIT SURFACE RANGE — the minimum and maximum surface area of an individual
     unit, in square meters. Prefer the total unit area when the document provides
@@ -248,7 +379,11 @@ Return ONLY JSON:
 {{
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
-  "price_per_sqm": {{ only types present with computed values }},
+  "units": [
+    {{"unit": "...", "type": "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
+      "price": number or null, "area_m2": number or null,
+      "status": "available|sold|reserved" or null}}
+  ],
   "size_m2_min": number or null,
   "size_m2_max": number or null,
   "notes": "one short sentence on data quality"
@@ -262,7 +397,6 @@ Rules:
   as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
   the FULL LIST PRICE: the highest price for that unit, the one paid without a
   large upfront payment. Never use a cash or upfront-discount column.
-- Use the median/typical unit, not the cheapest or most expensive extreme.
 
 DOCUMENT TEXT:
 {text}"""
@@ -291,14 +425,18 @@ DOCUMENT TEXT:
 
 def extract_price_data(dev_name: str, price_list_path: str,
                        extra_doc_paths: list[tuple[str, str]] | None = None) -> dict | None:
-    """Send a price list to the LLM and ask THREE questions in one call:
-    (1) price range, (2) price per square meter per unit type, and
-    (3) the minimum/maximum unit surface range.
+    """Send a price list to the LLM and ask it to transcribe THREE things:
+    (1) the price range, (2) the unit rows, and (3) the minimum/maximum unit
+    surface range.
 
-    This is the text extraction path; image-only documents use the vision
-    fallback and markdown tables receive a deterministic surface-range pass.
-    Returns {"price_range", "currency", "price_per_sqm", "size_m2_min",
-    "size_m2_max", "notes"} or None.
+    The model does not compute price/m². Every stored figure is the median of
+    list price / total area over the transcribed available units of that type,
+    after dropping any unit whose price or area is absent from the source text.
+    Markdown tables receive a deterministic pass whose exact medians win over
+    the model's transcription.
+
+    Returns {"price_range", "currency", "price_per_sqm", "units",
+    "size_m2_min", "size_m2_max", "notes"} or None.
     """
     from pathlib import Path
 
@@ -316,16 +454,22 @@ def extract_price_data(dev_name: str, price_list_path: str,
             except Exception:
                 pass
 
+    source_text = text + "\n\n" + "\n\n".join(extra_texts)
     prompt = PRICE_DATA_PROMPT.format(
         dev_name=dev_name,
-        text=_bounded_text(text + "\n\n" + "\n\n".join(extra_texts)),
+        text=_bounded_text(source_text),
     )
     result = _call_llm_json(prompt)
-    # A labelled markdown price table is stronger evidence than a sampled LLM
-    # estimate.  Merge its exact row-level medians after the model call so a
-    # model mistake (for example 3368 instead of 3131.87 MXN/m² for Polo 5ta
-    # 1-bed units) cannot survive into the stored current/history rows.  This
-    # also provides a useful result when the text API is unavailable.
+    if isinstance(result, dict):
+        # The model transcribes; the arithmetic is ours. Its own price_per_sqm
+        # (the old contract) is discarded, and unit rows whose price or area is
+        # not literally in the source are dropped before they can reach a median.
+        result = _apply_transcribed_units(
+            result, source_text=source_text, vision=False)
+    # A labelled markdown price table is stronger evidence than a sampled model
+    # transcription.  Merge its exact row-level medians after the model call so
+    # a transcription mistake cannot survive into the stored current/history
+    # rows.  This also provides a useful result when the text API is unavailable.
     deterministic_psqm = extract_price_sqm_from_markdown(text)
     if deterministic_psqm:
         if not isinstance(result, dict):
@@ -394,8 +538,11 @@ def _extract_price_sqm_with_fallback(
 ) -> dict | None:
     """Extract price data from a price list with ONE LLM call (3 questions).
 
-    Returns {"price_range", "currency", "price_per_sqm", "size_m2_min",
-    "size_m2_max", "notes"} or None.
+    The model answers the price range, transcribes the unit rows, and reports
+    the unit surface range. Price/m² is computed here from those rows.
+
+    Returns {"price_range", "currency", "price_per_sqm", "units",
+    "size_m2_min", "size_m2_max", "notes"} or None.
 
     pdf_path enables the vision fallback: when the price list has NO usable
     text (image-only scan, OCR failed), the vision model reads the rendered
@@ -449,11 +596,18 @@ Answer exactly THREE questions from the pages:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the pages have NO unit prices, use null.
 
-2) PRICE PER SQUARE METER — for each unit type present, the typical price/m².
-   Compute it yourself: unit price / unit size. Keys: studio, 1_bed, 2_bed, 3_bed,
-   4_bed, penthouse, villa, general. Use "general" when the doc has prices and sizes
-    but no bedroom labels. Only include types that actually appear with BOTH a price
-    and a size. If there are no sizes, return an empty object.
+2) UNIT ROWS — transcribe every unit row you can read, including sold and reserved units.
+   Each row is an object with these fields:
+   - "unit": the unit label exactly as printed;
+   - "type": one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
+     or null when the pages do not state a bedroom count or unit type;
+   - "price": the FULL LIST PRICE for that unit as a number in the document's currency;
+   - "area_m2": the TOTAL surface of that unit in square meters — interior plus terrace
+     or balcony when the pages give a total; never a lot/land area. If the pages use
+     square feet/sq ft, convert using 1 sq ft = 0.092903 m²;
+   - "status": "available", "sold", "reserved", or null when the pages do not say.
+   Transcribe rows only: do not summarise, average, choose a typical unit, or return a
+   price per square meter. If there are no unit rows, return an empty list.
 
 3) UNIT SURFACE RANGE — the minimum and maximum surface area of an individual
     unit, in square meters. Prefer total unit area when available; exclude land
@@ -465,7 +619,11 @@ Return ONLY JSON:
 {{
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
-  "price_per_sqm": {{ only types present with computed values }},
+  "units": [
+    {{"unit": "...", "type": "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
+      "price": number or null, "area_m2": number or null,
+      "status": "available|sold|reserved" or null}}
+  ],
   "size_m2_min": number or null,
   "size_m2_max": number or null,
   "notes": "one short sentence on data quality"
@@ -479,7 +637,6 @@ Rules:
   as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
   the FULL LIST PRICE: the highest price for that unit, the one paid without a
   large upfront payment. Never use a cash or upfront-discount column.
-- Use the median/typical unit, not the cheapest or most expensive extreme.
 """
 
 
@@ -488,8 +645,9 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
 
     Fallback for image-only price lists (no usable text layer): render up to
     a few pages and ask the vision model the same three questions
-    (price_range + price_per_sqm + unit surface range). Returns the same schema as
-    extract_price_data, or None.
+    (price_range + unit rows + unit surface range). Price/m² is computed here
+    from the transcribed rows, with no text to check them against. Returns the
+    same schema as extract_price_data, or None.
 
     If the "PDF" is actually an image (a price list shared as .png/.jpg/.webp),
     there's nothing to render — send the image directly to the vision model.
@@ -545,13 +703,13 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
             # sheet has no price"; only a parsed answer with a null price is.
             raise extractor.ProviderUnavailable(f"no vision answer (finish={finish})")
         try:
-            return json.loads(content)
+            parsed = json.loads(content)
         except json.JSONDecodeError:
-            repaired = extract_info._repair_json(content)
-            if repaired is not None:
-                return repaired
-            log.warning("vision price-data returned malformed JSON — retrying")
-            continue
+            parsed = extract_info._repair_json(content)
+            if parsed is None:
+                log.warning("vision price-data returned malformed JSON — retrying")
+                continue
+        return _apply_transcribed_units(parsed, source_text=None, vision=True)
     # Every attempt was truncated or unreadable: the sheet was not read, which is
     # not the same as a sheet with no price.
     raise extractor.ProviderUnavailable("no usable vision answer")
@@ -562,8 +720,8 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
 
     Some developments share their price list as a single image rather than a
     PDF. There's nothing to render with pdftoppm — send the image directly to
-    the vision model and ask the same three questions (price_range + price/sqm +
-    unit surface range).
+    the vision model and ask the same three questions (price_range + unit rows +
+    unit surface range). Price/m² is computed here from the transcribed rows.
     """
     if not image_path.exists():
         return None
@@ -599,13 +757,13 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
             # sheet has no price"; only a parsed answer with a null price is.
             raise extractor.ProviderUnavailable(f"no vision answer (finish={finish})")
         try:
-            return json.loads(content)
+            parsed = json.loads(content)
         except json.JSONDecodeError:
-            repaired = extract_info._repair_json(content)
-            if repaired is not None:
-                return repaired
-            log.warning("vision price-data image returned malformed JSON — retrying")
-            continue
+            parsed = extract_info._repair_json(content)
+            if parsed is None:
+                log.warning("vision price-data image returned malformed JSON — retrying")
+                continue
+        return _apply_transcribed_units(parsed, source_text=None, vision=True)
     raise extractor.ProviderUnavailable("no usable vision answer")
 
 
@@ -1036,6 +1194,76 @@ def _parse_surface_cell(cell: str, header: str,
     if _SURFACE_SQFT_KEYWORDS.search(f"{header} {cell}"):
         value *= 0.092903
     return value
+
+
+_NUMBER_TOKEN = re.compile(r"\d[\d.,]*")
+
+
+def _numbers_in_text(text: str) -> list[float]:
+    """Every number a document states, in both price and surface spellings."""
+    numbers: list[float] = []
+    for match in _NUMBER_TOKEN.finditer(text or ""):
+        token = match.group()
+        for parsed in (_parse_price_cell(token), _parse_surface_cell(token, "")):
+            if parsed is not None:
+                numbers.append(parsed)
+    return numbers
+
+
+def _number_appears_in_text(value: float, numbers: list[float]) -> bool:
+    tolerance = max(0.01, abs(value) * 1e-6)
+    return any(abs(number - value) <= tolerance for number in numbers)
+
+
+def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
+    """Keep only unit rows whose price and area both appear in the source text.
+
+    The model transcribes; it must not round, estimate, or infer. A value it
+    returned that is absent from the document is dropped before it can reach
+    the median.
+    """
+    numbers = _numbers_in_text(text)
+    kept = []
+    for unit in units:
+        price = _unit_price(unit.get("price"))
+        area = _unit_area(unit.get("area_m2"))
+        if price is None or area is None:
+            continue
+        if not (_number_appears_in_text(price, numbers)
+                and _number_appears_in_text(area, numbers)):
+            continue
+        kept.append(unit)
+    return kept
+
+
+def _apply_transcribed_units(result: dict, *, source_text: str | None,
+                             vision: bool) -> dict:
+    """Replace any model per-m² arithmetic with the median of its unit rows.
+
+    ``source_text`` is the document the model read (None on the vision path,
+    where there is no text to check against). A model answer that carries no
+    ``units`` and no legacy ``price_per_sqm`` is left untouched.
+    """
+    if not isinstance(result, dict):
+        return result
+    if not isinstance(result.get("units"), list) and "price_per_sqm" not in result:
+        return result
+    units = [unit for unit in (result.get("units") or []) if isinstance(unit, dict)]
+    if source_text is not None:
+        units = _units_substantiated_by_text(units, source_text)
+    values, counts = price_sqm_from_units(units)
+    result["units"] = units
+    # Any legacy model figure is discarded: only transcribed rows are stored.
+    result["price_per_sqm"] = values
+    marker = "computed from units (vision)" if vision else "computed from units"
+    detail = ", ".join(
+        f"{unit_type}={counts[unit_type]}"
+        for unit_type in UNIT_TYPES if unit_type in counts
+    )
+    note = f"{marker}: {detail}" if detail else "no unit rows"
+    notes = (result.get("notes") or "").strip()
+    result["notes"] = f"{notes} | {note}".strip(" |")
+    return result
 
 
 def _is_aggregate_table_row(cells: list[str]) -> bool:
