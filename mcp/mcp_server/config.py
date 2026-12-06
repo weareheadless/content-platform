@@ -392,10 +392,18 @@ WIRE_DOC_DIR = Path(os.getenv("MCP_WIRE_DOC_DIR", "/mnt/storage/reai_documents/w
 WIRE_DOC_BASE_URL = os.getenv(
     "MCP_WIRE_DOC_BASE_URL", "https://static.casamigo.net/documents/wire"
 ).rstrip("/")
-# Public Property Listing URL base; the Webflow item slug is appended.
+# Public Property Listing URL base; the migrated Casamigo export slug is
+# appended (the old Webflow slug, now resolved from the export snapshot).
 WIRE_PROPERTY_BASE_URL = os.getenv(
     "MCP_WIRE_PROPERTY_BASE_URL", "https://www.casamigo.net/property"
 ).rstrip("/")
+# Migrated Casamigo/Webflow property export: a JSON list of items, each with an
+# `id` and `fieldData.slug`. wire.py resolves the public /property/<slug> URL
+# from the development's linked item id without calling the Webflow API.
+MCP_CASAMIGO_EXPORT_ITEMS = os.getenv(
+    "MCP_CASAMIGO_EXPORT_ITEMS",
+    "/mnt/storage/casamigo-export/latest/cms/property.items.json",
+)
 
 
 def ensure_dirs() -> None:

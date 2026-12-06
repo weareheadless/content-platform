@@ -23,8 +23,6 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-import requests
-
 from . import catalog, classifier, config, db, extractor
 
 log = logging.getLogger(__name__)
@@ -439,45 +437,71 @@ def _copy_pdf(dev_slug: str, docs: list[dict], *, dry_run: bool = False) -> dict
     return None
 
 
-# ── listing URL from the Webflow link ──────────────────────────────────────
+# ── listing URL from the migrated Casamigo export ──────────────────────────
 
-_WEBFLOW_SLUG_CACHE: dict[str, str] = {}
+_CASAMIGO_SLUG_CACHE: dict[str, str] | None = None
+_PROPERTY_URL_CACHE: dict[str, str | None] = {}
 
 
-def _fetch_webflow_slug(item_id: str) -> str:
-    """Read the public slug of a linked Property Listing (one API call)."""
-    if not config.WEBFLOW_API_KEY or not config.WEBFLOW_PROPERTY_COLLECTION_ID:
-        return ""
+def _casamigo_property_slugs() -> dict[str, str]:
+    """Load the migrated Casamigo export once and map item id → public slug.
+
+    The export is a JSON list of items, each with an ``id`` and
+    ``fieldData.slug``. Archived and draft items are skipped. A missing or
+    unreadable file yields an empty map: every lookup then resolves to None,
+    exactly as an unlinked development does today.
+    """
+    global _CASAMIGO_SLUG_CACHE
+    if _CASAMIGO_SLUG_CACHE is not None:
+        return _CASAMIGO_SLUG_CACHE
+    path = Path(config.MCP_CASAMIGO_EXPORT_ITEMS)
+    slugs: dict[str, str] = {}
+    if not path.is_file():
+        log.warning("wire: Casamigo export snapshot missing: %s", path)
+        _CASAMIGO_SLUG_CACHE = slugs
+        return slugs
     try:
-        response = requests.get(
-            f"https://api.webflow.com/v2/collections/"
-            f"{config.WEBFLOW_PROPERTY_COLLECTION_ID}/items/{item_id}",
-            headers={"Authorization": f"Bearer {config.WEBFLOW_API_KEY}",
-                     "accept-version": "1.0.0"},
-            timeout=30,
-        )
-        if response.status_code != 200:
-            log.warning("wire: webflow item %s lookup failed (%s)",
-                        item_id, response.status_code)
-            return ""
-        return str(((response.json().get("fieldData") or {}).get("slug")) or "").strip()
-    except Exception:
-        log.exception("wire: webflow slug lookup failed for %s", item_id)
-        return ""
+        items = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("wire: could not load Casamigo export %s: %s", path, exc)
+        _CASAMIGO_SLUG_CACHE = slugs
+        return slugs
+    if not isinstance(items, list):
+        log.warning("wire: Casamigo export %s is not a list", path)
+        _CASAMIGO_SLUG_CACHE = slugs
+        return slugs
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("isArchived") or item.get("isDraft"):
+            continue
+        item_id = item.get("id")
+        slug = (item.get("fieldData") or {}).get("slug") if isinstance(item.get("fieldData"), dict) else None
+        if item_id is not None and slug:
+            slugs[str(item_id)] = str(slug).strip()
+    _CASAMIGO_SLUG_CACHE = slugs
+    return slugs
 
 
 def _property_url(dev_slug: str) -> str | None:
-    """Public listing URL for a linked development, or None when unlinked."""
+    """Public listing URL for a linked development, or None when unlinked.
+
+    The slug is resolved from the migrated Casamigo export snapshot, never from
+    the Webflow API. An unknown item id (or a missing export) resolves to None,
+    the same result an unlinked development produces today.
+    """
     link = db.get_webflow_link(dev_slug, "property_listings")
     if not link or not link.get("item_id"):
         return None
     item_id = str(link["item_id"])
-    if item_id not in _WEBFLOW_SLUG_CACHE:
-        _WEBFLOW_SLUG_CACHE[item_id] = _fetch_webflow_slug(item_id)
-    slug = _WEBFLOW_SLUG_CACHE[item_id]
-    if not slug:
-        return None
-    return f"{config.WIRE_PROPERTY_BASE_URL}/{slug}"
+    if item_id not in _PROPERTY_URL_CACHE:
+        slug = _casamigo_property_slugs().get(item_id)
+        if not slug:
+            log.warning("wire: no Casamigo slug for property item %s", item_id)
+            _PROPERTY_URL_CACHE[item_id] = None
+        else:
+            _PROPERTY_URL_CACHE[item_id] = f"{config.WIRE_PROPERTY_BASE_URL}/{slug}"
+    return _PROPERTY_URL_CACHE[item_id]
 
 
 def _first_image(dev_slug: str, group: dict) -> dict | None:

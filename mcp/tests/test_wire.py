@@ -476,6 +476,88 @@ class WireGenerationTest(_WireDbTest):
         self.assertIsNone(db.get_wire_event_outcome(present["id"]))
 
 
+class WirePropertyUrlTest(_WireDbTest):
+    """Casamigo property URLs resolve from the migrated export snapshot."""
+
+    def setUp(self):
+        super().setUp()
+        self._reset_caches()
+        self._tmpdirs = []
+
+    def tearDown(self):
+        self._reset_caches()
+        for directory in self._tmpdirs:
+            for child in Path(directory).glob("*"):
+                child.unlink(missing_ok=True)
+            Path(directory).rmdir()
+        super().tearDown()
+
+    def _reset_caches(self):
+        wire._CASAMIGO_SLUG_CACHE = None
+        wire._PROPERTY_URL_CACHE = {}
+
+    def _write_export(self, items):
+        directory = Path(tempfile.mkdtemp())
+        self._tmpdirs.append(str(directory))
+        path = directory / "property.items.json"
+        path.write_text(json.dumps(items), encoding="utf-8")
+        return path
+
+    def test_known_id_resolves_to_property_url(self):
+        export = self._write_export([
+            {"id": "item-1", "fieldData": {"slug": "magia-102g"}},
+        ])
+        db.save_webflow_link(
+            "aldea-kalan", "property_listings", "collection", "item-1",
+        )
+        with mock.patch.object(config, "MCP_CASAMIGO_EXPORT_ITEMS", str(export)):
+            url = wire._property_url("aldea-kalan")
+        self.assertEqual(url, "https://www.casamigo.net/property/magia-102g")
+
+    def test_unknown_id_resolves_to_none(self):
+        export = self._write_export([
+            {"id": "item-1", "fieldData": {"slug": "magia-102g"}},
+        ])
+        db.save_webflow_link(
+            "aldea-kalan", "property_listings", "collection", "item-2",
+        )
+        with mock.patch.object(config, "MCP_CASAMIGO_EXPORT_ITEMS", str(export)):
+            url = wire._property_url("aldea-kalan")
+        self.assertIsNone(url)
+
+    def test_archived_and_draft_items_are_skipped(self):
+        export = self._write_export([
+            {"id": "item-1", "fieldData": {"slug": "archived"}, "isArchived": True},
+            {"id": "item-2", "fieldData": {"slug": "draft"}, "isDraft": True},
+            {"id": "item-3", "fieldData": {"slug": "live"}, "isArchived": False,
+             "isDraft": False},
+        ])
+        db.save_webflow_link(
+            "aldea-kalan", "property_listings", "collection", "item-1",
+        )
+        with mock.patch.object(config, "MCP_CASAMIGO_EXPORT_ITEMS", str(export)):
+            archived_url = wire._property_url("aldea-kalan")
+        self.assertIsNone(archived_url)
+        self._reset_caches()
+        db.save_webflow_link(
+            "aldea-kalan", "property_listings", "collection", "item-3",
+        )
+        with mock.patch.object(config, "MCP_CASAMIGO_EXPORT_ITEMS", str(export)):
+            live_url = wire._property_url("aldea-kalan")
+        self.assertEqual(live_url, "https://www.casamigo.net/property/live")
+
+    def test_missing_file_resolves_to_none(self):
+        db.save_webflow_link(
+            "aldea-kalan", "property_listings", "collection", "item-1",
+        )
+        with mock.patch.object(
+            config, "MCP_CASAMIGO_EXPORT_ITEMS",
+            "/nonexistent/path/property.items.json",
+        ):
+            url = wire._property_url("aldea-kalan")
+        self.assertIsNone(url)
+
+
 class WireFeedTest(_WireDbTest):
     def _insert(self, title, *, days_ago=0, category="Price", dev="Aldea Kalan"):
         moment = datetime.now(timezone.utc) - timedelta(days=days_ago)
