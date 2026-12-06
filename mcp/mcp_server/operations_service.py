@@ -23,6 +23,7 @@ from . import catalog, config, db, development_service, extract_info, job_servic
 from . import investment_analysis_service
 from . import publication_snapshot
 from . import webflow_service
+from . import wix_service
 from .html_utils import escape_html_text
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,10 @@ BROCHURE_REFRESH_CONFIRMATION_PREFIX = "refresh-brochure:"
 OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
+# Casamigo's per-development identity: the historical link row that records the
+# slug a development had when it was migrated off Webflow. Local identity only;
+# it is not a Webflow integration and is never fetched or rewritten.
+CASAMIGO_PROPERTY_COLLECTION = "property_listings"
 _AUTO_LINK_ITEMS_TTL_SECONDS = 30.0
 _AUTO_LINK_ITEMS_AT = 0.0
 _AUTO_LINK_ITEMS: list[dict] = []
@@ -293,36 +298,16 @@ def _unique_blockers(blockers: list[dict]) -> list[dict]:
 
 
 def _publication_blockers(dev_slug: str, preflight: dict) -> list[dict]:
-    """Combine MCP blockers with only the Webflow blockers automation cannot fix."""
-    blockers = list(preflight.get("mcp_validation", {}).get("blockers") or [])
-    if not webflow_service.property_configured():
-        blockers.append({
-            "code": "webflow_not_configured", "field": "integration",
-            "message": "Property Listings integration is not configured",
-        })
-    elif not blockers:
-        reason = webflow_service.property_listing_pipeline_block_reason(
-            dev_slug,
-            structured=(preflight.get("mcp_effective") or {}).get("structured") or {},
-        )
-        if reason:
-            if reason.startswith("Missing full listing configuration"):
-                code = "webflow_configuration_required"
-            else:
-                code = "webflow_pipeline_blocked"
-            blockers.append({
-                "code": code, "field": "webflow.pipeline", "message": reason,
-            })
+    """Return the MCP validation blockers that stop a publication.
 
-    # The composite job publishes MCP first and resolves/creates a reviewed
-    # Property Listing before it generates the Webflow draft. Neither is a
-    # reason to stop the button before the worker can safely attempt it.
-    automation_blockers = {"mcp_publication_required", "webflow_link_required"}
-    blockers.extend(
-        item for item in (preflight.get("webflow_validation", {}).get("blockers") or [])
-        if item.get("code") not in automation_blockers
+    Webflow is disengaged: whether the development has a live consumer item is
+    the automatic-update gate (``live_consumer_items``), not a publication
+    blocker. The preflight packet still carries ``webflow_validation`` for the
+    Operations views until W3b replaces those columns; it does not block.
+    """
+    return _unique_blockers(
+        list(preflight.get("mcp_validation", {}).get("blockers") or [])
     )
-    return _unique_blockers(blockers)
 
 
 def listing_publication_preflight(dev_slug: str, *, materialize: bool = False,
@@ -393,6 +378,36 @@ def _published_snapshot_is_current(dev_slug: str, preflight: dict) -> bool:
         return False
     link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
     return bool(link and link.get("link_state") in webflow_service.REVIEWED_LINK_STATES)
+
+
+def _casamigo_item_is_live(dev_slug: str) -> bool:
+    """True when the migrated Casamigo product for this development is live.
+
+    Casamigo's per-development identity is the local
+    ``webflow_development_links`` row (``collection_kind='property_listings'``)
+    that records the migrated slug. It is read from the local DB only: no
+    Webflow configuration, HTTP call or link recovery is involved, so a
+    development whose migrated item is live stays eligible after retirement.
+    """
+    link = db.get_webflow_link(dev_slug, CASAMIGO_PROPERTY_COLLECTION)
+    return _property_listing_has_been_published(dev_slug, link)
+
+
+def live_consumer_items(dev_slug: str) -> dict:
+    """Report which live consumer items exist for a development.
+
+    Susi is the Wix Headless ``Listings`` collection; Casamigo is the Payload
+    product migrated from Webflow. Both are read from the local catalog. A
+    missing configuration or a stale link is simply not live — this never
+    creates, publishes or repairs a consumer item.
+    """
+    wix_link = db.get_wix_link(dev_slug)
+    wix_live = bool(
+        wix_link
+        and wix_link.get("link_state") == "linked"
+        and wix_service.is_listing_target(wix_link)
+    )
+    return {"wix": wix_live, "casamigo": _casamigo_item_is_live(dev_slug)}
 
 
 def _property_listing_has_been_published(dev_slug: str, link: dict | None = None) -> bool:
@@ -2084,49 +2099,22 @@ def _recover_exact_published_property_link(dev_slug: str, *, actor: str) -> tupl
 
 
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> dict:
-    """Queue a source-driven update for an already-live Property Listing.
+    """Queue a source-driven update for a development with a live consumer item.
 
     This is intentionally separate from the first-publication action. A
-    source change may refresh MCP and the linked Webflow listing, but it must
-    never create or publish a new listing without the original operator gate.
+    source change may refresh MCP and the live consumer item, but it must never
+    create or publish a new consumer item without the original operator gate.
+    Eligibility is the local ``live_consumer_items`` read (Susi ``Listings``
+    link or Casamigo product), not a Webflow listing: Webflow is disengaged and
+    nothing here calls it.
     """
     _dev(dev_slug)
-    if not webflow_service.property_configured():
-        return {"status": "disabled", "dev_slug": dev_slug}
-
-    link = db.get_webflow_link(dev_slug, webflow_service.PROPERTY_COLLECTION)
-    if not link:
-        # Migration-era catalogs can lack the local link row even when the
-        # exact, already-live Property Listing is present. Recover only a
-        # unique slug/name identity; ambiguous candidates remain review-gated.
-        try:
-            link, match_error = _recover_exact_published_property_link(
-                dev_slug, actor=actor,
-            )
-        except Exception as exc:
-            return {
-                "status": "review_required", "dev_slug": dev_slug,
-                "reason": str(exc),
-            }
-        if not link:
-            status = (
-                "first_publish_required"
-                if match_error and "not been published" in match_error
-                else "review_required"
-                if match_error and "no unique exact" not in match_error
-                else "unlinked"
-            )
-            return {
-                "status": status, "dev_slug": dev_slug,
-                "reason": match_error,
-            }
-    elif link.get("link_state") not in webflow_service.REVIEWED_LINK_STATES:
+    consumers = live_consumer_items(dev_slug)
+    if not any(consumers.values()):
         return {
-            "status": "review_required", "dev_slug": dev_slug,
-            "reason": f"Property Listing link state is {link.get('link_state')}",
+            "status": "first_publish_required", "dev_slug": dev_slug,
+            "reason": "no live Susi or Casamigo item",
         }
-    if not _property_listing_has_been_published(dev_slug, link):
-        return {"status": "first_publish_required", "dev_slug": dev_slug}
     if not db.get_documents(dev_slug):
         return {"status": "blocked", "dev_slug": dev_slug, "reason": "no ingested MCP documents"}
 
@@ -2136,9 +2124,6 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     manual = db.get_active_job(LISTING_PUBLICATION_JOB, dev_slug)
     if manual:
         return {"status": "already_active", "dev_slug": dev_slug, "job": manual}
-    staged = db.get_active_job(webflow_service.PROPERTY_LISTING_PIPELINE_JOB, dev_slug)
-    if staged:
-        return {"status": "already_active", "dev_slug": dev_slug, "job": staged}
 
     # Avoid queuing a no-op when a periodic sync runs without changing the
     # generated MCP payload. Legacy links without a publication revision are

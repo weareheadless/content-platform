@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import db, drive, extract_info, job_service, operations_service, scanner_service
-from mcp_server import investment_analysis_service, webflow_service, wix_service
+from mcp_server import config, investment_analysis_service, webflow_service, wix_service
 
 
 class OperationsDbTest(unittest.TestCase):
@@ -552,26 +552,29 @@ class OperationsDbTest(unittest.TestCase):
         )
         self.assertEqual(operations_service.get_state(dev["slug"])["webflow_state"], "linked")
 
-    def test_pipeline_state_reports_webflow_blockers_without_saved_draft(self):
+    def test_pipeline_state_reports_webflow_diagnostics_without_blocking(self):
+        """Webflow is disengaged: its validation is reported, never blocking.
+
+        The Operations views still read `webflow_validation` and
+        `webflow_blocker_count` until W3b replaces those columns, so the packet
+        keeps producing them. They must not stop a publication.
+        """
         dev = self.add_ready_dev()
-        with mock.patch.object(operations_service.webflow_service, "property_configured", return_value=True):
-            preflight = operations_service.listing_publication_preflight(dev["slug"])
-            state = operations_service.get_state(dev["slug"])
+        preflight = operations_service.listing_publication_preflight(dev["slug"])
+        state = operations_service.get_state(dev["slug"])
         self.assertNotIn(
             "webflow_link_required",
             {item["code"] for item in preflight["webflow_validation"]["blockers"]},
         )
         self.assertGreaterEqual(state["webflow_blocker_count"], 1)
+        self.assertFalse(
+            [item for item in preflight["blockers"] if str(item.get("code") or "").startswith("webflow_")],
+            preflight["blockers"],
+        )
 
     def test_pipeline_state_exposes_one_click_publication_action(self):
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ), mock.patch.object(
-            operations_service.webflow_service,
-            "property_listing_pipeline_block_reason", return_value=None,
-        ):
-            state = operations_service.get_state(dev["slug"])
+        state = operations_service.get_state(dev["slug"])
         self.assertEqual(state["publication_action"]["state"], "ready")
         self.assertEqual(state["publication_action"]["label"], "Publish listing")
         self.assertEqual(state["publication_action"]["issues"], [])
@@ -590,20 +593,21 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["rows"][0]["dev_slug"], dev["slug"])
 
-    def test_publication_action_exposes_webflow_pipeline_blocker_details(self):
+    def test_publication_action_does_not_block_on_a_webflow_pipeline_reason(self):
+        """The missing-amenities fact used to arrive as a Webflow blocker.
+
+        It is no longer a publication blocker: Webflow is disengaged and the
+        MCP validation packet decides readiness.
+        """
         dev = self.add_ready_dev()
-        with mock.patch.object(
-            operations_service.webflow_service, "property_configured", return_value=True,
-        ):
-            state = operations_service.get_state(dev["slug"])
+        state = operations_service.get_state(dev["slug"])
 
         action = state["publication_action"]
-        self.assertEqual(action["state"], "review_required")
-        self.assertEqual(action["issue_count"], 1)
-        self.assertEqual(action["review_section"], "webflow")
-        self.assertEqual(action["issues"][0]["code"], "webflow_pipeline_blocked")
-        self.assertEqual(action["issues"][0]["field"], "webflow.pipeline")
-        self.assertEqual(action["issues"][0]["message"], "no amenities extracted from documents")
+        self.assertNotIn(
+            "webflow_pipeline_blocked",
+            {item.get("code") for item in action["issues"]},
+        )
+        self.assertNotEqual(action["state"], "review_required")
 
     def test_initialize_rebuilds_rows_missing_publication_action(self):
         dev = self.add_ready_dev()
@@ -1362,67 +1366,111 @@ class OperationsDbTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             operations_service.list_development_states(missing_field="not-a-field")
 
-    def test_scanner_recovers_unique_exact_live_listing_link(self):
+    def test_casamigo_only_item_is_eligible_for_automatic_update(self):
         dev = self.add_ready_dev()
-        slug = webflow_service.webflow.public_slug(dev)
-        item = {
-            "id": "existing-live-item",
-            "isArchived": False,
-            "isDraft": False,
-            "lastPublished": "2026-10-01T00:00:00Z",
-            "fieldData": {"name": dev["name"], "slug": slug},
-        }
-        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
-             mock.patch.object(operations_service, "_auto_link_property_items", return_value=[item]), \
-             mock.patch.object(webflow_service, "_property_listing_owner_map", return_value={}), \
-             mock.patch.object(webflow_service, "property_listing_candidates", return_value=[]), \
-             mock.patch.object(webflow_service.config, "WEBFLOW_PROPERTY_COLLECTION_ID", "properties"), \
-             mock.patch.object(
-                 operations_service, "listing_publication_preflight",
-                 return_value={"ready": True, "mcp_draft": {
-                     "id": "draft-1", "revision": 1, "content_hash": "hash-1",
-                 }},
-             ):
+        db.save_webflow_link(
+            dev["slug"], operations_service.CASAMIGO_PROPERTY_COLLECTION,
+            "property-collection", "casamigo-item", link_state="verified",
+            verified_by="test",
+        )
+        consumers = operations_service.live_consumer_items(dev["slug"])
+        self.assertEqual(consumers, {"wix": False, "casamigo": True})
+        with mock.patch.object(
+            operations_service, "listing_publication_preflight",
+            return_value={"ready": True, "mcp_draft": {
+                "id": "draft-1", "revision": 1, "content_hash": "hash-1",
+            }},
+        ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
         self.assertEqual(result["status"], "queued")
-        link = db.get_webflow_link(dev["slug"], webflow_service.PROPERTY_COLLECTION)
-        self.assertEqual(link["item_id"], "existing-live-item")
-        self.assertEqual(link["match_method"], "scanner_exact_slug")
+        # The local identity row is read, never rewritten by the gate.
+        link = db.get_webflow_link(dev["slug"], operations_service.CASAMIGO_PROPERTY_COLLECTION)
+        self.assertEqual(link["item_id"], "casamigo-item")
 
-    def test_scanner_keeps_ambiguous_listing_match_review_gated(self):
+    def test_susi_only_link_is_eligible_for_automatic_update(self):
         dev = self.add_ready_dev()
-        item = {
-            "id": "possible-item", "isArchived": False, "isDraft": False,
-            "lastPublished": "2026-10-01T00:00:00Z", "fieldData": {"name": dev["name"]},
-        }
-        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
-             mock.patch.object(operations_service, "_auto_link_property_items", return_value=[item]), \
-             mock.patch.object(webflow_service, "_property_item_match",
-                               return_value=(None, "potential Property Listing duplicate")), \
-             mock.patch.object(webflow_service.config, "WEBFLOW_PROPERTY_COLLECTION_ID", "properties"):
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
+            collection_id=config.WIX_LISTINGS_COLLECTION,
+            item_id="wix-item", link_state="linked",
+        )
+        consumers = operations_service.live_consumer_items(dev["slug"])
+        self.assertEqual(consumers, {"wix": True, "casamigo": False})
+        with mock.patch.object(
+            operations_service, "listing_publication_preflight",
+            return_value={"ready": True, "mcp_draft": {
+                "id": "draft-2", "revision": 1, "content_hash": "hash-2",
+            }},
+        ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
-        self.assertEqual(result["status"], "review_required")
-        self.assertIsNone(db.get_webflow_link(dev["slug"], webflow_service.PROPERTY_COLLECTION))
+        self.assertEqual(result["status"], "queued")
 
-    def test_scanner_does_not_recover_unpublished_exact_listing(self):
+    def test_no_live_consumer_item_requires_the_operator_first_publish(self):
         dev = self.add_ready_dev()
-        item = {
-            "id": "staged-item", "isArchived": False, "isDraft": False,
-            "lastPublished": None,
-            "fieldData": {"name": dev["name"],
-                          "slug": webflow_service.webflow.public_slug(dev)},
-        }
-        with mock.patch.object(webflow_service, "property_configured", return_value=True), \
-             mock.patch.object(operations_service, "_auto_link_property_items", return_value=[item]), \
-             mock.patch.object(webflow_service, "_property_listing_owner_map", return_value={}), \
-             mock.patch.object(webflow_service, "property_listing_candidates", return_value=[]), \
-             mock.patch.object(webflow_service.config, "WEBFLOW_PROPERTY_COLLECTION_ID", "properties"):
-            result = operations_service.queue_automatic_listing_update(dev["slug"])
+        result = operations_service.queue_automatic_listing_update(dev["slug"])
 
         self.assertEqual(result["status"], "first_publish_required")
-        self.assertIsNone(db.get_webflow_link(dev["slug"], webflow_service.PROPERTY_COLLECTION))
+        self.assertEqual(result["reason"], "no live Susi or Casamigo item")
+
+    def test_a_recipes_wix_link_alone_is_not_a_live_consumer_item(self):
+        """A retired Editor `Recipes` row names an item the site does not render."""
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_SITE_ID, collection_id="Recipes",
+            item_id="recipes-item", link_state="linked",
+        )
+        consumers = operations_service.live_consumer_items(dev["slug"])
+        self.assertEqual(consumers, {"wix": False, "casamigo": False})
+        result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(result["status"], "first_publish_required")
+        self.assertEqual(result["reason"], "no live Susi or Casamigo item")
+
+    def test_a_staged_casamigo_link_is_not_a_live_consumer_item(self):
+        """A pipeline-created link that was never published is not live."""
+        dev = self.add_ready_dev()
+        db.save_webflow_link(
+            dev["slug"], operations_service.CASAMIGO_PROPERTY_COLLECTION,
+            "property-collection", "staged-item", link_state="verified",
+            match_method="property_pipeline_create", verified_by="test",
+        )
+        consumers = operations_service.live_consumer_items(dev["slug"])
+        self.assertEqual(consumers["casamigo"], False)
+
+    def test_automatic_update_eligibility_attempts_no_http(self):
+        """Webflow is disengaged: eligibility is a local DB read only."""
+        dev = self.add_ready_dev()
+        db.save_wix_link(
+            dev["slug"], site_id=config.WIX_LISTINGS_SITE_ID,
+            collection_id=config.WIX_LISTINGS_COLLECTION,
+            item_id="wix-item", link_state="linked",
+        )
+
+        def _explode(*args, **kwargs):
+            raise AssertionError("an HTTP call was attempted from the publication gate")
+
+        with mock.patch.object(webflow_service, "_fetch_property_items", side_effect=_explode) as fetch, \
+             mock.patch.object(webflow_service, "_request_with_retry", side_effect=_explode), \
+             mock.patch.object(webflow_service, "_property_item_match", side_effect=_explode), \
+             mock.patch.object(operations_service, "_auto_link_property_items", side_effect=_explode), \
+             mock.patch.object(operations_service, "_recover_exact_published_property_link", side_effect=_explode), \
+             mock.patch.object(webflow_service.requests, "get", side_effect=_explode), \
+             mock.patch.object(webflow_service.requests, "post", side_effect=_explode), \
+             mock.patch.object(webflow_service.requests, "patch", side_effect=_explode), \
+             mock.patch.object(
+                 operations_service, "listing_publication_preflight",
+                 return_value={"ready": True, "mcp_draft": {
+                     "id": "draft-3", "revision": 1, "content_hash": "hash-3",
+                 }},
+             ):
+            consumers = operations_service.live_consumer_items(dev["slug"])
+            result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(consumers, {"wix": True, "casamigo": False})
+        self.assertEqual(result["status"], "queued")
+        fetch.assert_not_called()
 
 
 if __name__ == "__main__":
