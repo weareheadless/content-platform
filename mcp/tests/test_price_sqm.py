@@ -1288,7 +1288,8 @@ class VisionTranscribedUnitsTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp) / "price_list.png"
-            image.write_bytes(b"not a real image")
+            # A PNG signature is enough: the data URL is typed from the bytes.
+            image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"fake page bytes")
             with mock.patch.object(price_sqm.config, "VISION_API_KEY", "k"), \
                  mock.patch.object(price_sqm.extractor, "chat_completion",
                                    return_value=(json.dumps(answer), "stop")):

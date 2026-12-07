@@ -10,14 +10,13 @@ metadata about what each photo shows (e.g. "master bedroom", "rooftop pool",
 Captions are stored in the `documents.caption` column and surfaced in the
 gallery payload so the LLM can describe images to the user.
 """
-import base64
 import json
 import logging
 import re
 import time
 from pathlib import Path
 
-from . import config, db, extractor
+from . import config, db, extractor, image_data_url
 
 log = logging.getLogger(__name__)
 
@@ -137,8 +136,11 @@ def caption_image(image_path: Path) -> dict | None:
     if not image_path.exists():
         return None
 
-    with open(image_path, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode()
+    try:
+        url = image_data_url.data_url_for_path(image_path)
+    except Exception as e:
+        log.warning(f"Image captioning skipped for {image_path.name}: {e}")
+        return None
 
     try:
         data = _vision_json([
@@ -146,7 +148,7 @@ def caption_image(image_path: Path) -> dict | None:
                 "role": "user",
                 "content": [
                     {"type": "text", "text": CAPTION_PROMPT},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    {"type": "image_url", "image_url": {"url": url}},
                 ],
             },
         ])
@@ -187,8 +189,11 @@ def classify_image(image_path: Path) -> dict | None:
     if not image_path.exists():
         return None
 
-    with open(image_path, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode()
+    try:
+        url = image_data_url.data_url_for_path(image_path)
+    except Exception as e:
+        log.warning(f"Image classification skipped for {image_path.name}: {e}")
+        return None
 
     try:
         data = _vision_json([
@@ -196,7 +201,7 @@ def classify_image(image_path: Path) -> dict | None:
                 "role": "user",
                 "content": [
                     {"type": "text", "text": CLASSIFY_IMAGE_PROMPT},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    {"type": "image_url", "image_url": {"url": url}},
                 ],
             },
         ])

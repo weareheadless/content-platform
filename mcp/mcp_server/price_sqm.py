@@ -17,14 +17,13 @@ Results are stored in the dedicated `price_sqm` table (current state) plus
 `price_sqm_history` (append-only snapshots for charts / quant analysis). The
 same extraction retains the observed unit surface range in square meters.
 """
-import base64
 import json
 import logging
 import re
 from pathlib import Path
 from statistics import median
 
-from . import config, db, extract_info, extractor, price_history
+from . import config, db, extract_info, extractor, image_data_url, price_history
 
 log = logging.getLogger(__name__)
 
@@ -752,11 +751,10 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     parts: list[dict] = [{"type": "text", "text": prompt}]
     for p in pages:
         try:
-            b64 = base64.b64encode(Path(p).read_bytes()).decode()
+            url = image_data_url.data_url_for_path(p)
         except Exception:
             continue
-        parts.append({"type": "image_url",
-                      "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        parts.append({"type": "image_url", "image_url": {"url": url}})
     if len(parts) <= 1:
         return None
 
@@ -805,15 +803,14 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
     if not image_path.exists():
         return None
     try:
-        b64 = base64.b64encode(image_path.read_bytes()).decode()
+        url = image_data_url.data_url_for_path(image_path)
     except Exception:
         return None
 
     prompt = _VISION_PRICE_DATA_PROMPT.format(dev_name=dev_name)
     parts: list[dict] = [
         {"type": "text", "text": prompt},
-        {"type": "image_url",
-         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        {"type": "image_url", "image_url": {"url": url}},
     ]
 
     for budget in (config.IMAGE_CAPTION_MAX_TOKENS,

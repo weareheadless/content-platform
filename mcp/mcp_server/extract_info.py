@@ -19,14 +19,13 @@ fresh. The PDF links are the source of truth for exact per-unit prices.
 Results are stored in the `extracted` table (dev_slug, drive_file_id,
 doc_type, data JSON, model).
 """
-import base64
 import json
 import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import classifier, config, db, extractor, normalize
+from . import classifier, config, db, extractor, image_data_url, normalize
 
 log = logging.getLogger(__name__)
 
@@ -300,11 +299,10 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
         added = 0
         for p in batch:
             try:
-                b64 = base64.b64encode(Path(p).read_bytes()).decode()
+                url = image_data_url.data_url_for_path(p)
             except Exception:
                 continue
-            parts.append({"type": "image_url",
-                          "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+            parts.append({"type": "image_url", "image_url": {"url": url}})
             added += 1
         if added == 0:
             continue
@@ -389,7 +387,7 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
     if not image_path.exists():
         return None
     try:
-        b64 = base64.b64encode(image_path.read_bytes()).decode()
+        url = image_data_url.data_url_for_path(image_path)
     except Exception:
         return None
 
@@ -397,8 +395,7 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
         dev_name=dev_name, checklist=_AMENITY_CHECKLIST)
     parts: list[dict] = [
         {"type": "text", "text": prompt},
-        {"type": "image_url",
-         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        {"type": "image_url", "image_url": {"url": url}},
     ]
 
     result = None

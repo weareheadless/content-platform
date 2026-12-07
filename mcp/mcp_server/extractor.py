@@ -13,7 +13,6 @@ to images with poppler (pdftoppm), send them to the configured vision model,
 and parse the markdown output. OpenRouter is used only when explicitly
 selected as the MCP vision provider.
 """
-import base64
 import io
 import logging
 import json
@@ -24,7 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import config
+from . import config, image_data_url
 
 log = logging.getLogger(__name__)
 
@@ -269,8 +268,7 @@ _OCR_PROMPT_PRICELIST = (
 def _zerox_ocr_page(image_path: Path, page_num: int, total: int,
                     max_tokens: int = 0, is_price_list: bool = False) -> str:
     """OCR a single page image via the vision model."""
-    with open(image_path, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode()
+    url = image_data_url.data_url_for_path(image_path)
 
     prompt = (
         (_OCR_PROMPT_PRICELIST if is_price_list else _OCR_PROMPT_GENERIC)
@@ -282,7 +280,7 @@ def _zerox_ocr_page(image_path: Path, page_num: int, total: int,
             "role": "user",
             "content": [
                 {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                {"type": "image_url", "image_url": {"url": url}},
             ],
         }],
         model=config.OCR_VISION_MODEL,
@@ -396,8 +394,7 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
             if not images:
                 continue
 
-            with open(images[0], "rb") as f:
-                b64 = base64.b64encode(f.read()).decode()
+            url = image_data_url.data_url_for_path(images[0])
 
         # Try with increasing token budgets.
         budget = max_tokens
@@ -412,7 +409,7 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
                         "role": "user",
                         "content": [
                             {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            {"type": "image_url", "image_url": {"url": url}},
                         ],
                     }],
                     model=config.OCR_VISION_MODEL,

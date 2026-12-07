@@ -44,7 +44,7 @@ class OutageTest(unittest.TestCase):
              mock.patch.object(price_sqm.extractor, "chat_completion",
                                return_value=(None, extractor.PROVIDER_ERROR)), \
              mock.patch("pathlib.Path.exists", return_value=True), \
-             mock.patch("pathlib.Path.read_bytes", return_value=b"x"):
+             mock.patch("pathlib.Path.read_bytes", return_value=b"\x89PNG\r\n\x1a\n"):
             with self.assertRaises(extractor.ProviderUnavailable):
                 price_sqm._extract_price_data_via_vision("Dev", "/tmp/sheet.pdf")
 
@@ -54,7 +54,7 @@ class OutageTest(unittest.TestCase):
              mock.patch.object(price_sqm.extractor, "chat_completion",
                                return_value=('{"price_range": null}', "stop")), \
              mock.patch("pathlib.Path.exists", return_value=True), \
-             mock.patch("pathlib.Path.read_bytes", return_value=b"x"):
+             mock.patch("pathlib.Path.read_bytes", return_value=b"\x89PNG\r\n\x1a\n"):
             result = price_sqm._extract_price_data_via_vision("Dev", "/tmp/sheet.pdf")
         self.assertEqual(result, {"price_range": None})
 
