@@ -94,3 +94,34 @@ All three non-held jobs were retried and succeeded against their pinned items:
    the `opencode` provider returning 401/402 in `llm.env`.
 5. Spanish listing copy on Susi: needs
    `SCOPE.DC-MULTILINGUAL.WRITE_TRANSLATION_SCHEMA` / `…CONTENT` on the key.
+
+## 6. The weekly article, 2026-12-07
+
+The 07:30 run wrote both editions but **held** the Spanish one: "1 unproved
+fact(s) after 2 correction round(s)". That was not a bad claim. The Spanish body
+kept 24 inline `[src_…]` markers the English body did not, and the figure
+checker read those ten-digit ids as numbers (2,034,224,686) that no source
+states. Two correction rounds could not fix it because the writer was being
+asked to delete its own citation tags. The hold record also said
+`"unsupported": []`, so it named no cause.
+
+Fixed in `weareheadless/editorial` (`67acd9c`, `66b422f`, `7f4b59d`):
+
+- identifiers, URLs and hashes are masked before figures are extracted;
+- the writer strips internal source ids from the body in both locales, and the
+  prompt says attribution belongs in `claims`, not the prose;
+- a hold records the issue strings, not only a count;
+- a standfirst is trimmed to its last sentence end, including text that is
+  already under the limit but stops mid-sentence (the Spanish edition shipped
+  with one cut at exactly 400 characters).
+
+Re-run as `susi-2026-W50-editorial-r2` (`reaiupdate/bin/rerun_weekly_article.sh`):
+both editions published and verified, no `src_` markers in the rendered pages.
+
+- EN `/post/quintana-roo-irregular-developments-playa-del-carmen-buyers`
+- ES `/es/post/desarrollos-irregulares-quintana-roo-playa-del-carmen-compradores`
+
+The held post stays in the database as the record of the refusal. The live
+Spanish excerpt was corrected with `reaiupdate/bin/patch_post_excerpt.py`, which
+reads and saves the draft, patches one field, proves from the readback that
+nothing else moved, then publishes.
