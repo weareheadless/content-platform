@@ -379,7 +379,7 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(guides._writer("Select\nEVIDENCE:\n{}"), "{}")
             self.assertEqual(seen["timeout"], 240.0)
             self.assertEqual(seen["payload"]["response_format"], {"type": "json_object"})
-            self.assertEqual(seen["payload"]["max_tokens"], 8000)
+            self.assertEqual(seen["payload"]["max_tokens"], 20_000)
             with patch.dict(os.environ, {"MCP_TEXT_TIMEOUT_SECONDS": "300"}):
                 guides._writer("Select\nEVIDENCE:\n{}")
             self.assertEqual(seen["timeout"], 300.0)

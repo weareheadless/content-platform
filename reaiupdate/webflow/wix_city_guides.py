@@ -191,6 +191,11 @@ def _editorial_packet(city, research):
             "eligible_news": _verified_news_items(research)}
 
 
+# Reasoning counts against max_tokens: a large research packet used all 8,000
+# tokens before writing any JSON. Leave room for both reasoning and the guide.
+WRITER_MAX_TOKENS = 20_000
+
+
 def _writer(prompt):
     from mcp_server import llm_chain
     instructions, _, evidence = prompt.partition("\nEVIDENCE:\n")
@@ -204,7 +209,7 @@ def _writer(prompt):
     data, provider = llm_chain.chat(
         messages=[{"role": "system", "content": instructions},
                   {"role": "user", "content": evidence}],
-        payload={"max_tokens": 8000, "temperature": 0.5,
+        payload={"max_tokens": WRITER_MAX_TOKENS, "temperature": 0.5,
                  "response_format": {"type": "json_object"}},
         timeout=float(os.getenv("MCP_TEXT_TIMEOUT_SECONDS") or 240),
     )
