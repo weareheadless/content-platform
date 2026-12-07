@@ -14,6 +14,25 @@ from . import wix_city_guides as guides
 from reaiupdate.scripts import sync_wix_city_guide as cli
 
 
+# Every fresh guide now passes the grounded factual review. These tests cover
+# selection, protocol, coverage and the Spanish variant, not the review itself,
+# so the reviewer is approved for the whole module here;
+# test_wix_city_guide_factual_review.py exercises the accuracy lane.
+_REVIEW_APPROVED = json.dumps({"approved": True, "issues": []})
+_reviewer_patch = None
+
+
+def setUpModule():
+    global _reviewer_patch
+    _reviewer_patch = patch.object(guides, "_reviewer", return_value=_REVIEW_APPROVED)
+    _reviewer_patch.start()
+
+
+def tearDownModule():
+    if _reviewer_patch is not None:
+        _reviewer_patch.stop()
+
+
 def research(city="Tulum"):
     source = {"internal_id": "news-1", "title": "Transport timetable changes",
               "publisher": "Local News", "source_type": "News",
@@ -193,8 +212,7 @@ class GenerationTest(unittest.TestCase):
         links = soup.find_all("a")
         self.assertEqual(len(links), 1)
         self.assertIsNotNone(links[0].find("em"))
-        self.assertEqual(links[0].find("em").get_text(strip=True), "Source: Local News, " +
-                         guides._format_news_date(self.packet["sources"][0]["published_at"]))
+        self.assertEqual(links[0].find("em").get_text(strip=True), "Source: news.example")
 
     def test_only_explicit_registered_sources_render_as_italic_links(self):
         packet = copy.deepcopy(self.packet)
@@ -210,8 +228,29 @@ class GenerationTest(unittest.TestCase):
 
         link = next(a for a in soup.find_all("a") if "planning.example" in a["href"])
         self.assertEqual(link["href"], "https://planning.example/permit")
-        self.assertEqual(link.find("em").get_text(strip=True), "Source: Town Council, 1 Oct 2026")
+        self.assertEqual(link.find("em").get_text(strip=True), "Source: planning.example")
         self.assertEqual(len(soup.find_all("a")), 2)
+
+    def test_citation_label_is_the_registered_hostname_not_provider_metadata(self):
+        """The provider's `publisher` mislabels a source with another article's
+        headline (and, elsewhere, a generic "Real Estate"), and its dates are
+        inconsistent between packets. The public label is the registered URL's
+        own hostname, with `www.` dropped and no publisher or date."""
+        packet = copy.deepcopy(self.packet)
+        misleading = {
+            "publisher": "¿Cuándo son los días festivos y puente de mayo 2025?",
+            "public_url": "https://www.grupoanimal.mx/quintana-roo/sociedad/report",
+            "published_at": "2026-12-03T16:00:00+00:00",
+        }
+        packet["sources"][0].update(misleading)
+        packet["news"][0].update(copy.deepcopy(misleading))
+
+        soup = BeautifulSoup(self.build(packet), "html.parser")
+        link = soup.find("a")
+        self.assertEqual(link["href"], "https://www.grupoanimal.mx/quintana-roo/sociedad/report")
+        self.assertEqual(link.find("em").get_text(strip=True), "Source: grupoanimal.mx")
+        self.assertNotIn("días festivos", link.get_text())
+        self.assertNotIn("2026", link.get_text())
 
     def test_unverified_or_search_redirect_sources_do_not_become_public_links(self):
         self.assertEqual(guides._registered_source_link({
@@ -341,6 +380,49 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(self.writer.call_count, 2)
         self.assertIn("STRUCTURE CORRECTION", self.writer.call_args.args[0])
 
+    def test_writer_prompt_bounds_the_response_to_one_pass(self):
+        # The bound is what makes the JSON close; it is not a word-count gate.
+        self.assertIn("one writing pass", guides.WRITING_PROMPT)
+        self.assertIn("under 130 words", guides.WRITING_PROMPT)
+
+    def test_truncated_draft_gets_one_bounded_shorter_retry(self):
+        """Puerto Morelos returned no complete JSON twice at 20k: reasoning had
+        spent the budget. The retry must be a shorter request with the cap in the
+        instructions, not the same long packet with a note appended."""
+        incomplete = guides.WriterIncomplete(
+            "length", SimpleNamespace(name="openrouter", model="deepseek/deepseek-v4.1-flash"),
+            {"completion_tokens": 20_000,
+             "completion_tokens_details": {"reasoning_tokens": 19_500}})
+        self.writer.side_effect = [incomplete, json.dumps(editorial())]
+
+        content = self.build()
+
+        self.assertIn("daily errands close by", content)
+        self.assertEqual(self.writer.call_count, 2)
+        retry = self.writer.call_args_list[1].args[0]
+        instructions, _, evidence = retry.partition("\nEVIDENCE:\n")
+        self.assertIn(guides.WRITER_LENGTH_CORRECTION, instructions)
+        self.assertNotIn(guides.WRITER_LENGTH_CORRECTION, evidence)
+        self.assertEqual(json.loads(evidence)["city"], "Tulum")
+
+    def test_double_truncation_fails_closed_with_provider_metadata(self):
+        incomplete = guides.WriterIncomplete(
+            "length", SimpleNamespace(name="openrouter", model="deepseek/deepseek-v4.1-flash"),
+            {"completion_tokens": 20_000,
+             "completion_tokens_details": {"reasoning_tokens": 19_900}})
+        self.writer.side_effect = [incomplete, incomplete]
+
+        with self.assertRaises(guides.WixCityGuideError) as caught:
+            self.build()
+
+        self.assertEqual(self.writer.call_count, 2)
+        message = str(caught.exception)
+        self.assertIn("no complete JSON response", message)
+        self.assertIn("finish_reason='length'", message)
+        self.assertIn("openrouter/deepseek/deepseek-v4.1-flash", message)
+        self.assertIn("reasoning_tokens=19900", message)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
     def test_news_recency_and_identity(self):
         for field, value in (("published_at", "2020-01-01"), ("published_at", "2099-01-01"),
                              ("title", "wrong"), ("public_url", "https://evil.example")):
@@ -366,6 +448,55 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual([c[0] for c in session.calls].count("PUT"), 1)
         for field in ("title", "pageSlug", "custom"):
             self.assertEqual(session.item["data"][field], before[field])
+
+    def test_first_draft_rejected_then_regenerated_writes_once(self):
+        reject = json.dumps({"approved": False, "issues": [
+            {"problem": "unsupported_claim",
+             "quote": "Local News reported a transport timetable change",
+             "reason": "The research does not state this."}]})
+        approve = json.dumps({"approved": True, "issues": []})
+        session = Session()
+        sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
+
+        with patch.object(guides, "_reviewer", Mock(side_effect=[reject, reject, approve])):
+            result = sync.sync("Tulum", self.packet)
+
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual([c[0] for c in session.calls].count("PUT"), 1)  # one paired write
+        self.assertEqual([a["outcome"] for a in result["generation_attempts"]],
+                         ["rejected", "approved"])
+        self.assertEqual(result["generation_attempts"][0]["issues"], ["unsupported_claim"])
+
+    def test_both_drafts_rejected_writes_nothing(self):
+        reject = json.dumps({"approved": False, "issues": [
+            {"problem": "unsupported_claim",
+             "quote": "Local News reported a transport timetable change",
+             "reason": "The research does not state this."}]})
+        session = Session()
+        sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
+
+        with patch.object(guides, "_reviewer", Mock(return_value=reject)):
+            with self.assertRaisesRegex(guides.WixCityGuideError, "not approved after 2 attempts"):
+                sync.sync("Tulum", self.packet)
+
+        self.assertNotIn("PUT", [c[0] for c in session.calls])
+        self.assertEqual(list(self.cache.iterdir()), [])  # no failed draft cached
+
+    def test_an_unverifiable_quote_writes_nothing(self):
+        # The quote is not in the draft, so the reviewer is re-asked and then the
+        # build is regenerated once; two failures write nothing and cache nothing.
+        unverified = json.dumps({"approved": False, "issues": [
+            {"problem": "unsupported_claim", "quote": "not in the draft at all",
+             "reason": "The research does not state this."}]})
+        session = Session()
+        sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
+
+        with patch.object(guides, "_reviewer", Mock(return_value=unverified)):
+            with self.assertRaisesRegex(guides.WixCityGuideError, "not approved after 2 attempts"):
+                sync.sync("Tulum", self.packet)
+
+        self.assertNotIn("PUT", [c[0] for c in session.calls])
+        self.assertEqual(list(self.cache.iterdir()), [])
 
     def test_ambiguous_missing_and_corrupted_readback(self):
         session = Session()
@@ -427,18 +558,50 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(seen["timeout"], 240.0)
             self.assertEqual(seen["payload"]["response_format"], {"type": "json_object"})
             self.assertEqual(seen["payload"]["max_tokens"], 20_000)
+            # The writer alone disables reasoning, under both gateway keys.
+            self.assertEqual(seen["payload"]["thinking"], {"type": "disabled"})
+            self.assertEqual(seen["payload"]["reasoning"], {"enabled": False})
             with patch.dict(os.environ, {"MCP_TEXT_TIMEOUT_SECONDS": "300"}):
                 guides._writer("Select\nEVIDENCE:\n{}")
             self.assertEqual(seen["timeout"], 300.0)
 
     def test_an_unfinished_completion_is_not_a_guide(self):
         def fake_chat(**kwargs):
-            provider = SimpleNamespace(name="commandcode", model="a-model")
-            return {"choices": [{"message": {"content": "{\"a\":"}, "finish_reason": "length"}]}, provider
+            provider = SimpleNamespace(name="openrouter", model="deepseek/deepseek-v4.1-flash")
+            return {"choices": [{"message": {"content": "{\"a\":"}, "finish_reason": "length"}],
+                    "usage": {"completion_tokens": 20_000,
+                              "completion_tokens_details": {"reasoning_tokens": 19_800}}}, provider
 
         module = SimpleNamespace(llm_chain=SimpleNamespace(chat=fake_chat))
         with patch.dict("sys.modules", {"mcp_server": module}):
-            self.assertIsNone(guides._writer("Select\nEVIDENCE:\n{}"))
+            with self.assertRaises(guides.WriterIncomplete) as caught:
+                guides._writer("Select\nEVIDENCE:\n{}")
+
+        error = caught.exception
+        self.assertEqual(error.finish_reason, "length")
+        self.assertEqual(error.provider, "openrouter/deepseek/deepseek-v4.1-flash")
+        self.assertEqual(error.usage["completion_tokens"], 20_000)
+        self.assertEqual(error.usage["reasoning_tokens"], 19_800)
+        # The reason travels in the message so a run report is actionable.
+        self.assertIn("finish_reason='length'", str(error))
+        self.assertIn("openrouter/deepseek/deepseek-v4.1-flash", str(error))
+
+    def test_analysis_left_in_reasoning_content_is_not_an_answer(self):
+        # A reasoning field can hold a rejected draft; only completed assistant
+        # content counts, so empty content is incomplete even at finish "stop".
+        def fake_chat(**kwargs):
+            provider = SimpleNamespace(name="commandcode", model="a-model")
+            return {"choices": [{"message": {"content": "",
+                                             "reasoning_content": 'Draft: {"ok":true}'},
+                                 "finish_reason": "stop"}]}, provider
+
+        module = SimpleNamespace(llm_chain=SimpleNamespace(chat=fake_chat))
+        with patch.dict("sys.modules", {"mcp_server": module}):
+            with self.assertRaises(guides.WriterIncomplete) as caught:
+                guides._writer("Select\nEVIDENCE:\n{}")
+
+        self.assertEqual(caught.exception.content_chars, 0)
+        self.assertIn("no assistant content", str(caught.exception))
 
 
 class WeeklySelectionTest(unittest.TestCase):
@@ -569,6 +732,13 @@ class SpanishVariantTest(unittest.TestCase):
     def translator(values):
         return [value.upper() for value in values]
 
+    @staticmethod
+    def approving_reviewer(_english, _spanish):
+        # The EN↔ES parity review is exercised in
+        # test_wix_city_guide_spanish_review.py; here the pair is approved so the
+        # persistence protocol is what is under test.
+        return {"approved": True, "issues": []}
+
     def test_spanish_variant_is_written_published_and_verified(self):
         session = SpanishSession()
         sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
@@ -613,14 +783,16 @@ class SpanishVariantTest(unittest.TestCase):
         session = HeadlessSpanishSession()
         sync = guides.WixCityGuideSync(api_key="test", site_id="test", session=session)
 
-        result = sync.sync("Tulum", self.packet, spanish=True, translator=self.translator)
+        result = sync.sync("Tulum", self.packet, spanish=True, translator=self.translator,
+                           reviewer=self.approving_reviewer)
 
         self.assertEqual(result["spanish"]["status"], "updated")
         self.assertEqual(result["spanish"]["field"], "translation")
         self.assertTrue(session.item["data"]["translation"])
         self.assertFalse(session.writes)  # no translation-content call
 
-        again = sync.sync("Tulum", self.packet, spanish=True, translator=self.translator)
+        again = sync.sync("Tulum", self.packet, spanish=True, translator=self.translator,
+                          reviewer=self.approving_reviewer)
         self.assertEqual(again["spanish"]["status"], "unchanged")
 
     def test_missing_translation_schema_is_a_clear_error(self):

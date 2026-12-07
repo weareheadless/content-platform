@@ -24,7 +24,13 @@ if str(REPO_ROOT.parent) not in sys.path:
 DEFAULT_SUMMARY = REPO_ROOT / "data" / "city_brochure_weekly_run.json"
 DEFAULT_LOG_DIR = REPO_ROOT / "data" / "logs"
 DEFAULT_MAX_AGE_HOURS = 180
-DEFAULT_MAX_RUN_HOURS = 4
+# The scheduled wrapper holds this lock across its whole chain. The city-guide
+# lane now allows one bounded regeneration per city, and the measured worst
+# English guide attempt on 2026-12-07 was 816s (13.6 min); two attempts across
+# nine cities can therefore reach ~4h on the guides alone, before research and
+# the Blog. 6h keeps the stuck-run alarm clear of that measured bound while still
+# catching a genuinely stuck wrapper.
+DEFAULT_MAX_RUN_HOURS = 6
 
 
 def _timestamp(value: Any) -> datetime | None:

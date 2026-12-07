@@ -269,11 +269,17 @@ class CityBrochureMonitorTest(unittest.TestCase):
                 )
                 stuck = monitor.inspect_health(
                     summary_path, lock_path=lock_path,
-                    now=now.replace(hour=14), max_run_hours=4,
+                    now=now.replace(hour=15),  # 7h, past the 6h default
                 )
         self.assertEqual(in_progress["status"], "in_progress")
         self.assertEqual(stuck["status"], "alert")
         self.assertTrue(any("held its lock" in issue for issue in stuck["issues"]))
+
+    def test_default_run_hours_allows_one_bounded_regeneration(self):
+        # The city-guide lane allows two attempts per city; the measured worst
+        # attempt on 2026-12-07 was 816s, so two attempts across nine cities can
+        # exceed 4h. The default must stay clear of that measured bound.
+        self.assertEqual(monitor.DEFAULT_MAX_RUN_HOURS, 6)
 
     def test_active_wrapper_after_research_completion_is_not_alarming(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -294,7 +300,7 @@ class CityBrochureMonitorTest(unittest.TestCase):
                 )
                 stuck = monitor.inspect_health(
                     summary_path, lock_path=lock_path,
-                    now=now.replace(hour=14), max_run_hours=4,
+                    now=now.replace(hour=15),  # 7h, past the 6h default
                 )
         self.assertEqual(active["status"], "in_progress")
         self.assertEqual(active["issues"], [])
@@ -570,10 +576,10 @@ class CityBrochureMonitorTest(unittest.TestCase):
             lock_path = root / "city_brochures_weekly.lock"
             lock_path.write_text("", encoding="utf-8")
             now = datetime(2026, 10, 15, 10, tzinfo=timezone.utc)
-            os.utime(lock_path, (now.timestamp() - 6 * 3600, now.timestamp() - 6 * 3600))
+            os.utime(lock_path, (now.timestamp() - 7 * 3600, now.timestamp() - 7 * 3600))
             with patch.object(monitor, "_weekly_lock_held", return_value=True):
                 report = monitor.inspect_health(
-                    summary_path, lock_path=lock_path, now=now, max_run_hours=4,
+                    summary_path, lock_path=lock_path, now=now,
                 )
         self.assertEqual(report["status"], "alert")
         self.assertTrue(any("held its lock" in issue for issue in report["issues"]))
