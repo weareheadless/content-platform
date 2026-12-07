@@ -280,17 +280,37 @@ def _run_auto_update_listing(job: dict) -> dict:
     return operations_service.complete_listing_publication(job)
 
 
+def _automatic_wix_sync(job: dict, progress: dict) -> bool:
+    """True when the job was queued by an MCP publication, not an operator."""
+    return (
+        str(job.get("idempotency_key") or "").startswith(
+            wix_service.AUTOMATIC_SYNC_IDEMPOTENCY_PREFIX)
+        or progress.get("trigger") == "mcp_publication"
+    )
+
+
 def _run_wix_sync(job: dict) -> dict:
     dev = _development(job)
     progress = _job_progress(job)
     confirmation = progress.get("confirmation")
     if confirmation != wix_service.confirmation_token(dev["slug"]):
         raise JobExecutionError("Wix sync confirmation is missing or invalid")
+    expected_item_id = str(progress.get("wix_item_id") or "").strip() or None
+    if _automatic_wix_sync(job, progress) and not expected_item_id:
+        # An automatic update must rewrite the item the publication saw. Without
+        # the queued ID there is nothing to verify, and the operator upsert could
+        # adopt a candidate by slug/title or create a second listing.
+        raise JobExecutionError(
+            "automatic Wix sync has no pinned Wix item ID; refusing to guess a target"
+        )
     stage = "wix_sync"
     job_service.update(job["id"], stage=stage,
                        progress=_with_progress(job, stage=stage))
     try:
-        result = wix_service.sync_development(dev["slug"], confirmation=confirmation)
+        result = wix_service.sync_development(
+            dev["slug"], confirmation=confirmation,
+            expected_item_id=expected_item_id,
+        )
     except wix_service.WixSyncError as exc:
         # "Not published" is a state, not a crash: the development's facts have
         # not been published from ingestion yet, so the sync has nothing approved

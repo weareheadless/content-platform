@@ -341,7 +341,78 @@ class JobServiceTest(_CatalogDbTest):
             result = run_catalog_jobs.run_once()
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(db.get_job(job["id"])["status"], "succeeded")
-        sync.assert_called_once_with("alpha", confirmation=token)
+        sync.assert_called_once_with(
+            "alpha", confirmation=token, expected_item_id=None)
+
+    def _automatic_wix_job(self, *, pin=None, key="wix-after-mcp:alpha:7",
+                           trigger=None) -> dict:
+        progress = {"confirmation": "sync-wix:alpha"}
+        if trigger is not None:
+            progress["trigger"] = trigger
+        if pin is not None:
+            progress["wix_item_id"] = pin
+        return {"id": 1, "dev_slug": "alpha", "job_type": "sync_wix_listing",
+                "idempotency_key": key, "progress_json": json.dumps(progress)}
+
+    def test_an_automatic_wix_job_without_a_pin_fails_closed(self):
+        self.add_dev("alpha")
+        for job in (
+            self._automatic_wix_job(),
+            self._automatic_wix_job(key=None, trigger="mcp_publication"),
+        ):
+            with self.subTest(job=job), mock.patch.object(
+                    run_catalog_jobs.wix_service, "sync_development") as sync:
+                with self.assertRaisesRegex(
+                    run_catalog_jobs.JobExecutionError, "no pinned Wix item ID",
+                ):
+                    run_catalog_jobs._run_wix_sync(job)
+                sync.assert_not_called()
+
+    def test_an_automatic_wix_job_passes_the_queued_item_id(self):
+        self.add_dev("alpha")
+        job = self._automatic_wix_job(pin="item-1", trigger="mcp_publication")
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded", "action": "updated",
+                              "item_id": "item-1"}) as sync:
+            progress = run_catalog_jobs._run_wix_sync(job)
+        sync.assert_called_once_with(
+            "alpha", confirmation="sync-wix:alpha", expected_item_id="item-1")
+        self.assertEqual(progress["stage"], "wix_sync_complete")
+
+    def test_an_operator_wix_job_still_calls_the_upsert_without_a_pin(self):
+        self.add_dev("alpha")
+        job = {"id": 1, "dev_slug": "alpha", "job_type": "sync_wix_listing",
+               "idempotency_key": "wix-sync:alpha",
+               "progress_json": json.dumps({"confirmation": "sync-wix:alpha"})}
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded"}) as sync:
+            run_catalog_jobs._run_wix_sync(job)
+        sync.assert_called_once_with(
+            "alpha", confirmation="sync-wix:alpha", expected_item_id=None)
+
+    def test_an_automatic_wix_retry_keeps_its_pinned_item(self):
+        """A retry reuses the same row and progress, so it cannot lose the pin."""
+        self.add_dev("alpha")
+        with mock.patch("mcp_server.wix_service.sync_blockers", return_value=[]):
+            job = job_service.enqueue(
+                "sync_wix_listing", "alpha", requested_by="test",
+                progress={"confirmation": "sync-wix:alpha",
+                          "trigger": "mcp_publication", "wix_item_id": "item-1"},
+                idempotency_key="wix-after-mcp:alpha:7",
+            )
+        job_service.fail(job["id"], "transient Wix failure")
+        self.assertTrue(job_service.retry(job["id"]))
+        retried = db.get_job(job["id"])
+        self.assertEqual(
+            db._decode_json(retried["progress_json"])["wix_item_id"], "item-1")
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded"}) as sync:
+            run_catalog_jobs._run_wix_sync(retried)
+        sync.assert_called_once_with(
+            "alpha", confirmation="sync-wix:alpha", expected_item_id="item-1")
 
     def test_jobs_are_queued_claimed_and_retryable(self):
         self.add_dev("alpha")

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Focused tests for the explicit Wix bridge."""
+import contextlib
 import unittest
 import tempfile
 from pathlib import Path
@@ -752,3 +753,201 @@ class WixSyncWorkflowTest(unittest.TestCase):
             "/real-estate-listings/green-home---tulum-rental",
         )
         self.assertEqual(save_link.call_args.kwargs["item_id"], "rental-item")
+
+
+class AutomaticWixUpdateTest(unittest.TestCase):
+    """An automatic update is pinned to the linked item, never a re-resolution.
+
+    The worker used to call the same operator upsert for an automatic job, so a
+    missing or moved link fell through to slug/title matching or a create. These
+    cases pin the update-only contract: exact link, exact ID, no adoption and no
+    create. The operator upsert is exercised separately and stays unchanged.
+    """
+
+    DEV = {
+        "slug": "manual-villas", "name": "Manual Villas", "location": "Tulum",
+        "zone": "Region 15", "status": "Presale", "property_type": "Villa",
+        "lifecycle_state": "active", "data_state": "current",
+    }
+    PAYLOAD = {
+        "development": {"summary": "A source-backed project"},
+        "structured": {"price_range": "$200,000 USD", "description": "Verified details"},
+        "gallery": [], "documents": {"primary": [], "secondary": []},
+    }
+    GENERATED = {
+        "seo_title": "Manual Villas in Tulum | 2-Bed Villas",
+        "meta_description": "Source-backed villa details in Tulum.",
+        "intro_html": "<div><h2>Manual Villas</h2></div>",
+        "description_html": "<h2>Detailed description</h2>",
+        "amenities_html": "<h2>Amenities</h2><ul><li>Pool</li></ul>",
+    }
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        for name, value in (
+            ("WIX_SYNC_ENABLED", True),
+            ("WIX_API_KEY", "test-key"),
+            ("WIX_SITE_ID", "site-id"),
+            ("WIX_COLLECTION_ID", "collection-id"),
+            ("WIX_LISTINGS_SITE_ID", "site-id"),
+            ("WIX_LISTINGS_COLLECTION", "collection-id"),
+            ("WIX_HEADLESS_ENABLED", False),
+            ("WIX_SPANISH_ENABLED", False),
+        ):
+            self.stack.enter_context(mock.patch.object(wix_service.config, name, value))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_development", return_value=dict(self.DEV)))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_current_drive_mapping",
+            return_value={"mapping_state": "verified", "folder_kind": "development_root"}))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_documents", return_value=[]))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.catalog, "build_payload", return_value=dict(self.PAYLOAD)))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.wix_content, "get_or_generate", return_value=dict(self.GENERATED)))
+        self.save_link = self.stack.enter_context(
+            mock.patch.object(wix_service.db, "save_wix_link"))
+
+    def link(self, **overrides):
+        value = {
+            "dev_slug": self.DEV["slug"], "site_id": "site-id",
+            "collection_id": "collection-id", "item_id": "item-1",
+            "link_state": "linked",
+        }
+        value.update(overrides)
+        return value
+
+    def remote_item(self, item_id="item-1", **data):
+        return {"dataItem": {"id": item_id, "data": {
+            "title": "Manual Villas", "_publishStatus": "PUBLISHED", **data,
+        }}}
+
+    def sync(self, **kwargs):
+        return wix_service.sync_development(
+            self.DEV["slug"],
+            confirmation=wix_service.confirmation_token(self.DEV["slug"]),
+            **kwargs,
+        )
+
+    def test_the_correct_automatic_path_updates_exactly_the_pinned_item(self):
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 self.remote_item(),
+                 self.remote_item(),
+                 {"dataItems": [self.remote_item()["dataItem"]]},
+             ]) as request:
+            result = self.sync(expected_item_id="item-1")
+
+        self.assertEqual(result["action"], "updated")
+        self.assertEqual(result["item_id"], "item-1")
+        # The only lookup is the exact item; the write is a PUT to that id.
+        self.assertIs(request.call_args_list[0].args[0], wix_service.requests.get)
+        self.assertTrue(request.call_args_list[0].args[1].endswith("/items/item-1"))
+        self.assertIs(request.call_args_list[1].args[0], wix_service.requests.put)
+        self.assertTrue(request.call_args_list[1].args[1].endswith("/items/item-1"))
+        creates = [call for call in request.call_args_list
+                   if call.args[0] is wix_service.requests.post
+                   and call.args[1].endswith("/items")]
+        self.assertEqual(creates, [])
+        self.assertEqual(self.save_link.call_args.kwargs["item_id"], "item-1")
+        self.assertEqual(self.save_link.call_args.kwargs["link_state"], "linked")
+
+    def test_a_missing_link_is_blocked_without_a_lookup_or_a_create(self):
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=None), \
+             mock.patch.object(wix_service, "_request") as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "no linked Wix item",
+            ):
+                self.sync(expected_item_id="item-1")
+        request.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_a_changed_link_is_blocked_without_a_lookup_or_a_create(self):
+        with mock.patch.object(
+                wix_service.db, "get_wix_link",
+                return_value=self.link(item_id="item-2")), \
+             mock.patch.object(wix_service, "_request") as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "changed since the job was queued",
+            ):
+                self.sync(expected_item_id="item-1")
+        request.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_a_non_live_link_is_never_repurposed(self):
+        for state in ("draft", "retired", "held", "unlinked"):
+            with self.subTest(state=state), \
+                 mock.patch.object(
+                     wix_service.db, "get_wix_link",
+                     return_value=self.link(link_state=state)), \
+                 mock.patch.object(wix_service, "_request") as request:
+                with self.assertRaisesRegex(
+                    wix_service.WixSyncError, "not live",
+                ):
+                    self.sync(expected_item_id="item-1")
+                request.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_a_link_on_another_target_is_blocked(self):
+        for overrides in ({"site_id": "other-site"}, {"collection_id": "Recipes"}):
+            with self.subTest(overrides=overrides), \
+                 mock.patch.object(
+                     wix_service.db, "get_wix_link",
+                     return_value=self.link(**overrides)), \
+                 mock.patch.object(wix_service, "_request") as request:
+                with self.assertRaisesRegex(
+                    wix_service.WixSyncError, "not the configured listings target",
+                ):
+                    self.sync(expected_item_id="item-1")
+                request.assert_not_called()
+
+    def test_a_different_remote_id_is_refused_before_any_write(self):
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(
+                 wix_service, "_request",
+                 return_value=self.remote_item(item_id="item-2")) as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "different item than the queued target",
+            ):
+                self.sync(expected_item_id="item-1")
+        self.assertEqual(request.call_count, 1)
+        self.assertIs(request.call_args.args[0], wix_service.requests.get)
+        self.save_link.assert_not_called()
+
+    def test_a_same_id_404_recovers_the_exact_item_and_updates_it(self):
+        def fake_request(method, url, **kwargs):
+            if method is wix_service.requests.get:
+                raise wix_service.WixSyncError(
+                    "Wix API returned HTTP 404", status_code=404)
+            if method is wix_service.requests.put:
+                return self.remote_item()
+            return {"dataItems": [self.remote_item()["dataItem"]]}
+
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service, "_request", side_effect=fake_request) as request:
+            result = self.sync(expected_item_id="item-1")
+
+        self.assertEqual(result["action"], "updated")
+        self.assertEqual(result["item_id"], "item-1")
+        self.assertFalse(any(
+            call.args[0] is wix_service.requests.post
+            and call.args[1].endswith("/items")
+            for call in request.call_args_list
+        ))
+
+    def test_the_operator_upsert_still_updates_the_linked_item(self):
+        """No expected_item_id is the reviewed operator path: it still upserts."""
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 self.remote_item(),
+                 self.remote_item(),
+                 {"dataItems": [self.remote_item()["dataItem"]]},
+             ]) as request:
+            result = self.sync()
+
+        self.assertEqual(result["action"], "updated")
+        self.assertEqual(result["item_id"], "item-1")
+        self.assertTrue(request.call_args_list[0].args[1].endswith("/items/item-1"))
+        self.assertIs(request.call_args_list[1].args[0], wix_service.requests.put)

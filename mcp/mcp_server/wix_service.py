@@ -136,6 +136,12 @@ def is_listing_target(link: dict | None) -> bool:
     )
 
 
+# Automatic updates are queued by an MCP publication with this idempotency key
+# prefix (operations_service._queue_wix_sync_after_mcp_publish). Operator syncs
+# use other keys. db._AUTOMATIC_WIX_JOB_SQL encodes the same predicate in SQL.
+AUTOMATIC_SYNC_IDEMPOTENCY_PREFIX = "wix-after-mcp:"
+
+
 def confirmation_token(dev_slug: str) -> str:
     return f"sync-wix:{dev_slug}"
 
@@ -1381,6 +1387,37 @@ def _find_item_by_id(item_id: str, headers: dict) -> dict | None:
     return None
 
 
+def _read_linked_item(item_id: str, headers: dict) -> dict:
+    """Read exactly the linked item, never a candidate found by slug or title.
+
+    The direct read is the identity check: the caller knows which item a live
+    listing is, and a sync must not silently retarget another one. A 404 is
+    recovered by the same-ID scan because Wix reports a draft item that way on
+    some collections; anything else is a hard error.
+    """
+    try:
+        response = _request(
+            requests.get,
+            f"{config.WIX_API_BASE}/wix-data/v2/items/{quote(item_id, safe='')}",
+            headers=headers,
+            params={"dataCollectionId": config.WIX_LISTINGS_COLLECTION,
+                    "consistentRead": True},
+        )
+    except WixSyncError as exc:
+        if exc.status_code != 404:
+            raise
+        item = _find_item_by_id(item_id, headers)
+        if item is None:
+            raise WixSyncError(
+                "linked Wix item was not found; review the link before creating another"
+            ) from exc
+        return item
+    item = response.get("dataItem") or response.get("item") or response
+    if not _item_id(response):
+        item = {"id": item_id, "data": _item_data(response)}
+    return item
+
+
 IDENTITY_FIELDS = ("slug", "city", "saleStatus", "currency")
 
 
@@ -1524,16 +1561,51 @@ def _pin_link_values(resolved: dict) -> dict:
     }
 
 
+def _require_update_target(link: dict | None, expected_item_id: str) -> None:
+    """Fail closed unless the stored link is the live item the job pinned.
+
+    An automatic update may only rewrite an item that was already linked and is
+    still the same item on the configured listings target. A missing, held,
+    retired, draft, moved or re-targeted link is an operator decision, not
+    something the worker may resolve by slug/title or by creating a new item.
+    """
+    if not link:
+        raise WixSyncError(
+            "automatic Wix update is blocked: no linked Wix item"
+        )
+    if not is_listing_target(link):
+        raise WixSyncError(
+            "automatic Wix update is blocked: the link is not the configured "
+            "listings target"
+        )
+    if str(link.get("link_state") or "") != "linked":
+        raise WixSyncError(
+            "automatic Wix update is blocked: the linked item is not live "
+            f"(link_state={link.get('link_state') or 'unknown'})"
+        )
+    if str(link.get("item_id") or "") != expected_item_id:
+        raise WixSyncError(
+            "automatic Wix update is blocked: the linked item changed since the "
+            "job was queued"
+        )
+
+
 def sync_development(dev_slug: str, *, confirmation: str,
                      payload_override: dict | None = None,
                      generated_content_override: dict | None = None,
                      dry_run: bool = False,
-                     payload_approved: bool = False) -> dict:
+                     payload_approved: bool = False,
+                     expected_item_id: str | None = None) -> dict:
     """Create or update one Wix CMS item after explicit operator confirmation.
 
     ``payload_approved`` marks a payload read from an approved MCP publication.
     Without it the payload is extracted on read, which is what ``dry_run`` exists
     to reveal before anything is written.
+
+    ``expected_item_id`` makes the call an update-only automatic sync: the stored
+    link must be the same live item on the configured target, only that exact
+    item is read, and a create or a candidate adopted by slug/title is refused.
+    An operator sync omits it and keeps the reviewed upsert behavior.
     """
     if confirmation != confirmation_token(dev_slug):
         raise WixSyncError("Wix sync confirmation is required")
@@ -1590,27 +1662,16 @@ def sync_development(dev_slug: str, *, confirmation: str,
             fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery_bottom
 
     stored = db.get_wix_link(dev_slug)
+    expected_item_id = str(expected_item_id).strip() if expected_item_id else None
     item = None
-    if stored and stored.get("site_id") == config.WIX_LISTINGS_SITE_ID and stored.get("collection_id") == config.WIX_LISTINGS_COLLECTION:
-        try:
-            response = _request(
-                requests.get,
-                f"{config.WIX_API_BASE}/wix-data/v2/items/{quote(stored['item_id'], safe='')}",
-                headers=headers,
-                params={"dataCollectionId": config.WIX_LISTINGS_COLLECTION,
-                        "consistentRead": True},
-            )
-            item = response.get("dataItem") or response.get("item") or response
-            if not _item_id(response):
-                item = {"id": stored["item_id"], "data": _item_data(response)}
-        except WixSyncError as exc:
-            if exc.status_code != 404:
-                raise
-            item = _find_item_by_id(stored["item_id"], headers)
-            if item is None:
-                raise WixSyncError(
-                    "linked Wix item was not found; review the link before creating another"
-                ) from exc
+    if expected_item_id:
+        # An automatic update is pinned to the item the publication saw. The
+        # link is checked here, and the exact-ID read below is the only lookup:
+        # no slug/title search, no candidate selection, no create.
+        _require_update_target(stored, expected_item_id)
+        item = _read_linked_item(expected_item_id, headers)
+    elif stored and is_listing_target(stored):
+        item = _read_linked_item(str(stored["item_id"]), headers)
 
     rental = wix_content.is_rental_listing(dev, payload.get("structured") or {})
     if item is not None and rental:
@@ -1627,6 +1688,15 @@ def sync_development(dev_slug: str, *, confirmation: str,
             raise WixSyncError(
                 "the linked Wix item is not a Rental; refusing to overwrite a sale listing"
             )
+
+    if item is None and expected_item_id:
+        # Unreachable while _read_linked_item raises, but this is the boundary
+        # that stops a future edit from falling through to slug/title adoption
+        # or a create for an automatic update.
+        raise WixSyncError(
+            "automatic Wix update could not read its pinned item; refusing to "
+            "search for another"
+        )
 
     if item is None and config.WIX_HEADLESS_ENABLED:
         # A linked item is authoritative even when its slug differs from the
@@ -1649,6 +1719,13 @@ def sync_development(dev_slug: str, *, confirmation: str,
         item = _select_candidate(candidates, dev)
 
     existing_id = _item_id(item or {})
+    if expected_item_id and existing_id != expected_item_id:
+        # The direct read returned another item (or no id). Nothing is written:
+        # a pinned automatic update has exactly one legal target.
+        raise WixSyncError(
+            "automatic Wix update read a different item than the queued target; "
+            "refusing to write"
+        )
     # Identity and classification are the target's decisions, not the catalog's.
     # Pin the title too: the live slug was derived from it, so rewriting the title
     # without the slug leaves the URL contradicting the page.
@@ -1731,6 +1808,10 @@ def sync_development(dev_slug: str, *, confirmation: str,
         item_id = _item_id(response) or existing_id
         action = "updated"
     else:
+        if expected_item_id:
+            raise WixSyncError(
+                "automatic Wix update will not create an item; review the link"
+            )
         response = _request(
             requests.post,
             f"{config.WIX_API_BASE}/wix-data/v2/items",
