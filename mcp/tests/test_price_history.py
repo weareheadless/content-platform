@@ -341,9 +341,11 @@ class MigrationTest(unittest.TestCase):
             "PRAGMA table_info(listing_price_history)").fetchall()}
         self.assertIn("method", columns)
         self.assertIn("unit_counts", columns)
+        self.assertIn("sheet_date", columns)
         row = db.get_conn().execute(
             "SELECT * FROM listing_price_history").fetchone()
         self.assertEqual(row["method"], "estimate")
+        self.assertIsNone(row["sheet_date"])
 
         # Re-running the migration is idempotent.
         db.init_db()
@@ -475,6 +477,8 @@ class HeadlineTest(_TempDbCase):
              "price_2_bed": {"value": 7_139.04, "currency": "USD", "usd": 7_139.04}},
             {"penthouse": {"value": 5_459.06, "currency": "USD", "usd": 5_459.06},
              "price_2_bed": {"value": 7_139.04, "currency": "USD", "usd": 7_139.04}},
+            before_counts={"penthouse": 3, "price_2_bed": 3},
+            now_counts={"penthouse": 3, "price_2_bed": 3},
         )["suspect"], ["penthouse"])
 
     def test_identical_points_report_no_change(self):
@@ -501,6 +505,160 @@ class HeadlineTest(_TempDbCase):
         self.assertEqual(summary["computed_points"], 2)
         self.assertEqual(payload["computed_points"], summary["computed_points"])
         self.assertEqual(len(payload["history"]), 2)
+
+
+class SheetDateTest(_TempDbCase):
+    """A point is dated by the price list it stands for, not by its approval."""
+
+    def test_a_point_records_the_one_sheet_it_stands_for(self):
+        _seed_computed("d", {"2_bed": 78_467.15})
+        payload = {**_payload(), "documents": {"primary": [
+            {"type": "price_list", "name": "Sheet Aug", "modified": "2025-08-01"},
+            {"type": "price_list", "name": "Sheet Nov", "modified": "2025-11-13"},
+        ]}}
+        conv = mock.patch.object(price_history.currency, "convert",
+                                 side_effect=lambda a, f, t: a / 20.0)
+        with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
+            row = price_history.record("d", payload, approved_at="2026-12-05")
+
+        self.assertEqual(row["sheet_date"], "2025-11-13")
+        self.assertEqual(row["source_documents"], ["Sheet Nov | 2025-11-13"])
+        stored = price_history.history("d")[0]
+        self.assertEqual(stored["sheet_date"], "2025-11-13")
+        self.assertEqual(stored["source_documents"], ["Sheet Nov | 2025-11-13"])
+
+    def test_a_row_without_a_sheet_falls_back_to_its_approval_date(self):
+        _seed_computed("d", {"2_bed": 78_467.15})
+        self._record(78_467.15, approved_at="2026-12-05")
+        row = price_history.history("d")[0]
+        self.assertIsNone(row["sheet_date"])
+        self.assertEqual(price_history.point_date(row), "2026-12-05")
+
+
+def _computed_row(dev_slug, *, sheet_date, approved_at, values, counts,
+                  revision_id, source=None):
+    """Store one computed point, with the sheet date it is dated by."""
+    conn = db.get_conn()
+    conn.execute(
+        "INSERT INTO listing_price_history"
+        " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents,"
+        "  method, unit_counts, sheet_date, compared_typologies, suspect_typologies)"
+        " VALUES (?,?,?,?,?,'computed',?,?,0,'[]')",
+        (dev_slug, approved_at, revision_id,
+         json.dumps({key: {"value": value, "currency": "USD", "usd": value}
+                     for key, value in values.items()}),
+         json.dumps([source or f"Sheet | {sheet_date}"]),
+         json.dumps(counts) if counts is not None else None,
+         sheet_date),
+    )
+    conn.commit()
+
+
+class MinimumUnitsTest(_TempDbCase):
+    """A typology needs MIN_UNITS_PER_TYPOLOGY units in both points to count."""
+
+    def _point(self, sheet_date, values, counts, revision_id,
+               approved_at="2026-01-01"):
+        _computed_row("d", sheet_date=sheet_date, approved_at=approved_at,
+                      values=values, counts=counts, revision_id=revision_id)
+
+    def test_one_unit_is_an_apartment_not_a_price_level(self):
+        self._point("2025-01-02", {"price_2_bed": 80_000}, {"price_2_bed": 1}, 1)
+        self._point("2025-01-30", {"price_2_bed": 96_000}, {"price_2_bed": 1}, 2)
+
+        summary = price_history.summary("d")
+
+        self.assertIsNone(summary["change_pct"])
+        self.assertEqual(summary["displayable_points"], 0)
+        self.assertEqual(summary["per_sqm"], {})
+
+    def test_three_units_in_both_points_count(self):
+        self._point("2025-01-02", {"price_2_bed": 80_000}, {"price_2_bed": 3}, 1)
+        self._point("2025-01-30", {"price_2_bed": 96_000}, {"price_2_bed": 3}, 2)
+
+        summary = price_history.summary("d")
+
+        self.assertEqual(summary["change_pct"], 20.0)
+        self.assertEqual(summary["compared_typologies"], 1)
+        self.assertEqual(summary["displayable_points"], 2)
+        self.assertEqual(len(summary["per_sqm"]["price_2_bed"]), 2)
+
+    def test_unknown_counts_are_not_a_comparison(self):
+        self._point("2025-01-02", {"price_2_bed": 80_000}, None, 1)
+        self._point("2025-01-30", {"price_2_bed": 96_000}, {"price_2_bed": 3}, 2)
+
+        summary = price_history.summary("d")
+
+        self.assertIsNone(summary["change_pct"])
+        self.assertEqual(summary["displayable_points"], 0)
+
+    def test_a_one_unit_typology_is_left_out_of_a_mixed_comparison(self):
+        self._point("2025-01-02", {"price_1_bed": 70_000, "price_2_bed": 80_000},
+                    {"price_1_bed": 1, "price_2_bed": 3}, 1)
+        self._point("2025-01-30", {"price_1_bed": 100_000, "price_2_bed": 96_000},
+                    {"price_1_bed": 1, "price_2_bed": 3}, 2)
+
+        summary = price_history.summary("d")
+
+        # Only the 2-bed's +20% counts; the 1-bed's +42.9% rests on one unit.
+        self.assertEqual(summary["change_pct"], 20.0)
+        self.assertEqual(summary["compared_typologies"], 1)
+        self.assertEqual(set(summary["per_sqm"]), {"price_2_bed"})
+        self.assertEqual(summary["displayable_points"], 2)
+
+
+class OwnerCaseTest(_TempDbCase):
+    """The three owner-hand cases that motivated the sheet date and unit rules."""
+
+    def test_bespoke_one_unit_each_is_not_charted(self):
+        """Every bespoke figure rested on one apartment, so there is no trend."""
+        _computed_row("d", sheet_date="2026-10-08", approved_at="2026-10-08",
+                      values={"penthouse": 3_303.01}, counts={"penthouse": 1},
+                      revision_id=1)
+        _computed_row("d", sheet_date="2026-12-01", approved_at="2026-12-01",
+                      values={"penthouse": 5_459.06}, counts={"penthouse": 1},
+                      revision_id=2)
+
+        from mcp_server import wix_service
+
+        summary = price_history.summary("d")
+
+        self.assertEqual(summary["displayable_points"], 0)
+        self.assertIsNone(summary["change_pct"])
+        self.assertEqual(wix_service._price_history_field(summary, "USD"), "")
+
+    def test_payload_points_are_dated_by_their_sheets(self):
+        """kachava-jungla: approvals in 2026, sheets from January 2025."""
+        from mcp_server import catalog
+
+        _computed_row("d", sheet_date="2025-01-02", approved_at="2026-09-15",
+                      values={"price_2_bed": 80_000}, counts={"price_2_bed": 3},
+                      revision_id=1)
+        _computed_row("d", sheet_date="2025-01-30", approved_at="2026-12-01",
+                      values={"price_2_bed": 86_000}, counts={"price_2_bed": 3},
+                      revision_id=2)
+
+        payload = catalog._price_history("d")
+
+        self.assertEqual([point["date"] for point in payload["history"]],
+                         ["2025-01-02", "2025-01-30"])
+        self.assertEqual(
+            [entry["date"] for entry in payload["per_sqm"]["price_2_bed"]],
+            ["2025-01-02", "2025-01-30"])
+        self.assertEqual(payload["first_at"], "2025-01-02")
+        self.assertEqual(payload["last_at"], "2025-01-30")
+
+    def test_a_row_without_a_sheet_is_dated_by_its_approval(self):
+        from mcp_server import catalog
+
+        _computed_row("d", sheet_date=None, approved_at="2026-09-15",
+                      values={"price_2_bed": 80_000}, counts={"price_2_bed": 3},
+                      revision_id=1)
+
+        point = catalog._price_history("d")["history"][0]
+
+        self.assertEqual(point["date"], "2026-09-15")
+        self.assertIsNone(point["sheet_date"])
 
 
 if __name__ == "__main__":

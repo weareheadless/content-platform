@@ -985,6 +985,9 @@ def init_db() -> None:
             -- the uniqueness includes the method.
             method                 TEXT NOT NULL DEFAULT 'estimate',
             unit_counts            TEXT,
+            -- The stated date of the one price list this point stands for: a
+            -- point is dated by its sheet, not by the day it was approved.
+            sheet_date             TEXT,
             created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
             UNIQUE(dev_slug, approved_at, revision_id, method)
         );
@@ -1290,6 +1293,8 @@ def init_db() -> None:
         conn.execute("ALTER TABLE listing_price_history ADD COLUMN method TEXT")
     if "unit_counts" not in lph_cols:
         conn.execute("ALTER TABLE listing_price_history ADD COLUMN unit_counts TEXT")
+    if "sheet_date" not in lph_cols:
+        conn.execute("ALTER TABLE listing_price_history ADD COLUMN sheet_date TEXT")
     conn.execute(
         "UPDATE listing_price_history SET method='estimate' WHERE method IS NULL")
     lph_sql_row = conn.execute(
@@ -1330,6 +1335,7 @@ def init_db() -> None:
                     source_documents       TEXT NOT NULL DEFAULT '[]',
                     method                 TEXT NOT NULL DEFAULT 'estimate',
                     unit_counts            TEXT,
+                    sheet_date             TEXT,
                     created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
                     UNIQUE(dev_slug, approved_at, revision_id, method)
                 )"""
@@ -1341,13 +1347,13 @@ def init_db() -> None:
                         price_max_usd, exchange_rate, price_per_sqm,
                         size_m2_min, size_m2_max, change_pct, change_pct_usd,
                         compared_typologies, suspect_typologies,
-                        source_documents, method, unit_counts, created_at)
+                        source_documents, method, unit_counts, sheet_date, created_at)
                    SELECT id, dev_slug, approved_at, revision_id, price_range,
                         currency, price_min, price_max, price_min_usd,
                         price_max_usd, exchange_rate, price_per_sqm,
                         size_m2_min, size_m2_max, change_pct, change_pct_usd,
                         compared_typologies, suspect_typologies,
-                        source_documents, method, unit_counts, created_at
+                        source_documents, method, unit_counts, sheet_date, created_at
                      FROM listing_price_history_old"""
             )
             conn.execute("DROP TABLE listing_price_history_old")

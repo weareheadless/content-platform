@@ -43,82 +43,9 @@ TABLE = price_history.TABLE
 log = logging.getLogger(__name__)
 
 
-def _split_source(entry: str) -> tuple[str, str]:
-    """Split a source_documents entry into its drive name and stated date."""
-    name, separator, date = str(entry).rpartition(" | ")
-    if not separator:
-        return " ".join(str(entry).split()), ""
-    return " ".join(name.split()), date.strip()[:10]
-
-
-def _document_for(docs: list[dict], name: str, date: str) -> tuple[dict | None, str]:
-    """The document a source names, or why it cannot be resolved to one.
-
-    ``documents`` holds the *current* version of each Drive file. A source
-    resolves only when the file still carries the modified date the approval
-    stated; a name that now has a different date is a file that was replaced
-    after that approval, and the sheet it then held no longer exists here. The
-    current file is never substituted for it.
-    """
-    matches = [doc for doc in docs
-               if " ".join(str(doc.get("drive_name") or "").split()) == name]
-    if not matches:
-        return None, "no_document"
-    if not date:
-        # A source that states no date cannot be tied to a version of the file.
-        return None, "replaced"
-    exact = [doc for doc in matches
-             if str(doc.get("modified_time") or "")[:10] == date]
-    # Two files with the same name and date are two different files: the
-    # approval read one of them and there is no way to tell which.
-    return (exact[0], "ok") if len(exact) == 1 else (None, "replaced")
-
-
 def _sheet_key(doc: dict) -> tuple[str, str]:
     """A document's identity: the Drive file *and* the version that was read."""
     return (str(doc.get("drive_file_id") or ""), str(doc.get("modified_time") or ""))
-
-
-def _point_document(dev_slug: str, docs: list[dict],
-                    sources: list[str]) -> tuple[dict | None, str]:
-    """The one price list a point was approved from, or why it cannot be read.
-
-    ``source_documents`` lists every price list the development had at that
-    approval, so it does not say which sheet the figures came from: the newest
-    stated date does. When several sources share it, the choice is the
-    catalogue's own for a listing's price sheet (USD first, then the newest
-    sheet whose currency can be read), so a point and a listing agree.
-    """
-    dated = [(name, date) for name, date in map(_split_source, sources) if date]
-    if not dated:
-        return None, "no_document"
-    newest = max(date for _name, date in dated)
-    tied = [(name, date) for name, date in dated if date == newest]
-    resolved = []
-    reasons = set()
-    for name, date in tied:
-        doc, reason = _document_for(docs, name, date)
-        reasons.add(reason)
-        if doc is not None:
-            resolved.append(doc)
-    if not resolved:
-        return None, ("replaced" if "replaced" in reasons else "no_document")
-    if len(resolved) == 1:
-        return resolved[0], "ok"
-
-    from mcp_server import catalog
-
-    currency = {row.get("drive_file_id"): row.get("currency")
-                for row in db.get_price_sqm_for_dev(dev_slug)}
-    candidates = [{
-        "drive_file_id": doc.get("drive_file_id"),
-        "data": {"currency": currency.get(doc.get("drive_file_id"))},
-        "modified_time": str(doc.get("modified_time") or ""),
-        "document": doc,
-    } for doc in resolved]
-    chosen = catalog._preferred_price_list(candidates,
-                                           lambda item: item["modified_time"])
-    return chosen["document"], "ok"
 
 
 def _read_sheet(dev: dict, doc: dict) -> tuple[dict, dict | None, str]:
@@ -186,12 +113,13 @@ def _has_computed_sibling(conn, row: dict) -> bool:
 
 
 def _insert_computed(conn, old: dict, points: dict, unit_counts: dict | None,
-                     source: str) -> int:
+                     source: str, sheet_date: str) -> int:
     """Append a computed sibling, copying the estimate's identity and range.
 
     ``source_documents`` is the one sheet this point was read from, not the
     estimate's whole list: the point stands for that sheet, and the claim on it
-    is what keeps a re-approval from becoming a second point.
+    is what keeps a re-approval from becoming a second point. ``sheet_date`` is
+    that sheet's stated date, which is the day the point is dated by.
     """
     cursor = conn.execute(
         f"""INSERT INTO {TABLE}
@@ -199,14 +127,15 @@ def _insert_computed(conn, old: dict, points: dict, unit_counts: dict | None,
                price_min, price_max, price_min_usd, price_max_usd, exchange_rate,
                price_per_sqm, size_m2_min, size_m2_max,
                change_pct, change_pct_usd, compared_typologies, suspect_typologies,
-               source_documents, method, unit_counts)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,0,'[]',?,'computed',?)""",
+               source_documents, method, unit_counts, sheet_date)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,0,'[]',?,'computed',?,?)""",
         (old["dev_slug"], old["approved_at"], old["revision_id"],
          old["price_range"], old["currency"], old["price_min"], old["price_max"],
          old["price_min_usd"], old["price_max_usd"], old["exchange_rate"],
          json.dumps(points, sort_keys=True), old["size_m2_min"], old["size_m2_max"],
          json.dumps([source]),
-         json.dumps(unit_counts, sort_keys=True) if unit_counts else None),
+         json.dumps(unit_counts, sort_keys=True) if unit_counts else None,
+         sheet_date or None),
     )
     return cursor.lastrowid
 
@@ -229,7 +158,7 @@ def _claimed_sheets(conn, dev_slug: str, docs: list[dict]) -> set[tuple[str, str
             continue
         if not isinstance(sources, list):
             continue
-        doc, _reason = _point_document(dev_slug, docs, sources)
+        _source, doc, _reason = price_history.point_sheet(dev_slug, sources, docs)
         if doc is not None:
             claimed.add(_sheet_key(doc))
     return claimed
@@ -282,6 +211,24 @@ def recompute(*, apply: bool = False, dev: str | None = None,
 
     current_dev: str | None = None
     claimed: set[tuple[str, str]] = set()
+    # Points this run inserted (or, in a dry run, would insert). The unchanged
+    # check compares against the point the series places immediately before the
+    # candidate, which may be one of these when it is not committed yet.
+    pending: dict[str, list[dict]] = {}
+
+    def _previous(dev_slug: str, date: str) -> dict | None:
+        candidates = []
+        stored = price_history.previous_point(dev_slug, date)
+        if stored is not None:
+            candidates.append(stored)
+        candidates.extend(
+            row for row in pending.get(dev_slug, [])
+            if price_history.point_date(row) <= date)
+        if not candidates:
+            return None
+        return max(candidates, key=lambda row: (
+            price_history.point_date(row), str(row.get("approved_at") or ""),
+            int(row.get("id") or 0)))
 
     for old in estimates:
         examined += 1
@@ -311,9 +258,11 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             claimed = _claimed_sheets(conn, old["dev_slug"], docs)
         development = db.get_development(old["dev_slug"]) or {"slug": old["dev_slug"]}
 
-        # One point, one sheet: the newest dated source, and only it.
-        doc, reason = _point_document(old["dev_slug"], docs, sources)
-        if reason != "ok":
+        # One point, one sheet: the newest dated source, and only it. The same
+        # helper the approval-time writer uses, so both record the same sheet.
+        source, doc, reason = price_history.point_sheet(
+            old["dev_slug"], sources, docs)
+        if doc is None:
             skipped[reason] += 1
             _report(old, f"skipped:{reason}")
             continue
@@ -324,10 +273,7 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             skipped["same_sheet"] += 1
             _report(old, "skipped:same_sheet")
             continue
-        # The source entry this point now stands for, in the same "name | date"
-        # shape the estimate carries.
-        source = (f"{' '.join(str(doc.get('drive_name') or '').split())} | "
-                  f"{str(doc.get('modified_time') or '')[:10]}")
+        sheet_date = price_history.split_source(source)[1]
         if doc.get("text_path") and Path(doc["text_path"]).exists():
             sources_with_text += 1
         figures, unit_counts, reason = _read_sheet(development, doc)
@@ -345,8 +291,19 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             skipped["no_banded_figures"] += 1
             _report(old, "skipped:no_banded_figures")
             continue
+        # A sheet re-issued under a new name with the same figures and unit
+        # counts is the same point: the writer's own comparison, not a second
+        # rule. polo-5ta's November sheet equalled September's to the cent.
+        before = _previous(old["dev_slug"], sheet_date or old["approved_at"][:10])
+        if before is not None and not price_history._changed(
+                before, {"source_documents": [source], "price_per_sqm": points,
+                         "unit_counts": unit_counts}):
+            skipped["unchanged"] += 1
+            _report(old, "skipped:unchanged")
+            continue
         if apply:
-            _insert_computed(conn, old, points, unit_counts or None, source)
+            _insert_computed(conn, old, points, unit_counts or None, source,
+                             sheet_date)
             # Commit this one insert now. Each point costs minutes of model
             # calls, so an uncommitted INSERT would hold SQLite's write lock for
             # the whole run and starve every other writer (the live job worker
@@ -354,6 +311,14 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             # SELECTs, which start no transaction under this connection's
             # default isolation mode, so no lock is open while a source is read.
             conn.commit()
+        pending.setdefault(old["dev_slug"], []).append({
+            "price_per_sqm": json.dumps(points, sort_keys=True),
+            "source_documents": json.dumps([source]),
+            "unit_counts": (json.dumps(unit_counts, sort_keys=True)
+                            if unit_counts else None),
+            "sheet_date": sheet_date,
+            "approved_at": old["approved_at"], "id": 10 ** 9 + examined,
+        })
         claimed.add(key)
         recomputed += 1
         recomputed_by_dev[old["dev_slug"]] += 1
@@ -387,9 +352,10 @@ def recompute(*, apply: bool = False, dev: str | None = None,
 
 
 def _history_has_method() -> bool:
+    """Whether the additive history columns this backfill writes exist yet."""
     columns = {row[1] for row in db.get_conn().execute(
         "PRAGMA table_info(listing_price_history)").fetchall()}
-    return "method" in columns
+    return {"method", "sheet_date"} <= columns
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -408,8 +374,9 @@ def main(argv: list[str] | None = None) -> int:
         db.init_db()
     elif not _history_has_method():
         # A dry run writes nothing, including the additive schema migration.
-        print("listing_price_history has no method column yet; restart the "
-              "service once to apply the migration, or run with --apply")
+        print("listing_price_history is missing a column this backfill records "
+              "(method, sheet_date); restart the service once to apply the "
+              "migration, or run with --apply")
         return 2
     result = recompute(apply=args.apply, dev=args.dev, limit=args.limit,
                        progress=True)

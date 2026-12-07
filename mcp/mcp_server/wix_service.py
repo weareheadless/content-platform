@@ -486,30 +486,39 @@ def _per_sqm_in_currency(point: dict, display_currency: str) -> float | None:
         return None
 
 
+def _point_day(entry: dict) -> str:
+    """The day a history point is dated by: its sheet, else its approval."""
+    return str(entry.get("date") or entry.get("sheet_date")
+               or entry.get("approved_at") or "")[:10]
+
+
 def _price_history_field(history: dict, display_currency: str) -> str:
     """Compact JSON for the `priceHistory` TEXT field, or "" when not eligible.
 
-    Only computed points are charted, and a chart needs at least two of them.
-    A point is the date it was approved, the per-m² figure for each typology
-    (whole units, in the listing's display currency) and the unit counts the
-    sheet stated. No prose: the page decides how to label it.
+    Only computed points are charted, and a chart needs at least two points that
+    can actually be compared: `displayable_points` counts the points sharing a
+    typology that rests on enough units in both. Each point is dated by its
+    price list, carries the per-m² figure for each qualifying typology (whole
+    units, in the listing's display currency) and the unit counts the sheet
+    stated for those typologies. No prose: the page decides how to label it.
     """
-    if (history.get("computed_points") or 0) < 2:
+    if (history.get("displayable_points") or 0) < 2:
         return ""
     currency = str(display_currency or "USD").upper()
     # The per-typology series is the only place the per-m² values survive; the
-    # point list carries the dates and unit counts.
+    # point list carries the dates and unit counts. summary() already keeps only
+    # typologies resting on enough units in at least two points.
     per_point: dict[str, dict[str, int]] = {}
     for typology, entries in (history.get("per_sqm") or {}).items():
         for entry in entries or []:
-            date = str(entry.get("approved_at") or "")[:10]
+            date = _point_day(entry)
             value = _per_sqm_in_currency(entry, currency)
             if not date or value is None:
                 continue
             per_point.setdefault(date, {})[_unit_type_key(typology)] = int(round(value))
     points: dict[str, dict] = {}
     for row in history.get("history") or []:
-        date = str(row.get("approved_at") or "")[:10]
+        date = _point_day(row)
         per_sqm = per_point.get(date) or {}
         if not date or not per_sqm:
             continue
@@ -517,6 +526,7 @@ def _price_history_field(history: dict, display_currency: str) -> str:
             _unit_type_key(key): int(count)
             for key, count in (row.get("unit_counts") or {}).items()
             if isinstance(count, (int, float))
+            and _unit_type_key(key) in per_sqm
         }
         points[date] = {
             "date": date,

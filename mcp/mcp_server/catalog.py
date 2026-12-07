@@ -736,7 +736,9 @@ def _price_history(slug: str) -> dict:
         # Estimates are excluded entirely: only a figure computed from the
         # price list's own unit rows is shown.
         points = [
-            {"approved_at": row["approved_at"], "price_range": row["price_range"],
+            {"date": price_history.point_date(row),
+             "sheet_date": row.get("sheet_date"),
+             "approved_at": row["approved_at"], "price_range": row["price_range"],
              "currency": row.get("currency"), "price_min": row.get("price_min"),
              "price_min_usd": row.get("price_min_usd"),
              "method": row.get("method"), "unit_counts": row.get("unit_counts")}

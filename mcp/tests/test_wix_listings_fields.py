@@ -143,9 +143,9 @@ class PriceHistoryFieldTest(unittest.TestCase):
         # Deliberately unsorted: the field must come out oldest first.
         rows = [
             {"approved_at": "2026-03-01T09:00:00",
-             "unit_counts": {"price_1_bed": 2, "price_2_bed": 3}},
+             "unit_counts": {"price_1_bed": 3, "price_2_bed": 3}},
             {"approved_at": "2026-01-01T09:00:00",
-             "unit_counts": {"price_1_bed": 2, "price_2_bed": 4}},
+             "unit_counts": {"price_1_bed": 3, "price_2_bed": 4}},
         ]
         series = {
             "price_1_bed": [
@@ -165,6 +165,7 @@ class PriceHistoryFieldTest(unittest.TestCase):
             rows, series = rows[:1], {key: values[:1] for key, values in series.items()}
         return {
             "computed_points": points,
+            "displayable_points": points,
             "history": rows,
             "per_sqm": series,
             "change_pct": 10.0,
@@ -182,15 +183,49 @@ class PriceHistoryFieldTest(unittest.TestCase):
         self.assertEqual(data["points"], [
             {"date": "2026-01-01",
              "perSqm": {"1_bed": 3601, "2_bed": 4000},
-             "units": {"1_bed": 2, "2_bed": 4}},
+             "units": {"1_bed": 3, "2_bed": 4}},
             {"date": "2026-03-01",
              "perSqm": {"1_bed": 3900, "2_bed": 4400},
-             "units": {"1_bed": 2, "2_bed": 3}},
+             "units": {"1_bed": 3, "2_bed": 3}},
         ])
         self.assertEqual(
             fields["priceHistory"],
             json.dumps(data, separators=(",", ":"), sort_keys=True),
         )
+
+    def test_points_are_dated_by_their_price_lists(self):
+        history = self._history()
+        # The March row carries the January sheet, and the reverse: the field
+        # must follow the sheets, not the approvals.
+        history["per_sqm"]["price_2_bed"][0]["date"] = "2025-01-30"
+        history["per_sqm"]["price_2_bed"][1]["date"] = "2025-01-02"
+        history["history"][0]["date"] = "2025-01-30"
+        history["history"][1]["date"] = "2025-01-02"
+
+        data = json.loads(self.build(history)["priceHistory"])
+
+        self.assertEqual([point["date"] for point in data["points"]],
+                         ["2025-01-02", "2025-01-30"])
+        # The 2025-01-02 point is the one approved in January (80,000 MXN).
+        self.assertEqual(data["points"][0]["perSqm"]["2_bed"], 4_000)
+
+    def test_only_typologies_resting_on_enough_units_are_charted(self):
+        history = self._history()
+        # summary() leaves the one-unit typology out of the series entirely.
+        history["per_sqm"].pop("price_1_bed")
+        for row in history["history"]:
+            row["unit_counts"]["price_1_bed"] = 1
+
+        data = json.loads(self.build(history)["priceHistory"])
+
+        for point in data["points"]:
+            self.assertNotIn("1_bed", point["perSqm"])
+            self.assertNotIn("1_bed", point["units"])
+
+    def test_no_displayable_points_is_omitted(self):
+        history = self._history()
+        history["displayable_points"] = 0
+        self.assertNotIn("priceHistory", self.build(history))
 
     def test_one_computed_point_is_omitted(self):
         self.assertNotIn("priceHistory", self.build(self._history(points=1)))

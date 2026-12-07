@@ -35,6 +35,9 @@ from . import currency, db, normalize
 log = logging.getLogger(__name__)
 
 TABLE = "listing_price_history"
+# The day a point is dated by: its price list's stated date, and only for rows
+# written before that was recorded, the day it was approved.
+_EFFECTIVE_DATE = "COALESCE(NULLIF(sheet_date, ''), substr(approved_at, 1, 10))"
 
 
 def _number(value: Any) -> float | None:
@@ -82,6 +85,12 @@ PER_SQM_BANDS = {"USD": (1_000.0, 15_000.0), "MXN": (20_000.0, 300_000.0)}
 # by the model. A point is `computed` only when every figure it records comes
 # from such a row; anything else is a legacy `estimate` and is never displayed.
 COMPUTED_MARKERS = ("computed from units", "deterministic markdown price/sqm")
+# A typology is only compared when both points rest on at least this many units
+# of it. A single apartment's price per m² is an anecdote about that apartment,
+# not a price level for the development: bespoke's "−19.5%" compared one
+# apartment with another. Points whose counts are unknown (the deterministic
+# markdown table path) cannot prove the threshold and are excluded too.
+MIN_UNITS_PER_TYPOLOGY = 3
 # A step larger than this in one typology between consecutive approvals is far
 # more likely a misread than a repricing; it is kept but marked, and left out of
 # the headline change (owner decision 2026-12-06).
@@ -107,6 +116,100 @@ def source_documents(payload: dict) -> list[str]:
                 name = " ".join(str(doc.get("name") or doc.get("title") or "").split())
                 found.add(f"{name} | {str(doc.get('modified') or '')[:10]}")
     return sorted(found)
+
+
+def split_source(entry: str) -> tuple[str, str]:
+    """Split a source_documents entry into its drive name and stated date."""
+    name, separator, date = str(entry).rpartition(" | ")
+    if not separator:
+        return " ".join(str(entry).split()), ""
+    return " ".join(name.split()), date.strip()[:10]
+
+
+def document_for(docs: list[dict], name: str, date: str) -> tuple[dict | None, str]:
+    """The document a source names, or why it cannot be resolved to one.
+
+    ``documents`` holds the *current* version of each Drive file. A source
+    resolves only when the file still carries the modified date the approval
+    stated; a name that now has a different date is a file that was replaced
+    after that approval, and the sheet it then held no longer exists here. The
+    current file is never substituted for it.
+    """
+    matches = [doc for doc in docs
+               if " ".join(str(doc.get("drive_name") or "").split()) == name]
+    if not matches:
+        return None, "no_document"
+    if not date:
+        # A source that states no date cannot be tied to a version of the file.
+        return None, "replaced"
+    exact = [doc for doc in matches
+             if str(doc.get("modified_time") or "")[:10] == date]
+    # Two files with the same name and date are two different files: the
+    # approval read one of them and there is no way to tell which.
+    return (exact[0], "ok") if len(exact) == 1 else (None, "replaced")
+
+
+def _source_entry(doc: dict) -> str:
+    return (f"{' '.join(str(doc.get('drive_name') or '').split())} | "
+            f"{str(doc.get('modified_time') or '')[:10]}")
+
+
+def point_sheet(dev_slug: str, sources: list[str],
+                docs: list[dict]) -> tuple[str | None, dict | None, str]:
+    """The one price list a point stands for, and its document when it survives.
+
+    ``source_documents`` lists every price list the development had at that
+    approval, so it does not say which sheet the figures came from: the newest
+    stated date does. When several sources share it, the choice is the
+    catalogue's own for a listing's price sheet (USD first, then the newest
+    sheet whose currency can be read), so a point and a listing agree.
+
+    Returns the chosen ``"name | date"`` entry, its document when it can be
+    resolved, and the resolution reason. The entry is the point's identity even
+    when the file itself was replaced; the backfill treats anything but ``ok``
+    as unreadable, while the approval writer still records the sheet its price
+    was approved from.
+    """
+    dated = [(name, date) for name, date in map(split_source, sources) if date]
+    if not dated:
+        return None, None, "no_document"
+    newest = max(date for _name, date in dated)
+    tied = [(name, date) for name, date in dated if date == newest]
+    resolved = []
+    reasons = set()
+    for name, date in tied:
+        doc, reason = document_for(docs, name, date)
+        reasons.add(reason)
+        if doc is not None:
+            resolved.append(doc)
+    if not resolved:
+        # The stated date still dates the point; with no surviving file the
+        # entry is chosen deterministically for the record.
+        name, date = sorted(tied)[0]
+        return (f"{name} | {date}", None,
+                "replaced" if "replaced" in reasons else "no_document")
+    if len(resolved) == 1:
+        return _source_entry(resolved[0]), resolved[0], "ok"
+
+    from . import catalog
+
+    currency = {row.get("drive_file_id"): row.get("currency")
+                for row in db.get_price_sqm_for_dev(dev_slug)}
+    candidates = [{
+        "drive_file_id": doc.get("drive_file_id"),
+        "data": {"currency": currency.get(doc.get("drive_file_id"))},
+        "modified_time": str(doc.get("modified_time") or ""),
+        "document": doc,
+    } for doc in resolved]
+    chosen = catalog._preferred_price_list(candidates,
+                                           lambda item: item["modified_time"])
+    doc = chosen["document"]
+    return _source_entry(doc), doc, "ok"
+
+
+def point_date(row: dict) -> str:
+    """The day a point is dated by: its price list's date, else its approval."""
+    return str(row.get("sheet_date") or row.get("approved_at") or "")[:10]
 
 
 def per_sqm_currency(value: float) -> str | None:
@@ -204,12 +307,30 @@ def _median(values: list[float]) -> float | None:
     return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
 
 
-def per_sqm_change(before: dict, now: dict) -> dict:
-    """Change between two points, per typology present in both.
+def _enough_units(counts: dict | None, key: str) -> bool:
+    """Whether a point's counts state at least MIN_UNITS_PER_TYPOLOGY for a type.
+
+    Missing counts are unknown, not zero: a point that cannot say how many units
+    it rests on cannot enter a comparison either.
+    """
+    number = (counts or {}).get(key)
+    return isinstance(number, (int, float)) and number >= MIN_UNITS_PER_TYPOLOGY
+
+
+def per_sqm_change(before: dict, now: dict, *,
+                   before_counts: dict | None = None,
+                   now_counts: dict | None = None) -> dict:
+    """Change between two points, per typology comparable in both.
 
     Returns the median change in the developer's own currency (`native`), the
     same in USD at each point's stored rate (`usd`), and the typologies whose
     step is too large to trust (`suspect`).
+
+    A typology enters the comparison only when both points rest on at least
+    ``MIN_UNITS_PER_TYPOLOGY`` units of it. One apartment's figure says what
+    that apartment costs, not what the development's price level did; unknown
+    counts cannot prove the threshold and are excluded too. With no qualifying
+    typology both changes are ``None``.
 
     A step over ``SUSPECT_STEP`` is flagged and kept OUT of the median. This is
     an owner decision (2026-12-06): a >40% move in one typology between two
@@ -222,6 +343,8 @@ def per_sqm_change(before: dict, now: dict) -> dict:
     for key, point in now.items():
         prior = before.get(key)
         if not prior or prior.get("currency") != point.get("currency") or not prior.get("value"):
+            continue
+        if not _enough_units(before_counts, key) or not _enough_units(now_counts, key):
             continue
         step = (point["value"] - prior["value"]) / prior["value"]
         if abs(step) > SUSPECT_STEP:
@@ -278,8 +401,25 @@ def _last(dev_slug: str, *, method: str | None = None) -> dict | None:
     params = (dev_slug, method) if method else (dev_slug,)
     row = db.get_conn().execute(
         f"SELECT * FROM {TABLE} WHERE dev_slug=?{clause} "
-        "ORDER BY approved_at DESC, id DESC LIMIT 1",
+        f"ORDER BY {_EFFECTIVE_DATE} DESC, approved_at DESC, id DESC LIMIT 1",
         params,
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def previous_point(dev_slug: str, date: str, *,
+                   method: str = "computed") -> dict | None:
+    """The last point on or before a date, in price-list date order.
+
+    Used by the backfill to apply the writer's "unchanged figures are not a new
+    point" rule: the point a computed sibling is compared with is the one the
+    series places immediately before it.
+    """
+    row = db.get_conn().execute(
+        f"SELECT * FROM {TABLE} WHERE dev_slug=? AND method=? "
+        f"AND {_EFFECTIVE_DATE} <= ? "
+        f"ORDER BY {_EFFECTIVE_DATE} DESC, approved_at DESC, id DESC LIMIT 1",
+        (dev_slug, method, date),
     ).fetchone()
     return dict(row) if row else None
 
@@ -289,24 +429,36 @@ def _native(points: dict) -> dict:
 
 
 def _changed(before: dict | None, now: dict) -> bool:
-    """Whether a typology's price per m² moved, in the developer's own currency.
+    """Whether a point's price per m² moved, in the developer's own currency.
 
     The range is not compared: it moves when units sell out or a phase is added,
     which says what is left, not what it costs. Conversion drift is not compared
     either: a rate that moves is not a repricing.
+
+    The same price lists as the last point are a re-reading, never a new price,
+    even when the extracted figures wobble. With a different sheet, the figures
+    (and the unit counts they rest on) decide: a sheet re-issued under a new
+    name with the same prices and the same counts is the same point (polo-5ta's
+    November sheet equalled September's to the cent).
     """
     if before is None:
         return True
     try:
         prior = json.loads(before.get("price_per_sqm") or "{}")
         prior_sources = json.loads(before.get("source_documents") or "[]")
+        prior_counts = json.loads(before.get("unit_counts") or "null")
     except ValueError:
         return True
     # Same price lists as the last point: a re-reading, not a new price, even
     # when the extracted figures wobble.
     if now["source_documents"] and now["source_documents"] == prior_sources:
         return False
-    return _native(prior) != _native(now["price_per_sqm"])
+    if _native(prior) != _native(now["price_per_sqm"]):
+        return True
+    # The same per-m² figures from a different unit mix are a different point.
+    now_counts = now.get("unit_counts")
+    return (prior_counts is not None and now_counts is not None
+            and prior_counts != now_counts)
 
 
 def record(dev_slug: str, payload: dict, *, approved_at: str,
@@ -320,7 +472,15 @@ def record(dev_slug: str, payload: dict, *, approved_at: str,
         # No trustworthy price per m² was published: nothing comparable to
         # chart. The range alone is not a price point (see `_changed`).
         return None
+    # One point, one sheet: record the newest dated price list the approval
+    # carried, exactly as the backfill selects it, and date the point by it.
+    source, _document, _reason = point_sheet(
+        dev_slug, now["source_documents"], db.get_documents(dev_slug))
+    sheet_date = split_source(source)[1] if source else ""
+    if source:
+        now["source_documents"] = [source]
     method, unit_counts = method_for(dev_slug, now["price_per_sqm"])
+    now["unit_counts"] = unit_counts
     # A computed point is compared with the last computed point, not with a
     # legacy estimate: otherwise the first computed reading of an unchanged
     # sheet would be suppressed by an estimate for that same sheet. Estimates
@@ -334,8 +494,11 @@ def record(dev_slug: str, payload: dict, *, approved_at: str,
     # is not meaningful and is left empty.
     if before and method == "computed":
         try:
-            change = per_sqm_change(json.loads(before.get("price_per_sqm") or "{}"),
-                                    now["price_per_sqm"])
+            change = per_sqm_change(
+                json.loads(before.get("price_per_sqm") or "{}"),
+                now["price_per_sqm"],
+                before_counts=json.loads(before.get("unit_counts") or "null"),
+                now_counts=unit_counts)
         except ValueError:
             pass
     conn = db.get_conn()
@@ -345,27 +508,30 @@ def record(dev_slug: str, payload: dict, *, approved_at: str,
                price_min, price_max, price_min_usd, price_max_usd, exchange_rate,
                price_per_sqm, size_m2_min, size_m2_max,
                change_pct, change_pct_usd, compared_typologies, suspect_typologies,
-               source_documents, method, unit_counts)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               source_documents, method, unit_counts, sheet_date)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (dev_slug, approved_at, revision_id, now["price_range"], now["currency"],
          now["price_min"], now["price_max"], now["price_min_usd"], now["price_max_usd"],
          now["exchange_rate"], json.dumps(now["price_per_sqm"], sort_keys=True),
          now["size_m2_min"], now["size_m2_max"],
          change["native"], change["usd"], change["compared"],
          json.dumps(change["suspect"]), json.dumps(now["source_documents"]),
-         method, json.dumps(unit_counts, sort_keys=True) if unit_counts else None),
+         method, json.dumps(unit_counts, sort_keys=True) if unit_counts else None,
+         sheet_date or None),
     )
     conn.commit()
     return {**now, "id": cursor.lastrowid, "approved_at": approved_at,
+            "sheet_date": sheet_date or None,
             "change_pct": change["native"], "change_pct_usd": change["usd"],
             "suspect_typologies": change["suspect"], "method": method,
             "unit_counts": unit_counts}
 
 
 def history(dev_slug: str) -> list[dict]:
-    """Every recorded price for a development, oldest first."""
+    """Every recorded price for a development, oldest first by price-list date."""
     rows = db.get_conn().execute(
-        f"SELECT * FROM {TABLE} WHERE dev_slug=? ORDER BY approved_at, id", (dev_slug,)
+        f"SELECT * FROM {TABLE} WHERE dev_slug=? "
+        f"ORDER BY {_EFFECTIVE_DATE}, approved_at, id", (dev_slug,)
     ).fetchall()
     out = []
     for row in rows:
@@ -380,35 +546,65 @@ def history(dev_slug: str) -> list[dict]:
     return out
 
 
+def _displayable_typologies(rows: list[dict]) -> dict[str, list[dict]]:
+    """The typologies a page may chart, and the points that can show them.
+
+    A typology is displayable only when at least two points each rest on at
+    least ``MIN_UNITS_PER_TYPOLOGY`` units of it. One point, or one apartment,
+    cannot show a trend; unknown counts cannot prove the threshold.
+    """
+    by_key: dict[str, list[dict]] = {}
+    for row in rows:
+        counts = row.get("unit_counts") or {}
+        for key in (row.get("price_per_sqm") or {}):
+            if _enough_units(counts, key):
+                by_key.setdefault(key, []).append(row)
+    return {key: entries for key, entries in by_key.items() if len(entries) >= 2}
+
+
 def summary(dev_slug: str) -> dict:
     """What a listing page shows: price per m² by typology, first to last.
 
     Only `computed` points are shown. Legacy estimates stay in the table for
     the record, but they were built from the model's own per-m² reading and
     must not draw a line or move a headline. The headline is the median change
-    across typologies present in both the first and the last computed point;
-    with fewer than two computed points there is no change to report. Steps
-    marked suspect are excluded from the headline and listed in the point's own
+    across typologies comparable in both the first and the last computed point;
+    with fewer than two computed points, or with no typology resting on enough
+    units in both, there is no change to report. Steps marked suspect are
+    excluded from the headline and listed in the point's own
     `suspect_typologies`, so one misread price list does not read as a market move.
+
+    `displayable_points` counts the computed points that share at least one
+    qualifying typology with another point: the series a page may chart. A
+    point dated by a sheet and resting on enough units is the only kind that can
+    show a price move.
     """
     rows = [row for row in history(dev_slug) if row.get("method") == "computed"]
     if not rows:
         return {}
     first, last = rows[0], rows[-1]
     trusted = [row for row in rows if not row["suspect_typologies"]]
-    change = per_sqm_change(first["price_per_sqm"], last["price_per_sqm"]) \
-        if len(rows) > 1 else {"native": None, "usd": None, "compared": 0, "suspect": []}
+    change = per_sqm_change(
+        first["price_per_sqm"], last["price_per_sqm"],
+        before_counts=first.get("unit_counts"),
+        now_counts=last.get("unit_counts"),
+    ) if len(rows) > 1 else {"native": None, "usd": None, "compared": 0, "suspect": []}
+    displayable = _displayable_typologies(rows)
     series = {}
-    for row in rows:
-        for key, point in row["price_per_sqm"].items():
+    for key, entries in displayable.items():
+        for row in entries:
+            point = row["price_per_sqm"][key]
             series.setdefault(key, []).append({
+                "date": point_date(row), "sheet_date": row.get("sheet_date"),
                 "approved_at": row["approved_at"], "value": point.get("value"),
                 "currency": point.get("currency"), "usd": point.get("usd"),
                 "suspect": key in row["suspect_typologies"],
             })
+    displayable_points = len({id(row) for entries in displayable.values()
+                              for row in entries})
     return {
-        "first_at": first["approved_at"],
-        "last_at": last["approved_at"],
+        "first_at": point_date(first),
+        "last_at": point_date(last),
         "change_pct": change["native"],
         "change_pct_usd": change["usd"],
         # Whether the change is larger than re-reading one sheet can produce.
@@ -423,6 +619,9 @@ def summary(dev_slug: str) -> dict:
         # series only when there are at least two computed points, and it reads
         # this number, not the length of any one list.
         "computed_points": len(rows),
+        # How many of those points can actually be charted: they share at least
+        # one typology resting on MIN_UNITS_PER_TYPOLOGY units in both points.
+        "displayable_points": displayable_points,
         "trusted_points": len(trusted),
         "per_sqm": series,
     }
@@ -438,24 +637,27 @@ def recompute_computed_changes(dev_slug: str) -> int:
     """
     conn = db.get_conn()
     rows = conn.execute(
-        f"SELECT id, price_per_sqm FROM {TABLE} WHERE dev_slug=? AND method='computed' "
-        "ORDER BY approved_at, id", (dev_slug,)).fetchall()
-    previous = None
+        f"SELECT id, price_per_sqm, unit_counts FROM {TABLE} "
+        f"WHERE dev_slug=? AND method='computed' "
+        f"ORDER BY {_EFFECTIVE_DATE}, approved_at, id", (dev_slug,)).fetchall()
+    previous = previous_counts = None
     for row in rows:
         try:
             points = json.loads(row["price_per_sqm"] or "{}")
+            counts = json.loads(row["unit_counts"] or "null")
         except ValueError:
-            points = {}
+            points, counts = {}, None
         if previous is None:
             change = {"native": None, "usd": None, "compared": 0, "suspect": []}
         else:
-            change = per_sqm_change(previous, points)
+            change = per_sqm_change(previous, points, before_counts=previous_counts,
+                                    now_counts=counts)
         conn.execute(
             f"UPDATE {TABLE} SET change_pct=?, change_pct_usd=?, "
             "compared_typologies=?, suspect_typologies=? WHERE id=?",
             (change["native"], change["usd"], change["compared"],
              json.dumps(change["suspect"]), row["id"]))
-        previous = points
+        previous, previous_counts = points, counts
     conn.commit()
     return len(rows)
 

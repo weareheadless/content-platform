@@ -124,12 +124,94 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(computed[0]["revision_id"], 1)
         self.assertEqual(computed[1]["revision_id"], 2)
         self.assertEqual(json.loads(computed[0]["unit_counts"]), {"price_2_bed": 3})
+        # A point is dated by the sheet it was read from.
+        self.assertEqual(computed[0]["sheet_date"], "2026-01-01")
+        self.assertEqual(computed[1]["sheet_date"], "2026-02-01")
         # Change is recomputed across the computed series only.
         self.assertIsNone(computed[0]["change_pct"])
         self.assertEqual(computed[1]["change_pct"], 7.5)
         summary = price_history.summary("d")
         self.assertEqual(summary["points"], 2)
         self.assertEqual(summary["change_pct"], 7.5)
+
+    def test_a_point_is_dated_by_its_sheet_not_its_approval(self):
+        """kachava-jungla: approvals in 2026, sheets dated January 2025."""
+        self._document("Sheet Jan 2", "2025-01-02", self._text("jan2.txt"))
+        self._document("Sheet Jan 30", "2025-01-30", self._text("jan30.txt"))
+        self._estimate(approved_at="2026-09-15", revision_id=1,
+                       sources=("Sheet Jan 2 | 2025-01-02",))
+        self._estimate(approved_at="2026-12-01", revision_id=2,
+                       sources=("Sheet Jan 30 | 2025-01-30",))
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            value = 80_000 if Path(price_list_path).name == "jan2.txt" else 86_000
+            return {"price_per_sqm": {"2_bed": value}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            result = self._run(apply=True)
+
+        self.assertEqual(result["recomputed"], 2)
+        computed = self._computed_rows()
+        self.assertEqual([row["sheet_date"] for row in computed],
+                         ["2025-01-02", "2025-01-30"])
+        summary = price_history.summary("d")
+        self.assertEqual(summary["first_at"], "2025-01-02")
+        self.assertEqual(summary["last_at"], "2025-01-30")
+        self.assertEqual(
+            [entry["date"] for entry in summary["per_sqm"]["price_2_bed"]],
+            ["2025-01-02", "2025-01-30"])
+
+    def test_a_reissued_sheet_with_the_same_figures_is_not_a_new_point(self):
+        """polo-5ta: the November sheet equalled September's to the cent."""
+        self._document("Sheet Sep", "2025-09-01", self._text("sep.txt"))
+        self._document("Sheet Nov", "2025-11-01", self._text("nov.txt"))
+        self._estimate(approved_at="2025-09-15", revision_id=1,
+                       sources=("Sheet Sep | 2025-09-01",))
+        self._estimate(approved_at="2025-11-15", revision_id=2,
+                       sources=("Sheet Sep | 2025-09-01",
+                                "Sheet Nov | 2025-11-01"))
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            return {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            result = self._run(apply=True)
+
+        self.assertEqual(result["recomputed"], 1)
+        self.assertEqual(result["skipped"], {"unchanged": 1})
+        # Only the September sheet stands for a point.
+        self.assertEqual([row["revision_id"] for row in self._computed_rows()], [1])
+
+    def test_the_same_figures_from_a_different_unit_mix_are_a_new_point(self):
+        """Same prices, different counts: the price list says something changed."""
+        self._document("Sheet Sep", "2025-09-01", self._text("sep.txt"))
+        self._document("Sheet Nov", "2025-11-01", self._text("nov.txt"))
+        self._estimate(approved_at="2025-09-15", revision_id=1,
+                       sources=("Sheet Sep | 2025-09-01",))
+        self._estimate(approved_at="2025-11-15", revision_id=2,
+                       sources=("Sheet Nov | 2025-11-01",))
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            count = 3 if Path(price_list_path).name == "sep.txt" else 5
+            return {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
+                    "notes": f"computed from units: 2_bed={count}"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            result = self._run(apply=True)
+
+        self.assertEqual(result["recomputed"], 2)
+        computed = self._computed_rows()
+        self.assertEqual([json.loads(row["unit_counts"])["price_2_bed"]
+                          for row in computed], [3, 5])
+        self.assertEqual(computed[1]["change_pct"], 0.0)
 
     def test_each_point_is_committed_before_the_next_model_call(self):
         """A second connection sees point 1 while point 2 is still being read.
