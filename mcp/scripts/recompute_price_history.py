@@ -6,9 +6,18 @@ were the model's own "typical unit" estimate, and they carry noise. For every
 estimate point whose source price list can still be read — its text, or its
 PDF through the vision fallback, exactly as the scanner reads it — re-extract
 the figures (now computed from the sheet's own unit rows) and append a computed
-sibling with the same development, approval time, revision and source
-documents. The estimate rows stay exactly as they are, flagged, and are never
-displayed.
+sibling with the same development, approval time and revision. The estimate
+rows stay exactly as they are, flagged, and are never displayed.
+
+A point is *one* sheet. ``source_documents`` records every price list the
+development had at that approval, so reading them all blends an old sheet with
+the one the point was actually approved from: only the newest dated source is
+read, with the catalogue's own tie-break when several share that date. And a
+source resolves to a surviving document only when the Drive file still carries
+the modified date the source states — ``documents`` keeps one row per Drive
+file, so a name whose current version is newer was *replaced* after that
+approval and its old contents are gone. Falling back to the current file would
+read today's prices as the prices of that day.
 
 Dry run by default; ``--apply`` writes. The backfill writes history only and
 never calls ``store_price_sqm``.
@@ -42,27 +51,83 @@ def _split_source(entry: str) -> tuple[str, str]:
     return " ".join(name.split()), date.strip()[:10]
 
 
-def _document_for(docs: list[dict], name: str, date: str) -> dict | None:
-    """The development's document for a price list name and stated date."""
+def _document_for(docs: list[dict], name: str, date: str) -> tuple[dict | None, str]:
+    """The document a source names, or why it cannot be resolved to one.
+
+    ``documents`` holds the *current* version of each Drive file. A source
+    resolves only when the file still carries the modified date the approval
+    stated; a name that now has a different date is a file that was replaced
+    after that approval, and the sheet it then held no longer exists here. The
+    current file is never substituted for it.
+    """
     matches = [doc for doc in docs
                if " ".join(str(doc.get("drive_name") or "").split()) == name]
-    if len(matches) > 1 and date:
-        matches = [doc for doc in matches
-                   if str(doc.get("modified_time") or "")[:10] == date]
-    return matches[0] if len(matches) == 1 else None
+    if not matches:
+        return None, "no_document"
+    if not date:
+        # A source that states no date cannot be tied to a version of the file.
+        return None, "replaced"
+    exact = [doc for doc in matches
+             if str(doc.get("modified_time") or "")[:10] == date]
+    # Two files with the same name and date are two different files: the
+    # approval read one of them and there is no way to tell which.
+    return (exact[0], "ok") if len(exact) == 1 else (None, "replaced")
 
 
-def _source_figures(dev: dict, docs: list[dict], entry: str) -> tuple[dict, dict | None, str]:
-    """Extract one source's computed figures, or the reason it cannot be used.
+def _sheet_key(doc: dict) -> tuple[str, str]:
+    """A document's identity: the Drive file *and* the version that was read."""
+    return (str(doc.get("drive_file_id") or ""), str(doc.get("modified_time") or ""))
 
-    Read the source the way the scanner does: the text file when it survives,
+
+def _point_document(dev_slug: str, docs: list[dict],
+                    sources: list[str]) -> tuple[dict | None, str]:
+    """The one price list a point was approved from, or why it cannot be read.
+
+    ``source_documents`` lists every price list the development had at that
+    approval, so it does not say which sheet the figures came from: the newest
+    stated date does. When several sources share it, the choice is the
+    catalogue's own for a listing's price sheet (USD first, then the newest
+    sheet whose currency can be read), so a point and a listing agree.
+    """
+    dated = [(name, date) for name, date in map(_split_source, sources) if date]
+    if not dated:
+        return None, "no_document"
+    newest = max(date for _name, date in dated)
+    tied = [(name, date) for name, date in dated if date == newest]
+    resolved = []
+    reasons = set()
+    for name, date in tied:
+        doc, reason = _document_for(docs, name, date)
+        reasons.add(reason)
+        if doc is not None:
+            resolved.append(doc)
+    if not resolved:
+        return None, ("replaced" if "replaced" in reasons else "no_document")
+    if len(resolved) == 1:
+        return resolved[0], "ok"
+
+    from mcp_server import catalog
+
+    currency = {row.get("drive_file_id"): row.get("currency")
+                for row in db.get_price_sqm_for_dev(dev_slug)}
+    candidates = [{
+        "drive_file_id": doc.get("drive_file_id"),
+        "data": {"currency": currency.get(doc.get("drive_file_id"))},
+        "modified_time": str(doc.get("modified_time") or ""),
+        "document": doc,
+    } for doc in resolved]
+    chosen = catalog._preferred_price_list(candidates,
+                                           lambda item: item["modified_time"])
+    return chosen["document"], "ok"
+
+
+def _read_sheet(dev: dict, doc: dict) -> tuple[dict, dict | None, str]:
+    """Extract one sheet's computed figures, or the reason it cannot be used.
+
+    Read the sheet the way the scanner does: the text file when it survives,
     otherwise the local PDF through the vision fallback. A document is only
     ``missing_text`` when neither file exists on disk.
     """
-    name, date = _split_source(entry)
-    doc = _document_for(docs, name, date)
-    if doc is None:
-        return {}, None, "no_document"
     text_path = doc.get("text_path")
     has_text = bool(text_path) and Path(text_path).exists()
     pdf_path = doc.get("local_path")
@@ -81,7 +146,8 @@ def _source_figures(dev: dict, docs: list[dict], entry: str) -> tuple[dict, dict
     except (extractor.ProviderUnavailable, llm_chain.LLMUnavailable) as exc:
         # No model answered: this sheet was not read, which is not the same as a
         # sheet with no price. Skip this point and keep the run going.
-        log.warning("[%s] %s unread — %s", dev.get("slug"), name, exc)
+        log.warning("[%s] %s unread — %s", dev.get("slug"),
+                    doc.get("drive_name") or doc.get("drive_file_id"), exc)
         return {}, None, "unread"
     if not isinstance(result, dict):
         return {}, None, "no_result"
@@ -119,8 +185,14 @@ def _has_computed_sibling(conn, row: dict) -> bool:
     return conn.execute(sql, params).fetchone() is not None
 
 
-def _insert_computed(conn, old: dict, points: dict, unit_counts: dict | None) -> int:
-    """Append a computed sibling, copying the estimate's identity and range."""
+def _insert_computed(conn, old: dict, points: dict, unit_counts: dict | None,
+                     source: str) -> int:
+    """Append a computed sibling, copying the estimate's identity and range.
+
+    ``source_documents`` is the one sheet this point was read from, not the
+    estimate's whole list: the point stands for that sheet, and the claim on it
+    is what keeps a re-approval from becoming a second point.
+    """
     cursor = conn.execute(
         f"""INSERT INTO {TABLE}
               (dev_slug, approved_at, revision_id, price_range, currency,
@@ -133,10 +205,34 @@ def _insert_computed(conn, old: dict, points: dict, unit_counts: dict | None) ->
          old["price_range"], old["currency"], old["price_min"], old["price_max"],
          old["price_min_usd"], old["price_max_usd"], old["exchange_rate"],
          json.dumps(points, sort_keys=True), old["size_m2_min"], old["size_m2_max"],
-         old["source_documents"],
+         json.dumps([source]),
          json.dumps(unit_counts, sort_keys=True) if unit_counts else None),
     )
     return cursor.lastrowid
+
+
+def _claimed_sheets(conn, dev_slug: str, docs: list[dict]) -> set[tuple[str, str]]:
+    """The sheets already standing for a point of this development.
+
+    A computed sibling records the sheet it was read from, so a point already
+    recomputed (a rerun) keeps its claim and a later approval on the same sheet
+    is not turned into a second point.
+    """
+    claimed: set[tuple[str, str]] = set()
+    rows = conn.execute(
+        f"SELECT source_documents FROM {TABLE} WHERE dev_slug=? AND method='computed'",
+        (dev_slug,)).fetchall()
+    for row in rows:
+        try:
+            sources = json.loads(row["source_documents"] or "[]")
+        except ValueError:
+            continue
+        if not isinstance(sources, list):
+            continue
+        doc, _reason = _point_document(dev_slug, docs, sources)
+        if doc is not None:
+            claimed.add(_sheet_key(doc))
+    return claimed
 
 
 def recompute(*, apply: bool = False, dev: str | None = None,
@@ -185,12 +281,14 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             price_history.recompute_computed_changes(dev_slug)
 
     current_dev: str | None = None
+    claimed: set[tuple[str, str]] = set()
 
     for old in estimates:
         examined += 1
         if old["dev_slug"] != current_dev:
             _finish_development(current_dev)
             current_dev = old["dev_slug"]
+            claimed = set()
         if _has_computed_sibling(conn, old):
             skipped["has_computed_sibling"] += 1
             _report(old, "skipped:has_computed_sibling")
@@ -203,31 +301,44 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             skipped["no_sources"] += 1
             _report(old, "skipped:no_sources")
             continue
+        if not isinstance(sources, list):
+            skipped["no_sources"] += 1
+            _report(old, "skipped:no_sources")
+            continue
         docs = docs_cache.get(old["dev_slug"])
         if docs is None:
             docs = docs_cache[old["dev_slug"]] = db.get_documents(old["dev_slug"])
+            claimed = _claimed_sheets(conn, old["dev_slug"], docs)
         development = db.get_development(old["dev_slug"]) or {"slug": old["dev_slug"]}
 
-        figures: dict[str, float] = {}
-        unit_counts: dict[str, int] = {}
-        reason = "ok"
-        for entry in sources:
-            name, date = _split_source(entry)
-            doc = _document_for(docs, name, date)
-            if doc is not None and doc.get("text_path") and Path(doc["text_path"]).exists():
-                sources_with_text += 1
-            source_figures, source_counts, reason = _source_figures(development, docs, entry)
-            if reason != "ok":
-                break
-            # The extractor names canonical types ("2_bed"); history stores the
-            # price_sqm column ("price_2_bed"), like the approval writer.
-            figures.update({db.UNIT_TYPE_TO_COL.get(key, key): value
-                            for key, value in source_figures.items()})
-            unit_counts.update(source_counts or {})
+        # One point, one sheet: the newest dated source, and only it.
+        doc, reason = _point_document(old["dev_slug"], docs, sources)
         if reason != "ok":
             skipped[reason] += 1
             _report(old, f"skipped:{reason}")
             continue
+        key = _sheet_key(doc)
+        if key in claimed:
+            # A re-approval without a new price list is not a new history point,
+            # the same rule the approval-time writer applies.
+            skipped["same_sheet"] += 1
+            _report(old, "skipped:same_sheet")
+            continue
+        # The source entry this point now stands for, in the same "name | date"
+        # shape the estimate carries.
+        source = (f"{' '.join(str(doc.get('drive_name') or '').split())} | "
+                  f"{str(doc.get('modified_time') or '')[:10]}")
+        if doc.get("text_path") and Path(doc["text_path"]).exists():
+            sources_with_text += 1
+        figures, unit_counts, reason = _read_sheet(development, doc)
+        if reason != "ok":
+            skipped[reason] += 1
+            _report(old, f"skipped:{reason}")
+            continue
+        # The extractor names canonical types ("2_bed"); history stores the
+        # price_sqm column ("price_2_bed"), like the approval writer.
+        figures = {db.UNIT_TYPE_TO_COL.get(key, key): value
+                   for key, value in figures.items()}
         points = price_history.per_sqm_points(
             {"price_per_sqm": {"values": figures, "currency": None}})
         if not points:
@@ -235,7 +346,7 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             _report(old, "skipped:no_banded_figures")
             continue
         if apply:
-            _insert_computed(conn, old, points, unit_counts or None)
+            _insert_computed(conn, old, points, unit_counts or None, source)
             # Commit this one insert now. Each point costs minutes of model
             # calls, so an uncommitted INSERT would hold SQLite's write lock for
             # the whole run and starve every other writer (the live job worker
@@ -243,6 +354,7 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             # SELECTs, which start no transaction under this connection's
             # default isolation mode, so no lock is open while a source is read.
             conn.commit()
+        claimed.add(key)
         recomputed += 1
         recomputed_by_dev[old["dev_slug"]] += 1
         _report(old, "recomputed")

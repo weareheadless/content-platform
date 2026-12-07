@@ -386,6 +386,106 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(result["skipped"], {"no_document": 1})
         self.assertEqual(self._computed_rows(), [])
 
+    def test_a_replaced_source_is_not_read(self):
+        """The Drive file changed after that approval: its old sheet is gone.
+
+        `documents` keeps only the current version of a file, so the name still
+        exists but on a later modified date. Reading it would report today's
+        prices as the prices of the approval, so the point is skipped.
+        """
+        self._document("Sheet", "2026-11-26", self._text("a.txt"))
+        self._estimate(revision_id=1, sources=("Sheet | 2026-05-26",))
+        with mock.patch.object(
+                price_sqm, "_extract_price_sqm_with_fallback") as extract:
+            result = self._run(apply=True)
+        extract.assert_not_called()
+        self.assertEqual(result["skipped"], {"replaced": 1})
+        self.assertEqual(self._computed_rows(), [])
+
+    def test_only_the_newest_sheet_of_a_point_is_read(self):
+        """A point's sources list every sheet the development had, not one.
+
+        Reading them all merged August, September and November into a figure
+        that was none of them; the point was approved from November.
+        """
+        self._document("Sheet Aug", "2026-08-01", self._text("aug.txt"))
+        self._document("Sheet Sep", "2026-09-01", self._text("sep.txt"))
+        self._document("Sheet Nov", "2026-11-13", self._text("nov.txt"))
+        self._estimate(revision_id=1, sources=("Sheet Aug | 2026-08-01",
+                                               "Sheet Nov | 2026-11-13",
+                                               "Sheet Sep | 2026-09-01"))
+        values = {"aug.txt": 80_000, "sep.txt": 85_000, "nov.txt": 90_000}
+        read = []
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            name = Path(price_list_path).name
+            read.append(name)
+            return {"price_per_sqm": {"2_bed": values[name]}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            result = self._run(apply=True)
+
+        self.assertEqual(read, ["nov.txt"])
+        self.assertEqual(result["recomputed"], 1)
+        computed = self._computed_rows()
+        self.assertEqual(
+            json.loads(computed[0]["price_per_sqm"])["price_2_bed"]["value"], 90_000)
+        # The point records the one sheet it stands for, not the whole list.
+        self.assertEqual(json.loads(computed[0]["source_documents"]),
+                         ["Sheet Nov | 2026-11-13"])
+
+    def test_a_tie_on_the_newest_date_reads_the_dollar_sheet(self):
+        """Two sheets dated the same day: the catalogue's own choice decides."""
+        self._document("Sheet MX", "2026-11-13", self._text("mx.txt"))
+        self._document("Sheet USD", "2026-11-13", self._text("usd.txt"))
+        db.upsert_price_sqm("d", "d-Sheet MX", "MXN", {"2_bed": 80_000})
+        db.upsert_price_sqm("d", "d-Sheet USD", "USD", {"2_bed": 4_000})
+        self._estimate(revision_id=1, sources=("Sheet MX | 2026-11-13",
+                                               "Sheet USD | 2026-11-13"))
+        read = []
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            name = Path(price_list_path).name
+            read.append(name)
+            value = 80_000 if name == "mx.txt" else 4_000
+            return {"price_per_sqm": {"2_bed": value}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            result = self._run(apply=True)
+
+        self.assertEqual(read, ["usd.txt"])
+        self.assertEqual(result["recomputed"], 1)
+        self.assertEqual(json.loads(self._computed_rows()[0]["source_documents"]),
+                         ["Sheet USD | 2026-11-13"])
+
+    def test_a_re_approval_on_the_same_sheet_is_not_a_new_point(self):
+        """One sheet, one point: only the earliest approval of it gets a sibling."""
+        self._document("Sheet", "2026-11-13", self._text("a.txt"))
+        self._estimate(approved_at="2026-11-18", revision_id=1,
+                       sources=("Sheet | 2026-11-13",))
+        self._estimate(approved_at="2026-12-01", revision_id=2,
+                       sources=("Sheet | 2026-11-13",))
+        extracted = {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
+                     "notes": "computed from units: 2_bed=3"}
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               return_value=extracted):
+            result = self._run(apply=True)
+            again = self._run(apply=True)
+
+        self.assertEqual(result["recomputed"], 1)
+        self.assertEqual(result["skipped"], {"same_sheet": 1})
+        self.assertEqual([row["revision_id"] for row in self._computed_rows()], [1])
+        # The claim survives a rerun, so the later approval stays out too.
+        self.assertEqual(again["skipped"], {"has_computed_sibling": 1,
+                                            "same_sheet": 1})
+        self.assertEqual(len(self._computed_rows()), 1)
+
     def test_dev_and_limit_filters(self):
         self._estimate(dev="d", revision_id=1)
         self._estimate(dev="e", revision_id=2)
