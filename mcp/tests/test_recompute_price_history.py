@@ -3,11 +3,14 @@
 
 The estimate rows are the record of what was published and are never
 rewritten; the backfill only appends a computed point when the source price
-list's text still exists. Dry run is the default.
+list can still be read — its text, or its PDF through the vision fallback.
+Dry run is the default.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
@@ -56,11 +59,12 @@ class BackfillTest(unittest.TestCase):
         path.write_text("price list " * 10, encoding="utf-8")
         return path
 
-    def _document(self, name, date, text_path, *, dev="d"):
+    def _document(self, name, date, text_path, *, dev="d", local_path=None):
         db.upsert_document({
             "dev_slug": dev, "drive_file_id": f"{dev}-{name}", "drive_name": name,
             "doc_type": "price_list", "modified_time": date,
             "text_path": str(text_path),
+            "local_path": str(local_path) if local_path else None,
         })
 
     def _estimate(self, *, dev="d", approved_at="2026-01-01", revision_id=1,
@@ -100,12 +104,14 @@ class BackfillTest(unittest.TestCase):
                        sources=("Sheet B | 2026-02-01",))
         before = self._estimates()
 
-        def fake_extract(_dev_name, price_list_path):
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
             value = 80_000 if Path(price_list_path).name == "a.txt" else 86_000
             return {"price_per_sqm": {"2_bed": value}, "currency": "MXN",
                     "notes": "computed from units: 2_bed=3"}
 
-        with mock.patch.object(price_sqm, "extract_price_data", side_effect=fake_extract):
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
             result = self._run(apply=True)
 
         self.assertEqual(result["recomputed"], 2)
@@ -129,7 +135,8 @@ class BackfillTest(unittest.TestCase):
         self._estimate(revision_id=1)
         extracted = {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
                      "notes": "computed from units: 2_bed=3"}
-        with mock.patch.object(price_sqm, "extract_price_data", return_value=extracted):
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                                return_value=extracted):
             self._run(apply=True)
             again = self._run(apply=True)
         self.assertEqual(again["recomputed"], 0)
@@ -142,7 +149,8 @@ class BackfillTest(unittest.TestCase):
         self._estimate(revision_id=1)
         extracted = {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
                      "notes": "computed from units: 2_bed=3"}
-        with mock.patch.object(price_sqm, "extract_price_data", return_value=extracted):
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                                return_value=extracted):
             result = self._run()
         self.assertEqual(result["recomputed"], 1)
         self.assertFalse(result["applied"])
@@ -152,19 +160,91 @@ class BackfillTest(unittest.TestCase):
     def test_missing_text_is_skipped(self):
         self._document("Sheet", "2026-01-01", self.text_dir / "gone.txt")
         self._estimate(revision_id=1)
-        with mock.patch.object(price_sqm, "extract_price_data") as extract:
+        with mock.patch.object(
+                price_sqm, "_extract_price_sqm_with_fallback") as extract:
             result = self._run(apply=True)
         extract.assert_not_called()
         self.assertEqual(result["recomputed"], 0)
         self.assertEqual(result["skipped"], {"missing_text": 1})
         self.assertEqual(self._computed_rows(), [])
 
+    def test_pdf_only_source_is_attempted_through_the_fallback(self):
+        pdf = Path(self.dir.name) / "sheet.pdf"
+        pdf.write_bytes(b"%PDF-1.4 image-only price list")
+        self._document("Sheet", "2026-01-01", self.text_dir / "gone.txt",
+                       local_path=pdf)
+        self._estimate(revision_id=1)
+        extracted = {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
+                     "notes": "computed from units (vision): 2_bed=3"}
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               return_value=extracted) as extract:
+            result = self._run(apply=True)
+        extract.assert_called_once()
+        args, kwargs = extract.call_args
+        # No text file: an empty path, with the PDF handed to the fallback.
+        self.assertEqual(args[2], "")
+        self.assertEqual(args[3], [])
+        self.assertEqual(kwargs["pdf_path"], str(pdf))
+        self.assertEqual(result["recomputed"], 1)
+        self.assertEqual(len(self._computed_rows()), 1)
+
+    def test_a_truncated_answer_is_skipped_and_never_computed(self):
+        self._document("Sheet", "2026-01-01", self._text("a.txt"))
+        self._estimate(revision_id=1)
+        truncated = {
+            "price_per_sqm": {}, "currency": None,
+            "notes": "units_truncated: answer truncated at the top output budget",
+        }
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               return_value=truncated):
+            result = self._run(apply=True)
+        self.assertEqual(result["skipped"], {"truncated": 1})
+        self.assertEqual(result["recomputed"], 0)
+        self.assertEqual(self._computed_rows(), [])
+
+    def test_progress_prints_one_line_per_point(self):
+        self._document("Sheet", "2026-01-01", self._text("a.txt"))
+        self._estimate(approved_at="2026-01-01", revision_id=1,
+                       sources=("Sheet | 2026-01-01",))
+        self._estimate(approved_at="2026-02-01", revision_id=2,
+                       sources=("Missing | 2026-02-01",))
+        extracted = {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
+                     "notes": "computed from units: 2_bed=3"}
+        out = io.StringIO()
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               return_value=extracted), \
+                contextlib.redirect_stdout(out):
+            result = self._run(progress=True)
+        self.assertEqual(result["recomputed"], 1)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "[1/2] d 2026-01-01 → recomputed",
+            "[2/2] d 2026-02-01 → skipped:no_document",
+        ])
+
+    def test_main_prints_progress_and_the_summary(self):
+        self._document("Sheet", "2026-01-01", self._text("a.txt"))
+        self._estimate(revision_id=1)
+        result = {"examined": 1, "sources_with_text": 1, "recomputed": 1,
+                  "skipped": {}, "skipped_total": 0,
+                  "developments_with_two_computed": 0, "applied": False}
+        out = io.StringIO()
+        with mock.patch.object(backfill.config, "ensure_dirs"), \
+                mock.patch.object(backfill, "_history_has_method",
+                                  return_value=True), \
+                mock.patch.object(backfill, "recompute",
+                                  return_value=result) as run, \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(backfill.main([]), 0)
+        self.assertTrue(run.call_args.kwargs["progress"])
+        self.assertIn("points examined: 1", out.getvalue())
+
     def test_a_non_computed_result_is_skipped(self):
         self._document("Sheet", "2026-01-01", self._text("a.txt"))
         self._estimate(revision_id=1)
         estimated = {"price_per_sqm": {"2_bed": 80_000}, "currency": "MXN",
                      "notes": "model reading"}
-        with mock.patch.object(price_sqm, "extract_price_data", return_value=estimated):
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                                return_value=estimated):
             result = self._run(apply=True)
         self.assertEqual(result["skipped"], {"not_computed": 1})
         self.assertEqual(self._computed_rows(), [])
@@ -195,7 +275,8 @@ class BackfillTest(unittest.TestCase):
             "price_per_sqm": {"2_bed": 38_750.0}, "currency": "MXN",
             "notes": "deterministic markdown price/sqm",
         }
-        with mock.patch.object(price_sqm, "extract_price_data", return_value=deterministic):
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                                return_value=deterministic):
             self._run(apply=True)
         computed = self._computed_rows()
         self.assertEqual(len(computed), 1)

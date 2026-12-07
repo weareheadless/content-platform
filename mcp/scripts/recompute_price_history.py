@@ -3,8 +3,9 @@
 
 Points written before price per m² was computed from transcribed unit rows
 were the model's own "typical unit" estimate, and they carry noise. For every
-estimate point whose source price list text still exists, re-extract the
-figures (now computed from the sheet's own unit rows) and append a computed
+estimate point whose source price list can still be read — its text, or its
+PDF through the vision fallback, exactly as the scanner reads it — re-extract
+the figures (now computed from the sheet's own unit rows) and append a computed
 sibling with the same development, approval time, revision and source
 documents. The estimate rows stay exactly as they are, flagged, and are never
 displayed.
@@ -49,17 +50,36 @@ def _document_for(docs: list[dict], name: str, date: str) -> dict | None:
 
 
 def _source_figures(dev: dict, docs: list[dict], entry: str) -> tuple[dict, dict | None, str]:
-    """Extract one source's computed figures, or the reason it cannot be used."""
+    """Extract one source's computed figures, or the reason it cannot be used.
+
+    Read the source the way the scanner does: the text file when it survives,
+    otherwise the local PDF through the vision fallback. A document is only
+    ``missing_text`` when neither file exists on disk.
+    """
     name, date = _split_source(entry)
     doc = _document_for(docs, name, date)
     if doc is None:
         return {}, None, "no_document"
     text_path = doc.get("text_path")
-    if not text_path or not Path(text_path).exists():
+    has_text = bool(text_path) and Path(text_path).exists()
+    pdf_path = doc.get("local_path")
+    has_pdf = bool(pdf_path) and Path(pdf_path).exists()
+    if not has_text and not has_pdf:
         return {}, None, "missing_text"
-    result = price_sqm.extract_price_data(dev.get("name") or dev["slug"], text_path)
+    # With no text file the fallback expects an empty path (it returns None for
+    # one) and reaches the PDF through pdf_path.
+    result = price_sqm._extract_price_sqm_with_fallback(
+        dev.get("name") or dev["slug"], dev["slug"],
+        str(text_path) if has_text else "",
+        [],
+        pdf_path=str(pdf_path) if has_pdf else None,
+    )
     if not isinstance(result, dict):
         return {}, None, "no_result"
+    if price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):
+        # The model never finished inside the output budget: the sheet was not
+        # read, so this is never a computed figure.
+        return {}, None, "truncated"
     if not price_history.is_computed_notes(result.get("notes")):
         return {}, None, "not_computed"
     figures = result.get("price_per_sqm") or {}
@@ -69,7 +89,8 @@ def _source_figures(dev: dict, docs: list[dict], entry: str) -> tuple[dict, dict
     if counts is None:
         # A deterministic markdown figure states no counts in its note; the
         # table rows it used can still be counted from the same text.
-        text = Path(text_path).read_text(encoding="utf-8", errors="ignore")
+        text = (Path(text_path).read_text(encoding="utf-8", errors="ignore")
+                if has_text else "")
         markdown_counts = price_sqm.markdown_unit_counts(text) or {}
         counts = {db.UNIT_TYPE_TO_COL.get(key, key): number
                   for key, number in markdown_counts.items()} or None
@@ -110,8 +131,12 @@ def _insert_computed(conn, old: dict, points: dict, unit_counts: dict | None) ->
 
 
 def recompute(*, apply: bool = False, dev: str | None = None,
-              limit: int | None = None) -> dict:
-    """Recompute estimate points whose source text survives; return the counts."""
+              limit: int | None = None, progress: bool = False) -> dict:
+    """Recompute estimate points whose source survives; return the counts.
+
+    ``progress`` prints one flushed line per examined point to stdout, so a
+    long backfill shows what it is doing as it goes.
+    """
     conn = db.get_conn()
     sql = (f"SELECT * FROM {TABLE} WHERE method='estimate'")
     params: list = []
@@ -130,11 +155,20 @@ def recompute(*, apply: bool = False, dev: str | None = None,
     skipped: Counter = Counter()
     docs_cache: dict[str, list[dict]] = {}
     recomputed_by_dev: Counter = Counter()
+    total = len(estimates)
+
+    def _report(old: dict, outcome: str) -> None:
+        if not progress:
+            return
+        stamp = str(old.get("approved_at") or "")[:10]
+        print(f"[{examined}/{total}] {old['dev_slug']} {stamp} → {outcome}",
+              flush=True)
 
     for old in estimates:
         examined += 1
         if _has_computed_sibling(conn, old):
             skipped["has_computed_sibling"] += 1
+            _report(old, "skipped:has_computed_sibling")
             continue
         try:
             sources = json.loads(old.get("source_documents") or "[]")
@@ -142,6 +176,7 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             sources = []
         if not sources:
             skipped["no_sources"] += 1
+            _report(old, "skipped:no_sources")
             continue
         docs = docs_cache.get(old["dev_slug"])
         if docs is None:
@@ -166,16 +201,19 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             unit_counts.update(source_counts or {})
         if reason != "ok":
             skipped[reason] += 1
+            _report(old, f"skipped:{reason}")
             continue
         points = price_history.per_sqm_points(
             {"price_per_sqm": {"values": figures, "currency": None}})
         if not points:
             skipped["no_banded_figures"] += 1
+            _report(old, "skipped:no_banded_figures")
             continue
         if apply:
             _insert_computed(conn, old, points, unit_counts or None)
         recomputed += 1
         recomputed_by_dev[old["dev_slug"]] += 1
+        _report(old, "recomputed")
 
     if apply:
         conn.commit()
@@ -232,7 +270,8 @@ def main(argv: list[str] | None = None) -> int:
         print("listing_price_history has no method column yet; restart the "
               "service once to apply the migration, or run with --apply")
         return 2
-    result = recompute(apply=args.apply, dev=args.dev, limit=args.limit)
+    result = recompute(apply=args.apply, dev=args.dev, limit=args.limit,
+                       progress=True)
 
     print(f"points examined: {result['examined']}")
     print(f"sources with text: {result['sources_with_text']}")
