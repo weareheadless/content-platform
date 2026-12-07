@@ -1387,13 +1387,19 @@ def _find_item_by_id(item_id: str, headers: dict) -> dict | None:
     return None
 
 
-def _read_linked_item(item_id: str, headers: dict) -> dict:
+def _read_linked_item(item_id: str, headers: dict, *,
+                      require_identity: bool = False) -> dict:
     """Read exactly the linked item, never a candidate found by slug or title.
 
     The direct read is the identity check: the caller knows which item a live
     listing is, and a sync must not silently retarget another one. A 404 is
     recovered by the same-ID scan because Wix reports a draft item that way on
     some collections; anything else is a hard error.
+
+    ``require_identity`` is the automatic-update rule: a response that does not
+    carry the item's id is not proof this is the pinned item, so it fails closed
+    instead of trusting the requested URL. The operator path keeps the older
+    synthetic-id fallback.
     """
     try:
         response = _request(
@@ -1414,6 +1420,10 @@ def _read_linked_item(item_id: str, headers: dict) -> dict:
         return item
     item = response.get("dataItem") or response.get("item") or response
     if not _item_id(response):
+        if require_identity:
+            raise WixSyncError(
+                "Wix did not identify the pinned item; refusing to update"
+            )
         item = {"id": item_id, "data": _item_data(response)}
     return item
 
@@ -1590,6 +1600,34 @@ def _require_update_target(link: dict | None, expected_item_id: str) -> None:
         )
 
 
+def _require_pinned_remote_item(item: dict, expected_item_id: str) -> None:
+    """Fail closed unless the read item is the pinned item and is live.
+
+    A same-ID 404 recovery can return a draft or an unpublished item, and an
+    automatic update must not make that item live. The check reads the envelope
+    the same way the rest of the service does (`_item_id`/`_item_data`) so a
+    response that merely omits its id cannot be mistaken for the target.
+    """
+    if _item_id(item) != expected_item_id:
+        raise WixSyncError(
+            "automatic Wix update read a different item than the queued target; "
+            "refusing to write"
+        )
+    envelope = item.get("dataItem") or item.get("item") or item
+    data = _item_data(item)
+    status = str(
+        data.get("_publishStatus") or envelope.get("_publishStatus")
+        or envelope.get("publishStatus") or ""
+    ).strip().upper()
+    published = data.get("published")
+    if published is None:
+        published = envelope.get("published")
+    if published is False or status == "DRAFT":
+        raise WixSyncError(
+            "automatic Wix update is blocked: the pinned Wix item is not live"
+        )
+
+
 def sync_development(dev_slug: str, *, confirmation: str,
                      payload_override: dict | None = None,
                      generated_content_override: dict | None = None,
@@ -1625,6 +1663,21 @@ def sync_development(dev_slug: str, *, confirmation: str,
                 "before syncing it to Wix (scripts/publish_mcp_facts.py)"
             )
         payload_approved = True
+    expected_item_id = str(expected_item_id).strip() if expected_item_id else None
+    pinned_item = None
+    pinned_link = None
+    if expected_item_id:
+        # Automatic preflight. Copy generation and gallery import can take
+        # minutes and upload media, so the local link and the exact remote item
+        # are verified before either starts. A moved, unidentified, draft or
+        # unpublished target fails closed here, before anything is generated,
+        # uploaded, or written.
+        pinned_link = db.get_wix_link(dev_slug)
+        _require_update_target(pinned_link, expected_item_id)
+        pinned_item = _read_linked_item(
+            expected_item_id, _headers(), require_identity=True,
+        )
+        _require_pinned_remote_item(pinned_item, expected_item_id)
     payload = payload_override if isinstance(payload_override, dict) else catalog.build_payload(dev)
     payload = _rental_payload(dev, payload)
     generated_content = (
@@ -1661,17 +1714,16 @@ def sync_development(dev_slug: str, *, confirmation: str,
             fields[WIX_FIELD_BY_KEY["gallery_top"]] = gallery_top
             fields[WIX_FIELD_BY_KEY["gallery_bottom"]] = gallery_bottom
 
-    stored = db.get_wix_link(dev_slug)
-    expected_item_id = str(expected_item_id).strip() if expected_item_id else None
-    item = None
     if expected_item_id:
-        # An automatic update is pinned to the item the publication saw. The
-        # link is checked here, and the exact-ID read below is the only lookup:
-        # no slug/title search, no candidate selection, no create.
-        _require_update_target(stored, expected_item_id)
-        item = _read_linked_item(expected_item_id, headers)
-    elif stored and is_listing_target(stored):
-        item = _read_linked_item(str(stored["item_id"]), headers)
+        # Already validated before generation; reuse that exact read and the
+        # link it was validated against. The link is re-checked before the PUT.
+        stored = pinned_link
+        item = pinned_item
+    else:
+        stored = db.get_wix_link(dev_slug)
+        item = None
+        if stored and is_listing_target(stored):
+            item = _read_linked_item(str(stored["item_id"]), headers)
 
     rental = wix_content.is_rental_listing(dev, payload.get("structured") or {})
     if item is not None and rental:
@@ -1792,6 +1844,12 @@ def sync_development(dev_slug: str, *, confirmation: str,
             merged_fields[owned] = None
     merged_fields.update(identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
+
+    if expected_item_id:
+        # Copy generation and gallery import above can take minutes. Re-check
+        # the local pin immediately before the listing write so a link moved
+        # during that work is never knowingly written through.
+        _require_update_target(db.get_wix_link(dev_slug), expected_item_id)
 
     if existing_id:
         body["dataItem"]["id"] = existing_id

@@ -805,8 +805,10 @@ class AutomaticWixUpdateTest(unittest.TestCase):
             wix_service.db, "get_documents", return_value=[]))
         self.stack.enter_context(mock.patch.object(
             wix_service.catalog, "build_payload", return_value=dict(self.PAYLOAD)))
-        self.stack.enter_context(mock.patch.object(
+        self.generate = self.stack.enter_context(mock.patch.object(
             wix_service.wix_content, "get_or_generate", return_value=dict(self.GENERATED)))
+        self.gallery_items = self.stack.enter_context(mock.patch.object(
+            wix_service, "_gallery_items", wraps=wix_service._gallery_items))
         self.save_link = self.stack.enter_context(
             mock.patch.object(wix_service.db, "save_wix_link"))
 
@@ -862,6 +864,8 @@ class AutomaticWixUpdateTest(unittest.TestCase):
             ):
                 self.sync(expected_item_id="item-1")
         request.assert_not_called()
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
         self.save_link.assert_not_called()
 
     def test_a_changed_link_is_blocked_without_a_lookup_or_a_create(self):
@@ -874,6 +878,8 @@ class AutomaticWixUpdateTest(unittest.TestCase):
             ):
                 self.sync(expected_item_id="item-1")
         request.assert_not_called()
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
         self.save_link.assert_not_called()
 
     def test_a_non_live_link_is_never_repurposed(self):
@@ -888,6 +894,8 @@ class AutomaticWixUpdateTest(unittest.TestCase):
                 ):
                     self.sync(expected_item_id="item-1")
                 request.assert_not_called()
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
         self.save_link.assert_not_called()
 
     def test_a_link_on_another_target_is_blocked(self):
@@ -902,6 +910,9 @@ class AutomaticWixUpdateTest(unittest.TestCase):
                 ):
                     self.sync(expected_item_id="item-1")
                 request.assert_not_called()
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
+        self.save_link.assert_not_called()
 
     def test_a_different_remote_id_is_refused_before_any_write(self):
         with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
@@ -914,6 +925,8 @@ class AutomaticWixUpdateTest(unittest.TestCase):
                 self.sync(expected_item_id="item-1")
         self.assertEqual(request.call_count, 1)
         self.assertIs(request.call_args.args[0], wix_service.requests.get)
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
         self.save_link.assert_not_called()
 
     def test_a_same_id_404_recovers_the_exact_item_and_updates_it(self):
@@ -936,6 +949,105 @@ class AutomaticWixUpdateTest(unittest.TestCase):
             and call.args[1].endswith("/items")
             for call in request.call_args_list
         ))
+
+    def test_an_unidentified_remote_response_fails_closed(self):
+        unidentified = {"dataItem": {"data": {
+            "title": "Manual Villas", "_publishStatus": "PUBLISHED",
+        }}}
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service, "_request",
+                               return_value=unidentified) as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "did not identify the pinned item",
+            ):
+                self.sync(expected_item_id="item-1")
+        self.assertEqual(request.call_count, 1)
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_a_draft_remote_item_fails_closed(self):
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(
+                 wix_service, "_request",
+                 return_value=self.remote_item(_publishStatus="DRAFT")) as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "pinned Wix item is not live",
+            ):
+                self.sync(expected_item_id="item-1")
+        self.assertEqual(request.call_count, 1)
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_an_unpublished_remote_item_fails_closed(self):
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(
+                 wix_service, "_request",
+                 return_value=self.remote_item(published=False)) as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "pinned Wix item is not live",
+            ):
+                self.sync(expected_item_id="item-1")
+        self.assertEqual(request.call_count, 1)
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_a_same_id_404_recovery_to_a_draft_fails_closed(self):
+        def fake_request(method, url, **kwargs):
+            if method is wix_service.requests.get:
+                raise wix_service.WixSyncError(
+                    "Wix API returned HTTP 404", status_code=404)
+            return {"dataItems": [self.remote_item(_publishStatus="DRAFT")["dataItem"]]}
+
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service, "_request", side_effect=fake_request):
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "pinned Wix item is not live",
+            ):
+                self.sync(expected_item_id="item-1")
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
+        self.save_link.assert_not_called()
+
+    def test_the_local_pin_is_rechecked_before_the_listing_write(self):
+        links = [self.link(), self.link(item_id="item-2")]
+        with mock.patch.object(wix_service.db, "get_wix_link", side_effect=links), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 self.remote_item(),
+                 self.remote_item(),
+                 {"dataItems": [self.remote_item()["dataItem"]]},
+             ]) as request:
+            with self.assertRaisesRegex(
+                wix_service.WixSyncError, "changed since the job was queued",
+            ):
+                self.sync(expected_item_id="item-1")
+        # Generation ran before the re-check; the listing write did not.
+        self.assertTrue(self.generate.called)
+        self.assertTrue(self.gallery_items.called)
+        writes = [call for call in request.call_args_list
+                  if call.args[0] in (wix_service.requests.put, wix_service.requests.post)]
+        self.assertEqual(writes, [])
+        self.save_link.assert_not_called()
+
+    def test_the_operator_path_keeps_the_synthetic_id_fallback(self):
+        unidentified = {"dataItem": {"data": {
+            "title": "Manual Villas", "_publishStatus": "PUBLISHED",
+        }}}
+        with mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 unidentified,
+                 self.remote_item(),
+                 {"dataItems": [self.remote_item()["dataItem"]]},
+             ]) as request:
+            result = self.sync()
+
+        self.assertEqual(result["action"], "updated")
+        self.assertEqual(result["item_id"], "item-1")
+        self.assertEqual(
+            request.call_args_list[1].kwargs["json"]["dataItem"]["id"], "item-1")
+        self.assertEqual(self.save_link.call_args.kwargs["item_id"], "item-1")
 
     def test_the_operator_upsert_still_updates_the_linked_item(self):
         """No expected_item_id is the reviewed operator path: it still upserts."""
