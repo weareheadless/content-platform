@@ -151,14 +151,10 @@ class ChangeTest(unittest.TestCase):
         self.assertEqual(summary["change_pct"], 7.5)
         self.assertEqual(summary["per_sqm"]["price_2_bed"][1]["value"], 86_000)
 
-    def test_a_misread_step_is_marked_but_still_in_the_headline(self):
-        """A flagged step is still a difference between the two points.
-
-        It used to be dropped from the median, which left the headline to
-        whatever was left: bespoke's penthouse rose 65% while four typologies
-        held, and the page said 0.0% — "prices held". The flag says the step
-        may be a misread; the figure has to describe the two points.
-        """
+    def test_a_misread_step_is_marked_and_kept_out_of_the_headline(self):
+        """A >40% step is flagged and kept out of the headline (owner decision
+        2026-12-06): one misread or reclassified typology must not read as a
+        market move. The point still lists it in `suspect_typologies`."""
         conv = mock.patch.object(price_history.currency, "convert",
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
@@ -171,9 +167,9 @@ class ChangeTest(unittest.TestCase):
                                                                            "price_3_bed": 73_500}}),
                                          approved_at="2026-02-01")
         self.assertEqual(moved["suspect_typologies"], ["price_2_bed"])
-        # Median of +100% and +5%, the typologies present in both points.
-        self.assertEqual(moved["change_pct"], 52.5)
-        self.assertEqual(price_history.summary("d")["compared_typologies"], 2)
+        # Only the trusted +5% step enters the headline.
+        self.assertEqual(moved["change_pct"], 5.0)
+        self.assertEqual(price_history.summary("d")["compared_typologies"], 1)
 
     def test_no_trustworthy_price_per_sqm_is_no_point(self):
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), \
@@ -460,7 +456,7 @@ class HeadlineTest(_TempDbCase):
              json.dumps({key: 3 for key in values})))
         db.get_conn().commit()
 
-    def test_a_differing_series_reports_the_median_across_compared_typologies(self):
+    def test_a_suspect_step_does_not_become_the_headline(self):
         self._point("2026-10-08", {"penthouse": 3_303.01, "price_2_bed": 7_139.04},
                     revision_id=1)
         self._point("2026-12-01", {"penthouse": 5_459.06, "price_2_bed": 7_139.04},
@@ -469,10 +465,11 @@ class HeadlineTest(_TempDbCase):
         summary = price_history.summary("d")
 
         self.assertEqual(summary["computed_points"], 2)
-        self.assertEqual(summary["compared_typologies"], 2)
-        # Median of the penthouse's +65.28% and the flat typology's 0.00%.
-        self.assertEqual(summary["change_pct"], 32.64)
-        self.assertTrue(summary["clear_change"])
+        # The penthouse's +65.28% is flagged and set aside; the trusted
+        # typology held, so the headline reports 0.0%, not the suspect step.
+        self.assertEqual(summary["compared_typologies"], 1)
+        self.assertEqual(summary["change_pct"], 0.0)
+        self.assertFalse(summary["clear_change"])
         self.assertEqual(price_history.per_sqm_change(
             {"penthouse": {"value": 3_303.01, "currency": "USD", "usd": 3_303.01},
              "price_2_bed": {"value": 7_139.04, "currency": "USD", "usd": 7_139.04}},
