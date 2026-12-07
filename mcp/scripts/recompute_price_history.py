@@ -20,15 +20,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db, price_history, price_sqm  # noqa: E402
+from mcp_server import config, db, extractor, llm_chain, price_history, price_sqm  # noqa: E402
 
 TABLE = price_history.TABLE
+
+log = logging.getLogger(__name__)
 
 
 def _split_source(entry: str) -> tuple[str, str]:
@@ -68,12 +71,18 @@ def _source_figures(dev: dict, docs: list[dict], entry: str) -> tuple[dict, dict
         return {}, None, "missing_text"
     # With no text file the fallback expects an empty path (it returns None for
     # one) and reaches the PDF through pdf_path.
-    result = price_sqm._extract_price_sqm_with_fallback(
-        dev.get("name") or dev["slug"], dev["slug"],
-        str(text_path) if has_text else "",
-        [],
-        pdf_path=str(pdf_path) if has_pdf else None,
-    )
+    try:
+        result = price_sqm._extract_price_sqm_with_fallback(
+            dev.get("name") or dev["slug"], dev["slug"],
+            str(text_path) if has_text else "",
+            [],
+            pdf_path=str(pdf_path) if has_pdf else None,
+        )
+    except (extractor.ProviderUnavailable, llm_chain.LLMUnavailable) as exc:
+        # No model answered: this sheet was not read, which is not the same as a
+        # sheet with no price. Skip this point and keep the run going.
+        log.warning("[%s] %s unread — %s", dev.get("slug"), name, exc)
+        return {}, None, "unread"
     if not isinstance(result, dict):
         return {}, None, "no_result"
     if price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):

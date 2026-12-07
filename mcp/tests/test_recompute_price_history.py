@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, price_history, price_sqm
+from mcp_server import config, db, extractor, llm_chain, price_history, price_sqm
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "recompute_price_history.py"
 
@@ -199,6 +199,48 @@ class BackfillTest(unittest.TestCase):
                                return_value=truncated):
             result = self._run(apply=True)
         self.assertEqual(result["skipped"], {"truncated": 1})
+        self.assertEqual(result["recomputed"], 0)
+        self.assertEqual(self._computed_rows(), [])
+
+    def test_an_unread_sheet_skips_its_point_and_the_run_continues(self):
+        self._document("Sheet A", "2026-01-01", self._text("a.txt"))
+        self._document("Sheet B", "2026-02-01", self._text("b.txt"))
+        self._estimate(approved_at="2026-01-01", revision_id=1,
+                       sources=("Sheet A | 2026-01-01",))
+        self._estimate(approved_at="2026-02-01", revision_id=2,
+                       sources=("Sheet B | 2026-02-01",))
+        seen = []
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            seen.append(Path(price_list_path).name)
+            if Path(price_list_path).name == "a.txt":
+                raise extractor.ProviderUnavailable("no provider answered")
+            return {"price_per_sqm": {"2_bed": 86_000}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract), \
+                self.assertLogs(backfill.log, level="WARNING") as logs:
+            result = self._run(apply=True)
+
+        # The unread sheet did not end the run: the next point was read.
+        self.assertEqual(seen, ["a.txt", "b.txt"])
+        self.assertEqual(result["skipped"], {"unread": 1})
+        self.assertEqual(result["recomputed"], 1)
+        self.assertEqual([row["revision_id"] for row in self._computed_rows()], [2])
+        # One line names the development, the file and the reason.
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("[d] Sheet A unread", logs.output[0])
+
+    def test_a_chain_failure_is_unread_too(self):
+        self._document("Sheet", "2026-01-01", self._text("a.txt"))
+        self._estimate(revision_id=1)
+        with mock.patch.object(
+                price_sqm, "_extract_price_sqm_with_fallback",
+                side_effect=llm_chain.LLMUnavailable("every provider refused")):
+            result = self._run(apply=True)
+        self.assertEqual(result["skipped"], {"unread": 1})
         self.assertEqual(result["recomputed"], 0)
         self.assertEqual(self._computed_rows(), [])
 
