@@ -47,12 +47,17 @@ def collection_fields() -> list[dict]:
 
 
 def create_field(field: dict) -> dict:
-    """Create one field on the collection."""
+    """Create one field on the collection.
+
+    The Data Collections API adds a field through `create-field`, not a
+    `/fields` sub-resource (that returns 404); `update-field` only modifies an
+    existing one. This is the call the `developer` fields were added with.
+    """
     return wix_service._request(
         wix_service.requests.post,
-        collection_url() + "/fields",
+        f"{config.WIX_API_BASE}/data/v2/collections/create-field",
         headers=wix_service._headers(),
-        json={"field": {
+        json={"dataCollectionId": str(config.WIX_LISTINGS_COLLECTION), "field": {
             "key": field["key"],
             "displayName": field["displayName"],
             "type": field["type"],

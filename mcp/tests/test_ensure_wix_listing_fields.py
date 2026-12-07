@@ -64,8 +64,11 @@ class EnsureWixListingFieldsTest(unittest.TestCase):
                  if call[0] is ensure_fields.wix_service.requests.post]
         self.assertEqual(len(posts), 1)
         _, url, body = posts[0]
-        self.assertEqual(url, ensure_fields.collection_url() + "/fields")
-        self.assertEqual(body, {"field": {
+        # `create-field` is the call that adds a field; the `/fields`
+        # sub-resource answered 404 against the live collection.
+        self.assertEqual(
+            url, f"{ensure_fields.config.WIX_API_BASE}/data/v2/collections/create-field")
+        self.assertEqual(body, {"dataCollectionId": str(ensure_fields.config.WIX_LISTINGS_COLLECTION), "field": {
             "key": "priceHistory",
             "displayName": "Price history",
             "type": "TEXT",
