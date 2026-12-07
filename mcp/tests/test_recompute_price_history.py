@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -129,6 +130,94 @@ class BackfillTest(unittest.TestCase):
         summary = price_history.summary("d")
         self.assertEqual(summary["points"], 2)
         self.assertEqual(summary["change_pct"], 7.5)
+
+    def test_each_point_is_committed_before_the_next_model_call(self):
+        """A second connection sees point 1 while point 2 is still being read.
+
+        An uncommitted INSERT would hold the write lock for the whole run and
+        stay invisible to everyone else, which is what crash-looped the live
+        job worker on 'database is locked'.
+        """
+        self._document("Sheet A", "2026-01-01", self._text("a.txt"))
+        self._document("Sheet B", "2026-02-01", self._text("b.txt"))
+        self._estimate(approved_at="2026-01-01", revision_id=1,
+                       sources=("Sheet A | 2026-01-01",))
+        self._estimate(approved_at="2026-02-01", revision_id=2,
+                       sources=("Sheet B | 2026-02-01",))
+        db_path = str(config.CATALOG_DB)
+        seen: dict[str, list[int]] = {}
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            if Path(price_list_path).name == "b.txt":
+                other = sqlite3.connect(db_path)
+                try:
+                    seen["revision_ids"] = [
+                        row[0] for row in other.execute(
+                            "SELECT revision_id FROM listing_price_history"
+                            " WHERE method='computed' ORDER BY id").fetchall()]
+                finally:
+                    other.close()
+            value = 80_000 if Path(price_list_path).name == "a.txt" else 86_000
+            return {"price_per_sqm": {"2_bed": value}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            result = self._run(apply=True)
+
+        self.assertEqual(result["recomputed"], 2)
+        # Point 1 was committed on its own before point 2 was read.
+        self.assertEqual(seen["revision_ids"], [1])
+        self.assertEqual([row["revision_id"] for row in self._computed_rows()],
+                         [1, 2])
+
+    def test_an_exception_mid_run_keeps_the_points_already_committed(self):
+        self._document("Sheet A", "2026-01-01", self._text("a.txt"))
+        self._document("Sheet B", "2026-02-01", self._text("b.txt"))
+        self._document("Sheet C", "2026-01-01", self._text("c.txt"), dev="e")
+        self._estimate(approved_at="2026-01-01", revision_id=1,
+                       sources=("Sheet A | 2026-01-01",))
+        self._estimate(approved_at="2026-02-01", revision_id=2,
+                       sources=("Sheet B | 2026-02-01",))
+        self._estimate(dev="e", approved_at="2026-01-01", revision_id=3,
+                       sources=("Sheet C | 2026-01-01",))
+
+        def fake_extract(_dev_name, _dev_slug, price_list_path, _extra,
+                         pdf_path=None):
+            name = Path(price_list_path).name
+            if name == "c.txt":
+                raise RuntimeError("model call died")
+            value = 80_000 if name == "a.txt" else 86_000
+            return {"price_per_sqm": {"2_bed": value}, "currency": "MXN",
+                    "notes": "computed from units: 2_bed=3"}
+
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               side_effect=fake_extract):
+            with self.assertRaises(RuntimeError):
+                self._run(apply=True)
+
+        # The two points of the finished development survived the crash, with
+        # their change fields already computed and committed.
+        computed = self._computed_rows("d")
+        self.assertEqual([row["revision_id"] for row in computed], [1, 2])
+        self.assertIsNone(computed[0]["change_pct"])
+        self.assertEqual(computed[1]["change_pct"], 7.5)
+        self.assertEqual(self._computed_rows("e"), [])
+
+        # A rerun resumes: the committed points are skipped, the rest is done.
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                               return_value={
+                                   "price_per_sqm": {"2_bed": 86_000},
+                                   "currency": "MXN",
+                                   "notes": "computed from units: 2_bed=3"}):
+            again = self._run(apply=True)
+        self.assertEqual(again["skipped"], {"has_computed_sibling": 2})
+        self.assertEqual(again["recomputed"], 1)
+        self.assertEqual([row["revision_id"] for row in self._computed_rows("d")],
+                         [1, 2])
+        self.assertEqual([row["revision_id"] for row in self._computed_rows("e")],
+                         [3])
 
     def test_is_idempotent(self):
         self._document("Sheet", "2026-01-01", self._text("a.txt"))

@@ -173,8 +173,24 @@ def recompute(*, apply: bool = False, dev: str | None = None,
         print(f"[{examined}/{total}] {old['dev_slug']} {stamp} → {outcome}",
               flush=True)
 
+    def _finish_development(dev_slug: str | None) -> None:
+        """Recompute change fields once a development's points are all done.
+
+        Called on leaving a development and at the end of the run, so an
+        interrupted backfill leaves consistent change fields for every
+        development it finished. ``recompute_computed_changes`` commits its own
+        updates.
+        """
+        if apply and dev_slug is not None and recomputed_by_dev[dev_slug]:
+            price_history.recompute_computed_changes(dev_slug)
+
+    current_dev: str | None = None
+
     for old in estimates:
         examined += 1
+        if old["dev_slug"] != current_dev:
+            _finish_development(current_dev)
+            current_dev = old["dev_slug"]
         if _has_computed_sibling(conn, old):
             skipped["has_computed_sibling"] += 1
             _report(old, "skipped:has_computed_sibling")
@@ -220,14 +236,18 @@ def recompute(*, apply: bool = False, dev: str | None = None,
             continue
         if apply:
             _insert_computed(conn, old, points, unit_counts or None)
+            # Commit this one insert now. Each point costs minutes of model
+            # calls, so an uncommitted INSERT would hold SQLite's write lock for
+            # the whole run and starve every other writer (the live job worker
+            # crash-loops on 'database is locked'). The reads above are plain
+            # SELECTs, which start no transaction under this connection's
+            # default isolation mode, so no lock is open while a source is read.
+            conn.commit()
         recomputed += 1
         recomputed_by_dev[old["dev_slug"]] += 1
         _report(old, "recomputed")
 
-    if apply:
-        conn.commit()
-        for dev_slug in recomputed_by_dev:
-            price_history.recompute_computed_changes(dev_slug)
+    _finish_development(current_dev)
 
     # Developments whose computed series (existing + newly inserted) has at
     # least two points, i.e. one that can show a change.
