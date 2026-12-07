@@ -463,6 +463,77 @@ def _city_slug(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(value or "").casefold()).strip("-")
 
 
+# The recorded per-m² series and unit counts are keyed by DB column
+# (`price_2_bed`); the page reads the canonical unit type (`2_bed`).
+_UNIT_TYPE_BY_COLUMN = {column: unit for unit, column in db.UNIT_TYPE_TO_COL.items()}
+
+
+def _unit_type_key(key: object) -> str:
+    return _UNIT_TYPE_BY_COLUMN.get(str(key), str(key))
+
+
+def _per_sqm_in_currency(point: dict, display_currency: str) -> float | None:
+    """A per-m² figure expressed in the currency the listing shows its price in."""
+    if display_currency == "USD":
+        value = point.get("usd")
+    elif str(point.get("currency") or "").upper() == display_currency:
+        value = point.get("value")
+    else:
+        value = None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _price_history_field(history: dict, display_currency: str) -> str:
+    """Compact JSON for the `priceHistory` TEXT field, or "" when not eligible.
+
+    Only computed points are charted, and a chart needs at least two of them.
+    A point is the date it was approved, the per-m² figure for each typology
+    (whole units, in the listing's display currency) and the unit counts the
+    sheet stated. No prose: the page decides how to label it.
+    """
+    if (history.get("computed_points") or 0) < 2:
+        return ""
+    currency = str(display_currency or "USD").upper()
+    # The per-typology series is the only place the per-m² values survive; the
+    # point list carries the dates and unit counts.
+    per_point: dict[str, dict[str, int]] = {}
+    for typology, entries in (history.get("per_sqm") or {}).items():
+        for entry in entries or []:
+            date = str(entry.get("approved_at") or "")[:10]
+            value = _per_sqm_in_currency(entry, currency)
+            if not date or value is None:
+                continue
+            per_point.setdefault(date, {})[_unit_type_key(typology)] = int(round(value))
+    points: dict[str, dict] = {}
+    for row in history.get("history") or []:
+        date = str(row.get("approved_at") or "")[:10]
+        per_sqm = per_point.get(date) or {}
+        if not date or not per_sqm:
+            continue
+        units = {
+            _unit_type_key(key): int(count)
+            for key, count in (row.get("unit_counts") or {}).items()
+            if isinstance(count, (int, float))
+        }
+        points[date] = {
+            "date": date,
+            "perSqm": dict(sorted(per_sqm.items())),
+            "units": dict(sorted(units.items())),
+        }
+    if len(points) < 2:
+        return ""
+    field = {
+        "currency": currency,
+        "points": [points[date] for date in sorted(points)],
+        "changePct": history.get("change_pct"),
+        "comparedTypologies": int(history.get("compared_typologies") or 0),
+    }
+    return json.dumps(field, separators=(",", ":"), sort_keys=True)
+
+
 def build_listings_fields(dev: dict, payload: dict | None = None, *,
                  generated_content: dict | None = None) -> dict:
     """Map the canonical MCP payload to the Headless `Listings` collection.
@@ -560,6 +631,17 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         fields["priceOnRequest"] = "priceFrom" not in fields
         if price_display:
             fields["priceNote"] = price_display
+
+    # ── price history ────────────────────────────────────────────────────────
+    # History is a reading of approvals, so it stays current without republishing
+    # (catalog `_apply_price_history`). It is charted only when two computed points
+    # exist to compare, and never when freshness has withdrawn the price: the last
+    # point is the same figure the listing just refused to state.
+    history = development.get("price_history") or {}
+    if freshness["state"] != freshness_module.EXPIRED:
+        encoded_history = _price_history_field(history, fields.get("currency") or "USD")
+        if encoded_history:
+            fields["priceHistory"] = encoded_history
 
     # ── classification ───────────────────────────────────────────────────────
     raw_type = "Rental" if rental else (dev.get("listing_type") or structured.get("listing_type"))
@@ -1346,7 +1428,9 @@ def _price_source_range(structured: dict, dev: dict) -> str:
 
 # Fields the catalogue facts own outright. When the facts omit one, the live
 # value is cleared rather than kept (see the merge in `sync_development`).
-_FACT_OWNED_CLEARABLE = ("notice", "noticeEs", "priceNote", "priceFrom", "priceTo")
+_FACT_OWNED_CLEARABLE = (
+    "notice", "noticeEs", "priceNote", "priceFrom", "priceTo", "priceHistory",
+)
 
 
 def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str) -> bool:

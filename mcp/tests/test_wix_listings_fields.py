@@ -6,6 +6,7 @@ size, a conflicted field, and a price/m² that must not become a unit price.
 """
 from __future__ import annotations
 
+import json
 import unittest
 from unittest import mock
 
@@ -124,6 +125,82 @@ class ListingsFieldMapTest(unittest.TestCase):
         fields = self.build(payload=payload)
         for key, value in fields.items():
             self.assertNotIn(value, ("", [], {}), f"{key} should have been omitted")
+
+
+class PriceHistoryFieldTest(unittest.TestCase):
+    """The page's price evolution, as compact JSON for the `priceHistory` field."""
+
+    def build(self, history, *, freshness=None):
+        payload = _payload()
+        payload["development"] = {"price_history": history}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=freshness or _fresh()):
+            return wix_service.build_listings_fields(
+                _dev(), payload, generated_content={},
+            )
+
+    def _history(self, *, points=2):
+        # Deliberately unsorted: the field must come out oldest first.
+        rows = [
+            {"approved_at": "2026-03-01T09:00:00",
+             "unit_counts": {"price_1_bed": 2, "price_2_bed": 3}},
+            {"approved_at": "2026-01-01T09:00:00",
+             "unit_counts": {"price_1_bed": 2, "price_2_bed": 4}},
+        ]
+        series = {
+            "price_1_bed": [
+                {"approved_at": "2026-03-01T09:00:00", "value": 78_000,
+                 "currency": "MXN", "usd": 3_900.2},
+                {"approved_at": "2026-01-01T09:00:00", "value": 72_000,
+                 "currency": "MXN", "usd": 3_600.6},
+            ],
+            "price_2_bed": [
+                {"approved_at": "2026-03-01T09:00:00", "value": 88_000,
+                 "currency": "MXN", "usd": 4_400.4},
+                {"approved_at": "2026-01-01T09:00:00", "value": 80_000,
+                 "currency": "MXN", "usd": 4_000.4},
+            ],
+        }
+        if points == 1:
+            rows, series = rows[:1], {key: values[:1] for key, values in series.items()}
+        return {
+            "computed_points": points,
+            "history": rows,
+            "per_sqm": series,
+            "change_pct": 10.0,
+            "compared_typologies": 2,
+        }
+
+    def test_two_computed_points_become_compact_sorted_json(self):
+        fields = self.build(self._history())
+        self.assertIn("priceHistory", fields)
+        data = json.loads(fields["priceHistory"])
+        self.assertEqual(data["currency"], "USD")
+        self.assertEqual(data["changePct"], 10.0)
+        self.assertEqual(data["comparedTypologies"], 2)
+        # Canonical unit keys, whole-unit per-m², oldest first.
+        self.assertEqual(data["points"], [
+            {"date": "2026-01-01",
+             "perSqm": {"1_bed": 3601, "2_bed": 4000},
+             "units": {"1_bed": 2, "2_bed": 4}},
+            {"date": "2026-03-01",
+             "perSqm": {"1_bed": 3900, "2_bed": 4400},
+             "units": {"1_bed": 2, "2_bed": 3}},
+        ])
+        self.assertEqual(
+            fields["priceHistory"],
+            json.dumps(data, separators=(",", ":"), sort_keys=True),
+        )
+
+    def test_one_computed_point_is_omitted(self):
+        self.assertNotIn("priceHistory", self.build(self._history(points=1)))
+
+    def test_expired_listing_does_not_chart_a_price_it_withdrew(self):
+        expired = {"state": "expired", "as_of": None, "text": "", "verdict_allowed": False}
+        self.assertNotIn("priceHistory", self.build(self._history(), freshness=expired))
+
+    def test_the_field_is_cleared_when_the_facts_lose_it(self):
+        self.assertIn("priceHistory", wix_service._FACT_OWNED_CLEARABLE)
 
 
 class InformationNoticeTest(unittest.TestCase):
