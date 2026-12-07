@@ -363,5 +363,72 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(methods, ["computed", "estimate"])
 
 
+class OverlayTest(_TempDbCase):
+    """Consumers read the current history, not the one pinned at approval."""
+
+    def _point(self, approved_at, value, *, revision_id):
+        db.get_conn().execute(
+            "INSERT INTO listing_price_history"
+            " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents,"
+            "  method, unit_counts, compared_typologies, suspect_typologies)"
+            " VALUES ('d',?,?,?,?,'computed',?,1,'[]')",
+            (approved_at, revision_id,
+             json.dumps({"price_2_bed": {"value": value, "currency": "MXN",
+                                         "usd": round(value / 20.0, 2)}}),
+             json.dumps([f"Sheet | {approved_at}"]),
+             json.dumps({"price_2_bed": 3})),
+        )
+        db.get_conn().commit()
+
+    def _pin(self, payload: dict) -> None:
+        conn = db.get_conn()
+        conn.execute(
+            "INSERT INTO publication_drafts (dev_slug, target, revision,"
+            " generated_payload_json, overrides_json, effective_payload_json,"
+            " validation_json, content_hash, status, created_at, updated_at)"
+            " VALUES ('d','mcp',1,'{}','{}','{}','{}','h','published',"
+            " '2026-01-01','2026-01-01')")
+        conn.execute(
+            "INSERT INTO publication_revisions (dev_slug, target, draft_id,"
+            " draft_revision, content_hash, payload_json, status, created_at)"
+            " VALUES ('d','mcp',1,1,'h',?,'succeeded','2026-01-01')",
+            (json.dumps(payload),))
+        conn.commit()
+
+    def test_pinned_read_replaces_the_history_frozen_at_approval(self):
+        from mcp_server import catalog
+
+        self._point("2026-01-01", 80_000, revision_id=1)
+        self._point("2026-03-01", 88_000, revision_id=2)
+        self._pin({"development": {
+            "name": "D",
+            "price_history": {
+                "computed_points": 1, "change_pct": None,
+                "history": [{"approved_at": "2025-01-01", "method": "computed"}],
+            },
+        }})
+
+        payload = catalog.build_payload({"slug": "d"}, require_published=True)
+
+        history = payload["development"]["price_history"]
+        self.assertEqual(history["computed_points"], 2)
+        self.assertEqual(
+            [point["approved_at"] for point in history["history"]],
+            ["2026-01-01", "2026-03-01"],
+        )
+        self.assertEqual(history["change_pct"], 10.0)
+
+    def test_the_overlay_does_not_mutate_the_pinned_payload(self):
+        from mcp_server import catalog
+
+        self._point("2026-01-01", 80_000, revision_id=1)
+        stale = {"development": {"price_history": {"computed_points": 99}}}
+        result = catalog._apply_price_history("d", stale)
+        self.assertEqual(stale["development"]["price_history"],
+                         {"computed_points": 99})
+        self.assertEqual(result["development"]["price_history"],
+                         catalog._price_history("d"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -656,6 +656,28 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
     return result
 
 
+def _apply_price_history(slug: str, payload: dict) -> dict:
+    """Overlay the current computed price history on a pinned payload.
+
+    A publication is an immutable snapshot, so the history it carries is
+    whatever had been recorded at approval time. History is a *reading* of the
+    approvals we already hold, not a new fact about the development: a later
+    approval appends a point to the same record, so re-reading it does not make
+    the pinned payload stale and does not need a re-approval to stay current.
+    Without this overlay the site would show the chart as it looked on the day
+    the page was last published, forever.
+
+    Applied on read rather than by rewriting the publication, so a re-read never
+    looks like a republish.
+    """
+    development = payload.get("development")
+    if not isinstance(development, dict):
+        return payload
+    result = dict(payload)
+    result["development"] = {**development, "price_history": _price_history(slug)}
+    return result
+
+
 def _preferred_price_list(priced: list[dict], modified) -> dict:
     """The price sheet a listing should be quoted from.
 
@@ -750,7 +772,10 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
                     if key != "_source_manifest"
                 }
                 return _filter_private_source_files(
-                    dev["slug"], _apply_sale_class(dev["slug"], payload),
+                    dev["slug"],
+                    _apply_price_history(
+                        dev["slug"], _apply_sale_class(dev["slug"], payload),
+                    ),
                 )
         except Exception:
             # The publication tables are additive; a legacy process may call
