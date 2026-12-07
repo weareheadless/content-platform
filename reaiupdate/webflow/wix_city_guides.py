@@ -378,7 +378,20 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None, dia
                     )
                     if raw is None:
                         raise WixCityGuideError("writer returned no complete citation correction")
-                    doc = _validate_editorial(raw, allowed)
+                    try:
+                        doc = _validate_editorial(raw, allowed)
+                    except WixCityGuideError as still_invalid:
+                        if "unknown source id" not in str(still_invalid).casefold():
+                            raise
+                        # The guided repair can reproduce the same unregistered
+                        # ID, because it edits the first draft in place. One
+                        # fresh draft from the same grounded packet is the
+                        # recovery that worked by hand; it is allowed exactly
+                        # once, after which strict validation stands.
+                        raw = _call_with_retry(writer or _writer, _generation_prompt(packet))
+                        if raw is None:
+                            raise WixCityGuideError("writer returned no complete fresh draft")
+                        doc = _validate_editorial(raw, allowed)
                 elif ("at least 4 useful sections" in message
                       or "at least 2 distinct paragraphs" in message):
                     raw = _call_with_retry(

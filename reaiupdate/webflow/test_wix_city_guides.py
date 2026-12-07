@@ -248,6 +248,53 @@ class GenerationTest(unittest.TestCase):
         self.assertIn('"news-1"', self.writer.call_args.args[0])
         self.assertIn("CITATION CORRECTION", self.writer.call_args.args[0])
 
+    def test_citation_repair_that_still_has_unknown_ids_gets_one_fresh_draft(self):
+        """Akumal: the guided repair kept the unregistered ID, and one fresh
+        draft from the same grounded packet was what recovered the city."""
+        invalid = editorial()
+        invalid["sections"][0]["paragraphs"][0]["source_ids"] = ["invented-id"]
+        self.writer.side_effect = [json.dumps(invalid), json.dumps(invalid),
+                                   json.dumps(editorial())]
+
+        content = self.build()
+
+        self.assertIn("daily errands close by", content)
+        self.assertEqual(self.writer.call_count, 3)
+        self.assertIn("CITATION CORRECTION", self.writer.call_args_list[1].args[0])
+        # The recovery is a fresh generation from the packet, not a third
+        # guided correction that carries the bad draft forward.
+        recovery = self.writer.call_args_list[2].args[0]
+        self.assertNotIn("CITATION CORRECTION", recovery)
+        self.assertNotIn("FIRST DRAFT", recovery)
+        self.assertEqual(json.loads(recovery.split("\nEVIDENCE:\n")[1])["city"], "Tulum")
+
+    def test_fresh_draft_recovery_is_bounded_and_fails_closed(self):
+        invalid = editorial()
+        invalid["sections"][0]["paragraphs"][0]["source_ids"] = ["invented-id"]
+        self.writer.side_effect = [json.dumps(invalid), json.dumps(invalid),
+                                   json.dumps(invalid)]
+
+        with self.assertRaisesRegex(guides.WixCityGuideError, "unknown source ID"):
+            self.build()
+
+        # Initial draft + citation correction + exactly one fresh draft.
+        self.assertEqual(self.writer.call_count, 3)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_only_unknown_source_ids_earn_the_fresh_draft(self):
+        invalid = editorial()
+        invalid["sections"][0]["paragraphs"][0]["source_ids"] = ["invented-id"]
+        # A different defect in the repaired draft must fail closed rather than
+        # earn the citation-specific fresh draft.
+        broken = {"sections": [{"heading": "Only one", "paragraphs": [
+            {"text": "A single paragraph.", "source_ids": []}]}]}
+        self.writer.side_effect = [json.dumps(invalid), json.dumps(broken)]
+
+        with self.assertRaises(guides.WixCityGuideError):
+            self.build()
+
+        self.assertEqual(self.writer.call_count, 2)
+
     def test_background_prose_does_not_repeat_packet_provenance_or_research_date(self):
         content = self.build()
         soup = BeautifulSoup(content, "html.parser")
