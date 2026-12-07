@@ -54,6 +54,10 @@ FIELD_MAPPING = {
 # CLASS: GEMINI REWRITER
 
 
+class IncompleteCompletion(RuntimeError):
+    """The provider returned partial content; it must not become listing copy."""
+
+
 class GeminiRewriter:
     # A listing section is a few hundred words of HTML at most. The budget must be
     # explicit: an omitted `max_tokens` is read by providers as the model maximum
@@ -134,17 +138,29 @@ class GeminiRewriter:
         `llm_chain.chat` kept working because it sends an explicit budget. This
         is that same canonical path; a failed call raises so `_generate` can
         return empty copy instead of inventing any.
+
+        A capped call can still stop mid-sentence with nonempty content and
+        `finish_reason='length'`. That is truncated copy, not a listing, so it is
+        rejected here rather than passed on as if complete. `content_filter` is
+        rejected for the same reason: the answer is known to be partial.
         """
         from . import llm_chain
 
-        payload = {"max_tokens": self.MAX_OUTPUT_TOKENS}
-        if self.extra_body:
-            payload.update(self.extra_body)
+        payload = dict(self.extra_body or {})
+        # Assign last: a caller's extra_body must not raise the enforced budget.
+        payload["max_tokens"] = self.MAX_OUTPUT_TOKENS
         response, _provider = llm_chain.chat(
             messages=[{"role": "user", "content": prompt}],
             payload=payload,
             timeout=self.REQUEST_TIMEOUT,
         )
+        choices = response.get("choices") or [{}]
+        finish_reason = (choices[0] or {}).get("finish_reason")
+        if finish_reason in {"length", "content_filter"}:
+            raise IncompleteCompletion(
+                f"completion stopped early (finish_reason={finish_reason!r}); "
+                "refusing partial listing copy"
+            )
         return llm_chain.content_of(response)
 
     def _get_type_context(self, listing_type: str) -> str:

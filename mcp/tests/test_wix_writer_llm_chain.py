@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from unittest import mock
 
+import pytest
+
 from mcp_server import llm_chain, wix_writer
 
 
-def _response(content: str) -> dict:
-    return {"choices": [{"message": {"content": content}}]}
+def _response(content: str, finish_reason: str | None = None) -> dict:
+    return {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
 
 
 def _rewriter(**kwargs) -> wix_writer.GeminiRewriter:
@@ -51,6 +53,39 @@ def test_extra_body_is_forwarded_without_replacing_the_budget():
     payload = chat.call_args.kwargs["payload"]
     assert payload["max_tokens"] == wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS
     assert payload["thinking"] == {"type": "disabled"}
+
+
+def test_extra_body_cannot_raise_the_enforced_budget():
+    rewriter = _rewriter(extra_body={"max_tokens": 131000})
+    with mock.patch.object(
+        llm_chain, "chat", return_value=(_response("x"), object())
+    ) as chat:
+        rewriter._complete("PROMPT")
+
+    assert chat.call_args.kwargs["payload"]["max_tokens"] == (
+        wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS
+    )
+
+
+def test_truncated_nonempty_content_is_not_passed_on():
+    """A capped call can stop mid-sentence; partial HTML is not listing copy."""
+    rewriter = _rewriter()
+    with mock.patch.object(
+        llm_chain, "chat",
+        return_value=(_response("<p>half a sentence", "length"), object()),
+    ):
+        with pytest.raises(wix_writer.IncompleteCompletion):
+            rewriter._complete("PROMPT")
+        assert rewriter._generate("PROMPT") == ""
+
+
+def test_content_filtered_content_is_not_passed_on():
+    rewriter = _rewriter()
+    with mock.patch.object(
+        llm_chain, "chat",
+        return_value=(_response("<p>partial", "content_filter"), object()),
+    ):
+        assert rewriter._generate("PROMPT") == ""
 
 
 def test_generate_cleans_html_from_the_shared_chain():
