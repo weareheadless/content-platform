@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from datetime import datetime, timezone
 import copy
 
@@ -116,6 +118,32 @@ def _regional_research(jobs):
             "generated_at": min(p["generated_at"] for p in packets),
             "regional_packets": packets, "sources": sources, "news": news,
             "news_window_days": 30, "scope": "Regional synthesis; not new independent research"}
+
+
+def _write_report_atomically(path: Path, report: dict) -> None:
+    """Write the run report so a concurrent reader never sees partial JSON.
+
+    The weekly monitor reads this file while the guide job may still be
+    finishing, so the report is written to a sibling temp file and moved into
+    place with ``os.replace`` (atomic on the same filesystem).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle_fd, temporary = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp",
+    )
+    try:
+        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -230,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             report["completion_status"] = "failed"
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
     if args.report:
-        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_report_atomically(args.report, report)
     return 2 if failed else 0
 
 

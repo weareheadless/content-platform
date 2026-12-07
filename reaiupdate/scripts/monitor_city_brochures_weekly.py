@@ -39,6 +39,13 @@ def _timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _status_label(value: Any, *, missing: str = "no status") -> str:
+    """Render a report status safely, even when it is not a string."""
+    if value is None or value == "":
+        return missing
+    return value if isinstance(value, str) else str(value)
+
+
 def _read_json(path: Path) -> dict | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -148,6 +155,33 @@ def _weekly_lock_held(path: Path) -> bool:
         return False
 
 
+def _age_hours(epoch_seconds: float | None, now: datetime) -> float | None:
+    """Age in hours, rejecting a missing or future timestamp.
+
+    A future timestamp is not a usable age: trusting it would keep a run in
+    ``in_progress`` until the clock caught up, so it is treated as unknown.
+    """
+    if epoch_seconds is None:
+        return None
+    age = (now.timestamp() - epoch_seconds) / 3600
+    return age if age >= 0 else None
+
+
+def _lock_age_hours(path: Path, now: datetime) -> float | None:
+    """Run age from the lock file itself when the summary has no usable start.
+
+    The wrapper opens the lock with a truncating redirect when it starts, so the
+    file's mtime approximates the run start. Returns None when it cannot be read
+    or lies in the future, so the caller can fall back or alert instead of
+    reporting progress forever.
+    """
+    try:
+        modified = path.stat().st_mtime
+    except OSError:
+        return None
+    return _age_hours(modified, now)
+
+
 def inspect_health(
     summary_path: Path = DEFAULT_SUMMARY,
     *,
@@ -174,20 +208,43 @@ def inspect_health(
 
     lock_held = _weekly_lock_held(lock_path)
     started = _timestamp(summary.get("started_at"))
-    run_age_hours = ((now - started).total_seconds() / 3600) if started else None
-    if lock_held and summary.get("completed") is not True:
-        if run_age_hours is None or run_age_hours <= max_run_hours:
+    run_age_hours = _age_hours(started.timestamp(), now) if started else None
+    # The scheduled wrapper holds this lock across its whole chain, not only the
+    # research step: it finishes the research summary, then runs the Wix guides
+    # and the Blog article under the same lock. A held lock is therefore an
+    # active wrapper even when the summary already says `completed`, and the
+    # guide report may legitimately be absent or mid-write. Report progress
+    # inside the runtime limit; a lock held past it is a stuck wrapper and still
+    # alerts.
+    if lock_held:
+        # Prefer the lock file's own age: it is stamped when this wrapper starts,
+        # before the research summary is rewritten, so it is the reliable run age
+        # while the wrapper waits for the market-data lock and the only summary on
+        # disk is the previous week's. Fall back to the summary age when the lock
+        # has no usable mtime; if neither is usable, alert rather than report
+        # progress forever.
+        lock_age_hours = _lock_age_hours(lock_path, now)
+        age_hours = lock_age_hours if lock_age_hours is not None else run_age_hours
+        if age_hours is None:
+            return {
+                "status": "alert", "checked_at": now.isoformat(),
+                "summary_path": str(summary_path), "lock_held": True,
+                "run_age_hours": None,
+                "issues": ["weekly run holds its lock but has no usable start time"],
+                "summary": summary,
+            }
+        if age_hours <= max_run_hours:
             return {
                 "status": "in_progress", "checked_at": now.isoformat(),
                 "summary_path": str(summary_path), "lock_held": True,
-                "run_age_hours": round(run_age_hours, 2) if run_age_hours is not None else None,
+                "run_age_hours": round(age_hours, 2),
                 "issues": [], "summary": summary,
             }
         return {
             "status": "alert", "checked_at": now.isoformat(),
             "summary_path": str(summary_path), "lock_held": True,
-            "run_age_hours": round(run_age_hours, 2),
-            "issues": [f"weekly run has held its lock for {run_age_hours:.1f} hours"],
+            "run_age_hours": round(age_hours, 2),
+            "issues": [f"weekly run has held its lock for {age_hours:.1f} hours"],
             "summary": summary,
         }
 
@@ -253,24 +310,84 @@ def inspect_health(
                 and not (row.get("city_page_staging") or {}).get("published_item")):
             issues.append(f"{row.get('city') or row.get('slug')}: live publish was not verified")
 
-    # The scheduled wrapper runs the exact eight Wix guides independently of
-    # Webflow listing gates; regional results have no Webflow city row.
+    # The scheduled wrapper runs the required Wix guides (EN + ES)
+    # independently of Webflow listing gates; regional results have no Webflow
+    # city row. The guide report is the only evidence the guides were refreshed,
+    # so an absent, unreadable, stale, failed or per-city incomplete report must
+    # every time surface a concrete reason — never be silently accepted.
+    from reaiupdate.webflow.wix_city_guides import REQUIRED_CITIES, _city_key
     guide_path = summary_path.parent / "wix_city_guides_weekly_run.json"
     guide_report = _read_json(guide_path)
-    if guide_report is not None:
-        from reaiupdate.webflow.wix_city_guides import REQUIRED_CITIES
-        rows = guide_report.get("results") or []
-        if [row.get("city") for row in rows if isinstance(row, dict)] != list(REQUIRED_CITIES):
+    if guide_report is None:
+        issues.append("Wix City Guides: weekly report is missing")
+    elif guide_report.get("_read_error"):
+        issues.append(
+            f"Wix City Guides: weekly report is unreadable ({guide_report['_read_error']})"
+        )
+    else:
+        raw_results = guide_report.get("results")
+        if isinstance(raw_results, list):
+            rows = [row for row in raw_results if isinstance(row, dict)]
+        else:
+            # `results` present but the wrong shape (number, object, string) is
+            # malformed, not an empty report: say so instead of crashing on it.
+            issues.append("Wix City Guides: weekly report has no usable results list")
+            rows = []
+        if [str(row.get("city") or "") for row in rows] != list(REQUIRED_CITIES):
             issues.append("Wix City Guides: weekly report does not cover the exact required cities")
+        if guide_report.get("completion_status") != "success":
+            issues.append(
+                "Wix City Guides: weekly report status is "
+                f"{guide_report.get('completion_status') or 'unknown'}"
+            )
         completed = _timestamp(guide_report.get("completed_at"))
         if (not completed or not -3600 <= (now - completed).total_seconds() <= max_age_hours * 3600
                 or guide_report.get("mode") != "apply"):
             issues.append("Wix City Guides: no current completed apply report")
-        for row in rows:
-            if not isinstance(row, dict):
+        # A prior week's report can still sit inside the age window on Monday
+        # morning (last week's run was ~168h ago) and look current even though
+        # this week's wrapper died after the research step. The report must not
+        # predate the current run: compare against the research summary's start,
+        # falling back to its completion timestamp when the start is unusable.
+        run_started = (_timestamp(summary.get("started_at"))
+                       or _timestamp(summary.get("completed_at")))
+        if completed and run_started and completed < run_started:
+            issues.append(
+                "Wix City Guides: weekly report predates the current run "
+                f"(guide {guide_report.get('completed_at')}, "
+                f"run {summary.get('started_at') or summary.get('completed_at')})"
+            )
+        by_city = {_city_key(row.get("city")): row for row in rows if row.get("city")}
+        for city in REQUIRED_CITIES:
+            row = by_city.get(_city_key(city))
+            if row is None:
+                issues.append(f"{city}: missing from the Wix City Guide report")
                 continue
-            if row.get("status") not in {"updated", "unchanged"} or row.get("verified") is not True:
-                issues.append(f"{row.get('city')}: Wix City Guide {row.get('status') or 'unverified'}")
+            status = row.get("status")
+            # A dict/list status cannot be hashed for set membership; only a
+            # string can name a known state, anything else is surfaced safely.
+            if not isinstance(status, str) or status not in {"updated", "unchanged"}:
+                detail = str(row.get("error") or "").strip()
+                issues.append(
+                    f"{city}: Wix City Guide {_status_label(status)}"
+                    + (f" ({detail})" if detail else "")
+                )
+            elif row.get("verified") is not True:
+                issues.append(f"{city}: Wix City Guide was written but not verified")
+            spanish = row.get("spanish")
+            if isinstance(spanish, dict):
+                spanish_status = spanish.get("status")
+                spanish_detail = str(spanish.get("error") or "").strip()
+            elif spanish is None:
+                spanish_status, spanish_detail = None, ""
+            else:
+                # A number, list or string here is malformed Spanish evidence.
+                spanish_status, spanish_detail = "malformed", ""
+            if not isinstance(spanish_status, str) or spanish_status not in {"updated", "unchanged"}:
+                issues.append(
+                    f"{city}: Wix City Guide Spanish {_status_label(spanish_status, missing='missing')}"
+                    + (f" ({spanish_detail})" if spanish_detail else "")
+                )
 
     # The Susi Wix Blog article is the last step of the same weekly wrapper. A
     # blocked fact-check or a failed source-link review leaves the previous
