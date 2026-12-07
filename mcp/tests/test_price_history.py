@@ -151,7 +151,14 @@ class ChangeTest(unittest.TestCase):
         self.assertEqual(summary["change_pct"], 7.5)
         self.assertEqual(summary["per_sqm"]["price_2_bed"][1]["value"], 86_000)
 
-    def test_a_misread_step_is_marked_and_kept_out_of_the_headline(self):
+    def test_a_misread_step_is_marked_but_still_in_the_headline(self):
+        """A flagged step is still a difference between the two points.
+
+        It used to be dropped from the median, which left the headline to
+        whatever was left: bespoke's penthouse rose 65% while four typologies
+        held, and the page said 0.0% — "prices held". The flag says the step
+        may be a misread; the figure has to describe the two points.
+        """
         conv = mock.patch.object(price_history.currency, "convert",
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
@@ -164,7 +171,9 @@ class ChangeTest(unittest.TestCase):
                                                                            "price_3_bed": 73_500}}),
                                          approved_at="2026-02-01")
         self.assertEqual(moved["suspect_typologies"], ["price_2_bed"])
-        self.assertEqual(moved["change_pct"], 5.0)
+        # Median of +100% and +5%, the typologies present in both points.
+        self.assertEqual(moved["change_pct"], 52.5)
+        self.assertEqual(price_history.summary("d")["compared_typologies"], 2)
 
     def test_no_trustworthy_price_per_sqm_is_no_point(self):
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), \
@@ -428,6 +437,73 @@ class OverlayTest(_TempDbCase):
                          {"computed_points": 99})
         self.assertEqual(result["development"]["price_history"],
                          catalog._price_history("d"))
+
+
+class HeadlineTest(_TempDbCase):
+    """The headline is the median across the typologies the two points share.
+
+    bespoke's two points disagreed about the penthouse (3,303.01 → 5,459.06
+    USD/m²) and held everywhere else; the headline said 0.0% because the one
+    typology that moved was flagged and dropped.
+    """
+
+    def _point(self, approved_at, values, *, revision_id):
+        db.get_conn().execute(
+            "INSERT INTO listing_price_history"
+            " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents,"
+            "  method, unit_counts, compared_typologies, suspect_typologies)"
+            " VALUES ('d',?,?,?,?,'computed',?,0,'[]')",
+            (approved_at, revision_id,
+             json.dumps({key: {"value": value, "currency": "USD", "usd": value}
+                         for key, value in values.items()}),
+             json.dumps([f"Sheet | {approved_at}"]),
+             json.dumps({key: 3 for key in values})))
+        db.get_conn().commit()
+
+    def test_a_differing_series_reports_the_median_across_compared_typologies(self):
+        self._point("2026-10-08", {"penthouse": 3_303.01, "price_2_bed": 7_139.04},
+                    revision_id=1)
+        self._point("2026-12-01", {"penthouse": 5_459.06, "price_2_bed": 7_139.04},
+                    revision_id=2)
+
+        summary = price_history.summary("d")
+
+        self.assertEqual(summary["computed_points"], 2)
+        self.assertEqual(summary["compared_typologies"], 2)
+        # Median of the penthouse's +65.28% and the flat typology's 0.00%.
+        self.assertEqual(summary["change_pct"], 32.64)
+        self.assertTrue(summary["clear_change"])
+        self.assertEqual(price_history.per_sqm_change(
+            {"penthouse": {"value": 3_303.01, "currency": "USD", "usd": 3_303.01},
+             "price_2_bed": {"value": 7_139.04, "currency": "USD", "usd": 7_139.04}},
+            {"penthouse": {"value": 5_459.06, "currency": "USD", "usd": 5_459.06},
+             "price_2_bed": {"value": 7_139.04, "currency": "USD", "usd": 7_139.04}},
+        )["suspect"], ["penthouse"])
+
+    def test_identical_points_report_no_change(self):
+        self._point("2026-10-08", {"penthouse": 3_303.01, "price_2_bed": 7_139.04},
+                    revision_id=1)
+        self._point("2026-12-01", {"penthouse": 3_303.01, "price_2_bed": 7_139.04},
+                    revision_id=2)
+
+        summary = price_history.summary("d")
+
+        self.assertEqual(summary["change_pct"], 0.0)
+        self.assertFalse(summary["clear_change"])
+        self.assertEqual(summary["compared_typologies"], 2)
+
+    def test_the_payload_publishes_the_same_computed_point_count(self):
+        from mcp_server import catalog
+
+        self._point("2026-10-08", {"penthouse": 3_303.01}, revision_id=1)
+        self._point("2026-12-01", {"penthouse": 5_459.06}, revision_id=2)
+
+        summary = price_history.summary("d")
+        payload = catalog._price_history("d")
+
+        self.assertEqual(summary["computed_points"], 2)
+        self.assertEqual(payload["computed_points"], summary["computed_points"])
+        self.assertEqual(len(payload["history"]), 2)
 
 
 if __name__ == "__main__":

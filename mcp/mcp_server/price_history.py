@@ -83,8 +83,10 @@ PER_SQM_BANDS = {"USD": (1_000.0, 15_000.0), "MXN": (20_000.0, 300_000.0)}
 # from such a row; anything else is a legacy `estimate` and is never displayed.
 COMPUTED_MARKERS = ("computed from units", "deterministic markdown price/sqm")
 # A step larger than this in one typology between consecutive approvals is far
-# more likely a misread than a repricing; it is kept but marked, and left out of
-# the headline change.
+# more likely a misread than a repricing; it is kept but marked. The mark does
+# not remove it from the headline: a figure computed from two points has to
+# describe both of them, and dropping the only typology that moved reported
+# 0.0% ("prices held") for a development whose penthouse had risen 65%.
 SUSPECT_STEP = 0.40
 # Re-reading one unchanged price list gives price-per-m² figures up to ~4-5%
 # apart (woha's 09-03 sheet: 116,404 then 121,377 MXN/m²), because the figure is
@@ -210,6 +212,14 @@ def per_sqm_change(before: dict, now: dict) -> dict:
     Returns the median change in the developer's own currency (`native`), the
     same in USD at each point's stored rate (`usd`), and the typologies whose
     step is too large to trust (`suspect`).
+
+    Every compared typology counts towards the median. A step over
+    ``SUSPECT_STEP`` is flagged, but dropping it left the median to whatever
+    was left: bespoke's penthouse rose 65% between its two points while four
+    typologies held, and the headline said 0.0% — "prices held" — when the only
+    thing the two points disagreed about was the largest move. The flag is
+    what says the step may be a misread; the figure still has to describe the
+    two points it was computed from.
     """
     native, usd, suspect = [], [], []
     for key, point in now.items():
@@ -219,7 +229,6 @@ def per_sqm_change(before: dict, now: dict) -> dict:
         step = (point["value"] - prior["value"]) / prior["value"]
         if abs(step) > SUSPECT_STEP:
             suspect.append(key)
-            continue
         native.append(step)
         if prior.get("usd") and point.get("usd"):
             usd.append((point["usd"] - prior["usd"]) / prior["usd"])
@@ -380,9 +389,9 @@ def summary(dev_slug: str) -> dict:
     the record, but they were built from the model's own per-m² reading and
     must not draw a line or move a headline. The headline is the median change
     across typologies present in both the first and the last computed point;
-    with fewer than two computed points there is no change to report.
-    Steps marked suspect are excluded from the headline, so one misread price
-    list does not read as a market move.
+    with fewer than two computed points there is no change to report. A step
+    marked suspect is still in that median and is listed in the point's own
+    `suspect_typologies`, so a reader can see which typologies it came from.
     """
     rows = [row for row in history(dev_slug) if row.get("method") == "computed"]
     if not rows:
@@ -412,6 +421,10 @@ def summary(dev_slug: str) -> dict:
                          if len(rows) > 1 else None),
         "compared_typologies": change["compared"],
         "points": len(rows),
+        # The same count the listing payload publishes: a consumer charts a
+        # series only when there are at least two computed points, and it reads
+        # this number, not the length of any one list.
+        "computed_points": len(rows),
         "trusted_points": len(trusted),
         "per_sqm": series,
     }

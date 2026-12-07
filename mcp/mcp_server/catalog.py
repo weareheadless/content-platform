@@ -743,7 +743,7 @@ def _price_history(slug: str) -> dict:
             for row in price_history.history(slug)
             if row.get("method") == "computed"
         ]
-        return {**summary, "history": points, "computed_points": len(points)}
+        return {**summary, "history": points}
     except Exception:  # noqa: BLE001 - history never blocks a listing read
         log.exception("price history not available for %s", slug)
         return {}
