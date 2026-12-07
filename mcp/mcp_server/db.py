@@ -13,16 +13,21 @@ only by the crawler / scanner / extractor scripts and read by the MCP server.
 """
 import json
 import hashlib
+import logging
+import os
 import re
 import sqlite3
 import threading
 import time
 import unicodedata
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config
+
+log = logging.getLogger(__name__)
 
 # sqlite3 is thread-safe per-connection; the MCP server may serve concurrent
 # requests, so each thread gets its own connection.
@@ -76,6 +81,90 @@ def transaction():
     except Exception:
         conn.rollback()
         raise
+
+
+class LockUnavailable(RuntimeError):
+    """A short-lived catalog lock was not acquired within its bounded wait."""
+
+
+@contextmanager
+def media_folder_lock(site_id: str, folder_name: str, *,
+                      wait_seconds: float = 60.0,
+                      lease_seconds: float = 120.0):
+    """Serialize the find-or-create of one Wix Media Manager folder.
+
+    The lock is one row in `media_folder_locks`, written inside a
+    ``BEGIN IMMEDIATE`` transaction so two processes cannot both create it. The
+    transaction is committed immediately: the row, not a held SQLite
+    transaction, is the lock, so the caller can make the Wix calls that the
+    lock protects without blocking every other catalog writer. A row past
+    ``expires_at`` is taken over, so a crashed process cannot wedge a folder
+    forever.
+
+    Raises :class:`LockUnavailable` when the bounded wait passes without the
+    lock; the caller must then fail rather than create a second folder.
+    """
+    folder_name = str(folder_name or "").strip()
+    if not folder_name:
+        raise ValueError("a folder name is required to lock a Wix media folder")
+    site_id = str(site_id or "")
+    owner = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    delay = 0.05
+    while True:
+        conn = get_conn()
+        if conn.in_transaction:
+            raise LockUnavailable(
+                "the catalog connection is inside an open transaction; the "
+                "media-folder lock needs its own short transaction"
+            )
+        now = datetime.now(timezone.utc)
+        acquired = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """DELETE FROM media_folder_locks
+                   WHERE site_id=? AND folder_name=? AND expires_at<=?""",
+                (site_id, folder_name, now.isoformat()),
+            )
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO media_folder_locks
+                   (site_id, folder_name, owner, acquired_at, expires_at)
+                   VALUES (?,?,?,?,?)""",
+                (site_id, folder_name, owner, now.isoformat(),
+                 (now + timedelta(seconds=max(1.0, lease_seconds))).isoformat()),
+            )
+            acquired = cursor.rowcount == 1
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            acquired = False
+        if acquired:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LockUnavailable(
+                f"could not lock Wix media folder {folder_name!r} within "
+                f"{wait_seconds:g}s; another sync is creating it"
+            )
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.5)
+    try:
+        yield
+    finally:
+        try:
+            conn = get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """DELETE FROM media_folder_locks
+                   WHERE site_id=? AND folder_name=? AND owner=?""",
+                (site_id, folder_name, owner),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            # The lease expires on its own; never mask the caller's error.
+            log.warning("Could not release the Wix media-folder lock for %r", folder_name)
 
 
 def _require(value: str, allowed: set[str], label: str) -> str:
@@ -770,6 +859,17 @@ def init_db() -> None:
             created_at    TEXT NOT NULL,
             updated_at    TEXT NOT NULL,
             PRIMARY KEY (site_id, dev_slug, source_key)
+        );
+        /* One short-lived advisory lock per (site, folder name) so two syncs
+           cannot both find no project folder and both create one. The row is
+           the lock; the writing transaction is committed immediately. */
+        CREATE TABLE IF NOT EXISTS media_folder_locks (
+            site_id     TEXT NOT NULL,
+            folder_name TEXT NOT NULL,
+            owner       TEXT NOT NULL,
+            acquired_at TEXT NOT NULL,
+            expires_at  TEXT NOT NULL,
+            PRIMARY KEY (site_id, folder_name)
         );
         CREATE TABLE IF NOT EXISTS wix_content_cache (
             dev_slug        TEXT PRIMARY KEY REFERENCES developments(slug) ON DELETE CASCADE,

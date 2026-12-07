@@ -317,6 +317,11 @@ WIX_SYNC_ENABLED = os.getenv(
 # other queued work meanwhile; the remainder stays queued for the next window.
 # Operator-triggered syncs are never paced. 0 or negative disables the cap.
 WIX_AUTOMATIC_UPDATES_PER_DAY = int(os.getenv("MCP_WIX_AUTOMATIC_UPDATES_PER_DAY", "25"))
+# How long a sync waits for another sync that is creating the same Wix Media
+# Manager folder. On timeout it fails instead of creating a duplicate folder.
+WIX_MEDIA_FOLDER_LOCK_WAIT_SECONDS = float(
+    os.getenv("MCP_WIX_MEDIA_FOLDER_LOCK_WAIT_SECONDS", "60")
+)
 WIX_API_BASE = os.getenv("WIX_API_BASE", "https://www.wixapis.com").rstrip("/")
 WIX_SITE_BASE_URL = os.getenv("WIX_SITE_BASE_URL", "https://www.susimacdonald.com").rstrip("/")
 

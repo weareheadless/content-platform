@@ -1037,8 +1037,30 @@ def _wix_media_folder_name(dev: dict) -> str:
 
 
 def _ensure_wix_media_folder(dev: dict, headers: dict) -> str:
-    """Find or create one project folder under the site's Media Manager root."""
+    """Find or create one project folder under the site's Media Manager root.
+
+    Finding and creating are one critical section across processes: two syncs
+    of the same development used to both see no folder and both create one
+    (Petrus, 2026-12-04), after which every later sync refused the duplicate.
+    The catalog row lock serializes only these two Wix calls — never the
+    uploads or generation that follow.
+    """
     folder_name = _wix_media_folder_name(dev)
+    try:
+        with db.media_folder_lock(
+            config.WIX_LISTINGS_SITE_ID, folder_name,
+            wait_seconds=config.WIX_MEDIA_FOLDER_LOCK_WAIT_SECONDS,
+        ):
+            return _find_or_create_wix_media_folder(dev, headers, folder_name)
+    except db.LockUnavailable as exc:
+        raise WixSyncError(
+            f"could not take the shared lock for Wix Media Manager folder "
+            f"{folder_name!r}; nothing was created, try the sync again ({exc})"
+        ) from exc
+
+
+def _find_or_create_wix_media_folder(dev: dict, headers: dict,
+                                     folder_name: str) -> str:
     response = _request(
         requests.post,
         f"{config.WIX_API_BASE}/site-media/v1/folders/search",
@@ -1046,16 +1068,18 @@ def _ensure_wix_media_folder(dev: dict, headers: dict) -> str:
         json={"rootFolder": "MEDIA_ROOT", "search": folder_name,
               "paging": {"limit": 100}},
     )
-    matches = [
+    matches = _unique_media_folders([
         folder for folder in (response.get("folders") or [])
         if str(folder.get("displayName") or "").strip().casefold() == folder_name.casefold()
         and str(folder.get("parentFolderId") or "media-root") == "media-root"
         and str(folder.get("state") or "OK").upper() != "DELETED"
-    ]
+    ])
     if len(matches) > 1:
-        raise WixSyncError(
-            f"multiple root Media Manager folders are named {folder_name!r}; review Wix folders"
-        )
+        matches = [_resolve_duplicate_media_folders(
+            matches, headers,
+            folder_name=folder_name,
+            cached_file_ids=_cached_wix_media_file_ids(dev),
+        )]
     if matches:
         folder_id = matches[0].get("id") or matches[0].get("_id")
         if folder_id:
@@ -1074,6 +1098,164 @@ def _ensure_wix_media_folder(dev: dict, headers: dict) -> str:
     if str(folder.get("displayName") or folder_name).strip().casefold() != folder_name.casefold():
         raise WixSyncError("Wix returned an unexpected Media Manager folder name")
     return str(folder_id)
+
+
+def _unique_media_folders(folders: list[dict]) -> list[dict]:
+    """Drop repeated search hits, keeping the first appearance of each id."""
+    seen: set[str] = set()
+    result = []
+    for folder in folders:
+        folder_id = str(folder.get("id") or folder.get("_id") or "")
+        if not folder_id or folder_id in seen:
+            continue
+        seen.add(folder_id)
+        result.append(folder)
+    return result
+
+
+def _cached_wix_media_file_ids(dev: dict) -> set[str]:
+    """Media file IDs this development's sync is about to reuse."""
+    dev_slug = str(dev.get("slug") or "").strip()
+    if not dev_slug:
+        return set()
+    result = set()
+    for cached in db.list_wix_media_cache(
+        dev_slug, site_id=config.WIX_LISTINGS_SITE_ID,
+    ):
+        file_data = cached.get("file") or {}
+        file_id = file_data.get("id") or file_data.get("_id")
+        if file_id:
+            result.add(str(file_id))
+    return result
+
+
+def _list_wix_folder_files(folder_id: str, headers: dict) -> list[dict]:
+    """Read every file directly inside one Media Manager folder."""
+    files: list[dict] = []
+    cursor = ""
+    while True:
+        params = {"parentFolderId": folder_id, "paging.limit": 100}
+        if cursor:
+            params["cursor"] = cursor
+        response = _request(
+            requests.get,
+            f"{config.WIX_API_BASE}/site-media/v1/files",
+            headers=headers,
+            params=params,
+        )
+        batch = response.get("files") or []
+        files.extend(batch)
+        cursor = str(
+            ((response.get("nextCursor") or {}).get("cursors") or {}).get("next") or ""
+        )
+        if not cursor or not batch:
+            return files
+        if len(files) > 10000:
+            raise WixSyncError(
+                "Wix returned too many files in one Media Manager folder to compare"
+            )
+
+
+def _media_folder_created_key(folder: dict) -> tuple:
+    """Sort key for a folder's createdDate, oldest first; undated sorts last."""
+    raw = str(folder.get("createdDate") or "").strip()
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return (1, 0.0, raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (0, parsed.timestamp(), raw)
+
+
+def _same_media_folder_created(left: dict, right: dict) -> bool:
+    left_key = _media_folder_created_key(left)
+    right_key = _media_folder_created_key(right)
+    if left_key[0] != right_key[0]:
+        return False
+    if left_key[0] == 0:
+        return left_key[1] == right_key[1]
+    return left_key[2] == right_key[2]
+
+
+def _resolve_duplicate_media_folders(matches: list[dict], headers: dict, *,
+                                     folder_name: str,
+                                     cached_file_ids: set[str] | None = None) -> dict:
+    """Choose one of several root folders with the same display name.
+
+    The code can decide this honestly without a human:
+    1. the folder that already holds the cached files this sync will reuse, if
+       exactly one does;
+    2. otherwise the folder with the most files, ties broken by the oldest
+       createdDate.
+    Every duplicate id and the chosen id are logged once. Only two folders with
+    the same file count and the same createdDate are genuinely
+    indistinguishable, and only then does the sync raise. Nothing in Wix is
+    renamed or deleted here.
+    """
+    cached = {str(file_id) for file_id in (cached_file_ids or set()) if file_id}
+    inventories: dict[str, list[dict]] = {}
+    for folder in matches:
+        folder_id = str(folder.get("id") or folder.get("_id") or "")
+        if folder_id:
+            inventories[folder_id] = _list_wix_folder_files(folder_id, headers)
+    duplicate_ids = [str(folder.get("id") or folder.get("_id") or "") for folder in matches]
+
+    if cached:
+        holding = [
+            folder for folder in matches
+            if cached & {
+                str(file.get("id") or file.get("_id") or "")
+                for file in inventories.get(
+                    str(folder.get("id") or folder.get("_id") or ""), [],
+                )
+            }
+        ]
+        if len(holding) == 1:
+            chosen = holding[0]
+            chosen_id = str(chosen.get("id") or chosen.get("_id") or "")
+            log.warning(
+                "Multiple root Media Manager folders are named %r (ids: %s); "
+                "using %s because it holds this sync's cached files",
+                folder_name, ", ".join(duplicate_ids), chosen_id,
+            )
+            return chosen
+
+    ranked = sorted(
+        matches,
+        key=lambda folder: (
+            -len(inventories.get(str(folder.get("id") or folder.get("_id") or ""), [])),
+            _media_folder_created_key(folder),
+        ),
+    )
+    chosen = ranked[0]
+    chosen_id = str(chosen.get("id") or chosen.get("_id") or "")
+    chosen_files = inventories.get(chosen_id, [])
+    indistinguishable = [
+        folder for folder in matches
+        if str(folder.get("id") or folder.get("_id") or "") != chosen_id
+        and len(inventories.get(str(folder.get("id") or folder.get("_id") or ""), []))
+        == len(chosen_files)
+        and _same_media_folder_created(folder, chosen)
+    ]
+    if indistinguishable:
+        log.warning(
+            "Multiple root Media Manager folders are named %r and cannot be "
+            "told apart (ids: %s; %d files each, created %s)",
+            folder_name, ", ".join(duplicate_ids), len(chosen_files),
+            str(chosen.get("createdDate") or "unknown"),
+        )
+        raise WixSyncError(
+            f"multiple root Media Manager folders are named {folder_name!r} and "
+            f"are indistinguishable ({', '.join(duplicate_ids)}); review Wix folders"
+        )
+    log.warning(
+        "Multiple root Media Manager folders are named %r (ids: %s); using %s "
+        "(%d files, created %s)",
+        folder_name, ", ".join(duplicate_ids), chosen_id, len(chosen_files),
+        str(chosen.get("createdDate") or "unknown"),
+    )
+    return chosen
 
 
 def _move_wix_media_file(file_data: dict, folder_id: str, headers: dict) -> dict:

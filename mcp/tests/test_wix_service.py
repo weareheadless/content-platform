@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """Focused tests for the explicit Wix bridge."""
 import contextlib
+import threading
+import time
 import unittest
 import tempfile
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import wix_service
+from mcp_server import db, wix_service
 
 
 def setUpModule():
@@ -405,6 +407,191 @@ class WixSyncWorkflowTest(unittest.TestCase):
             request.call_args_list[1].kwargs["json"],
             {"displayName": "AAK", "parentFolderId": "media-root"},
         )
+
+    def test_media_folder_creation_is_serialized_across_threads(self):
+        """Two syncs that both see no folder must create exactly one.
+
+        Petrus (2026-12-04) got two root folders four seconds apart, then every
+        later sync refused them. The catalog row lock makes search+create one
+        critical section, so the second thread waits and then finds the first
+        thread's folder instead of creating its own.
+        """
+        dev = {"slug": "petrus", "name": "Petrus"}
+        headers = {"Authorization": "test"}
+        guard = threading.Lock()
+        folders: list[dict] = []
+        counts = {"search": 0, "create": 0}
+
+        def fake_request(method, url, *, headers, **kwargs):
+            if url.endswith("/folders/search"):
+                with guard:
+                    counts["search"] += 1
+                # Both threads would reach this before either creates if the
+                # lock were absent; that is the race being guarded.
+                time.sleep(0.1)
+                with guard:
+                    return {"folders": [dict(folder) for folder in folders]}
+            time.sleep(0.05)
+            folder = {
+                "id": "petrus-folder-id", "displayName": "Petrus",
+                "parentFolderId": "media-root",
+                "createdDate": "2026-12-07T10:00:00Z",
+            }
+            with guard:
+                counts["create"] += 1
+                folders.append(folder)
+            return {"folder": folder}
+
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        errors: list[BaseException] = []
+
+        def worker():
+            barrier.wait()
+            try:
+                results.append(wix_service._ensure_wix_media_folder(dev, headers))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+            finally:
+                db.close_conn()
+
+        with mock.patch.object(wix_service, "_request", side_effect=fake_request):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results, ["petrus-folder-id", "petrus-folder-id"])
+        self.assertEqual(counts["create"], 1)
+        self.assertEqual(len(folders), 1)
+
+    def test_media_folder_lock_is_released_after_an_exception(self):
+        dev = {"slug": "petrus", "name": "Petrus"}
+
+        def failing_request(method, url, *, headers, **kwargs):
+            if url.endswith("/folders/search"):
+                return {"folders": []}
+            raise wix_service.WixSyncError("Wix could not create the folder")
+
+        with mock.patch.object(wix_service, "_request", side_effect=failing_request):
+            with self.assertRaises(wix_service.WixSyncError):
+                wix_service._ensure_wix_media_folder(dev, {"Authorization": "t"})
+
+        # A zero wait only succeeds if the failed attempt released its row.
+        with db.media_folder_lock(
+            wix_service.config.WIX_LISTINGS_SITE_ID, "Petrus", wait_seconds=0,
+        ):
+            pass
+
+    def test_duplicate_media_folders_prefer_the_folder_with_cached_files(self):
+        matches = [
+            self._media_folder("folder-big", "2026-12-04T22:00:18Z"),
+            self._media_folder("folder-cached", "2026-12-04T22:00:22Z"),
+        ]
+        inventories = {
+            "folder-big": [{"id": f"other-{index}"} for index in range(5)],
+            "folder-cached": [{"id": "cached-file"}, {"id": "other-file"}],
+        }
+
+        def fake_request(method, url, *, headers, **kwargs):
+            return {"files": inventories[kwargs["params"]["parentFolderId"]]}
+
+        with mock.patch.object(wix_service, "_request", side_effect=fake_request), \
+             self.assertLogs("mcp_server.wix_service", level="WARNING") as logs:
+            chosen = wix_service._resolve_duplicate_media_folders(
+                matches, {"Authorization": "t"},
+                folder_name="Petrus", cached_file_ids={"cached-file"},
+            )
+
+        self.assertEqual(chosen["id"], "folder-cached")
+        message = "\n".join(logs.output)
+        self.assertIn("folder-big", message)
+        self.assertIn("folder-cached", message)
+
+    def test_duplicate_media_folders_fall_back_to_most_files_then_oldest(self):
+        matches = [
+            self._media_folder("folder-small", "2026-01-01T00:00:00Z"),
+            self._media_folder("folder-big-new", "2026-03-01T00:00:00Z"),
+            self._media_folder("folder-big-old", "2026-02-01T00:00:00Z"),
+        ]
+        inventories = {
+            "folder-small": [{"id": "small-1"}],
+            "folder-big-new": [{"id": f"new-{index}"} for index in range(5)],
+            "folder-big-old": [{"id": f"old-{index}"} for index in range(5)],
+        }
+
+        def fake_request(method, url, *, headers, **kwargs):
+            return {"files": inventories[kwargs["params"]["parentFolderId"]]}
+
+        with mock.patch.object(wix_service, "_request", side_effect=fake_request), \
+             self.assertLogs("mcp_server.wix_service", level="WARNING") as logs:
+            chosen = wix_service._resolve_duplicate_media_folders(
+                matches, {"Authorization": "t"}, folder_name="Petrus",
+            )
+
+        self.assertEqual(chosen["id"], "folder-big-old")
+        message = "\n".join(logs.output)
+        for folder_id in inventories:
+            self.assertIn(folder_id, message)
+
+    def test_duplicate_media_folders_raise_only_when_indistinguishable(self):
+        matches = [
+            self._media_folder("folder-a", "2026-12-04T22:00:18Z"),
+            self._media_folder("folder-b", "2026-12-04T22:00:18Z"),
+        ]
+        inventories = {
+            "folder-a": [{"id": f"a-{index}"} for index in range(3)],
+            "folder-b": [{"id": f"b-{index}"} for index in range(3)],
+        }
+
+        def fake_request(method, url, *, headers, **kwargs):
+            return {"files": inventories[kwargs["params"]["parentFolderId"]]}
+
+        with mock.patch.object(wix_service, "_request", side_effect=fake_request), \
+             self.assertLogs("mcp_server.wix_service", level="WARNING") as logs, \
+             self.assertRaises(wix_service.WixSyncError):
+            wix_service._resolve_duplicate_media_folders(
+                matches, {"Authorization": "t"}, folder_name="Petrus",
+            )
+
+        message = "\n".join(logs.output)
+        self.assertIn("folder-a", message)
+        self.assertIn("folder-b", message)
+
+    def test_media_folder_with_duplicates_is_resolved_instead_of_refused(self):
+        dev = {"slug": "duplicate-resolution-dev", "name": "Petrus"}
+        matches = [
+            self._media_folder("folder-old", "2026-12-04T22:00:18Z"),
+            self._media_folder("folder-new", "2026-12-04T22:00:22Z"),
+        ]
+        inventories = {
+            "folder-old": [{"id": "old-1"}],
+            "folder-new": [{"id": "new-1"}, {"id": "new-2"}],
+        }
+
+        def fake_request(method, url, *, headers, **kwargs):
+            if url.endswith("/folders/search"):
+                return {"folders": matches}
+            if url.endswith("/site-media/v1/files"):
+                return {"files": inventories[kwargs["params"]["parentFolderId"]]}
+            raise AssertionError(f"unexpected Wix write: {url}")
+
+        with mock.patch.object(wix_service, "_request", side_effect=fake_request), \
+             self.assertLogs("mcp_server.wix_service", level="WARNING"):
+            folder_id = wix_service._ensure_wix_media_folder(
+                dev, {"Authorization": "t"},
+            )
+
+        self.assertEqual(folder_id, "folder-new")
+
+    @staticmethod
+    def _media_folder(folder_id, created):
+        return {
+            "id": folder_id, "displayName": "Petrus",
+            "parentFolderId": "media-root", "createdDate": created,
+        }
 
     def test_cached_media_is_moved_to_project_folder_with_update_file_descriptor(self):
         headers = {"Authorization": "test"}
