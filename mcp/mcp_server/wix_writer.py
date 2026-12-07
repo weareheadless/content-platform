@@ -55,11 +55,19 @@ FIELD_MAPPING = {
 
 
 class GeminiRewriter:
+    # A listing section is a few hundred words of HTML at most. The budget must be
+    # explicit: an omitted `max_tokens` is read by providers as the model maximum
+    # (measured ~131k tokens), which a metered account rejects with 402 before it
+    # writes anything. The shared `llm_chain.chat` path already sends a budget.
+    MAX_OUTPUT_TOKENS = 8000
+    REQUEST_TIMEOUT = 120
+
     def __init__(self, api_key: str, *, model_name: str | None = None,
                  base_url: str = "https://openrouter.ai/api/v1",
                  extra_body: Dict | None = None):
-        from openai import OpenAI
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        # `api_key`/`base_url` stay in the signature because every caller passes
+        # them, but the key and endpoint now come from the shared `llm_chain`
+        # providers, so no second client is built here.
         self.model_name = model_name or os.getenv("LLM_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
         self.extra_body = extra_body
         
@@ -89,8 +97,7 @@ class GeminiRewriter:
 
     def _generate(self, prompt: str) -> str:
         try:
-            completion = self._complete(prompt)
-            clean_text = (completion.choices[0].message.content or "").strip()
+            clean_text = (self._complete(prompt) or "").strip()
             
             # 1. Remove Code Fences
             clean_text = clean_text.replace('```html', '').replace('```', '')
@@ -118,45 +125,27 @@ class GeminiRewriter:
             logger.error(f"Gemini Error: {e}")
             return ""
 
-    def _complete(self, prompt: str):
-        """Call the configured provider, falling through when its credit runs out.
+    def _complete(self, prompt: str) -> str:
+        """One completion from the host's shared chain, with an explicit budget.
 
-        A 402/429/401 means the vendor cannot answer, not that the prompt is
-        wrong, so the next provider is tried. Without this the whole pipeline
-        stops when one balance empties, and the failure looks like a content bug.
+        This used to keep its own OpenAI client loop over `llm_provider`, sending
+        no `max_tokens`. Providers read that as their model maximum (~131k
+        tokens) and two accounts answered 402 before generating anything, while
+        `llm_chain.chat` kept working because it sends an explicit budget. This
+        is that same canonical path; a failed call raises so `_generate` can
+        return empty copy instead of inventing any.
         """
-        from openai import OpenAI
+        from . import llm_chain
 
-        from . import llm_provider
-
-        messages = [{"role": "user", "content": prompt}]
-        chain = llm_provider.providers()
-        if not chain:
-            raise RuntimeError(
-                "no text provider is configured; set a key in "
-                f"{llm_provider.LLM_ENV_FILE}"
-            )
-
-        last: Exception | None = None
-        for provider in chain:
-            client = OpenAI(api_key=provider.api_key, base_url=provider.base_url)
-            try:
-                return client.chat.completions.create(
-                    model=provider.model,
-                    messages=messages,
-                    timeout=120,
-                    **({"extra_body": self.extra_body} if self.extra_body else {}),
-                )
-            except Exception as exc:  # noqa: BLE001 - decide by status below
-                if not llm_provider.is_provider_failure(exc):
-                    raise
-                last = exc
-                logger.warning(
-                    "text provider %s unavailable (%s); trying the next",
-                    provider.name, str(exc)[:120],
-                )
-                continue
-        raise RuntimeError(f"every text provider failed; last error: {last}")
+        payload = {"max_tokens": self.MAX_OUTPUT_TOKENS}
+        if self.extra_body:
+            payload.update(self.extra_body)
+        response, _provider = llm_chain.chat(
+            messages=[{"role": "user", "content": prompt}],
+            payload=payload,
+            timeout=self.REQUEST_TIMEOUT,
+        )
+        return llm_chain.content_of(response)
 
     def _get_type_context(self, listing_type: str) -> str:
         if listing_type == "Resale":
