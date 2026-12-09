@@ -7,14 +7,16 @@
 # job: its `wix_blog` adapter writes and reads the post back, and records a
 # receipt against the artifact hash. This script writes no content anywhere.
 #
-# Cutover (P3): after one successful disposable run, this is the only weekly
-# article path. The local CLI is still reachable with --legacy-cli for rollback,
-# pinned to the release that was running before the cutover; see
+# Cutover (P3) is not done: the new path is reachable with --service, and the
+# local CLI remains what the cron runs until one successful disposable run and
+# the host configuration it needs (CRAWLSEO_PROJECT_ID, an EDITORIAL_TOKEN that
+# may publish, the service's wix_blog adapter) are in place. Flipping the
+# default before that would stop the week's article on a missing variable; see
 # docs/editorial-weekly-lane.md.
 #
-#   run_editorial_weekly.sh                 compose + generate + publish
+#   run_editorial_weekly.sh                 the previous local-CLI invocation
+#   run_editorial_weekly.sh --service       compose + generate + publish
 #   run_editorial_weekly.sh --preflight     compose only; prints hash, pins, gaps
-#   run_editorial_weekly.sh --legacy-cli    the previous local-CLI invocation
 #
 # Editorial holds a post instead of losing the week: a held post is reported as
 # held, with the artifact still readable for review.
@@ -28,13 +30,13 @@ BRIEF="${RUNS_DIR}/weekly_brief.json"
 OUTPUT="${RUNS_DIR}/weekly_run.json"
 ERRORS="${RUNS_DIR}/weekly_run.err"
 
-MODE="generation"
+MODE="legacy"
 PREFLIGHT=0
 EXTRA=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --legacy-cli) MODE="legacy"; shift ;;
-        --preflight) PREFLIGHT=1; shift ;;
+        --service) MODE="generation"; shift ;;
+        --preflight) MODE="generation"; PREFLIGHT=1; shift ;;
         # A tenant and a project are request parameters, not configuration: this
         # is how a disposable run is addressed without a second lane.
         --tenant) EXTRA+=(--tenant "$2"); shift 2 ;;
@@ -42,9 +44,22 @@ while [[ $# -gt 0 ]]; do
         # A sandbox destination for a disposable run: the service writes the
         # artifact to its own directory and nothing reaches Wix.
         --destination-adapter) EXTRA+=(--destination-adapter "$2"); shift 2 ;;
-        *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
+        *)
+            if [[ "$1" == "--legacy-cli" ]]; then
+                # Still accepted: an operator script written before the cutover
+                # asked for the old path by name, and it is now the default.
+                MODE="legacy"; shift
+            else
+                printf 'unknown argument: %s\n' "$1" >&2; exit 2
+            fi
+            ;;
     esac
 done
+
+if [[ "${MODE}" == "legacy" && ${#EXTRA[@]} -gt 0 ]]; then
+    printf '%s\n' "--tenant/--project/--destination-adapter address the service; add --service" >&2
+    exit 2
+fi
 
 mkdir -p "${RUNS_DIR}"
 

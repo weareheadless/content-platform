@@ -3,7 +3,9 @@
 The weekly Susi article is the first lane moved onto the shared editorial
 service (plan stage P3). `bin/run_editorial_weekly.sh` is the caller, its cron
 entry is unchanged, and it no longer runs the local Editorial CLI to draft or
-publish anything.
+publish anything. The cron has not been cut over yet: it still runs the local
+CLI until one successful disposable run has happened, and the new path is the
+explicit `--service` flag.
 
 ```
 research refreshes the city packets          (unchanged, runs before this)
@@ -29,13 +31,15 @@ hash. This script never touches the site, and it never publishes on its own.
 
 | Command | What it does | Cost |
 |---|---|---|
-| `run_editorial_weekly.sh` | compose, pin, generate, poll, write the report | one article, published |
+| `run_editorial_weekly.sh` | the previous local-CLI invocation, unchanged — what cron runs today | one article, published |
+| `run_editorial_weekly.sh --service` | compose, pin, generate, poll, write the report | one article, published |
 | `run_editorial_weekly.sh --preflight` | compose, pin, write the brief it *would* send, print the digest, pins and gaps, stop before `POST /v1/generations` | nothing: no generation, no publish |
-| `run_editorial_weekly.sh --legacy-cli` | the previous local-CLI invocation, unchanged, for rollback | one article, published |
 
-`--tenant <id>` and `--project <id>` address a disposable assignment without a
-second lane; they are request parameters, not configuration. A disposable run
-also passes `--destination-adapter filesystem` (through
+`--preflight` implies `--service`. `--legacy-cli` is still accepted and means the
+same as no flag. `--tenant <id>` and `--project <id>` address a disposable
+assignment without a second lane; they are request parameters, not
+configuration, and they are refused without `--service`. A disposable run also
+passes `--destination-adapter filesystem` (through
 `run_editorial_generation.py`) so its "publish" lands in the service's artifact
 directory and nothing reaches Wix.
 
@@ -69,25 +73,33 @@ commissioned with and its idempotency key does not conflict with itself.
 
 ## Cutting over
 
-The cron entry stays as it is. The lane switches from `--legacy-cli` to the new
-caller **after one successful disposable run**, in this order:
+The cron entry stays as it is, and `run_editorial_weekly.sh` still defaults to
+the local CLI. The lane switches to the service **after one successful disposable
+run**, in this order:
 
 1. **Compose only** (proved 2026-12-09, see below):
    `run_editorial_weekly.sh --preflight --tenant cust_disposable_intake
    --project cmxfcvujg000moyz1sajxfhlx`. Read the digest, the pins and the gaps;
    confirm the brief on disk pins that digest and names no URLs.
-2. **One disposable generation**, still not a customer: the same two flags plus
-   `--destination-adapter filesystem`, with `EDITORIAL_TOKEN` set to a token the
-   service issues for that tenant. Confirm the envelope's `state`, its
-   `evidenceSource.hash` (the same digest), and `delivery.state`.
-3. **The real week**: the plain command, no flags. The report must read
-   `completion_status: "success"`, and its `manifest_hash` must match the digest
-   the preflight printed for that composition.
+2. **Evidence for a disposable tenant.** The manifest for `cust_disposable_intake`
+   carries no passage by design (it has a project, not a site), so a generation
+   would hold `needs_input` and prove nothing. Give the disposable tenant a
+   `crawlseo_site` mapping to a site that has been crawled — read-only, a test
+   fixture, not a customer's data — then compose again and confirm `passages > 0`.
+3. **One disposable generation**, still not a customer: `--service` with
+   `--tenant`, `--project` and `--destination-adapter filesystem`, with
+   `EDITORIAL_TOKEN` set to a token the service issues for that tenant. Confirm
+   the envelope's `state`, its `evidenceSource.hash` (the same digest), and
+   `delivery.state`.
+4. **The cutover**: make `--service` the default and the plain command the weekly
+   run, after one real week has read `completion_status: "success"` with a
+   `manifest_hash` matching the composition. That is one code change and no cron
+   edit.
 
-Rollback is `--legacy-cli`, pinned to the release that ran before the cutover:
-it invokes `${EDITORIAL_ROOT}/.venv/bin/editorial run` exactly as before, with
-`EDITORIAL_ROOT` defaulting to `/home/admin/editorial`. Do not run both in the
-same week — one active author per lane, and the same idempotency key in two
+Until step 4, a plain run is the old CLI: Monday's article is unchanged.
+Rollback is the reverse of step 4 — the old invocation is still this script's
+default, pinned to `EDITORIAL_ROOT` (`/home/admin/editorial`). Do not run both in
+the same week — one active author per lane, and the same idempotency key in two
 systems is two articles.
 
 ## What the host must provide
