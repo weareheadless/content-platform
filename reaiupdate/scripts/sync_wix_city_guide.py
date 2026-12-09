@@ -3,8 +3,21 @@
 
 Safe by default: the CLI performs a live Wix schema/item read and prints a
 content preview (generating and caching editorial copy when needed), but writes
-to Wix only with ``--apply``. It never creates a guide or
-changes title/pageSlug identity fields.
+to Wix only with ``--apply``. It never changes title/pageSlug identity fields.
+
+Two writers, one report:
+
+* the default path is the in-repo writer: it generates the guide from the
+  grounded city research packet, reviews it, translates it and stages both
+  locales. This is what the weekly wrapper runs;
+* ``--editorial`` asks the editorial service instead (one ``guide`` generation,
+  plus one ``translation`` with ``--spanish``) and hands the documents to the
+  Wix adapter, which only renders and delivers them. It is an explicit flag
+  until the host has the service credentials and a proof run; see
+  ``docs/editorial-city-guides.md``.
+
+Either way ``--apply``, ``--spanish``, ``--publish-site``, the dry run and the
+``--report`` JSON keep their meaning, so the health monitor reads one shape.
 """
 from __future__ import annotations
 
@@ -32,14 +45,28 @@ from reaiupdate.webflow.wix_city_guides import (  # noqa: E402
     _parse_date,
     publish_site,
     sync_existing_city_guide,
+    sync_existing_city_guide_editorial,
 )
+from reaiupdate.scripts import editorial_city_guide_lane  # noqa: E402
 from reaiupdate.scripts.monitor_city_brochures_weekly import (  # noqa: E402
     _merge_completed_recoveries,
     _read_json,
 )
+from reaiupdate.scripts.run_editorial_generation import LaneError  # noqa: E402
 
 
-def _city_jobs(summary_path: Path) -> list[dict]:
+DEFAULT_PROVIDER_URL = "https://evidence.weareheadless.com"
+DEFAULT_EDITORIAL_URL = "http://127.0.0.1:8790"
+
+
+def _city_jobs(summary_path: Path, *, require_research: bool = True) -> list[dict]:
+    """The cities this run covers, with current grounded research.
+
+    ``require_research`` is the in-repo writer's gate: it writes from the packet,
+    so a city without one cannot be written. The editorial path reads its
+    evidence from the manifest, so the packet is only carried along for the
+    report; a missing one is reported, not treated as a failed city.
+    """
     summary = _read_json(summary_path)
     summary = _merge_completed_recoveries(summary_path, summary) if summary else {}
     rows = {_city_key(row.get("city") or row.get("slug")): row
@@ -54,16 +81,25 @@ def _city_jobs(summary_path: Path) -> list[dict]:
         if not research_path.is_file():
             research_path = REPO_ROOT / "data" / f"{_city_key(city)}_city_research.json"
         if city == "Riviera Maya" and not research_path.is_file():
-            jobs.append({"city": city, "status": "failed", "error": "regional inputs pending"})
+            if require_research:
+                jobs.append({"city": city, "status": "failed", "error": "regional inputs pending"})
+            else:
+                jobs.append({"city": city, "research": None, "research_path": None,
+                             "brief_status": row.get("status")})
             continue
         try:
             research = json.loads(research_path.read_text(encoding="utf-8"))
-            _check_research(city, research)
+            if require_research:
+                _check_research(city, research)
         except (OSError, ValueError, RuntimeError) as exc:
-            jobs.append({"city": city, "status": "failed",
-                          "research_path": str(research_path),
-                          "error": str(exc) if isinstance(exc, RuntimeError) else
-                          f"research file unavailable: {type(exc).__name__}"})
+            if require_research:
+                jobs.append({"city": city, "status": "failed",
+                              "research_path": str(research_path),
+                              "error": str(exc) if isinstance(exc, RuntimeError) else
+                              f"research file unavailable: {type(exc).__name__}"})
+                continue
+            jobs.append({"city": city, "research": None, "research_path": None,
+                         "brief_status": row.get("status")})
             continue
         jobs.append({"city": city, "research": research,
                      "research_path": str(research_path), "brief_status": row.get("status")})
@@ -146,6 +182,68 @@ def _write_report_atomically(path: Path, report: dict) -> None:
         raise
 
 
+def _editorial_stage(args, job):
+    """Compose, generate and read back one city's artifact pair."""
+    return editorial_city_guide_lane.editorial_city_guide(
+        job["city"],
+        tenant=args.tenant,
+        project=args.project or os.getenv("CRAWLSEO_PROJECT_ID", ""),
+        provider_url=args.provider_url,
+        provider_token=os.getenv("EVIDENCE_PROVIDER_TOKEN", ""),
+        editorial_url=args.editorial_url,
+        editorial_token=os.getenv("EDITORIAL_TOKEN", ""),
+        spanish=bool(args.spanish),
+        poll_seconds=args.poll_seconds,
+        timeout_seconds=args.editorial_timeout_seconds,
+    )
+
+
+def _editorial_result(args, job):
+    """The city result for one editorial generation, or a held/failed report.
+
+    A held artifact stops here: the adapter is never called, so nothing is
+    written for a city the service did not let through. A failed generation is
+    the lane's failure and is reported as failed with its code, not as a hold.
+    """
+    staged = _editorial_stage(args, job)
+    editorial = {
+        "manifest": staged.get("manifest"),
+        "pins": staged.get("pins"),
+        "gaps": staged.get("gaps"),
+        "passages": staged.get("passages"),
+        "post_id": staged.get("post_id"),
+        "translation_post_id": staged.get("translation_post_id"),
+        "state": staged.get("state"),
+        "outcome": staged.get("outcome"),
+    }
+    if staged.get("status") in {"held", "failed"}:
+        return {"city": job["city"], "status": staged["status"], "verified": False,
+                "code": staged.get("code", ""),
+                "error": staged.get("error") or
+                f"the editorial service {staged['status']} this guide; nothing was written",
+                "research_path": job.get("research_path"),
+                "brief_status": job.get("brief_status"),
+                "editorial": editorial}
+    translation = staged.get("translation") or None
+    result = sync_existing_city_guide_editorial(
+        job["city"], staged["guide"]["document"],
+        sources=staged["guide"]["sources"],
+        translation=(translation or {}).get("document"),
+        dry_run=not args.apply,
+        collection_id=args.collection_id,
+        effective_date=(staged.get("manifest") or {}).get("createdAt"),
+    )
+    result["editorial"] = {
+        **editorial,
+        "guide_status": (staged.get("guide") or {}).get("status"),
+        "guide_hash": (staged.get("guide") or {}).get("content_hash"),
+        "translation_status": (translation or {}).get("status"),
+        "translation_hash": (translation or {}).get("content_hash"),
+        "evidence": staged.get("evidence"),
+    }
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
@@ -173,26 +271,66 @@ def main(argv: list[str] | None = None) -> int:
                          help="Publish the Wix site after a successful apply so the new copy "
                               "reaches the live pages (also publishes unrelated pending edits)")
     parser.add_argument("--report", type=Path, help="Persist the complete validation report")
+    parser.add_argument("--editorial", action="store_true",
+                         help="Ask the editorial service to write the guides; the Wix adapter "
+                              "only renders and delivers them. Not the default: the cutover "
+                              "needs host configuration this lane does not have yet")
+    parser.add_argument("--tenant", default="",
+                         help="The tenant the editorial service is addressed for (with --editorial)")
+    parser.add_argument("--project", default="",
+                         help="The tenant's CrawlSEO project for the manifest (with --editorial; "
+                              "defaults to CRAWLSEO_PROJECT_ID)")
+    parser.add_argument("--provider-url",
+                         default=os.getenv("EVIDENCE_PROVIDER_URL", DEFAULT_PROVIDER_URL),
+                         help="The evidence provider (with --editorial)")
+    parser.add_argument("--editorial-url",
+                         default=os.getenv("EDITORIAL_URL", DEFAULT_EDITORIAL_URL),
+                         help="The editorial service (with --editorial)")
+    parser.add_argument("--poll-seconds", type=float, default=15.0,
+                         help="Polling interval while an editorial generation runs")
+    parser.add_argument("--editorial-timeout-seconds", type=float, default=0.0,
+                         help="Per-generation deadline override; 0 uses the brief's own policy")
     args = parser.parse_args(argv)
     if args.spanish is None:
         args.spanish = bool(args.apply)
+    if not args.editorial and (args.tenant or args.project):
+        # Mirror the weekly article lane: service-addressing parameters without
+        # the flag would silently mean nothing.
+        print(json.dumps({"status": "failed",
+                          "error": "--tenant/--project address the editorial service; "
+                                   "add --editorial"}))
+        return 2
 
     if args.city:
         city_slug = re.sub(r"[^a-z0-9]+", "-", args.city.casefold()).strip("-")
         research_path = args.research or REPO_ROOT / "data" / f"{city_slug}_city_research.json"
-        try:
-            if args.city == "Riviera Maya" and not args.research:
-                jobs = [j for j in _city_jobs(args.summary) if j["city"] == args.city]
-            else:
-                research = json.loads(research_path.read_text(encoding="utf-8"))
-                _check_research(args.city, research)
-                jobs = [{"city": args.city, "research": research, "research_path": str(research_path)}]
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(json.dumps({"status": "failed", "error": f"research file unavailable: {type(exc).__name__}"}))
-            return 2
+        if args.editorial:
+            # The editorial path reads its evidence from the manifest, so a
+            # missing or stale packet is reportable context, not a failed city.
+            research = None
+            try:
+                if research_path.is_file():
+                    research = json.loads(research_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                research = None
+            jobs = [{"city": args.city, "research": research,
+                     "research_path": str(research_path) if research is not None else None}]
+        else:
+            try:
+                if args.city == "Riviera Maya" and not args.research:
+                    jobs = [j for j in _city_jobs(args.summary) if j["city"] == args.city]
+                else:
+                    research = json.loads(research_path.read_text(encoding="utf-8"))
+                    _check_research(args.city, research)
+                    jobs = [{"city": args.city, "research": research,
+                             "research_path": str(research_path)}]
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(json.dumps({"status": "failed",
+                                  "error": f"research file unavailable: {type(exc).__name__}"}))
+                return 2
     else:
         try:
-            jobs = _city_jobs(args.summary)
+            jobs = _city_jobs(args.summary, require_research=not args.editorial)
         except Exception as exc:
             print(json.dumps({"status": "failed", "error": f"{type(exc).__name__}: {exc}"}))
             return 2
@@ -205,14 +343,22 @@ def main(argv: list[str] | None = None) -> int:
             failed = failed or job["status"] == "failed"
             continue
         try:
-            result = sync_existing_city_guide(
-                job["city"], job["research"],
-                dry_run=not args.apply,
-                collection_id=args.collection_id,
-                spanish=args.spanish,
-            )
+            if args.editorial:
+                result = _editorial_result(args, job)
+            else:
+                result = sync_existing_city_guide(
+                    job["city"], job["research"],
+                    dry_run=not args.apply,
+                    collection_id=args.collection_id,
+                    spanish=args.spanish,
+                )
             result["research_path"] = job.get("research_path")
             result["brief_status"] = job.get("brief_status")
+        except LaneError as exc:
+            # The code is the report: the monitor and an operator branch on it,
+            # and there is no fallback to the in-repo writer.
+            result = {"city": job["city"], "status": "failed", "code": exc.code,
+                      "error": f"{exc.code}: {exc.message}"}
         except Exception as exc:
             result = {"city": job["city"], "status": "failed",
                       "error": f"{type(exc).__name__}: {exc}"}
@@ -233,10 +379,12 @@ def main(argv: list[str] | None = None) -> int:
         "mode": "apply" if args.apply else "dry_run",
         "collection_id": args.collection_id,
         "spanish_enabled": bool(args.spanish),
+        "editorial": bool(args.editorial),
         "city_count": len(results),
         "updated": sum(1 for row in results if row.get("status") == "updated"),
         "unchanged": sum(1 for row in results if row.get("status") == "unchanged"),
         "skipped": sum(1 for row in results if str(row.get("status", "")).startswith("skipped")),
+        "held": sum(1 for row in results if row.get("status") == "held"),
         "failed": sum(1 for row in results if row.get("status") in {"failed", "ambiguous"}),
         "spanish_updated": sum(1 for row in results
                                if (row.get("spanish") or {}).get("status") == "updated"),

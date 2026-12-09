@@ -200,6 +200,32 @@ def compose(
     return {"id": manifest_id, "hash": manifest_hash}
 
 
+def read_post(*, post_id: str, editorial_url: str, editorial_token: str) -> dict[str, Any]:
+    """Read one post with its artifacts, including their `sources`.
+
+    The generation envelope carries each artifact's typed document but not the
+    sources it rests on, because an envelope answers "what did this generation
+    produce" and a source list is provenance. A destination that must resolve a
+    citation needs the post view, and this is that one call — the same
+    transport, error codes and backoff discipline as every other call here.
+    """
+    payload = _call(
+        "GET",
+        f"{editorial_url.rstrip('/')}/v1/posts/{quote(post_id, safe='')}",
+        token=editorial_token,
+        timeout=60.0,
+        code_prefix="editorial",
+        what=f"reading post {post_id}",
+    )
+    artifacts = payload.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise LaneError(
+            "editorial_bad_response",
+            f"post {post_id} answered no artifacts object",
+        )
+    return payload
+
+
 def read_manifest(*, tenant: str, manifest_hash: str, provider_url: str, provider_token: str) -> dict[str, Any]:
     document = _call(
         "GET",

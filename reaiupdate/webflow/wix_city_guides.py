@@ -797,6 +797,42 @@ def _recorded(real, override, record):
     return lambda prompt: real(prompt, record=record)
 
 
+def _citation_label(url):
+    """The label a citation link carries: the destination's own hostname.
+
+    Never the provider's publisher or publication date: those arrive mislabelled
+    (another article's headline, a generic "Real Estate") and inconsistent
+    between packets, while the hostname is the registered URL's own identity.
+    """
+    host = urlparse(url).hostname or ""
+    if host.startswith("www."):
+        host = host[len("www."):]
+    return f"Source: {host}"
+
+
+def _render_paragraphs(paragraphs, allowed, *, share_links):
+    """Editorial paragraphs plus their citation links.
+
+    `share_links` keeps the once-per-document rule for the article body: a
+    source already cited above is not repeated. The context note renders with
+    its own set, because it sits below the article and a reader arriving there
+    should still see what it rests on.
+    """
+    rendered = []
+    for paragraph in paragraphs:
+        parts = [html.escape(paragraph["text"], quote=False)]
+        for sid in paragraph["source_ids"]:
+            source = allowed[sid]
+            if not source.get("url") or sid in share_links:
+                continue
+            share_links.add(sid)
+            parts.append(f' <a href="{html.escape(source["url"], quote=True)}"><em>'
+                         + html.escape(_citation_label(source["url"]), quote=False)
+                         + '</em></a>')
+        rendered.append("<p>" + "".join(parts) + "</p>")
+    return rendered
+
+
 def build_city_guide_content(city, research, *, writer=None, cache_dir=None,
                              diagnostics=None, reviewer=None, record=None):
     city = _plain_text(city)
@@ -960,43 +996,11 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None,
         diagnostics.update(generation)
     output, linked = ['<div class="strategix-city-guide">'], set()
 
-    def render_paragraphs(paragraphs, *, share_links):
-        """Render editorial paragraphs plus their citation links.
-
-        `share_links` keeps the once-per-document rule for the article body: a
-        source already cited above is not repeated. The context note renders
-        with its own set, because it sits below the article and a reader
-        arriving there should still see what it rests on.
-        """
-        rendered = []
-        for paragraph in paragraphs:
-            parts = [html.escape(paragraph["text"], quote=False)]
-            for sid in paragraph["source_ids"]:
-                source = allowed[sid]
-                if not source.get("url") or sid in share_links:
-                    continue
-                share_links.add(sid)
-                # The label is the destination's normalized hostname, never the
-                # provider's publisher or publication date: those arrive
-                # mislabelled (another article's headline, a generic "Real
-                # Estate") and inconsistent between packets, while the hostname
-                # is the registered URL's own identity. The exact registered
-                # HTTPS destination and the source-ID validation above are
-                # unchanged; only the visible label is derived from the URL.
-                host = urlparse(source["url"]).hostname or ""
-                if host.startswith("www."):
-                    host = host[len("www."):]
-                label = f"Source: {host}"
-                parts.append(f' <a href="{html.escape(source["url"], quote=True)}"><em>'
-                             + html.escape(label, quote=False) + '</em></a>')
-            rendered.append("<p>" + "".join(parts) + "</p>")
-        return rendered
-
     paragraph_total = sum(len(section["paragraphs"]) for section in doc["sections"])
     paragraphs_rendered = 0
     for section in doc["sections"]:
         output.append(f"<h2>{html.escape(section['heading'], quote=False)}</h2>")
-        for markup in render_paragraphs(section["paragraphs"], share_links=linked):
+        for markup in _render_paragraphs(section["paragraphs"], allowed, share_links=linked):
             output.append(markup)
             paragraphs_rendered += 1
             if paragraphs_rendered < paragraph_total:
@@ -1013,7 +1017,7 @@ def build_city_guide_content(city, research, *, writer=None, cache_dir=None,
         # this block first and sends it as its own attribute.
         output.append('<div class="strategix-guide-context">')
         output.append(f"<h4>{html.escape(context['heading'], quote=False)}</h4>")
-        output.extend(render_paragraphs(context["paragraphs"], share_links=set()))
+        output.extend(_render_paragraphs(context["paragraphs"], allowed, share_links=set()))
         output.append("</div>")
     output.append("<h3>" + _parse_date(research["generated_at"]).strftime("%-d %B %Y") + "</h3>")
     return "\n".join(output + ["</div>"])
@@ -1107,6 +1111,188 @@ def _existing_slug_for_city(city: str) -> str:
     raise WixCityGuideError(f"no guide page is registered for {city}")
 
 
+# -- editorial service documents ---------------------------------------------
+#
+# Stage P4: the editorial service writes the guide, this module renders and
+# delivers it. The docstring of `WixCityGuideSync.sync_editorial` is the
+# contract; these helpers are the two things that contract needs and the in-repo
+# generator never did — a passage reference resolved to the URL the manifest
+# actually quoted, and the same rich-text rendering from sections that were
+# handed in rather than written here.
+
+# Stamped on every item this path writes, so a report never claims the in-repo
+# generator produced editorial copy.
+EDITORIAL_GENERATOR_VERSION = "editorial-service-guide/1"
+
+
+def _valid_citation_url(source):
+    """The one URL a citation may link to, or "" when the source has none.
+
+    The same standard the in-repo renderer applies to a registered source: an
+    absolute HTTPS URL, no credentials, no control characters and nothing that
+    could break out of the href. `final_url` is the page as fetched; `url` is
+    the citation the manifest published, so it wins when both are present.
+    """
+    url = str(source.get("url") or source.get("final_url") or "").strip()
+    parsed = urlparse(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or any(char in url for char in '\r\n\t<>"')):
+        return ""
+    return url
+
+
+def _citation_index(sources):
+    """Every manifest passage this artifact carries, by its `passageId`.
+
+    The frozen guide contract says a paragraph's `source_ids` are manifest
+    passage ids, and that is the only namespace accepted here. A source `id`
+    is deliberately not an alias: the manifest keyed support by passage, and
+    accepting the coarser id would let a paragraph claim support the manifest
+    never supplied. The mapping is `passageId -> {url, title, source_id}`, the
+    URL being the page the manifest quoted.
+
+    Returns `(index, unusable)`: passages carried with no absolute HTTPS URL are
+    kept in `unusable` rather than dropped, so a paragraph that cites one is
+    refused with the honest reason instead of silently rendering unlinked prose.
+    """
+    index: dict[str, dict] = {}
+    unusable: dict[str, dict] = {}
+    for source in sources or []:
+        if not isinstance(source, Mapping):
+            continue
+        passage_ids = [
+            str(passage_id).strip()
+            for passage_id in source.get("passage_ids") or []
+            if str(passage_id or "").strip()
+        ]
+        if not passage_ids:
+            continue
+        row = {
+            "url": _valid_citation_url(source),
+            "title": str(source.get("title") or ""),
+            "source_id": str(source.get("id") or ""),
+        }
+        for passage_id in passage_ids:
+            if row["url"]:
+                index.setdefault(passage_id, dict(row))
+            else:
+                unusable.setdefault(passage_id, dict(row))
+    return index, unusable
+
+
+def _unwrap_guide_document(document):
+    """The guide-shaped document, or the one a translation wraps.
+
+    A translation names its parent's hash and carries the localised guide in
+    `document`; the renderer never has to know which of the two it was given.
+    """
+    if not isinstance(document, Mapping):
+        raise WixCityGuideError("the editorial guide document is not an object")
+    if document.get("kind") == "translation":
+        document = document.get("document")
+        if not isinstance(document, Mapping):
+            raise WixCityGuideError("the translation document carries no guide document")
+    if document.get("kind") not in {None, "guide"}:
+        raise WixCityGuideError(
+            f"the editorial document is a {document.get('kind')!r}, not a guide")
+    if not isinstance(document.get("sections"), list) or not document["sections"]:
+        raise WixCityGuideError("the editorial guide document carries no sections")
+    return document
+
+
+def _document_title(document):
+    """A guide document's own title, whether or not a translation wraps it."""
+    return str(_unwrap_guide_document(document).get("title") or "")
+
+
+def _document_references(document):
+    """Every passage id a document's paragraphs name, in document order."""
+    references = []
+    blocks = [document.get("sections") or []]
+    if isinstance(document.get("context"), Mapping):
+        blocks.append([document["context"]])
+    for block in blocks:
+        for section in block:
+            if not isinstance(section, Mapping):
+                continue
+            for paragraph in section.get("paragraphs") or []:
+                if not isinstance(paragraph, Mapping):
+                    continue
+                for reference in paragraph.get("source_ids") or []:
+                    if isinstance(reference, str) and reference.strip():
+                        references.append(reference.strip())
+    return references
+
+
+def _render_editorial(document, *, sources, effective_date=None):
+    """Render an editorial guide document, and report what each citation became.
+
+    Returns `(html, citations)`. The document's sections are used as given:
+    this path writes no prose and repairs nothing. `_validate_editorial` — the
+    same structural and reference gate the in-repo writer's output must pass —
+    runs here on the document as handed in, so the editorial path can be no
+    looser than the path it replaces.
+    """
+    typed = _unwrap_guide_document(document)
+    index, unusable = _citation_index(sources)
+    payload = {"sections": typed["sections"]}
+    if isinstance(typed.get("context"), Mapping):
+        payload["context"] = typed["context"]
+    references = list(dict.fromkeys(_document_references(payload)))
+    missing = [reference for reference in references if reference not in index]
+    unknown = [reference for reference in missing if reference not in unusable]
+    if unknown:
+        raise WixCityGuideError(
+            "the editorial guide cites passage(s) its sources do not carry: "
+            + ", ".join(unknown[:8]))
+    unlinkable = [reference for reference in missing if reference in unusable]
+    if unlinkable:
+        raise WixCityGuideError(
+            "the editorial guide cites passage(s) whose source has no absolute HTTPS "
+            "URL to link to: " + ", ".join(unlinkable[:8]))
+    doc = _validate_editorial(json.dumps(payload, ensure_ascii=False), index)
+    output, linked = ['<div class="strategix-city-guide">'], set()
+    paragraph_total = sum(len(section["paragraphs"]) for section in doc["sections"])
+    paragraphs_rendered = 0
+    for section in doc["sections"]:
+        output.append(f"<h2>{html.escape(section['heading'], quote=False)}</h2>")
+        for markup in _render_paragraphs(section["paragraphs"], index, share_links=linked):
+            output.append(markup)
+            paragraphs_rendered += 1
+            if paragraphs_rendered < paragraph_total:
+                output.append("<p>\u200b</p>")
+    context = doc.get("context")
+    if context:
+        output.append('<div class="strategix-guide-context">')
+        output.append(f"<h4>{html.escape(context['heading'], quote=False)}</h4>")
+        output.extend(_render_paragraphs(context["paragraphs"], index, share_links=set()))
+        output.append("</div>")
+    # The frozen guide document carries no date, and inventing one from a clock
+    # would be a claim about the evidence. A caller that knows the composition
+    # instant (the manifest's createdAt) passes it; without one the page simply
+    # carries no update date.
+    date = _parse_date(effective_date) if effective_date else None
+    if date is not None:
+        output.append("<h3>" + date.strftime("%-d %B %Y") + "</h3>")
+    output.append("</div>")
+    citations = {
+        "namespace": "manifest_passage",
+        "count": len(references),
+        "links": [
+            {"passage_id": reference, "url": index[reference]["url"],
+             "title": index[reference]["title"],
+             "source_id": index[reference]["source_id"]}
+            for reference in references
+        ],
+    }
+    return "\n".join(output), citations
+
+
+def render_editorial_guide(document, *, sources, effective_date=None):
+    """The City Guide rich text for an editorial guide document."""
+    return _render_editorial(document, sources=sources, effective_date=effective_date)[0]
+
+
 class WixCityGuideSync:
     """Write one city guide and verify content and identity.
 
@@ -1192,19 +1378,21 @@ class WixCityGuideSync:
         return [i for i in items if key and f"-{key}-" in
                 f"-{_city_key(str((i.get('data') or {}).get(slug_field) or ''))}-"]
 
-    def sync(self, city, research, *, dry_run=False, spanish=False, translator=None,
-             reviewer=None, rewriter=None):
-        city = str(city or "").strip()
-        self._validate_schema()
+    def _resolve_item(self, city):
+        """The item a city's guide belongs to, creating the identity if absent.
+
+        Returns ``(item_id, current_data, created, ambiguous_matches)``. An
+        ambiguous city is returned rather than raised, because both callers
+        report it as a city result instead of failing the whole run. Creation
+        goes through exactly the same validation and write path as an update;
+        only the identity is new, and the slug and title are the ones the page
+        already routes to so the site finds the row without a change.
+        """
         matches = self._match_items(city, self._list_items())
         if len(matches) > 1:
-            return {"city": city, "status": "ambiguous", "collection_id": self.collection_id,
-                    "item_ids": [str(i.get("id")) for i in matches]}
+            return "", {}, False, matches
         created = False
         if not matches:
-            # Creation goes through exactly the same validation and write path as
-            # an update; only the identity is new. Slug and title are the ones the
-            # page already routes to, so the site finds the row without a change.
             display = _display_city(city)
             item = {"id": None, "data": {
                 self._fields["slug"]: _existing_slug_for_city(city),
@@ -1218,6 +1406,16 @@ class WixCityGuideSync:
         if not created and _city_key(current.get("title", "").replace("—", " ").replace("Homes for Sale", "")) \
                 != _city_key(city):
             raise WixCityGuideError("existing guide title does not match the required city identity")
+        return item_id, current, created, None
+
+    def sync(self, city, research, *, dry_run=False, spanish=False, translator=None,
+             reviewer=None, rewriter=None):
+        city = str(city or "").strip()
+        self._validate_schema()
+        item_id, current, created, ambiguous = self._resolve_item(city)
+        if ambiguous is not None:
+            return {"city": city, "status": "ambiguous", "collection_id": self.collection_id,
+                    "item_ids": [str(i.get("id")) for i in ambiguous]}
         diagnostics = {}
         content = build_city_guide_content_with_retry(city, research, diagnostics=diagnostics)
         slug_field = self._fields["slug"]
@@ -1291,6 +1489,204 @@ class WixCityGuideSync:
                 dry_run=False, translator=translator, item_data=saved,
             )
         return result
+
+    def sync_editorial(self, city, guide, *, sources, translation=None, dry_run=False,
+                       effective_date=None):
+        """Write a guide the editorial service wrote; this path authors nothing.
+
+        The service supplies the typed guide document, its localisation when
+        Spanish is requested, and the sources the artifact rests on. This method
+        does exactly five things: discover the collection schema, match the
+        city's item, validate and render the given sections, write the item, and
+        read it back. It never calls `build_city_guide_content*`, `_writer`,
+        `_review_and_repair` or the translation/parity model lane, so no prose
+        is generated on this path and no model can change the copy between the
+        artifact and the item.
+
+        ``sources`` is the artifact's own source list: one row per manifest
+        source with `passage_ids`, `url`, `title` and `id`. A paragraph's
+        `source_ids` are manifest `passageId`s (the frozen contract); each link
+        resolves to the URL the manifest quoted. A reference the artifact's
+        sources do not carry — or carry without an absolute HTTPS URL — is
+        refused, never rendered unlinked. See `_citation_index`.
+
+        ``translation`` is the translation document (`kind: translation`) or
+        the localised guide document it wraps. ``effective_date`` is the
+        composition instant a caller may pass for the page's update heading;
+        the frozen guide document has no date of its own, so nothing is
+        invented when it is omitted.
+
+        A held artifact must not be passed here: the caller reports it held for
+        the city and writes nothing.
+        """
+        city = str(city or "").strip()
+        self._validate_schema()
+        item_id, current, created, ambiguous = self._resolve_item(city)
+        if ambiguous is not None:
+            return {"city": city, "status": "ambiguous", "collection_id": self.collection_id,
+                    "item_ids": [str(i.get("id")) for i in ambiguous]}
+        slug_field = self._fields["slug"]
+        content_field = self._fields["content"]
+        translation_field = self._fields.get("translation")
+        content, citations = _render_editorial(
+            guide, sources=sources, effective_date=effective_date)
+        spanish = None
+        if translation is not None:
+            spanish_content, spanish_citations = _render_editorial(
+                translation, sources=sources, effective_date=effective_date)
+            spanish = {"content": spanish_content, "citations": spanish_citations,
+                       "title": _document_title(translation) or str(current.get("title") or "")}
+        result = {"city": city, "item_id": item_id or None, "created": created,
+                  "page_slug": current.get(slug_field),
+                  "title": current.get("title"),
+                  "generator_version": EDITORIAL_GENERATOR_VERSION,
+                  "generation_mode": "editorial_service",
+                  "collection_id": self.collection_id, "content_chars": len(content),
+                  "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                  "source_generated_at": effective_date,
+                  "editorial_citations": citations,
+                  "preview_html": content if dry_run else None}
+        english_current = not created and current.get(content_field) == content
+        spanish_current = (
+            translation is None
+            or (bool(translation_field)
+                and not created
+                and str(current.get(translation_field) or "") == spanish["content"])
+        )
+        if english_current and spanish_current:
+            result.update(status="unchanged", verified=True,
+                          publish_status=current.get("_publishStatus"))
+            if translation is not None:
+                result["spanish"] = {"status": "unchanged", "locale": SPANISH_LOCALE,
+                                     "field": translation_field or "translation-content",
+                                     "citations": spanish["citations"]}
+            return result
+        if english_current and translation is not None and not translation_field:
+            # The Editor-shaped collection keeps Spanish outside the item, so
+            # the English comparison cannot decide it. The translation-content
+            # writer compares the stored fields itself and answers unchanged or
+            # updated; this is a write of rendered text, never a translation.
+            result.update(status="unchanged", verified=True,
+                          publish_status=current.get("_publishStatus"))
+            if dry_run:
+                result["spanish"] = {"status": "planned", "locale": SPANISH_LOCALE,
+                                     "field": "translation-content",
+                                     "citations": spanish["citations"]}
+            else:
+                try:
+                    result["spanish"] = self._write_spanish_content(
+                        item_id, {"title": spanish["title"],
+                                  "cityGuideContent": spanish["content"]})
+                    result["spanish"]["citations"] = spanish["citations"]
+                except Exception as exc:  # noqa: BLE001 - English is verified
+                    result["spanish"] = {
+                        "status": "failed", "locale": SPANISH_LOCALE,
+                        "error": str(exc) if isinstance(exc, WixCityGuideError)
+                        else f"{type(exc).__name__}: {exc}",
+                    }
+            return result
+        if dry_run:
+            result.update(status="planned_update", verified=False)
+            if translation is not None:
+                result["spanish"] = {"status": "planned", "locale": SPANISH_LOCALE,
+                                     "field": translation_field or "translation-content",
+                                     "citations": spanish["citations"]}
+            return result
+        # The generation happened before this call, so re-read the item and
+        # refuse to write over an editorial correction made meanwhile. This is
+        # a best-effort read-then-write guard, not a compare-and-swap: the CMS
+        # API does not offer one.
+        if not created:
+            fresh = self._read_item_data(item_id)
+            if any(fresh.get(k) != current.get(k) for k in ("title", slug_field)):
+                raise WixCityGuideError(
+                    "Wix City Guide identity changed while the editorial guide was being delivered")
+            fresh_stable = {k: v for k, v in fresh.items() if not str(k).startswith("_")}
+            if fresh_stable != {k: v for k, v in current.items() if not str(k).startswith("_")}:
+                raise WixCityGuideError(
+                    "Wix City Guide changed while the editorial guide was being delivered; "
+                    "the stored item is left untouched")
+            current = fresh_stable
+        saved = self._write_editorial_item(
+            item_id, created, current, content,
+            spanish=spanish["content"] if translation_field else None,
+            content_field=content_field, translation_field=translation_field,
+            slug_field=slug_field)
+        result["item_id"] = saved["item_id"]
+        result.update(status="updated", verified=True,
+                      publish_status=saved["data"].get("_publishStatus"))
+        if translation is not None:
+            if translation_field:
+                result["spanish"] = {"status": "updated", "locale": SPANISH_LOCALE,
+                                     "field": translation_field,
+                                     "publish_status": saved["data"].get("_publishStatus"),
+                                     "chars": len(spanish["content"]),
+                                     "citations": spanish["citations"]}
+            else:
+                # The Editor-shaped collection has no per-item translation field
+                # and keeps Spanish in Wix Multilingual translation content. That
+                # is a second Wix write, but it is still only a write: the
+                # editorial document is rendered, not translated here.
+                try:
+                    result["spanish"] = self._write_spanish_content(
+                        saved["item_id"],
+                        {"title": spanish["title"], "cityGuideContent": spanish["content"]},
+                    )
+                    result["spanish"]["citations"] = spanish["citations"]
+                except Exception as exc:  # noqa: BLE001 - English is written and verified
+                    result["spanish"] = {
+                        "status": "failed", "locale": SPANISH_LOCALE,
+                        "error": str(exc) if isinstance(exc, WixCityGuideError)
+                        else f"{type(exc).__name__}: {exc}",
+                    }
+        return result
+
+    def _write_editorial_item(self, item_id, created, current, content, *,
+                              spanish, content_field, translation_field, slug_field):
+        """One POST/PUT carrying both locales, then a readback of what Wix kept.
+
+        A single item carries the English body and, on the Headless collection,
+        the Spanish one; the readback verifies both fields plus identity, so a
+        half-written pair or a clobbered identity fails the city instead of
+        being reported as delivered.
+        """
+        data = {k: v for k, v in current.items() if not str(k).startswith("_")}
+        data[content_field] = content
+        if spanish is not None and translation_field:
+            data[translation_field] = spanish
+        if created:
+            inserted = (self._request("POST", "/wix-data/v2/items", json={
+                "dataCollectionId": self.collection_id,
+                "dataItem": {"data": {k: v for k, v in data.items() if v not in (None, "")}},
+            }).get("dataItem") or {})
+            item_id = str(inserted.get("id") or "")
+            if not item_id:
+                raise WixCityGuideError("Wix did not return the id of the new city guide")
+            # The insert often returns only the identity; the same PUT as an
+            # update then stores the body, exactly as the in-repo writer does.
+            data = {k: v for k, v in (inserted.get("data") or {}).items()
+                    if not str(k).startswith("_")}
+            data[content_field] = content
+            if spanish is not None and translation_field:
+                data[translation_field] = spanish
+            self._request("PUT", f"/wix-data/v2/items/{quote(item_id, safe='')}", json={
+                "dataCollectionId": self.collection_id, "dataItem": {"data": data}})
+        else:
+            self._request("PUT", f"/wix-data/v2/items/{quote(item_id, safe='')}", json={
+                "dataCollectionId": self.collection_id, "dataItem": {"data": data}})
+        saved = self._read_item_data(item_id)
+        if saved.get(content_field) != content:
+            raise WixCityGuideError("Wix City Guide content did not match the written version")
+        if spanish is not None and translation_field and str(saved.get(translation_field) or "") != spanish:
+            raise WixCityGuideError("Wix did not store the Spanish city guide body")
+        if any(saved.get(k) != current.get(k) for k in ("title", slug_field)):
+            raise WixCityGuideError(
+                "Wix City Guide identity fields changed during the editorial update")
+        if any(saved.get(k) != v for k, v in data.items()
+               if k not in (content_field, translation_field)):
+            raise WixCityGuideError(
+                "Wix City Guide other fields changed during the editorial update")
+        return {"item_id": item_id, "data": saved}
 
     def _read_item_data(self, item_id):
         """Read one item's data consistently, for compare-before-write and readback."""
@@ -1526,6 +1922,16 @@ def sync_existing_city_guide(city, research, *, dry_run=False, collection_id=Non
     return WixCityGuideSync(collection_id=collection_id).sync(
         city, research, dry_run=dry_run, spanish=spanish, translator=translator,
         reviewer=reviewer, rewriter=rewriter,
+    )
+
+
+def sync_existing_city_guide_editorial(city, guide, *, sources, translation=None,
+                                       dry_run=False, collection_id=None,
+                                       effective_date=None, session=None):
+    """Deliver an editorial-service guide without generating any copy here."""
+    return WixCityGuideSync(collection_id=collection_id, session=session).sync_editorial(
+        city, guide, sources=sources, translation=translation, dry_run=dry_run,
+        effective_date=effective_date,
     )
 
 
