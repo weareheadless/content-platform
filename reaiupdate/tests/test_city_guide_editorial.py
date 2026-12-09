@@ -622,6 +622,50 @@ class EditorialLaneTest(unittest.TestCase):
             self.assertIn(key, report)
         self.assertEqual([result["city"] for result in report["results"]], ["Tulum"])
 
+    def test_a_preview_reads_a_stored_post_and_generates_nothing(self):
+        with StubService() as service:
+            wix = FakeWixSession()
+            status, report = run_cli(
+                self.cli_arguments(
+                    service.url,
+                    "--preview-post", "post_en",
+                    "--preview-translation-post", "post_es",
+                ),
+                wix=wix,
+            )
+
+        self.assertEqual(status, 0, report)
+        row = report["results"][0]
+        self.assertEqual(row["status"], "planned_update")
+        self.assertEqual(row["editorial"]["post_id"], "post_en")
+        self.assertEqual(row["editorial"]["translation_post_id"], "post_es")
+        self.assertEqual(row["editorial"]["guide_hash"], GUIDE_HASH)
+        self.assertEqual(row["editorial"]["translation_hash"], ES_HASH)
+        self.assertEqual(wix.writes, [])
+
+        calls = [(method, path) for method, path, _body in service.state.calls]
+        self.assertFalse(any(method == "POST" and path == "/v1/manifests" for method, path in calls))
+        self.assertFalse(any(method == "POST" and path == "/v1/generations" for method, path in calls))
+        self.assertEqual(
+            [path for method, path in calls if method == "GET" and path.startswith("/v1/posts/")],
+            ["/v1/posts/post_en", "/v1/posts/post_es"],
+        )
+
+    def test_a_preview_needs_a_city_and_the_editorial_flag(self):
+        status, report = run_cli(
+            ["--city", "Tulum", "--preview-post", "post_en"],
+            wix=FakeWixSession(),
+        )
+        self.assertEqual(status, 2)
+        self.assertIn("--editorial", report["error"])
+
+        status, report = run_cli(
+            ["--all-cities", "--editorial", "--preview-post", "post_en"],
+            wix=FakeWixSession(),
+        )
+        self.assertEqual(status, 2)
+        self.assertIn("pass --city", report["error"])
+
     def test_an_apply_stages_both_locales_in_one_item(self):
         with StubService() as service:
             wix = FakeWixSession()

@@ -238,6 +238,101 @@ def _deliverable_document(post: Mapping[str, Any], locale: str) -> dict[str, Any
     }
 
 
+def editorial_city_guide_preview(
+    city: str,
+    *,
+    post_id: str,
+    editorial_url: str,
+    editorial_token: str,
+    spanish_post_id: str = "",
+) -> dict[str, Any]:
+    """Read a stored guide (and its localisation) without generating anything.
+
+    A dry run of this lane used to cost a paid guide and translation. The
+    renderer and the Wix delivery are the parts an operator wants to exercise
+    against a real page, and they only need the artifact a previous run already
+    stored. This reads that post and returns the same shape a generation does,
+    with ``compose`` and ``generate`` never called.
+
+    It refuses a post whose artifact is not deliverable: a preview is a reading
+    of what exists, not a way to make a held draft publishable.
+    """
+    city = str(city or "").strip()
+    if not city:
+        raise lane.LaneError("lane_city_missing", "a city guide names a city")
+    if not post_id:
+        raise lane.LaneError(
+            "lane_preview_missing", "a preview names the post whose artifact it reads"
+        )
+    if not editorial_token:
+        raise lane.LaneError(
+            "lane_editorial_missing",
+            "EDITORIAL_TOKEN is not set, so a stored post cannot be read",
+        )
+    post = lane.read_post(
+        post_id=post_id, editorial_url=editorial_url, editorial_token=editorial_token
+    )
+    guide = _deliverable_document(post, "en")
+    evidence = post.get("evidence_source")
+    evidence = evidence if isinstance(evidence, Mapping) else {}
+    summary = {
+        # The composition the artifact rested on, so the report still names the
+        # digest and pins its generation recorded.
+        "manifest": {"createdAt": str(evidence.get("created_at") or "")},
+        "pins": evidence.get("pins") or {},
+        "gaps": evidence.get("gaps") or [],
+        "passages": int(evidence.get("passages") or 0)
+        if isinstance(evidence.get("passages"), int)
+        else 0,
+    }
+    if guide["status"] not in DELIVERABLE_ARTIFACT_STATUSES:
+        return {
+            "status": "held",
+            "city": city,
+            "locale": "en",
+            "post_id": post_id,
+            "state": str(post.get("state") or ""),
+            "outcome": post.get("outcome"),
+            "error": f"the stored English guide is {guide['status']!r}, so it is not deliverable",
+            **summary,
+        }
+    result: dict[str, Any] = {
+        "status": "ready",
+        "city": city,
+        "guide": guide,
+        "translation": None,
+        "post_id": post_id,
+        "state": str(post.get("state") or ""),
+        "outcome": post.get("outcome"),
+        "delivery": post.get("delivery") or {},
+        **summary,
+    }
+    if spanish_post_id:
+        es_post = lane.read_post(
+            post_id=spanish_post_id,
+            editorial_url=editorial_url,
+            editorial_token=editorial_token,
+        )
+        translation = _deliverable_document(es_post, SPANISH_LOCALE)
+        if translation["status"] not in DELIVERABLE_ARTIFACT_STATUSES:
+            return {
+                "status": "held",
+                "city": city,
+                "locale": SPANISH_LOCALE,
+                "post_id": post_id,
+                "state": str(es_post.get("state") or ""),
+                "outcome": es_post.get("outcome"),
+                "error": (
+                    f"the stored Spanish guide is {translation['status']!r}, "
+                    "so it is not deliverable"
+                ),
+                **summary,
+            }
+        result["translation"] = translation
+        result["translation_post_id"] = spanish_post_id
+    return result
+
+
 def editorial_city_guide(
     city: str,
     *,

@@ -184,6 +184,14 @@ def _write_report_atomically(path: Path, report: dict) -> None:
 
 def _editorial_stage(args, job):
     """Compose, generate and read back one city's artifact pair."""
+    if args.preview_post:
+        return editorial_city_guide_lane.editorial_city_guide_preview(
+            job["city"],
+            post_id=args.preview_post,
+            editorial_url=args.editorial_url,
+            editorial_token=os.getenv("EDITORIAL_TOKEN", ""),
+            spanish_post_id=args.preview_translation_post,
+        )
     return editorial_city_guide_lane.editorial_city_guide(
         job["city"],
         tenant=args.tenant,
@@ -290,9 +298,26 @@ def main(argv: list[str] | None = None) -> int:
                          help="Polling interval while an editorial generation runs")
     parser.add_argument("--editorial-timeout-seconds", type=float, default=0.0,
                          help="Per-generation deadline override; 0 uses the brief's own policy")
+    parser.add_argument("--preview-post", default="", metavar="POST_ID",
+                         help="Read a guide the service already stored instead of composing "
+                              "and generating one; needs --editorial and --city, and costs "
+                              "nothing. The renderer and Wix delivery still run")
+    parser.add_argument("--preview-translation-post", default="", metavar="POST_ID",
+                         help="The stored Spanish post to preview beside --preview-post")
     args = parser.parse_args(argv)
     if args.spanish is None:
         args.spanish = bool(args.apply)
+    if args.preview_post or args.preview_translation_post:
+        problem = ""
+        if not args.editorial:
+            problem = "--preview-post reads an editorial post; add --editorial"
+        elif args.preview_translation_post and not args.preview_post:
+            problem = "--preview-translation-post needs --preview-post"
+        elif not args.city:
+            problem = "--preview-post reads one city's stored guide; pass --city"
+        if problem:
+            print(json.dumps({"status": "failed", "error": problem}))
+            return 2
     if not args.editorial and (args.tenant or args.project):
         # Mirror the weekly article lane: service-addressing parameters without
         # the flag would silently mean nothing.
