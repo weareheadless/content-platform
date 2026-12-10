@@ -323,6 +323,29 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_extracted_dev ON extracted(dev_slug);
 
+        -- Append-only evidence history (§3a 6.1). `extracted` above is the
+        -- current view (one mutable row per document, overwritten on re-extract);
+        -- every extraction is also appended here, keyed on content and extractor
+        -- version, so a weaker later extraction cannot erase the evidence an
+        -- approved revision used. Never pruned, including when a document is
+        -- deleted.
+        CREATE TABLE IF NOT EXISTS extraction_versions (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug         TEXT NOT NULL,
+            drive_file_id    TEXT NOT NULL,
+            doc_type         TEXT NOT NULL,
+            document_hash    TEXT,
+            data_json        TEXT NOT NULL,
+            model            TEXT,
+            extractor_version TEXT NOT NULL,
+            created_at       TEXT NOT NULL,
+            UNIQUE(dev_slug, drive_file_id, document_hash, extractor_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_extraction_versions_dev
+            ON extraction_versions(dev_slug);
+        CREATE INDEX IF NOT EXISTS idx_extraction_versions_doc
+            ON extraction_versions(dev_slug, drive_file_id);
+
         CREATE TABLE IF NOT EXISTS development_fact_overrides (
             dev_slug       TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
             field_name     TEXT NOT NULL,
@@ -1356,6 +1379,16 @@ def init_db() -> None:
     ):
         if reading_cols and column not in reading_cols:
             conn.execute(f"ALTER TABLE fact_readings ADD COLUMN {column} {sql_type}")
+
+    # Append-only evidence (§3a 6.1): the `extracted` current view is annotated
+    # with the content hash and extractor version it was produced from, so a
+    # candidate can tell whether the row still matches the current document.
+    # Additive; a pre-S6 row keeps NULL and is treated as usable.
+    extracted_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(extracted)").fetchall()}
+    for column in ("document_hash", "extractor_version"):
+        if extracted_cols and column not in extracted_cols:
+            conn.execute(f"ALTER TABLE extracted ADD COLUMN {column} TEXT")
 
     # Identity/classification pins on the Wix link. An older database has the
     # link but not the pinned values, so a sync would otherwise start deriving
@@ -4361,10 +4394,12 @@ def update_document_relevance(dev_slug: str, drive_file_id: str,
 
 
 def remove_document(dev_slug: str, drive_file_id: str) -> None:
-    """Remove a document (and its extraction) from the catalog.
+    """Remove a document (and its current extraction) from the catalog.
 
     Used when a Drive file is deleted, so stale documents (e.g. old price
-    lists) don't linger and get picked as the primary price.
+    lists) don't linger and get picked as the primary price. The append-only
+    `extraction_versions` history is deliberately kept (§3a 6.1): a deleted
+    document's evidence must not disappear from the audit trail.
     """
     conn = get_conn()
     conn.execute(
@@ -4380,6 +4415,72 @@ def remove_document(dev_slug: str, drive_file_id: str) -> None:
 
 def count_documents() -> int:
     return get_conn().execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+
+
+# ── Append-only extraction versions (§3a 6.1) ──────────────────────────────
+
+def _extraction_version_row(row) -> dict:
+    result = dict(row)
+    result["data"] = _decode_json(result.pop("data_json", None))
+    return result
+
+
+def get_extraction_versions(dev_slug: str,
+                            drive_file_id: str | None = None) -> list[dict]:
+    """Every recorded extraction for a development, oldest first.
+
+    Append-only and never pruned, including after the document row itself is
+    deleted. Pass `drive_file_id` to read one document's history.
+    """
+    if drive_file_id:
+        rows = get_conn().execute(
+            """SELECT * FROM extraction_versions
+                WHERE dev_slug=? AND drive_file_id=?
+                ORDER BY created_at, id""",
+            (dev_slug, drive_file_id),
+        ).fetchall()
+    else:
+        rows = get_conn().execute(
+            """SELECT * FROM extraction_versions
+                WHERE dev_slug=?
+                ORDER BY created_at, id""",
+            (dev_slug,),
+        ).fetchall()
+    return [_extraction_version_row(row) for row in rows]
+
+
+def latest_extraction_version(dev_slug: str,
+                              drive_file_id: str) -> dict | None:
+    """The most recent recorded extraction for one document, or None."""
+    row = get_conn().execute(
+        """SELECT * FROM extraction_versions
+            WHERE dev_slug=? AND drive_file_id=?
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (dev_slug, drive_file_id),
+    ).fetchone()
+    return _extraction_version_row(row) if row else None
+
+
+def record_extraction_version(conn: sqlite3.Connection, *, dev_slug: str,
+                              drive_file_id: str, doc_type: str,
+                              document_hash: str | None, data: dict,
+                              model: str | None, extractor_version: str,
+                              now: str) -> None:
+    """Append one version row on an open transaction, idempotently.
+
+    `INSERT OR IGNORE` on the `(dev_slug, drive_file_id, document_hash,
+    extractor_version)` unique key means re-saving the same extraction appends
+    nothing; only changed content or a new extractor version adds a row.
+    """
+    conn.execute(
+        """INSERT OR IGNORE INTO extraction_versions
+           (dev_slug, drive_file_id, doc_type, document_hash, data_json, model,
+            extractor_version, created_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (dev_slug, drive_file_id, doc_type, document_hash,
+         json.dumps(data, ensure_ascii=False, sort_keys=True), model,
+         extractor_version, now),
+    )
 
 
 # ── Leads ──────────────────────────────────────────────────────────────────

@@ -29,6 +29,11 @@ from . import classifier, config, db, extractor, image_data_url, normalize
 
 log = logging.getLogger(__name__)
 
+# Bump when the extraction prompt or schema changes, so `extraction_versions`
+# can tell one interpretation of a document from another (and a whole-document
+# re-extraction is a new version, not a silent overwrite).
+EXTRACTOR_VERSION = "extract-1"
+
 # Doc types worth extraction (the key docs). Availability maps are included
 # because they often contain per-unit prices (unit + price), even though they
 # are classified as availability_map rather than price_list. Financing plans /
@@ -1526,7 +1531,9 @@ def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
     # here as price_list. Refine the persisted document type once its contents
     # are available so all downstream consumers agree on the source role.
     document = db.get_document_by_drive_id(dev_slug, drive_file_id)
+    document_hash = None
     if document:
+        document_hash = document.get("md5")
         if document.get("doc_type_override"):
             doc_type = document["doc_type_override"]
         else:
@@ -1548,17 +1555,32 @@ def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
                 db.update_document_type(dev_slug, drive_file_id, refined_type)
                 doc_type = refined_type
 
-    conn = db.get_conn()
+    # The current view (`extracted`) and the append-only version are one
+    # transaction: re-extracting a document updates what composition reads and
+    # appends a history row, idempotently per (content hash, extractor version).
+    # A weaker later extraction therefore cannot erase the evidence a previously
+    # approved revision relied on (§3a 6.1).
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
-           VALUES (?,?,?,?,?,?)
-           ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
-             doc_type=excluded.doc_type, data=excluded.data, model=excluded.model,
-             created_at=excluded.created_at""",
-        (dev_slug, drive_file_id, doc_type, json.dumps(data, ensure_ascii=False), model, now),
-    )
-    conn.commit()
+    data_json = json.dumps(data, ensure_ascii=False)
+    with db.transaction() as conn:
+        conn.execute(
+            """INSERT INTO extracted
+               (dev_slug, drive_file_id, doc_type, data, model, created_at,
+                document_hash, extractor_version)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
+                 doc_type=excluded.doc_type, data=excluded.data,
+                 model=excluded.model, created_at=excluded.created_at,
+                 document_hash=excluded.document_hash,
+                 extractor_version=excluded.extractor_version""",
+            (dev_slug, drive_file_id, doc_type, data_json, model, now,
+             document_hash, EXTRACTOR_VERSION),
+        )
+        db.record_extraction_version(
+            conn, dev_slug=dev_slug, drive_file_id=drive_file_id,
+            doc_type=doc_type, document_hash=document_hash, data=data,
+            model=model, extractor_version=EXTRACTOR_VERSION, now=now,
+        )
 
 
 def get_extraction(dev_slug: str, drive_file_id: str) -> dict | None:

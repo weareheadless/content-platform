@@ -212,8 +212,15 @@ def _has_confirmed_location(dev: dict) -> bool:
 
 
 def build_mcp_generated_payload(dev_slug: str) -> dict:
-    dev = _dev(dev_slug)
-    payload = catalog.build_payload(dev, include_published=False)
+    """The generated MCP payload a draft and an automatic update consume.
+
+    This is the candidate builder (§3a 6.3): fresh facts, with any fact-owned
+    field the fresh composition withheld kept from the approved revision and
+    marked `pending_review`. It is deliberately not the consumer read path
+    (`catalog.build_payload(include_published=True)`), which is unchanged.
+    """
+    _dev(dev_slug)
+    payload = catalog.build_candidate_payload(dev_slug)
     payload["_source_manifest"] = [
         {
             key: doc.get(key)

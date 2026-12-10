@@ -1042,6 +1042,202 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     }
 
 
+# ── Candidate = approved base + evidence-backed deltas (§3a 6.3) ───────────
+#
+# `extracted` is one mutable row per document, so composing from current data
+# can silently drop a fact an approved revision published (the live preview saw
+# 74/86 listings change, several by loss: price dropped, currency flipped,
+# bathrooms gone). The candidate builder is the one composition a draft and an
+# automatic update use: it starts from the approved revision for every
+# fact-owned field the fresh composition withholds, and lets fresh evidence win.
+
+# The fact-owned fields a candidate protects. An empty named field set (rather
+# than a per-tenant flag) keeps this identical for every listing.
+CANDIDATE_FACT_FIELDS = (
+    "size_m2_min", "size_m2_max",
+    "lot_area_m2_min", "lot_area_m2_max",
+    "bedrooms_min", "bedrooms_max",
+    "bathrooms", "garage_spaces",
+    "price_range", "currency", "listing_type",
+)
+
+# Fact-owned fields that also appear verbatim at the payload top level; a kept
+# value must be written in both places so the payload stays internally consistent.
+_CANDIDATE_MIRRORED_FIELDS = (
+    "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+)
+
+# Fields whose "withheld" state is an empty value rather than a resolved None.
+_CANDIDATE_TEXT_FIELDS = ("price_range", "currency", "listing_type")
+
+# Identity and classification are not ordinary facts: a consumer pins them (the
+# Wix link stores `currency`/`sale_status`) and deriving them from the catalogue
+# moved 128 prices (docs/listing-content-architecture.md §5.6). A fresh value
+# that differs from the approved revision is therefore held for review rather
+# than auto-applied — the same guarantee `listing_review.IDENTITY_FIELDS` gives.
+_CANDIDATE_REVIEW_GATED_FIELDS = {
+    "currency": "identity_change_requires_review",
+    "listing_type": "classification_change_requires_review",
+}
+# A held currency means the price string must not move to the new currency's
+# figure: a USD amount next to a pinned MXN currency is the §5.6 defect.
+_CURRENCY_PENDING_PRICE_REASON = "currency_change_pending_review"
+
+
+def _candidate_fresh_value(structured: dict, field: str):
+    """The freshly composed value for a fact-owned field, or None if withheld."""
+    value = structured.get(field)
+    if field in _CANDIDATE_TEXT_FIELDS:
+        return value if value not in (None, "", [], {}) else None
+    return value
+
+
+def build_candidate_payload(dev_slug: str) -> dict:
+    """Compose the current payload, then keep approved facts fresh evidence lost.
+
+    Returns the ordinary fresh payload when there is no approved MCP revision.
+    Otherwise, for each fact-owned field: a fresh resolved value wins (recorded
+    in `changed` when it differs from the approved one); a fresh *withheld* value
+    keeps the approved revision's value, marked `pending_review` with the reason
+    the fresh composition withheld it. The approved payload is the base, so a
+    field an approved review omitted is never resurrected. The kept value is not
+    presented as current: `structured["candidate_basis"]` records it, and the
+    field's resolution is tagged `approved_pending_review`.
+
+    `currency` and `listing_type` are review-gated: a fresh value that *differs*
+    from the approved revision is kept from the approved revision and recorded
+    `identity_change_requires_review` / `classification_change_requires_review`,
+    not auto-applied. If currency is held, `price_range` is held with it
+    (`currency_change_pending_review`), so a converted amount is never written
+    against the pinned currency. A fresh value equal to the approved one is
+    unchanged, and with no approved value a fresh value resolves normally.
+
+    Consumer reads (`build_payload(include_published=True)`) are unchanged; only
+    draft generation and automatic updates call this.
+    """
+    dev = db.get_development(dev_slug)
+    if not dev:
+        raise ValueError(f"unknown development: {dev_slug}")
+    payload = build_payload(dev, include_published=False)
+    approved = db.get_latest_publication_revision(dev_slug, "mcp")
+    approved_payload = (approved or {}).get("payload")
+    if not isinstance(approved_payload, dict):
+        return payload
+    approved_structured = approved_payload.get("structured")
+    if not isinstance(approved_structured, dict):
+        approved_structured = {}
+
+    structured = payload.setdefault("structured", {})
+    if not isinstance(structured, dict):
+        return payload
+    unresolved_by_field = {
+        str(item.get("field")): item
+        for item in (structured.get("unresolved") or [])
+        if isinstance(item, dict)
+    }
+    resolution = structured.setdefault("resolution", {})
+    if not isinstance(resolution, dict):
+        resolution = {}
+        structured["resolution"] = resolution
+
+    changed: list[str] = []
+    withheld: list[str] = []
+    kept_pending_review: list[dict] = []
+    kept_fields: set[str] = set()
+
+    def _approved_value(field: str):
+        value = approved_structured.get(field)
+        if value is None and field in _CANDIDATE_MIRRORED_FIELDS:
+            value = approved_payload.get(field)
+        return value
+
+    def _keep(field: str, value, reason: str) -> None:
+        structured[field] = value
+        if field in _CANDIDATE_MIRRORED_FIELDS:
+            payload[field] = value
+        resolution[field] = {
+            "kind": "approved_pending_review",
+            "reason": reason,
+            "source": "approved MCP revision",
+            "revision_id": (approved or {}).get("id"),
+            "input_hash": None,
+        }
+        if field not in kept_fields:
+            kept_fields.add(field)
+            kept_pending_review.append({"field": field, "reason": reason})
+        if field in changed:
+            changed.remove(field)
+
+    for field in CANDIDATE_FACT_FIELDS:
+        fresh = _candidate_fresh_value(structured, field)
+        approved_value = _approved_value(field)
+        if fresh is not None:
+            if approved_value is None:
+                changed.append(field)
+                continue
+            if facts.values_equal(fresh, approved_value):
+                continue
+            review_reason = _CANDIDATE_REVIEW_GATED_FIELDS.get(field)
+            if review_reason:
+                # Identity/classification moved: hold the approved value for
+                # review instead of auto-applying the change.
+                _keep(field, approved_value, review_reason)
+                continue
+            changed.append(field)
+            continue
+        withheld.append(field)
+        if approved_value is None:
+            # Fresh is withheld and the approved payload has no value: an approved
+            # omission stays omitted; nothing is resurrected.
+            continue
+        _keep(field, approved_value, _candidate_withheld_reason(
+            field, unresolved_by_field))
+
+    # A held currency pins the price too: never write a freshly converted amount
+    # next to the approved currency. Nothing to do when the fresh price is
+    # unchanged.
+    if "currency" in kept_fields:
+        approved_price = _approved_value("price_range")
+        fresh_price = _candidate_fresh_value(structured, "price_range")
+        if (approved_price is not None and fresh_price is not None
+                and not facts.values_equal(fresh_price, approved_price)):
+            _keep("price_range", approved_price, _CURRENCY_PENDING_PRICE_REASON)
+
+    # A kept field now has a value (pending review), so it is no longer an
+    # unresolved field of the candidate; the fresh gap stays recorded in
+    # `candidate_basis["withheld"]` and in the field's resolution.
+    if kept_fields and isinstance(structured.get("unresolved"), list):
+        structured["unresolved"] = [
+            item for item in structured["unresolved"]
+            if not (isinstance(item, dict) and str(item.get("field")) in kept_fields)
+        ]
+
+    structured["candidate_basis"] = {
+        "revision_id": (approved or {}).get("id"),
+        "kept_pending_review": kept_pending_review,
+        "changed": changed,
+        "withheld": withheld,
+    }
+    if changed or kept_pending_review:
+        # Keep the typed view consistent with the values the candidate publishes.
+        try:
+            payload["typed_facts"] = facts.typed_facts(
+                structured, dev,
+                as_of=(payload.get("typed_facts") or {}).get("as_of"),
+            )
+        except Exception:  # noqa: BLE001 - additive view; never fail composition
+            pass
+    return payload
+
+
+def _candidate_withheld_reason(field: str, unresolved_by_field: dict) -> str:
+    entry = unresolved_by_field.get(field) or {}
+    reason = entry.get("reason") or entry.get("status")
+    if reason:
+        return str(reason)
+    return "no_observation"
+
+
 def _fact_readings(slug: str) -> dict:
     try:
         return db.get_active_fact_readings(slug)
@@ -1170,6 +1366,56 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
                        if e.get("drive_file_id") not in mismatch_ids]
         if not extractions:
             return {}
+
+    # §3a 6.2 — evidence gaps are explicit. A document whose text cannot be read,
+    # that has no extraction at all, or whose current extraction was produced
+    # from a different document version is recorded here. A *stale* extraction
+    # (its recorded `document_hash` differs from the document's current md5) is
+    # never used to compose facts: a later re-ingest of changed content is new
+    # evidence, not a silent rewrite of the facts that fed an approved revision.
+    # A pre-S6 row has a NULL hash; it is not known to be stale and stays usable.
+    md5_by_file_id = {
+        str(doc.get("drive_file_id")): doc.get("md5")
+        for doc in documents if doc.get("drive_file_id")
+    }
+    extraction_by_file_id = {
+        str(e.get("drive_file_id")): e for e in extractions if e.get("drive_file_id")
+    }
+    evidence_gaps: list[dict] = []
+    stale_file_ids: set[str] = set()
+    for document in documents:
+        file_id = str(document.get("drive_file_id") or "")
+        if not file_id:
+            continue
+        name = document.get("drive_name")
+        text_chars = document.get("text_chars")
+        if not document.get("text_path") or (
+                text_chars is not None and int(text_chars or 0) <= 0):
+            evidence_gaps.append({
+                "document_id": file_id, "name": name, "gap": "no_text",
+                "detail": "the document has no readable text",
+            })
+        extraction = extraction_by_file_id.get(file_id)
+        if extraction is None:
+            evidence_gaps.append({
+                "document_id": file_id, "name": name, "gap": "no_extraction",
+                "detail": "the document has not been extracted",
+            })
+            continue
+        stored_hash = extraction.get("document_hash")
+        current_hash = md5_by_file_id.get(file_id)
+        if stored_hash and current_hash and str(stored_hash) != str(current_hash):
+            stale_file_ids.add(file_id)
+            evidence_gaps.append({
+                "document_id": file_id, "name": name, "gap": "stale_extraction",
+                "detail": ("the extraction was produced from a different document "
+                           "version"),
+            })
+    if stale_file_ids:
+        extractions = [
+            e for e in extractions
+            if str(e.get("drive_file_id") or "") not in stale_file_ids
+        ]
 
     # Map drive_file_id -> modified_time so we can prefer the most recently
     # updated price list (a dev may have several: 'pricelist june' replaced by
@@ -1882,6 +2128,10 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "financing_plan": financing_plan,
         "confidence": confidence,
         "sources": [_extraction_type(e) for e in extractions],
+        # §3a 6.2: documents that could not contribute evidence (no text, no
+        # extraction, or a stale extraction). Reported and countable; never a
+        # hard gate by itself.
+        "evidence_gaps": evidence_gaps,
     }
     if resolved_view.get("applied_readings"):
         result["applied_readings"] = resolved_view["applied_readings"]

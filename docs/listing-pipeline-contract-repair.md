@@ -389,6 +389,164 @@ CREATE TABLE IF NOT EXISTS publication_deliveries (
 - `atlas` is `blocked`, with a reason and no receipt.
 - delivery of revision N passes exactly N's payload to the adapter.
 
+## 3a. Slice S6 — evidence retention and no-loss candidates
+
+Live preview (2026-12-10, 86 linked+approved listings) proved that republishing
+from the current mutable extraction loses approved facts: `extracted` is one row
+per document (`ON CONFLICT ... DO UPDATE`), so a later, weaker extraction
+overwrites the evidence the approved revision used. 74/86 would change; several
+are losses (price dropped, MXN→USD, bathrooms gone). S6 makes evidence
+append-only and makes a candidate start from the approved revision.
+
+S6 status (2026-12-10, run LISTINGS-S6-2026-12-10-01): code present, fixture
+verified. `extraction_versions` (the 6.1 columns) is created idempotently with
+`(dev_slug)` and `(dev_slug, drive_file_id)` indexes; `extracted` gains
+`document_hash`/`extractor_version` by idempotent ALTER;
+`extract_info.EXTRACTOR_VERSION = "extract-1"`; `extract_info.store_extraction`
+writes the current `extracted` row and appends one version in one transaction,
+idempotent on `(dev_slug, drive_file_id, document_hash, extractor_version)` (a
+re-save of the same content+version appends nothing; a changed document or a
+bumped version appends). `db.get_extraction_versions` /
+`db.latest_extraction_version` read the history, which survives document deletion
+(`remove_document` still deletes the current row; no FK cascade onto versions).
+`catalog._build_structured` records `structured["evidence_gaps"]` with
+`gap ∈ {no_text, no_extraction, stale_extraction}` and excludes a *stale*
+extraction (its recorded `document_hash` differs from the document's current
+md5; a NULL hash is a pre-S6 row and stays usable) from composition.
+`catalog.build_candidate_payload(dev_slug)` composes the fresh payload, then for
+each fact-owned field (`size_m2_*`, `lot_area_*`, `bedrooms_*`, `bathrooms`,
+`garage_spaces`, `price_range`, `currency`, `listing_type`) keeps the approved
+revision's value when the fresh value is withheld, marked `pending_review`, and
+records `structured["candidate_basis"] = {revision_id, kept_pending_review,
+changed, withheld}`; a fresh value wins (a change), an approved omission is never
+resurrected, and with no approved revision the candidate is the ordinary fresh
+payload. `currency` and `listing_type` are review-gated the way
+`listing_review.IDENTITY_FIELDS` protects identity: a fresh value that *differs*
+from the approved revision is kept from the approved revision and recorded
+`identity_change_requires_review` (currency) / `classification_change_requires_review`
+(listing_type), not auto-applied (Wix pins them, and §5.6 records that deriving
+them from the catalogue moved 128 prices); a held `currency` also holds
+`price_range` (`currency_change_pending_review`) so a converted amount is never
+written against the pinned currency. A fresh value equal to the approved one is
+unchanged, and with no approved value a fresh value resolves normally. This is
+the only change the candidate withholds for review; there is no general
+"changes need review" rule.
+`operations_service.build_mcp_generated_payload` now calls it, so draft
+generation, `publish_listing` (preflight materialization) and
+`queue_automatic_listing_update` all use the candidate, while
+`catalog.build_payload(include_published=True)` / `require_published` (consumer
+reads) are unchanged. Focused RUN=189 and full RUN=1290 pass in isolated
+storage; the read-only preview (fresh sqlite backup of the live DB, MCP_DATA_DIR
+on the working copy) over the 86 linked+approved listings reports 74/86
+candidates differ from the approved revision (the same 74 the pre-S6 preview
+found), of which **67 keep at least one fact-owned field `pending_review`**
+instead of letting it drop. No approved fact-owned value is dropped: a
+fresh-withheld field is either kept pending or has no approved value either. Per
+field (changed / kept / dropped / unchanged): `size_m2_min` 5/35/2/44,
+`size_m2_max` 5/35/2/44, `lot_area_m2_min` 1/13/69/3, `lot_area_m2_max`
+1/13/69/3, `bedrooms_min` 5/47/3/31, `bedrooms_max` 8/47/3/28, `bathrooms`
+2/13/48/23, `garage_spaces` 0/1/84/1, `price_range` 2/5/7/72, `currency` 0/5/7/74,
+`listing_type` 17/0/2/67. `price_range`/`currency` are kept in 5 listings each —
+`aldea-muk`, `bakaba`, `casa-kaa` (fresh withheld; `no_observation`) and
+`adhonai`, `galia` (**identity change**: fresh resolves USD, so `currency` is
+kept `identity_change_requires_review` and `price_range` is held
+`currency_change_pending_review`, leaving the approved MXN amount in place rather
+than writing the converted USD figure); `bathrooms` is kept in 13 (`alba`,
+`aldea-muk`, `alux-33`, `atia`, `canopia-villa`, `galia`, `kokoon-bohemio`,
+`mya-diamond-64st`, `one-laguna`, `selva-escondida`, `serenata`, `sole-blu`,
+`tree60`). `listing_type` has 0 kept because in all 17 changed listings the
+approved revision carried no `listing_type` at all, so a fresh value resolves
+normally; the gate fires only when a fresh value would overwrite an approved one.
+Counts only; no private text.
+
+### 6.1 Append-only extraction versions
+
+New table (additive, `CREATE IF NOT EXISTS`):
+
+```sql
+CREATE TABLE IF NOT EXISTS extraction_versions (
+  id INTEGER PRIMARY KEY,
+  dev_slug TEXT NOT NULL,
+  drive_file_id TEXT NOT NULL,
+  doc_type TEXT NOT NULL,
+  document_hash TEXT,
+  data_json TEXT NOT NULL,
+  model TEXT,
+  extractor_version TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(dev_slug, drive_file_id, document_hash, extractor_version)
+);
+```
+
+- `extract_info._save_extraction` keeps updating `extracted` (the current view,
+  for backwards compatibility) **and** appends one version row. Re-saving the
+  same document hash + extractor version is idempotent.
+- Add `document_hash` and `extractor_version` to `extracted` (additive ALTER),
+  written on save, so a candidate can tell whether the row matches the current
+  document.
+- `extract_info.EXTRACTOR_VERSION = "extract-1"` (bump when the extraction
+  prompt/schema changes). The model remains recorded.
+- Deleting a document keeps its extraction versions (history); the current row
+  is removed as today. Never delete version history in this slice.
+- `db.get_extraction_versions(dev_slug, drive_file_id=None)` and
+  `db.latest_extraction_version(dev_slug, drive_file_id)`.
+
+### 6.2 Evidence gaps are explicit
+
+`catalog` records `structured["evidence_gaps"]`, a list of
+`{document_id, name, gap, detail}` for:
+
+- a document with no text (cannot be read),
+- a current extraction whose `document_hash` differs from the document's
+  current `md5` (stale; do not use it),
+- a document with no extraction at all.
+
+A stale extraction is **not** used to compose facts. A gap never blocks
+publication by itself in this slice; it is reported and counted.
+
+### 6.3 Candidate = approved base + evidence-backed deltas
+
+Add `catalog.build_candidate_payload(dev_slug)` (name may vary; one function)
+used by draft generation and automatic updates. It composes the current payload
+as today, then, for each fact-owned field
+(`size_m2_*`, `lot_area_*`, `bedrooms_*`, `bathrooms`, `garage_spaces`,
+`price_range`, `currency`, `listing_type`):
+
+- fresh resolved value exists → use it (normal change);
+- fresh is withheld (`conflict`, `scope_unknown`, `no_observation`, pair
+  incomplete) **and** the approved revision has a value → keep the approved
+  value, mark the field `pending_review` with the reason;
+- fresh is withheld and the approved revision has no value → `None`;
+- an approved field that an approved review explicitly omitted must not come
+  back (the approved payload is the base; no separate omission lookup).
+
+Record `structured["candidate_basis"] = {"revision_id", "kept_pending_review":
+[{"field","reason"}], "changed": [field], "withheld": [field]}`. The approved
+value is not silently presented as current: it is `pending_review` until a
+review reading replaces it or the source is proven to have withdrawn it.
+
+Consumer reads (`include_published=True`) and `require_published` are unchanged.
+Only draft generation and automatic update use the candidate base.
+
+### 6.4 Acceptance
+
+- Re-extracting a document with fewer fields does not remove the approved value
+  from a candidate; it is listed in `kept_pending_review`.
+- A document hash change makes its extraction stale: it is not used, an
+  `evidence_gaps` entry is recorded, and any approved value is kept pending.
+- An extraction version is appended once per (document, hash, version); history
+  survives document deletion.
+- A candidate with a new evidence-backed reading replaces the approved value and
+  reports `changed`.
+- A candidate for a listing whose approved review omitted a field does not
+  resurrect it.
+- Draft generation, `publish_listing` and `queue_automatic_listing_update` all
+  use the candidate builder; a direct `catalog.build_payload` consumer path does
+  not.
+- The focused and full suites pass in isolated storage; a read-only snapshot
+  preview (outside the repo) shows candidate vs approved counts and the
+  `pending_review` set, with no live write.
+
 ## 4. Slice S4 — independent validation
 
 S4 status (2026-12-10, run LISTINGS-S4-2026-12-10-01): validated independently;

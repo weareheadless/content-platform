@@ -1,0 +1,413 @@
+# -*- coding: utf-8 -*-
+"""S6 (§3a): append-only extraction evidence and no-loss candidates.
+
+`extracted` is one mutable row per document (`ON CONFLICT ... DO UPDATE`), so a
+later, weaker extraction overwrote the evidence an approved revision used. These
+tests pin the fix:
+
+- every extraction also appends to `extraction_versions`, idempotently per
+  (document, hash, extractor version), and history survives deletion;
+- a document whose recorded hash no longer matches its current md5 is a stale
+  extraction: it is not composed and is recorded as an `evidence_gaps` entry;
+- a candidate keeps the approved revision's value for a fact-owned field the
+  fresh composition withheld, marks it `pending_review`, and never resurrects an
+  approved omission;
+- draft generation and automatic updates use the candidate builder; the consumer
+  read path does not.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import catalog, config, db, extract_info, operations_service
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch_data = mock.patch.object(config, "DATA_DIR", Path(self.dir.name))
+        patch_data.start()
+        self.addCleanup(patch_data.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        self.slug = "candidate-test"
+        db.insert_development(
+            {"slug": self.slug, "name": "Candidate Test",
+             "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.update_development_fields(self.slug, {"data_state": "current"})
+        self._revision = 0
+
+    # -- fixtures ---------------------------------------------------------
+
+    def _insert_document(self, *, drive_file_id="d1", md5="hash-1",
+                         name="pricelist.pdf", doc_type="price_list",
+                         text="Two bedroom residences from 3,150,000 MXN.\n"):
+        text_path = Path(self.dir.name) / f"{drive_file_id}.txt"
+        text_path.write_text(text, encoding="utf-8")
+        db.upsert_document({
+            "dev_slug": self.slug, "drive_file_id": drive_file_id,
+            "drive_name": name, "doc_type": doc_type, "md5": md5,
+            "local_path": f"docs/{drive_file_id}.pdf",
+            "text_path": str(text_path), "text_chars": len(text),
+        })
+        return drive_file_id
+
+    def _set_md5(self, drive_file_id, md5):
+        db.upsert_document({
+            "dev_slug": self.slug, "drive_file_id": drive_file_id,
+            "drive_name": "pricelist.pdf", "doc_type": "price_list", "md5": md5,
+            "local_path": f"docs/{drive_file_id}.pdf",
+            "text_path": str(Path(self.dir.name) / f"{drive_file_id}.txt"),
+            "text_chars": 10,
+        })
+
+    def _extract(self, data, *, drive_file_id="d1", doc_type="price_list"):
+        extract_info.store_extraction(
+            self.slug, drive_file_id, doc_type, data, "test-model",
+        )
+
+    def _approve(self, payload):
+        self._revision += 1
+        conn = db.get_conn()
+        now = db._now()
+        cur = conn.execute(
+            """INSERT INTO publication_drafts
+               (dev_slug, target, revision, generated_payload_json, overrides_json,
+                effective_payload_json, validation_json, content_hash, status,
+                created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.slug, "mcp", self._revision, "{}", "{}", json.dumps(payload),
+             "{}", f"hash-{self._revision}", "published", now, now),
+        )
+        conn.execute(
+            """INSERT INTO publication_revisions
+               (dev_slug, target, draft_id, draft_revision, content_hash,
+                payload_json, status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (self.slug, "mcp", cur.lastrowid, self._revision,
+             f"hash-{self._revision}", json.dumps(payload, sort_keys=True),
+             "succeeded", now),
+        )
+        conn.commit()
+
+    def _fresh_payload(self):
+        dev = db.get_development(self.slug)
+        return catalog.build_payload(dev, include_published=False)
+
+    def _kept(self, payload):
+        basis = payload["structured"]["candidate_basis"]
+        return {item["field"]: item["reason"]
+                for item in basis["kept_pending_review"]}
+
+
+class ExtractionVersionHistoryTest(_Base):
+    def test_an_older_document_keeps_its_versions_after_deletion(self):
+        self._insert_document()
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        # Same document hash and extractor version: re-saving does not churn the
+        # history, and the original evidence is the row that survives.
+        self._extract({"description": "weaker re-extraction"})
+        versions = db.get_extraction_versions(self.slug, "d1")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["data"]["price_range"], "3,150,000 MXN")
+
+        # A changed document appends a new version.
+        self._set_md5("d1", "hash-2")
+        self._extract({"price_range": "3,500,000 MXN"})
+        self.assertEqual(len(db.get_extraction_versions(self.slug, "d1")), 2)
+
+        db.remove_document(self.slug, "d1")
+        surviving = db.get_extraction_versions(self.slug, "d1")
+        self.assertEqual(len(surviving), 2)
+        self.assertEqual(
+            [v["document_hash"] for v in surviving], ["hash-1", "hash-2"])
+        self.assertIsNone(extract_info.get_extraction(self.slug, "d1"))
+
+    def test_resaving_the_same_extraction_is_idempotent(self):
+        self._insert_document()
+        data = {"price_range": "3,150,000 MXN", "currency": "MXN"}
+        self._extract(data)
+        self._extract(data)
+        self._extract(data)
+        versions = db.get_extraction_versions(self.slug, "d1")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(
+            db.latest_extraction_version(self.slug, "d1")["document_hash"], "hash-1")
+
+    def test_a_new_extractor_version_or_content_appends_a_row(self):
+        self._insert_document()
+        self._extract({"price_range": "3,150,000 MXN"})
+        conn = db.get_conn()
+        with db.transaction() as conn:
+            db.record_extraction_version(
+                conn, dev_slug=self.slug, drive_file_id="d1", doc_type="price_list",
+                document_hash="hash-1", data={"price_range": "3,150,000 MXN"},
+                model="test-model", extractor_version="extract-2", now=db._now(),
+            )
+        data = {"price_range": "3,150,000 MXN"}
+        self._extract(data)  # same hash/version as the first, appended nothing new
+        versions = db.get_extraction_versions(self.slug, "d1")
+        self.assertEqual(len(versions), 2)
+        self.assertEqual(
+            {v["extractor_version"] for v in versions}, {"extract-1", "extract-2"})
+
+
+class EvidenceGapTest(_Base):
+    def test_a_missing_extraction_is_recorded_as_a_gap(self):
+        self._insert_document()
+        payload = self._fresh_payload()
+        gaps = payload["structured"]["evidence_gaps"]
+        self.assertIn("no_extraction", {g["gap"] for g in gaps})
+
+    def test_a_document_with_no_readable_text_is_recorded_as_a_gap(self):
+        db.upsert_document({
+            "dev_slug": self.slug, "drive_file_id": "d1", "drive_name": "empty.pdf",
+            "doc_type": "brochure", "md5": "hash-1", "text_path": None,
+            "local_path": "docs/empty.pdf", "text_chars": 0,
+        })
+        payload = self._fresh_payload()
+        gaps = payload["structured"]["evidence_gaps"]
+        self.assertIn("no_text", {g["gap"] for g in gaps})
+
+
+class StaleExtractionTest(_Base):
+    def test_a_hash_change_makes_the_extraction_stale_and_keeps_approved(self):
+        self._insert_document(md5="hash-1")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        approved = self._fresh_payload()
+        self.assertEqual(approved["structured"]["price_range"], "3,150,000 MXN")
+        self._approve(approved)
+
+        # The source document changed; the recorded extraction no longer matches.
+        self._set_md5("d1", "hash-2")
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        gaps = {g["gap"] for g in candidate["structured"]["evidence_gaps"]}
+        self.assertIn("stale_extraction", gaps)
+        # The stale extraction is not composed, so the approved value is kept.
+        self.assertEqual(candidate["structured"]["price_range"], "3,150,000 MXN")
+        self.assertIn("price_range", self._kept(candidate))
+
+    def test_a_null_hash_is_not_treated_as_stale(self):
+        """A pre-S6 row has no recorded hash; it stays usable (backwards compat)."""
+        self._insert_document(md5="hash-1")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE extracted SET document_hash=NULL WHERE dev_slug=?",
+                (self.slug,),
+            )
+        payload = self._fresh_payload()
+        self.assertEqual(payload["structured"]["price_range"], "3,150,000 MXN")
+        self.assertNotIn("stale_extraction",
+                         {g["gap"] for g in payload["structured"]["evidence_gaps"]})
+
+
+class CandidateBuilderTest(_Base):
+    def test_no_approved_revision_returns_the_ordinary_fresh_payload(self):
+        self._insert_document()
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        fresh = self._fresh_payload()
+        candidate = catalog.build_candidate_payload(self.slug)
+        self.assertNotIn("candidate_basis", candidate["structured"])
+        self.assertEqual(candidate["structured"]["price_range"],
+                         fresh["structured"]["price_range"])
+
+    def test_a_fewer_field_reextraction_keeps_the_approved_value_pending(self):
+        self._insert_document(text="A residential development in Tulum.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        approved = self._fresh_payload()
+        self._approve(approved)
+
+        # A later, weaker extraction of the same document loses the price.
+        self._extract({"description": "weaker re-extraction with no price"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertEqual(candidate["structured"]["price_range"], "3,150,000 MXN")
+        kept = self._kept(candidate)
+        self.assertIn("price_range", kept)
+        self.assertIn("currency", kept)
+        # Kept, but explicitly not presented as current.
+        self.assertEqual(
+            candidate["structured"]["resolution"]["price_range"]["kind"],
+            "approved_pending_review",
+        )
+        self.assertEqual(candidate["structured"]["candidate_basis"]["changed"], [])
+        self.assertIn("price_range",
+                      candidate["structured"]["candidate_basis"]["withheld"])
+
+    def test_a_current_value_replaces_the_approved_value_and_reports_changed(self):
+        self._insert_document(text="A residential development in Tulum.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._approve(self._fresh_payload())
+
+        # Fresh evidence moved the price: the candidate must follow it.
+        self._extract({"price_range": "3,500,000 MXN", "currency": "MXN"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertEqual(candidate["structured"]["price_range"], "3,500,000 MXN")
+        self.assertIn("price_range",
+                      candidate["structured"]["candidate_basis"]["changed"])
+        self.assertNotIn("price_range", self._kept(candidate))
+
+    def test_a_changed_bound_value_is_replaced_and_reports_changed(self):
+        """Fresh evidence for a bound replaces the approved value, not kept."""
+        self._insert_document(text="A residential development in Tulum.\n")
+        self._extract({"size_m2_min": 50, "size_m2_max": 50,
+                       "unit_types": "1 Bedroom"})
+        self._approve(self._fresh_payload())
+
+        self._extract({"size_m2_min": 65, "size_m2_max": 65,
+                       "unit_types": "1 Bedroom"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertEqual(candidate["structured"]["size_m2_min"], 65)
+        self.assertEqual(candidate["size_m2_max"], 65)
+        self.assertTrue(
+            {"size_m2_min", "size_m2_max"}
+            & set(candidate["structured"]["candidate_basis"]["changed"]),
+        )
+
+    def test_a_currency_change_is_held_and_holds_the_price(self):
+        """A pinned currency never moves, nor does the amount pinned with it."""
+        self._insert_document(text="Two bedroom residences.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._approve(self._fresh_payload())
+
+        # A later extraction resolves USD: the candidate must not follow it.
+        self._extract({"price_range": "200,000 USD", "currency": "USD"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertEqual(candidate["structured"]["currency"], "MXN")
+        self.assertEqual(candidate["structured"]["price_range"], "3,150,000 MXN")
+        kept = self._kept(candidate)
+        self.assertEqual(kept.get("currency"), "identity_change_requires_review")
+        self.assertEqual(kept.get("price_range"), "currency_change_pending_review")
+        self.assertNotIn("currency",
+                         candidate["structured"]["candidate_basis"]["changed"])
+        self.assertNotIn("price_range",
+                         candidate["structured"]["candidate_basis"]["changed"])
+
+    def test_a_listing_type_change_is_held_for_review(self):
+        self._insert_document(
+            name="pricelist.pdf", doc_type="price_list",
+            text="This is a presale development in Tulum.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN",
+                       "listing_type": "Presale",
+                       "listing_type_source_quote": "presale development"})
+        approved = self._fresh_payload()
+        self.assertEqual(approved["structured"]["listing_type"], "Presale")
+        self._approve(approved)
+
+        Path(self.dir.name, "d1.txt").write_text(
+            "This is a resale development in Tulum.\n", encoding="utf-8")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN",
+                       "listing_type": "Resale",
+                       "listing_type_source_quote": "resale development"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertEqual(candidate["structured"]["listing_type"], "Presale")
+        self.assertEqual(self._kept(candidate).get("listing_type"),
+                         "classification_change_requires_review")
+        self.assertNotIn("listing_type",
+                         candidate["structured"]["candidate_basis"]["changed"])
+
+    def test_an_unchanged_currency_is_not_held_and_does_not_hold_the_price(self):
+        self._insert_document(text="Two bedroom residences.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._approve(self._fresh_payload())
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        kept = self._kept(candidate)
+        self.assertNotIn("currency", kept)
+        self.assertNotIn("price_range", kept)
+        self.assertNotIn("currency",
+                         candidate["structured"]["candidate_basis"]["changed"])
+
+    def test_a_new_price_with_unchanged_currency_still_reports_changed(self):
+        self._insert_document(text="Two bedroom residences.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._approve(self._fresh_payload())
+        self._extract({"price_range": "3,500,000 MXN", "currency": "MXN"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertEqual(candidate["structured"]["price_range"], "3,500,000 MXN")
+        self.assertIn("price_range",
+                      candidate["structured"]["candidate_basis"]["changed"])
+        self.assertNotIn("currency", self._kept(candidate))
+
+    def test_an_approved_omission_is_not_resurrected(self):
+        self._insert_document(text="A residential development in Tulum.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        approved = self._fresh_payload()
+        # The approved review omitted bathrooms: no value in the approved payload.
+        self.assertIsNone(approved["structured"]["bathrooms"])
+        self._approve(approved)
+
+        # The fresh composition also withholds bathrooms (no observation).
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        candidate = catalog.build_candidate_payload(self.slug)
+
+        self.assertIsNone(candidate["structured"]["bathrooms"])
+        self.assertNotIn("bathrooms", self._kept(candidate))
+
+
+class CandidateWiringTest(_Base):
+    def test_draft_generation_and_auto_update_use_the_candidate_builder(self):
+        self._insert_document()
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        with mock.patch.object(
+                catalog, "build_candidate_payload",
+                wraps=catalog.build_candidate_payload) as spy:
+            operations_service.build_mcp_generated_payload(self.slug)
+            self.assertEqual(spy.call_count, 1)
+
+    def test_generate_mcp_draft_delegates_to_the_candidate_generated_payload(self):
+        self._insert_document()
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        with mock.patch.object(
+                operations_service, "build_mcp_generated_payload",
+                wraps=operations_service.build_mcp_generated_payload) as spy:
+            operations_service.generate_mcp_draft(self.slug, actor="test")
+            self.assertGreaterEqual(spy.call_count, 1)
+
+    def test_automatic_update_uses_the_candidate_generated_payload(self):
+        self._insert_document()
+        with mock.patch.object(operations_service, "live_consumer_items",
+                               return_value={"wix": True}), \
+             mock.patch.object(operations_service.db, "get_documents",
+                               return_value=[{"drive_file_id": "d1"}]), \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value={"development": {}}) as spy, \
+             mock.patch.object(operations_service, "listing_publication_preflight",
+                               return_value={"ready": False, "blockers": []}):
+            operations_service.queue_automatic_listing_update(self.slug)
+            spy.assert_called_once_with(self.slug)
+
+    def test_the_consumer_read_path_does_not_use_the_candidate_builder(self):
+        self._insert_document()
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._approve(self._fresh_payload())
+        dev = db.get_development(self.slug)
+        with mock.patch.object(
+                catalog, "build_candidate_payload",
+                wraps=catalog.build_candidate_payload) as spy:
+            catalog.build_payload(dev, include_published=True)
+            operations_service.build_mcp_generated_payload(self.slug)
+            self.assertEqual(spy.call_count, 1)  # only the candidate path called it
+
+
+if __name__ == "__main__":
+    unittest.main()
