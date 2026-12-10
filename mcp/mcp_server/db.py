@@ -51,7 +51,8 @@ JOB_STATUSES = {"queued", "running", "succeeded", "failed", "review_required", "
 JOB_TYPES = {
     "verify_mapping", "initial_ingest", "remap_and_reingest", "extract",
     "validate_ready", "publish_mcp", "publish_listing", "auto_update_listing",
-    "sync_wix_listing", "archive_development", "full_drive_audit",
+    "listing_review", "sync_wix_listing", "archive_development",
+    "full_drive_audit",
 }
 # Webflow was disengaged entirely by owner decision on 2026-12-06. Historical
 # rows of these types stay readable; only new work is refused.
@@ -69,6 +70,13 @@ SOURCE_MEMBERSHIP_STATUSES = {
 }
 PUBLICATION_TARGETS = {"mcp", "webflow", "wix", "casamigo"}
 PUBLICATION_DRAFT_STATUSES = {"draft", "ready", "stale", "published"}
+# Delivery obligations exist for the three consumers this repository can name.
+# `mcp` is the approved-facts revision itself; `wix` has an adapter; `atlas` has
+# none and is recorded `blocked` rather than fabricated green.
+DELIVERY_TARGETS = ("mcp", "wix", "atlas")
+DELIVERY_STATES = (
+    "pending", "delivered", "verified", "failed", "blocked", "superseded",
+)
 
 
 @contextmanager
@@ -85,6 +93,14 @@ def transaction():
 
 class LockUnavailable(RuntimeError):
     """A short-lived catalog lock was not acquired within its bounded wait."""
+
+
+class ReviewConflict(ValueError):
+    """A commit proposed a different payload for an already-stored review input.
+
+    It subclasses `ValueError` so existing callers that guard the divergent
+    decision with `ValueError` keep working; new callers assert this type.
+    """
 
 
 @contextmanager
@@ -320,6 +336,80 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_fact_overrides_dev
             ON development_fact_overrides(dev_slug);
+
+        -- Canonical geography computed from an observed location/zone/region by
+        -- mcp_server.places. It is recorded so a reviewer can see what the
+        -- resolver decided and why, and so consumers read one stored answer
+        -- instead of re-deriving it. `place_id` is NULL when the value could not
+        -- be resolved; that is a finding, not an error.
+        CREATE TABLE IF NOT EXISTS development_place_assignments (
+            dev_slug            TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            place_type          TEXT NOT NULL,      -- city | community | neighbourhood | street
+            raw_value           TEXT,
+            place_id            TEXT,
+            status              TEXT NOT NULL,
+            method              TEXT,
+            reason              TEXT,
+            vocabulary_version  TEXT NOT NULL,
+            evidence_json       TEXT,
+            as_of               TEXT NOT NULL,
+            PRIMARY KEY (dev_slug, place_type)
+        );
+        CREATE INDEX IF NOT EXISTS idx_place_assignments_place
+            ON development_place_assignments(place_id);
+
+        -- Append-only adjudications from mcp_server.listing_review. One row per
+        -- (development, input fingerprint, review version): re-running the same
+        -- input reuses the decision instead of asking the model again, and a
+        -- source change produces a new fingerprint instead of overwriting the
+        -- evidence behind an older decision.
+        CREATE TABLE IF NOT EXISTS listing_review_decisions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            input_hash      TEXT NOT NULL,
+            review_version  TEXT NOT NULL,
+            decision        TEXT NOT NULL,
+            payload_json    TEXT NOT NULL,
+            model           TEXT,
+            created_at      TEXT NOT NULL,
+            UNIQUE(dev_slug, input_hash, review_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_listing_review_dev
+            ON listing_review_decisions(dev_slug, created_at DESC);
+
+        -- Settled readings: one active, evidence-backed value per field and
+        -- scope. A new reading supersedes the previous one instead of editing
+        -- it, so the history of what the pipeline believed is preserved. The
+        -- payload reads the active row; raw extraction is never overwritten.
+        CREATE TABLE IF NOT EXISTS fact_readings (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug        TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            field_name      TEXT NOT NULL,
+            scope           TEXT NOT NULL DEFAULT 'development',
+            value_json      TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'active',  -- active | superseded | stale
+            source_label    TEXT NOT NULL,
+            source_id       TEXT,
+            source_quote    TEXT,
+            locator_json    TEXT,
+            method          TEXT NOT NULL,                  -- review | operator | migration
+            actor           TEXT,
+            reading_version TEXT NOT NULL,
+            input_hash      TEXT NOT NULL,
+            source_hash     TEXT,                           -- source document md5 content hash
+            locator_hash    TEXT,                           -- hash of the evidence locator
+            mapping_revision INTEGER,
+            review_input_hash TEXT,
+            evidence_as_of  TEXT,                           -- date the reviewed snapshot is as of
+            stale_reason    TEXT,
+            invalidated_at  TEXT,
+            created_at      TEXT NOT NULL,
+            superseded_at   TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_fact_reading_active
+            ON fact_readings(dev_slug, field_name, scope) WHERE status='active';
+        CREATE INDEX IF NOT EXISTS idx_fact_readings_dev
+            ON fact_readings(dev_slug, status, field_name);
 
         CREATE TABLE IF NOT EXISTS crawl_state (
             dev_slug    TEXT PRIMARY KEY,
@@ -729,6 +819,30 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_publication_revisions_dev
             ON publication_revisions(dev_slug, target, created_at DESC);
+
+        -- One durable delivery obligation per publication revision and target.
+        -- A revision is what was approved; an obligation is what must still be
+        -- delivered from it. State is the delivery's lifecycle, not the
+        -- revision's: `verified` is only ever set after a remote readback, and
+        -- `superseded` records that a newer approved revision replaced it.
+        CREATE TABLE IF NOT EXISTS publication_deliveries (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug          TEXT NOT NULL REFERENCES developments(slug),
+            revision_id       INTEGER NOT NULL,
+            target            TEXT NOT NULL,   -- mcp | wix | atlas
+            state             TEXT NOT NULL,   -- pending | delivered | verified | failed | blocked | superseded
+            attempts          INTEGER NOT NULL DEFAULT 0,
+            last_error        TEXT,
+            applied_revision  INTEGER,
+            verified_at       TEXT,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL,
+            UNIQUE(dev_slug, revision_id, target)
+        );
+        CREATE INDEX IF NOT EXISTS idx_publication_deliveries_rev
+            ON publication_deliveries(dev_slug, revision_id);
+        CREATE INDEX IF NOT EXISTS idx_publication_deliveries_state
+            ON publication_deliveries(target, state);
 
         CREATE TABLE IF NOT EXISTS development_pipeline_state (
             dev_slug                    TEXT PRIMARY KEY REFERENCES developments(slug),
@@ -1224,6 +1338,24 @@ def init_db() -> None:
         conn.execute(
             "ALTER TABLE drive_scan_state ADD COLUMN last_structure_plan TEXT"
         )
+
+    # Evidence identity on a settled reading: the source content hash, locator
+    # hash, mapping revision and the review input that produced it. A reading is
+    # only applicable while its source content and mapping still match, so these
+    # are additive on existing DBs; older rows keep NULL and the historical hash.
+    reading_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(fact_readings)").fetchall()}
+    for column, sql_type in (
+        ("source_hash", "TEXT"),
+        ("locator_hash", "TEXT"),
+        ("mapping_revision", "INTEGER"),
+        ("review_input_hash", "TEXT"),
+        ("evidence_as_of", "TEXT"),
+        ("stale_reason", "TEXT"),
+        ("invalidated_at", "TEXT"),
+    ):
+        if reading_cols and column not in reading_cols:
+            conn.execute(f"ALTER TABLE fact_readings ADD COLUMN {column} {sql_type}")
 
     # Identity/classification pins on the Wix link. An older database has the
     # link but not the pinned values, so a sync would otherwise start deriving
@@ -1878,6 +2010,614 @@ def save_development_fact_overrides(dev_slug: str, facts: dict, *,
                  str(source_label).strip(), str(source_quote).strip(), actor, now, now),
             )
     return get_development_fact_overrides(dev_slug)
+
+
+def get_development_place_assignments(slug: str) -> dict:
+    """Return the stored canonical geography for one development.
+
+    Keyed by `place_type` (city/community/neighbourhood/street), with the raw
+    value, the resolved place, the resolver method and the vocabulary version.
+    """
+    rows = get_conn().execute(
+        """SELECT place_type, raw_value, place_id, status, method, reason,
+                  vocabulary_version, evidence_json, as_of
+           FROM development_place_assignments WHERE dev_slug=?""",
+        (slug,),
+    ).fetchall()
+    result = {}
+    for row in rows:
+        item = dict(row)
+        item["evidence"] = _decode_json(item.pop("evidence_json", None)) or {}
+        result[item.pop("place_type")] = item
+    return result
+
+
+def save_development_place_assignments(slug: str, assignments: dict) -> dict:
+    """Store the canonical geography computed by `places.geography`.
+
+    `assignments` is keyed by place type and carries `raw_value`, `place_id`,
+    `status`, `method`, `reason` and `evidence`. The caller owns resolution;
+    this only persists it, so the same vocabulary version always maps to the
+    same stored answer.
+    """
+    if not slug or not get_development(slug):
+        raise ValueError("development does not exist")
+    if not isinstance(assignments, dict) or not assignments:
+        raise ValueError("at least one place assignment is required")
+    allowed = {"city", "community", "neighbourhood", "street"}
+    unknown = set(assignments) - allowed
+    if unknown:
+        raise ValueError(f"unsupported place type(s): {', '.join(sorted(unknown))}")
+    now = _now()
+    with transaction() as conn:
+        for place_type, item in assignments.items():
+            if not isinstance(item, dict):
+                raise ValueError(f"place assignment {place_type!r} must be a mapping")
+            if not str(item.get("vocabulary_version") or "").strip():
+                raise ValueError("a place assignment needs its vocabulary version")
+            if not str(item.get("status") or "").strip():
+                raise ValueError("a place assignment needs a status")
+            conn.execute(
+                """INSERT INTO development_place_assignments
+                   (dev_slug, place_type, raw_value, place_id, status, method,
+                    reason, vocabulary_version, evidence_json, as_of)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(dev_slug, place_type) DO UPDATE SET
+                     raw_value=excluded.raw_value,
+                     place_id=excluded.place_id,
+                     status=excluded.status,
+                     method=excluded.method,
+                     reason=excluded.reason,
+                     vocabulary_version=excluded.vocabulary_version,
+                     evidence_json=excluded.evidence_json,
+                     as_of=excluded.as_of""",
+                (slug, place_type, item.get("raw_value"), item.get("place_id"),
+                 str(item["status"]), item.get("method"), item.get("reason"),
+                 str(item["vocabulary_version"]),
+                 json.dumps(item.get("evidence") or {}, ensure_ascii=False, sort_keys=True),
+                 item.get("as_of") or now),
+            )
+    return get_development_place_assignments(slug)
+
+
+def save_listing_review_decision(record: dict) -> dict:
+    """Store one validated listing review decision, idempotently.
+
+    The key is (development, input fingerprint, review version). Re-saving the
+    same decision returns the stored row; a different decision for the same key
+    is a programming error, not a new adjudication.
+    """
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _save_listing_review_decision(conn, record)
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _save_listing_review_decision(conn: sqlite3.Connection, record: dict) -> dict:
+    """Insert one decision on an already-open write transaction (no commit)."""
+    dev_slug = str(record.get("dev_slug") or "")
+    if not dev_slug or not get_development(dev_slug):
+        raise ValueError("development does not exist")
+    input_hash = str(record.get("input_hash") or "")
+    review_version = str(record.get("review_version") or "")
+    decision = str(record.get("decision") or "")
+    if not input_hash or not review_version or not decision:
+        raise ValueError("a review decision needs dev_slug, input_hash, review_version and decision")
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("a review decision needs its validated payload")
+    now = record.get("created_at") or _now()
+    conn.execute(
+        """INSERT INTO listing_review_decisions
+           (dev_slug, input_hash, review_version, decision, payload_json,
+            model, created_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(dev_slug, input_hash, review_version) DO NOTHING""",
+        (dev_slug, input_hash, review_version, decision,
+         json.dumps(payload, ensure_ascii=False, sort_keys=True),
+         record.get("model"), now),
+    )
+    row = conn.execute(
+        """SELECT * FROM listing_review_decisions
+            WHERE dev_slug=? AND input_hash=? AND review_version=?""",
+        (dev_slug, input_hash, review_version),
+    ).fetchone()
+    if row:
+        stored_payload = _decode_json(row["payload_json"]) or {}
+        if (row["decision"] != decision
+                or _canonical_json(stored_payload) != _canonical_json(payload)):
+            raise ReviewConflict(
+                "a different review payload already exists for this review input")
+    return _review_row(row) if row else {}
+
+
+def commit_review(record: dict, readings: list[dict], *,
+                  source_documents: dict | None = None) -> dict:
+    """Persist one review decision and its readings as one atomic candidate.
+
+    The commit is the boundary: it validates the whole proposed fact set before
+    any write, requires every review reading to be bound to the exact reviewed
+    snapshot, and rejects a competing payload for the same review input instead
+    of letting the last writer win. Any error rolls back decision and readings
+    together, so a replay can repair missing writes without a model call.
+
+    `source_documents` is `{document_id: {"md5": ...}}` for the reviewed packet;
+    when supplied, every review reading's `source_id`/`source_hash` must match
+    it. When omitted (the legacy `save_review_with_readings` alias), the review
+    reading's own source hash is still checked against the current document.
+    """
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        stored = _commit_review(conn, record, readings or [],
+                                source_documents=source_documents)
+        conn.commit()
+        return stored
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def save_review_with_readings(record: dict, readings: list[dict]) -> dict:
+    """Thin alias for `commit_review` (no reviewed snapshot available)."""
+    return commit_review(record, readings)
+
+
+def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict], *,
+                   source_documents: dict | None = None) -> dict:
+    """Validate and write one review candidate on an open transaction."""
+    from . import facts  # local: the module is pure and this stays cheap
+
+    dev_slug = str(record.get("dev_slug") or "")
+    if not dev_slug or not get_development(dev_slug):
+        raise ValueError("development does not exist")
+    input_hash = str(record.get("input_hash") or "")
+    review_version = str(record.get("review_version") or "")
+    decision = str(record.get("decision") or "")
+    payload = record.get("payload")
+    if not input_hash or not review_version or not decision:
+        raise ValueError(
+            "a review commit needs dev_slug, input_hash, review_version and decision")
+    if not isinstance(payload, dict):
+        raise ValueError("a review commit needs its validated payload")
+
+    # A competing candidate for the same (dev_slug, input_hash, review_version)
+    # is refused, not merged: the stored payload is the reviewed one.
+    existing = conn.execute(
+        """SELECT * FROM listing_review_decisions
+            WHERE dev_slug=? AND input_hash=? AND review_version=?""",
+        (dev_slug, input_hash, review_version),
+    ).fetchone()
+    if existing is not None:
+        stored_payload = _decode_json(existing["payload_json"]) or {}
+        if (existing["decision"] != decision
+                or _canonical_json(stored_payload) != _canonical_json(payload)):
+            raise ReviewConflict(
+                "a different review payload already exists for this review input")
+
+    snapshot = source_documents if isinstance(source_documents, dict) else None
+    for reading in readings:
+        if str(reading.get("method") or "review") != "review":
+            continue
+        if str(reading.get("review_input_hash") or "") != input_hash:
+            raise ValueError(
+                "a review reading must carry the review input hash it was made under")
+        if snapshot is not None:
+            source_id = str(reading.get("source_id") or "")
+            source_hash = str(reading.get("source_hash") or "")
+            entry = snapshot.get(source_id)
+            if not isinstance(entry, dict) or str(entry.get("md5") or "") != source_hash:
+                raise ValueError(
+                    "a review reading does not match the reviewed source snapshot")
+
+    candidate = record.get("resolved_values")
+    if not isinstance(candidate, dict):
+        candidate = _candidate_resolved_values(conn, dev_slug, readings, record)
+    errors = facts.validate_resolved_set(candidate)
+    if errors:
+        raise ValueError(
+            "the resolved fact set is not valid: " + "; ".join(errors))
+
+    pending = {
+        (str(reading.get("field_name") or ""), str(reading.get("scope") or "development"))
+        for reading in readings if reading.get("field_name")
+    }
+    stored = _save_listing_review_decision(conn, record)
+    for reading in readings:
+        _save_fact_reading(conn, reading, pending_bounds=pending)
+    return stored
+
+
+def _candidate_resolved_values(conn: sqlite3.Connection, dev_slug: str,
+                               readings: list[dict], record: dict) -> dict:
+    """The values a commit would resolve to: current readings + overrides + proposals.
+
+    The current view is what the catalogue already believes for this development
+    (active development-scope readings plus operator overrides); the proposed
+    readings are overlaid on it. Validation of the whole set is what catches a
+    new minimum that would invert a legacy maximum, before any write.
+    """
+    from . import facts
+
+    values: dict = {}
+    rows = conn.execute(
+        """SELECT field_name, scope, value_json FROM fact_readings
+            WHERE dev_slug=? AND status='active'""",
+        (dev_slug,),
+    ).fetchall()
+    for row in rows:
+        field = str(row["field_name"] or "")
+        if field not in facts.RESOLVED_FIELDS:
+            continue
+        if str(row["scope"] or "development") != "development":
+            continue
+        values[field] = _decode_json(row["value_json"])
+    for field, override in (get_development_fact_overrides(dev_slug) or {}).items():
+        if isinstance(override, dict) and override.get("value") is not None:
+            values[field] = override["value"]
+    for reading in readings:
+        field = str(reading.get("field_name") or "")
+        if field:
+            values[field] = reading.get("value")
+    return values
+
+
+def _canonical_json(value) -> str:
+    """Canonical JSON for comparing a proposed review payload with the stored one."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _review_row(row) -> dict:
+    item = dict(row)
+    item["payload"] = _decode_json(item.pop("payload_json", None)) or {}
+    return item
+
+
+def get_listing_review_decision(dev_slug: str, input_hash: str | None = None,
+                                review_version: str | None = None) -> dict | None:
+    """Return one stored review decision: by fingerprint, or the latest."""
+    sql = "SELECT * FROM listing_review_decisions WHERE dev_slug=?"
+    params: list = [dev_slug]
+    if input_hash:
+        sql += " AND input_hash=?"
+        params.append(input_hash)
+    if review_version:
+        sql += " AND review_version=?"
+        params.append(review_version)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT 1"
+    row = get_conn().execute(sql, tuple(params)).fetchone()
+    return _review_row(row) if row else None
+
+
+def list_listing_review_decisions(*, limit: int = 500) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM listing_review_decisions
+            ORDER BY created_at DESC, id DESC LIMIT ?""",
+        (int(limit),),
+    ).fetchall()
+    return [_review_row(row) for row in rows]
+
+
+def _fact_reading_row(row) -> dict:
+    item = dict(row)
+    item["value"] = _decode_json(item.pop("value_json", None))
+    item["locator"] = _decode_json(item.pop("locator_json", None)) or {}
+    return item
+
+
+def _reading_source_hash(record: dict) -> str | None:
+    """The source document's content hash, explicit or looked up by source id."""
+    value = str(record.get("source_hash") or "").strip()
+    if value:
+        return value
+    source_id = str(record.get("source_id") or "").strip()
+    if not source_id:
+        return None
+    document = get_document_by_drive_id(str(record.get("dev_slug") or ""), source_id)
+    md5 = document.get("md5") if document else None
+    return str(md5) if md5 else None
+
+
+def _current_mapping_revision(dev_slug: str) -> int | None:
+    mapping = get_current_drive_mapping(dev_slug)
+    if not mapping:
+        return None
+    try:
+        return int(mapping.get("revision"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _locator_hash(locator) -> str | None:
+    if not isinstance(locator, dict) or not any(locator.values()):
+        return None
+    encoded = json.dumps(locator, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
+                       pending_bounds: set | None = None) -> dict:
+    """Insert/rotate one reading on an already-open write transaction (no commit).
+
+    `pending_bounds` is the set of `(field, scope)` being written in the same
+    commit; a bound whose companion is in that set is not checked against the
+    companion's *old* active value, because the whole set was validated before
+    the write (S2 commit). A standalone save keeps the per-row companion guard.
+    """
+    from . import facts  # local: the module is pure and this stays cheap
+
+    dev_slug = str(record.get("dev_slug") or "").strip()
+    if not dev_slug or not get_development(dev_slug):
+        raise ValueError("development does not exist")
+    field_name = str(record.get("field_name") or "").strip()
+    scope = str(record.get("scope") or "development").strip()
+    value = record.get("value")
+    if value is None:
+        raise ValueError("a fact reading needs a value")
+    reason = facts.reading_value_error(field_name, scope, value)
+    if reason:
+        raise ValueError(reason)
+    source_label = str(record.get("source_label") or "").strip()
+    if not source_label:
+        raise ValueError("a fact reading needs its source label")
+    source_quote = str(record.get("source_quote") or "").strip() or None
+    locator = record.get("locator") if isinstance(record.get("locator"), dict) else None
+    if not source_quote and not (locator and any(locator.values())):
+        raise ValueError("a fact reading needs a quote or a locator")
+    reading_version = str(record.get("reading_version") or "").strip()
+    if not reading_version:
+        raise ValueError("a fact reading needs its reading version")
+    method = str(record.get("method") or "review").strip()
+    source_id = str(record.get("source_id") or "").strip() or None
+    evidence_as_of = str(record.get("evidence_as_of") or "").strip() or None
+
+    if method == "review":
+        # A review reading is bound to the exact snapshot that was reviewed. It
+        # must carry the quote that proves it: a locator alone is not evidence
+        # (this pipeline renders no artifact to look at).
+        if not source_quote:
+            raise ValueError("a review reading needs its source quote")
+        # The hash is required and must equal the current document, with no
+        # lookup fallback: adopting whatever the document says now would let a
+        # reading reviewed against old content become active after it changed.
+        source_hash = str(record.get("source_hash") or "").strip()
+        if not source_hash:
+            raise ValueError("a review reading needs its source document hash")
+        if not str(record.get("review_input_hash") or "").strip():
+            raise ValueError("a review reading needs its review input hash")
+        if not evidence_as_of:
+            raise ValueError("a review reading needs its evidence date")
+        document = get_document_by_drive_id(dev_slug, source_id) if source_id else None
+        current_md5 = str((document or {}).get("md5") or "")
+        if not current_md5 or current_md5 != source_hash:
+            raise ValueError("source document content changed")
+        review_input_hash = str(record.get("review_input_hash") or "").strip()
+    else:
+        # Manual/operator readings keep the historical lookup fallback and need
+        # no review hash.
+        source_hash = _reading_source_hash({**record, "dev_slug": dev_slug})
+        review_input_hash = record.get("review_input_hash") or None
+
+    mapping_revision = record.get("mapping_revision")
+    if mapping_revision is None:
+        mapping_revision = _current_mapping_revision(dev_slug)
+    locator_hash = record.get("locator_hash") or _locator_hash(locator)
+    material = {
+        "dev_slug": dev_slug,
+        "field_name": field_name,
+        "scope": scope,
+        "value": value,
+        "source_label": source_label,
+        "source_id": source_id,
+        "source_quote": source_quote,
+        "reading_version": reading_version,
+        "source_hash": source_hash,
+        "locator_hash": locator_hash,
+        "mapping_revision": mapping_revision,
+        "review_input_hash": review_input_hash,
+    }
+    input_hash = facts.reading_hash(material)
+    supplied = str(record.get("input_hash") or "")
+    if supplied and supplied != input_hash:
+        # A caller may not assert an identity the reading does not have.
+        raise ValueError("the supplied reading input hash does not match the reading")
+
+    # A row with this exact input hash already exists in the history (any
+    # status). Return it and never rotate or reactivate it (INV-7): replaying an
+    # older reading must not resurrect it over a newer one.
+    historical = conn.execute(
+        """SELECT * FROM fact_readings
+            WHERE dev_slug=? AND field_name=? AND scope=? AND input_hash=?""",
+        (dev_slug, field_name, scope, input_hash),
+    ).fetchone()
+    if historical is not None:
+        return _fact_reading_row(historical)
+
+    # A single stored bound cannot invert the range its active companion fixes,
+    # unless that companion is part of the same already-validated commit.
+    companion = facts.BOUND_COMPANIONS.get(field_name)
+    if companion and (companion, scope) not in (pending_bounds or set()):
+        other = conn.execute(
+            """SELECT value_json FROM fact_readings
+                WHERE dev_slug=? AND field_name=? AND scope=? AND status='active'""",
+            (dev_slug, companion, scope),
+        ).fetchone()
+        if other is not None:
+            other_number = facts.reading_number(_decode_json(other["value_json"]))
+            number = facts.reading_number(value)
+            if other_number is not None and number is not None:
+                inverted = (
+                    (field_name.endswith("_min") and number > other_number)
+                    or (field_name.endswith("_max") and number < other_number)
+                )
+                if inverted:
+                    raise ValueError(
+                        f"{field_name} would invert the active {companion}"
+                    )
+
+    active = conn.execute(
+        """SELECT * FROM fact_readings
+            WHERE dev_slug=? AND field_name=? AND scope=? AND status='active'""",
+        (dev_slug, field_name, scope),
+    ).fetchone()
+
+    # An incoming reading older than the active one is not a correction to it.
+    # Keep the newer active row and say so instead of replacing it.
+    if active is not None and evidence_as_of and active["evidence_as_of"]:
+        if str(active["evidence_as_of"]) > evidence_as_of:
+            row = _fact_reading_row(active)
+            row["superseded_by_newer"] = True
+            return row
+
+    now = _now()
+    conn.execute(
+        """UPDATE fact_readings SET status='superseded', superseded_at=?
+            WHERE dev_slug=? AND field_name=? AND scope=? AND status='active'""",
+        (now, dev_slug, field_name, scope),
+    )
+    cursor = conn.execute(
+        """INSERT INTO fact_readings
+           (dev_slug, field_name, scope, value_json, status, source_label,
+            source_id, source_quote, locator_json, method, actor,
+            reading_version, input_hash, source_hash, locator_hash,
+            mapping_revision, review_input_hash, evidence_as_of, created_at)
+           VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (dev_slug, field_name, scope,
+         json.dumps(value, ensure_ascii=False, sort_keys=True),
+         source_label, source_id, source_quote,
+         json.dumps(locator or {}, ensure_ascii=False, sort_keys=True),
+         method, record.get("actor"), reading_version, input_hash,
+         source_hash, locator_hash, mapping_revision, review_input_hash,
+         evidence_as_of, now),
+    )
+    row = conn.execute(
+        "SELECT * FROM fact_readings WHERE id=?", (cursor.lastrowid,),
+    ).fetchone()
+    return _fact_reading_row(row)
+
+
+def save_fact_reading(record: dict) -> dict:
+    """Store one settled, evidence-backed value for a field and scope.
+
+    The previous active reading is superseded, not edited, so the history of
+    what the pipeline believed is preserved. Re-saving the same reading (same
+    canonical input hash) is idempotent; a different value for the same
+    field/scope becomes the new active reading. The whole insert/rotate runs in
+    one `BEGIN IMMEDIATE` transaction so two concurrent applies cannot race the
+    active-reading unique index.
+    """
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _save_fact_reading(conn, record)
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def get_active_fact_readings(dev_slug: str) -> dict:
+    """The active readings for one development, keyed `field:scope`."""
+    rows = get_conn().execute(
+        """SELECT * FROM fact_readings
+            WHERE dev_slug=? AND status='active'
+            ORDER BY field_name, scope""",
+        (dev_slug,),
+    ).fetchall()
+    return {
+        f"{row['field_name']}:{row['scope']}": _fact_reading_row(row)
+        for row in rows
+    }
+
+
+def list_fact_readings(*, active_only: bool = True, limit: int = 5000) -> list[dict]:
+    sql = "SELECT * FROM fact_readings"
+    if active_only:
+        sql += " WHERE status='active'"
+    sql += " ORDER BY dev_slug, field_name, scope, created_at DESC LIMIT ?"
+    rows = get_conn().execute(sql, (int(limit),)).fetchall()
+    return [_fact_reading_row(row) for row in rows]
+
+
+def fact_reading_is_current(reading: dict, *,
+                            documents_by_id: dict | None = None,
+                            mapping_revision: int | None = None
+                            ) -> tuple[bool, str | None]:
+    """Whether a reading's evidence still matches the catalogue.
+
+    A reading recorded from a source document is only applicable while that
+    document's content hash and the development's mapping revision are
+    unchanged. A reading that predates evidence identity (no `source_hash`) is
+    left to the backfill: it cannot be checked, so it is treated as current
+    rather than silently dropped.
+    """
+    from . import facts
+
+    status = reading.get("status")
+    if status not in (None, "active"):
+        return False, f"reading status is {status}"
+    version = str(reading.get("reading_version") or "")
+    if version and version != facts.READING_VERSION:
+        return False, "reading interpretation version changed"
+    source_hash = str(reading.get("source_hash") or "").strip()
+    if source_hash:
+        source_id = str(reading.get("source_id") or "")
+        document = (documents_by_id or {}).get(source_id) if source_id else None
+        if document is None:
+            return False, "source document is no longer available"
+        if str(document.get("md5") or "") != source_hash:
+            return False, "source document content changed"
+    stored_revision = reading.get("mapping_revision")
+    if stored_revision is not None and mapping_revision is not None:
+        try:
+            if int(stored_revision) != int(mapping_revision):
+                return False, "source mapping revision changed"
+        except (TypeError, ValueError):
+            return False, "source mapping revision is unreadable"
+    return True, None
+
+
+def invalidate_stale_fact_readings(dev_slug: str, *,
+                                   documents: list[dict] | None = None
+                                   ) -> list[dict]:
+    """Mark active readings whose source content, mapping or version moved.
+
+    Never deletes: a reading becomes `stale` with its reason, so the audit trail
+    is preserved and the diff can report why a value stopped applying. Returns
+    the readings that were invalidated.
+    """
+    if documents is None:
+        documents = get_documents(dev_slug)
+    documents_by_id = {
+        str(document.get("drive_file_id")): document
+        for document in documents if document.get("drive_file_id")
+    }
+    mapping_revision = _current_mapping_revision(dev_slug)
+    readings = get_active_fact_readings(dev_slug)
+    now = _now()
+    stale = []
+    with transaction() as conn:
+        for reading in readings.values():
+            current, reason = fact_reading_is_current(
+                reading, documents_by_id=documents_by_id,
+                mapping_revision=mapping_revision,
+            )
+            if current:
+                continue
+            conn.execute(
+                """UPDATE fact_readings
+                      SET status='stale', stale_reason=?, invalidated_at=?
+                    WHERE id=? AND status='active'""",
+                (reason, now, reading["id"]),
+            )
+            stale.append({**reading, "status": "stale", "stale_reason": reason})
+    return stale
 
 
 def archive_development_record(slug: str, reason: str,
@@ -3106,12 +3846,12 @@ def list_jobs(*, status: str | None = None, dev_slug: str | None = None,
     return [dict(row) for row in rows]
 
 
-# Automatic Wix updates are queued by operations_service after an MCP approval
-# (idempotency key `wix-after-mcp:<dev>:<revision>`). Operator-triggered syncs
-# use other keys, so this one predicate separates paced work from the rest.
+# Automatic Wix updates are queued from a publication delivery obligation
+# (idempotency key `delivery:<revision>:wix`). Operator-triggered syncs use
+# other keys, so this one predicate separates paced work from the rest.
 _AUTOMATIC_WIX_JOB_SQL = (
     "job_type='sync_wix_listing' "
-    "AND COALESCE(idempotency_key,'') LIKE 'wix-after-mcp:%'"
+    "AND COALESCE(idempotency_key,'') LIKE 'delivery:%'"
 )
 
 
@@ -5463,6 +6203,277 @@ def get_latest_publication_revision(dev_slug: str, target: str, *,
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
     return result
+
+
+# ── Durable delivery obligations (§3) ──────────────────────────────────────
+#
+# A publication revision is what was approved; a delivery obligation is what
+# must still be delivered from it. They are created together (or repaired on
+# replay), so "published" cannot mean "nothing was queued".
+
+def get_publication_revision_by_id(revision_id: int) -> dict | None:
+    """Return one stored publication revision, payload included."""
+    row = get_conn().execute(
+        "SELECT * FROM publication_revisions WHERE id=?", (revision_id,),
+    ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return result
+
+
+def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
+                                 target: str, payload: dict, content_hash: str, *,
+                                 draft_id: int | None, draft_revision: int,
+                                 status: str, remote_item_id: str | None,
+                                 remote_revision: str | None,
+                                 requested_by: str | None, job_id: int | None,
+                                 error: str | None, now: str) -> sqlite3.Row:
+    """Insert one revision on an open transaction, reusing an exact one."""
+    existing = conn.execute(
+        """SELECT * FROM publication_revisions
+            WHERE dev_slug=? AND target=? AND draft_id=? AND draft_revision=?
+              AND content_hash=?
+            ORDER BY id DESC LIMIT 1""",
+        (dev_slug, target, draft_id, draft_revision, content_hash),
+    ).fetchone()
+    if existing is not None:
+        return existing
+    cur = conn.execute(
+        """INSERT INTO publication_revisions
+           (dev_slug, target, draft_id, draft_revision, content_hash, payload_json,
+            status, remote_item_id, remote_revision, requested_by, job_id,
+            error, published_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (dev_slug, target, draft_id, draft_revision, content_hash,
+         json.dumps(payload, sort_keys=True), status, remote_item_id,
+         remote_revision, requested_by, job_id, error,
+         now if status == "succeeded" else None, now),
+    )
+    return conn.execute(
+        "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,),
+    ).fetchone()
+
+
+def create_publication_with_deliveries(dev_slug: str, target: str, *,
+                                       payload: dict, content_hash: str,
+                                       delivery_targets,
+                                       delivery_states: dict | None = None,
+                                       delivery_errors: dict | None = None,
+                                       draft_id: int | None = None,
+                                       draft_revision: int | None = None,
+                                       status: str = "succeeded",
+                                       remote_item_id: str | None = None,
+                                       remote_revision: str | None = None,
+                                       requested_by: str | None = None,
+                                       job_id: int | None = None,
+                                       error: str | None = None) -> dict:
+    """Create a revision and one delivery obligation per target, atomically.
+
+    With `draft_id` the revision is bound to the approved draft (its revision and
+    content hash are verified); without one a single-row draft is created for an
+    adapter receipt, exactly as `record_publication` does. An exact existing
+    revision is reused rather than duplicated, and obligations are written with
+    `INSERT OR IGNORE`, so a replay after a crash between the revision and its
+    obligations repairs the missing ones.
+    """
+    _require(target, PUBLICATION_TARGETS, "publication target")
+    if not content_hash:
+        raise ValueError("content_hash is required")
+    if not db_development_exists(dev_slug):
+        raise ValueError(f"unknown development: {dev_slug}")
+    states = delivery_states if isinstance(delivery_states, dict) else {}
+    errors = delivery_errors if isinstance(delivery_errors, dict) else {}
+    now = _now()
+    with transaction() as conn:
+        if draft_id is not None:
+            draft = conn.execute(
+                """SELECT id, revision, content_hash FROM publication_drafts
+                   WHERE id=? AND dev_slug=? AND target=?""",
+                (draft_id, dev_slug, target),
+            ).fetchone()
+            if not draft:
+                raise ValueError("publication draft not found")
+            if (int(draft["revision"]) != int(draft_revision)
+                    or draft["content_hash"] != content_hash):
+                raise RevisionConflict(draft["revision"])
+            row = _insert_publication_revision(
+                conn, dev_slug, target, payload, content_hash,
+                draft_id=draft_id, draft_revision=int(draft["revision"]),
+                status=status, remote_item_id=remote_item_id,
+                remote_revision=remote_revision, requested_by=requested_by,
+                job_id=job_id, error=error, now=now,
+            )
+        else:
+            latest = conn.execute(
+                """SELECT revision FROM publication_drafts
+                   WHERE dev_slug=? AND target=? ORDER BY revision DESC LIMIT 1""",
+                (dev_slug, target),
+            ).fetchone()
+            revision = (latest["revision"] if latest else 0) + 1
+            cur = conn.execute(
+                """INSERT INTO publication_drafts
+                   (dev_slug, target, revision, base_revision, generated_payload_json,
+                    overrides_json, effective_payload_json, validation_json,
+                    content_hash, status, created_by, updated_by, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (dev_slug, target, revision, None,
+                 json.dumps(payload, sort_keys=True), json.dumps({}, sort_keys=True),
+                 json.dumps(payload, sort_keys=True),
+                 json.dumps({"valid": status == "succeeded", "adapter": target},
+                            sort_keys=True),
+                 content_hash, "published", requested_by, requested_by, now, now),
+            )
+            row = _insert_publication_revision(
+                conn, dev_slug, target, payload, content_hash,
+                draft_id=cur.lastrowid, draft_revision=revision,
+                status=status, remote_item_id=remote_item_id,
+                remote_revision=remote_revision, requested_by=requested_by,
+                job_id=job_id, error=error, now=now,
+            )
+        _insert_deliveries(conn, dev_slug, row["id"], delivery_targets,
+                           states=states, errors=errors, now=now)
+        deliveries = _deliveries_for(conn, dev_slug, row["id"])
+    result = dict(row)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return {"revision": result, "deliveries": deliveries}
+
+
+# The spec names this call `record_publication_with_deliveries`; the task names
+# it `create_publication_with_deliveries`. One implementation, both names.
+record_publication_with_deliveries = create_publication_with_deliveries
+
+
+def _unique_delivery_targets(delivery_targets) -> list[str]:
+    targets: list[str] = []
+    for target in delivery_targets or []:
+        name = str(target or "").strip()
+        if name and name not in targets:
+            targets.append(name)
+    return targets
+
+
+def _insert_deliveries(conn: sqlite3.Connection, dev_slug: str, revision_id: int,
+                       delivery_targets, *, states: dict, errors: dict,
+                       now: str) -> None:
+    for target in _unique_delivery_targets(delivery_targets):
+        _require(target, DELIVERY_TARGETS, "delivery target")
+        state = str(states.get(target, "pending"))
+        _require(state, DELIVERY_STATES, "delivery state")
+        conn.execute(
+            """INSERT OR IGNORE INTO publication_deliveries
+               (dev_slug, revision_id, target, state, attempts, last_error,
+                applied_revision, verified_at, created_at, updated_at)
+               VALUES (?,?,?,?,0,?,?,?,?,?)""",
+            (dev_slug, revision_id, target, state,
+             errors.get(target), None, None, now, now),
+        )
+
+
+def _deliveries_for(conn: sqlite3.Connection, dev_slug: str,
+                    revision_id: int | None = None) -> list[dict]:
+    if revision_id is None:
+        rows = conn.execute(
+            """SELECT * FROM publication_deliveries
+                WHERE dev_slug=? ORDER BY revision_id DESC, target""",
+            (dev_slug,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT * FROM publication_deliveries
+                WHERE dev_slug=? AND revision_id=? ORDER BY target""",
+            (dev_slug, revision_id),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def ensure_publication_deliveries(dev_slug: str, revision_id: int,
+                                  delivery_targets,
+                                  delivery_states: dict | None = None,
+                                  delivery_errors: dict | None = None) -> dict:
+    """Repair/replay: make every needed obligation exist, without touching rows.
+
+    `INSERT OR IGNORE` keyed on `(dev_slug, revision_id, target)` means an
+    existing obligation keeps its state and attempts; only a missing one is
+    created. Returns the revision row and its obligations.
+    """
+    states = delivery_states if isinstance(delivery_states, dict) else {}
+    errors = delivery_errors if isinstance(delivery_errors, dict) else {}
+    now = _now()
+    with transaction() as conn:
+        revision = conn.execute(
+            "SELECT * FROM publication_revisions WHERE id=? AND dev_slug=?",
+            (revision_id, dev_slug),
+        ).fetchone()
+        if revision is None:
+            raise ValueError(f"unknown publication revision: {revision_id}")
+        _insert_deliveries(conn, dev_slug, revision_id, delivery_targets,
+                           states=states, errors=errors, now=now)
+        deliveries = _deliveries_for(conn, dev_slug, revision_id)
+    result = dict(revision)
+    result["payload"] = _decode_json(result.pop("payload_json", None))
+    return {"revision": result, "deliveries": deliveries}
+
+
+def list_publication_deliveries(dev_slug: str,
+                                revision_id: int | None = None) -> list[dict]:
+    return _deliveries_for(get_conn(), dev_slug, revision_id)
+
+
+def get_publication_delivery(dev_slug: str, revision_id: int,
+                             target: str) -> dict | None:
+    _require(target, DELIVERY_TARGETS, "delivery target")
+    row = get_conn().execute(
+        """SELECT * FROM publication_deliveries
+            WHERE dev_slug=? AND revision_id=? AND target=?""",
+        (dev_slug, revision_id, target),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def mark_delivery(dev_slug: str, revision_id: int, target: str, *,
+                  state: str | None = None, last_error: str | None = None,
+                  applied_revision: int | None = None,
+                  verified_at: str | None = None,
+                  attempt: bool = False, clear_error: bool = False) -> dict | None:
+    """Record an attempt and/or a state transition on one delivery obligation."""
+    _require(target, DELIVERY_TARGETS, "delivery target")
+    if state is not None:
+        _require(state, DELIVERY_STATES, "delivery state")
+    sets = ["updated_at=?"]
+    params: list = [_now()]
+    if state is not None:
+        sets.append("state=?")
+        params.append(state)
+    if last_error is not None:
+        sets.append("last_error=?")
+        params.append(str(last_error)[:1000])
+    if clear_error:
+        sets.append("last_error=NULL")
+    if applied_revision is not None:
+        sets.append("applied_revision=?")
+        params.append(int(applied_revision))
+    if verified_at is not None:
+        sets.append("verified_at=?")
+        params.append(verified_at)
+    if attempt:
+        sets.append("attempts=attempts+1")
+    params.extend([dev_slug, revision_id, target])
+    with transaction() as conn:
+        cur = conn.execute(
+            f"UPDATE publication_deliveries SET {', '.join(sets)} "
+            "WHERE dev_slug=? AND revision_id=? AND target=?",
+            tuple(params),
+        )
+        row = conn.execute(
+            """SELECT * FROM publication_deliveries
+                WHERE dev_slug=? AND revision_id=? AND target=?""",
+            (dev_slug, revision_id, target),
+        ).fetchone()
+    if cur.rowcount == 0:
+        return None
+    return dict(row) if row else None
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────

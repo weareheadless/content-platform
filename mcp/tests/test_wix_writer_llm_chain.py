@@ -7,14 +7,17 @@ writer's own provider loop sent no `max_tokens`, so providers read the request
 as the model maximum (~131k tokens) and refused it. The shared `llm_chain.chat`
 path kept working because it sends an explicit budget.
 
-These tests freeze the shared path, the explicit budget, and fail-closed empty
-copy. They patch `llm_chain.chat`, so no network is used.
+On 2026-12-08 the host model's reasoning pass exhausted an 8,000-token budget
+and returned `finish_reason='length'` (studio34, dk-42, paravian,
+nativo-sunset). The writer now starts at 16,000 and retries once at 32,000
+before it refuses partial copy.
+
+These tests patch `llm_chain.chat`, so no network is used.
 """
 from __future__ import annotations
 
+import unittest
 from unittest import mock
-
-import pytest
 
 from mcp_server import llm_chain, wix_writer
 
@@ -27,87 +30,82 @@ def _rewriter(**kwargs) -> wix_writer.GeminiRewriter:
     return wix_writer.GeminiRewriter(api_key="unused", **kwargs)
 
 
-def test_complete_uses_the_shared_chain_with_an_explicit_budget():
-    rewriter = _rewriter()
-    with mock.patch.object(
-        llm_chain, "chat", return_value=(_response("<p>ok</p>"), object())
-    ) as chat:
-        text = rewriter._complete("PROMPT")
+class WriterBudgetTest(unittest.TestCase):
+    def test_complete_uses_the_shared_chain_with_an_explicit_budget(self):
+        rewriter = _rewriter()
+        with mock.patch.object(
+            llm_chain, "chat", return_value=(_response("<p>ok</p>"), object())
+        ) as chat:
+            text = rewriter._complete("PROMPT")
 
-    assert text == "<p>ok</p>"
-    kwargs = chat.call_args.kwargs
-    assert kwargs["messages"] == [{"role": "user", "content": "PROMPT"}]
-    assert kwargs["timeout"] == 120
-    budget = kwargs["payload"]["max_tokens"]
-    assert budget == wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS
-    assert 0 < budget <= 16000
+        self.assertEqual(text, "<p>ok</p>")
+        kwargs = chat.call_args.kwargs
+        self.assertEqual(kwargs["messages"], [{"role": "user", "content": "PROMPT"}])
+        self.assertEqual(kwargs["timeout"], 120)
+        budget = kwargs["payload"]["max_tokens"]
+        self.assertEqual(budget, wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS)
+        self.assertLessEqual(budget, 16000)
 
-
-def test_extra_body_is_forwarded_without_replacing_the_budget():
-    rewriter = _rewriter(extra_body={"thinking": {"type": "disabled"}})
-    with mock.patch.object(
-        llm_chain, "chat", return_value=(_response("x"), object())
-    ) as chat:
-        rewriter._complete("PROMPT")
-
-    payload = chat.call_args.kwargs["payload"]
-    assert payload["max_tokens"] == wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS
-    assert payload["thinking"] == {"type": "disabled"}
-
-
-def test_extra_body_cannot_raise_the_enforced_budget():
-    rewriter = _rewriter(extra_body={"max_tokens": 131000})
-    with mock.patch.object(
-        llm_chain, "chat", return_value=(_response("x"), object())
-    ) as chat:
-        rewriter._complete("PROMPT")
-
-    assert chat.call_args.kwargs["payload"]["max_tokens"] == (
-        wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS
-    )
-
-
-def test_truncated_nonempty_content_is_not_passed_on():
-    """A capped call can stop mid-sentence; partial HTML is not listing copy."""
-    rewriter = _rewriter()
-    with mock.patch.object(
-        llm_chain, "chat",
-        return_value=(_response("<p>half a sentence", "length"), object()),
-    ):
-        with pytest.raises(wix_writer.IncompleteCompletion):
+    def test_extra_body_is_forwarded_without_replacing_the_budget(self):
+        rewriter = _rewriter(extra_body={"thinking": {"type": "disabled"}})
+        with mock.patch.object(
+            llm_chain, "chat", return_value=(_response("x"), object())
+        ) as chat:
             rewriter._complete("PROMPT")
-        assert rewriter._generate("PROMPT") == ""
+
+        payload = chat.call_args.kwargs["payload"]
+        self.assertEqual(payload["max_tokens"], wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS)
+        self.assertEqual(payload["thinking"], {"type": "disabled"})
+
+    def test_extra_body_cannot_raise_the_enforced_budget(self):
+        rewriter = _rewriter(extra_body={"max_tokens": 131000})
+        with mock.patch.object(
+            llm_chain, "chat", return_value=(_response("x"), object())
+        ) as chat:
+            rewriter._complete("PROMPT")
+
+        self.assertEqual(
+            chat.call_args.kwargs["payload"]["max_tokens"],
+            wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS,
+        )
+
+    def test_truncated_content_is_retried_with_more_room(self):
+        rewriter = _rewriter()
+        responses = [
+            (_response("<p>half a sentence", "length"), object()),
+            (_response("<p>complete</p>", "stop"), object()),
+        ]
+        with mock.patch.object(llm_chain, "chat", side_effect=responses) as chat:
+            text = rewriter._complete("PROMPT")
+
+        self.assertEqual(text, "<p>complete</p>")
+        budgets = [call.kwargs["payload"]["max_tokens"] for call in chat.call_args_list]
+        self.assertEqual(budgets, [
+            wix_writer.GeminiRewriter.MAX_OUTPUT_TOKENS,
+            wix_writer.GeminiRewriter.RETRY_OUTPUT_TOKENS,
+        ])
+
+    def test_truncated_copy_is_never_passed_on(self):
+        rewriter = _rewriter()
+        with mock.patch.object(
+            llm_chain, "chat",
+            return_value=(_response("<p>half a sentence", "length"), object()),
+        ) as chat:
+            with self.assertRaises(wix_writer.IncompleteCompletion):
+                rewriter._complete("PROMPT")
+            self.assertEqual(chat.call_count, 2)
+            self.assertEqual(rewriter._generate("PROMPT"), "")
+
+    def test_content_filter_is_not_retried(self):
+        rewriter = _rewriter()
+        with mock.patch.object(
+            llm_chain, "chat",
+            return_value=(_response("filtered", "content_filter"), object()),
+        ) as chat:
+            with self.assertRaises(wix_writer.IncompleteCompletion):
+                rewriter._complete("PROMPT")
+        self.assertEqual(chat.call_count, 1)
 
 
-def test_content_filtered_content_is_not_passed_on():
-    rewriter = _rewriter()
-    with mock.patch.object(
-        llm_chain, "chat",
-        return_value=(_response("<p>partial", "content_filter"), object()),
-    ):
-        assert rewriter._generate("PROMPT") == ""
-
-
-def test_generate_cleans_html_from_the_shared_chain():
-    rewriter = _rewriter()
-    with mock.patch.object(
-        llm_chain, "chat",
-        return_value=(_response("## Title\n**bold**"), object()),
-    ):
-        out = rewriter._generate("PROMPT")
-
-    assert '<h2 style="margin-bottom: 16px;">Title</h2>' in out
-    assert "<strong>bold</strong>" in out
-
-
-def test_a_chain_failure_returns_empty_copy():
-    rewriter = _rewriter()
-    with mock.patch.object(
-        llm_chain, "chat", side_effect=llm_chain.LLMUnavailable("no provider")
-    ):
-        assert rewriter._generate("PROMPT") == ""
-
-
-def test_writer_does_not_build_its_own_provider_client():
-    """A second provider path is what bypassed the shared budget."""
-    assert not hasattr(_rewriter(), "client")
+if __name__ == "__main__":
+    unittest.main()

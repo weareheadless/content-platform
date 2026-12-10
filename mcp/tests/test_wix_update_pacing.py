@@ -7,8 +7,9 @@ reviewed, so the worker claims at most `WIX_AUTOMATIC_UPDATES_PER_DAY` of them
 in any rolling 24 hours and takes other queued work meanwhile. The skipped jobs
 stay queued for the next window.
 
-Only jobs queued by an MCP approval (`idempotency_key LIKE 'wix-after-mcp:%'`)
-are paced; an operator-triggered sync is never held back.
+Only jobs queued from a publication delivery obligation
+(`idempotency_key LIKE 'delivery:%'`) are paced; an operator-triggered sync is
+never held back.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from unittest import mock
 
 from mcp_server import config, db, operations_service
 
-AUTOMATIC = "wix-after-mcp:{slug}:1"
+AUTOMATIC = "delivery:1:wix:official-{slug}"
 
 
 class PacingTest(unittest.TestCase):

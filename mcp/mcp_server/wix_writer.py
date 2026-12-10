@@ -63,7 +63,13 @@ class GeminiRewriter:
     # explicit: an omitted `max_tokens` is read by providers as the model maximum
     # (measured ~131k tokens), which a metered account rejects with 402 before it
     # writes anything. The shared `llm_chain.chat` path already sends a budget.
-    MAX_OUTPUT_TOKENS = 8000
+    #
+    # The host model is a reasoning model: it spends part of the budget thinking
+    # before it writes, so 8,000 was enough to stop mid-sentence and produce
+    # `finish_reason='length'` (measured 2026-12-08 on studio34, dk-42, paravian,
+    # nativo-sunset). Give it room, and one more room if it still runs out.
+    MAX_OUTPUT_TOKENS = 16000
+    RETRY_OUTPUT_TOKENS = 32000
     REQUEST_TIMEOUT = 120
 
     def __init__(self, api_key: str, *, model_name: str | None = None,
@@ -146,22 +152,33 @@ class GeminiRewriter:
         """
         from . import llm_chain
 
-        payload = dict(self.extra_body or {})
-        # Assign last: a caller's extra_body must not raise the enforced budget.
-        payload["max_tokens"] = self.MAX_OUTPUT_TOKENS
-        response, _provider = llm_chain.chat(
-            messages=[{"role": "user", "content": prompt}],
-            payload=payload,
-            timeout=self.REQUEST_TIMEOUT,
-        )
-        choices = response.get("choices") or [{}]
-        finish_reason = (choices[0] or {}).get("finish_reason")
-        if finish_reason in {"length", "content_filter"}:
-            raise IncompleteCompletion(
-                f"completion stopped early (finish_reason={finish_reason!r}); "
-                "refusing partial listing copy"
+        budgets = [self.MAX_OUTPUT_TOKENS]
+        if self.RETRY_OUTPUT_TOKENS > self.MAX_OUTPUT_TOKENS:
+            budgets.append(self.RETRY_OUTPUT_TOKENS)
+        finish_reason = None
+        for budget in budgets:
+            payload = dict(self.extra_body or {})
+            # Assign last: a caller's extra_body must not raise the enforced budget.
+            payload["max_tokens"] = budget
+            response, _provider = llm_chain.chat(
+                messages=[{"role": "user", "content": prompt}],
+                payload=payload,
+                timeout=self.REQUEST_TIMEOUT,
             )
-        return llm_chain.content_of(response)
+            choices = response.get("choices") or [{}]
+            finish_reason = (choices[0] or {}).get("finish_reason")
+            if finish_reason == "content_filter":
+                break
+            if finish_reason != "length":
+                return llm_chain.content_of(response)
+            logger.warning(
+                "Wix writer stopped at finish_reason=length with a %s-token "
+                "budget; retrying with more room", budget,
+            )
+        raise IncompleteCompletion(
+            f"completion stopped early (finish_reason={finish_reason!r}); "
+            "refusing partial listing copy"
+        )
 
     def _get_type_context(self, listing_type: str) -> str:
         if listing_type == "Resale":

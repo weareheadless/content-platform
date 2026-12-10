@@ -6,13 +6,15 @@ enqueued by a Webflow publication, Webflow publishing stopped 2026-09-07, and so
 nothing updated a live Wix listing when the catalog published new facts. Every
 surface reported healthy while the item drifted.
 
-The rules are deliberately narrow, and these tests pin them:
+S3 replaces the single ad-hoc queue call with durable delivery obligations. The
+rules are deliberately narrow, and these tests pin them:
 
-- an MCP publication updates a listing that already exists on Wix;
-- it never creates one — 392 developments have facts and no Wix link, and a batch
-  must not put them live silently;
-- a blocked or disabled integration is reported, never raised, because the
-  publication is already recorded.
+- a delivery is queued only for a development already linked to the live
+  Headless `Listings` collection — never a create;
+- the same revision never queues twice;
+- a blocked integration is recorded on the obligation, not raised, because the
+  publication is already recorded;
+- `atlas` is always recorded `blocked`: no adapter exists.
 """
 from __future__ import annotations
 
@@ -34,106 +36,129 @@ class _Base(unittest.TestCase):
             "lifecycle_state": "active", "data_state": "current",
         })
         self.job = {"dev_slug": self.slug, "requested_by": "test", "progress_json": "{}"}
-        self.revision = {"id": 7, "payload": {"development": {}, "structured": {}}}
 
     def tearDown(self):
         from mcp_server import db
         with db.transaction() as conn:
             conn.execute("DELETE FROM pipeline_jobs WHERE dev_slug=?", (self.slug,))
+            conn.execute("DELETE FROM publication_deliveries WHERE dev_slug=?", (self.slug,))
+            conn.execute("DELETE FROM publication_revisions WHERE dev_slug=?", (self.slug,))
+            conn.execute("DELETE FROM publication_drafts WHERE dev_slug=?", (self.slug,))
             conn.execute("DELETE FROM wix_links WHERE dev_slug=?", (self.slug,))
             conn.execute("DELETE FROM developments WHERE slug=?", (self.slug,))
 
+    def _revision(self, payload=None, *, targets=None, states=None, errors=None,
+                  content_hash="h1"):
+        payload = payload or {"development": {}, "structured": {}}
+        targets = targets or operations_service._publication_delivery_targets(
+            self.slug, payload)
+        states = states or operations_service._publication_delivery_states(targets)
+        errors = errors or operations_service._publication_delivery_errors(targets)
+        created = self.db.create_publication_with_deliveries(
+            self.slug, "mcp", payload=payload, content_hash=content_hash,
+            delivery_targets=targets, delivery_states=states,
+            delivery_errors=errors,
+        )
+        return created["revision"]
+
+    def _wix_jobs(self):
+        return [j for j in self.db.list_jobs(dev_slug=self.slug)
+                if j["job_type"] == "sync_wix_listing"]
+
 
 class UpdateOnlyTest(_Base):
-    def test_a_development_with_no_wix_listing_is_not_published(self):
+    def test_a_development_with_no_wix_listing_gets_no_wix_obligation(self):
         """A publication updates; it never creates. The first publish is explicit."""
-        result = operations_service._queue_wix_sync_after_mcp_publish(self.job, self.revision)
-        self.assertEqual(result["status"], "skipped")
-        self.assertIn("no live Wix listing", result["reason"])
-        self.assertEqual(
-            [j for j in self.db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == "sync_wix_listing"], [])
+        revision = self._revision()
+        obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
+            self.slug, revision["id"])}
+        self.assertNotIn("wix", obligations)
+        self.assertEqual(obligations["atlas"]["state"], "blocked")
+        self.assertIn("no Atlas consumer adapter configured",
+                      obligations["atlas"]["last_error"])
+        result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        self.assertEqual(result["status"], "no_op")
+        self.assertEqual(self._wix_jobs(), [])
 
     def test_a_draft_link_is_not_treated_as_live(self):
         self.db.save_wix_link(self.slug, site_id=config.WIX_LISTINGS_SITE_ID,
                               collection_id=config.WIX_LISTINGS_COLLECTION,
                               item_id="i", link_state="draft")
-        result = operations_service._queue_wix_sync_after_mcp_publish(self.job, self.revision)
-        self.assertEqual(result["status"], "skipped")
+        revision = self._revision()
+        obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
+            self.slug, revision["id"])}
+        self.assertNotIn("wix", obligations)
 
 
 class RetiredCollectionTest(_Base):
     """A row from the retired Editor `Recipes` collection is not a live listing.
 
-    `wix_links` still holds 12 rows pointing at `Recipes`, and two are
+    `wix_links` still holds rows pointing at `Recipes`, and some are
     `link_state='linked'`. The item id is not in Headless `Listings`, so a write
     aimed at it falls through to slug search and can create a second item there.
     """
 
-    def test_a_recipes_link_is_skipped_not_used_to_create_a_listings_item(self):
+    def test_a_recipes_link_is_not_dispatched(self):
         self.db.save_wix_link(self.slug, site_id=config.WIX_SITE_ID,
                               collection_id="Recipes", item_id="recipes-item-1",
                               link_state="linked")
-        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
-            result = operations_service._queue_wix_sync_after_mcp_publish(
-                self.job, self.revision)
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(
-            result["reason"],
-            "linked to a retired Wix collection, not the live listings")
-        self.assertEqual(
-            [j for j in self.db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == "sync_wix_listing"], [])
+        revision = self._revision()
+        obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
+            self.slug, revision["id"])}
+        self.assertNotIn("wix", obligations)
+        self.assertEqual(self._wix_jobs(), [])
 
-    def test_a_listings_link_on_another_site_is_skipped(self):
+    def test_a_listings_link_on_another_site_is_not_dispatched(self):
         self.db.save_wix_link(self.slug, site_id="some-other-site",
                               collection_id=config.WIX_LISTINGS_COLLECTION,
                               item_id="item-1", link_state="linked")
-        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
-            result = operations_service._queue_wix_sync_after_mcp_publish(
-                self.job, self.revision)
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(
-            [j for j in self.db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == "sync_wix_listing"], [])
+        revision = self._revision()
+        obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
+            self.slug, revision["id"])}
+        self.assertNotIn("wix", obligations)
 
 
-class QueueTest(_Base):
+class DispatchTest(_Base):
     def setUp(self):
         super().setUp()
         self.db.save_wix_link(self.slug, site_id=config.WIX_LISTINGS_SITE_ID,
                               collection_id=config.WIX_LISTINGS_COLLECTION,
                               item_id="item-1", link_state="linked")
 
-    def test_a_published_fact_set_queues_one_wix_update(self):
+    def test_a_published_fact_set_queues_one_wix_delivery(self):
+        revision = self._revision()
         with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
-            result = operations_service._queue_wix_sync_after_mcp_publish(
-                self.job, self.revision)
-        self.assertEqual(result["status"], "queued")
-        jobs = [j for j in self.db.list_jobs(dev_slug=self.slug)
-                if j["job_type"] == "sync_wix_listing"]
+            result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        self.assertEqual(result["status"], "dispatched")
+        jobs = self._wix_jobs()
         self.assertEqual(len(jobs), 1)
         progress = self.db._decode_json(jobs[0]["progress_json"])
-        self.assertEqual(progress["trigger"], "mcp_publication")
+        self.assertEqual(progress["trigger"], "delivery_obligation")
         self.assertEqual(progress["wix_item_id"], "item-1")
+        self.assertEqual(progress["mcp_publication_revision_id"], revision["id"])
+        self.assertEqual(jobs[0]["idempotency_key"],
+                         f"delivery:{revision['id']}:wix")
 
     def test_the_same_revision_does_not_queue_twice(self):
+        revision = self._revision()
         with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
-            operations_service._queue_wix_sync_after_mcp_publish(self.job, self.revision)
-            again = operations_service._queue_wix_sync_after_mcp_publish(
-                self.job, self.revision)
-        self.assertIn(again["status"], {"already_queued", "already_active"})
-        self.assertEqual(
-            len([j for j in self.db.list_jobs(dev_slug=self.slug)
-                 if j["job_type"] == "sync_wix_listing"]), 1)
+            operations_service.dispatch_deliveries(self.slug, revision["id"])
+            again = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        self.assertEqual(len(self._wix_jobs()), 1)
+        wix = next(item for item in again["deliveries"] if item["target"] == "wix")
+        self.assertIn(wix["status"], {"already_queued", "already_active"})
 
-    def test_a_blocked_integration_is_reported_not_raised(self):
+    def test_a_blocked_integration_is_recorded_on_the_obligation(self):
+        revision = self._revision()
         with mock.patch.object(wix_service, "sync_blockers",
                                return_value=["Wix is not configured"]):
-            result = operations_service._queue_wix_sync_after_mcp_publish(
-                self.job, self.revision)
-        self.assertEqual(result["status"], "blocked")
-        self.assertIn("not configured", result["reason"])
+            result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        wix = next(item for item in result["deliveries"] if item["target"] == "wix")
+        self.assertEqual(wix["status"], "blocked")
+        obligation = self.db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertEqual(obligation["state"], "blocked")
+        self.assertIn("not configured", obligation["last_error"])
+        self.assertEqual(self._wix_jobs(), [])
 
 
 if __name__ == "__main__":

@@ -136,10 +136,10 @@ def is_listing_target(link: dict | None) -> bool:
     )
 
 
-# Automatic updates are queued by an MCP publication with this idempotency key
-# prefix (operations_service._queue_wix_sync_after_mcp_publish). Operator syncs
-# use other keys. db._AUTOMATIC_WIX_JOB_SQL encodes the same predicate in SQL.
-AUTOMATIC_SYNC_IDEMPOTENCY_PREFIX = "wix-after-mcp:"
+# Automatic updates are queued from a delivery obligation with this idempotency
+# key prefix (operations_service.dispatch_deliveries). Operator syncs use other
+# keys. db._AUTOMATIC_WIX_JOB_SQL encodes the same predicate in SQL.
+AUTOMATIC_SYNC_IDEMPOTENCY_PREFIX = "delivery:"
 
 
 def confirmation_token(dev_slug: str) -> str:
@@ -802,6 +802,38 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
             fields["developerSlug"] = str(evidence["slug"])
 
     return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
+
+
+def _field_mismatches(remote_item: dict, fields: dict) -> list[str]:
+    """Stable fields Wix accepted but did not store as written.
+
+    A 200 from the Data API is not proof that a field changed: measured
+    2026-12-09, `one-laguna` and `suutuk` reported `updated`/`published` while
+    their `metaDescription` still held the previous value. Compare the facts a
+    buyer reads, not the HTTP status. Generated prose is deliberately excluded:
+    a writer run can legitimately rewrite a sentence, and comparing it would turn
+    a fresh page into a failed sync.
+    """
+    data = _item_data(remote_item or {})
+    mismatched = []
+    for key in ("title",):
+        if key not in fields:
+            continue
+        if str(data.get(key) or "").strip() != str(fields[key] or "").strip():
+            mismatched.append(key)
+    # `builtArea` is a stable fact. `priceFrom`/`priceTo` are deliberately
+    # frozen until the source price moves, and `metaDescription` is an SEO field
+    # Wix does not always store on update; neither is a delivery gate.
+    for key in ("builtArea", "bedrooms", "bathrooms"):
+        if key not in fields:
+            continue
+        try:
+            if float(data.get(key)) != float(fields[key]):
+                mismatched.append(key)
+        except (TypeError, ValueError):
+            if str(data.get(key) or "") != str(fields[key] or ""):
+                mismatched.append(key)
+    return mismatched
 
 
 def _plain_text(value: object) -> str:
@@ -1669,6 +1701,10 @@ def _price_source_range(structured: dict, dev: dict) -> str:
 # value is cleared rather than kept (see the merge in `sync_development`).
 _FACT_OWNED_CLEARABLE = (
     "notice", "noticeEs", "priceNote", "priceFrom", "priceTo", "priceHistory",
+    # A range that collapses to one value must clear its old upper bound;
+    # otherwise a live item keeps `bedsTo=3` beside `bedsFrom=5` and the page
+    # title reads "5-3 BR" (measured `baay`, `singular-dream`).
+    "bedsFrom", "bedsTo", "baths",
 )
 
 
@@ -1968,6 +2004,10 @@ def sync_development(dev_slug: str, *, confirmation: str,
         remote_title = str(_item_data(item).get("title") or "").strip()
         if remote_title:
             identity["title"] = remote_title
+            # The live title is authoritative for a linked item (a legacy
+            # display name like "Namaste Bacalar" vs the catalog's "Namaste").
+            # Verify what will actually be written, not the canonical variant.
+            fields["title"] = remote_title
 
     live_data = _item_data(item or {})
     source_range = _price_source_range(payload.get("structured") or {}, dev)
@@ -2071,7 +2111,46 @@ def sync_development(dev_slug: str, *, confirmation: str,
         if _item_id(returned_item) != item_id:
             raise WixSyncError("Wix accepted the write but the item could not be verified")
         remote_item = returned_item
-    is_draft = str(_item_data(remote_item).get("_publishStatus") or "").upper() == "DRAFT"
+
+    mismatched = _field_mismatches(remote_item, fields)
+    if mismatched and existing_id:
+        log.warning(
+            "Wix accepted the update for %s but did not store %s; writing again",
+            dev_slug, ", ".join(mismatched),
+        )
+        _request(
+            requests.put,
+            f"{config.WIX_API_BASE}/wix-data/v2/items/{quote(existing_id, safe='')}",
+            headers=headers,
+            json=body,
+        )
+        verified_items = _query_dev_candidates(dev, headers)
+        remote_item = next((candidate for candidate in verified_items
+                            if _item_id(candidate) == item_id), remote_item)
+        mismatched = _field_mismatches(remote_item, fields)
+    if mismatched:
+        raise WixSyncError(
+            "Wix did not store the synced field(s): " + ", ".join(mismatched)
+        )
+    remote_data = _item_data(remote_item)
+    if "description" in fields and (
+        _plain_text(remote_data.get("description")) != _plain_text(fields["description"])
+    ):
+        log.warning(
+            "Wix description for %s differs from the generated copy; the page "
+            "may show the previous text while the stable fields are current",
+            dev_slug,
+        )
+    if "metaDescription" in fields and (
+        str(remote_data.get("metaDescription") or "").strip()
+        != str(fields["metaDescription"] or "").strip()
+    ):
+        log.warning(
+            "Wix meta description for %s was not updated; the page's SEO text "
+            "may be stale",
+            dev_slug,
+        )
+    is_draft = str(remote_data.get("_publishStatus") or "").upper() == "DRAFT"
 
     now = datetime.now(timezone.utc).isoformat()
     db.save_wix_link(

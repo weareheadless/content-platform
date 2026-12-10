@@ -344,7 +344,7 @@ class JobServiceTest(_CatalogDbTest):
         sync.assert_called_once_with(
             "alpha", confirmation=token, expected_item_id=None)
 
-    def _automatic_wix_job(self, *, pin=None, key="wix-after-mcp:alpha:7",
+    def _automatic_wix_job(self, *, pin=None, key="delivery:7:wix",
                            trigger=None) -> dict:
         progress = {"confirmation": "sync-wix:alpha"}
         if trigger is not None:
@@ -399,8 +399,8 @@ class JobServiceTest(_CatalogDbTest):
             job = job_service.enqueue(
                 "sync_wix_listing", "alpha", requested_by="test",
                 progress={"confirmation": "sync-wix:alpha",
-                          "trigger": "mcp_publication", "wix_item_id": "item-1"},
-                idempotency_key="wix-after-mcp:alpha:7",
+                          "trigger": "delivery_obligation", "wix_item_id": "item-1"},
+                idempotency_key="delivery:7:wix",
             )
         job_service.fail(job["id"], "transient Wix failure")
         self.assertTrue(job_service.retry(job["id"]))
@@ -480,25 +480,29 @@ class JobServiceTest(_CatalogDbTest):
         self.assertEqual(len(db.list_review_cases(dev_slug="alpha")), 1)
 
 
-class CatalogBedroomReconciliationTest(unittest.TestCase):
-    def test_typed_range_widens_collapsed_extraction_bounds(self):
-        self.assertEqual(
-            catalog._reconcile_bedroom_bounds(
-                3, 3, "2 & 3 Bedroom Residences",
-                "2 & 3 Bedroom Residences with area relaxation",
-            ),
-            (2, 3),
-        )
+class CatalogBedroomObservationsTest(unittest.TestCase):
+    """The unit-type mix is a typed observation, not a widening rule."""
 
-    def test_typed_range_fills_missing_bounds(self):
+    def test_unit_type_mix_names_the_documented_range(self):
         self.assertEqual(
-            catalog._reconcile_bedroom_bounds(None, None, "1, 2 and 3 Bedrooms"),
-            (1, 3),
-        )
+            catalog._unit_type_bedroom_bounds("2 & 3 Bedroom Residences"), (2, 3))
+        self.assertEqual(
+            catalog._unit_type_bedroom_bounds("1, 2 and 3 Bedrooms"), (1, 3))
+        self.assertEqual(
+            catalog._unit_type_bedroom_bounds("2 Bedrooms (convertible to 3)"), (2, 3))
+        self.assertEqual(catalog._unit_type_bedroom_bounds(None), (None, None))
+        self.assertEqual(catalog._unit_type_bedroom_bounds(""), (None, None))
 
-    def test_no_typed_range_preserves_extraction(self):
-        self.assertEqual(
-            catalog._reconcile_bedroom_bounds(2, 2, None, None),
-            (2, 2),
-        )
+    def test_a_document_value_outside_the_mix_is_withheld_not_substituted(self):
+        from mcp_server import facts
+
+        structured = {"fact_evidence": [
+            {"field": "bedrooms_min", "value": 5, "scope": "development"},
+            {"field": "bedrooms_max", "value": 5, "scope": "development"},
+            {"field": "bedrooms_min", "value": 0, "scope": "development"},
+            {"field": "bedrooms_max", "value": 1, "scope": "development"},
+        ]}
+        resolved = facts.resolve_facts(structured)["values"]
+        self.assertIsNone(resolved["bedrooms_min"])
+        self.assertIsNone(resolved["bedrooms_max"])
 

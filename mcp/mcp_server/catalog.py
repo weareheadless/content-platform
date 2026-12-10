@@ -12,9 +12,10 @@ import logging
 import re
 from pathlib import Path
 
-from . import classifier, config, db, developer, links
+from . import classifier, config, db, developer, facts, links
 from . import extract_info
 from . import normalize
+from . import places
 from . import price_sqm
 
 log = logging.getLogger(__name__)
@@ -932,13 +933,12 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     basic_info = _extract_basic_info(documents)
 
     # Representative price/sqm per unit type (from the dedicated price_sqm
-    # table — merged by source-document recency, newest source wins).
+    # table — merged by source-document recency, newest source wins). This is a
+    # projection of the per-unit rows and never supplies the top-level size.
     price_per_sqm: dict = {}
     psqm_currency = None
-    size_range = {"min": None, "max": None}
     try:
         psqm_rows = db.get_price_sqm_for_dev(slug)
-        size_range = price_sqm.latest_size_range(psqm_rows)
         merged_psqm = price_sqm.merge_rows(psqm_rows)
         psqm_currency = merged_psqm.get("currency")
         for col in db.PRICE_SQM_COLUMNS:
@@ -947,13 +947,13 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     except Exception:
         pass
 
-    if size_range["min"] is None and structured.get("size_m2_min") is not None:
-        # Unit-level price/sqm data wins when present; otherwise use the
-        # explicitly labeled interior area from the source brochure.
-        size_range = {
-            "min": structured.get("size_m2_min"),
-            "max": structured.get("size_m2_max") or structured.get("size_m2_min"),
-        }
+    # The top-level size is the one resolved view from `_build_structured`: a
+    # settled reading and the document/sampled observations were already
+    # classified there, so nothing here re-decides authority.
+    size_range = {
+        "min": structured.get("size_m2_min"),
+        "max": structured.get("size_m2_max"),
+    }
 
     # A developer named by an explicit document field wins, then the attribution
     # persisted from a read developer CV. The CV branch is what makes the link
@@ -1022,6 +1022,18 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         "videos": video_list,
         "basic_info": basic_info,
         "structured": structured,
+        # Canonical geography. The raw location/zone/region stay in
+        # `development` and `structured`; this is the interpretation both
+        # consumers should filter and label with, computed once here instead of
+        # in each adapter. Unresolved values say so rather than guessing.
+        "geography": places.geography(dev, structured),
+        # Typed facts: the same values with a basis and a scope, so a consumer or
+        # a reviewer can tell an asking price from a deposit and a unit area from
+        # a parking space. Raw fields above are unchanged.
+        "typed_facts": facts.typed_facts(
+            structured, dev, as_of=_facts_as_of(dev, docs),
+        ),
+        "fact_readings": _fact_readings(dev["slug"]),
         "stats": {
             "total_documents": len(documents),
             "total_images": len(images),
@@ -1030,47 +1042,75 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     }
 
 
-def _reconcile_bedroom_bounds(minimum, maximum, *sources):
-    """Expand extracted bounds with explicitly typed/range bedroom values.
+def _fact_readings(slug: str) -> dict:
+    try:
+        return db.get_active_fact_readings(slug)
+    except Exception:  # additive table; a legacy process may not have it yet
+        return {}
 
-    A document can say "2 & 3 Bedroom Residences" while the extraction model
-    returns 3 for both bedrooms_min and bedrooms_max. The typed range is
-    authoritative evidence and must widen, not be ignored.
+
+def _facts_as_of(dev: dict, docs: list[dict]) -> str | None:
+    """The date the typed facts are as of: the evidence, not the build.
+
+    A generated payload is compared with the last approved one to decide whether
+    anything changed. A `now()` timestamp inside the facts would make every scan
+    look like a change and queue a pointless update, so the date is the newest
+    source modification (or the row's creation date).
     """
-    values = set()
-    for source in sources:
-        values.update(extract_info.bedroom_values(source))
-    if not values:
-        return minimum, maximum
-    low, high = min(values), max(values)
-    minimum = low if minimum is None else min(int(minimum), low)
-    maximum = high if maximum is None else max(int(maximum), high)
-    return minimum, maximum
+    dates = [str(doc.get("modified_time") or "")[:10] for doc in docs]
+    dates.append(str(dev.get("created_at") or "")[:10])
+    dates = [value for value in dates if value]
+    return max(dates) if dates else None
+
+
+def _count_value(value):
+    """A bedroom/bathroom/garage count as an int when whole, else its number."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(number) if number.is_integer() else number
 
 
 def _unit_type_bedroom_bounds(unit_types) -> tuple[int | None, int | None]:
     """Bedroom bounds named by the source's unit-type list.
 
-    "Studio, 1 Bedroom" means 0–1; "1, 2 & 3 Bedrooms" means 1–3. This is a
-    development mix, not a single unit, so it is the right bound when a
-    document extraction reports a number that contradicts the mix.
+    "Studio, 1 Bedroom" means 0–1; "1, 2 & 3 Bedrooms" means 1–3; a
+    "convertible to 3" two-bedroom means 2–3. This is a development mix, not a
+    single unit, so the resolver can compare a document value against it.
     """
-    text = str(unit_types or "").casefold()
-    if not text:
-        return None, None
-    values: set[int] = set()
-    if "studio" in text or "estudio" in text:
-        values.add(0)
-    pattern = re.compile(
-        r"([\d\s,&/.-]+)\s*(?:bed|beds|bedroom|bedrooms|recamara|recámara|"
-        r"recamaras|recámaras|dormitorio|dormitorios)"
-    )
-    for match in pattern.finditer(text):
-        numbers = [int(number) for number in re.findall(r"\d+", match.group(1))]
-        values.update(numbers)
+    try:
+        values = sorted({int(value) for value in extract_info.bedroom_values(unit_types)})
+    except (TypeError, ValueError):
+        values = []
     if not values:
         return None, None
     return min(values), max(values)
+
+
+def _dimension_observation(*, document_name, file_id, unit_types=None,
+                           quote=None, document_hash=None) -> dict:
+    """Identity keys for one dimension observation, with its scope proved here.
+
+    The catalogue is where a document's own unit-type list, filename and content
+    hash are available together, so the scope is derived once here instead of
+    leaving `facts.normalize_conflicts` to guess "development" from a filename.
+    The keys are additive: `source_id` and `source_document` still identify the
+    document, and `document_hash` is its content hash.
+    """
+    identity = {
+        "source_document": document_name,
+        "source_id": file_id or None,
+        "unit_types": unit_types or None,
+        "source_quote": quote if quote else None,
+    }
+    observation = {key: value for key, value in identity.items() if value is not None}
+    observation["scope"] = facts.observation_scope(identity)
+    if document_hash:
+        observation["document_hash"] = str(document_hash)
+    return observation
 
 
 def _build_structured(slug: str, documents: list[dict]) -> dict:
@@ -1213,6 +1253,20 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "bathrooms": "bathrooms_source_quote",
         "garage_spaces": "garage_spaces_source_quote",
     }
+    # Scope needs the document's own unit-type list, and content identity needs
+    # its hash, so build both lookups once for the evidence collection below.
+    unit_types_by_file_id = {}
+    hash_by_file_id = {}
+    for document in documents:
+        file_id = str(document.get("drive_file_id") or "")
+        if file_id:
+            hash_by_file_id[file_id] = document.get("md5")
+    for extraction in extractions:
+        file_id = str(extraction.get("drive_file_id") or "")
+        data = extraction.get("data") if isinstance(extraction.get("data"), dict) else {}
+        if file_id and data.get("unit_types"):
+            unit_types_by_file_id[file_id] = data.get("unit_types")
+
     dimension_evidence = []
     document_text_by_id = {}
     operating_costs = []
@@ -1270,12 +1324,17 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
                     value = source_facts.get(field)
                     if value is None:
                         continue
+                    file_id = str(document.get("drive_file_id") or "")
                     dimension_evidence.append({
                         "field": field, "value": value,
                         "source_kind": "document",
-                        "source_document": document.get("drive_name"),
-                        "source_id": document.get("drive_file_id"),
-                        "source_quote": source_facts.get(source_quotes[field]),
+                        **_dimension_observation(
+                            document_name=document.get("drive_name"),
+                            file_id=document.get("drive_file_id"),
+                            unit_types=unit_types_by_file_id.get(file_id),
+                            quote=source_facts.get(source_quotes[field]),
+                            document_hash=hash_by_file_id.get(file_id),
+                        ),
                     })
                 for cost in source_facts.get("operating_costs") or []:
                     operating_costs.append({
@@ -1355,9 +1414,15 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
             if not duplicate:
                 dimension_evidence.append({
                     "field": field, "value": value, "source_kind": "extraction",
-                    "source_document": document_names.get(file_id),
-                    "source_id": file_id or None,
-                    "source_quote": data.get(source_quotes[field]) if isinstance(data, dict) else None,
+                    **_dimension_observation(
+                        document_name=document_names.get(file_id),
+                        file_id=file_id,
+                        unit_types=(data.get("unit_types")
+                                    if isinstance(data, dict) else None),
+                        quote=(data.get(source_quotes[field])
+                               if isinstance(data, dict) else None),
+                        document_hash=hash_by_file_id.get(file_id),
+                    ),
                 })
         for field, destination in (("operating_costs", operating_costs),
                                   ("investment_metrics", investment_metrics)):
@@ -1389,20 +1454,11 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
             "source_document": override.get("source_label"),
             "source_id": None,
             "source_quote": override.get("source_quote"),
+            # An owner override is a development-level resolved fact, and it
+            # takes precedence over an AI reading for the same field.
+            "scope": "development",
             "updated_at": override.get("updated_at"),
         })
-
-    dimension_conflicts = []
-    for field in dimension_fields:
-        observations = [item for item in dimension_evidence
-                        if item.get("field") == field and item.get("value") is not None]
-        values = []
-        for item in observations:
-            value = item.get("value")
-            if not any(str(value) == str(existing) for existing in values):
-                values.append(value)
-        if len(values) > 1:
-            dimension_conflicts.append({"field": field, "observations": observations})
 
     def _dedupe_by_source(items: list[dict], identifying_fields: tuple[str, ...]) -> list[dict]:
         unique = []
@@ -1472,6 +1528,7 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
 
     price_range = None
     currency = None
+    currency_source = "none"
     if price_list and price_list.get("price_range"):
         price_range = price_list["price_range"]
         currency = price_list.get("currency")
@@ -1481,6 +1538,12 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     elif brochure and brochure.get("price_range"):
         price_range = brochure["price_range"]
         currency = brochure.get("currency")
+
+    unit_types = None
+    if brochure and brochure.get("unit_types"):
+        unit_types = brochure["unit_types"]
+    elif price_list and price_list.get("unit_types"):
+        unit_types = price_list["unit_types"]
 
     # Currency resolution — the LLM is AUTHORITATIVE.
     #
@@ -1493,7 +1556,11 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     #   2. Only if the LLM did NOT provide one, fall back to the price string
     #      (explicit token, else heuristic default).
     #
-    # The string is a fallback, never an override of the LLM.
+    # The string is a fallback, never an override of the LLM. How the currency
+    # was determined is recorded as provenance (`currency_source`): only
+    # `stated_in_text` and `model` are evidence, `default` is the legacy MXN
+    # heuristic and `none` is absent. `facts` turns a default into
+    # `currency_unknown` instead of blessing it as a stated price.
     if price_range:
         parsed = normalize.parse_price_range(price_range)
         detected = parsed["currency"]
@@ -1501,197 +1568,76 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         if llm_cur in ("USD", "MXN", "CAD", "EUR"):
             # LLM has context — it decides the currency.
             currency = llm_cur
-        else:
-            # No LLM currency — fall back to the string (explicit token, else
-            # heuristic default).
+            currency_source = "model"
+        elif parsed.get("currency_explicit"):
             currency = detected
-
-    unit_types = None
-    if brochure and brochure.get("unit_types"):
-        unit_types = brochure["unit_types"]
-    elif price_list and price_list.get("unit_types"):
-        unit_types = price_list["unit_types"]
-
-    # Preserve explicitly extracted dimensions as typed listing facts. A
-    # brochure can describe one resale unit without containing the per-unit
-    # price table that feeds the separate price/sqm projection.
-    def _dimension_fact(field: str):
-        override = manual_fact_overrides.get(field)
-        if override and override.get("value") is not None:
-            return override["value"]
-        for preferred_type in (
-            "brochure", "price_list", "availability_map",
-            "technical_specs", "master_plan",
-        ):
-            for extraction in extractions:
-                data = extraction.get("data") or {}
-                if _extraction_type(extraction) == preferred_type and data.get(field) is not None:
-                    return data[field]
-        return document_facts.get(field)
-
-    # The development surface range is a range, not one unit's surface. The
-    # price/sqm sampler reads a few actual units, so its observed range is the
-    # better development-level fact; a document fact that names one unit is
-    # evidence for that unit, not for the whole development.
-    document_size_min = price_sqm._coerce_size(_dimension_fact("size_m2_min"))
-    document_size_max = price_sqm._coerce_size(_dimension_fact("size_m2_max"))
-    if document_size_min is None and document_size_max is not None:
-        document_size_min = document_size_max
-    if document_size_max is None and document_size_min is not None:
-        document_size_max = document_size_min
-
-    sampled_size = price_sqm.latest_size_range(db.get_price_sqm_for_dev(slug))
-    sampled_min, sampled_max = sampled_size.get("min"), sampled_size.get("max")
-    if sampled_min is not None and sampled_max is None:
-        sampled_max = sampled_min
-    size_m2_min = document_size_min
-    size_m2_max = document_size_max
-    if sampled_min is not None:
-        if document_size_min is not None and document_size_max is not None:
-            tolerance = max(2.0, 0.05 * max(document_size_max, sampled_max))
-            overlaps = (min(document_size_max, sampled_max) + tolerance
-                        >= max(document_size_min, sampled_min))
-            if overlaps:
-                # Both sources describe the same development: keep the union
-                # so a brochure range and a sampled range cannot each hide a
-                # unit the other saw.
-                size_m2_min = min(document_size_min, sampled_min)
-                size_m2_max = max(document_size_max, sampled_max)
-            else:
-                # A single unit outside the sampled range is not the
-                # development range. Publish the sampled range and record the
-                # disagreement instead of silently choosing the document value.
-                size_m2_min, size_m2_max = sampled_min, sampled_max
-                dimension_conflicts.append({
-                    "field": "size_m2_range",
-                    "observations": [
-                        {"field": "size_m2_range",
-                         "value": f"{document_size_min:g}-{document_size_max:g}",
-                         "source_kind": "document",
-                         "source_document": "document extraction"},
-                        {"field": "size_m2_range",
-                         "value": f"{sampled_min:g}-{sampled_max:g}",
-                         "source_kind": "price_sqm",
-                         "source_document": "sampled price list units"},
-                    ],
-                })
+            currency_source = "stated_in_text"
         else:
-            size_m2_min, size_m2_max = sampled_min, sampled_max
-    if size_m2_min is None and size_m2_max is not None:
-        size_m2_min = size_m2_max
-    if size_m2_max is None and size_m2_min is not None:
-        size_m2_max = size_m2_min
-    if size_m2_min is not None:
-        dimension_evidence.append({
-            "field": "size_m2_range",
-            "value": (f"{size_m2_min:g}" if size_m2_max in (None, size_m2_min)
-                      else f"{size_m2_min:g}-{size_m2_max:g}"),
-            "source_kind": "price_sqm" if sampled_min is not None else "document",
-            "source_document": ("sampled price list units" if sampled_min is not None
-                                else "document extraction"),
-            "source_quote": None,
-        })
+            currency = detected
+            currency_source = "default" if currency else "none"
+    elif currency:
+        currency_source = "model"
 
-    lot_area_m2_min = price_sqm._coerce_size(_dimension_fact("lot_area_m2_min"))
-    lot_area_m2_max = price_sqm._coerce_size(_dimension_fact("lot_area_m2_max"))
-    if lot_area_m2_min is None and lot_area_m2_max is not None:
-        lot_area_m2_min = lot_area_m2_max
-    if lot_area_m2_max is None and lot_area_m2_min is not None:
-        lot_area_m2_max = lot_area_m2_min
+    # The resolved size/bedroom/lot view is one projection of typed observations:
+    # a document range (scope from its own unit_types), the sampled price/sqm
+    # range and operator overrides. There is no overlap/tolerance union, no
+    # "publish the sampled range" branch and no filename typology; the resolver
+    # applies the one precedence rule and every field below reads its output.
+    try:
+        sampled_size = price_sqm.latest_size_range(db.get_price_sqm_for_dev(slug))
+    except Exception:
+        sampled_size = {"min": None, "max": None}
+    sampled_min, sampled_max = sampled_size.get("min"), sampled_size.get("max")
+    for field, value in (("size_m2_min", sampled_min), ("size_m2_max", sampled_max)):
+        if value is not None:
+            dimension_evidence.append({
+                "field": field, "value": value,
+                "source_kind": "price_sqm",
+                "source_document": "sampled price list units",
+                "scope": "development",
+            })
 
-    def _bedroom_count(value):
-        try:
-            number = int(value)
-        except (TypeError, ValueError):
-            return None
-        return number if 0 <= number <= 20 else None
-
-    def _bathroom_count(value):
-        try:
-            number = float(str(value).replace(",", "."))
-        except (TypeError, ValueError):
-            return None
-        if not 0 < number <= 30 or round(number * 2) != number * 2:
-            return None
-        return int(number) if number.is_integer() else number
-
-    bedrooms_min = _bedroom_count(_dimension_fact("bedrooms_min"))
-    bedrooms_max = _bedroom_count(_dimension_fact("bedrooms_max"))
-    bathrooms = _bathroom_count(_dimension_fact("bathrooms"))
-    garage_spaces = _bedroom_count(_dimension_fact("garage_spaces"))
-    bedrooms_min, bedrooms_max = _reconcile_bedroom_bounds(
-        bedrooms_min, bedrooms_max, unit_types,
-        document_facts.get("bedrooms_source_quote"),
-    )
-    # The unit-type list is the development mix. A document extraction that
-    # reports a bedroom count outside that mix (Jade's brochure says "5
-    # BEDROOM" while the mix is studios and 1-bedrooms) is a single-unit or
-    # misread value, not the development range.
+    # The unit-type list is the development's own bedroom mix; it is one typed
+    # observation, so a document value outside the mix is a conflict the resolver
+    # reports instead of a rule that silently substitutes the value or the mix.
     unit_bed_min, unit_bed_max = _unit_type_bedroom_bounds(unit_types)
     if unit_bed_min is not None:
-        document_bed_min, document_bed_max = bedrooms_min, bedrooms_max
-        # A single-unit or misread value can sit far outside the mix (Jade's
-        # brochure says "5 BEDROOM" for a studio/1-bedroom project). A one-step
-        # difference is more likely an incomplete unit-type list (Zonna says
-        # "Loft, 1, 2 & 3 Bed" while the description also names a 4-bedroom),
-        # so keep the union and record the disagreement.
-        far_outside = (
-            (document_bed_max is not None and document_bed_max > unit_bed_max + 1)
-            or (document_bed_min is not None and document_bed_min < unit_bed_min - 1)
-        )
-        outside_mix = (
-            document_bed_min is None or document_bed_max is None
-            or document_bed_min < unit_bed_min or document_bed_max > unit_bed_max
-        )
-        if far_outside:
-            if document_bed_min is not None or document_bed_max is not None:
-                dimension_conflicts.append({
-                    "field": "bedrooms_range",
-                    "observations": [
-                        {"field": "bedrooms_range",
-                         "value": f"{document_bed_min}-{document_bed_max}",
-                         "source_kind": "document",
-                         "source_document": "document extraction"},
-                        {"field": "bedrooms_range",
-                         "value": f"{unit_bed_min}-{unit_bed_max}",
-                         "source_kind": "unit_types",
-                         "source_document": "unit type list",
-                         "source_quote": unit_types},
-                    ],
-                })
-            bedrooms_min, bedrooms_max = unit_bed_min, unit_bed_max
-        elif outside_mix:
-            dimension_conflicts.append({
-                "field": "bedrooms_range",
-                "observations": [
-                    {"field": "bedrooms_range",
-                     "value": f"{document_bed_min}-{document_bed_max}",
-                     "source_kind": "document",
-                     "source_document": "document extraction"},
-                    {"field": "bedrooms_range",
-                     "value": f"{unit_bed_min}-{unit_bed_max}",
-                     "source_kind": "unit_types",
-                     "source_document": "unit type list",
-                     "source_quote": unit_types},
-                ],
-            })
-            bedrooms_min = min(
-                value for value in (document_bed_min, unit_bed_min)
-                if value is not None
-            )
-            bedrooms_max = max(
-                value for value in (document_bed_max, unit_bed_max)
-                if value is not None
-            )
-        if bedrooms_min is not None:
+        mix_scope = facts.observation_scope({"unit_types": unit_types})
+        for field, value in (("bedrooms_min", unit_bed_min),
+                             ("bedrooms_max", unit_bed_max)):
             dimension_evidence.append({
-                "field": "bedrooms_range",
-                "value": (f"{bedrooms_min}" if bedrooms_min == bedrooms_max
-                          else f"{bedrooms_min}-{bedrooms_max}"),
+                "field": field, "value": value,
                 "source_kind": "unit_types",
                 "source_document": "unit type list",
                 "source_quote": unit_types,
+                "unit_types": unit_types,
+                "scope": mix_scope,
             })
+
+    dimension_conflicts = []
+    for field in dimension_fields:
+        observations = [item for item in dimension_evidence
+                        if item.get("field") == field and item.get("value") is not None]
+        values = []
+        for item in observations:
+            value = item.get("value")
+            if not any(str(value) == str(existing) for existing in values):
+                values.append(value)
+        if len(values) > 1:
+            dimension_conflicts.append({"field": field, "observations": observations})
+
+    resolved_view = _apply_fact_readings(slug, {
+        "fact_evidence": dimension_evidence,
+        "manual_fact_overrides": manual_fact_overrides,
+    }, documents=documents)
+    size_m2_min = resolved_view.get("size_m2_min")
+    size_m2_max = resolved_view.get("size_m2_max")
+    lot_area_m2_min = resolved_view.get("lot_area_m2_min")
+    lot_area_m2_max = resolved_view.get("lot_area_m2_max")
+    bedrooms_min = _count_value(resolved_view.get("bedrooms_min"))
+    bedrooms_max = _count_value(resolved_view.get("bedrooms_max"))
+    bathrooms = _count_value(resolved_view.get("bathrooms"))
+    garage_spaces = _count_value(resolved_view.get("garage_spaces"))
 
     # Amenities prefer primary listing documents, then fall back to explicit
     # shared features documented in technical specs or a master plan.
@@ -1899,9 +1845,10 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         }]
         listing_type_conflicts = []
 
-    return {
+    result = {
         "price_range": price_range,
         "currency": currency,
+        "currency_source": currency_source,
         "unit_types": unit_types,
         "size_m2_min": size_m2_min,
         "size_m2_max": size_m2_max,
@@ -1911,6 +1858,10 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "bedrooms_max": bedrooms_max,
         "bathrooms": bathrooms,
         "garage_spaces": garage_spaces,
+        # The one resolved view and its provenance: every other size/bedroom
+        # projection (top-level, typed facts, copy) reads these values.
+        "resolution": resolved_view.get("resolution") or {},
+        "unresolved": resolved_view.get("unresolved") or [],
         "operating_costs": operating_costs,
         "operating_cost_conflicts": operating_cost_conflicts,
         "investment_metrics": investment_metrics,
@@ -1932,6 +1883,95 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         "confidence": confidence,
         "sources": [_extraction_type(e) for e in extractions],
     }
+    if resolved_view.get("applied_readings"):
+        result["applied_readings"] = resolved_view["applied_readings"]
+    if resolved_view.get("suppressed_readings"):
+        result["suppressed_readings"] = resolved_view["suppressed_readings"]
+    return result
+
+
+def _apply_fact_readings(slug: str, structured: dict, *,
+                         documents: list[dict] | None = None) -> dict:
+    """The single resolved view: readings over observations, once.
+
+    Loads the active readings, drops the ones whose source content, mapping
+    revision or interpretation version moved, then calls `facts.resolve_facts`
+    exactly once and writes every resolved field plus its provenance, the
+    unresolved fields and the suppressed readings into `structured`.
+
+    Only development-scope readings for a readable field apply. A typology
+    reading stays available in the payload for the consumer but does not replace
+    the development value. A current owner override wins over an AI reading.
+    A field's already-composed numeric value is treated by the resolver as its
+    extracted observation, so overlaying a reading does not drop it.
+    """
+    structured.setdefault("fact_evidence", [])
+    overrides = structured.get("manual_fact_overrides") or {}
+    if documents is None:
+        try:
+            documents = db.get_documents(slug)
+        except Exception:
+            documents = []
+    documents_by_id = {
+        str(document.get("drive_file_id")): document
+        for document in documents if document.get("drive_file_id")
+    }
+    try:
+        mapping = db.get_current_drive_mapping(slug) or {}
+        mapping_revision = mapping.get("revision")
+    except Exception:
+        mapping_revision = None
+
+    suppressed = []
+    readings: dict[str, dict] = {}
+    try:
+        active = db.get_active_fact_readings(slug)
+    except Exception:  # additive table; a legacy process may not have it yet
+        active = {}
+    for key, reading in (active or {}).items():
+        field_name = reading.get("field_name")
+        if reading.get("scope") != "development":
+            continue
+        if field_name not in facts.READABLE_FIELDS:
+            continue
+        current, reason = db.fact_reading_is_current(
+            reading, documents_by_id=documents_by_id,
+            mapping_revision=mapping_revision,
+        )
+        if not current:
+            suppressed.append({"field": field_name, "reason": reason or "not current"})
+            continue
+        readings[key] = reading
+
+    resolved = facts.resolve_facts(
+        structured, current_readings=readings, overrides=overrides,
+    )
+    for field_name, value in resolved["values"].items():
+        structured[field_name] = value
+    structured["resolution"] = resolved["provenance"]
+    structured["unresolved"] = resolved["unresolved"]
+
+    applied = []
+    for field_name, entry in resolved["provenance"].items():
+        if entry.get("kind") != "reading":
+            continue
+        reading = next(
+            (item for item in readings.values()
+             if item.get("field_name") == field_name), None,
+        )
+        applied.append({
+            "field": field_name,
+            "value": resolved["values"].get(field_name),
+            "source": (reading or {}).get("source_label") or entry.get("source"),
+            "quote": (reading or {}).get("source_quote"),
+            "reading_version": (reading or {}).get("reading_version"),
+        })
+    if applied:
+        structured["applied_readings"] = applied
+    suppressed.extend(resolved["suppressed"])
+    if suppressed:
+        structured["suppressed_readings"] = suppressed
+    return structured
 
 
 def _extract_basic_info(documents: list[dict]) -> dict:

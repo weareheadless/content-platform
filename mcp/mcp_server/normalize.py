@@ -109,6 +109,46 @@ def normalize_amenities(amenities: list[str]) -> list[str]:
     return out
 
 
+# ── Property type ──────────────────────────────────────────────────────────
+
+# The catalogue stores property type as the source wrote it: `Condo`, `Casas`,
+# `Villa`, `Town`. Consumers filter on the value, so the observed strings have to
+# collapse to one shared vocabulary rather than each adapter reinterpreting
+# them. `Town` is the source's shorthand for a townhouse, not a municipality.
+PROPERTY_TYPE_SYNONYMS: dict[str, list[str]] = {
+    "condo": ["condo", "condos", "condominium", "apartment", "apartments",
+              "departamento", "departamentos", "depto", "flat"],
+    "house": ["house", "houses", "casa", "casas", "single family",
+              "residencia", "residencias"],
+    "villa": ["villa", "villas"],
+    "townhouse": ["townhouse", "town house", "townhouses", "town",
+                  "adosada", "adosado"],
+    "land": ["land", "lot", "lots", "terreno", "terrenos", "lote"],
+    "commercial": ["commercial", "local comercial", "retail", "office",
+                   "oficina", "oficinas"],
+}
+
+CANONICAL_PROPERTY_TYPES: list[str] = list(PROPERTY_TYPE_SYNONYMS.keys())
+
+_PROPERTY_TYPE_LOOKUP: dict[str, str] = {}
+for _canonical_type, _type_syns in PROPERTY_TYPE_SYNONYMS.items():
+    for _synonym in _type_syns:
+        _PROPERTY_TYPE_LOOKUP[_synonym] = _canonical_type
+
+
+def canonical_property_type(text: str | None) -> str | None:
+    """Map an observed property type (EN/ES) to the shared vocabulary.
+
+    Returns None for a value the vocabulary does not know. An unknown value is
+    left for review; guessing "condo" from an unfamiliar string is how a
+    townhouse becomes a condo in a filter.
+    """
+    key = str(text or "").strip().lower()
+    if not key:
+        return None
+    return _PROPERTY_TYPE_LOOKUP.get(key)
+
+
 # ── Delivery ───────────────────────────────────────────────────────────────
 
 # Spanish + English month abbreviations -> month number (1-12).

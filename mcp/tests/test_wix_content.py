@@ -5,6 +5,27 @@ from unittest import mock
 from mcp_server import wix_content
 
 
+class WixSourceHashTest(unittest.TestCase):
+    def test_a_changed_resolved_size_changes_the_generated_copy_hash(self):
+        """The copy/cache key reads the resolved value (INV-3)."""
+        dev = {"slug": "unit", "name": "Unit", "location": "Tulum", "zone": "Region 15"}
+        base = {
+            "structured": {"size_m2_min": 70, "size_m2_max": 130,
+                           "description": "A useful description"},
+            "size_m2_min": 70, "size_m2_max": 130,
+        }
+        changed = {
+            "structured": {"size_m2_min": 31, "size_m2_max": 59,
+                           "description": "A useful description"},
+            "size_m2_min": 31, "size_m2_max": 59,
+        }
+        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+             mock.patch.object(wix_content.db, "get_webflow_link", return_value={}):
+            first = wix_content._source_hash(dev, base)
+            second = wix_content._source_hash(dev, changed)
+        self.assertNotEqual(first, second)
+
+
 class WixLegacySourceAdapterTest(unittest.TestCase):
     def test_adapter_maps_mcp_catalog_to_legacy_inputs_and_excludes_private_documents(self):
         dev = {

@@ -10,7 +10,7 @@ import tempfile
 from unittest import mock
 from pathlib import Path
 
-from mcp_server import catalog
+from mcp_server import catalog, facts
 
 
 def _doc(doc_type, name, local_path):
@@ -231,6 +231,43 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertIn("500 m² lot", structured["description"])
         self.assertNotIn("360 m² built area", structured["description"])
 
+    def test_dimension_evidence_carries_proved_scope_and_source_hash(self):
+        docs = [
+            {**_doc("brochure", "Brochure MAIA.pdf", "/s/maia/brochure.pdf"),
+             "md5": "hash-brochure", "publicly_shareable": 1},
+            {**_doc("brochure", "1-Bedroom-D.png", "/s/maia/1-bedroom-d.png"),
+             "md5": "hash-d", "publicly_shareable": 1},
+        ]
+        extractions = [
+            {"drive_file_id": "Brochure MAIA.pdf", "doc_type": "brochure",
+             "data": {"unit_types": "Suites, Studios, 1 & 2 Bedrooms",
+                      "size_m2_min": 20, "size_m2_max": 148,
+                      "size_m2_source_quote": "20 to 148 m2"}},
+            {"drive_file_id": "1-Bedroom-D.png", "doc_type": "brochure",
+             "data": {"unit_types": "1 Bedroom", "size_m2_min": 36,
+                      "size_m2_max": 36, "size_m2_source_quote": "36 m2"}},
+        ]
+        with mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=extractions), \
+             mock.patch.object(catalog.db, "get_development_fact_overrides",
+                               return_value={}):
+            structured = catalog._build_structured("maia", docs)
+
+        evidence = [item for item in structured["fact_evidence"]
+                    if item.get("field") == "size_m2_min"]
+        by_name = {item.get("source_document"): item for item in evidence}
+        self.assertEqual(by_name["Brochure MAIA.pdf"]["scope"], "development")
+        self.assertEqual(by_name["Brochure MAIA.pdf"]["unit_types"],
+                         "Suites, Studios, 1 & 2 Bedrooms")
+        self.assertEqual(by_name["Brochure MAIA.pdf"]["document_hash"], "hash-brochure")
+        self.assertEqual(by_name["1-Bedroom-D.png"]["scope"], "1_bed")
+        self.assertEqual(by_name["1-Bedroom-D.png"]["document_hash"], "hash-d")
+        # The R1 paired case survives the richer evidence: a studio-range
+        # brochure and a one-bedroom sheet are a compatible range, not a conflict.
+        typed = facts.typed_facts(structured)
+        statuses = {item["field"]: item["status"] for item in typed["conflicts"]}
+        self.assertEqual(statuses.get("size_m2_min"), "range")
+
     def test_video_tour_pdf_is_a_document_but_video_file_is_a_video(self):
         docs = [
             _doc("video_tour", "Tour.pdf", "/s/x/docs/video_tour/tour.pdf"),
@@ -424,6 +461,49 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
         self.assertIn("Region 15, Tulum", structured["description"])
         self.assertIn("furnished", structured["description"])
         self.assertIsNone(structured["price_range"])
+
+
+class ResolvedSizeProjectionTest(unittest.TestCase):
+    def test_top_level_size_is_the_resolved_view_never_the_sampled_range(self):
+        """INV-3: a document range and a sampled range are one resolved view.
+
+        The old code published the sampled 31–59 under an unread document
+        70–130. Now both are development-scope observations in one resolver and
+        the top-level size is its output, not the sampler's.
+        """
+        doc = {**_doc("brochure", "Brochure.pdf", "/srv/unit/brochure.pdf"),
+               "publicly_shareable": 1}
+        extraction = {
+            "drive_file_id": "Brochure.pdf", "doc_type": "brochure",
+            "data": {"unit_types": "2 & 3 Bedrooms",
+                     "size_m2_min": 70, "size_m2_max": 130,
+                     "price_range": "from 5,000,000 MXN", "currency": "MXN",
+                     "description": "A useful description", "amenities": [],
+                     "confidence": 0.9},
+        }
+        sampled = [{"size_m2_min": 31, "size_m2_max": 59,
+                    "source_relevance": "relevant"}]
+        with mock.patch.object(catalog.db, "get_documents", return_value=[doc]), \
+             mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=sampled), \
+             mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=[extraction]), \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
+            payload = catalog.build_payload(
+                {"slug": "unit", "name": "Unit", "location": "Tulum"},
+                include_published=False,
+            )
+
+        structured = payload["structured"]
+        resolved = facts.resolve_facts(structured)["values"]
+        self.assertEqual(payload["size_m2_min"], resolved["size_m2_min"])
+        self.assertEqual(payload["size_m2_max"], resolved["size_m2_max"])
+        # The two ranges disagree, so the resolved bound is withheld — never
+        # the sampled one.
+        self.assertIsNone(payload["size_m2_min"])
+        self.assertNotEqual(payload["size_m2_min"], 31)
+        self.assertEqual(structured["size_m2_min"],
+                         resolved["size_m2_min"])
 
 
 if __name__ == "__main__":

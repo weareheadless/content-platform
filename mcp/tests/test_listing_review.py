@@ -1,0 +1,812 @@
+# -*- coding: utf-8 -*-
+"""The listing reviewer: evidence required, identity protected, refusals allowed."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import config, db, facts, listing_review
+
+SOURCES = [{
+    "document_id": "d1",
+    "name": "price-list.pdf",
+    "type": "price_list",
+    "text": "Two bedroom residences from 3,150,000 MXN. 2 bedroom residences "
+            "from 3,150,000 MXN. Delivery December 2027. "
+            "Rooftop with pool and gym.",
+}]
+TEXTS = {"d1": SOURCES[0]["text"]}
+
+AREAS_SOURCES = [{
+    "document_id": "d2",
+    "name": "unit.pdf",
+    "type": "technical_specs",
+    "text": "The unit is 50 m2 interior. The terrace is 10 m2.",
+}]
+AREAS_TEXTS = {"d2": AREAS_SOURCES[0]["text"]}
+
+
+def _packet(*, hard=None, fingerprint="abc"):
+    return {
+        "dev_slug": "d",
+        "input_hash": fingerprint,
+        "review_version": listing_review.REVIEW_VERSION,
+        "hard_blockers": hard or [],
+    }
+
+
+class InputHashTest(unittest.TestCase):
+    def test_calendar_does_not_change_the_fingerprint(self):
+        base = {"dev_slug": "d", "typed_facts": {"price": 1}, "as_of": "2026-12-08"}
+        later = {**base, "as_of": "2026-12-09"}
+        self.assertEqual(listing_review.input_hash(base), listing_review.input_hash(later))
+
+    def test_a_changed_fact_changes_the_fingerprint(self):
+        base = {"dev_slug": "d", "typed_facts": {"price": 1}}
+        changed = {"dev_slug": "d", "typed_facts": {"price": 2}}
+        self.assertNotEqual(listing_review.input_hash(base), listing_review.input_hash(changed))
+
+    def test_a_changed_mapping_revision_changes_the_fingerprint(self):
+        base = {"dev_slug": "d", "typed_facts": {}}
+        moved = {**base, "mapping_revision": 2}
+        self.assertNotEqual(listing_review.input_hash(base), listing_review.input_hash(moved))
+
+
+class JsonParsingTest(unittest.TestCase):
+    def test_fenced_and_padded_answers_are_recovered(self):
+        self.assertEqual(listing_review._parse_json('```json\n{"decision":"approve"}\n```'),
+                         {"decision": "approve"})
+        self.assertEqual(listing_review._parse_json('Here it is: {"decision":"refuse"} done'),
+                         {"decision": "refuse"})
+        self.assertIsNone(listing_review._parse_json("not json"))
+        self.assertIsNone(listing_review._parse_json(""))
+
+    def test_an_answer_in_reasoning_content_is_salvaged(self):
+        text, finish = listing_review._response_text({
+            "choices": [{
+                "message": {"content": "", "reasoning_content": 'thinking {"a": 1} done'},
+                "finish_reason": "stop",
+            }],
+        })
+        self.assertEqual(json.loads(text), {"a": 1})
+        self.assertEqual(finish, "stop")
+
+
+class DocumentMatchTest(unittest.TestCase):
+    def test_a_name_matches_across_accents_punctuation_and_extension(self):
+        sources = [{"document_id": "d1", "name": "SIWÁ ÉLEVÉ.pdf", "text": "x"}]
+        self.assertIsNotNone(listing_review._resolve_document("SIWA ELEVE", sources))
+        self.assertIsNotNone(listing_review._resolve_document("siwa-eleve.pdf", sources))
+
+    def test_two_similar_names_are_not_guessed(self):
+        sources = [
+            {"document_id": "d1", "name": "Brochure MAIA ES.pdf", "text": "x"},
+            {"document_id": "d2", "name": "Brochure MAIA EN.pdf", "text": "y"},
+        ]
+        self.assertIsNone(listing_review._resolve_document("Brochure MAIA", sources))
+
+    def test_a_section_name_is_not_a_document(self):
+        sources = [{"document_id": "d1", "name": "price.pdf", "text": "x"}]
+        self.assertIsNone(listing_review._resolve_document("GEOGRAPHY", sources))
+
+
+class ReviewProviderTest(unittest.TestCase):
+    def test_a_review_model_overrides_the_host_chain_for_one_provider(self):
+        from mcp_server import llm_chain
+        fake = [
+            llm_chain.Provider("openrouter", "https://openrouter.ai/api/v1", "k", "host-model"),
+            llm_chain.Provider("opencode", "https://opencode.ai/x", "k2", "host-model"),
+        ]
+        with mock.patch.object(llm_chain, "chain", return_value=fake), \
+             mock.patch.dict(os.environ, {
+                 "MCP_REVIEW_MODEL": "openai/gpt-4.1-mini",
+                 "MCP_REVIEW_PROVIDER": "openrouter",
+             }):
+            providers = listing_review._review_providers()
+        self.assertEqual(len(providers), 1)
+        self.assertEqual(providers[0].name, "openrouter")
+        self.assertEqual(providers[0].model, "openai/gpt-4.1-mini")
+
+    def test_without_a_review_model_the_host_chain_is_used(self):
+        with mock.patch.dict(os.environ, {"MCP_REVIEW_MODEL": ""}):
+            self.assertIsNone(listing_review._review_providers())
+
+
+class DecisionTest(unittest.TestCase):
+    def test_approve_with_no_blockers_is_accepted(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [
+                {"name": "price_range", "action": "accept", "value": "3,150,000 MXN"},
+            ]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["decision"], "approve")
+        self.assertEqual(result["input_hash"], "abc")
+        self.assertEqual(result["review_version"], listing_review.REVIEW_VERSION)
+
+    def test_approve_cannot_override_a_hard_gate(self):
+        packet = _packet(hard=[{"code": "mapping_required", "field": "development.drive_url"}])
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": []}, packet, TEXTS, sources=SOURCES,
+            )
+        self.assertIn("hard gates", " ".join(caught.exception.errors))
+
+    def test_approve_with_omissions_must_address_the_blocked_field(self):
+        packet = _packet(hard=[{"code": "price_required", "field": "structured.price_range"}])
+        with self.assertRaises(listing_review.ReviewInvalid):
+            listing_review.validate_decision(
+                {"decision": "approve_with_omissions", "fields": [
+                    {"name": "neighbourhood", "action": "omit", "reason_code": "unknown"},
+                ]}, packet, TEXTS, sources=SOURCES,
+            )
+        result = listing_review.validate_decision(
+            {"decision": "approve_with_omissions", "fields": [
+                {"name": "price_range", "action": "omit", "reason_code": "price_on_request"},
+            ]}, packet, TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["decision"], "approve_with_omissions")
+
+    def test_a_correction_needs_a_quote_that_exists(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "bedrooms_min", "action": "correct", "value": 3,
+                    "evidence": {"document": "price-list.pdf",
+                                 "quote": "three bedroom penthouses only"},
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("does not occur", " ".join(caught.exception.errors))
+
+    def test_an_elided_quote_is_rejected(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "bedrooms_min", "action": "correct", "value": 2,
+                    "evidence": {"document": "price-list.pdf",
+                                 "quote": "Two bedroom ... residences from 3,150,000"},
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("elides", " ".join(caught.exception.errors))
+
+    def test_a_verified_correction_is_accepted(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "bedrooms_min", "action": "correct", "value": 2,
+                "evidence": {"document": "price-list.pdf",
+                             "quote": "2 bedroom residences from 3,150,000 MXN"},
+            }]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        evidence = result["fields"][0]["evidence"]
+        self.assertEqual(evidence["document_id"], "d1")
+        self.assertIn("2 bedroom", evidence["quote"])
+
+    def test_a_numeric_correction_must_be_contained_in_its_quote(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "bedrooms_min", "action": "correct", "value": 3,
+                    "evidence": {"document": "price-list.pdf",
+                                 "quote": "2 bedroom residences from 3,150,000 MXN"},
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("does not contain", " ".join(caught.exception.errors))
+
+    def test_a_dict_correction_value_is_accepted_when_every_leaf_is_supported(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "price_range", "action": "correct",
+                "value": {"min": 3150000},
+                "evidence": {"document": "price-list.pdf",
+                             "quote": "2 bedroom residences from 3,150,000 MXN"},
+            }]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["fields"][0]["action"], "correct")
+
+    def test_an_omission_does_not_need_evidence(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve_with_omissions", "fields": [{
+                "name": "gallery", "action": "omit",
+                "reason_code": "images_required",
+                "evidence": {"document": "OPEN GATES",
+                             "quote": "At least 5 usable marketing images are required"},
+            }]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["fields"][0]["action"], "omit")
+        self.assertNotIn("evidence", result["fields"][0])
+
+    def test_a_locator_alone_is_not_evidence(self):
+        """There is no renderer, so a page/crop locator cannot be substantiated."""
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "amenities", "action": "correct", "value": ["pool", "gym"],
+                    "evidence": {"document": "price-list.pdf",
+                                 "locator": {"page": 99, "crop_hash": "deadbeef"}},
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("rendered artifact", " ".join(caught.exception.errors))
+
+    def test_a_quote_with_a_locator_is_accepted_and_keeps_the_locator(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "amenities", "action": "correct", "value": ["pool", "gym"],
+                "evidence": {"document": "price-list.pdf",
+                             "quote": "Rooftop with pool and gym.",
+                             "locator": {"page": 2, "crop_hash": "abc123"}},
+            }]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        evidence = result["fields"][0]["evidence"]
+        self.assertEqual(evidence["locator"]["page"], 2)
+        self.assertIn("pool and gym", evidence["quote"])
+
+    def test_every_numeric_leaf_of_an_areas_correction_must_be_in_the_quote(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "areas", "action": "correct",
+                    "value": [{"kind": "interior", "min": 50, "max": 99}],
+                    "evidence": {"document": "unit.pdf",
+                                 "quote": "The unit is 50 m2 interior."},
+                }]}, _packet(), AREAS_TEXTS, sources=AREAS_SOURCES,
+            )
+        self.assertIn("does not contain", " ".join(caught.exception.errors))
+
+    def test_a_fully_supported_areas_correction_is_accepted(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "areas", "action": "correct",
+                "value": [{"kind": "interior", "min": 50, "max": 50}],
+                "evidence": {"document": "unit.pdf",
+                             "quote": "The unit is 50 m2 interior."},
+            }]}, _packet(), AREAS_TEXTS, sources=AREAS_SOURCES,
+        )
+        self.assertEqual(result["fields"][0]["action"], "correct")
+
+    def test_a_prefixed_identity_field_still_needs_a_proposal(self):
+        for name in ("structured.currency", "structured.slug", "development.city"):
+            with self.subTest(name=name):
+                with self.assertRaises(listing_review.ReviewInvalid) as caught:
+                    listing_review.validate_decision(
+                        {"decision": "approve", "fields": [{
+                            "name": name, "action": "correct", "value": "USD",
+                            "evidence": {"document": "price-list.pdf",
+                                         "quote": "Two bedroom residences from 3,150,000 MXN"},
+                        }]}, _packet(), TEXTS, sources=SOURCES,
+                    )
+                self.assertIn("propose_correction", " ".join(caught.exception.errors))
+
+    def test_a_prefixed_identity_proposal_is_still_accepted(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "structured.currency", "action": "propose_correction",
+                "value": "USD", "reason": "the sheet prices in dollars",
+                "evidence": {"document": "price-list.pdf",
+                             "quote": "Two bedroom residences from 3,150,000 MXN"},
+            }]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["fields"][0]["action"], "propose_correction")
+
+    def test_a_decimal_point_is_evidence(self):
+        sources = [{"document_id": "d3", "name": "unit.pdf", "type": "technical_specs",
+                    "text": "The apartment is 70 5 m2 with a balcony."}]
+        texts = {"d3": sources[0]["text"]}
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "size_m2_min", "action": "correct", "value": 70.5,
+                    "evidence": {"document": "unit.pdf",
+                                 "quote": "The apartment is 70.5 m2"},
+                }]}, _packet(), texts, sources=sources,
+            )
+        self.assertIn("does not occur", " ".join(caught.exception.errors))
+
+    def test_case_and_accent_differences_still_match(self):
+        sources = [{"document_id": "d4", "name": "Brochure.pdf", "type": "brochure",
+                    "text": "DEPÓSITO en efectivo por 50 m²."}]
+        texts = {"d4": sources[0]["text"]}
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "lot_area_m2_min", "action": "correct", "value": 50,
+                "evidence": {"document": "Brochure.pdf",
+                             "quote": "deposito  en EFECTIVO por 50 m²."},
+            }]}, _packet(), texts, sources=sources,
+        )
+        self.assertEqual(result["fields"][0]["action"], "correct")
+
+    def test_identity_fields_need_a_proposal_not_a_rewrite(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "currency", "action": "correct", "value": "USD",
+                    "evidence": {"document": "price-list.pdf",
+                                 "quote": "Two bedroom residences from 3,150,000 MXN"},
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("propose_correction", " ".join(caught.exception.errors))
+
+    def test_an_identity_proposal_is_accepted_with_evidence_and_reason(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [{
+                "name": "currency", "action": "propose_correction", "value": "USD",
+                "reason": "the sheet prices in dollars",
+                "evidence": {"document": "price-list.pdf",
+                             "quote": "Two bedroom residences from 3,150,000 MXN"},
+            }]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["fields"][0]["action"], "propose_correction")
+
+    def test_omission_needs_a_reason_code(self):
+        with self.assertRaises(listing_review.ReviewInvalid):
+            listing_review.validate_decision(
+                {"decision": "approve_with_omissions", "fields": [
+                    {"name": "size_m2", "action": "omit"},
+                ]}, _packet(), TEXTS, sources=SOURCES,
+            )
+
+    def test_unknown_document_is_rejected(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "bedrooms_min", "action": "correct", "value": 2,
+                    "evidence": {"document": "other.pdf", "quote": "Two bedroom residences"},
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("unknown document", " ".join(caught.exception.errors))
+
+    def test_refusal_and_evidence_requests_are_first_class(self):
+        with self.assertRaises(listing_review.ReviewInvalid):
+            listing_review.validate_decision(
+                {"decision": "refuse"}, _packet(), TEXTS, sources=SOURCES,
+            )
+        with self.assertRaises(listing_review.ReviewInvalid):
+            listing_review.validate_decision(
+                {"decision": "needs_evidence", "reason": "no price"},
+                _packet(), TEXTS, sources=SOURCES,
+            )
+        result = listing_review.validate_decision(
+            {"decision": "needs_evidence", "reason": "no price list",
+             "evidence_requests": ["a current price list"]},
+            _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["evidence_requests"], ["a current price list"])
+
+    def test_coverage_reports_what_was_read_not_what_the_model_claims(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [], "coverage": {"documents_read": 99}},
+            _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["coverage"]["documents_read"], 1)
+
+    def test_an_evidence_request_string_is_one_request_not_characters(self):
+        result = listing_review.validate_decision(
+            {"decision": "needs_evidence", "reason": "no price list",
+             "evidence_requests": "a current price list"},
+            _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["evidence_requests"], ["a current price list"])
+
+    def test_a_null_correction_is_an_omission(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [{
+                    "name": "price_range", "action": "correct", "value": None,
+                }]}, _packet(), TEXTS, sources=SOURCES,
+            )
+        self.assertIn("use omit", " ".join(caught.exception.errors))
+
+    def test_five_images_are_required_and_cannot_be_omitted(self):
+        packet = _packet(hard=[{"code": "images_required", "field": "gallery"}])
+        with self.assertRaises(listing_review.ReviewInvalid):
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": []}, packet, TEXTS, sources=SOURCES,
+            )
+        with self.assertRaises(listing_review.ReviewInvalid):
+            listing_review.validate_decision(
+                {"decision": "approve_with_omissions", "fields": [
+                    {"name": "gallery", "action": "omit", "reason_code": "images_required"},
+                ]}, packet, TEXTS, sources=SOURCES,
+            )
+        result = listing_review.validate_decision(
+            {"decision": "needs_evidence", "reason": "no usable images",
+             "evidence_requests": ["at least 5 usable marketing images"]},
+            packet, TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["decision"], "needs_evidence")
+
+    def test_a_range_is_not_recorded_as_a_resolved_choice(self):
+        packet = _packet()
+        packet["typed_facts"] = {
+            "conflicts": [{"field": "size_m2_min", "status": "range"}],
+        }
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [], "conflicts": [
+                {"field": "size_m2_min", "resolution": "resolved", "value": 20},
+            ]}, packet, TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["conflicts"][0]["resolution"], "range")
+
+    def test_media_and_conflicts_are_validated(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve",
+             "media": [{"document_id": "d1", "action": "accept"}],
+             "conflicts": [{"field": "size_m2_min", "resolution": "resolved",
+                            "value": 68, "reason": "the sheet says 68"}]},
+            _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["media"][0]["action"], "accept")
+        self.assertEqual(result["conflicts"][0]["resolution"], "resolved")
+
+    def test_an_image_candidate_can_be_accepted_without_text_evidence(self):
+        documents = SOURCES + [{
+            "document_id": "img1", "name": "pool.jpg", "type": "other",
+            "kind": "image", "text": None,
+        }]
+        result = listing_review.validate_decision(
+            {"decision": "approve",
+             "media": [{"document_id": "img1", "action": "accept"}]},
+            _packet(), TEXTS, sources=SOURCES, documents=documents,
+        )
+        self.assertEqual(result["media"][0]["document_id"], "img1")
+
+
+class StorageTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+
+    def _record(self, decision="approve", fingerprint="abc"):
+        return {
+            "dev_slug": "d",
+            "input_hash": fingerprint,
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": decision,
+            "payload": {"decision": decision, "reason": "ok"},
+        }
+
+    def test_a_decision_round_trips(self):
+        db.save_listing_review_decision(self._record())
+        stored = db.get_listing_review_decision("d", "abc", listing_review.REVIEW_VERSION)
+        self.assertEqual(stored["decision"], "approve")
+        self.assertEqual(stored["payload"]["reason"], "ok")
+        self.assertEqual(listing_review.review_state("d")["decision"], "approve")
+
+    def test_saving_the_same_decision_twice_is_idempotent(self):
+        first = db.save_listing_review_decision(self._record())
+        second = db.save_listing_review_decision(self._record())
+        self.assertEqual(first["id"], second["id"])
+
+    def test_a_conflicting_decision_for_the_same_input_is_refused(self):
+        db.save_listing_review_decision(self._record("approve"))
+        with self.assertRaises(ValueError):
+            db.save_listing_review_decision(self._record("refuse"))
+
+
+class ReviewListingTest(unittest.TestCase):
+    def setUp(self):
+        self.packet = {
+            "dev_slug": "d", "name": "D", "input_hash": "abc",
+            "review_version": listing_review.REVIEW_VERSION,
+            "hard_blockers": [], "documents": [], "gates": [],
+            "identity": {}, "typed_facts": {}, "geography": {},
+            "place_vocabulary": {},
+        }
+
+    def test_no_readable_source_is_a_deterministic_evidence_request(self):
+        with mock.patch.object(listing_review, "build_packet", return_value=self.packet), \
+             mock.patch.object(listing_review, "_read_sources", return_value=[]), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=None):
+            result = listing_review.review_listing("d")
+        self.assertEqual(result["decision"], "needs_evidence")
+        self.assertEqual(result["payload"]["coverage"]["documents_read"], 0)
+
+    def test_a_provider_outage_is_retryable_not_a_refusal(self):
+        with mock.patch.object(listing_review, "build_packet", return_value=self.packet), \
+             mock.patch.object(listing_review, "_read_sources", return_value=SOURCES), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=None), \
+             mock.patch.object(listing_review, "_complete", return_value=None):
+            with self.assertRaises(listing_review.ReviewUnavailable):
+                listing_review.review_listing("d")
+
+    def test_a_stored_decision_is_reused_without_a_model_call(self):
+        stored = {"decision": "approve", "payload": {}, "input_hash": "abc",
+                  "review_version": listing_review.REVIEW_VERSION}
+        with mock.patch.object(listing_review, "build_packet", return_value=self.packet), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=stored), \
+             mock.patch.object(listing_review, "_complete") as complete:
+            result = listing_review.review_listing("d")
+        self.assertTrue(result["reused"])
+        complete.assert_not_called()
+
+    def test_one_repair_is_allowed_after_a_rejected_answer(self):
+        answers = [
+            {"decision": "approve_with_omissions", "fields": []},
+            {"decision": "approve", "fields": []},
+        ]
+        with mock.patch.object(listing_review, "build_packet", return_value=self.packet), \
+             mock.patch.object(listing_review, "_read_sources", return_value=SOURCES), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=None), \
+             mock.patch.object(listing_review, "_complete", side_effect=answers) as complete:
+            result = listing_review.review_listing("d")
+        self.assertEqual(result["decision"], "approve")
+        self.assertEqual(complete.call_count, 2)
+
+    def test_an_answer_is_validated_before_it_is_returned(self):
+        answer = {"decision": "approve", "fields": []}
+        with mock.patch.object(listing_review, "build_packet", return_value=self.packet), \
+             mock.patch.object(listing_review, "_read_sources", return_value=SOURCES), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=None), \
+             mock.patch.object(listing_review, "_complete", return_value=answer):
+            result = listing_review.review_listing("d")
+        self.assertEqual(result["decision"], "approve")
+        self.assertEqual(result["payload"]["input_hash"], "abc")
+
+
+class QueueTest(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.get_conn().execute(
+            """INSERT INTO documents (dev_slug, drive_file_id, doc_type, local_path, created_at)
+               VALUES ('d','d1','brochure','', '2026-12-08T00:00:00+00:00')"""
+        )
+        db.get_conn().commit()
+        worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
+        spec = importlib.util.spec_from_file_location("run_catalog_jobs_review", worker_path)
+        self.worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.worker)
+
+    def test_review_is_queued_once_per_active_job(self):
+        from mcp_server import operations_service
+        first = operations_service.queue_listing_review("d")
+        self.assertEqual(first["status"], "queued")
+        second = operations_service.queue_listing_review("d")
+        self.assertEqual(second["status"], "already_active")
+
+    def test_a_development_without_documents_is_not_queued(self):
+        from mcp_server import operations_service
+        db.insert_development(
+            {"slug": "empty", "name": "Empty", "location": "Tulum"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        result = operations_service.queue_listing_review("empty")
+        self.assertEqual(result["status"], "blocked")
+
+    def test_the_worker_stores_the_decision_and_reports_it(self):
+        result = {"decision": "approve_with_omissions", "input_hash": "abc",
+                  "review_version": listing_review.REVIEW_VERSION, "reused": False}
+        with mock.patch.object(listing_review, "review_listing", return_value=result):
+            progress = self.worker._run_listing_review({
+                "id": 1, "job_type": "listing_review", "dev_slug": "d",
+                "progress_json": "{}",
+            })
+        self.assertEqual(progress["stage"], "listing_review_complete")
+        self.assertEqual(progress["listing_review"]["decision"], "approve_with_omissions")
+
+    def test_the_packet_fingerprint_is_stable_across_builds(self):
+        first = listing_review.build_packet("d")
+        second = listing_review.build_packet("d")
+        self.assertEqual(first["input_hash"], second["input_hash"])
+        self.assertEqual(first["as_of"], second["as_of"])
+
+    def test_the_packet_carries_the_current_mapping_revision(self):
+        conn = db.get_conn()
+        conn.execute(
+            """INSERT INTO development_drive_mappings
+               (dev_slug, folder_id, folder_url, mapping_state, source, revision,
+                is_current, created_at, updated_at)
+               VALUES ('d', 'folder', 'url', 'verified', 'test', 3, 1, 'now', 'now')"""
+        )
+        conn.commit()
+        packet = listing_review.build_packet("d")
+        self.assertEqual(packet["mapping_revision"], 3)
+
+    def test_apply_stores_the_decision_and_a_repeat_reuses_it(self):
+        packet = {
+            "dev_slug": "d", "name": "D", "input_hash": "abc",
+            "review_version": listing_review.REVIEW_VERSION,
+            "hard_blockers": [], "documents": [], "gates": [],
+            "identity": {}, "typed_facts": {}, "geography": {},
+            "place_vocabulary": {},
+        }
+        answer = {"decision": "approve", "fields": []}
+        with mock.patch.object(listing_review, "build_packet", return_value=packet), \
+             mock.patch.object(listing_review, "_read_sources", return_value=SOURCES), \
+             mock.patch.object(listing_review, "_complete", return_value=answer):
+            result = listing_review.review_listing("d", apply=True)
+        self.assertFalse(result["reused"])
+        stored = db.get_listing_review_decision(
+            "d", "abc", listing_review.REVIEW_VERSION,
+        )
+        self.assertEqual(stored["decision"], "approve")
+
+        with mock.patch.object(listing_review, "build_packet", return_value=packet), \
+             mock.patch.object(listing_review, "_complete") as complete:
+            again = listing_review.review_listing("d", apply=True)
+        self.assertTrue(again["reused"])
+        complete.assert_not_called()
+
+
+class ApplyReadingsTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        conn = db.get_conn()
+        conn.execute(
+            """INSERT INTO documents
+               (dev_slug, drive_file_id, drive_name, doc_type, md5, created_at)
+               VALUES ('d', 'doc-1', 'brochure.pdf', 'brochure', 'h1',
+                       '2026-12-08T00:00:00+00:00')"""
+        )
+        conn.commit()
+
+    def _record(self, *, payload=None, input_hash="abc", decision="approve"):
+        return {
+            "dev_slug": "d",
+            "input_hash": input_hash,
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": decision,
+            "payload": payload if payload is not None else {"decision": decision},
+        }
+
+    def _insert_mapping(self, revision):
+        conn = db.get_conn()
+        conn.execute(
+            "UPDATE development_drive_mappings SET is_current=0 WHERE dev_slug='d'")
+        conn.execute(
+            """INSERT INTO development_drive_mappings
+               (dev_slug, folder_id, folder_url, mapping_state, source, revision,
+                is_current, created_at, updated_at)
+               VALUES ('d', 'folder', 'url', 'verified', 'test', ?, 1, 'now', 'now')""",
+            (revision,),
+        )
+        conn.commit()
+
+    def _packet(self):
+        return {
+            "dev_slug": "d", "input_hash": "abc",
+            "review_version": listing_review.REVIEW_VERSION,
+            "documents": [{"document_id": "doc-1", "name": "brochure.pdf",
+                           "md5": "h1"}],
+            "as_of": "2026-12-08",
+            "hard_blockers": [], "gates": [], "typed_facts": {}, "identity": {},
+            "geography": {}, "place_vocabulary": {},
+            # The reviewed view's own resolved facts: the commit validates the
+            # proposed correction against these, not against current data.
+            "fact_evidence": [
+                {"field": "size_m2_min", "value": 30, "scope": "development"},
+                {"field": "size_m2_max", "value": 50, "scope": "development"},
+            ],
+        }
+
+    def _decision(self):
+        return {
+            "decision": "approve",
+            "fields": [{
+                "name": "size_m2_min", "action": "correct", "value": 20,
+                "scope": "development",
+                "evidence": {"document": "brochure.pdf",
+                             "document_id": "doc-1", "quote": "20 m2"},
+            }],
+        }
+
+    def test_a_failed_reading_write_leaves_neither_decision_nor_reading(self):
+        with mock.patch.object(db, "_save_fact_reading",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                db.save_review_with_readings(self._record(), [{
+                    "dev_slug": "d", "field_name": "bathrooms",
+                    "scope": "development", "value": 2,
+                    "source_label": "brochure.pdf", "source_quote": "2 bathrooms",
+                    "method": "operator",
+                    "reading_version": facts.READING_VERSION,
+                }])
+        self.assertIsNone(db.get_listing_review_decision(
+            "d", "abc", listing_review.REVIEW_VERSION))
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+    def test_an_invalid_reading_rolls_back_the_decision(self):
+        with self.assertRaises(ValueError):
+            db.save_review_with_readings(self._record(), [{
+                "dev_slug": "d", "field_name": "bathrooms",
+                "scope": "development", "value": None,
+                "source_label": "brochure.pdf", "source_quote": "2 bathrooms",
+                "method": "operator",
+                "reading_version": facts.READING_VERSION,
+            }])
+        self.assertIsNone(db.get_listing_review_decision(
+            "d", "abc", listing_review.REVIEW_VERSION))
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+    def test_replay_repairs_missing_readings_without_a_model_call(self):
+        db.save_listing_review_decision(self._record(payload=self._decision()))
+        packet = self._packet()
+        with mock.patch.object(listing_review, "build_packet", return_value=packet), \
+             mock.patch.object(listing_review, "_complete") as complete:
+            result = listing_review.review_listing("d", apply_readings=True)
+        complete.assert_not_called()
+        self.assertTrue(result["reused"])
+        reading = db.get_active_fact_readings("d")["size_m2_min:development"]
+        self.assertEqual(reading["value"], 20)
+        self.assertEqual(reading["review_input_hash"], "abc")
+        self.assertEqual(reading["source_hash"], "h1")
+
+    def test_replaying_again_is_idempotent(self):
+        db.save_listing_review_decision(self._record(payload=self._decision()))
+        packet = self._packet()
+        with mock.patch.object(listing_review, "build_packet", return_value=packet), \
+             mock.patch.object(listing_review, "_complete") as complete:
+            listing_review.review_listing("d", apply_readings=True)
+            listing_review.review_listing("d", apply_readings=True)
+        complete.assert_not_called()
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+
+    def test_a_reading_keeps_the_mapping_revision_it_was_reviewed_under(self):
+        self._insert_mapping(1)
+        packet = self._packet()
+        packet["mapping_revision"] = 1
+        readings = listing_review.readings_from_decision(self._decision(), packet)
+        self.assertEqual(readings[0]["mapping_revision"], 1)
+
+        # The review was made under revision 1; it is applied after a remap.
+        self._insert_mapping(2)
+        stored = db.save_fact_reading(readings[0])
+        # Supplied revision wins over the current mapping at save time.
+        self.assertEqual(stored["mapping_revision"], 1)
+
+        current, reason = db.fact_reading_is_current(
+            stored,
+            documents_by_id={"doc-1": {"drive_file_id": "doc-1", "md5": "h1"}},
+            mapping_revision=2,
+        )
+        self.assertFalse(current)
+        self.assertEqual(reason, "source mapping revision changed")
+        self.assertEqual(
+            [item["status"] for item in db.invalidate_stale_fact_readings("d")],
+            ["stale"],
+        )
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

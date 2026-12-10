@@ -75,6 +75,8 @@ module.exports = {
       env: {
         ...mcpRuntimeEnv,
         GOOGLE_APPLICATION_CREDENTIALS: "/REAIupdate/service-account.json"
+        // The listing reviewer uses the host DeepSeek chain with its own 32k
+        // output budget (and a 48k retry), so no model override is configured.
       }
     }
   ]

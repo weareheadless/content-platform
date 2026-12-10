@@ -18,7 +18,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from . import catalog, config, db, development_service, extract_info, job_service, links, normalize
+from . import catalog, config, db, development_service, extract_info, facts, job_service, links, normalize
 from . import investment_analysis_service
 from . import publication_snapshot
 from . import wix_service
@@ -30,6 +30,7 @@ SCHEMA_VERSION = "ops.v1"
 SOURCE_KIND = "basetotal_drive"
 LISTING_PUBLICATION_JOB = "publish_listing"
 AUTOMATIC_LISTING_UPDATE_JOB = "auto_update_listing"
+LISTING_REVIEW_JOB = "listing_review"
 LISTING_PUBLICATION_CONFIRMATION_PREFIX = "publish-listing:"
 FULL_REPUBLISH_CONFIRMATION_PREFIX = "full-republish:"
 OVERVIEW_REFRESH_CONFIRMATION_PREFIX = "refresh-overview:"
@@ -1023,15 +1024,38 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
     if not str(development.get("zone") or dev.get("zone") or "").strip():
         blocker("region_required", "development.zone", "Region is required")
     price = structured.get("price_range") or development.get("price_range") or dev.get("price_range")
-    parsed = normalize.parse_price_range(price) if price else {}
-    currency = (structured.get("currency") or parsed.get("currency") or "").strip()
-    if parsed.get("min") is None or not currency:
-        blocker("price_required", "structured.price_range", "A meaningful price with currency is required")
+    price_text = str(price or "").strip()
+    if not price_text:
+        # No stated price is a designed empty state, not a defect: the listing
+        # publishes as price on request (owner decision, 2026-12-08). A stated
+        # but unreadable or implausible amount still needs review.
+        warnings.append({
+            "code": "price_on_request", "field": "structured.price_range",
+            "message": "No price stated; the listing publishes as price on request",
+        })
     else:
-        reason = implausible_price(parsed, currency, structured.get("listing_type") or dev.get("listing_type"))
-        if reason:
-            blocker("price_review", "structured.price_range",
-                    f"The price needs a person to confirm it before publication: {reason}")
+        # The price gate reads the typed price fact, not a second parse of the
+        # string: `facts` already decided whether the currency is evidence-backed
+        # (`stated_in_text`/`model`) or only a parser default, and whether the
+        # amount has a basis. A default currency is `currency_unknown` here.
+        price_fact = facts.build_price_fact(
+            price_text,
+            currency=structured.get("currency") or development.get("currency"),
+            currency_evidence=structured.get("currency_source"),
+            listing_type=structured.get("listing_type") or dev.get("listing_type"),
+            source=structured.get("currency_source"),
+        )
+        if price_fact.status in {"unparsed", "currency_unknown", "basis_unknown"}:
+            blocker("price_required", "structured.price_range",
+                    "A meaningful price with currency is required")
+        elif price_fact.status == "stated":
+            reason = implausible_price(
+                price_fact.as_dict(), price_fact.currency or "",
+                structured.get("listing_type") or dev.get("listing_type"),
+            )
+            if reason:
+                blocker("price_review", "structured.price_range",
+                        f"The price needs a person to confirm it before publication: {reason}")
     description = structured.get("description") or development.get("summary") or dev.get("summary")
     if not str(description or "").strip():
         blocker("description_required", "structured.description", "A meaningful description is required")
@@ -1868,6 +1892,39 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     return {"status": "queued", "dev_slug": dev_slug, "job": job, "action": action}
 
 
+def queue_listing_review(dev_slug: str, *, actor: str = "operator") -> dict:
+    """Queue one durable evidence-backed review of a development's listing.
+
+    The review is additive: it stores an adjudication and never publishes. A
+    stored decision for the same input fingerprint is reused by the worker, so
+    re-queuing an unchanged listing makes no model call.
+    """
+    dev = _dev(dev_slug)
+    if (dev.get("lifecycle_state") or "active") != "active":
+        return {
+            "status": "blocked", "dev_slug": dev_slug,
+            "reason": f"development is {dev.get('lifecycle_state')}",
+        }
+    if not db.get_documents(dev_slug):
+        return {
+            "status": "blocked", "dev_slug": dev_slug,
+            "reason": "no ingested MCP documents to review",
+        }
+    existing = db.get_active_job(LISTING_REVIEW_JOB, dev_slug)
+    if existing:
+        return {"status": "already_active", "dev_slug": dev_slug, "job": existing}
+    job = job_service.enqueue(
+        LISTING_REVIEW_JOB, dev_slug, requested_by=actor,
+    )
+    db.record_change_event(
+        "listing_review_queued", "info", "operations",
+        f"Listing review queued for {dev_slug}", dev_slug=dev_slug,
+        job_id=job.get("id"),
+        dedupe_key=f"listing_review_queued:{dev_slug}:{job.get('id')}",
+    )
+    return {"status": "queued", "dev_slug": dev_slug, "job": job}
+
+
 def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
                     actor: str = "admin", full_republish: bool = False,
                     refresh_overview: bool = False,
@@ -2043,19 +2100,28 @@ def complete_listing_publication(job: dict) -> dict:
             draft_revision=mcp_draft["revision"],
             content_hash=mcp_draft["content_hash"],
         )
-        mcp_publication = (
-            {"publication_revision": existing, "draft_revision": mcp_draft["revision"],
-             "already_published": True}
-            if existing else
-            complete_mcp_publication(_publication_job_with_progress(
-                job, {
-                    **progress,
-                    "draft_id": mcp_draft["id"],
-                    "revision": mcp_draft["revision"],
-                    "content_hash": mcp_draft["content_hash"],
-                },
-            ))
-        )
+        if existing:
+            # Replay: repair any delivery obligation/job missing from a crash
+            # between the revision and its dispatch.
+            delivery = _ensure_publication_deliveries(dev_slug, existing)
+            mcp_publication = {
+                "publication_revision": existing,
+                "draft_revision": mcp_draft["revision"],
+                "deliveries": delivery["deliveries"],
+                "wix_sync": delivery,
+                "already_published": True,
+            }
+        else:
+            mcp_publication = complete_mcp_publication(
+                _publication_job_with_progress(
+                    job, {
+                        **progress,
+                        "draft_id": mcp_draft["id"],
+                        "revision": mcp_draft["revision"],
+                        "content_hash": mcp_draft["content_hash"],
+                    },
+                )
+            )
         progress["mcp_publication"] = mcp_publication
     _publication_checkpoint(job, progress, "mcp_publish", "MCP publication verified")
 
@@ -2119,17 +2185,31 @@ def complete_mcp_publication(job: dict) -> dict:
         draft_revision=draft["revision"], content_hash=draft["content_hash"],
     )
     if existing:
+        # Replay: the revision already exists, but the delivery obligations (and
+        # their jobs) may not — a crash between the revision and the dispatch
+        # left them missing. Repair them instead of returning early.
         db.update_publication_draft_status(draft["id"], "published")
+        delivery = _ensure_publication_deliveries(job["dev_slug"], existing)
         return {
             "publication_revision": existing,
             "draft_revision": draft["revision"],
+            "deliveries": delivery["deliveries"],
+            "wix_sync": delivery,
             "already_published": True,
         }
-    revision = db.create_publication_revision(
-        job["dev_slug"], "mcp", draft_id=draft["id"], draft_revision=draft["revision"],
-        content_hash=draft["content_hash"], payload=draft["effective_payload"],
-        status="succeeded", requested_by=job.get("requested_by"), job_id=job["id"],
+    # The revision and its delivery obligations are one transaction: a recorded
+    # publication always says what is still owed to each consumer.
+    targets = _publication_delivery_targets(job["dev_slug"], draft["effective_payload"])
+    created = db.create_publication_with_deliveries(
+        job["dev_slug"], "mcp", payload=draft["effective_payload"],
+        content_hash=draft["content_hash"], delivery_targets=targets,
+        delivery_states=_publication_delivery_states(targets),
+        delivery_errors=_publication_delivery_errors(targets),
+        draft_id=draft["id"],
+        draft_revision=draft["revision"], status="succeeded",
+        requested_by=job.get("requested_by"), job_id=job["id"],
     )
+    revision = created["revision"]
     db.update_publication_draft_status(draft["id"], "published")
     db.record_change_event(
         "mcp_published", "info", "operations", f"MCP draft published for {job['dev_slug']}",
@@ -2148,100 +2228,145 @@ def complete_mcp_publication(job: dict) -> dict:
                              revision_id=revision.get("id"))
     except Exception:  # noqa: BLE001 - history must not fail a publication
         log.exception("price history not recorded for %s", job["dev_slug"])
-    # Consumers follow the approved facts. This is the trigger that was missing:
-    # without it nothing updates a live Wix item when the catalog publishes a
-    # new revision.
-    wix_sync = _queue_wix_sync_after_mcp_publish(job, revision)
+    # Consumers follow the approved facts. This is the one dispatch mechanism:
+    # it reads the durable obligations the revision created and queues a job for
+    # each one that is still owed.
+    wix_sync = dispatch_deliveries(job["dev_slug"], revision["id"])
     rebuild_pipeline_state(job["dev_slug"])
     return {"publication_revision": revision, "draft_revision": draft["revision"],
-            "wix_sync": wix_sync}
+            "deliveries": created["deliveries"], "wix_sync": wix_sync}
 
 
-def _queue_wix_sync_after_mcp_publish(job: dict, publication_revision: dict) -> dict:
-    """Queue a Wix update when an already-linked listing's facts are published.
+def _publication_delivery_targets(dev_slug: str, payload: dict) -> list[str]:
+    """Which consumer obligations a revision creates.
 
-    The consumer half of this pipeline was once starved: `sync_wix_listing` was
-    only enqueued by the retired Webflow publication, so a Wix item went stale
-    while every surface reported healthy.
-
-    An MCP publication is the honest trigger because it is the point at which a
-    development's facts become the approved set a consumer may read (§5.7). The
-    rules are deliberately narrow:
-
-    - **Update only.** A development with no Wix link is not published here. The
-      first publication stays the explicit operator action it was, so a batch
-      cannot silently put 392 new listings live.
-    - **Publication required.** The adapter refuses an unapproved development, so
-      queueing before this point would only produce a guaranteed failure.
-    - Identity is never recomputed: the existing `wix_links` row decides the
-      target item, exactly as a manual sync does.
-
-    Blockers are reported, never raised: a Wix integration problem must not fail
-    a publication that has already been recorded.
+    `wix` only for a development already linked to the live Headless `Listings`
+    collection. Rentals are excluded: they use their own Wix-only workflow and
+    are not synchronised by a sale publication. `atlas` is always recorded, but
+    `blocked`: this repository has no Atlas consumer adapter, so there is no
+    receipt to write and no green state to fabricate.
     """
-    dev_slug = job.get("dev_slug")
-    revision_id = publication_revision.get("id")
-    if not dev_slug or not revision_id:
-        return {"status": "not_queued",
-                "reason": "published MCP revision is unavailable"}
-
-    from . import wix_content, wix_service
-
+    targets = ["atlas"]
     link = db.get_wix_link(dev_slug)
-    if not link or link.get("link_state") != "linked":
-        return {"status": "skipped", "reason": "no live Wix listing to update",
-                "publication_revision_id": revision_id}
-    if not wix_service.is_listing_target(link):
-        return {"status": "skipped",
-                "reason": "linked to a retired Wix collection, not the live listings",
-                "publication_revision_id": revision_id}
+    if link and link.get("link_state") == "linked" and wix_service.is_listing_target(link):
+        from . import wix_content
 
-    payload = publication_revision.get("payload") or {}
-    dev = _dev(dev_slug)
-    source_dev = {**dev, **(payload.get("development") or {})}
-    if wix_content.is_rental_listing(source_dev, payload.get("structured") or {}):
-        return {"status": "skipped",
-                "reason": "rental listings are not automatically synchronized to Wix",
-                "publication_revision_id": revision_id}
+        source_payload = payload if isinstance(payload, dict) else {}
+        dev = _dev(dev_slug)
+        source_dev = {**dev, **(source_payload.get("development") or {})}
+        if not wix_content.is_rental_listing(
+                source_dev, source_payload.get("structured") or {}):
+            targets.append("wix")
+    return targets
 
-    idempotency_key = f"wix-after-mcp:{dev_slug}:{revision_id}"
-    prior = db.get_job_by_idempotency_key(idempotency_key)
-    if prior and prior.get("status") in {"queued", "running", "succeeded"}:
-        return {"status": f"already_{prior['status']}", "job_id": prior.get("id"),
-                "publication_revision_id": revision_id}
 
-    blockers = wix_service.sync_blockers(dev_slug)
-    if blockers:
-        return {"status": "blocked", "reason": "; ".join(blockers)[:500],
-                "publication_revision_id": revision_id}
+ATLAS_BLOCKED_REASON = "no Atlas consumer adapter configured"
 
-    try:
-        wix_job = job_service.enqueue(
-            "sync_wix_listing", dev_slug,
-            requested_by=job.get("requested_by") or "mcp-publication",
-            progress={
-                "confirmation": wix_service.confirmation_token(dev_slug),
-                "trigger": "mcp_publication",
-                "mcp_publication_revision_id": revision_id,
-                "wix_item_id": link.get("item_id"),
-            },
-            idempotency_key=idempotency_key,
+
+def _publication_delivery_states(targets) -> dict:
+    return {target: ("blocked" if target == "atlas" else "pending")
+            for target in targets}
+
+
+def _publication_delivery_errors(targets) -> dict:
+    return {target: ATLAS_BLOCKED_REASON
+            for target in targets if target == "atlas"}
+
+
+def _ensure_publication_deliveries(dev_slug: str, revision: dict) -> dict:
+    """Repair missing obligations for an already-created revision, then dispatch."""
+    targets = _publication_delivery_targets(
+        dev_slug, revision.get("payload") or {})
+    db.ensure_publication_deliveries(
+        dev_slug, revision["id"], targets,
+        delivery_states=_publication_delivery_states(targets),
+        delivery_errors=_publication_delivery_errors(targets),
+    )
+    return dispatch_deliveries(dev_slug, revision["id"])
+
+
+def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
+    """Queue one job per outstanding `wix` obligation of an approved revision.
+
+    The revision is the unit of truth: the job carries its id, the worker loads
+    exactly that payload, and a newer approved revision supersedes an older
+    obligation instead of racing it. `atlas` (no adapter) and a revision that is
+    no longer current are never dispatched. Blockers are recorded on the
+    obligation, not raised: the publication is already recorded.
+    """
+    revision_id = int(revision_id)
+    revision = db.get_publication_revision_by_id(revision_id)
+    if not revision or revision.get("dev_slug") != dev_slug:
+        raise ValueError(f"unknown publication revision: {revision_id}")
+    latest = db.get_latest_publication_revision(dev_slug, "mcp")
+    current_id = int(latest["id"]) if latest and latest.get("id") else None
+
+    results = []
+    for delivery in db.list_publication_deliveries(dev_slug, revision_id):
+        target = str(delivery.get("target") or "")
+        entry = {"target": target, "revision_id": revision_id,
+                 "state": delivery.get("state")}
+        if target != "wix":
+            entry["status"] = "not_dispatched"
+            results.append(entry)
+            continue
+        if delivery.get("state") not in {"pending", "failed", "delivered"}:
+            entry["status"] = f"already_{delivery.get('state')}"
+            results.append(entry)
+            continue
+        if current_id is not None and current_id != revision_id:
+            db.mark_delivery(dev_slug, revision_id, "wix", state="superseded")
+            entry["status"] = "superseded"
+            entry["reason"] = "a newer approved revision exists"
+            results.append(entry)
+            continue
+
+        link = db.get_wix_link(dev_slug)
+        expected_item_id = str((link or {}).get("item_id") or "").strip() or None
+        # A delivered-but-unverified obligation is a crash between the write and
+        # its verification: re-run the pinned sync to record verification, under
+        # a distinct key so the already-succeeded write job cannot short-circuit
+        # it. There is still one verification path (the adapter's readback).
+        is_verify_repair = delivery.get("state") == "delivered"
+        idempotency_key = (
+            f"delivery:{revision_id}:wix:verify" if is_verify_repair
+            else f"delivery:{revision_id}:wix"
         )
-    except ValueError as exc:
-        return {"status": "blocked", "reason": str(exc)[:500],
-                "publication_revision_id": revision_id}
-
-    status = ("already_active" if wix_job.get("idempotency_key") != idempotency_key
-              else "queued" if wix_job.get("status") == "queued"
-              else wix_job.get("status") or "queued")
-    if status == "queued":
-        db.record_change_event(
-            "wix_sync_queued", "info", "operations",
-            f"Wix update queued after MCP publication for {dev_slug}",
-            dev_slug=dev_slug, job_id=wix_job.get("id"),
-            details={"mcp_publication_revision_id": revision_id},
-            dedupe_key=f"wix_after_mcp:{dev_slug}:{revision_id}",
+        prior = db.get_job_by_idempotency_key(idempotency_key)
+        if prior and prior.get("status") in {"queued", "running", "succeeded"}:
+            entry.update(status=f"already_{prior['status']}", job_id=prior.get("id"))
+            results.append(entry)
+            continue
+        try:
+            wix_job = job_service.enqueue(
+                "sync_wix_listing", dev_slug,
+                requested_by="mcp-publication",
+                progress={
+                    "confirmation": wix_service.confirmation_token(dev_slug),
+                    "mcp_publication_revision_id": revision_id,
+                    "wix_item_id": expected_item_id,
+                    "trigger": "delivery_obligation",
+                    "delivery_repair": is_verify_repair,
+                },
+                idempotency_key=idempotency_key,
+            )
+        except ValueError as exc:
+            db.mark_delivery(dev_slug, revision_id, "wix", state="blocked",
+                             last_error=str(exc))
+            entry["status"] = "blocked"
+            entry["reason"] = str(exc)[:500]
+            results.append(entry)
+            continue
+        status = (
+            "queued" if wix_job.get("status") == "queued"
+            else "already_active" if wix_job.get("idempotency_key") != idempotency_key
+            else wix_job.get("status") or "queued"
         )
-    return {"status": status, "job_id": wix_job.get("id"),
-            "publication_revision_id": revision_id}
+        entry.update(status=status, job_id=wix_job.get("id"))
+        results.append(entry)
+
+    return {"revision_id": revision_id, "deliveries": results,
+            "status": ("dispatched" if any(item.get("status") == "queued"
+                                           for item in results) else "no_op")}
+
 

@@ -91,6 +91,41 @@ class OperationsDbTest(unittest.TestCase):
         self.assertFalse(result["valid"])
         self.assertIn("images_required", {item["code"] for item in result["blockers"]})
 
+    def test_no_price_publishes_as_price_on_request(self):
+        dev = self.add_ready_dev()
+        extract_info.store_extraction(
+            dev["slug"], "brochure", "brochure",
+            {"currency": None, "description": "A useful description",
+             "amenities": []}, "test",
+        )
+        payload = operations_service.build_mcp_generated_payload(dev["slug"])
+        result = operations_service.validate_mcp_payload(dev["slug"], payload)
+        codes = {item["code"] for item in result["blockers"]}
+        warnings = {item["code"] for item in result["warnings"]}
+        self.assertNotIn("price_required", codes)
+        self.assertIn("price_on_request", warnings)
+        self.assertTrue(result["valid"])
+
+    def test_a_stated_but_unreadable_price_still_blocks(self):
+        dev = self.add_ready_dev()
+        extract_info.store_extraction(
+            dev["slug"], "brochure", "brochure",
+            {"price_range": "Contact for price", "currency": "USD",
+             "description": "A useful description", "amenities": []}, "test",
+        )
+        payload = operations_service.build_mcp_generated_payload(dev["slug"])
+        result = operations_service.validate_mcp_payload(dev["slug"], payload)
+        self.assertIn("price_required", {item["code"] for item in result["blockers"]})
+
+    def test_a_parser_default_currency_blocks_instead_of_blessing_the_amount(self):
+        """The price gate reads the typed fact's provenance, not a second parse."""
+        dev = self.add_ready_dev()
+        payload = operations_service.build_mcp_generated_payload(dev["slug"])
+        self.assertTrue(operations_service.validate_mcp_payload(dev["slug"], payload)["valid"])
+        payload["structured"]["currency_source"] = "default"
+        result = operations_service.validate_mcp_payload(dev["slug"], payload)
+        self.assertIn("price_required", {item["code"] for item in result["blockers"]})
+
     def test_readiness_does_not_require_a_map_location(self):
         """A pin is an optional fact with an empty state, not a precondition.
 

@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+"""S3: durable delivery obligations from one approved revision.
+
+A publication records what was approved; a delivery obligation records what is
+still owed to a consumer. These tests pin the contract:
+
+- a revision and its obligations are one transaction, and a replay repairs a
+  missing obligation and its job;
+- a newer approved revision supersedes an older obligation instead of racing it;
+- a failed write is `failed` with the error and no receipt; a retry can reach
+  `verified` only after the adapter's own readback;
+- `atlas` is `blocked` with a reason and never gets a receipt;
+- the adapter receives exactly revision N's payload, not the latest.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import config, db, job_service, operations_service, wix_service
+
+_WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
+_spec = importlib.util.spec_from_file_location("run_catalog_jobs_delivery", _WORKER_PATH)
+run_catalog_jobs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(run_catalog_jobs)
+
+
+class _DbTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        self.slug = "delivery-test"
+        db.insert_development(
+            {"slug": self.slug, "name": "Delivery Test",
+             "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.update_development_fields(self.slug, {"data_state": "current"})
+
+    def _link(self):
+        db.save_wix_link(self.slug, site_id=config.WIX_LISTINGS_SITE_ID,
+                         collection_id=config.WIX_LISTINGS_COLLECTION,
+                         item_id="item-1", link_state="linked")
+
+    def _revision(self, payload=None, *, content_hash="hash-1"):
+        payload = payload or {"development": {"name": "A"}, "structured": {}}
+        targets = operations_service._publication_delivery_targets(self.slug, payload)
+        created = db.create_publication_with_deliveries(
+            self.slug, "mcp", payload=payload, content_hash=content_hash,
+            delivery_targets=targets,
+            delivery_states=operations_service._publication_delivery_states(targets),
+            delivery_errors=operations_service._publication_delivery_errors(targets),
+        )
+        return created["revision"]
+
+    def _delivery_job(self, revision_id, item_id="item-1"):
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            return job_service.enqueue(
+                "sync_wix_listing", self.slug, requested_by="test",
+                progress={
+                    "confirmation": wix_service.confirmation_token(self.slug),
+                    "mcp_publication_revision_id": revision_id,
+                    "wix_item_id": item_id,
+                    "trigger": "delivery_obligation",
+                },
+                idempotency_key=f"delivery:{revision_id}:wix",
+            )
+
+
+class ObligationCreationTest(_DbTest):
+    def test_a_revision_and_its_obligations_are_one_transaction(self):
+        self._link()
+        revision = self._revision()
+        deliveries = {d["target"]: d for d in db.list_publication_deliveries(
+            self.slug, revision["id"])}
+        self.assertEqual(deliveries["wix"]["state"], "pending")
+        self.assertEqual(deliveries["atlas"]["state"], "blocked")
+        self.assertIn("no Atlas consumer adapter configured",
+                      deliveries["atlas"]["last_error"])
+
+    def test_replay_repairs_a_missing_obligation_and_job(self):
+        self._link()
+        revision = self._revision()
+        # Simulate the crash: the revision exists but its wix obligation and job
+        # are gone.
+        with db.transaction() as conn:
+            conn.execute(
+                "DELETE FROM publication_deliveries WHERE dev_slug=? AND target='wix'",
+                (self.slug,),
+            )
+        self.assertIsNone(db.get_publication_delivery(self.slug, revision["id"], "wix"))
+
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service._ensure_publication_deliveries(
+                self.slug, revision)
+
+        obligation = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertIsNotNone(obligation)
+        jobs = [j for j in db.list_jobs(dev_slug=self.slug)
+                if j["job_type"] == "sync_wix_listing"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["idempotency_key"], f"delivery:{revision['id']}:wix")
+        self.assertEqual(result["status"], "dispatched")
+
+    def test_atlas_is_blocked_and_has_no_receipt(self):
+        revision = self._revision()
+        atlas = db.get_publication_delivery(self.slug, revision["id"], "atlas")
+        self.assertEqual(atlas["state"], "blocked")
+        self.assertIsNone(atlas["applied_revision"])
+        self.assertIsNone(atlas["verified_at"])
+        self.assertEqual(
+            db.get_latest_publication_for_target(self.slug, "wix"), None)
+
+
+class SupersessionTest(_DbTest):
+    def test_an_older_obligation_is_superseded_when_a_newer_revision_exists(self):
+        self._link()
+        older = self._revision(content_hash="hash-old")
+        newer = self._revision(content_hash="hash-new")
+        self.assertGreater(newer["id"], older["id"])
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service.dispatch_deliveries(self.slug, older["id"])
+        wix = next(item for item in result["deliveries"] if item["target"] == "wix")
+        self.assertEqual(wix["status"], "superseded")
+        obligation = db.get_publication_delivery(self.slug, older["id"], "wix")
+        self.assertEqual(obligation["state"], "superseded")
+        self.assertEqual(
+            [j for j in db.list_jobs(dev_slug=self.slug)
+             if j["job_type"] == "sync_wix_listing"], [])
+
+
+class PinnedDeliveryTest(_DbTest):
+    def test_the_adapter_receives_exactly_the_pinned_revision_payload(self):
+        self._link()
+        revision = self._revision(
+            payload={"development": {"name": "Pinned"}, "structured": {},
+                     "marker": "revision-N"})
+        job = self._delivery_job(revision["id"])
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded", "action": "updated",
+                              "item_id": "item-1", "published": True},
+        ) as sync:
+            run_catalog_jobs._run_wix_sync(job)
+        sync.assert_called_once()
+        _, kwargs = sync.call_args
+        self.assertTrue(kwargs["payload_approved"])
+        self.assertEqual(kwargs["payload_override"], revision["payload"])
+        self.assertEqual(kwargs["payload_override"]["marker"], "revision-N")
+        self.assertEqual(kwargs["expected_item_id"], "item-1")
+
+    def test_a_delivery_marks_verified_only_after_the_adapter_readback(self):
+        self._link()
+        revision = self._revision()
+        job = self._delivery_job(revision["id"])
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded", "action": "updated",
+                              "item_id": "item-1", "published": True},
+        ):
+            run_catalog_jobs._run_wix_sync(job)
+        obligation = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertEqual(obligation["state"], "verified")
+        self.assertEqual(obligation["applied_revision"], revision["id"])
+        self.assertIsNotNone(obligation["verified_at"])
+        self.assertGreaterEqual(obligation["attempts"], 1)
+
+    def test_a_draft_item_is_failed_not_verified(self):
+        """INV-10: a draft readback is not a live delivery."""
+        self._link()
+        revision = self._revision()
+        job = self._delivery_job(revision["id"])
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded", "action": "updated",
+                              "item_id": "item-1", "published": False,
+                              "draft": True},
+        ):
+            with self.assertRaises(run_catalog_jobs.JobExecutionError):
+                run_catalog_jobs._run_wix_sync(job)
+        obligation = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertEqual(obligation["state"], "failed")
+        self.assertIn("draft", obligation["last_error"])
+        self.assertIsNone(obligation["verified_at"])
+        # The write landed, so the applied revision is recorded; verification
+        # never is.
+        self.assertEqual(obligation["applied_revision"], revision["id"])
+        self.assertIsNone(db.get_latest_publication_for_target(self.slug, "wix"))
+
+    def test_a_delivered_obligation_is_redispatched_for_verification(self):
+        """A crash between delivered and verified is repaired, not stranded."""
+        self._link()
+        revision = self._revision()
+        db.mark_delivery(self.slug, revision["id"], "wix", state="delivered",
+                         applied_revision=revision["id"])
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            write_job = self._delivery_job(revision["id"])
+        job_service.succeed(write_job["id"], progress={})
+
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        verify_jobs = [
+            j for j in db.list_jobs(dev_slug=self.slug)
+            if j["job_type"] == "sync_wix_listing"
+            and str(j["idempotency_key"]).endswith(":verify")
+        ]
+        self.assertEqual(len(verify_jobs), 1)
+        self.assertEqual(verify_jobs[0]["idempotency_key"],
+                         f"delivery:{revision['id']}:wix:verify")
+        wix = next(item for item in result["deliveries"] if item["target"] == "wix")
+        self.assertEqual(wix["status"], "queued")
+
+        verify_job = db.get_job(verify_jobs[0]["id"])
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded", "action": "updated",
+                              "item_id": "item-1", "published": True},
+        ):
+            run_catalog_jobs._run_wix_sync(verify_job)
+        obligation = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertEqual(obligation["state"], "verified")
+        self.assertIsNotNone(obligation["verified_at"])
+
+
+class FailedDeliveryTest(_DbTest):
+    def test_a_failed_write_is_recorded_and_a_retry_can_verify(self):
+        self._link()
+        revision = self._revision()
+        job = self._delivery_job(revision["id"])
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                side_effect=wix_service.WixSyncError("Wix write failed"),
+        ):
+            with self.assertRaises(wix_service.WixSyncError):
+                run_catalog_jobs._run_wix_sync(job)
+        failed = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn("Wix write failed", failed["last_error"])
+        self.assertIsNone(failed["verified_at"])
+        self.assertIsNone(failed["applied_revision"])
+        self.assertIsNone(db.get_latest_publication_for_target(self.slug, "wix"))
+
+        with mock.patch.object(
+                run_catalog_jobs.wix_service, "sync_development",
+                return_value={"status": "succeeded", "action": "updated",
+                              "item_id": "item-1", "published": True},
+        ):
+            run_catalog_jobs._run_wix_sync(job)
+        verified = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertEqual(verified["state"], "verified")
+        self.assertEqual(verified["applied_revision"], revision["id"])
+        self.assertIsNotNone(verified["verified_at"])
+
+
+class CompletePublicationTest(_DbTest):
+    def test_complete_publication_records_obligations_and_dispatches(self):
+        self._link()
+        payload = {"development": {"name": "Delivery Test"}, "structured": {}}
+        draft = db.save_publication_draft(
+            self.slug, "mcp", generated_payload=payload, overrides={},
+            effective_payload=payload, validation_result={"valid": True},
+            content_hash="draft-hash",
+        )
+        job = {
+            "id": 4242, "dev_slug": self.slug, "requested_by": "test",
+            "progress_json": json.dumps({
+                "draft_id": draft["id"], "revision": draft["revision"],
+                "content_hash": draft["content_hash"],
+            }),
+        }
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service.complete_mcp_publication(job)
+        revision_id = result["publication_revision"]["id"]
+        deliveries = {d["target"]: d for d in db.list_publication_deliveries(
+            self.slug, revision_id)}
+        self.assertIn("wix", deliveries)
+        self.assertEqual(deliveries["atlas"]["state"], "blocked")
+        self.assertEqual(
+            len([j for j in db.list_jobs(dev_slug=self.slug)
+                 if j["job_type"] == "sync_wix_listing"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

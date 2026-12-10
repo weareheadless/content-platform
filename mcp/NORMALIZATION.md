@@ -60,12 +60,25 @@ Raw values are messy: `may-2026`, `Inmediata`, `dic-2025`, `jun-2027`.
 
 ---
 
-## 4. Location — capture as written, let the LLM interpret
+## 4. Location — capture as written, resolve to a canonical place
 
-- Store **`location_raw`** — the location string exactly as the brochure states
-  ("Tulum, Region 10", "Playa del Carmen, Centro").
-- **Do not** geocode, and **do not** build a knowledge base.
-- The LLM maps `location_raw` to meaning using its own general knowledge.
+- Store the location exactly as the source states it (`developments.location`,
+  `developments.zone`, `structured.region`). Those are observations; never
+  rewrite them to make a filter look clean.
+- Do **not** geocode from the text, and do not infer a city from a pin.
+- Resolve the observation against the versioned place vocabulary in
+  `mcp_server/places.py` and `mcp_server/places_vocabulary.json`: city, community,
+  neighbourhood, street, with parent-scoped aliases (`Centro` in Tulum is not
+  `Centro` in Playa del Carmen). The result is `payload["geography"]` and, when
+  recorded, `development_place_assignments`.
+- The resolver is deterministic and never invents a place. A street, the city
+  itself, an ambiguous alias or an unknown value is reported as such
+  (`street_value`, `city_value`, `ambiguous`, `unresolved`) so a reviewer sees
+  the defect instead of a plausible guess. Adding a place is a reviewed change
+  to the vocabulary, not a per-adapter special case.
+- A model may later adjudicate the genuinely ambiguous cases, but it must
+  choose from this vocabulary and cite the evidence; it does not belong in the
+  resolver or in an adapter.
 
 ---
 
@@ -74,7 +87,9 @@ Raw values are messy: `may-2026`, `Inmediata`, `dic-2025`, `jun-2027`.
 - Extract the **overall range or starting price** mentioned.
 - One price → `from X`. Multiple → `min - max`.
 - Keep the **original currency** (see §2).
-- If none → `null` (never invent).
+- If none → `null` (never invent). A listing with no stated price publishes as
+  **price on request**; the amount stays empty. A stated but unreadable or
+  implausible amount is withheld and reviewed, not published.
 
 ---
 
@@ -83,6 +98,19 @@ Raw values are messy: `may-2026`, `Inmediata`, `dic-2025`, `jun-2027`.
 - Capture the unit configurations as written: `"1 Bedroom"`, `"Studio, 1 & 2 Bed"`,
   `"4-Bed Villas"`.
 - Keep the string; bedroom-count filtering parses it (see `catalog._matches_bedrooms`).
+
+**A range is scope, not conflict.** `size_m2_min/max` and `bedrooms_min/max`
+describe a development range across unit types and layouts. A studio's 20 m² and
+a one-bedroom's 38 m² are both true; never call that a conflict and never
+collapse it to one unit's value. Each observation carries its unit type where the
+source names one (`studio`, `1_bed`, `2_bed`, `penthouse`, `inventory`,
+`development`), and `facts.normalize_conflicts` reports a `range` with its
+scopes. Only a single-valued fact — currency, sale class — can conflict.
+
+A difference across *proven* unit types is a compatible range. Two values for
+the same unit, metric and date are a real conflict, even for sizes or bedrooms.
+An unprovable scope is `scope_unknown` and is withheld, never guessed from a
+filename. Do not majority-vote two brochures into one value.
 
 ---
 

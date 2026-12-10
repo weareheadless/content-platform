@@ -391,6 +391,12 @@ def _source_hash(dev: dict, payload: dict) -> str:
         "gmaps_lat": dev.get("gmaps_lat"),
         "gmaps_lng": dev.get("gmaps_lng"),
         "structured": payload.get("structured") or {},
+        # The top-level range is the resolved one (a settled reading beats
+        # `price_sqm`); it feeds the generated "Built Area" bullet. Without it
+        # here, correcting the resolved range left the cached copy at the old
+        # unit-sheet value (`acacia` 70–130 vs a cached 31–59).
+        "size_m2_min": payload.get("size_m2_min"),
+        "size_m2_max": payload.get("size_m2_max"),
         "source_text": details,
     }
     if rental:

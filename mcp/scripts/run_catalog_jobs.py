@@ -280,13 +280,60 @@ def _run_auto_update_listing(job: dict) -> dict:
     return operations_service.complete_listing_publication(job)
 
 
+def _run_listing_review(job: dict) -> dict:
+    """Run the evidence-backed reviewer and store its adjudication.
+
+    The reviewer never publishes; it writes one append-only decision keyed by
+    the input fingerprint, which the approval path can read later.
+    """
+    from mcp_server import listing_review
+
+    dev = _development(job)
+    result = listing_review.review_listing(dev["slug"], apply=True)
+    return _with_progress(
+        job, stage="listing_review_complete",
+        listing_review={
+            "decision": result.get("decision"),
+            "input_hash": result.get("input_hash"),
+            "review_version": result.get("review_version"),
+            "reused": bool(result.get("reused")),
+        },
+    )
+
+
 def _automatic_wix_sync(job: dict, progress: dict) -> bool:
-    """True when the job was queued by an MCP publication, not an operator."""
+    """True when the job came from a delivery obligation, not an operator."""
     return (
         str(job.get("idempotency_key") or "").startswith(
             wix_service.AUTOMATIC_SYNC_IDEMPOTENCY_PREFIX)
-        or progress.get("trigger") == "mcp_publication"
+        or progress.get("trigger") in {"mcp_publication", "delivery_obligation"}
     )
+
+
+def _delivery_confirmation_error(result: dict,
+                                 expected_item_id: str | None) -> str | None:
+    """Why the adapter's readback does not confirm a live write, or None.
+
+    `sync_development` only returns `status="succeeded"` after it re-read the
+    item and its fields matched (it raises `WixSyncError` otherwise), so its
+    result is the verification — this is not a second verifier. The pinned item
+    id must be the one written, and the readback must be a *live* item: an item
+    stored as a draft has not been published, so it is not delivery-verified
+    (INV-10).
+    """
+    if str(result.get("status") or "") != "succeeded":
+        return f"Wix sync did not confirm the write (status={result.get('status')!r})"
+    item_id = str(result.get("item_id") or "").strip()
+    if expected_item_id and item_id != str(expected_item_id):
+        return (f"Wix sync wrote {item_id or 'no item'}, not the pinned "
+                f"{expected_item_id}")
+    if result.get("published") is not True:
+        return "Wix item is a draft, not live after sync"
+    return None
+
+
+def _delivery_confirms_write(result: dict, expected_item_id: str | None) -> bool:
+    return _delivery_confirmation_error(result, expected_item_id) is None
 
 
 def _run_wix_sync(job: dict) -> dict:
@@ -303,15 +350,43 @@ def _run_wix_sync(job: dict) -> dict:
         raise JobExecutionError(
             "automatic Wix sync has no pinned Wix item ID; refusing to guess a target"
         )
+
+    # A delivery obligation pins the exact revision to write. A job without one
+    # (an operator sync, or scripts/sync_wix_catalog.py) keeps its old behaviour
+    # and creates no obligation.
+    revision = None
+    revision_id = progress.get("mcp_publication_revision_id")
+    if revision_id:
+        revision_id = int(revision_id)
+        revision = db.get_publication_revision_by_id(revision_id)
+        if not revision or revision.get("dev_slug") != dev["slug"]:
+            raise JobExecutionError(
+                f"delivery obligation revision {revision_id} is unavailable")
+        latest = db.get_latest_publication_revision(dev["slug"], "mcp")
+        if latest and latest.get("id") != revision_id:
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="superseded")
+            return _with_progress(
+                job, stage="delivery_superseded",
+                delivery={"status": "superseded", "revision_id": revision_id},
+            )
+        # One attempt per job run, recorded on the obligation.
+        db.mark_delivery(dev["slug"], revision_id, "wix", attempt=True)
+
     stage = "wix_sync"
     job_service.update(job["id"], stage=stage,
                        progress=_with_progress(job, stage=stage))
+    sync_kwargs = {"confirmation": confirmation, "expected_item_id": expected_item_id}
+    if revision is not None:
+        # Pin the exact approved revision's payload, never the latest one.
+        sync_kwargs.update(payload_override=revision.get("payload") or {},
+                           payload_approved=True)
     try:
-        result = wix_service.sync_development(
-            dev["slug"], confirmation=confirmation,
-            expected_item_id=expected_item_id,
-        )
+        result = wix_service.sync_development(dev["slug"], **sync_kwargs)
     except wix_service.WixSyncError as exc:
+        if revision_id:
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
+                             last_error=str(exc)[:500])
+            raise
         # "Not published" is a state, not a crash: the development's facts have
         # not been published from ingestion yet, so the sync has nothing approved
         # to read. Reported as a stage the operator can act on.
@@ -319,6 +394,28 @@ def _run_wix_sync(job: dict) -> dict:
             return _with_progress(job, stage="awaiting_publication",
                                   blockers=[str(exc)])
         raise
+    except Exception as exc:
+        if revision_id:
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
+                             last_error=str(exc)[:500])
+        raise
+
+    if revision_id:
+        # Delivered is the write; verified is the adapter's own readback. Both
+        # are recorded, and only a confirmed *live* write reaches `verified`.
+        db.mark_delivery(dev["slug"], revision_id, "wix", state="delivered",
+                         applied_revision=revision_id, clear_error=True)
+        confirmation_error = _delivery_confirmation_error(result, expected_item_id)
+        if confirmation_error is None:
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="verified",
+                             verified_at=db._now())
+        else:
+            # The write landed but is not a verified live delivery (a draft, or
+            # a different item). Record why and fail the job so it stays
+            # retryable; never claim `verified`.
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
+                             last_error=confirmation_error)
+            raise JobExecutionError(confirmation_error)
     return _with_progress(job, stage="wix_sync_complete", wix_sync=result)
 
 
@@ -342,6 +439,8 @@ def execute(job: dict) -> dict:
         return _run_publish_listing(job)
     if job_type == "auto_update_listing":
         return _run_auto_update_listing(job)
+    if job_type == "listing_review":
+        return _run_listing_review(job)
     if job_type == "sync_wix_listing":
         return _run_wix_sync(job)
     if job_type == "archive_development":

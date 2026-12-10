@@ -1,0 +1,1166 @@
+# -*- coding: utf-8 -*-
+"""Evidence-backed listing review: a decision, not a rewrite.
+
+The pipeline's semantic failures are not policy failures. Which of `68` and
+`68.0` is the size, whether a string is a photo caption, whether `Av Coba Sur`
+is a street, whether a price list's range is a deposit or an asking price — a
+person answers those from the documents, and the rules could not. The codebase
+already has the right shape for this in `sale_class`: read the source, require a
+quote, store the verdict once, never call the model at render time.
+
+This module applies that shape to a whole listing. It builds a bounded packet
+from the extracted facts and the source documents, asks for a schema-constrained
+decision, and refuses anything that cannot be proved:
+
+- a correction needs a quote that actually occurs in the named document; a visual
+  locator is optional metadata, never a substitute for a quote (this pipeline
+  renders no artifact);
+- an identity field (slug, city, sale status, currency) can only be
+  `propose_correction`, never silently rewritten;
+- a hard gate (source unavailable, missing mapping, stale local data, stale
+  snapshot, no price at all) cannot be approved away;
+- a refusal or an evidence request is a first-class result.
+
+The reviewer does not publish. It requests approval; `operations_service` and
+the adapters still enforce eligibility and write. No adapter imports this module.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import catalog, db, facts, places
+
+log = logging.getLogger(__name__)
+
+REVIEW_VERSION = "listing-review-1"
+PROMPT_VERSION = "listing-review-prompt-2"
+
+# The host model is a reasoning model: it spends part of the budget thinking
+# before it writes. 4,000 tokens returned `finish_reason=length` with empty
+# content on a reviewer-sized prompt (measured 2026-12-08). It answers at 32,000
+# (76 s on `maia`); the retry gives a longer pass more room instead of switching
+# models.
+REVIEW_MAX_TOKENS = 32000
+REVIEW_RETRY_TOKENS = 64000
+REVIEW_TIMEOUT = 900
+
+DECISIONS = ("approve", "approve_with_omissions", "needs_evidence", "refuse")
+ACTIONS = ("accept", "correct", "omit", "unresolved", "propose_correction")
+MEDIA_ACTIONS = ("accept", "reject")
+CONFLICT_RESOLUTIONS = ("resolved", "unresolved", "range")
+
+# Fields the pipeline treats as identity. A wrong value is correctable, but only
+# through an audited proposal: a silent rewrite moves the remote item, breaks its
+# URL and rewrites history (docs/listing-content-architecture.md §5.6).
+IDENTITY_FIELDS = {"slug", "city", "sale_status", "currency"}
+
+# Gates the reviewer may not clear. Each is a fact about the world or the local
+# copy, not a judgement: no amount of reading a document makes an unreachable
+# folder reachable or supplies a price that is not stated anywhere.
+HARD_GATE_CODES = {
+    "source_unavailable",
+    "mapping_required",
+    "local_data_stale",
+    "source_snapshot_required",
+    "price_required",
+    "images_required",
+}
+
+# A gate the reviewer may not clear by omitting the field. Five usable images are
+# an owner decision (2026-12-08): a listing without them does not publish.
+NON_OMITTABLE_GATES = {"images_required"}
+
+MIN_QUOTE_CHARS = 12
+# A numeric quote is often short ("20 m2"). It still has to contain a digit and
+# occur in the named document, but the 12-character floor is for prose.
+MIN_NUMERIC_QUOTE_CHARS = 5
+_MAX_DOCS = 6
+_HEAD_CHARS = 4000
+_TAIL_CHARS = 1500
+_MAX_TOTAL = 24000
+
+
+class ReviewError(ValueError):
+    """Base error for a review that cannot be produced."""
+
+
+class ReviewInvalid(ReviewError):
+    """The model's answer failed validation. `errors` says why, field by field."""
+
+    def __init__(self, errors: list[str]):
+        self.errors = list(errors)
+        super().__init__("; ".join(self.errors))
+
+
+class ReviewUnavailable(ReviewError):
+    """No provider answered. Retryable; never stored as a refusal."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def input_hash(packet: dict) -> str:
+    """Stable fingerprint of everything a decision depends on.
+
+    `as_of` and the generated timestamp are excluded: the calendar moving does
+    not change the evidence. The source identities, the extracted facts, the
+    gates, the place vocabulary and the prompt version do.
+    """
+    material = {
+        key: value for key, value in packet.items()
+        if key not in {"input_hash", "as_of"}
+    }
+    blob = json.dumps(material, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _document_metadata(dev_slug: str) -> list[dict]:
+    documents = []
+    for doc in db.get_documents(dev_slug):
+        if not doc.get("publicly_shareable", 1):
+            continue
+        path = str(doc.get("local_path") or "").lower()
+        mime = str(doc.get("mime_type") or "")
+        is_image = mime.startswith("image/") or path.endswith(
+            (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+        )
+        documents.append({
+            "document_id": doc.get("drive_file_id"),
+            "name": doc.get("drive_name"),
+            "type": doc.get("doc_type"),
+            "kind": "image" if is_image else "document",
+            "mime_type": mime or None,
+            "text_chars": doc.get("text_chars"),
+            "md5": doc.get("md5"),
+            "modified": doc.get("modified_time"),
+        })
+    documents.sort(key=lambda item: (str(item.get("type") or ""), str(item.get("name") or "")))
+    return documents
+
+
+def _gate_codes(dev_slug: str, payload: dict) -> list[dict]:
+    from . import operations_service  # local: operations imports the catalog
+
+    result = operations_service.validate_mcp_payload(dev_slug, payload)
+    gates = []
+    for severity, key in (("blocker", "blockers"), ("warning", "warnings")):
+        for item in result.get(key) or []:
+            gates.append({
+                "code": item.get("code"),
+                "field": item.get("field"),
+                "message": item.get("message"),
+                "severity": severity,
+            })
+    return gates
+
+
+def _evidence_date(dev: dict, documents: list[dict]) -> str:
+    """The date the evidence is *as of*, not the date of the review.
+
+    Using today's date would change the input fingerprint every midnight and
+    re-run the model for no new evidence. The newest source modification is the
+    honest anchor; without one, the development row's creation date. A scheduled
+    ageing event (WP4) supplies an explicit date when it wants a new decision.
+    """
+    candidates = []
+    for doc in documents:
+        value = str(doc.get("modified") or "")[:10]
+        if value:
+            candidates.append(value)
+    created = str(dev.get("created_at") or "")[:10]
+    if created:
+        candidates.append(created)
+    return max(candidates) if candidates else _today()
+
+
+def build_packet(dev_slug: str, *, payload: dict | None = None,
+                 as_of: str | None = None) -> dict:
+    """The bounded, fingerprinted input to one listing review."""
+    dev = db.get_development(dev_slug)
+    if not dev:
+        raise ReviewError(f"unknown development: {dev_slug}")
+    if payload is None:
+        payload = catalog.build_payload(dev, include_published=False)
+    structured = payload.get("structured") or {}
+    development = payload.get("development") or {}
+    documents = _document_metadata(dev_slug)
+    evidence_date = as_of or _evidence_date(dev, documents)
+    # Rebuild rather than reuse `payload["typed_facts"]`: the packet needs the
+    # evidence date, not whatever moment the payload was assembled.
+    typed = facts.typed_facts(structured, dev, as_of=evidence_date)
+    geography = payload.get("geography") or places.geography(development, structured)
+    gates = _gate_codes(dev_slug, payload)
+    # The mapping revision the evidence was read under. It is part of the
+    # review identity: a reading made under revision 1 must not be stamped with
+    # revision 2 and look current after a remap.
+    mapping = db.get_current_drive_mapping(dev_slug) or {}
+    try:
+        mapping_revision = (
+            int(mapping["revision"]) if mapping.get("revision") is not None else None
+        )
+    except (KeyError, TypeError, ValueError):
+        mapping_revision = None
+
+    packet = {
+        "dev_slug": dev_slug,
+        "name": development.get("name") or dev.get("name"),
+        "identity": {
+            "slug": dev_slug,
+            "city": development.get("location") or dev.get("location"),
+            "zone": development.get("zone") or dev.get("zone"),
+            "property_type": development.get("property_type") or dev.get("property_type"),
+            "listing_type": development.get("listing_type") or dev.get("status"),
+        },
+        "mapping_revision": mapping_revision,
+        "typed_facts": typed,
+        "geography": geography,
+        "documents": documents,
+        "fact_evidence": structured.get("fact_evidence") or [],
+        "manual_fact_overrides": structured.get("manual_fact_overrides") or {},
+        "media_candidates": [
+            doc for doc in documents if doc.get("kind") == "image"
+        ],
+        "gates": gates,
+        "hard_blockers": [gate for gate in gates if gate["code"] in HARD_GATE_CODES],
+        "place_vocabulary": {
+            "version": geography.get("vocabulary_version"),
+            "cities": [
+                place.label for place in places.default_vocabulary().places("city")
+            ],
+        },
+        "review_version": REVIEW_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "as_of": evidence_date,
+    }
+    packet["input_hash"] = input_hash(packet)
+    return packet
+
+
+def _read_sources(dev_slug: str) -> list[dict]:
+    """Readable document text for the prompt and for quote verification."""
+    sources = []
+    for doc in db.get_documents(dev_slug):
+        if not doc.get("publicly_shareable", 1):
+            continue
+        path = doc.get("text_path")
+        if not path:
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        text = " ".join(text.split())
+        if not text:
+            continue
+        sources.append({
+            "document_id": doc.get("drive_file_id"),
+            "name": str(doc.get("drive_name") or path),
+            "type": str(doc.get("doc_type") or "other"),
+            "text": text,
+        })
+    priority = {"price_list": 0, "availability_map": 0, "brochure": 1,
+                "other": 2, "technical_specs": 3, "financing_plan": 4,
+                "master_plan": 5, "promo": 6, "developer_profile": 8}
+    sources.sort(key=lambda item: (priority.get(item["type"], 9), -len(item["text"])))
+    return sources
+
+
+def _render_sources(sources: list[dict]) -> str:
+    parts, total = [], 0
+    for index, source in enumerate(sources[:_MAX_DOCS], 1):
+        text = source["text"]
+        if len(text) > _HEAD_CHARS + _TAIL_CHARS:
+            text = text[:_HEAD_CHARS] + " [...] " + text[-_TAIL_CHARS:]
+        block = (
+            f"--- DOCUMENT {index}: {source['name']} "
+            f"(type: {source['type']}, id: {source['document_id']})\n{text}"
+        )
+        if total + len(block) > _MAX_TOTAL:
+            break
+        parts.append(block)
+        total += len(block)
+    return "\n\n".join(parts)
+
+
+PROMPT = """You review one property listing before it is published. You decide from
+the documents and the extracted facts below. You never invent a fact, a place or
+a quote.
+
+Return one JSON object and nothing else. It must contain these keys, in this
+order: "decision", "fields", "media", "conflicts", "reason",
+"evidence_requests", "coverage", "confidence". "decision" is required in every
+answer, including when nothing needs correcting.
+
+DECISION
+- "approve": the listing is publishable as extracted.
+- "approve_with_omissions": publishable only if named fields are left out.
+- "needs_evidence": the documents cannot support a publishable listing yet.
+- "refuse": the listing is not a real, identifiable property.
+
+HARD GATES (cannot be approved; a field may be omitted unless the gate says otherwise)
+{hard_gates}
+
+IDENTITY
+{identity}
+
+TYPED FACTS
+{typed_facts}
+
+GEOGRAPHY
+{geography}
+
+RECORDED CONFLICTS
+{conflicts}
+
+Each entry has a typed "status" that is the code's judgement, not yours:
+- "range": variation across proven unit types and layouts (a studio's 20 m² and
+  a one-bedroom's 38 m² are both true). Accept the merged range and never
+  replace it with one unit's value.
+- "equivalent": the same value written differently (`68` and `68.0`).
+- "conflict": the same single-valued fact, or the same unit, metric and date,
+  with different values. Resolve it only with a quote, or leave it unresolved.
+- "scope_unknown": the observation's unit scope could not be proved. Leave it
+  unresolved: do not merge its values into the development range and do not
+  pick a winner.
+
+FACT EVIDENCE
+{fact_evidence}
+
+OPERATOR OVERRIDES
+{overrides}
+
+OPEN GATES
+{gates}
+
+PLACE VOCABULARY (choose a city/neighbourhood from this list or leave it unresolved)
+{places}
+
+MEDIA CANDIDATES (accept or reject each; five files existing is not five suitable photos)
+{media}
+
+DOCUMENTS
+{documents}
+
+FIELDS
+Only return fields you want to correct, omit or leave unresolved. Do not list a
+field you accept unchanged; that is the default. For each such field return:
+  {{"name": "...", "action": "correct|omit|unresolved|propose_correction",
+    "value": <the typed value>, "scope": "development|typology|unit|project",
+    "reason_code": "...", "reason": "...",
+    "evidence": {{"document": "<document id or name>", "quote": "<exact text>",
+                  "locator": {{"page": 1}}}}}}
+Rules:
+- Copy the quote character for character from the document text above. Do not
+  paraphrase, translate, shorten or merge two sentences, and never use "..." or
+  "…". A quote shorter than 12 characters proves nothing.
+- The "document" value must be exactly one document id or file name copied from
+  DOCUMENTS. Never use a section name such as GEOGRAPHY, TYPED FACTS or OPEN
+  GATES, and never join several documents with commas. If you need two
+  documents, return two fields or omit the field.
+- A "correct" value must quote the source document it comes from. A visual
+  locator is optional extra metadata only; it can never replace the quote,
+  because this pipeline renders no page to look at.
+- "slug", "city", "sale_status" and "currency" are identity fields. Never
+  "correct" them: use "propose_correction" with the evidence and a reason.
+- An omission needs a reason_code.
+- Do not turn a deposit, a monthly rent or a price per m² into an asking price.
+- Do not merge interior, terrace, lot and parking areas into one range.
+- A size or bedroom entry whose status is "range" is the development range
+  across unit types; do not correct it to one unit's value. When the status is
+  "scope_unknown", leave the field unresolved rather than choosing a value.
+- A planned delivery date in the past is not proof that the building was
+  completed.
+- If the description reads as a photo caption or an amenity list rather than a
+  description of the property, correct it from the documents or omit it.
+- Use "approve_with_omissions" only when you actually omit at least one field.
+  Otherwise use "approve". Use "needs_evidence" when a required document is
+  missing, and "refuse" only when this is not a real, identifiable property.
+- If OPEN GATES include "price_review", omit the price amount unless a document
+  proves the figure is the asking price. The property can still publish with
+  the price withheld.
+- Five usable images are required. If "images_required" is open, use
+  "needs_evidence" and request images; never approve by omitting the gallery.
+- If no price is stated at all, the listing publishes as price on request:
+  accept the "price_on_request" warning and do not use "needs_evidence" for
+  that reason alone.
+- Output one JSON object only. No markdown, no commentary, and keep it under
+  4000 tokens.
+
+ALSO RETURN
+- "media": [{{"document_id": "...", "action": "accept|reject", "reason": "..."}}]
+- "conflicts": [{{"field": "...", "resolution": "resolved|unresolved",
+                 "value": ..., "reason": "..."}}]
+- "reason": a short overall reason (required for needs_evidence and refuse)
+- "evidence_requests": what document or fact would resolve a needs_evidence
+- "coverage": {{"documents_read": <number>}}
+- "confidence": "high|medium|low"
+"""
+
+
+def _render_prompt(packet: dict, sources: list[dict]) -> str:
+    hard = packet.get("hard_blockers") or []
+    return PROMPT.format(
+        hard_gates=json.dumps(hard, ensure_ascii=False, indent=1) if hard else "none",
+        identity=json.dumps(packet.get("identity"), ensure_ascii=False, indent=1),
+        typed_facts=json.dumps(packet.get("typed_facts"), ensure_ascii=False, indent=1),
+        geography=json.dumps(packet.get("geography"), ensure_ascii=False, indent=1),
+        conflicts=json.dumps(
+            (packet.get("typed_facts") or {}).get("conflicts"), ensure_ascii=False, indent=1,
+        ),
+        fact_evidence=json.dumps(
+            packet.get("fact_evidence"), ensure_ascii=False, indent=1,
+        ),
+        overrides=json.dumps(
+            packet.get("manual_fact_overrides"), ensure_ascii=False, indent=1,
+        ),
+        gates=json.dumps(packet.get("gates"), ensure_ascii=False, indent=1),
+        places=json.dumps(packet.get("place_vocabulary"), ensure_ascii=False, indent=1),
+        media=json.dumps(
+            (packet.get("media_candidates") or [])[:40], ensure_ascii=False, indent=1,
+        ),
+        documents=_render_sources(sources),
+    )
+
+
+def _normalize_quote(value) -> str:
+    """Case-, accent- and whitespace-normalized quote text for matching.
+
+    Punctuation is *preserved*, so a decimal point, comma, minus/hyphen, slash,
+    percent or currency symbol in a number is evidence: "70.5 m2" must not match
+    a document that only says "70 5 m2". The quote still has to be a contiguous
+    substring of the document text.
+    """
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.casefold()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _document_key(name) -> str:
+    """Accent- and punctuation-insensitive file name, extension dropped."""
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.casefold()
+    text = re.sub(r"\.[a-z0-9]{2,5}$", "", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _resolve_document(reference, sources: list[dict]) -> dict | None:
+    key = str(reference or "").strip()
+    if not key:
+        return None
+    for source in sources:
+        if key == str(source.get("document_id") or ""):
+            return source
+    lowered = key.casefold()
+    for source in sources:
+        if lowered == str(source.get("name") or "").casefold():
+            return source
+    # A file name may differ only by accents, punctuation or extension. Accept a
+    # normalized match only when exactly one document has it; two similar names
+    # are exactly the case a quote cannot be attributed across.
+    wanted = _document_key(key)
+    if not wanted:
+        return None
+    matches = [source for source in sources
+               if _document_key(source.get("name")) == wanted]
+    unique = {str(source.get("document_id")): source for source in matches}
+    if len(unique) == 1:
+        return next(iter(unique.values()))
+    return None
+
+
+def _canonical_field_name(name) -> str:
+    """A field name without an addressing prefix, for identity comparisons.
+
+    The model may address a field as `structured.currency`, `development.slug`
+    or `payload.city`. Identity protection must see the field itself, not the
+    spelling of its path.
+    """
+    value = str(name or "").strip().casefold()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("structured.", "development.", "payload."):
+            if value.startswith(prefix):
+                value = value[len(prefix):]
+                changed = True
+    return value.strip()
+
+
+def _numeric_leaves(value) -> list[float]:
+    """Every numeric leaf of a correction value, at any nesting depth.
+
+    A typed `areas` correction is a list of `{kind, min, max}` objects; its
+    numbers are the claim and must be checked against the quote, exactly like a
+    scalar. Booleans and strings are not numbers and carry no claim.
+    """
+    leaves: list[float] = []
+
+    def walk(node):
+        if isinstance(node, bool):
+            return
+        if isinstance(node, (int, float)):
+            leaves.append(float(node))
+        elif isinstance(node, dict):
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+
+    walk(value)
+    return leaves
+
+
+def _validate_evidence(evidence, sources: list[dict], where: str,
+                       errors: list[str]) -> dict | None:
+    if not isinstance(evidence, dict):
+        errors.append(f"{where}: evidence must be an object")
+        return None
+    source = _resolve_document(evidence.get("document"), sources)
+    if source is None:
+        errors.append(f"{where}: evidence names an unknown document")
+        return None
+    quote = " ".join(str(evidence.get("quote") or "").split())
+    locator = evidence.get("locator") if isinstance(evidence.get("locator"), dict) else None
+    if not quote:
+        # There is no renderer in this pipeline, so a page/crop locator cannot
+        # be substantiated by anything a reviewer or auditor can re-read.
+        if locator and any(locator.get(key) for key in ("page", "crop_hash", "region")):
+            errors.append(
+                f"{where}: a visual locator needs a rendered artifact, which "
+                "this pipeline does not produce"
+            )
+        else:
+            errors.append(f"{where}: evidence needs a quote")
+        return None
+    if "..." in quote or "\u2026" in quote:
+        errors.append(
+            f"{where}: the quote elides text; copy one contiguous passage"
+        )
+        return None
+    floor = MIN_NUMERIC_QUOTE_CHARS if re.search(r"\d", quote) else MIN_QUOTE_CHARS
+    if len(quote) < floor:
+        errors.append(f"{where}: the quote is too short to prove anything")
+        return None
+    if _normalize_quote(quote) not in _normalize_quote(source.get("text")):
+        errors.append(f"{where}: the quote does not occur in the named document")
+        return None
+    return {
+        "document_id": source.get("document_id"),
+        "document": source.get("name"),
+        "quote": quote,
+        "locator": locator,
+    }
+
+
+def validate_decision(answer: dict, packet: dict, source_texts: dict[str, str],
+                      *, sources: list[dict] | None = None,
+                      documents: list[dict] | None = None) -> dict:
+    """Validate and normalize one model answer against the packet and sources."""
+    if not isinstance(answer, dict):
+        raise ReviewInvalid(["the answer is not a JSON object"])
+    if sources is None:
+        sources = [
+            {"document_id": key, "name": key, "text": text}
+            for key, text in (source_texts or {}).items()
+        ]
+    documents = documents if documents is not None else sources
+
+    errors: list[str] = []
+    decision = str(answer.get("decision") or "").strip().casefold()
+    if not decision:
+        errors.append("missing decision (one of: " + ", ".join(DECISIONS) + ")")
+    elif decision not in DECISIONS:
+        errors.append(f"unknown decision: {decision!r}")
+
+    fields = []
+    for index, item in enumerate(answer.get("fields") or []):
+        where = f"field[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        name = str(item.get("name") or "").strip()
+        action = str(item.get("action") or "").strip().casefold()
+        if not name:
+            errors.append(f"{where}: missing name")
+            continue
+        if action not in ACTIONS:
+            errors.append(f"{where} ({name}): unknown action {action!r}")
+            continue
+        normalized = {
+            "name": name,
+            "action": action,
+            "value": item.get("value"),
+            "scope": item.get("scope"),
+            "reason_code": item.get("reason_code"),
+            "reason": str(item.get("reason") or "").strip() or None,
+        }
+        if action in {"accept", "correct"} and "value" not in item:
+            errors.append(f"{where} ({name}): {action} needs a value")
+        if action == "correct" and normalized["value"] in (None, "", [], {}):
+            errors.append(f"{where} ({name}): a correction needs a value; use omit instead")
+        if action in {"omit", "unresolved"} and not normalized["reason_code"]:
+            errors.append(f"{where} ({name}): {action} needs a reason_code")
+        if action in {"correct", "propose_correction"}:
+            if _canonical_field_name(name) in IDENTITY_FIELDS and action == "correct":
+                errors.append(
+                    f"{where} ({name}): an identity field needs propose_correction, not correct"
+                )
+            evidence = _validate_evidence(item.get("evidence"), sources, where, errors)
+            normalized["evidence"] = evidence
+            if action == "correct" and evidence:
+                # Every number the correction asserts — a scalar or a leaf of a
+                # typed `areas` list — must occur in the quote. Digit punctuation
+                # is preserved by `_normalize_quote`, so a decimal point is not a
+                # separator.
+                numbers = [
+                    float(raw.replace(",", ""))
+                    for raw in re.findall(r"\d[\d,]*\.?\d*", evidence.get("quote") or "")
+                ]
+                leaves = _numeric_leaves(normalized["value"])
+                if leaves and not all(
+                    any(facts.values_equal(leaf, number) for number in numbers)
+                    for leaf in leaves
+                ):
+                    errors.append(
+                        f"{where} ({name}): the quote does not contain the corrected value"
+                    )
+            if action == "propose_correction" and not normalized["reason"]:
+                errors.append(f"{where} ({name}): propose_correction needs a reason")
+        # `accept`, `omit` and `unresolved` do not need evidence: only a
+        # correction has to prove itself. Evidence attached to an omission is
+        # ignored rather than rejected, because the omission is the claim.
+        fields.append(normalized)
+
+    media = []
+    for index, item in enumerate(answer.get("media") or []):
+        where = f"media[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        action = str(item.get("action") or "").strip().casefold()
+        if action not in MEDIA_ACTIONS:
+            errors.append(f"{where}: unknown action {action!r}")
+            continue
+        source = _resolve_document(item.get("document_id") or item.get("document"), documents)
+        if source is None:
+            errors.append(f"{where}: names an unknown document")
+            continue
+        media.append({
+            "document_id": source.get("document_id"),
+            "action": action,
+            "reason": str(item.get("reason") or "").strip() or None,
+        })
+
+    conflicts = []
+    conflict_status = {
+        item.get("field"): item.get("status")
+        for item in ((packet.get("typed_facts") or {}).get("conflicts") or [])
+        if isinstance(item, dict)
+    }
+    for index, item in enumerate(answer.get("conflicts") or []):
+        where = f"conflict[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        resolution = str(item.get("resolution") or "").strip().casefold()
+        if resolution not in CONFLICT_RESOLUTIONS:
+            errors.append(f"{where}: unknown resolution {resolution!r}")
+            continue
+        # A range is not something to resolve. Keep the typed status rather than
+        # the model's word for it, so a consumer cannot read "resolved" as a
+        # single chosen value. An unknown scope is not resolved either.
+        status = conflict_status.get(item.get("field"))
+        if status in {"range", "scope_variation", "equivalent"}:
+            resolution = "range"
+        elif status in {"scope_unknown", "unresolved"}:
+            resolution = "unresolved"
+        conflicts.append({
+            "field": item.get("field"),
+            "resolution": resolution,
+            "value": item.get("value"),
+            "reason": str(item.get("reason") or "").strip() or None,
+        })
+
+    reason = str(answer.get("reason") or "").strip()
+    raw_requests = answer.get("evidence_requests")
+    if isinstance(raw_requests, str):
+        raw_requests = [raw_requests]
+    requests = [str(item).strip() for item in raw_requests or []
+                if str(item).strip()]
+
+    if decision == "approve" and any(field["action"] == "omit" for field in fields):
+        errors.append("approve cannot omit a field; use approve_with_omissions")
+    if decision == "approve" and packet.get("hard_blockers"):
+        codes = ", ".join(gate["code"] for gate in packet["hard_blockers"])
+        errors.append(f"approve cannot override hard gates: {codes}")
+    if decision == "approve_with_omissions":
+        omitted = {field["name"] for field in fields if field["action"] == "omit"}
+        if not omitted:
+            errors.append("approve_with_omissions needs at least one omission")
+        for gate in packet.get("hard_blockers") or []:
+            if gate["code"] in NON_OMITTABLE_GATES:
+                errors.append(
+                    f"hard gate {gate['code']} cannot be omitted; use needs_evidence"
+                )
+                continue
+            gate_field = str(gate.get("field") or "").split(".")[-1]
+            if gate_field and gate_field not in omitted and gate["code"] != "source_unavailable":
+                errors.append(
+                    f"hard gate {gate['code']} is not addressed by an omission "
+                    f"of {gate_field}"
+                )
+    if decision in {"needs_evidence", "refuse"} and not reason:
+        errors.append(f"{decision} needs a reason")
+    if decision == "needs_evidence" and not requests:
+        errors.append("needs_evidence needs at least one evidence request")
+
+    coverage = answer.get("coverage") if isinstance(answer.get("coverage"), dict) else {}
+    # What was actually put in front of the model, not what it says it read.
+    coverage["documents_read"] = min(len(sources), _MAX_DOCS)
+    confidence = str(answer.get("confidence") or "").strip().casefold() or None
+    if confidence not in {None, "high", "medium", "low"}:
+        errors.append(f"unknown confidence: {confidence!r}")
+
+    if errors:
+        raise ReviewInvalid(errors)
+
+    return {
+        "decision": decision,
+        "fields": fields,
+        "media": media,
+        "conflicts": conflicts,
+        "reason": reason or None,
+        "evidence_requests": requests,
+        "coverage": coverage,
+        "confidence": confidence,
+        "input_hash": packet["input_hash"],
+        "review_version": REVIEW_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "validated_at": _now(),
+    }
+
+
+def _parse_json(text: str | None) -> dict | None:
+    """Parse a model answer that may be fenced or padded with prose."""
+    if not text or not text.strip():
+        return None
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", candidate)
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    try:
+        parsed = json.loads(candidate)
+    except ValueError:
+        start, end = candidate.find("{"), candidate.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        try:
+            parsed = json.loads(candidate[start:end + 1])
+        except ValueError:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _review_providers():
+    """The provider(s) for a reviewer model, when `MCP_REVIEW_MODEL` is set.
+
+    The host chain runs a reasoning model whose thinking consumes the whole
+    output budget on a reviewer-sized prompt; a review therefore needs a model
+    that answers directly. This is a shared pipeline setting, not a per-tenant
+    one, and it leaves every other text call on the host chain.
+    """
+    from . import llm_chain
+
+    model = os.getenv("MCP_REVIEW_MODEL", "").strip()
+    if not model:
+        return None
+    wanted = os.getenv("MCP_REVIEW_PROVIDER", "openrouter").strip().lower()
+    providers = [
+        llm_chain.Provider(name=item.name, base_url=item.base_url,
+                           api_key=item.api_key, model=model)
+        for item in llm_chain.chain()
+        if not wanted or item.name == wanted
+    ]
+    return providers or None
+
+
+def _response_text(response: dict) -> tuple[str, str | None]:
+    """The answer text and finish reason from a chat completion response."""
+    choice = (response.get("choices") or [{}])[0] or {}
+    message = choice.get("message") or {}
+    text = message.get("content") or ""
+    if not text.strip():
+        reasoning = message.get("reasoning_content") or ""
+        start, end = reasoning.find("{"), reasoning.rfind("}")
+        candidate = reasoning[start:end + 1] if start != -1 and end > start else ""
+        try:
+            json.loads(candidate)
+            text = candidate
+        except ValueError:
+            text = ""
+    return text, choice.get("finish_reason")
+
+
+def _complete(prompt: str) -> dict | None:
+    """One model call on the host chain, with room for the reasoning pass.
+
+    The host chain is DeepSeek V4.1 Flash (commandcode, then openrouter, then
+    opencode). It is a reasoning model: an 8,000-token budget stops mid-answer,
+    so the reviewer starts at 32,000 and retries once at 48,000. `None` means no
+    provider answered with something parseable; it is never a refusal.
+    """
+    from . import extractor, llm_chain
+
+    budgets = [REVIEW_MAX_TOKENS]
+    if REVIEW_RETRY_TOKENS > REVIEW_MAX_TOKENS:
+        budgets.append(REVIEW_RETRY_TOKENS)
+
+    providers = _review_providers()
+    if providers:
+        for budget in budgets:
+            try:
+                response, provider = llm_chain.chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    payload={
+                        "max_tokens": budget,
+                        "temperature": 0.0,
+                        "response_format": {"type": "json_object"},
+                    },
+                    timeout=REVIEW_TIMEOUT,
+                    providers=providers,
+                )
+            except llm_chain.LLMUnavailable as exc:
+                log.warning("listing review: %s unavailable (%s)",
+                            ",".join(item.name for item in providers),
+                            str(exc)[:200])
+                return None
+            content, finish = _response_text(response)
+            if not content:
+                log.warning("listing review: %s returned no content at %s tokens "
+                            "(finish=%s)", provider.name, budget, finish)
+                continue
+            parsed = _parse_json(content)
+            if parsed is None:
+                log.warning("listing review: non-JSON answer from %s", provider.name)
+                continue
+            return parsed
+        return None
+
+    for budget in budgets:
+        content, finish = extractor.chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=budget,
+            response_format={"type": "json_object"},
+            timeout=REVIEW_TIMEOUT,
+        )
+        if not content:
+            log.warning("listing review: no content at %s tokens (finish=%s)",
+                        budget, finish)
+            continue
+        parsed = _parse_json(content)
+        if parsed is None:
+            log.warning("listing review: non-JSON answer at %s tokens", budget)
+            continue
+        return parsed
+    return None
+
+
+def _reading_scope(declared, evidence: dict) -> str:
+    """The scope a reading belongs to: the reviewer's, or the evidence's own.
+
+    Only an explicitly stated scope — the decision's own `scope`, or a `scope`/
+    `subject`/`unit_types` key the evidence carries — decides this. A filename
+    is never identity (INV-1), and an unprovable scope is `unknown`: the caller
+    writes no reading rather than guessing `development` (S2).
+    """
+    scope = str(declared or "").strip().casefold()
+    if scope and scope != facts.SCOPE_UNKNOWN:
+        return scope
+    return facts.observation_scope({
+        "scope": evidence.get("scope"),
+        "subject": evidence.get("subject"),
+        "unit_types": evidence.get("unit_types"),
+    })
+
+
+def readings_from_decision(decision: dict, packet: dict) -> list[dict]:
+    """The settled readings a validated decision asks for.
+
+    Only `correct` actions on a readable field become readings. Identity
+    proposals (`propose_correction`) and omissions do not: they need the audited
+    correction path or a publication policy, not a value write.
+    """
+    readings = []
+    range_fields = {
+        str(item.get("field"))
+        for item in (decision or {}).get("conflicts") or []
+        if item.get("resolution") == "range"
+    }
+    documents_by_id = {
+        str(document.get("document_id")): document
+        for document in packet.get("documents") or []
+        if document.get("document_id")
+    }
+
+    def _reading_identity(evidence: dict) -> dict:
+        """Evidence the reading is bound to: source content hash, review input,
+        and the date the reviewed snapshot is as of.
+
+        `db.commit_review` rejects the write when the source content or the
+        review input no longer matches, and never adopts a newer document hash.
+        """
+        document = documents_by_id.get(str(evidence.get("document_id") or ""))
+        return {
+            "source_hash": (document or {}).get("md5"),
+            "review_input_hash": packet.get("input_hash"),
+            "mapping_revision": packet.get("mapping_revision"),
+            "evidence_as_of": packet.get("as_of"),
+        }
+
+    for field in (decision or {}).get("fields") or []:
+        if field.get("action") != "correct":
+            continue
+        name = str(field.get("name") or "").strip()
+        if name.startswith("structured."):
+            name = name.split(".", 1)[1]
+        value = field.get("value")
+        if value is None:
+            continue
+        evidence = field.get("evidence") or {}
+
+        if name in {"areas", "area"}:
+            # The reviewer reports a typed area list; the payload has scalar
+            # fields. Expand it here instead of asking the model to guess the
+            # internal field names.
+            areas = value if isinstance(value, list) else [value]
+            for area in areas:
+                if not isinstance(area, dict):
+                    continue
+                kind = str(area.get("kind") or "unspecified").casefold()
+                if kind == "lot":
+                    low_field, high_field = "lot_area_m2_min", "lot_area_m2_max"
+                elif kind in {"unspecified", "built", "interior", "total"}:
+                    low_field, high_field = "size_m2_min", "size_m2_max"
+                else:
+                    continue
+                if low_field in range_fields or high_field in range_fields:
+                    continue
+                scope = _reading_scope(area.get("scope") or field.get("scope"), evidence)
+                if scope == facts.SCOPE_UNKNOWN:
+                    # Neither the decision nor the evidence proves a scope, so
+                    # there is no identity to write a reading under (INV-1).
+                    continue
+                for field_name, field_value in (
+                    (low_field, area.get("min")),
+                    (high_field, area.get("max")),
+                ):
+                    if field_value is None:
+                        continue
+                    readings.append({
+                        "dev_slug": packet.get("dev_slug"),
+                        "field_name": field_name,
+                        "scope": scope,
+                        "value": field_value,
+                        "source_label": evidence.get("document"),
+                        "source_id": evidence.get("document_id"),
+                        "source_quote": evidence.get("quote"),
+                        "locator": evidence.get("locator") or {},
+                        "method": "review",
+                        "actor": None,
+                        "reading_version": facts.READING_VERSION,
+                        **_reading_identity(evidence),
+                    })
+            continue
+
+        if name not in facts.READABLE_FIELDS or name in range_fields:
+            continue
+        if name in {"bathrooms", "garage_spaces"} and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+        ):
+            # The payload field is a scalar number; a range object or a
+            # free-text count would corrupt it.
+            continue
+        scope = _reading_scope(field.get("scope"), evidence)
+        if scope == facts.SCOPE_UNKNOWN:
+            # Unknown scope is not a settled scope: write nothing, so the field
+            # stays unresolved instead of being guessed as development.
+            continue
+        readings.append({
+            "dev_slug": packet.get("dev_slug"),
+            "field_name": name,
+            "scope": scope,
+            "value": value,
+            "source_label": evidence.get("document"),
+            "source_id": evidence.get("document_id"),
+            "source_quote": evidence.get("quote"),
+            "locator": evidence.get("locator") or {},
+            "method": "review",
+            "actor": None,
+            "reading_version": facts.READING_VERSION,
+            **_reading_identity(evidence),
+        })
+    return readings
+
+
+def _source_documents(packet: dict) -> dict:
+    """The reviewed snapshot as `{document_id: {"md5": ...}}` for the commit."""
+    return {
+        str(document.get("document_id")): {"md5": document.get("md5")}
+        for document in packet.get("documents") or []
+        if document.get("document_id")
+    }
+
+
+def _snapshot_resolved_values(packet: dict) -> dict:
+    """The resolved facts the reviewed packet's own evidence implies.
+
+    Passed to the commit as `record["resolved_values"]` so the whole proposed
+    set is validated against the *reviewed* view, not whatever the catalogue
+    says by the time a replay runs. It uses the same S1 resolver; this is not a
+    second validation layer.
+    """
+    overrides = packet.get("manual_fact_overrides") or {}
+    structured = {
+        "fact_evidence": packet.get("fact_evidence") or [],
+        "manual_fact_overrides": overrides,
+    }
+    return facts.resolve_facts(structured, overrides=overrides)["values"]
+
+
+def review_listing(dev_slug: str, *, apply: bool = False,
+                   apply_readings: bool = False,
+                   as_of: str | None = None, complete=None,
+                   model: str | None = None) -> dict:
+    """Review one listing. Reuses a stored decision for identical input.
+
+    `apply` stores the validated decision; without it the caller gets the
+    decision and nothing is written. A provider outage raises `ReviewUnavailable`
+    and is never stored as a refusal.
+    """
+    packet = build_packet(dev_slug, as_of=as_of)
+    stored = db.get_listing_review_decision(
+        dev_slug, packet["input_hash"], REVIEW_VERSION,
+    )
+    if stored:
+        if not apply_readings:
+            return {**stored, "reused": True}
+        # Replay: a stored decision must repair missing reading writes without
+        # asking the model again. The decision and its readings commit together,
+        # against the snapshot the decision was made from (not current data).
+        decision = stored.get("payload") or {}
+        snapshot = decision.get("packet")
+        if not isinstance(snapshot, dict):
+            snapshot = packet
+        record = {
+            "dev_slug": dev_slug,
+            "input_hash": stored["input_hash"],
+            "review_version": stored["review_version"],
+            "decision": stored["decision"],
+            "payload": decision,
+            "model": stored.get("model"),
+        }
+        readings = readings_from_decision(decision, snapshot)
+        resolved_values = dict(_snapshot_resolved_values(snapshot))
+        for reading in readings:
+            resolved_values[reading["field_name"]] = reading["value"]
+        record["resolved_values"] = resolved_values
+        repaired = db.commit_review(
+            record, readings, source_documents=_source_documents(snapshot),
+        )
+        return {**repaired, "reused": True}
+
+    sources = _read_sources(dev_slug)
+    if not sources:
+        decision = validate_decision({
+            "decision": "needs_evidence",
+            "reason": "no readable source document",
+            "evidence_requests": ["a readable brochure, price list or availability map"],
+            "coverage": {"documents_read": 0},
+        }, packet, {})
+    else:
+        prompt = _render_prompt(packet, sources)
+        answer = (complete or _complete)(prompt)
+        if answer is None:
+            raise ReviewUnavailable(
+                f"no provider answered the review for {dev_slug}"
+            )
+        try:
+            decision = validate_decision(answer, packet, {}, sources=sources,
+                                         documents=packet.get("documents") or sources)
+        except ReviewInvalid as exc:
+            # One bounded repair: show the model why its JSON was rejected.
+            # A second failure is a refusal to produce a valid decision, not a
+            # reason to loop or to store partial work.
+            repair = (
+                prompt
+                + "\n\nYour previous JSON answer was rejected by the validator:\n- "
+                + "\n- ".join(exc.errors)
+                + "\nReturn one corrected JSON object. If you cannot copy a quote"
+                  " exactly, use omit or an evidence request instead."
+            )
+            answer = (complete or _complete)(repair)
+            if answer is None:
+                raise ReviewUnavailable(
+                    f"no provider answered the repair for {dev_slug}"
+                )
+            decision = validate_decision(answer, packet, {}, sources=sources,
+                                         documents=packet.get("documents") or sources)
+
+    record = {
+        "dev_slug": dev_slug,
+        "input_hash": packet["input_hash"],
+        "review_version": REVIEW_VERSION,
+        "decision": decision["decision"],
+        # Store the packet the decision was made from. It is metadata and facts,
+        # not document text, and it lets an auditor recompute the fingerprint.
+        "payload": {**decision, "packet": packet},
+        "model": model,
+        "created_at": _now(),
+    }
+    if apply or apply_readings:
+        if apply_readings:
+            # The decision and its eligible readings commit together: a failed
+            # reading insert leaves neither, and a replay repairs it later. The
+            # commit validates the whole proposed fact set before any write.
+            readings = readings_from_decision(decision, packet)
+            resolved_values = dict(_snapshot_resolved_values(packet))
+            for reading in readings:
+                resolved_values[reading["field_name"]] = reading["value"]
+            record["resolved_values"] = resolved_values
+            stored = db.commit_review(
+                record, readings, source_documents=_source_documents(packet),
+            )
+        else:
+            stored = db.save_listing_review_decision(record)
+        return {**stored, "reused": False}
+    return {**record, "reused": False}
+
+
+def review_state(dev_slug: str) -> dict | None:
+    """The latest stored decision for a development, if any."""
+    stored = db.get_listing_review_decision(dev_slug)
+    if not stored:
+        return None
+    return {
+        "decision": stored["decision"],
+        "review_version": stored["review_version"],
+        "input_hash": stored["input_hash"],
+        "created_at": stored["created_at"],
+        "reason": (stored.get("payload") or {}).get("reason"),
+    }
