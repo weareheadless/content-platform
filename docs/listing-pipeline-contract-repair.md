@@ -547,6 +547,157 @@ Only draft generation and automatic update use the candidate base.
   preview (outside the repo) shows candidate vs approved counts and the
   `pending_review` set, with no live write.
 
+### 3b. Slice S7 — scheduled freshness and delivery
+
+Freshness is already deterministic (`freshness.state_for`) and the price policy is
+settled (dated price kept as last-seen; only unavailable/undated evidence
+withdraws it). What is missing is the scheduler: a listing silently crosses
+90/365 days, or its Drive source disappears, and nothing republishes the notice
+until a person acts. S7 makes that automatic through the existing job mechanism.
+
+Rules:
+
+1. **Reuse the existing scan/scheduler.** One pass over developments with a live
+   consumer link and an approved MCP revision. No second scheduler.
+2. **Classify the diff before writing.** Build the S6 candidate and compare it
+   with the approved revision. Ignore provenance keys (`candidate_basis`,
+   `resolution`, `unresolved`, `evidence_gaps`, `fact_evidence`,
+   `fact_conflicts`, `suppressed_readings`, `applied_readings`, `fact_readings`).
+   A difference confined to freshness-derived fields (`notice`, `noticeEs`,
+   `priceOnRequest`, `priceFrom`, `priceTo`, `priceNote`, `priceHistory`) is a
+   **freshness delta**. Any other difference is a semantic change and is
+   **never** auto-published: report it as `pending_review`.
+3. **Freshness delta → one new approved revision and one delivery**, through the
+   same `publication_deliveries` obligation. Mark the trigger
+   `freshness_ageing`; pin the exact revision; never overwrite a newer one.
+4. **No delta → no revision, no job, no write.**
+5. **Review boundary.** A stored `refuse` decision for the same input blocks the
+   update and is reported. `needs_evidence` does not block a freshness-only
+   update (it asserts no new fact), but it must not add any field.
+6. **Blast-radius control.** A per-run cap (global shell setting, not per
+   tenant), a deterministic idempotency key per (slug, revision, freshness
+   state), and a **dry-run mode that is the default** until explicitly enabled.
+   The dry run reports counts and per-listing reasons without writing.
+7. **Tests:** fresh→stale republishes the notice once and keeps the price;
+   stale→expired (source removed) withdraws the price; unchanged listing is a
+   no-op; a semantic change is skipped as `pending_review`; a refused review is
+   skipped; replay does not duplicate a revision or job; an older revision cannot
+   overwrite a newer one.
+
+**Exit:** a read-only dry-run census (counts only) on the preserved backup, and a
+fixture-verified scheduler path that only writes freshness deltas with delivery
+verification. Enabling it on production is a separate authorization.
+
+### S7 status (2026-12-10, run LISTINGS-S7-2026-12-10-01)
+
+Code present, fixture-verified, **disabled by default** (dry run). No live
+catalogue write, no commit, no worker restart, no publication. The pass is wired
+into the existing hourly scanner (`scanner_service.run_cycle`), so there is no
+second scheduler, no second verifier and no parallel store; it reuses
+`publication_revisions`/`publication_deliveries`, `job_service.enqueue` and
+`operations_service.complete_listing_publication` unchanged.
+
+**Changed paths**
+
+- `mcp_server/freshness_schedule.py` (new): the diff classifier, the eligible-set
+  read, the bounded pass and the counts-only `census()`.
+- `mcp_server/config.py`: two global shell settings —
+  `MCP_FRESHNESS_SCHEDULE_ENABLED` (default `false`) and
+  `MCP_FRESHNESS_SCHEDULE_CAP` (default `25`). Not per tenant.
+- `mcp_server/operations_service.py`: `queue_freshness_update()` — queues the
+  existing `auto_update_listing` workflow with a deterministic key and the
+  approved payload unchanged.
+- `mcp_server/scanner_service.py`: the pass runs after each scanner cycle,
+  wrapped so a failure never fails the source scan.
+- `scripts/run_catalog_jobs.py`: `_run_auto_update_listing` refuses a
+  `freshness_ageing` job whose source revision is no longer the latest.
+- `tests/test_freshness_schedule.py` (new): the seven S7.7 cases plus dry-run,
+  disabled no-op, cap, model-free and delivery-obligation tests (16 tests).
+- this note.
+
+**Exact rules**
+
+- *Diff classifier.* Candidate =
+  `operations_service.build_mcp_generated_payload` (the S6 candidate); approved =
+  `db.get_latest_publication_revision(slug, "mcp")`. A **semantic** difference is
+  any of: a `CANDIDATE_FACT_FIELDS` value that differs, a field the candidate
+  holds `kept_pending_review`, or a Wix `Listings` delivery field outside the
+  freshness set that a write would change. Provenance keys (`candidate_basis`,
+  `resolution`, `unresolved`, `evidence_gaps`, `fact_evidence`, `fact_conflicts`,
+  `suppressed_readings`, `applied_readings`, `fact_readings`) are ignored. A
+  **freshness delta** is a difference confined to `notice`, `noticeEs`,
+  `priceOnRequest`, `priceFrom`, `priceTo`, `priceNote`, `priceHistory`.
+- *Freshness source.* The freshness fields are not in the MCP payload, so the
+  comparison is between the candidate's derived `Listings` fields (current
+  freshness) and the last succeeded `wix` publication **receipt** — the field map
+  the live item actually shows. Without a readable `Listings` receipt the pass
+  reports no delta (conservative). This is the one interpretation a reviewer
+  should check: comparing two MCP payloads under the same (deterministic)
+  freshness state can never see an age change.
+- *Pass.* Per eligible development (active, live `Listings` link, approved MCP
+  revision): no delta → nothing; semantic → `pending_review`; a stored `refuse`
+  decision for the same `listing_review` input hash → `refused`;
+  freshness-only → one `auto_update_listing` job (`trigger: freshness_ageing`)
+  whose `complete_listing_publication` creates one approved revision and one
+  `wix` delivery obligation. `needs_evidence` does not block.
+- *Disabled is a no-op, not a dry run.* With `MCP_FRESHNESS_SCHEDULE_ENABLED`
+  false and no explicit `dry_run`, `run_pass()` returns
+  `{"skipped": "disabled", ...}` **before** building any candidate or delivery
+  field, so the hourly scanner pays nothing for a feature nobody enabled. An
+  explicit `dry_run=True` (the operator census) still runs the full
+  classification and writes nothing.
+- *Bounded.* When enabled, the pass queues at most
+  `MCP_FRESHNESS_SCHEDULE_CAP` updates (one global number). A newer approved
+  revision wins (`queue_freshness_update` and the worker both refuse a superseded
+  source revision). The idempotency key is
+  `freshness:{slug}:{source_revision}:{freshness_state}`; replay returns the same
+  job, and the revision carries the approved payload unchanged so the Wix copy
+  cache key and the investment-brief fingerprint do not move.
+- *Read-only and model-free.* `classify` composes the candidate through
+  `build_mcp_generated_payload` (pure: DB reads and composition) and derives
+  fields through `build_listings_fields` **without** `generated_content`, so the
+  Wix copy writer is never invoked; no `get_or_generate`, no investment-brief
+  run, no provider call.
+
+**Tests.** Focused, sockets denied (`test_freshness`, `test_catalog`,
+`test_operations_service`, `test_publication_deliveries`,
+`test_extraction_versions`, `test_scanner`, `test_freshness_schedule`): 156
+tests, `OK`. Full isolated `unittest discover -s tests`: **1311 tests, `OK`**
+(with the session schema pre-created, as `tests/conftest.py` does under pytest —
+the venv has no pytest, and the documented unittest command does not load
+conftest). 16 of the 1311 are new. No hubspot test failed; the hubspot files in
+this tree use URLs as data, not the network. `test_scanner` covers the legacy
+scanner module, not `run_cycle`, so the scanner wiring itself has no automated
+test.
+
+**Read-only preview** (fresh `sqlite3` online backup of the live catalogue
+outside the repo, `MCP_DATA_DIR` on the copy; counts only, no slug list). Of the
+86 linked + approved listings: **no change 3, freshness-only 8, pending_review
+75, refused 0, errors 0**; eligible by current state fresh 53 / stale 33. Among
+the 8 freshness-only: **1 would gain a price, 0 would lose a price, 5 would
+change a notice** (a notice differs on 31 of the 86 compared, but all but 8 of
+those also carry a semantic difference and are never auto-published). The 75
+pending-review listings are consistent with the S6 preview — 74/86 candidates
+differ from the approved revision in fact-owned fields — so S7 acts only on the
+listings that are quiet.
+
+**Caveats / not done**
+
+- The pass is **not enabled**; production activation is a separate
+  authorization.
+- The freshness revision reuses the approved payload, so the job runs the
+  existing `complete_listing_publication`, including its investment-brief refresh
+  (a cache hit for unchanged facts, but a model call if the brief was never
+  cached). Materializing that draft replaces the current MCP draft, as any
+  publication does.
+- A `wix` delivery that fails after a succeeded freshness job is not retried by
+  the pass; it relies on the existing `dispatch_deliveries` replay path.
+- Casamigo-only listings are out of scope: eligibility requires a live `Listings`
+  link, the only target with a delivery adapter.
+- The scanner pass classifies all eligible listings every hour even in dry run
+  (~1–2 minutes on the live backup). If that cost matters, gate the call on a
+  separate cadence later.
+
 ## 4. Slice S4 — independent validation
 
 S4 status (2026-12-10, run LISTINGS-S4-2026-12-10-01): validated independently;

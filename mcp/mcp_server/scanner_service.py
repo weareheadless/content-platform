@@ -434,6 +434,26 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
             db.heartbeat_scanner_run(run_id, stage="scan_developments", **totals)
 
     scanner.recompute_delivery_statuses()
+    # Scheduled freshness (S7): one bounded pass over live listings whose only
+    # change is the evidence age. It reuses this scanner as the scheduler — no
+    # second loop. When the scheduler is disabled (the default) the call returns
+    # `{"skipped": "disabled"}` immediately: it classifies nothing and writes
+    # nothing, so the hourly cycle pays no cost for a feature nobody enabled. A
+    # failure here is reported, never fatal to the source scan, and never turns a
+    # successful scan into a failed run.
+    freshness_pass = None
+    try:
+        from . import freshness_schedule
+        freshness_pass = freshness_schedule.run_pass()
+        if freshness_pass.get("queued"):
+            db.record_change_event(
+                "freshness_schedule_pass", "info", "scanner",
+                f"Scheduled freshness queued {freshness_pass['queued']} update(s)",
+                run_id=run_id, details={"counts": freshness_pass["counts"]},
+                dedupe_key=f"freshness_schedule_pass:{run_id}",
+            )
+    except Exception:
+        log.exception("scheduled freshness pass failed after scanner run %s", run_id)
     # Keep the canonical Operations inventory synchronized with the source
     # observation that just completed.  The rebuild is isolated from scanner
     # success: a projection problem must not turn a successful Drive scan into
@@ -454,5 +474,6 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
     return {"run_id": run_id, "status": run_status, **totals,
             **listing_totals,
             "auto_updates_queued": auto_updates_queued,
+            "freshness": freshness_pass,
             "developments_observed": len(memberships),
             "seed": seed_summary}

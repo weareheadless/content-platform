@@ -277,6 +277,22 @@ def _run_publish_listing(job: dict) -> dict:
 
 def _run_auto_update_listing(job: dict) -> dict:
     """Apply and publish a source-driven update to an existing live listing."""
+    progress = _job_progress(job)
+    if progress.get("trigger") == "freshness_ageing":
+        # A freshness-only update must never overwrite newer facts with the older
+        # payload it was classified from. If a newer approved revision exists, the
+        # decision is stale: record it and write nothing.
+        source_revision = progress.get("source_revision")
+        latest = db.get_latest_publication_revision(job.get("dev_slug"), "mcp")
+        if (latest is not None and source_revision is not None
+                and int(latest["id"]) != int(source_revision)):
+            return _with_progress(
+                job, stage="freshness_superseded",
+                freshness={"status": "superseded",
+                           "reason": "a newer approved revision exists",
+                           "source_revision": source_revision,
+                           "latest_revision": latest["id"]},
+            )
     return operations_service.complete_listing_publication(job)
 
 

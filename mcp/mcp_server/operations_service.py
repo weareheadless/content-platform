@@ -1899,6 +1899,100 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     return {"status": "queued", "dev_slug": dev_slug, "job": job, "action": action}
 
 
+def queue_freshness_update(dev_slug: str, *, source_revision: int,
+                           freshness_state: str, actor: str = "freshness-scheduler") -> dict:
+    """Queue one freshness-only republish for a live listing (S7).
+
+    The caller has already classified the development
+    (``freshness_schedule.classify``) and confirmed the only difference from the
+    approved revision is freshness-derived. This queues the existing
+    ``auto_update_listing`` workflow, whose ``complete_listing_publication``
+    creates one new approved revision and one ``wix`` delivery obligation through
+    ``create_publication_with_deliveries`` + ``dispatch_deliveries``.
+
+    Two boundaries are enforced here:
+
+    * a newer approved revision wins — if the revision the classification read is
+      no longer the latest, the update is refused as ``superseded`` instead of
+      overwriting newer facts with an older payload;
+    * the revision carries the **approved** payload unchanged, so the delivery's
+      copy cache key does not move and only the freshness fields (notice, price)
+      can change. A freshness delta adds no fact.
+
+    The idempotency key is deterministic per (development, source revision,
+    freshness state): replaying the same decision returns the same job, and a
+    moved state or a newer revision produces a new one.
+    """
+    from . import freshness_schedule
+
+    _dev(dev_slug)
+    latest = db.get_latest_publication_revision(dev_slug, "mcp")
+    if not latest:
+        return {"status": "no_revision", "dev_slug": dev_slug}
+    if source_revision is not None and int(latest["id"]) != int(source_revision):
+        return {"status": "superseded", "dev_slug": dev_slug,
+                "reason": "a newer approved revision exists"}
+    if not live_consumer_items(dev_slug).get("wix"):
+        return {"status": "no_consumer", "dev_slug": dev_slug,
+                "reason": "no live Wix Listings link"}
+    payload = latest.get("payload")
+    if not isinstance(payload, dict) or not payload:
+        return {"status": "blocked", "dev_slug": dev_slug,
+                "reason": "the approved MCP payload is unavailable"}
+
+    key = freshness_schedule.freshness_idempotency_key(
+        dev_slug, source_revision, freshness_state)
+    prior = db.get_job_by_idempotency_key(key)
+    if prior and prior.get("status") in {"queued", "running", "succeeded"}:
+        return {"status": "already_queued", "dev_slug": dev_slug, "job": prior}
+    active = db.get_active_job(AUTOMATIC_LISTING_UPDATE_JOB, dev_slug)
+    if not active:
+        active = db.get_active_job(LISTING_PUBLICATION_JOB, dev_slug)
+    if active:
+        return {"status": "already_active", "dev_slug": dev_slug, "job": active}
+
+    validation = validate_mcp_payload(dev_slug, payload)
+    if not validation.get("valid"):
+        return {"status": "blocked", "dev_slug": dev_slug,
+                "reason": "the approved MCP payload no longer validates"}
+    draft = db.save_publication_draft(
+        dev_slug, "mcp", generated_payload=payload, overrides={},
+        effective_payload=payload, validation_result=validation,
+        content_hash=content_hash(payload), status="ready", actor=actor,
+    )
+    progress = {
+        "workflow": LISTING_PUBLICATION_WORKFLOW,
+        "confirmation": f"{AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX}{dev_slug}",
+        "automatic_update": True,
+        "reason": "freshness_ageing",
+        "trigger": "freshness_ageing",
+        "source_revision": source_revision,
+        "freshness_state": freshness_state,
+        "stage": "queued",
+        "full_republish": False,
+        "mcp_draft_id": draft["id"],
+        "mcp_revision": draft["revision"],
+        "mcp_content_hash": draft["content_hash"],
+        "checkpoints": {},
+    }
+    job = job_service.enqueue(
+        AUTOMATIC_LISTING_UPDATE_JOB, dev_slug, requested_by=actor,
+        progress=progress, idempotency_key=key,
+    )
+    db.record_change_event(
+        "listing_freshness_update_queued", "info", "operations",
+        f"Freshness update queued for {dev_slug}", dev_slug=dev_slug,
+        job_id=job.get("id"),
+        details={"freshness_state": freshness_state, "source_revision": source_revision},
+        dedupe_key=f"listing_freshness_update:{dev_slug}:{source_revision}:{freshness_state}",
+    )
+    status = "queued" if (
+        str(job.get("idempotency_key") or "") == key
+        and job.get("status") == "queued"
+    ) else "already_active"
+    return {"status": status, "dev_slug": dev_slug, "job": job}
+
+
 def queue_listing_review(dev_slug: str, *, actor: str = "operator") -> dict:
     """Queue one durable evidence-backed review of a development's listing.
 

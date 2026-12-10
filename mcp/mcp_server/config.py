@@ -352,6 +352,23 @@ WIX_SPANISH_PUBLISH = os.getenv("MCP_WIX_SPANISH_PUBLISH", "true").lower() == "t
 # old behaviour of refusing to write copy without a source-backed type.
 DEFAULT_LISTING_TYPE = os.getenv("MCP_DEFAULT_LISTING_TYPE", "Presale").strip()
 
+# ── Scheduled freshness (S7) ───────────────────────────────────────────────
+# A listing crosses the 90/365-day thresholds, or its Drive source stops being
+# shared, without any source change; nothing republishes the notice until a
+# person acts. S7 makes that automatic through the existing scanner and delivery
+# obligation, with two global shell settings (never per tenant):
+#
+#   * the pass is a **dry run by default** — it reports what it would change and
+#     writes nothing. Turning it on is one shell setting for the whole fleet.
+#   * a per-run cap bounds the blast radius: at most this many freshness updates
+#     are queued in one scanner cycle. A global number, not a per-listing flag.
+#
+# `MCP_FRESHNESS_SCHEDULE_ENABLED=false` (default) keeps the pass read-only.
+FRESHNESS_SCHEDULE_ENABLED = (
+    os.getenv("MCP_FRESHNESS_SCHEDULE_ENABLED", "false").lower() == "true"
+)
+FRESHNESS_SCHEDULE_CAP = int(os.getenv("MCP_FRESHNESS_SCHEDULE_CAP", "25"))
+
 # ── Pulse wire (MCP-native development feed) ───────────────────────────────
 # Turns catalog change_events into Pulse "development wire" cards. Disabled by
 # default; the generator is safe to run any time because it is watermark-based
