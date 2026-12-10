@@ -22,8 +22,9 @@ class StateFromDateTest(unittest.TestCase):
     def test_three_to_twelve_months_is_stale(self):
         self.assertEqual(freshness.state_from_date("2026-06-01", now=NOW), freshness.STALE)
 
-    def test_over_a_year_is_expired(self):
-        self.assertEqual(freshness.state_from_date("2025-01-01", now=NOW), freshness.EXPIRED)
+    def test_over_a_year_is_stale_because_the_price_is_still_dated(self):
+        """Age marks the price as last-seen; it does not withdraw it."""
+        self.assertEqual(freshness.state_from_date("2025-01-01", now=NOW), freshness.STALE)
 
     def test_no_date_is_expired_not_fresh(self):
         """No dated sheet is the same as not being able to assess the listing."""
@@ -36,14 +37,15 @@ class StateFromDateTest(unittest.TestCase):
 
 
 class VerdictTest(unittest.TestCase):
-    def test_a_verdict_is_withheld_when_evidence_is_expired(self):
+    def test_a_verdict_is_withheld_without_dated_evidence(self):
         """A rating is a claim about the present tense and cannot survive this."""
-        for as_of in ("2025-01-01", None, ""):
+        for as_of in (None, ""):
             self.assertEqual(freshness.state_from_date(as_of, now=NOW), freshness.EXPIRED)
 
     def test_a_stale_listing_keeps_its_analysis_but_is_dated(self):
         text = freshness.STATE_TEXT[freshness.STALE].format(as_of="2026-06-01")
         self.assertIn("2026-06-01", text)
+        self.assertIn("Last seen price", text)
 
 
 class WhyTest(unittest.TestCase):
@@ -70,6 +72,69 @@ class WhyTest(unittest.TestCase):
         self.assertEqual(freshness.notice({"state": freshness.FRESH}), {})
         # A stale state without a date cannot say "as published on".
         self.assertNotIn("{as_of}", freshness.notice({"state": freshness.STALE})["en"])
+
+
+class StateForTest(unittest.TestCase):
+    """Age labels a price as last-seen; it does not withdraw it.
+
+    The one withdrawal path is an unavailable source or an undated sheet: we can
+    date a stale price and say so, but we cannot stand behind a price we cannot
+    date at all.
+    """
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from mcp_server import config, db
+
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB",
+                                  Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        conn = db.get_conn()
+        conn.execute(
+            """INSERT INTO documents
+               (dev_slug, drive_file_id, drive_name, doc_type, modified_time,
+                created_at)
+               VALUES ('d','f1','PRECIOS.pdf','price_list',
+                       '2025-11-01T00:00:00Z','2025-11-01T00:00:00Z')"""
+        )
+        conn.commit()
+        self.db = db
+
+    def test_evidence_over_a_year_is_stale_and_keeps_the_price(self):
+        state = freshness.state_for("d", now=NOW)
+        self.assertEqual(state["state"], freshness.STALE)
+        self.assertTrue(state["price_is_stale"])
+        self.assertFalse(state["verdict_allowed"])
+        self.assertEqual(state["as_of"], "2025-11-01")
+
+    def test_evidence_between_the_thresholds_keeps_its_verdict(self):
+        conn = self.db.get_conn()
+        conn.execute("UPDATE documents SET modified_time='2026-06-01T00:00:00Z'")
+        conn.commit()
+        state = freshness.state_for("d", now=NOW)
+        self.assertEqual(state["state"], freshness.STALE)
+        self.assertTrue(state["verdict_allowed"])
+
+    def test_an_unavailable_source_is_expired(self):
+        self.db.mark_development_source_stale(
+            "d", reason="the folder was removed", as_of="2026-12-01",
+            canonical_source="test",
+        )
+        state = freshness.state_for("d", now=NOW)
+        self.assertEqual(state["state"], freshness.EXPIRED)
+        self.assertFalse(state["verdict_allowed"])
 
 
 if __name__ == "__main__":

@@ -16,11 +16,18 @@ developer stopped sharing" is a fact about a folder we can prove, while
 Three states, and `absent` is not a failure:
 
 - `fresh`   — evidence under 90 days: full analysis, verdict, rating.
-- `stale`   — 3–12 months: the analysis stands, every figure carries its date, and
-              a verdict reads as a position *as of* that date.
-- `expired` — over a year, or no dated sheet: the verdict, rating and price are
-              withdrawn. The page says no recent information is available and
-              asks the reader to contact us for an update.
+- `stale`   — dated evidence older than 90 days: the price is still written,
+              with the date it was last seen and a request to confirm it. The
+              analysis stands as a position *as of* that date; a verdict survives
+              only while the evidence is under a year old.
+- `expired` — the source is unavailable or removed, or there is no dated sheet:
+              we cannot date the price we hold, so no price is asserted. The page
+              says no recent information is available and asks the reader to
+              contact us for an update.
+
+Age never withdraws a price by itself. A price we can date is a last-seen price,
+and saying so is more useful than hiding it; a price we cannot date is not a
+price we can stand behind.
 
 That last state is commercially useful rather than a liability: a listing that
 asks for a current price is a reason to contact.
@@ -34,9 +41,13 @@ from datetime import datetime, timedelta, timezone
 
 from . import db
 
-# The thresholds are the document's, not tuned to today's corpus.
+# The price-freshness threshold is the document's, not tuned to today's corpus.
 FRESH_DAYS = 90
-STALE_DAYS = 365
+# A verdict is a present-tense claim and does not survive this; the *price* does,
+# as a dated last-seen figure (`stale`).
+VERDICT_DAYS = 365
+# Kept as the historical name: callers and docs refer to the one-year horizon.
+STALE_DAYS = VERDICT_DAYS
 
 FRESH = "fresh"
 STALE = "stale"
@@ -53,14 +64,14 @@ EVIDENCE_TYPES = ("price_list", "availability_map", "brochure", "technical_specs
 # merely old, and a cause is exactly what this gate must not assert.
 STATE_TEXT = {
     FRESH: "Prices current.",
-    STALE: ("Prices as published on {as_of}. "
+    STALE: ("Last seen price on {as_of}. "
             "Please contact us to confirm current prices and availability."),
     EXPIRED: ("No recent information is available for this development. "
               "Please contact us for an update."),
 }
 STATE_TEXT_ES = {
     FRESH: "Precios vigentes.",
-    STALE: ("Precios publicados el {as_of}. "
+    STALE: ("Último precio visto el {as_of}. "
             "Contáctanos para confirmar precios y disponibilidad actuales."),
     EXPIRED: ("No hay información reciente de este desarrollo. "
               "Contáctanos para recibir una actualización."),
@@ -156,10 +167,11 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
     age_days = (now - evidence["when"]).days
     if age_days <= FRESH_DAYS:
         state = FRESH
-    elif age_days <= STALE_DAYS:
-        state = STALE
     else:
-        state = EXPIRED
+        # Dated evidence never withdraws the price by itself. It is written as a
+        # last-seen figure and the notice carries its date; only an unavailable
+        # source or an undated sheet reaches `expired`.
+        state = STALE
     return {
         "state": state,
         "as_of": evidence["as_of"],
@@ -169,7 +181,9 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
         "reason": f"newest evidence is {age_days} days old",
         # A verdict is a claim about the present tense; it cannot survive
         # evidence older than a year, and it must not be asserted without one.
-        "verdict_allowed": state != EXPIRED,
+        # The price is different: it is published as a dated last-seen value.
+        "verdict_allowed": age_days <= VERDICT_DAYS,
+        "price_is_stale": state == STALE,
         "text": STATE_TEXT[state].format(as_of=evidence["as_of"]),
         "text_es": STATE_TEXT_ES[state].format(as_of=evidence["as_of"]),
     }
@@ -184,9 +198,7 @@ def state_from_date(as_of: str | None, *, now: datetime | None = None) -> str:
     age_days = (now - when).days
     if age_days <= FRESH_DAYS:
         return FRESH
-    if age_days <= STALE_DAYS:
-        return STALE
-    return EXPIRED
+    return STALE
 
 
 def summary(*, now: datetime | None = None) -> dict:

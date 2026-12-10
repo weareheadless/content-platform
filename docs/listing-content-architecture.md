@@ -1948,21 +1948,26 @@ Independent of the module split, and buildable first.
 
 | Evidence age | Behaviour |
 | --- | --- |
-| Under 90 days | Full analysis, verdict, rating, as today |
-| 3–12 months | Analysis stands, every figure stamped with its date, verdict reads as a position *as of* that date |
-| Over a year, or no dated sheet | **Verdict and rating withdrawn.** The page states it cannot assess this listing until a current price exists, and invites the reader to request one |
+| Under 90 days | Full analysis, verdict, rating, price as current |
+| 90 days – 1 year | Analysis stands, verdict reads as a position *as of* that date; the price is written and marked as last seen on its date |
+| Over a year, source still sharing | The price is **still written** as a last-seen figure with its date; the verdict and rating are withdrawn |
+| Source unavailable/removed, or no dated sheet | **No price is asserted.** The page states it cannot assess this listing and invites the reader to request an update |
 
-Rationale: a rating is a claim about the present tense. It cannot survive a
-two-year-old input. Today 171 listings carry a rating on evidence that is missing
-or over a year old (74 stale, 97 absent, of which 84 rated), which means roughly
-four in ten published listings assert a judgement they cannot support.
+Rationale: a rating is a claim about the present tense and cannot survive a
+two-year-old input. A price is different: if we can date it, publishing it as
+"last seen on <date>" is more honest and more useful than hiding it. Only a price
+we cannot date at all — no sheet, or a source that is gone — is withheld.
+Today 171 listings carry a rating on evidence that is missing or over a year old
+(74 stale, 97 absent, of which 84 rated), which means roughly four in ten
+published listings assert a judgement they cannot support.
 
 This is also commercially useful: those listings become a reason to contact, not a
 silent liability.
 
 Implementation: one predicate over `price-list-updated`, applied to the verdict,
-the rating and the synthesis together, so they cannot disagree about how much they
-know. The page needs a defined "no verdict" state.
+the rating and the displayed price together, so they cannot disagree about how
+much they know. The notice fields (`notice`/`noticeEs`) carry the wording; the
+price fields carry the dated figure. The page needs a defined "no verdict" state.
 
 ---
 

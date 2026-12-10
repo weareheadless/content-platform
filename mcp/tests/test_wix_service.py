@@ -62,6 +62,45 @@ class WixFieldMappingTest(unittest.TestCase):
             "$50,000 - $100,000 USD",
         )
 
+    def _price_payload(self):
+        return {"structured": {
+            "listing_type": "Presale",
+            "price_range": "1,000,000 - 2,000,000 MXN",
+            "currency": "MXN",
+        }}
+
+    def test_a_stale_price_is_written_with_its_last_seen_date(self):
+        dev = {
+            "slug": "manual-villas", "name": "Villas", "location": "Tulum",
+            "status": "Presale", "property_type": "Condo",
+        }
+        stale = {"state": "stale", "as_of": "2025-11-01", "age_days": 397,
+                 "price_is_stale": True, "verdict_allowed": False}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=stale), \
+             mock.patch.object(wix_service.wix_content.currency, "convert",
+                               side_effect=lambda amount, frm, to: amount / 20):
+            fields = wix_service.build_listings_fields(dev, self._price_payload())
+        self.assertIn("priceFrom", fields)
+        self.assertEqual(fields["priceFrom"], 50000.0)
+        self.assertIn("2025-11-01", fields["notice"])
+        self.assertIn("Last seen price", fields["notice"])
+        self.assertFalse(fields.get("priceOnRequest"))
+
+    def test_an_expired_listing_asserts_no_price(self):
+        dev = {
+            "slug": "manual-villas", "name": "Villas", "location": "Tulum",
+            "status": "Presale", "property_type": "Condo",
+        }
+        expired = {"state": "expired", "as_of": None, "verdict_allowed": False}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=expired), \
+             mock.patch.object(wix_service.wix_content.currency, "convert",
+                               side_effect=lambda amount, frm, to: amount / 20):
+            fields = wix_service.build_listings_fields(dev, self._price_payload())
+        self.assertNotIn("priceFrom", fields)
+        self.assertTrue(fields.get("priceOnRequest"))
+
     def test_build_fields_never_adds_investment_analysis(self):
         dev = {
             "slug": "manual-villas", "name": "Villas", "location": "Tulum",
