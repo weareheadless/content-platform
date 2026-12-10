@@ -698,6 +698,79 @@ listings that are quiet.
   (~1–2 minutes on the live backup). If that cost matters, gate the call on a
   separate cadence later.
 
+### 3c. Slice S8 — one approval boundary
+
+S8 status (2026-12-10, run LISTINGS-S8-2026-12-10-01): code present, fixture
+verified. `operations_service.assert_publishable(dev_slug, payload, *, actor,
+allow_incomplete_review=False, override_reason=None)` rebuilds the review input
+identity with `listing_review.build_packet` and reads the exact decision by
+`(dev_slug, input_hash, REVIEW_VERSION)`. `refuse` always raises
+`PublicationReviewBlocked` (a `ValueError` subclass carrying `decision`,
+`reason`, `input_hash`); `needs_evidence` and "no decision" block every automatic
+path and are allowed only by an operator with `allow_incomplete_review=True` and
+a non-empty `override_reason`; `approve`/`approve_with_omissions` are allowed,
+and an omitted field the payload still carries blocks. Every path that creates an
+approved revision or queues a consumer passes through it: `publish_listing` and
+`publish_mcp` (which accept the override fields and carry them into the job),
+`queue_automatic_listing_update` and `queue_freshness_update` (which never
+override and return `review_blocked`), and the workers
+`complete_listing_publication`/`complete_mcp_publication` immediately before the
+revision is created (re-checking, so a review changed after queueing cannot slip
+through). `publication_revisions` gains additive `review_input_hash` /
+`review_decision` / `review_override_reason` (idempotent ALTER), recorded on every
+revision the boundary authorizes. The only other `publication_revisions` writers
+are receipt-only adapter calls (`wix_service.sync_development` and
+`payload_listing` call `db.record_publication` for the `wix`/`casamigo` target
+after a consumer write); they create no `mcp` approval, are invoked only from an
+already-approved revision or an explicit operator sync, and are left as receipts.
+`db.create_publication_revision` has no caller. Focused RUN=235, full RUN=1331.
+
+Census (read-only sqlite backup of the live DB, `MCP_DATA_DIR` on the copy; counts
+only): of the 86 linked+approved listings, **85 have no review decision for the
+current input** and are now blocked for automatic publication; 1 has a stored
+`approve_with_omissions` decision for its payload and is allowed. The freshness
+dry pass has 86 eligible and **8 freshness-only/actionable listings, of which 0
+would queue** — all 8 are blocked by the boundary as `no_review`. The "61 legacy
+listings" figure was not reproduced; the measured number without an approving
+decision for the current input is 85 of 86. No rule was weakened.
+
+Every path that creates an approved revision or queues a consumer must pass the
+same check. Before S8, `publish_listing`, `publish_mcp`, `auto_update_listing`
+and the freshness pass each reached `create_publication_with_deliveries` on their
+own; a refused or `needs_evidence` review, or an omission the candidate
+resurrected, could therefore still publish.
+
+Rules:
+
+1. One function, `operations_service.assert_publishable(dev_slug, payload, *,
+   actor, allow_incomplete_review=False, override_reason=None)`, is the boundary.
+   It rebuilds the current review input identity (`listing_review.build_packet`)
+   and looks up the exact stored decision.
+2. `refuse` → always blocked (`PublicationReviewBlocked`); no override.
+3. `needs_evidence` → blocked; allowed only by an operator with
+   `allow_incomplete_review=True` and a non-empty `override_reason`, recorded.
+4. No decision for this input → blocked for every automatic path; an operator
+   may proceed only with the same explicit override and reason.
+5. `approve` / `approve_with_omissions` → allowed. A field the review omitted must
+   be absent from the payload; if it is present with a value, block.
+6. Every created revision records `review_input_hash`, `review_decision` and any
+   `review_override_reason` (additive columns on `publication_revisions`).
+7. The worker re-checks the boundary immediately before creating the revision, so
+   a review changed after queueing cannot slip through.
+8. No adapter or script may create an approved revision another way. Audit every
+   caller of `create_publication_with_deliveries` / `record_publication` for a
+   consumer target and route it through the boundary.
+
+**Tests:** each entrypoint with `refuse` and `needs_evidence`; override requires
+and records a reason; no review blocks automatic; an approved omission cannot be
+resurrected; a rejected publish leaves no revision, no delivery and no job
+success. The freshness path, which asserts no new fact, still passes only when
+its decision is `approve`/`approve_with_omissions` or the same explicit operator
+override applies.
+
+**Exit:** no entrypoint can publish a refused or unapproved revision, and the
+revision records which review authorized it.
+
 ## 4. Slice S4 — independent validation
 
 S4 status (2026-12-10, run LISTINGS-S4-2026-12-10-01): validated independently;

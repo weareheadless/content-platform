@@ -10,6 +10,11 @@ from unittest import mock
 from mcp_server import db, drive, extract_info, job_service, operations_service, scanner_service
 from mcp_server import config, investment_analysis_service, wix_service
 
+# §3c S8: publishing now requires a stored review decision for the exact payload,
+# or an explicit operator override. These tests exercise other behaviour, so
+# they carry the override a real caller would pass to proceed without one.
+_OVERRIDE = {"allow_incomplete_review": True, "override_reason": "test fixture"}
+
 
 class OperationsDbTest(unittest.TestCase):
     def setUp(self):
@@ -662,7 +667,7 @@ class OperationsDbTest(unittest.TestCase):
         draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
         queued = operations_service.publish_mcp(
             dev["slug"], draft_id=draft["id"], revision=draft["revision"],
-            payload_hash=draft["content_hash"], actor="test",
+            payload_hash=draft["content_hash"], actor="test", **_OVERRIDE,
         )
         result = operations_service.complete_mcp_publication(queued["job"])
         self.assertEqual(result["draft_revision"], draft["revision"])
@@ -678,7 +683,7 @@ class OperationsDbTest(unittest.TestCase):
         draft = operations_service.generate_mcp_draft(dev["slug"], actor="test")
         queued = operations_service.publish_mcp(
             dev["slug"], draft_id=draft["id"], revision=draft["revision"],
-            payload_hash=draft["content_hash"], actor="test",
+            payload_hash=draft["content_hash"], actor="test", **_OVERRIDE,
         )
         operations_service.complete_mcp_publication(queued["job"])
 
@@ -711,9 +716,11 @@ class OperationsDbTest(unittest.TestCase):
         dev = self.add_ready_dev()
         first = operations_service.publish_listing(
             dev["slug"], confirmation="publish-listing:alpha", actor="test",
+            **_OVERRIDE,
         )
         second = operations_service.publish_listing(
             dev["slug"], confirmation="publish-listing:alpha", actor="test",
+            **_OVERRIDE,
         )
 
         self.assertEqual(first["status"], "queued")
@@ -735,7 +742,7 @@ class OperationsDbTest(unittest.TestCase):
         dev = self.add_ready_dev()
         queued = operations_service.publish_listing(
             dev["slug"], confirmation="full-republish:alpha", actor="test",
-            full_republish=True,
+            full_republish=True, **_OVERRIDE,
         )
 
         self.assertEqual(queued["status"], "queued")
@@ -752,7 +759,7 @@ class OperationsDbTest(unittest.TestCase):
         )
         queued = operations_service.publish_listing(
             dev["slug"], confirmation="full-republish:alpha", actor="test",
-            full_republish=True,
+            full_republish=True, **_OVERRIDE,
         )
 
         with mock.patch.object(
@@ -783,7 +790,7 @@ class OperationsDbTest(unittest.TestCase):
         )
         queued = operations_service.publish_listing(
             dev["slug"], confirmation="refresh-overview:alpha", actor="test",
-            refresh_overview=True, sync_wix=False,
+            refresh_overview=True, sync_wix=False, **_OVERRIDE,
         )
 
         with mock.patch.object(
@@ -830,6 +837,7 @@ class OperationsDbTest(unittest.TestCase):
         dev = self.add_ready_dev()
         queued = operations_service.publish_listing(
             dev["slug"], confirmation="publish-listing:alpha", actor="test",
+            **_OVERRIDE,
         )
 
         with mock.patch.object(
@@ -858,6 +866,7 @@ class OperationsDbTest(unittest.TestCase):
         dev = self.add_ready_dev()
         queued = operations_service.publish_listing(
             dev["slug"], confirmation="publish-listing:alpha", actor="test",
+            **_OVERRIDE,
         )
 
         db.upsert_document({
@@ -1122,6 +1131,10 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-1", "revision": 1, "content_hash": "hash-1",
             }},
+        ), mock.patch.object(
+            operations_service, "assert_publishable",
+            return_value={"input_hash": "h", "decision": "approve",
+                          "override_reason": None},
         ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
@@ -1144,6 +1157,10 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-2", "revision": 1, "content_hash": "hash-2",
             }},
+        ), mock.patch.object(
+            operations_service, "assert_publishable",
+            return_value={"input_hash": "h", "decision": "approve",
+                          "override_reason": None},
         ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
@@ -1194,6 +1211,10 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-3", "revision": 1, "content_hash": "hash-3",
             }},
+        ), mock.patch.object(
+            operations_service, "assert_publishable",
+            return_value={"input_hash": "h", "decision": "approve",
+                          "override_reason": None},
         ):
             consumers = operations_service.live_consumer_items(dev["slug"])
             result = operations_service.queue_automatic_listing_update(dev["slug"])

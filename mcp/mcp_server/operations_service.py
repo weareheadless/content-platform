@@ -90,6 +90,25 @@ class PublicationReviewRequired(RuntimeError):
         super().__init__(summary)
 
 
+class PublicationReviewBlocked(ValueError):
+    """The listing review does not authorize this payload (§3c S8).
+
+    Raised by `assert_publishable` at every path that creates an approved
+    revision or queues a consumer. A `ValueError` subclass so existing callers
+    that guard with `ValueError` keep working; the attributes let a caller report
+    the decision and the reason without a traceback.
+    """
+
+    def __init__(self, dev_slug: str, *, decision: str | None, reason: str,
+                 input_hash: str | None = None):
+        self.dev_slug = dev_slug
+        self.decision = decision
+        self.reason = reason
+        self.input_hash = input_hash
+        label = decision or "no_review"
+        super().__init__(f"listing publication blocked ({label}): {reason}")
+
+
 def _now() -> str:
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
@@ -1810,6 +1829,103 @@ def retry_job(job_id: int) -> dict:
     return job_detail(job_id)
 
 
+# ── The one approval boundary (§3c S8) ─────────────────────────────────────
+#
+# A publication revision is an approval. Every path that creates one, or queues a
+# consumer from one, passes through this single check: the listing review's
+# decision for the exact payload being published. `refuse` always blocks;
+# `needs_evidence` and "no decision" block every automatic path and need an
+# explicit, audited operator override with a reason. The check is deterministic
+# (no model call): it rebuilds the review input fingerprint and reads the stored
+# decision.
+
+def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None,
+                       allow_incomplete_review: bool = False,
+                       override_reason: str | None = None) -> dict:
+    """Block a payload no stored review authorizes; return what to record.
+
+    Returns ``{"input_hash", "decision", "override_reason"}`` for the caller to
+    store on the revision. Raises `PublicationReviewBlocked` when the review for
+    this exact input is a refusal, an unoverridden `needs_evidence`, a missing
+    decision, or an `approve_with_omissions` whose omitted field is present in
+    the payload.
+    """
+    from . import listing_review
+
+    packet = listing_review.build_packet(dev_slug, payload=payload)
+    input_hash = packet["input_hash"]
+    reason = str(override_reason or "").strip()
+    override = bool(allow_incomplete_review) and bool(reason)
+    stored = db.get_listing_review_decision(
+        dev_slug, input_hash, listing_review.REVIEW_VERSION,
+    )
+    if not stored:
+        if not override:
+            raise PublicationReviewBlocked(
+                dev_slug, decision=None, input_hash=input_hash,
+                reason="no listing review decision exists for the current input",
+            )
+        return {"input_hash": input_hash, "decision": "operator_override",
+                "override_reason": reason}
+
+    decision = str(stored.get("decision") or "")
+    decision_payload = stored.get("payload") or {}
+    if decision == "refuse":
+        raise PublicationReviewBlocked(
+            dev_slug, decision=decision, input_hash=input_hash,
+            reason=str(decision_payload.get("reason") or "the listing was refused"),
+        )
+    if decision == "needs_evidence":
+        if not override:
+            raise PublicationReviewBlocked(
+                dev_slug, decision=decision, input_hash=input_hash,
+                reason=str(decision_payload.get("reason")
+                           or "the review requires more evidence"),
+            )
+        return {"input_hash": input_hash, "decision": decision,
+                "override_reason": reason}
+    if decision in {"approve", "approve_with_omissions"}:
+        present = _omitted_fields_present(payload, decision_payload)
+        if present:
+            raise PublicationReviewBlocked(
+                dev_slug, decision=decision, input_hash=input_hash,
+                reason=("the review omitted " + ", ".join(sorted(present))
+                        + " but the payload still carries a value"),
+            )
+        return {"input_hash": input_hash, "decision": decision,
+                "override_reason": None}
+    raise PublicationReviewBlocked(
+        dev_slug, decision=decision or None, input_hash=input_hash,
+        reason=f"unknown review decision {decision!r}",
+    )
+
+
+def _omitted_fields_present(payload: dict, decision_payload: dict) -> list[str]:
+    """Fields the review omitted that the payload still carries with a value."""
+    from . import listing_review
+
+    fields = decision_payload.get("fields") if isinstance(decision_payload, dict) else None
+    if not isinstance(fields, list):
+        return []
+    structured = payload.get("structured") if isinstance(payload, dict) else None
+    if not isinstance(structured, dict):
+        structured = {}
+    containers = [structured, payload if isinstance(payload, dict) else {}]
+    present: list[str] = []
+    for item in fields:
+        if not isinstance(item, dict) or str(item.get("action") or "") != "omit":
+            continue
+        name = listing_review._canonical_field_name(item.get("name"))
+        if not name:
+            continue
+        for container in containers:
+            if name in container and container.get(name) not in (None, "", [], {}):
+                if name not in present:
+                    present.append(name)
+                break
+    return present
+
+
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> dict:
     """Queue a source-driven update for a development with a live consumer item.
 
@@ -1860,6 +1976,16 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     draft = preflight.get("mcp_draft")
     if not draft or not draft.get("id"):
         return {"status": "blocked", "dev_slug": dev_slug, "reason": "MCP draft could not be materialized"}
+    # §3c S8: an automatic update never carries an operator override, so it needs
+    # an approving decision for exactly this payload.
+    try:
+        assert_publishable(
+            dev_slug, preflight.get("mcp_effective") or draft.get("effective_payload") or {},
+            actor=actor,
+        )
+    except PublicationReviewBlocked as exc:
+        return {"status": "review_blocked", "dev_slug": dev_slug,
+                "reason": exc.reason, "decision": exc.decision}
 
     confirmation = f"{AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX}{dev_slug}"
     progress = {
@@ -1939,6 +2065,15 @@ def queue_freshness_update(dev_slug: str, *, source_revision: int,
     if not isinstance(payload, dict) or not payload:
         return {"status": "blocked", "dev_slug": dev_slug,
                 "reason": "the approved MCP payload is unavailable"}
+
+    # §3c S8: a freshness pass adds no fact, but it still creates an approved
+    # revision, so it needs an approving decision for the payload it republishes.
+    # The pass never carries an operator override.
+    try:
+        assert_publishable(dev_slug, payload, actor=actor)
+    except PublicationReviewBlocked as exc:
+        return {"status": "review_blocked", "dev_slug": dev_slug,
+                "reason": exc.reason, "decision": exc.decision}
 
     key = freshness_schedule.freshness_idempotency_key(
         dev_slug, source_revision, freshness_state)
@@ -2031,7 +2166,9 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
                     refresh_overview: bool = False,
                     refresh_neighborhood: bool = False,
                     refresh_brochure: bool = False,
-                    sync_wix: bool = True) -> dict:
+                    sync_wix: bool = True,
+                    allow_incomplete_review: bool = False,
+                    override_reason: str | None = None) -> dict:
     """Queue the explicit MCP-to-consumer publication workflow."""
     _dev(dev_slug)
     if full_republish and refresh_overview:
@@ -2068,6 +2205,13 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
     draft = preflight["mcp_draft"]
     if not draft or not draft.get("id"):
         raise ValueError("an MCP draft could not be materialized")
+    # §3c S8: the operator action may carry an explicit, audited override for a
+    # `needs_evidence`/missing review; a refusal still blocks.
+    review = assert_publishable(
+        dev_slug, draft.get("effective_payload") or preflight.get("mcp_effective") or {},
+        actor=actor, allow_incomplete_review=allow_incomplete_review,
+        override_reason=override_reason,
+    )
     progress = {
         "workflow": LISTING_PUBLICATION_WORKFLOW,
         "confirmation": confirmation,
@@ -2077,6 +2221,8 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
         "refresh_neighborhood": bool(refresh_neighborhood),
         "refresh_brochure": bool(refresh_brochure),
         "sync_wix": bool(sync_wix),
+        "allow_incomplete_review": bool(allow_incomplete_review),
+        "override_reason": review.get("override_reason"),
         "mcp_draft_id": draft["id"],
         "mcp_revision": draft["revision"],
         "mcp_content_hash": draft["content_hash"],
@@ -2213,6 +2359,16 @@ def complete_listing_publication(job: dict) -> dict:
                 "already_published": True,
             }
         else:
+            # §3c S8: assert the approval boundary immediately before the
+            # revision is created. The override flags, if any, came from the
+            # operator action that queued this job; the worker re-checks so a
+            # review changed after queueing cannot slip through.
+            assert_publishable(
+                dev_slug, mcp_draft.get("effective_payload") or {},
+                actor=job.get("requested_by"),
+                allow_incomplete_review=bool(progress.get("allow_incomplete_review")),
+                override_reason=progress.get("override_reason"),
+            )
             mcp_publication = complete_mcp_publication(
                 _publication_job_with_progress(
                     job, {
@@ -2258,7 +2414,9 @@ def complete_listing_publication(job: dict) -> dict:
 
 
 def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
-                payload_hash: str, actor: str = "admin") -> dict:
+                payload_hash: str, actor: str = "admin",
+                allow_incomplete_review: bool = False,
+                override_reason: str | None = None) -> dict:
     draft = db.get_publication_draft(dev_slug, "mcp", draft_id=draft_id)
     if not draft:
         raise ValueError("MCP draft not found")
@@ -2269,9 +2427,21 @@ def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
         raise ValueError("MCP draft is blocked: " + "; ".join(
             item["message"] for item in validation_result["blockers"]
         ))
+    # §3c S8: the approval boundary. An operator may override an incomplete
+    # review with a reason; a refusal still blocks.
+    review = assert_publishable(
+        dev_slug, draft["effective_payload"], actor=actor,
+        allow_incomplete_review=allow_incomplete_review,
+        override_reason=override_reason,
+    )
     job = job_service.enqueue(
         "publish_mcp", dev_slug, requested_by=actor,
-        progress={"draft_id": draft_id, "revision": revision, "content_hash": payload_hash},
+        progress={
+            "draft_id": draft_id, "revision": revision,
+            "content_hash": payload_hash,
+            "allow_incomplete_review": bool(allow_incomplete_review),
+            "override_reason": review.get("override_reason"),
+        },
     )
     return {"job": job, "draft": draft}
 
@@ -2300,6 +2470,15 @@ def complete_mcp_publication(job: dict) -> dict:
         }
     # The revision and its delivery obligations are one transaction: a recorded
     # publication always says what is still owed to each consumer.
+    # §3c S8: re-assert the boundary immediately before the revision is created,
+    # so a review that changed after queueing cannot slip through. The override
+    # flags (if any) came from the operator action that queued this job.
+    review = assert_publishable(
+        job["dev_slug"], draft["effective_payload"],
+        actor=job.get("requested_by"),
+        allow_incomplete_review=bool(progress.get("allow_incomplete_review")),
+        override_reason=progress.get("override_reason"),
+    )
     targets = _publication_delivery_targets(job["dev_slug"], draft["effective_payload"])
     created = db.create_publication_with_deliveries(
         job["dev_slug"], "mcp", payload=draft["effective_payload"],
@@ -2309,6 +2488,9 @@ def complete_mcp_publication(job: dict) -> dict:
         draft_id=draft["id"],
         draft_revision=draft["revision"], status="succeeded",
         requested_by=job.get("requested_by"), job_id=job["id"],
+        review_input_hash=review.get("input_hash"),
+        review_decision=review.get("decision"),
+        review_override_reason=review.get("override_reason"),
     )
     revision = created["revision"]
     db.update_publication_draft_status(draft["id"], "published")

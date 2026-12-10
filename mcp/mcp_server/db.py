@@ -838,6 +838,13 @@ def init_db() -> None:
             job_id          INTEGER,
             published_at    TEXT,
             error           TEXT,
+            -- Which listing review authorized this revision (§3c S8). The MCP
+            -- approval boundary records the review input fingerprint and the
+            -- decision it acted on; an operator override that allowed an
+            -- incomplete review is recorded with its reason.
+            review_input_hash      TEXT,
+            review_decision        TEXT,
+            review_override_reason TEXT,
             created_at      TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_publication_revisions_dev
@@ -1389,6 +1396,16 @@ def init_db() -> None:
     for column in ("document_hash", "extractor_version"):
         if extracted_cols and column not in extracted_cols:
             conn.execute(f"ALTER TABLE extracted ADD COLUMN {column} TEXT")
+
+    # Which review authorized a revision (§3c S8). Additive: an older revision
+    # keeps NULL, which reads as "no review recorded", not "approved".
+    revision_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(publication_revisions)").fetchall()}
+    for column in ("review_input_hash", "review_decision",
+                   "review_override_reason"):
+        if revision_cols and column not in revision_cols:
+            conn.execute(
+                f"ALTER TABLE publication_revisions ADD COLUMN {column} TEXT")
 
     # Identity/classification pins on the Wix link. An older database has the
     # link but not the pinned values, so a sync would otherwise start deriving
@@ -6330,7 +6347,11 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
                                  status: str, remote_item_id: str | None,
                                  remote_revision: str | None,
                                  requested_by: str | None, job_id: int | None,
-                                 error: str | None, now: str) -> sqlite3.Row:
+                                 error: str | None, now: str,
+                                 review_input_hash: str | None = None,
+                                 review_decision: str | None = None,
+                                 review_override_reason: str | None = None
+                                 ) -> sqlite3.Row:
     """Insert one revision on an open transaction, reusing an exact one."""
     existing = conn.execute(
         """SELECT * FROM publication_revisions
@@ -6345,12 +6366,14 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
         """INSERT INTO publication_revisions
            (dev_slug, target, draft_id, draft_revision, content_hash, payload_json,
             status, remote_item_id, remote_revision, requested_by, job_id,
-            error, published_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            error, published_at, created_at,
+            review_input_hash, review_decision, review_override_reason)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (dev_slug, target, draft_id, draft_revision, content_hash,
          json.dumps(payload, sort_keys=True), status, remote_item_id,
          remote_revision, requested_by, job_id, error,
-         now if status == "succeeded" else None, now),
+         now if status == "succeeded" else None, now,
+         review_input_hash, review_decision, review_override_reason),
     )
     return conn.execute(
         "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,),
@@ -6369,7 +6392,11 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                                        remote_revision: str | None = None,
                                        requested_by: str | None = None,
                                        job_id: int | None = None,
-                                       error: str | None = None) -> dict:
+                                       error: str | None = None,
+                                       review_input_hash: str | None = None,
+                                       review_decision: str | None = None,
+                                       review_override_reason: str | None = None
+                                       ) -> dict:
     """Create a revision and one delivery obligation per target, atomically.
 
     With `draft_id` the revision is bound to the approved draft (its revision and
@@ -6405,6 +6432,9 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                 status=status, remote_item_id=remote_item_id,
                 remote_revision=remote_revision, requested_by=requested_by,
                 job_id=job_id, error=error, now=now,
+                review_input_hash=review_input_hash,
+                review_decision=review_decision,
+                review_override_reason=review_override_reason,
             )
         else:
             latest = conn.execute(
@@ -6432,6 +6462,9 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                 status=status, remote_item_id=remote_item_id,
                 remote_revision=remote_revision, requested_by=requested_by,
                 job_id=job_id, error=error, now=now,
+                review_input_hash=review_input_hash,
+                review_decision=review_decision,
+                review_override_reason=review_override_reason,
             )
         _insert_deliveries(conn, dev_slug, row["id"], delivery_targets,
                            states=states, errors=errors, now=now)

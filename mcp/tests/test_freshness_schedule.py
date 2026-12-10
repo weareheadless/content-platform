@@ -110,6 +110,22 @@ class _Base(unittest.TestCase):
         )
         conn.commit()
 
+    def _approving_decision(self, payload, *, slug=None, decision="approve"):
+        """Store an approving review decision for this exact payload (§3c S8)."""
+        from mcp_server import listing_review
+
+        slug = slug or self.slug
+        packet = listing_review.build_packet(slug, payload=payload)
+        db.save_listing_review_decision({
+            "dev_slug": slug,
+            "input_hash": packet["input_hash"],
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": decision,
+            "payload": {"decision": decision, "fields": [], "reason": "test"},
+            "model": "test",
+            "created_at": db._now(),
+        })
+
     def _link(self):
         db.save_wix_link(self.slug, site_id=config.WIX_LISTINGS_SITE_ID,
                          collection_id=config.WIX_LISTINGS_COLLECTION,
@@ -127,6 +143,9 @@ class _Base(unittest.TestCase):
         dev = db.get_development(self.slug)
         payload = catalog.build_payload(dev, include_published=False)
         self._approve(payload)
+        # §3c S8: the approved revision is publishable because a review approved
+        # exactly this payload. The freshness pass re-checks this.
+        self._approving_decision(payload)
         return payload
 
     def _receipt_fields(self, payload, *, notice="", price_from=500000,
@@ -315,6 +334,7 @@ class PassTest(_Base):
             {"price_range": "500,000 USD", "currency": "USD"}, "test-model")
         dev = db.get_development("second")
         payload = catalog.build_payload(dev, include_published=False)
+        self._approving_decision(payload, slug="second")
         conn = db.get_conn()
         now = db._now()
         cur = conn.execute(
@@ -356,7 +376,11 @@ class ReviewBoundaryTest(_Base):
         super().setUp()
         self._insert_document(modified_time="2026-06-01T00:00:00Z")
         self._extract({"price_range": "500,000 USD", "currency": "USD"})
-        self.approved = self._fresh_approved()
+        # Approve the revision without storing an approving decision: each test
+        # stores the decision it is about (§3c S8 blocks otherwise).
+        dev = db.get_development(self.slug)
+        self.approved = catalog.build_payload(dev, include_published=False)
+        self._approve(self.approved)
         self._link()
         self._receipt(self._receipt_fields(self.approved, notice=""))
 
@@ -378,7 +402,8 @@ class ReviewBoundaryTest(_Base):
         self.assertEqual(report["counts"].get("refused"), 1)
         self.assertEqual(report["counts"].get("queued", 0), 0)
 
-    def test_a_needs_evidence_decision_does_not_block(self):
+    def test_a_needs_evidence_decision_blocks_the_update(self):
+        """§3c S8: an incomplete review is not an approval for an automatic path."""
         from mcp_server import listing_review
 
         packet = listing_review.build_packet(self.slug)
@@ -394,7 +419,11 @@ class ReviewBoundaryTest(_Base):
         })
         with mock.patch.object(config, "FRESHNESS_SCHEDULE_ENABLED", True):
             report = freshness_schedule.run_pass(slugs=[self.slug], now=NOW)
-        self.assertEqual(report["counts"].get("queued"), 1)
+        self.assertEqual(report["counts"].get("queued", 0), 0)
+        self.assertEqual(report["counts"].get("review_blocked"), 1)
+        self.assertEqual(
+            [j for j in db.list_jobs(dev_slug=self.slug)
+             if j["job_type"] == "auto_update_listing"], [])
 
 
 class SupersessionTest(_Base):

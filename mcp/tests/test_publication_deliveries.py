@@ -276,6 +276,11 @@ class CompletePublicationTest(_DbTest):
             "progress_json": json.dumps({
                 "draft_id": draft["id"], "revision": draft["revision"],
                 "content_hash": draft["content_hash"],
+                # This test exercises the delivery obligations, not the §3c S8
+                # review boundary; carry the operator override a real caller
+                # would pass to proceed without a stored review.
+                "allow_incomplete_review": True,
+                "override_reason": "test fixture",
             }),
         }
         with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
