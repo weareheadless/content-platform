@@ -387,7 +387,11 @@ class ReviewBoundaryTest(_Base):
     def test_a_stored_refusal_skips_the_update(self):
         from mcp_server import listing_review
 
-        packet = listing_review.build_packet(self.slug)
+        # §3d S9: the pass reads decisions for the publishable candidate.
+        packet = listing_review.build_packet(
+            self.slug,
+            payload=operations_service.build_mcp_generated_payload(self.slug),
+        )
         db.save_listing_review_decision({
             "dev_slug": self.slug,
             "input_hash": packet["input_hash"],
@@ -406,7 +410,11 @@ class ReviewBoundaryTest(_Base):
         """§3c S8: an incomplete review is not an approval for an automatic path."""
         from mcp_server import listing_review
 
-        packet = listing_review.build_packet(self.slug)
+        # §3d S9: the pass reads decisions for the publishable candidate.
+        packet = listing_review.build_packet(
+            self.slug,
+            payload=operations_service.build_mcp_generated_payload(self.slug),
+        )
         db.save_listing_review_decision({
             "dev_slug": self.slug,
             "input_hash": packet["input_hash"],

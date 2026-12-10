@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, facts, listing_review
+from mcp_server import config, db, facts, listing_review, operations_service
 
 SOURCES = [{
     "document_id": "d1",
@@ -504,6 +504,16 @@ class ReviewListingTest(unittest.TestCase):
             "identity": {}, "typed_facts": {}, "geography": {},
             "place_vocabulary": {},
         }
+        # §3d S9: `review_listing` now builds the S6 candidate first. These
+        # tests exercise the review loop, not the composition, so it is stubbed.
+        from mcp_server import operations_service
+
+        candidate = mock.patch.object(
+            operations_service, "build_mcp_generated_payload",
+            return_value={"development": {}, "structured": {}},
+        )
+        candidate.start()
+        self.addCleanup(candidate.stop)
 
     def test_no_readable_source_is_a_deterministic_evidence_request(self):
         with mock.patch.object(listing_review, "build_packet", return_value=self.packet), \
@@ -632,6 +642,8 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(packet["mapping_revision"], 3)
 
     def test_apply_stores_the_decision_and_a_repeat_reuses_it(self):
+        from mcp_server import operations_service
+
         packet = {
             "dev_slug": "d", "name": "D", "input_hash": "abc",
             "review_version": listing_review.REVIEW_VERSION,
@@ -642,7 +654,9 @@ class QueueTest(unittest.TestCase):
         answer = {"decision": "approve", "fields": []}
         with mock.patch.object(listing_review, "build_packet", return_value=packet), \
              mock.patch.object(listing_review, "_read_sources", return_value=SOURCES), \
-             mock.patch.object(listing_review, "_complete", return_value=answer):
+             mock.patch.object(listing_review, "_complete", return_value=answer), \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value={"development": {}, "structured": {}}):
             result = listing_review.review_listing("d", apply=True)
         self.assertFalse(result["reused"])
         stored = db.get_listing_review_decision(
@@ -651,7 +665,9 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(stored["decision"], "approve")
 
         with mock.patch.object(listing_review, "build_packet", return_value=packet), \
-             mock.patch.object(listing_review, "_complete") as complete:
+             mock.patch.object(listing_review, "_complete") as complete, \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value={"development": {}, "structured": {}}):
             again = listing_review.review_listing("d", apply=True)
         self.assertTrue(again["reused"])
         complete.assert_not_called()
@@ -674,9 +690,9 @@ class ApplyReadingsTest(unittest.TestCase):
         conn = db.get_conn()
         conn.execute(
             """INSERT INTO documents
-               (dev_slug, drive_file_id, drive_name, doc_type, md5, created_at)
+               (dev_slug, drive_file_id, drive_name, doc_type, md5, local_path, created_at)
                VALUES ('d', 'doc-1', 'brochure.pdf', 'brochure', 'h1',
-                       '2026-12-08T00:00:00+00:00')"""
+                       'docs/doc-1.pdf', '2026-12-08T00:00:00+00:00')"""
         )
         conn.commit()
 
@@ -806,6 +822,173 @@ class ApplyReadingsTest(unittest.TestCase):
             ["stale"],
         )
         self.assertEqual(db.get_active_fact_readings("d"), {})
+
+
+class CandidateReviewTest(unittest.TestCase):
+    """S9 (§3d): the review and the publication boundary speak about one payload."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.update_development_fields("d", {"data_state": "current"})
+        self.text_path = Path(self.dir.name) / "brochure.txt"
+        self.text_path.write_text(
+            "A residential development in Tulum. Unit 3 is available.\n",
+            encoding="utf-8",
+        )
+        db.upsert_document({
+            "dev_slug": "d", "drive_file_id": "d1", "drive_name": "brochure.pdf",
+            "doc_type": "brochure", "md5": "hash-1",
+            "local_path": "docs/brochure.pdf", "text_path": str(self.text_path),
+            "text_chars": 60,
+        })
+        from mcp_server import extract_info
+
+        extract_info.store_extraction(
+            "d", "d1", "brochure",
+            {"price_range": "500,000 USD", "currency": "USD",
+             "description": "A useful description"}, "test",
+        )
+        # The readiness gate has its own tests; the review fixture only needs the
+        # packet to carry no hard blocker so `approve` is a valid answer.
+        self.validate = mock.patch.object(
+            operations_service, "validate_mcp_payload",
+            return_value={"valid": True, "blockers": [], "warnings": [], "checks": {}},
+        )
+        self.validate.start()
+        self.addCleanup(self.validate.stop)
+        # Approve the fresh payload, then re-extract without the price so the
+        # candidate keeps the approved value (a `kept_pending_review` field).
+        approved = operations_service.build_mcp_generated_payload("d")
+        self.assertEqual(approved["structured"]["price_range"], "500,000 USD")
+        db.create_publication_with_deliveries(
+            "d", "mcp", payload=approved, content_hash="hash-1",
+            delivery_targets=[], status="succeeded",
+        )
+        extract_info.store_extraction(
+            "d", "d1", "brochure",
+            {"currency": "USD", "description": "A useful description"}, "test",
+        )
+
+    def _candidate(self):
+        return operations_service.build_mcp_generated_payload("d")
+
+    def _answer(self, decision="approve", **extra):
+        answer = {"decision": decision, "fields": [], "coverage": {"documents_read": 1}}
+        answer.update(extra)
+        return answer
+
+    def test_the_review_hashes_the_candidate_that_assert_publishable_checks(self):
+        candidate = self._candidate()
+        packet = listing_review.build_packet("d", payload=candidate)
+        with mock.patch.object(listing_review, "_complete",
+                               return_value=self._answer("approve")):
+            result = listing_review.review_listing("d", apply=True)
+        self.assertEqual(result["input_hash"], packet["input_hash"])
+        # The same candidate the review approved now authorizes publication.
+        review = operations_service.assert_publishable(
+            "d", self._candidate(), actor="test")
+        self.assertEqual(review["input_hash"], packet["input_hash"])
+        self.assertEqual(review["decision"], "approve")
+
+    def test_a_refusal_from_the_candidate_review_blocks_publication(self):
+        with mock.patch.object(listing_review, "_complete",
+                               return_value=self._answer("refuse",
+                                                         reason="not ours to publish")):
+            listing_review.review_listing("d", apply=True)
+        with self.assertRaises(
+                operations_service.PublicationReviewBlocked) as caught:
+            operations_service.assert_publishable(
+                "d", self._candidate(), actor="test")
+        self.assertEqual(caught.exception.decision, "refuse")
+
+    def test_changing_the_candidate_after_the_review_blocks(self):
+        with mock.patch.object(listing_review, "_complete",
+                               return_value=self._answer("approve")):
+            listing_review.review_listing("d", apply=True)
+        operations_service.assert_publishable(
+            "d", self._candidate(), actor="test")
+
+        from mcp_server import extract_info
+
+        extract_info.store_extraction(
+            "d", "d1", "brochure",
+            {"price_range": "600,000 USD", "currency": "USD",
+             "description": "A useful description"}, "test",
+        )
+        with self.assertRaises(
+                operations_service.PublicationReviewBlocked):
+            operations_service.assert_publishable(
+                "d", self._candidate(), actor="test")
+
+    def test_a_kept_pending_review_field_is_visible_in_packet_and_prompt(self):
+        packet = listing_review.build_packet("d", payload=self._candidate())
+        kept = {item["field"] for item in
+                packet["candidate_basis"]["kept_pending_review"]}
+        self.assertIn("price_range", kept)
+        sources = listing_review._read_sources("d")
+        prompt = listing_review._render_prompt(packet, sources)
+        self.assertIn("price_range", prompt)
+        self.assertIn("kept from the approved revision", prompt)
+
+    def test_the_worker_commits_the_decision_and_readings_atomically(self):
+        answer = {
+            "decision": "approve",
+            "fields": [{
+                "name": "bathrooms", "action": "correct", "value": 3,
+                "scope": "development",
+                "evidence": {"document": "brochure.pdf",
+                             "quote": "Unit 3 is available"},
+            }],
+            "coverage": {"documents_read": 1},
+        }
+        import importlib.util
+
+        worker_path = (Path(__file__).resolve().parent.parent
+                       / "scripts" / "run_catalog_jobs.py")
+        spec = importlib.util.spec_from_file_location("run_catalog_jobs_s9", worker_path)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+
+        with mock.patch.object(listing_review, "_complete", return_value=answer), \
+             mock.patch.object(db, "_save_fact_reading",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                worker._run_listing_review({
+                    "id": 1, "job_type": "listing_review", "dev_slug": "d",
+                    "progress_json": "{}",
+                })
+        # The decision and its readings roll back together: neither survives.
+        self.assertEqual(db.list_listing_review_decisions(), [])
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+    def test_the_worker_review_uses_apply_readings(self):
+        import importlib.util
+
+        worker_path = (Path(__file__).resolve().parent.parent
+                       / "scripts" / "run_catalog_jobs.py")
+        spec = importlib.util.spec_from_file_location("run_catalog_jobs_s9b", worker_path)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        result = {"decision": "approve", "input_hash": "h",
+                  "review_version": listing_review.REVIEW_VERSION, "reused": False}
+        with mock.patch.object(listing_review, "review_listing",
+                               return_value=result) as spy:
+            worker._run_listing_review({
+                "id": 1, "job_type": "listing_review", "dev_slug": "d",
+                "progress_json": "{}",
+            })
+        self.assertIs(spy.call_args.kwargs.get("apply_readings"), True)
 
 
 if __name__ == "__main__":

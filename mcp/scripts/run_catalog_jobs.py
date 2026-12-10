@@ -300,12 +300,15 @@ def _run_listing_review(job: dict) -> dict:
     """Run the evidence-backed reviewer and store its adjudication.
 
     The reviewer never publishes; it writes one append-only decision keyed by
-    the input fingerprint, which the approval path can read later.
+    the candidate's input fingerprint, which the approval path reads later. The
+    decision and its eligible readings commit atomically (`apply_readings=True`),
+    so a correction becomes part of the next candidate; a replay of a stored
+    decision repairs the readings without a model call.
     """
     from mcp_server import listing_review
 
     dev = _development(job)
-    result = listing_review.review_listing(dev["slug"], apply=True)
+    result = listing_review.review_listing(dev["slug"], apply_readings=True)
     return _with_progress(
         job, stage="listing_review_complete",
         listing_review={

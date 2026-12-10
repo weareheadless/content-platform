@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import listing_review  # noqa: E402
+from mcp_server import listing_review, operations_service  # noqa: E402
 
 
 def _print_packet(packet: dict) -> None:
@@ -101,7 +101,12 @@ def main(argv: list[str] | None = None) -> int:
                 _print_decision(result)
                 output[slug] = result
             else:
-                packet = listing_review.build_packet(slug)
+                # §3d S9: the reviewer previews the publishable candidate, the
+                # same payload `assert_publishable` will check.
+                packet = listing_review.build_packet(
+                    slug,
+                    payload=operations_service.build_mcp_generated_payload(slug),
+                )
                 _print_packet(packet)
                 output[slug] = packet
         except listing_review.ReviewInvalid as exc:

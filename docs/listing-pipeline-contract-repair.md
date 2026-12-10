@@ -659,16 +659,22 @@ second scheduler, no second verifier and no parallel store; it reuses
   Wix copy writer is never invoked; no `get_or_generate`, no investment-brief
   run, no provider call.
 
-**Tests.** Focused, sockets denied (`test_freshness`, `test_catalog`,
-`test_operations_service`, `test_publication_deliveries`,
-`test_extraction_versions`, `test_scanner`, `test_freshness_schedule`): 156
-tests, `OK`. Full isolated `unittest discover -s tests`: **1311 tests, `OK`**
-(with the session schema pre-created, as `tests/conftest.py` does under pytest —
-the venv has no pytest, and the documented unittest command does not load
-conftest). 16 of the 1311 are new. No hubspot test failed; the hubspot files in
-this tree use URLs as data, not the network. `test_scanner` covers the legacy
-scanner module, not `run_cycle`, so the scanner wiring itself has no automated
-test.
+**Tests.** Documented runner (`/REAIupdate/reai-venv` `unittest discover -s
+tests`, session schema pre-created because `tests/conftest.py` is pytest-only):
+full suite **1311 tests, `OK`**; focused, sockets denied, seven modules
+(`test_freshness`, `test_catalog`, `test_operations_service`,
+`test_publication_deliveries`, `test_extraction_versions`, `test_scanner`,
+`test_freshness_schedule`) **156 `OK`**; the four modules this correction asked
+for **107 `OK`**. The system `pytest` also runs the repo with `conftest.py`
+(session schema + live-catalog guard): focused four **107 passed**; full suite
+**1309 passed, 2 skipped** once three pre-existing modules are ignored —
+`test_compare`, `test_discovery_tools`, `test_search` fail *collection* under the
+system python with `ModuleNotFoundError: No module named 'mcp.server.mcpserver'`
+(a different MCP-SDK version in that interpreter, unrelated to S7; the venv runs
+them inside the 1311). 16 of the tests are new. No hubspot test failed; the
+hubspot files in this tree use URLs as data, not the network. `test_scanner`
+covers the legacy scanner module, not `run_cycle`, so the scanner wiring itself
+has no automated test.
 
 **Read-only preview** (fresh `sqlite3` online backup of the live catalogue
 outside the repo, `MCP_DATA_DIR` on the copy; counts only, no slug list). Of the
@@ -770,6 +776,96 @@ override applies.
 
 **Exit:** no entrypoint can publish a refused or unapproved revision, and the
 revision records which review authorized it.
+
+### 3d. Slice S9 — review the candidate that will be published
+
+S9 status (2026-12-10, run LISTINGS-S9-2026-12-10-01): implemented; fixture and
+read-only census verified. `listing_review.review_listing` builds the publishable
+candidate first — `operations_service.build_mcp_generated_payload(dev_slug)`,
+imported lazily inside the function to avoid the import cycle — and calls
+`build_packet(dev_slug, payload=candidate)`, storing the decision under that
+candidate's `input_hash`. `assert_publishable` rebuilds exactly that packet from
+the payload it is asked to publish, so one review authorizes one payload. If the
+candidate cannot be built the review raises `ReviewError` and writes nothing: it
+fails closed and never reviews a fallback composition. The packet now carries
+`candidate_basis` (`kept_pending_review`, `withheld`) and `unresolved`, and
+`_render_candidate_review` renders a HELD FROM THE APPROVED REVISION section in
+the prompt, so the reviewer adjudicates the values the candidate kept from the
+approved revision instead of an invisible alternative. `PROMPT_VERSION` is
+`listing-review-prompt-3`; `REVIEW_VERSION` stays `listing-review-1` because the
+decision contract did not change.
+
+The review worker (`scripts/run_catalog_jobs._run_listing_review`) calls
+`review_listing(slug, apply_readings=True)`, so the decision and its eligible
+readings commit together through `db.commit_review`; a failed reading insert
+leaves neither, and a replay of a stored decision still repairs the readings with
+no model call. The two remaining readers that built a packet from the fresh
+composition were repointed at the same candidate: `freshness_schedule.
+_review_refused` (so a stored refusal is matched against the payload that would
+be published, and the pass's `refused` label agrees with the boundary) and the
+`scripts/review_listing.py` preview. `review_state` still reports the latest
+stored decision.
+
+Identity rule: the decision key is `(dev_slug, input_hash, REVIEW_VERSION)`, with
+`input_hash` computed over the candidate packet. Both `review_listing` and
+`assert_publishable` now derive it from `build_mcp_generated_payload(dev_slug)`;
+any change to the candidate — a new extraction, a corrected reading, or an
+operator override that changes a fact the packet covers — changes the hash and
+invalidates the decision, so publication blocks until the listing is reviewed
+again. A copy-only override (for example `description`) does not change the
+packet and stays authorized; a draft override that changes a typed fact
+(`price_range`) makes the draft's effective payload a different identity from the
+candidate, so the candidate's review does not authorize it and only the audited
+operator override on `publish_listing`/`publish_mcp` gets it through. That is
+fail-closed and consistent with "a decision authorizes the payload it reviewed",
+but it means an overridden draft cannot be authorized by a review at all while
+the reviewer builds from the candidate; whether the reviewer should instead build
+from the draft's effective payload is an open question for the next slice, not
+something this slice decided silently.
+
+Census (read-only sqlite backup of the live DB, `MCP_DATA_DIR` on the copy;
+counts only, no model call): of the 86 linked+approved listings the candidate
+built for **86/86 with 0 failures**, the review-side and boundary-side packet
+hashes agreed for **86/86**, and repeated builds gave the same hash (0
+mismatches). `assert_publishable` over the candidates is now `no_review` for
+**86/86**. That includes the single `approve_with_omissions` decision S8 measured
+as allowed: the packet now carries `candidate_basis`/`unresolved` and a new
+`prompt_version`, so every decision taken before S9 is invalid for the current
+identity. The blocked count moved 85→86 because the identity moved, not because
+the rule changed.
+
+S8 exposed a broken loop: the review packet is built from a *fresh* composition,
+but the publishable payload is the S6 candidate (which keeps approved values for
+withheld facts). Their input hashes differ, so no review can ever authorize a
+candidate — measured 85 of 86 live listings blocked with `no_review`.
+
+Rules:
+
+1. `listing_review.review_listing` builds the candidate with
+   `operations_service.build_mcp_generated_payload(dev_slug)` and passes it to
+   `build_packet(dev_slug, payload=candidate)`. The decision is stored under that
+   candidate's input hash, which is exactly what `assert_publishable` rebuilds.
+2. If the candidate cannot be built, the review fails closed with a clear error;
+   it does not fall back to a different composition.
+3. The packet exposes what the candidate withheld/kept (`candidate_basis`) and the
+   unresolved fields, and the prompt renders them, so the reviewer adjudicates
+   the actual publishable facts rather than an invisible alternative.
+4. The review worker applies the decision **and its readings atomically**
+   (`apply_readings=True`), so a correction becomes part of the next candidate.
+5. Bump `PROMPT_VERSION` for the packet/prompt change; do not bump
+   `REVIEW_VERSION` unless the decision contract changes.
+6. Tests: a candidate review's input hash equals the one `assert_publishable`
+   checks; an `approve` authorizes publication of that candidate; a `refuse`
+   blocks it; changing the candidate after the review changes the hash and
+   blocks; a `kept_pending_review` field is visible in the packet/prompt; the
+   worker applies readings atomically.
+
+**Exit:** the review and the publication boundary speak about the same payload.
+The 86 blocked listings are now reviewable; they stay blocked until reviewed or
+explicitly overridden, which is the operational work that follows. This slice
+reviewed none of them — that needs a model call per listing, which this run did
+not make — so nothing became publishable here; what changed is that a review can
+now authorize the payload a listing actually publishes.
 
 ## 4. Slice S4 — independent validation
 

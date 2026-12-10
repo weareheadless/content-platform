@@ -40,7 +40,7 @@ from . import catalog, db, facts, places
 log = logging.getLogger(__name__)
 
 REVIEW_VERSION = "listing-review-1"
-PROMPT_VERSION = "listing-review-prompt-2"
+PROMPT_VERSION = "listing-review-prompt-3"
 
 # The host model is a reasoning model: it spends part of the budget thinking
 # before it writes. 4,000 tokens returned `finish_reason=length` with empty
@@ -229,6 +229,10 @@ def build_packet(dev_slug: str, *, payload: dict | None = None,
         "documents": documents,
         "fact_evidence": structured.get("fact_evidence") or [],
         "manual_fact_overrides": structured.get("manual_fact_overrides") or {},
+        # §3d S9: the publishable candidate's held/unresolved values, so the
+        # reviewer sees the facts it is actually approving, not a fresh view.
+        "candidate_basis": structured.get("candidate_basis") or {},
+        "unresolved": structured.get("unresolved") or [],
         "media_candidates": [
             doc for doc in documents if doc.get("kind") == "image"
         ],
@@ -317,6 +321,9 @@ IDENTITY
 
 TYPED FACTS
 {typed_facts}
+
+HELD FROM THE APPROVED REVISION (the publishable candidate)
+{candidate_review}
 
 GEOGRAPHY
 {geography}
@@ -409,12 +416,53 @@ ALSO RETURN
 """
 
 
+def _render_candidate_review(packet: dict) -> str:
+    """What the publishable candidate held back from the approved revision.
+
+    The candidate keeps an approved value for a fact the fresh composition
+    withheld (`kept_pending_review`) and marks it `pending_review`; the reviewer
+    adjudicates those values, so they are shown explicitly instead of being
+    invisible in the typed facts.
+    """
+    basis = packet.get("candidate_basis") or {}
+    kept = [item for item in (basis.get("kept_pending_review") or [])
+            if isinstance(item, dict)]
+    withheld = [str(item) for item in (basis.get("withheld") or [])]
+    unresolved = [item for item in (packet.get("unresolved") or [])
+                  if isinstance(item, dict)]
+    if not kept and not withheld and not unresolved:
+        return "none"
+    lines = []
+    if kept:
+        lines.append(
+            "kept from the approved revision, pending your review: "
+            + ", ".join(f"{item.get('field')} ({item.get('reason')})" for item in kept)
+        )
+    if withheld:
+        lines.append("the fresh composition withheld: " + ", ".join(withheld))
+    if unresolved:
+        lines.append(
+            "unresolved: "
+            + ", ".join(f"{item.get('field')} "
+                        f"({item.get('reason') or item.get('status')})"
+                        for item in unresolved)
+        )
+    if kept:
+        lines.append(
+            "A value kept from the approved revision is not current evidence: "
+            "approve it only if the documents support it, otherwise correct or "
+            "omit it."
+        )
+    return "\n".join(lines)
+
+
 def _render_prompt(packet: dict, sources: list[dict]) -> str:
     hard = packet.get("hard_blockers") or []
     return PROMPT.format(
         hard_gates=json.dumps(hard, ensure_ascii=False, indent=1) if hard else "none",
         identity=json.dumps(packet.get("identity"), ensure_ascii=False, indent=1),
         typed_facts=json.dumps(packet.get("typed_facts"), ensure_ascii=False, indent=1),
+        candidate_review=_render_candidate_review(packet),
         geography=json.dumps(packet.get("geography"), ensure_ascii=False, indent=1),
         conflicts=json.dumps(
             (packet.get("typed_facts") or {}).get("conflicts"), ensure_ascii=False, indent=1,
@@ -1049,11 +1097,25 @@ def review_listing(dev_slug: str, *, apply: bool = False,
                    model: str | None = None) -> dict:
     """Review one listing. Reuses a stored decision for identical input.
 
+    The packet is built from the S6 candidate (`build_mcp_generated_payload`),
+    the exact payload `assert_publishable` will rebuild, so a decision authorizes
+    the payload that is actually published rather than a fresh composition. If
+    the candidate cannot be built the review fails closed; it never reviews a
+    different composition.
+
     `apply` stores the validated decision; without it the caller gets the
     decision and nothing is written. A provider outage raises `ReviewUnavailable`
     and is never stored as a refusal.
     """
-    packet = build_packet(dev_slug, as_of=as_of)
+    from . import operations_service  # lazy: avoids an import cycle
+
+    try:
+        candidate = operations_service.build_mcp_generated_payload(dev_slug)
+    except Exception as exc:  # noqa: BLE001 - fail closed, never review a fallback
+        raise ReviewError(
+            f"cannot build the publishable candidate for {dev_slug}: {exc}"
+        ) from exc
+    packet = build_packet(dev_slug, payload=candidate, as_of=as_of)
     stored = db.get_listing_review_decision(
         dev_slug, packet["input_hash"], REVIEW_VERSION,
     )

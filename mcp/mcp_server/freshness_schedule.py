@@ -252,16 +252,18 @@ def eligible_developments(*, limit: int | None = None) -> list[dict]:
 
 
 def _review_refused(dev_slug: str) -> bool:
-    """Whether a stored ``refuse`` decision covers this listing's current input.
+    """Whether a stored ``refuse`` decision covers this listing's candidate.
 
-    A refusal is a person saying no to *this* evidence; it blocks the update. A
-    ``needs_evidence`` decision does not: a freshness-only update asserts no new
-    fact, so it is allowed (and it must add no field).
+    The packet is built from the same S6 candidate the review and
+    `assert_publishable` use (§3d S9), so a refusal is matched against the
+    payload that would be published. A refusal blocks the update; any other
+    decision (including ``needs_evidence``) is left to the publication boundary,
+    which needs an approving decision for an automatic path.
     """
     from . import listing_review
 
     try:
-        packet = listing_review.build_packet(dev_slug)
+        packet = listing_review.build_packet(dev_slug, payload=_candidate_payload(dev_slug))
     except Exception:  # noqa: BLE001 - an unbuildable packet is not a refusal
         log.exception("could not build a review packet for %s", dev_slug)
         return False
