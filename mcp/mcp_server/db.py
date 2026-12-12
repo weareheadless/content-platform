@@ -1680,10 +1680,205 @@ def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_idempotency "
         "ON pipeline_jobs(idempotency_key, id DESC)"
     )
+
+    # Listing subject identity (S11). What the row is selling — one unit or a
+    # development — is listing identity, not configuration: additive nullable
+    # columns, one value per row, never a flag or an environment setting.
+    # Existing rows are derived once where that is provable; an operator value
+    # is never overwritten. Down path: `clear_subject_identity(confirm=True)`
+    # (or `UPDATE developments SET subject_kind=NULL, parent_slug=NULL,
+    # unit_code=NULL` and, on SQLite >= 3.35, `ALTER TABLE developments DROP
+    # COLUMN ...`); every consumer treats NULL as "not classified" and derives.
+    for column in SUBJECT_IDENTITY_COLUMNS:
+        if column not in dcols:
+            conn.execute(f"ALTER TABLE developments ADD COLUMN {column} TEXT")
+    backfill_subject_identity(conn=conn)
     conn.commit()
 
 
 # ── Developments ───────────────────────────────────────────────────────────
+
+# Listing subject identity: what a row is selling, and — for a unit — which one.
+SUBJECT_IDENTITY_COLUMNS = ("subject_kind", "parent_slug", "unit_code")
+SUBJECT_KINDS = ("development", "unit")
+
+# A unit code is a letter+digit token (`G01`, `102G`). A bare number is not one:
+# "Alux 33", "Torre 10" and "Mistq Temple 2" are developments and phases, not
+# units, and reading an address or a phase as a unit is how a development would
+# end up publishing one home's asking price.
+_UNIT_CODE_RE = re.compile(r"^(?:[a-z]{1,3}\d{1,4}|\d{1,4}[a-z]{1,2})$", re.IGNORECASE)
+
+
+def unit_code_from_slug(slug: str | None) -> tuple[str, str] | None:
+    """The `(parent_slug, unit_code)` a slug proves, or None.
+
+    `aak-g01` proves unit `G01` of `aak`; `torre-10` proves nothing (10 is a
+    name, not a unit code), and the parent must exist as its own row for the
+    relationship to be a fact rather than a guess.
+    """
+    parts = [part for part in str(slug or "").strip().split("-") if part]
+    if len(parts) < 2:
+        return None
+    code = parts[-1]
+    if not _UNIT_CODE_RE.match(code) or not any(ch.isdigit() for ch in code):
+        return None
+    return "-".join(parts[:-1]), code.upper()
+
+
+def derive_subject_identity(slug: str | None, *,
+                            conn: sqlite3.Connection | None = None) -> dict:
+    """What the row provably sells: a unit of an existing parent, else a development.
+
+    Provable means both a unit-code suffix and a parent row that exists. Anything
+    else is a development, which is the safe default: a development may publish a
+    project price, a misread unit would refuse every price it has.
+    """
+    derived = unit_code_from_slug(slug)
+    if derived:
+        parent_slug, unit_code = derived
+        connection = conn if conn is not None else get_conn()
+        row = connection.execute(
+            "SELECT slug FROM developments WHERE slug = ?", (parent_slug,)
+        ).fetchone()
+        if row:
+            return {"subject_kind": "unit", "parent_slug": parent_slug,
+                    "unit_code": unit_code}
+    return {"subject_kind": "development", "parent_slug": None, "unit_code": None}
+
+
+def subject_identity(dev: dict | str | None) -> dict:
+    """The listing subject of a development row (or slug).
+
+    A stored value wins (it may be an operator's); a row that was never
+    classified is derived, so a database that predates the migration still
+    answers honestly.
+    """
+    row = dev if isinstance(dev, dict) else (get_development(dev) if dev else None)
+    if not row:
+        return {"subject_kind": "development", "parent_slug": None, "unit_code": None}
+    kind = str(row.get("subject_kind") or "").strip().casefold()
+    if kind in SUBJECT_KINDS:
+        return {
+            "subject_kind": kind,
+            "parent_slug": row.get("parent_slug") or None,
+            "unit_code": row.get("unit_code") or None,
+        }
+    return derive_subject_identity(row.get("slug"))
+
+
+def set_development_subject(slug: str, *, subject_kind: str,
+                            parent_slug: str | None = None,
+                            unit_code: str | None = None) -> bool:
+    """Record the operator's answer to "what is this listing selling?"."""
+    kind = str(subject_kind or "").strip().casefold()
+    if kind not in SUBJECT_KINDS:
+        raise ValueError(f"unknown subject kind: {subject_kind!r}")
+    if kind == "unit":
+        if not parent_slug:
+            raise ValueError("a unit subject needs its parent development slug")
+        if not get_development(parent_slug):
+            raise ValueError(f"unknown parent development: {parent_slug}")
+    else:
+        parent_slug = None
+        unit_code = None
+    unit_code = (unit_code or "").strip().upper() or None
+    if kind == "unit" and not unit_code:
+        # The slug usually states the code (`aak-g01` → G01); use it when it
+        # belongs to the parent the operator named.
+        derived = unit_code_from_slug(slug)
+        if derived and derived[0] == parent_slug:
+            unit_code = derived[1]
+    cur = get_conn().execute(
+        "UPDATE developments SET subject_kind = ?, parent_slug = ?, unit_code = ?, "
+        "updated_at = ? WHERE slug = ?",
+        (kind, parent_slug or None, unit_code, _now(), slug),
+    )
+    get_conn().commit()
+    return cur.rowcount > 0
+
+
+def backfill_subject_identity(*, conn: sqlite3.Connection | None = None) -> int:
+    """Derive the subject identity of rows that have never been classified.
+
+    Only NULL rows are written, so a stored (possibly operator) value is never
+    replaced. Idempotent: a second run finds nothing to do.
+    """
+    connection = conn if conn is not None else get_conn()
+    try:
+        rows = connection.execute(
+            "SELECT slug, name FROM developments WHERE subject_kind IS NULL"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return 0
+    updated = 0
+    for row in rows:
+        slug = row[0]
+        derived = derive_subject_identity(slug, conn=connection)
+        cur = connection.execute(
+            "UPDATE developments SET subject_kind = ?, parent_slug = ?, unit_code = ? "
+            "WHERE slug = ? AND subject_kind IS NULL",
+            (derived["subject_kind"], derived["parent_slug"],
+             derived["unit_code"], slug),
+        )
+        updated += cur.rowcount
+    if conn is None:
+        connection.commit()
+    return updated
+
+
+def subject_identity_census(*, conn: sqlite3.Connection | None = None) -> dict:
+    """Verify the subject migration: counts, and what does not line up.
+
+    Read-only. `units_without_parent` and `units_without_code` must be zero; a
+    `code_without_unit` row is a slug that looks like a unit but has no parent
+    row, which is reported (not guessed) so an operator can decide.
+    """
+    connection = conn if conn is not None else get_conn()
+    rows = [dict(row) for row in connection.execute(
+        "SELECT slug, name, subject_kind, parent_slug, unit_code FROM developments"
+    ).fetchall()]
+    counts = {kind: 0 for kind in SUBJECT_KINDS}
+    counts["unclassified"] = 0
+    units_without_parent: list[str] = []
+    units_without_code: list[str] = []
+    code_without_unit: list[str] = []
+    for row in rows:
+        kind = str(row.get("subject_kind") or "").strip().casefold()
+        if kind not in SUBJECT_KINDS:
+            counts["unclassified"] += 1
+        else:
+            counts[kind] += 1
+        if kind == "unit" and not row.get("parent_slug"):
+            units_without_parent.append(row["slug"])
+        if kind == "unit" and not row.get("unit_code"):
+            units_without_code.append(row["slug"])
+        if kind != "unit" and unit_code_from_slug(row["slug"]):
+            code_without_unit.append(row["slug"])
+    return {
+        "total": len(rows),
+        "counts": counts,
+        "units_without_parent": units_without_parent,
+        "units_without_code": units_without_code,
+        "code_without_unit": code_without_unit,
+    }
+
+
+def clear_subject_identity(*, confirm: bool = False) -> int:
+    """Down path for the subject migration: unclassify every row.
+
+    The columns stay (they are additive and nullable); only the derived values
+    are removed, so readers fall back to derivation and an older build ignores
+    them entirely. Refuses unless `confirm=True`.
+    """
+    if not confirm:
+        raise ValueError("clear_subject_identity rewrites identity; pass confirm=True")
+    cur = get_conn().execute(
+        "UPDATE developments SET subject_kind = NULL, parent_slug = NULL, "
+        "unit_code = NULL"
+    )
+    get_conn().commit()
+    return cur.rowcount
+
 
 def upsert_development(dev: dict) -> None:
     """Deprecated compatibility entry point that cannot overwrite canonicals.
@@ -1775,6 +1970,9 @@ def insert_development(dev: dict, *, lifecycle_state: str = "candidate",
 _CANONICAL_DEVELOPMENT_FIELDS = {
     "name", "location", "property_type", "delivery", "zone", "marketer",
     "summary", "price_range", "unit_configs", "status", "last_verified",
+    # Listing subject identity (S11): identity a source may state, and an
+    # operator may correct. Use `set_development_subject` to validate it.
+    "subject_kind", "parent_slug", "unit_code",
     "delivery_date", "delivery_status", "gmaps_lat", "gmaps_lng",
     "gmaps_formatted_address", "gmaps_url", "gmaps_updated_at", "canonical_source",
     "data_state", "archive_reason", "archived_at", "lifecycle_state",
@@ -2187,7 +2385,9 @@ def _save_listing_review_decision(conn: sqlite3.Connection, record: dict) -> dic
 
 
 def commit_review(record: dict, readings: list[dict], *,
-                  source_documents: dict | None = None) -> dict:
+                  source_documents: dict | None = None,
+                  expected_input_hash: str | None = None,
+                  authorized_input_hash=None) -> dict:
     """Persist one review decision and its readings as one atomic candidate.
 
     The commit is the boundary: it validates the whole proposed fact set before
@@ -2200,12 +2400,34 @@ def commit_review(record: dict, readings: list[dict], *,
     when supplied, every review reading's `source_id`/`source_hash` must match
     it. When omitted (the legacy `save_review_with_readings` alias), the review
     reading's own source hash is still checked against the current document.
+
+    A decision that carries corrections authorizes the candidate those
+    corrections produce, not the pre-correction one. Pass both
+    `expected_input_hash` (the review input the decision was made under) and
+    `authorized_input_hash` (a callable measuring the candidate's input hash)
+    and this transaction:
+
+    1. rebuilds the candidate before writing and requires it to still hash to
+       `expected_input_hash`, so a candidate that moved after the review is
+       never authorized by it;
+    2. writes the readings, then measures the corrected candidate and stores the
+       decision under that hash, recording `review_input_hash` (the reviewed
+       candidate) and `authorized_input_hash` (the corrected one) in its payload.
+
+    The callable runs inside the transaction, on the same connection, so it
+    reads the readings this commit just wrote. It must use the same candidate
+    and packet builders the publication boundary uses; it is not a second
+    resolution path.
     """
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        stored = _commit_review(conn, record, readings or [],
-                                source_documents=source_documents)
+        stored = _commit_review(
+            conn, record, readings or [],
+            source_documents=source_documents,
+            expected_input_hash=expected_input_hash,
+            authorized_input_hash=authorized_input_hash,
+        )
         conn.commit()
         return stored
     except Exception:
@@ -2219,7 +2441,9 @@ def save_review_with_readings(record: dict, readings: list[dict]) -> dict:
 
 
 def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict], *,
-                   source_documents: dict | None = None) -> dict:
+                   source_documents: dict | None = None,
+                   expected_input_hash: str | None = None,
+                   authorized_input_hash=None) -> dict:
     """Validate and write one review candidate on an open transaction."""
     from . import facts  # local: the module is pure and this stays cheap
 
@@ -2236,6 +2460,13 @@ def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict],
     if not isinstance(payload, dict):
         raise ValueError("a review commit needs its validated payload")
 
+    expected = str(expected_input_hash or "")
+    measure = authorized_input_hash
+    if bool(expected) != callable(measure):
+        raise ValueError(
+            "authorizing the corrected candidate needs both the expected review "
+            "input hash and a callable that measures the corrected one")
+
     # A competing candidate for the same (dev_slug, input_hash, review_version)
     # is refused, not merged: the stored payload is the reviewed one.
     existing = conn.execute(
@@ -2249,6 +2480,16 @@ def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict],
                 or _canonical_json(stored_payload) != _canonical_json(payload)):
             raise ReviewConflict(
                 "a different review payload already exists for this review input")
+
+    # The decision was made about one candidate. If that candidate is no longer
+    # the current one, the corrections it asks for do not describe the candidate
+    # a removal or a re-extraction produced, so the commit authorizes nothing.
+    if expected:
+        current = str(measure() or "")
+        if current != expected:
+            raise ReviewConflict(
+                "the reviewed candidate changed before its corrections could be "
+                "committed; review it again")
 
     snapshot = source_documents if isinstance(source_documents, dict) else None
     for reading in readings:
@@ -2277,10 +2518,27 @@ def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict],
         (str(reading.get("field_name") or ""), str(reading.get("scope") or "development"))
         for reading in readings if reading.get("field_name")
     }
-    stored = _save_listing_review_decision(conn, record)
+    # Readings first: the corrected candidate can only be measured from them.
     for reading in readings:
         _save_fact_reading(conn, reading, pending_bounds=pending)
-    return stored
+    if measure is None:
+        return _save_listing_review_decision(conn, record)
+
+    authorized = str(measure() or "")
+    if not authorized:
+        raise ValueError("the corrected candidate has no review input hash")
+    if authorized == input_hash:
+        # The corrections do not change what a review compares: one identity.
+        return _save_listing_review_decision(conn, record)
+    return _save_listing_review_decision(conn, {
+        **record,
+        "input_hash": authorized,
+        "payload": {
+            **payload,
+            "review_input_hash": input_hash,
+            "authorized_input_hash": authorized,
+        },
+    })
 
 
 def _candidate_resolved_values(conn: sqlite3.Connection, dev_slug: str,

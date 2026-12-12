@@ -218,14 +218,19 @@ class NeedsEvidenceTest(_Base):
 
 
 class NoReviewTest(_Base):
-    def test_no_review_blocks_the_automatic_path(self):
+    def test_no_review_queues_the_review_instead_of_stopping(self):
         self._link()
         self.assertEqual(
             db.get_listing_review_decision(self.slug, None, None), None)
         result = operations_service.queue_automatic_listing_update(
             self.slug, actor="scanner")
-        self.assertEqual(result["status"], "review_blocked")
-        self.assertIsNone(result["decision"])
+        # A missing decision is a missing step, not a human decision: the chain
+        # hands off to the durable review instead of stopping here.
+        self.assertEqual(result["status"], "review_queued")
+        self.assertFalse(result["already_active"])
+        jobs = [j for j in db.list_jobs(dev_slug=self.slug)
+                if j["job_type"] == operations_service.LISTING_REVIEW_JOB]
+        self.assertEqual([j["id"] for j in jobs], [result["job"]["id"]])
 
     def test_the_operator_override_path_publishes_and_records_it(self):
         draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
@@ -333,6 +338,84 @@ class RecheckTest(_Base):
         job = db.get_job(queued["job"]["id"])
         with self.assertRaises(operations_service.PublicationReviewBlocked):
             operations_service.complete_listing_publication(job)
+        self.assertEqual(self._revisions(), 0)
+
+
+class CorrectionAuthorizationTest(_Base):
+    """§3f (S11): the review that corrects a listing publishes its own result.
+
+    A review with `apply_readings=True` writes the corrections it asked for, so
+    the candidate publication rebuilds afterwards is the *corrected* one. The
+    approving decision must authorize that candidate, or every corrected listing
+    would need a second review before it could publish.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # The reviewer needs a quotable sentence that states the corrected value.
+        (self.storage / "brochure.txt").write_text(
+            "Two bedroom residences from 100,000 USD. Unit 3 is available.\n",
+            encoding="utf-8",
+        )
+
+    def _review(self):
+        answer = {
+            "decision": "approve",
+            "fields": [{
+                "name": "bathrooms", "action": "correct", "value": 3,
+                "scope": "development",
+                "evidence": {"document": "brochure.pdf",
+                             "quote": "Unit 3 is available"},
+            }],
+            "coverage": {"documents_read": 1},
+        }
+        with mock.patch.object(listing_review, "_complete", return_value=answer):
+            return listing_review.review_listing(self.slug, apply_readings=True)
+
+    def test_a_corrected_listing_publishes_without_a_second_review(self):
+        self._link()
+        reviewed = listing_review.build_packet(
+            self.slug,
+            payload=operations_service.build_mcp_generated_payload(self.slug),
+        )["input_hash"]
+        result = self._review()
+        # The identity moved: the candidate publication asserts is the corrected
+        # one, and the decision is stored under it.
+        self.assertNotEqual(result["input_hash"], reviewed)
+        self.assertEqual(result["payload"]["review_input_hash"], reviewed)
+
+        queued = operations_service.publish_listing(
+            self.slug, confirmation="publish-listing:alpha", actor="test")
+        self.assertEqual(queued["status"], "queued")
+        with mock.patch.object(
+                operations_service.investment_analysis_service, "run_stage",
+                return_value={"status": "reused"}):
+            operations_service.complete_listing_publication(
+                db.get_job(queued["job"]["id"]))
+        revision = db.get_latest_publication_revision(self.slug, "mcp")
+        self.assertEqual(revision["review_decision"], "approve")
+        self.assertEqual(revision["review_input_hash"], result["input_hash"])
+
+        # The automatic path agrees, on the same identity.
+        self.assertEqual(
+            db.get_listing_review_decision(
+                self.slug, result["input_hash"], listing_review.REVIEW_VERSION,
+            )["decision"], "approve")
+
+    def test_an_unreviewed_change_after_the_correction_blocks_the_publish(self):
+        self._review()
+        operations_service.assert_publishable(
+            self.slug, operations_service.build_mcp_generated_payload(self.slug),
+            actor="test",
+        )
+        extract_info.store_extraction(
+            self.slug, "brochure", "brochure",
+            {"price_range": "130,000 - 150,000 USD", "currency": "USD",
+             "description": "A useful description", "amenities": []}, "test",
+        )
+        with self.assertRaises(operations_service.PublicationReviewBlocked):
+            operations_service.publish_listing(
+                self.slug, confirmation="publish-listing:alpha", actor="test")
         self.assertEqual(self._revisions(), 0)
 
 

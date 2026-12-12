@@ -76,6 +76,132 @@ class PriceFactTest(unittest.TestCase):
         self.assertEqual(fact.source, "price-list.pdf")
 
 
+class PriceShapeTest(unittest.TestCase):
+    """S11: `shape` is derived once, from the amount text and its count.
+
+    The live audit found 24 `from` prices and 71 ranges published with **no**
+    notion of shape, so every consumer re-inferred it and the Wix field map
+    presented a starting price as an exact asking price (`acacia`).
+    """
+
+    def test_a_single_amount_is_exact(self):
+        self.assertEqual(facts.build_price_fact("MXN 2,600,000").shape, "exact")
+
+    def test_a_from_qualifier_is_not_an_exact_amount(self):
+        fact = facts.build_price_fact("from 3,626,405 MXN")
+        self.assertEqual(fact.shape, "from")
+        self.assertEqual(fact.minimum, 3_626_405)
+        self.assertEqual(fact.maximum, 3_626_405)
+
+    def test_from_to_is_a_range_not_a_from(self):
+        self.assertEqual(
+            facts.build_price_fact("from 2,000,000 to 3,000,000 MXN").shape,
+            "range",
+        )
+
+    def test_two_distinct_amounts_are_a_range(self):
+        self.assertEqual(
+            facts.build_price_fact("2,460,092 - 10,436,205 MXN").shape, "range",
+        )
+
+    def test_spanish_from_qualifier_is_recognised(self):
+        self.assertEqual(facts.build_price_fact("desde 3,626,405 MXN").shape, "from")
+        self.assertEqual(
+            facts.build_price_fact("a partir de $2,500,000 USD").shape, "from",
+        )
+
+    def test_explicit_price_on_request_is_on_request(self):
+        self.assertEqual(
+            facts.build_price_fact("Price on request").shape, "on_request",
+        )
+        self.assertEqual(
+            facts.build_price_fact("Precio a consultar").shape, "on_request",
+        )
+
+    def test_nothing_at_all_is_unknown(self):
+        self.assertEqual(facts.build_price_fact(None).shape, "unknown")
+
+    def test_an_unreadable_text_is_unknown_and_stays_unparsed(self):
+        fact = facts.build_price_fact("Contact for price")
+        self.assertEqual(fact.shape, "unknown")
+        # The gate still treats an unparsed amount as a blocker; shape is typing.
+        self.assertEqual(fact.status, "unparsed")
+
+    def test_shape_survives_the_dict(self):
+        self.assertEqual(
+            facts.build_price_fact("from 1,000,000 USD").as_dict()["shape"], "from",
+        )
+
+
+class PriceSubjectScopeTest(unittest.TestCase):
+    """S11: a price observation whose scope cannot describe the subject is
+    rejected by name, never silently preferred."""
+
+    def _observations(self):
+        project = facts.build_price_fact(
+            "from 3,400,000 MXN", scope="development", source_kind="technical_specs",
+            observed_at="2026-04-14",
+        ).as_dict()
+        project["source_kind"] = "technical_specs"
+        unit = facts.build_price_fact(
+            "MXN 2,600,000", scope="unit", source_kind="operator",
+            currency_evidence="operator", observed_at="2026-10-19",
+        ).as_dict()
+        unit["source_kind"] = "operator"
+        return project, unit
+
+    def test_a_unit_never_resolves_a_project_price(self):
+        project, _ = self._observations()
+        resolved = facts.resolve_price([project], subject_kind="unit")
+        self.assertIsNone(resolved["price"]["amount_min"])
+        self.assertEqual(resolved["price"]["shape"], "on_request")
+        self.assertEqual(resolved["price"]["subject_kind"], "unit")
+        self.assertEqual(resolved["rejected"][0]["reason"], "subject_scope_mismatch")
+        self.assertIn("project price", resolved["reason"])
+        self.assertIn("no price for this unit", resolved["reason"])
+
+    def test_a_development_never_resolves_a_unit_price(self):
+        _, unit = self._observations()
+        resolved = facts.resolve_price([unit], subject_kind="development")
+        self.assertIsNone(resolved["price"]["amount_min"])
+        self.assertEqual(resolved["price"]["shape"], "on_request")
+        self.assertEqual(resolved["rejected"][0]["reason"], "subject_scope_mismatch")
+
+    def test_the_operator_unit_price_beats_a_project_figure(self):
+        project, unit = self._observations()
+        resolved = facts.resolve_price([project, unit], subject_kind="unit")
+        self.assertEqual(resolved["price"]["amount_min"], 2_600_000)
+        self.assertEqual(resolved["price"]["amount_max"], 2_600_000)
+        self.assertEqual(resolved["price"]["currency"], "MXN")
+        self.assertEqual(resolved["price"]["shape"], "exact")
+        self.assertEqual(resolved["price"]["subject_kind"], "unit")
+        self.assertEqual(resolved["price"]["observed_at"], "2026-10-19")
+        self.assertEqual([item["reason"] for item in resolved["rejected"]],
+                         ["subject_scope_mismatch"])
+
+    def test_a_development_keeps_its_project_price(self):
+        project, _ = self._observations()
+        resolved = facts.resolve_price([project], subject_kind="development")
+        self.assertEqual(resolved["price"]["shape"], "from")
+        self.assertEqual(resolved["price"]["amount_min"], 3_400_000)
+        self.assertEqual(resolved["rejected"], [])
+
+    def test_no_observation_is_on_request_with_no_amount(self):
+        resolved = facts.resolve_price([], subject_kind="development")
+        self.assertIsNone(resolved["price"]["amount_min"])
+        self.assertEqual(resolved["price"]["shape"], "unknown")
+
+    def test_resolve_facts_carries_the_typed_price(self):
+        project, unit = self._observations()
+        resolved = facts.resolve_facts(
+            {"price_observations": [project, unit]}, subject_kind="unit",
+        )
+        self.assertEqual(resolved["price"]["amount_min"], 2_600_000)
+        self.assertEqual(resolved["price"]["shape"], "exact")
+        self.assertEqual(resolved["price_rejected"][0]["reason"],
+                         "subject_scope_mismatch")
+
+
 class AreaFactTest(unittest.TestCase):
     def test_normal_range_has_no_issue(self):
         area = facts.build_area_fact("built", 80, 120)

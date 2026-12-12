@@ -50,7 +50,9 @@ class EnsureWixListingFieldsTest(unittest.TestCase):
 
     def test_dry_run_reports_the_missing_field_and_posts_nothing(self):
         result = ensure_fields.ensure(apply=False, logger=lambda *_: None)
-        self.assertEqual(result["planned"], ["priceHistory"])
+        # Every field the adapter emits must be provisioned before a sync: a
+        # field the collection does not have rejects the whole item write.
+        self.assertEqual(result["planned"], ["priceHistory", "priceShape"])
         self.assertEqual(result["created"], [])
         self.assertEqual(result["already_present"], [])
         self.assertEqual(self._methods(),
@@ -58,26 +60,29 @@ class EnsureWixListingFieldsTest(unittest.TestCase):
 
     def test_apply_posts_the_missing_field_to_the_collection(self):
         result = ensure_fields.ensure(apply=True, logger=lambda *_: None)
-        self.assertEqual(result["created"], ["priceHistory"])
+        self.assertEqual(result["created"], ["priceHistory", "priceShape"])
         self.assertEqual(result["planned"], [])
         posts = [call for call in self.calls
                  if call[0] is ensure_fields.wix_service.requests.post]
-        self.assertEqual(len(posts), 1)
-        _, url, body = posts[0]
+        self.assertEqual(len(posts), 2)
         # `create-field` is the call that adds a field; the `/fields`
         # sub-resource answered 404 against the live collection.
+        for _, url, body in posts:
+            self.assertEqual(
+                url,
+                f"{ensure_fields.config.WIX_API_BASE}/data/v2/collections/create-field")
         self.assertEqual(
-            url, f"{ensure_fields.config.WIX_API_BASE}/data/v2/collections/create-field")
-        self.assertEqual(body, {"dataCollectionId": str(ensure_fields.config.WIX_LISTINGS_COLLECTION), "field": {
-            "key": "priceHistory",
-            "displayName": "Price history",
-            "type": "TEXT",
-        }})
+            [call[2]["field"] for call in posts],
+            [{"key": "priceHistory", "displayName": "Price history", "type": "TEXT"},
+             {"key": "priceShape", "displayName": "Price shape", "type": "SHORT_TEXT"}])
+        self.assertEqual(
+            {call[2]["dataCollectionId"] for call in posts},
+            {str(ensure_fields.config.WIX_LISTINGS_COLLECTION)})
 
     def test_apply_is_idempotent_when_the_field_already_exists(self):
-        self.present.append({"key": "priceHistory"})
+        self.present += [{"key": "priceHistory"}, {"key": "priceShape"}]
         result = ensure_fields.ensure(apply=True, logger=lambda *_: None)
-        self.assertEqual(result["already_present"], ["priceHistory"])
+        self.assertEqual(result["already_present"], ["priceHistory", "priceShape"])
         self.assertEqual(result["created"], [])
         self.assertEqual(self._methods(),
                          [ensure_fields.wix_service.requests.get])

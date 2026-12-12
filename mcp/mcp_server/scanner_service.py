@@ -285,6 +285,7 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
     listing_totals = {"images_added": 0, "price_lists_added": 0,
                       "price_lists_changed": 0}
     auto_updates_queued = 0
+    automatic_reviews_queued = 0
     for index, dev in enumerate(targets, start=1):
         mapping = scan_service.mapping_for_scan(dev)
         folder_id = (mapping or {}).get("folder_id") or dev.get("drive_folder_id")
@@ -385,6 +386,10 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                         )
                         if auto_result.get("status") in {"queued", "already_active"}:
                             auto_updates_queued += 1
+                        elif auto_result.get("status") == "review_queued":
+                            # The source change reached the review stage; its
+                            # approving decision re-drives the update itself.
+                            automatic_reviews_queued += 1
                         elif auto_result.get("status") != "unchanged":
                             reason = auto_result.get("reason") or auto_result.get("status") or "unknown"
                             log.warning(
@@ -474,6 +479,7 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
     return {"run_id": run_id, "status": run_status, **totals,
             **listing_totals,
             "auto_updates_queued": auto_updates_queued,
+            "automatic_reviews_queued": automatic_reviews_queued,
             "freshness": freshness_pass,
             "developments_observed": len(memberships),
             "seed": seed_summary}

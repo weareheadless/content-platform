@@ -988,6 +988,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "as_of": link.get("as_of"),
         }
 
+    subject = db.subject_identity(dev)
     return {
         "development": {
             "name": dev.get("name"),
@@ -1002,8 +1003,15 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "listing_type": listing_type,
             "last_verified": dev.get("last_verified"),
             "summary": dev.get("summary"),
-            "price_range": dev.get("price_range"),
+            # The same resolved price fact the structured view carries: a
+            # subject that may not state an amount shows none, and the display
+            # text is derived from the typed fact, never from the row.
+            "price_range": structured.get("price_range"),
             "unit_configs": dev.get("unit_configs"),
+            # Listing subject identity (S11): what this row is selling.
+            "subject_kind": subject.get("subject_kind"),
+            "parent_slug": subject.get("parent_slug"),
+            "unit_code": subject.get("unit_code"),
             # The asking price as published over time (mcp_server/price_history).
             # Empty when nothing has been approved yet; a consumer shows the
             # evolution only when there is more than one point to show.
@@ -1157,6 +1165,26 @@ def build_candidate_payload(dev_slug: str) -> dict:
         structured[field] = value
         if field in _CANDIDATE_MIRRORED_FIELDS:
             payload[field] = value
+        if field == "price_range":
+            # The kept string must not outlive the fact it came from: keep the
+            # approved typed price beside it, so the delivered qualifier and
+            # amounts are the ones the approved revision published.
+            approved_price = approved_structured.get("price")
+            if isinstance(approved_price, dict) and approved_price.get("shape"):
+                structured["price"] = dict(approved_price)
+            else:
+                structured["price"] = facts.structured_price({
+                    "price_range": value,
+                    "currency": approved_structured.get("currency"),
+                    "currency_source": approved_structured.get("currency_source"),
+                    "listing_type": approved_structured.get("listing_type"),
+                })
+            # `currency` is its own fact-owned field and is recorded by its own
+            # iteration; only the price fact (which carries its currency) is
+            # replaced here.
+            development = payload.get("development")
+            if isinstance(development, dict):
+                development["price_range"] = value
         resolution[field] = {
             "kind": "approved_pending_review",
             "reason": reason,
@@ -1453,6 +1481,7 @@ def _build_structured(slug: str, documents: list[dict],
 
     price_list_exts = [e for e in extractions if _extraction_type(e) == "price_list"]
     priced_exts = [e for e in price_list_exts if e["data"].get("price_range")]
+    best_price_ext = None
     if priced_exts:
         # A development that publishes both a peso and a dollar sheet must use
         # the dollar one: the listing is quoted in USD, so taking the newer peso
@@ -1460,21 +1489,24 @@ def _build_structured(slug: str, documents: list[dict],
         # showed 253,256-451,224 USD against a 275,000-489,964 USD sheet; torre-10
         # showed one converted unit instead of the peso range). Only when there is
         # no dollar sheet does the newest priced sheet decide.
-        best_ext = _preferred_price_list(priced_exts, _modified)
-        price_list = best_ext["data"]
+        best_price_ext = _preferred_price_list(priced_exts, _modified)
+        price_list = best_price_ext["data"]
     else:
         price_list = price_list_exts[0]["data"] if price_list_exts else None
-    avail_maps = [e["data"] for e in extractions
-                  if _extraction_type(e) == "availability_map"]
-    avail_map = next((a for a in avail_maps if a.get("price_range")), None) \
-        or (avail_maps[0] if avail_maps else None)
-    brochures = [e["data"] for e in extractions
-                 if _extraction_type(e) == "brochure"]
+    avail_map_exts = [e for e in extractions
+                      if _extraction_type(e) == "availability_map"]
+    avail_map_ext = next((e for e in avail_map_exts
+                          if e["data"].get("price_range")), None) \
+        or (avail_map_exts[0] if avail_map_exts else None)
+    avail_map = avail_map_ext["data"] if avail_map_ext else None
+    brochure_exts = [e for e in extractions if _extraction_type(e) == "brochure"]
     # Prefer the brochure that actually has amenities (a dev may have several
     # brochures — e.g. an Issuu link page with no content plus the real
     # amenities brochure). Fall back to the first brochure.
-    brochure = next((b for b in brochures if b.get("amenities")), None) \
-        or (brochures[0] if brochures else None)
+    brochure_ext = next((e for e in brochure_exts
+                         if e["data"].get("amenities")), None) \
+        or (brochure_exts[0] if brochure_exts else None)
+    brochure = brochure_ext["data"] if brochure_ext else None
     secondary_amenity_sources = [
         e["data"] for e in extractions
         if _extraction_type(e) in {"technical_specs", "master_plan"}
@@ -1778,88 +1810,155 @@ def _build_structured(slug: str, documents: list[dict],
             completed_projects.append(project)
     completed_projects = completed_projects[:8]
 
-    price_range = None
-    currency = None
-    currency_source = "none"
-    if price_list and price_list.get("price_range"):
-        price_range = price_list["price_range"]
-        currency = price_list.get("currency")
-    elif avail_map and avail_map.get("price_range"):
-        price_range = avail_map["price_range"]
-        currency = avail_map.get("currency")
-    elif brochure and brochure.get("price_range"):
-        price_range = brochure["price_range"]
-        currency = brochure.get("currency")
+    # ── price: one typed fact about this listing's subject (S11) ─────────────
+    # The old chain picked an amount by document type (price_list → avail_map →
+    # brochure → operator) without asking *whose* price it is, so one unit could
+    # publish its project's "from" figure and a starting price could publish as
+    # an exact asking price. Each candidate is now a typed observation carrying
+    # the scope its own source proves; `facts.resolve_price` decides once, and
+    # refuses an observation whose scope cannot describe the subject.
+    subject = db.subject_identity(development_row)
+    subject_kind = subject.get("subject_kind") or "development"
+    price_observations: list[dict] = []
+    # A price observation is dated by its own source. When a fixture (or a
+    # legacy row) carries no date, the payload date is used instead of `now()`:
+    # a build-time timestamp inside the facts makes every composition look like
+    # a change and would invalidate an approved review identity.
+    default_price_date = _facts_as_of(development_row, documents)
 
-    # A manual row is an operator-authored asking price, but only when no
-    # source-document extraction supplied one.
+    def _price_observation(raw, *, source_kind: str, data: dict | None = None,
+                           document_name: str | None = None,
+                           file_id: str | None = None,
+                           observed_at: str | None = None,
+                           scope: str = "development") -> dict | None:
+        """One typed price observation, with the scope its source states.
+
+        A document's own sheet prices the development (a typology price is still
+        not one unit's asking price); only an operator's entry on a unit row is
+        evidence *about that unit*. The currency provenance is unchanged: an
+        extraction's currency is `model`, a currency token in the text is
+        `stated_in_text`, and an operator's token is `operator`.
+        """
+        text_value = str(raw or "").strip()
+        if not text_value:
+            return None
+        data = data if isinstance(data, dict) else {}
+        observed_at = observed_at or default_price_date
+        parsed_text = normalize.parse_price_range(text_value)
+        stated = bool(parsed_text.get("currency_explicit"))
+        if source_kind == "operator":
+            # The operator wrote the string: a currency token in it is evidence,
+            # a parser default is not (S10).
+            evidence = "operator" if stated else "default"
+            currency_value = None
+        else:
+            currency_value = data.get("currency")
+            if str(currency_value or "").upper() in {"USD", "MXN", "CAD", "EUR"}:
+                # The extractor read the whole document and decides the currency.
+                evidence = "model"
+            elif stated:
+                evidence = None
+            else:
+                # The legacy parser default (`MXN`) stays untrusted: `facts`
+                # types it `currency_unknown`, and the gate still sees a price.
+                evidence = "default"
+                currency_value = parsed_text.get("currency")
+        fact = facts.build_price_fact(
+            text_value,
+            currency=currency_value,
+            currency_evidence=evidence,
+            listing_type=(data.get("listing_type")
+                          or development_row.get("status")),
+            source=source_kind,
+            issued_at=observed_at,
+            observed_at=observed_at,
+            subject=file_id,
+            scope=scope,
+            subject_kind=subject_kind,
+            source_kind=source_kind,
+        )
+        observation = {
+            **fact.as_dict(),
+            "source_kind": source_kind,
+            "source_document": document_name,
+            "source_id": file_id,
+        }
+        price_observations.append(observation)
+        return observation
+
+    for source_kind, extraction in (
+        ("price_list", best_price_ext),
+        ("availability_map", avail_map_ext),
+        ("brochure", brochure_ext),
+    ):
+        if not extraction or not (extraction.get("data") or {}).get("price_range"):
+            continue
+        file_id = str(extraction.get("drive_file_id") or "") or None
+        _price_observation(
+            extraction["data"]["price_range"],
+            source_kind=source_kind,
+            data=extraction["data"],
+            document_name=document_names.get(file_id) if file_id else None,
+            file_id=file_id,
+            observed_at=_modified(extraction) or None,
+        )
+
+    # A manual row is an operator-authored asking price. On a unit subject that
+    # entry is evidence about *this unit* (`scope="unit"`), so it outranks a
+    # project-level figure instead of being deleted by it; on a development it
+    # stays a last-resort observation (an extracted price always wins).
     operator_price = str(development_row.get("price_range") or "").strip()
-    operator_price_used = False
-    if (not price_range and development_row.get("source") == "manual"
-            and operator_price):
-        price_range = operator_price
-        currency = None
-        currency_source = "operator"
-        operator_price_used = True
+    if development_row.get("source") == "manual" and operator_price:
+        operator_scope = "unit" if subject_kind == "unit" else "development"
+        _price_observation(
+            operator_price,
+            source_kind="operator",
+            document_name=slug,
+            file_id=None,
+            observed_at=(str(development_row.get("last_verified")
+                            or development_row.get("created_at")
+                            or development_row.get("updated_at") or "")[:10] or None),
+            scope=operator_scope,
+        )
         dimension_evidence.append({
             "field": "price_range",
-            "value": price_range,
-            "scope": "development",
+            "value": operator_price,
+            "scope": operator_scope,
             "source_kind": "operator",
             "source_id": slug,
             "source_document": slug,
-            "quote": (development_row.get("summary") or price_range),
+            "quote": (development_row.get("summary") or operator_price),
             "observed_at": (development_row.get("last_verified")
                             or development_row.get("updated_at")),
         })
+
+    # A technical-specification sheet is not a price source for a development
+    # (S10: a project-wide "from" figure must never become a listing's asking
+    # price). On a unit it is exactly the evidence that has to be refused, and
+    # naming it is what lets the refusal say so instead of staying silent.
+    if subject_kind == "unit":
+        for extraction in extractions:
+            if _extraction_type(extraction) != "technical_specs":
+                continue
+            data = extraction.get("data") or {}
+            if not data.get("price_range"):
+                continue
+            file_id = str(extraction.get("drive_file_id") or "") or None
+            _price_observation(
+                data["price_range"],
+                source_kind="technical_specs",
+                data=data,
+                document_name=document_names.get(file_id) if file_id else None,
+                file_id=file_id,
+                observed_at=_modified(extraction) or None,
+            )
+            break
 
     unit_types = None
     if brochure and brochure.get("unit_types"):
         unit_types = brochure["unit_types"]
     elif price_list and price_list.get("unit_types"):
         unit_types = price_list["unit_types"]
-
-    # Currency resolution — the LLM is AUTHORITATIVE.
-    #
-    # Only the LLM reads the full document context: unit types (studio vs
-    # villa/penthouse), whether "MXN" appears for OTHER reasons (HOA fees,
-    # payment plans, taxes) while unit prices are in USD, etc. A price string
-    # can mention a currency that is NOT the unit-price currency. So:
-    #
-    #   1. If the LLM provided a currency, trust it (it has context).
-    #   2. Only if the LLM did NOT provide one, fall back to the price string
-    #      (explicit token, else heuristic default).
-    #
-    # The string is a fallback, never an override of the LLM. How the currency
-    # was determined is recorded as provenance (`currency_source`): only
-    # `stated_in_text` and `model` are evidence, `default` is the legacy MXN
-    # heuristic and `none` is absent. `facts` turns a default into
-    # `currency_unknown` instead of blessing it as a stated price.
-    if price_range:
-        parsed = normalize.parse_price_range(price_range)
-        detected = parsed["currency"]
-        llm_cur = (currency or "").upper() if currency else None
-        if operator_price_used:
-            # The operator wrote the price string; a currency inside it is
-            # stated evidence. Without one, a detected default is not evidence.
-            if parsed.get("currency_explicit"):
-                currency = detected
-                currency_source = "operator"
-            else:
-                currency = None
-                currency_source = "default"
-        elif llm_cur in ("USD", "MXN", "CAD", "EUR"):
-            # LLM has context — it decides the currency.
-            currency = llm_cur
-            currency_source = "model"
-        elif parsed.get("currency_explicit"):
-            currency = detected
-            currency_source = "stated_in_text"
-        else:
-            currency = detected
-            currency_source = "default" if currency else "none"
-    elif currency:
-        currency_source = "model"
 
     # The resolved size/bedroom/lot view is one projection of typed observations:
     # a document range (scope from its own unit_types), the sampled price/sqm
@@ -1912,7 +2011,15 @@ def _build_structured(slug: str, documents: list[dict],
     resolved_view = _apply_fact_readings(slug, {
         "fact_evidence": dimension_evidence,
         "manual_fact_overrides": manual_fact_overrides,
+        # Price is resolved by the same single call: one amount, for one
+        # subject, with its shape and currency typed once (S11).
+        "price_observations": price_observations,
+        "subject_kind": subject_kind,
     }, documents=documents)
+    price_fact = resolved_view.get("price") or {}
+    price_range = resolved_view.get("price_range")
+    currency = resolved_view.get("currency")
+    currency_source = resolved_view.get("currency_source") or "none"
     size_m2_min = resolved_view.get("size_m2_min")
     size_m2_max = resolved_view.get("size_m2_max")
     lot_area_m2_min = resolved_view.get("lot_area_m2_min")
@@ -2131,9 +2238,16 @@ def _build_structured(slug: str, documents: list[dict],
         listing_type_conflicts = []
 
     result = {
+        # The typed price is the fact; `price_range` is its own rendered display
+        # text (None when the subject may not state a price), never an
+        # independent computation.
+        "price": price_fact or None,
         "price_range": price_range,
         "currency": currency,
         "currency_source": currency_source,
+        "price_rejected": resolved_view.get("price_rejected") or [],
+        "price_reason": resolved_view.get("price_reason"),
+        "subject_kind": subject_kind,
         "unit_types": unit_types,
         "size_m2_min": size_m2_min,
         "size_m2_max": size_m2_max,
@@ -2193,6 +2307,10 @@ def _apply_fact_readings(slug: str, structured: dict, *,
     the development value. A current owner override wins over an AI reading.
     A field's already-composed numeric value is treated by the resolver as its
     extracted observation, so overlaying a reading does not drop it.
+
+    The typed price is part of the same call: `price_observations` +
+    `subject_kind` in, `price` / `price_range` / `currency` / `currency_source`
+    / `price_rejected` out. `price_range` is `facts.price_display(price)`.
     """
     structured.setdefault("fact_evidence", [])
     overrides = structured.get("manual_fact_overrides") or {}
@@ -2232,13 +2350,25 @@ def _apply_fact_readings(slug: str, structured: dict, *,
             continue
         readings[key] = reading
 
+    subject_kind = str(structured.get("subject_kind") or "development")
     resolved = facts.resolve_facts(
         structured, current_readings=readings, overrides=overrides,
+        subject_kind=subject_kind,
     )
     for field_name, value in resolved["values"].items():
         structured[field_name] = value
     structured["resolution"] = resolved["provenance"]
     structured["unresolved"] = resolved["unresolved"]
+    # One typed price, and the display string derived from it. A subject that
+    # may not state the amount it was offered (a unit against a project price)
+    # publishes no `price_range` at all rather than the other subject's figure.
+    price = resolved.get("price") or {}
+    structured["price"] = price or None
+    structured["price_range"] = facts.price_display(price)
+    structured["currency"] = price.get("currency")
+    structured["currency_source"] = price.get("currency_source") or "none"
+    structured["price_rejected"] = resolved.get("price_rejected") or []
+    structured["price_reason"] = resolved.get("price_reason")
 
     applied = []
     for field_name, entry in resolved["provenance"].items():

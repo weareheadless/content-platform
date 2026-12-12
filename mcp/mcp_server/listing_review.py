@@ -40,7 +40,10 @@ from . import catalog, db, facts, places
 log = logging.getLogger(__name__)
 
 REVIEW_VERSION = "listing-review-1"
-PROMPT_VERSION = "listing-review-prompt-3"
+# prompt-4 (S11): the packet now carries the settled readings that entered the
+# candidate (`applied_readings`), so a later reading cannot change a published
+# count without moving the review identity.
+PROMPT_VERSION = "listing-review-prompt-4"
 
 # The host model is a reasoning model: it spends part of the budget thinking
 # before it writes. 4,000 tokens returned `finish_reason=length` with empty
@@ -228,6 +231,11 @@ def build_packet(dev_slug: str, *, payload: dict | None = None,
         "geography": geography,
         "documents": documents,
         "fact_evidence": structured.get("fact_evidence") or [],
+        # Settled readings that entered the candidate. A count (bathrooms,
+        # bedrooms, garage) or a size is not always a typed fact, so without
+        # this the identity would not notice a later reading that changes the
+        # published value after a review settled it (§3f).
+        "applied_readings": structured.get("applied_readings") or [],
         "manual_fact_overrides": structured.get("manual_fact_overrides") or {},
         # §3d S9: the publishable candidate's held/unresolved values, so the
         # reviewer sees the facts it is actually approving, not a fresh view.
@@ -1128,6 +1136,30 @@ def _snapshot_resolved_values(packet: dict) -> dict:
     return facts.resolve_facts(structured, overrides=overrides)["values"]
 
 
+def _corrected_candidate_hash(dev_slug: str, *, as_of: str | None = None):
+    """Measure the candidate the review's own corrections produce.
+
+    Returned as a callable for `db.commit_review`, which calls it inside the
+    review transaction *after* the readings are written: the hash then covers
+    exactly the payload `assert_publishable` rebuilds from the corrected
+    catalogue, not a simulation of it. The candidate and packet builders are the
+    same ones the review and the boundary use, so there is one composition and
+    one resolver; if the candidate cannot be built the commit fails closed.
+    """
+    from . import operations_service  # lazy: avoids an import cycle
+
+    def measure() -> str:
+        try:
+            payload = operations_service.build_mcp_generated_payload(dev_slug)
+        except Exception as exc:  # noqa: BLE001 - never authorize what cannot build
+            raise ReviewError(
+                f"cannot build the corrected candidate for {dev_slug}: {exc}"
+            ) from exc
+        return str(build_packet(dev_slug, payload=payload, as_of=as_of)["input_hash"])
+
+    return measure
+
+
 def review_listing(dev_slug: str, *, apply: bool = False,
                    apply_readings: bool = False,
                    as_of: str | None = None, complete=None,
@@ -1139,6 +1171,14 @@ def review_listing(dev_slug: str, *, apply: bool = False,
     the payload that is actually published rather than a fresh composition. If
     the candidate cannot be built the review fails closed; it never reviews a
     different composition.
+
+    With `apply_readings` the decision is stored under the candidate its own
+    corrections produce (measured inside the commit, after the readings are
+    written), so an approving review authorizes the result of its corrections
+    without a second review. The payload keeps both hashes: `review_input_hash`
+    (the candidate the model read) and `authorized_input_hash` (the corrected
+    one). Anything else that moves the candidate still changes the hash and
+    blocks publication until it is reviewed.
 
     `apply` stores the validated decision; without it the caller gets the
     decision and nothing is written. A provider outage raises `ReviewUnavailable`
@@ -1166,9 +1206,14 @@ def review_listing(dev_slug: str, *, apply: bool = False,
         snapshot = decision.get("packet")
         if not isinstance(snapshot, dict):
             snapshot = packet
+        # Readings are bound to the candidate the model reviewed. On a decision
+        # that moved identity when its corrections were applied the stored row
+        # is keyed by the corrected candidate, so the reviewed hash comes from
+        # the snapshot inside the payload, not from the row.
+        reviewed_hash = str(snapshot.get("input_hash") or stored["input_hash"])
         record = {
             "dev_slug": dev_slug,
-            "input_hash": stored["input_hash"],
+            "input_hash": reviewed_hash,
             "review_version": stored["review_version"],
             "decision": stored["decision"],
             "payload": decision,
@@ -1181,6 +1226,8 @@ def review_listing(dev_slug: str, *, apply: bool = False,
         record["resolved_values"] = resolved_values
         repaired = db.commit_review(
             record, readings, source_documents=_source_documents(snapshot),
+            expected_input_hash=packet["input_hash"],
+            authorized_input_hash=_corrected_candidate_hash(dev_slug, as_of=as_of),
         )
         return {**repaired, "reused": True}
 
@@ -1236,7 +1283,9 @@ def review_listing(dev_slug: str, *, apply: bool = False,
         if apply_readings:
             # The decision and its eligible readings commit together: a failed
             # reading insert leaves neither, and a replay repairs it later. The
-            # commit validates the whole proposed fact set before any write.
+            # commit validates the whole proposed fact set before any write, and
+            # stores the decision under the candidate those readings produce, so
+            # approving review N authorizes the result of review N's corrections.
             readings = readings_from_decision(decision, packet)
             resolved_values = dict(_snapshot_resolved_values(packet))
             for reading in readings:
@@ -1244,6 +1293,8 @@ def review_listing(dev_slug: str, *, apply: bool = False,
             record["resolved_values"] = resolved_values
             stored = db.commit_review(
                 record, readings, source_documents=_source_documents(packet),
+                expected_input_hash=packet["input_hash"],
+                authorized_input_hash=_corrected_candidate_hash(dev_slug, as_of=as_of),
             )
         else:
             stored = db.save_listing_review_decision(record)

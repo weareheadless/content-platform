@@ -270,3 +270,207 @@ class InformationNoticeTest(unittest.TestCase):
         self.assertIn("contact us", fields["notice"].lower())
         self.assertIn("contáctanos", fields["noticeEs"].lower())
         self.assertNotIn("warning", fields)
+
+
+def _typed_payload(price, *, subject_kind="development", **structured_over):
+    """A payload carrying the typed price fact (S11)."""
+    structured = {
+        "price": {**price, "subject_kind": subject_kind},
+        "subject_kind": subject_kind,
+        "price_range": price.get("raw"),
+        "currency": price.get("currency"),
+        "size_m2_min": 80,
+        "size_m2_max": 120,
+        "description": "A development in Playa.",
+    }
+    structured.update(structured_over)
+    return {"structured": structured, "size_m2_min": 80, "size_m2_max": 120}
+
+
+def _price(shape, low, high=None, currency="MXN", *, raw=None, observed_at=None,
+           reason=None):
+    return {"shape": shape, "amount_min": low,
+            "amount_max": high if high is not None else low,
+            "currency": currency, "raw": raw or "", "observed_at": observed_at,
+            "reason": reason, "status": "stated", "currency_source": "stated_in_text"}
+
+
+class TypedPriceDeliveryTest(unittest.TestCase):
+    """Every delivered price field is projected from `structured.price` alone.
+
+    Measured live defects: `acacia` published `from 3,626,405 MXN` as an exact
+    `priceFrom`; `aak-g01` published a USD figure beside MXN copy.
+    """
+
+    def build(self, dev, payload, freshness=None):
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=freshness or _fresh()):
+            return wix_service.build_listings_fields(dev, payload,
+                                                     generated_content={})
+
+    def test_exact_delivers_one_amount_and_no_upper_bound(self):
+        fields = self.build(
+            _dev(), _typed_payload(_price("exact", 2_600_000, raw="MXN 2,600,000"),
+                                   subject_kind="development"),
+        )
+        self.assertIsInstance(fields["priceFrom"], float)
+        self.assertNotIn("priceTo", fields)
+        self.assertFalse(fields["priceOnRequest"])
+
+    def test_from_carries_the_qualifier_with_the_amount(self):
+        fields = self.build(
+            _dev(),
+            _typed_payload(_price("from", 3_626_405, raw="from 3,626,405 MXN"),
+                           subject_kind="development"),
+        )
+        self.assertEqual(fields["currency"], "USD")
+        self.assertIn("priceFrom", fields)
+        self.assertNotIn("priceTo", fields)
+        self.assertFalse(fields["priceOnRequest"])
+        note = fields["priceNote"]
+        self.assertTrue(note.startswith("From "), note)
+        # One fact, one rendering: the note states the currency it delivers.
+        self.assertIn("USD", note)
+        self.assertNotIn("MXN", note)
+        self.assertEqual(note, wix_service._delivered_price(
+            {**_price("from", 3_626_405, raw="from 3,626,405 MXN"),
+             "subject_kind": "development"})["note_en"])
+
+    def test_range_delivers_both_bounds(self):
+        fields = self.build(
+            _dev(),
+            _typed_payload(_price("range", 2_460_092, 10_436_205,
+                                  raw="2,460,092 - 10,436,205 MXN")),
+        )
+        self.assertIn("priceTo", fields)
+        self.assertGreater(fields["priceTo"], fields["priceFrom"])
+        self.assertIn(" - ", fields["priceNote"])
+        self.assertIn("USD", fields["priceNote"])
+
+    def test_on_request_withholds_every_amount(self):
+        fields = self.build(
+            _dev(),
+            _typed_payload(_price("on_request", None, currency=None,
+                                  reason="the source publishes the project price "
+                                         "and no price for this unit"),
+                           subject_kind="unit"),
+        )
+        self.assertTrue(fields["priceOnRequest"])
+        self.assertNotIn("priceFrom", fields)
+        self.assertNotIn("priceTo", fields)
+        self.assertNotIn("priceNote", fields)
+
+    def test_every_shape_is_written_as_data_beside_the_amounts(self):
+        """The site renders the qualifier from this field, not from prose.
+
+        Measured: 23 live listings carry a `from` price and the site printed
+        `acacia` as `$182,386 USD` — one exact asking price.
+        """
+        cases = {
+            "exact": _price("exact", 2_600_000, raw="MXN 2,600,000"),
+            "from": _price("from", 3_626_405, raw="from 3,626,405 MXN"),
+            "range": _price("range", 2_460_092, 10_436_205,
+                            raw="2,460,092 - 10,436,205 MXN"),
+            "on_request": _price("on_request", None, currency=None),
+        }
+        for shape, price in cases.items():
+            with self.subTest(shape=shape):
+                fields = self.build(_dev(), _typed_payload(price))
+                self.assertEqual(fields.get("priceShape"), shape)
+
+    def test_a_withdrawn_price_is_on_request_and_not_a_stale_shape(self):
+        expired = {"state": "expired", "as_of": None, "text": "",
+                   "verdict_allowed": False}
+        fields = self.build(
+            _dev(),
+            _typed_payload(_price("from", 3_626_405, raw="from 3,626,405 MXN")),
+            freshness=expired,
+        )
+        self.assertNotIn("priceFrom", fields)
+        self.assertEqual(fields["priceShape"], "on_request")
+
+    def test_the_shape_is_cleared_when_the_facts_lose_it(self):
+        # The write is a merge over the live item: a shape the facts no longer
+        # carry must not survive on the page as a qualifier for no amount.
+        self.assertIn("priceShape", wix_service._FACT_OWNED_CLEARABLE)
+
+    def test_a_unit_keeps_the_currency_its_price_states(self):
+        fields = self.build(
+            {"slug": "aak-g01", "name": "AAK G01", "location": "Tulum",
+             "subject_kind": "unit", "parent_slug": "aak", "unit_code": "G01"},
+            _typed_payload(_price("exact", 2_600_000, raw="MXN 2,600,000"),
+                           subject_kind="unit"),
+        )
+        # A unit's asking price is the contract: not converted, not guessed.
+        self.assertEqual(fields["currency"], "MXN")
+        self.assertEqual(fields["priceFrom"], 2_600_000.0)
+        self.assertIn("MXN", fields["priceNote"])
+        self.assertIn("2,600,000", fields["priceNote"])
+        self.assertNotIn("USD", fields["priceNote"])
+
+    def test_a_stated_price_without_a_currency_is_withheld(self):
+        fields = self.build(
+            _dev(), _typed_payload(_price("exact", 2_600_000, currency=None)),
+        )
+        self.assertTrue(fields["priceOnRequest"])
+        self.assertNotIn("priceFrom", fields)
+
+    def test_a_legacy_payload_is_typed_once_and_still_delivered(self):
+        legacy = {"structured": {"price_range": "from 5,000,000 MXN",
+                                 "currency": "MXN"}, "size_m2_min": 80}
+        fields = self.build(_dev(), legacy)
+        self.assertIn("priceFrom", fields)
+        self.assertIn("From ", fields["priceNote"])
+
+    def test_the_note_is_available_in_spanish_from_the_same_fact(self):
+        delivered = wix_service._delivered_price(
+            {**_price("from", 3_626_405), "subject_kind": "development"})
+        self.assertTrue(delivered["note_es"].startswith("Desde "), delivered)
+
+
+class UnitPriceFreshnessTest(unittest.TestCase):
+    """A unit's dated asking price dates the page, not the project's old sheet."""
+
+    def test_a_newer_unit_price_moves_a_stale_document_date(self):
+        stale = {"state": "stale", "as_of": "2026-04-14", "text": "",
+                 "verdict_allowed": True}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=stale), \
+             mock.patch.object(wix_service.freshness_module, "state_from_date",
+                               return_value="fresh"):
+            state = wix_service._freshness_for(
+                "aak-g01", {"observed_at": "2026-10-19"}, subject_kind="unit")
+        self.assertEqual(state["state"], "fresh")
+        self.assertEqual(state["as_of"], "2026-10-19")
+
+    def test_a_development_keeps_its_document_date(self):
+        stale = {"state": "stale", "as_of": "2026-04-14", "text": "",
+                 "verdict_allowed": True}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=stale):
+            state = wix_service._freshness_for(
+                "acacia", {"observed_at": "2026-10-19"}, subject_kind="development")
+        self.assertEqual(state["state"], "stale")
+        self.assertEqual(state["as_of"], "2026-04-14")
+
+    def test_an_expired_source_is_never_revived_by_a_new_price(self):
+        expired = {"state": "expired", "as_of": None, "text": "",
+                   "verdict_allowed": False}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=expired):
+            state = wix_service._freshness_for(
+                "aak-g01", {"observed_at": "2026-10-19"}, subject_kind="unit")
+        self.assertEqual(state["state"], "expired")
+
+    def test_an_expired_listing_still_withdraws_the_unit_price(self):
+        expired = {"state": "expired", "as_of": None, "text": "",
+                   "verdict_allowed": False}
+        payload = _typed_payload(_price("exact", 2_600_000), subject_kind="unit")
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=expired):
+            fields = wix_service.build_listings_fields(
+                {"slug": "aak-g01", "name": "AAK G01", "location": "Tulum",
+                 "subject_kind": "unit"}, payload, generated_content={})
+        self.assertTrue(fields["priceOnRequest"])
+        self.assertNotIn("priceFrom", fields)
+        self.assertNotIn("priceTo", fields)

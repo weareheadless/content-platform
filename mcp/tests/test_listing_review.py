@@ -1025,5 +1025,241 @@ class CandidateReviewTest(unittest.TestCase):
         self.assertIs(spy.call_args.kwargs.get("apply_readings"), True)
 
 
+class CorrectionAuthorizationTest(unittest.TestCase):
+    """S11 (§3f): an approval authorizes the result of its own corrections.
+
+    `apply_readings=True` writes the corrections the decision asked for, so the
+    candidate that publication rebuilds afterwards is *not* the pre-correction
+    candidate the reviewer read. Before this slice the decision was stored under
+    the pre-correction hash, so no approving review with a correction could ever
+    authorize the payload it produced (the census: 98 of 112 reviews had no
+    decision for the rebuilt candidate).
+    """
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.update_development_fields("d", {"data_state": "current"})
+        self.text_path = Path(self.dir.name) / "brochure.txt"
+        self.text_path.write_text(
+            "A residential development in Tulum. Unit 3 is available.\n",
+            encoding="utf-8",
+        )
+        db.upsert_document({
+            "dev_slug": "d", "drive_file_id": "d1", "drive_name": "brochure.pdf",
+            "doc_type": "brochure", "md5": "hash-1",
+            "local_path": "docs/brochure.pdf", "text_path": str(self.text_path),
+            "text_chars": 60,
+        })
+        from mcp_server import extract_info
+
+        extract_info.store_extraction(
+            "d", "d1", "brochure",
+            {"price_range": "500,000 USD", "currency": "USD",
+             "description": "A useful description"}, "test",
+        )
+        self.validate = mock.patch.object(
+            operations_service, "validate_mcp_payload",
+            return_value={"valid": True, "blockers": [], "warnings": [], "checks": {}},
+        )
+        self.validate.start()
+        self.addCleanup(self.validate.stop)
+
+    # -- helpers ----------------------------------------------------------
+
+    def _candidate(self) -> dict:
+        return operations_service.build_mcp_generated_payload("d")
+
+    def _packet(self) -> dict:
+        return listing_review.build_packet("d", payload=self._candidate())
+
+    def _answer(self, decision="approve", *, fields=None, **extra):
+        answer = {
+            "decision": decision,
+            "fields": fields or [],
+            "coverage": {"documents_read": 1},
+        }
+        answer.update(extra)
+        return answer
+
+    def _bathrooms_correction(self, *, scope="development", value=3) -> dict:
+        return {
+            "name": "bathrooms", "action": "correct", "value": value,
+            "scope": scope,
+            "evidence": {"document": "brochure.pdf",
+                         "quote": "Unit 3 is available"},
+        }
+
+    def _review(self, answer, *, complete=None, **kwargs):
+        with mock.patch.object(
+                listing_review, "_complete",
+                side_effect=complete or (lambda prompt: answer)):
+            return listing_review.review_listing("d", **kwargs)
+
+    # -- the census case --------------------------------------------------
+
+    def test_a_correction_moves_the_identity_and_the_review_authorizes_it(self):
+        reviewed = self._packet()["input_hash"]
+        result = self._review(
+            self._answer(fields=[self._bathrooms_correction()]),
+            apply_readings=True,
+        )
+        # The correction is applied, so the candidate publication rebuilds is a
+        # different candidate. The decision is stored under that one.
+        self.assertNotEqual(result["input_hash"], reviewed)
+        self.assertEqual(result["payload"]["review_input_hash"], reviewed)
+        self.assertEqual(result["payload"]["authorized_input_hash"],
+                         result["input_hash"])
+        self.assertEqual(self._packet()["input_hash"], result["input_hash"])
+        # The corrected value is inside the identity, not only its absence from
+        # the unresolved list.
+        self.assertEqual(
+            [(item["field"], item["value"])
+             for item in self._packet()["applied_readings"]],
+            [("bathrooms", 3)],
+        )
+        # And the boundary agrees without a second review.
+        review = operations_service.assert_publishable(
+            "d", self._candidate(), actor="test")
+        self.assertEqual(review["input_hash"], result["input_hash"])
+        self.assertEqual(review["decision"], "approve")
+
+    def test_a_correction_that_does_not_change_the_candidate_keeps_one_identity(self):
+        reviewed = self._packet()["input_hash"]
+        # A typology-scope reading never replaces the development value, so the
+        # reviewed candidate is still the publishable one.
+        result = self._review(
+            self._answer(fields=[self._bathrooms_correction(scope="typology")]),
+            apply_readings=True,
+        )
+        self.assertEqual(result["input_hash"], reviewed)
+        self.assertNotIn("authorized_input_hash", result["payload"])
+        operations_service.assert_publishable("d", self._candidate(), actor="test")
+        self.assertEqual(len(db.list_listing_review_decisions()), 1)
+
+    def test_a_replay_after_the_corrections_committed_reuses_the_decision(self):
+        first = self._review(
+            self._answer(fields=[self._bathrooms_correction()]),
+            apply_readings=True,
+        )
+        second = self._review(
+            self._answer(fields=[self._bathrooms_correction()]),
+            complete=mock.Mock(side_effect=AssertionError("no model call")),
+            apply_readings=True,
+        )
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["input_hash"], first["input_hash"])
+        self.assertEqual(len(db.list_listing_review_decisions()), 1)
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+        operations_service.assert_publishable("d", self._candidate(), actor="test")
+
+    # -- negative cases: anything the review did not authorize still blocks --
+
+    def test_a_field_the_review_never_covered_blocks_after_the_correction(self):
+        self._review(self._answer(fields=[self._bathrooms_correction()]),
+                     apply_readings=True)
+        from mcp_server import extract_info
+
+        extract_info.store_extraction(
+            "d", "d1", "brochure",
+            {"price_range": "600,000 USD", "currency": "USD",
+             "description": "A useful description"}, "test",
+        )
+        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
+            operations_service.assert_publishable("d", self._candidate(), actor="test")
+        self.assertIsNone(caught.exception.decision)
+
+    def test_a_changed_source_document_blocks(self):
+        self._review(self._answer(fields=[self._bathrooms_correction()]),
+                     apply_readings=True)
+        conn = db.get_conn()
+        conn.execute("UPDATE documents SET md5='hash-2' WHERE dev_slug='d'")
+        conn.commit()
+        with self.assertRaises(operations_service.PublicationReviewBlocked):
+            operations_service.assert_publishable("d", self._candidate(), actor="test")
+
+    def test_a_later_reading_for_a_corrected_field_blocks(self):
+        self._review(self._answer(fields=[self._bathrooms_correction()]),
+                     apply_readings=True)
+        operations_service.assert_publishable("d", self._candidate(), actor="test")
+        # A count is not a typed fact: the packet must carry the settled reading
+        # itself, or this second value would publish under the first review.
+        db.save_fact_reading({
+            "dev_slug": "d", "field_name": "bathrooms", "scope": "development",
+            "value": 9, "source_label": "operator", "method": "operator",
+            "source_quote": "operator verified nine",
+            "reading_version": facts.READING_VERSION,
+        })
+        self.assertEqual(self._candidate()["structured"]["bathrooms"], 9)
+        with self.assertRaises(operations_service.PublicationReviewBlocked):
+            operations_service.assert_publishable("d", self._candidate(), actor="test")
+
+    def test_a_decision_from_another_review_version_blocks(self):
+        self._review(self._answer(fields=[self._bathrooms_correction()]),
+                     apply_readings=True)
+        with mock.patch.object(listing_review, "REVIEW_VERSION",
+                               "listing-review-2"):
+            with self.assertRaises(operations_service.PublicationReviewBlocked):
+                operations_service.assert_publishable(
+                    "d", self._candidate(), actor="test")
+
+    def test_a_refusal_with_corrections_still_blocks(self):
+        self._review(
+            self._answer("refuse", fields=[self._bathrooms_correction()],
+                         reason="not an identifiable property"),
+            apply_readings=True,
+        )
+        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
+            operations_service.assert_publishable("d", self._candidate(), actor="test")
+        self.assertEqual(caught.exception.decision, "refuse")
+
+    def test_needs_evidence_blocks_without_an_override(self):
+        self._review(
+            self._answer("needs_evidence", reason="no price list",
+                         evidence_requests=["a price list"]),
+            apply_readings=True,
+        )
+        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
+            operations_service.assert_publishable("d", self._candidate(), actor="test")
+        self.assertEqual(caught.exception.decision, "needs_evidence")
+        review = operations_service.assert_publishable(
+            "d", self._candidate(), actor="test",
+            allow_incomplete_review=True, override_reason="operator accepts",
+        )
+        self.assertEqual(review["decision"], "needs_evidence")
+
+    # -- the write-side guard ---------------------------------------------
+
+    def test_a_candidate_that_moves_during_the_review_is_not_authorized(self):
+        original = operations_service.build_mcp_generated_payload
+        calls = {"count": 0}
+
+        def shifted(slug):
+            calls["count"] += 1
+            payload = original(slug)
+            if calls["count"] > 1:
+                payload["structured"]["price_range"] = "700,000 USD"
+            return payload
+
+        with mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               side_effect=shifted):
+            with self.assertRaises(db.ReviewConflict):
+                self._review(self._answer(fields=[self._bathrooms_correction()]),
+                             apply_readings=True)
+        # Nothing is stored: not the decision, not the reading.
+        self.assertEqual(db.list_listing_review_decisions(), [])
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -297,18 +297,33 @@ def _run_auto_update_listing(job: dict) -> dict:
 
 
 def _run_listing_review(job: dict) -> dict:
-    """Run the evidence-backed reviewer and store its adjudication.
+    """Run the evidence-backed reviewer, store its adjudication, hand it on.
 
     The reviewer never publishes; it writes one append-only decision keyed by
     the candidate's input fingerprint, which the approval path reads later. The
     decision and its eligible readings commit atomically (`apply_readings=True`),
     so a correction becomes part of the next candidate; a replay of a stored
     decision repairs the readings without a model call.
+
+    The decision then goes back to the delivery it governs: an approval re-drives
+    the automatic listing update for a live listing, and a refusal or an unmet
+    evidence request records a durable blocked state. The review job is therefore
+    the closing half of the hand-off, not a terminal stage.
     """
     from mcp_server import listing_review
 
     dev = _development(job)
     result = listing_review.review_listing(dev["slug"], apply_readings=True)
+    decision_payload = result.get("payload") or {}
+    handoff = operations_service.resume_automatic_after_review(
+        dev["slug"],
+        decision=result.get("decision"),
+        input_hash=result.get("input_hash"),
+        reason=decision_payload.get("reason"),
+        fields=list(decision_payload.get("fields") or []),
+        evidence_requests=list(decision_payload.get("evidence_requests") or []),
+        actor="listing-review",
+    )
     return _with_progress(
         job, stage="listing_review_complete",
         listing_review={
@@ -316,6 +331,17 @@ def _run_listing_review(job: dict) -> dict:
             "input_hash": result.get("input_hash"),
             "review_version": result.get("review_version"),
             "reused": bool(result.get("reused")),
+        },
+        # Where the chain went next: the update job an approval queued, the
+        # blocked state a refusal recorded, or the first-publication gate.
+        handoff={
+            "status": handoff.get("status"),
+            "reason": handoff.get("reason"),
+            "decision": handoff.get("decision"),
+            "input_hash": handoff.get("input_hash"),
+            "fields": handoff.get("fields"),
+            "job_id": (handoff.get("job") or {}).get("id"),
+            "review_case_id": handoff.get("review_case_id"),
         },
     )
 

@@ -40,6 +40,11 @@ BROCHURE_REFRESH_CONFIRMATION_PREFIX = "refresh-brochure:"
 # Overview refresh is not deduplicated against output from an earlier writer.
 OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
+# §3f S12: one automatic review per review input hash. The key is durable, so a
+# candidate the automation already reviewed is never reviewed automatically again.
+AUTOMATIC_LISTING_REVIEW_IDEMPOTENCY_PREFIX = "automatic-listing-review:"
+LISTING_REVIEW_APPROVALS = {"approve", "approve_with_omissions"}
+LISTING_REVIEW_BLOCKED_CASE = "listing_review_blocked"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
 # Local link-table identity. ``webflow_development_links`` keeps its historical
 # name: it records each development's migrated Webflow collection item, and
@@ -1926,7 +1931,185 @@ def _omitted_fields_present(payload: dict, decision_payload: dict) -> list[str]:
     return present
 
 
-def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> dict:
+def _listing_review_decision_fields(dev_slug: str,
+                                    input_hash: str | None) -> dict:
+    """The fields and evidence requests behind a stored review decision.
+
+    Read from the decision the boundary consulted, so a reported block quotes the
+    reviewer rather than recomputing what it might have meant.
+    """
+    from . import listing_review
+
+    if not input_hash:
+        return {"fields": [], "evidence_requests": []}
+    stored = db.get_listing_review_decision(
+        dev_slug, input_hash, listing_review.REVIEW_VERSION,
+    )
+    payload = (stored or {}).get("payload") or {}
+    if not isinstance(payload, dict):
+        return {"fields": [], "evidence_requests": []}
+    fields = []
+    for item in payload.get("fields") or []:
+        if not isinstance(item, dict):
+            continue
+        fields.append({
+            "name": item.get("name"),
+            "action": item.get("action"),
+            "scope": item.get("scope"),
+            "reason_code": item.get("reason_code"),
+        })
+    requests = [str(item) for item in payload.get("evidence_requests") or []
+                if str(item).strip()]
+    return {"fields": fields, "evidence_requests": requests}
+
+
+def _record_listing_review_block(dev_slug: str, *, decision: str | None,
+                                 reason: str, input_hash: str | None,
+                                 fields: list[dict] | None = None,
+                                 evidence_requests: list[str] | None = None,
+                                 repeated: bool = False,
+                                 actor: str = "scanner") -> dict:
+    """Record a durable, operator-visible stop for a review that did not approve.
+
+    A `refuse`, an unmet `needs_evidence`, or an omission the payload still
+    carries is an evidence problem, not a missing step: the automation stops and
+    says why, with the exact fields the reviewer decided about. It never
+    overrides the decision and never queues another review of the same candidate.
+    """
+    if fields is None or evidence_requests is None:
+        stored = _listing_review_decision_fields(dev_slug, input_hash)
+        fields = stored["fields"] if fields is None else fields
+        evidence_requests = (stored["evidence_requests"]
+                             if evidence_requests is None else evidence_requests)
+    names = sorted({str(item.get("name")) for item in fields if item.get("name")})
+    label = decision or "no_review"
+    summary = f"{dev_slug}: listing update blocked by the {label} review"
+    if names:
+        summary += " (" + ", ".join(names) + ")"
+    if repeated:
+        summary += (" — the automatic review of this candidate did not clear the"
+                    " block")
+    summary += f": {reason}"
+    identity = input_hash or "no-input"
+    case = db.open_review_case(
+        LISTING_REVIEW_BLOCKED_CASE, "high", summary, dev_slug=dev_slug,
+        evidence={
+            "decision": decision, "reason": reason, "input_hash": input_hash,
+            "fields": fields, "evidence_requests": evidence_requests,
+            "repeated": bool(repeated), "actor": actor,
+        },
+        dedupe_key=f"{LISTING_REVIEW_BLOCKED_CASE}:{dev_slug}:{identity}",
+    )
+    db.record_change_event(
+        "listing_review_blocked", "warning", "operations", summary,
+        dev_slug=dev_slug,
+        details={
+            "decision": decision, "reason": reason, "input_hash": input_hash,
+            "fields": names, "evidence_requests": evidence_requests,
+            "review_case_id": case.get("id"),
+        },
+        dedupe_key=f"listing_review_blocked:{dev_slug}:{identity}",
+    )
+    return {
+        "status": "review_blocked", "dev_slug": dev_slug, "decision": decision,
+        "reason": reason, "input_hash": input_hash, "fields": names,
+        "evidence_requests": evidence_requests, "review_case_id": case.get("id"),
+        "repeated": bool(repeated),
+    }
+
+
+def queue_automatic_listing_review(dev_slug: str, *, input_hash: str | None,
+                                   reason: str, actor: str = "scanner") -> dict:
+    """Queue the one automatic review a blocked source change is allowed.
+
+    A missing decision is a missing pipeline step, not an evidence problem: the
+    review is queued so the chain continues without a human. The job's idempotency
+    key is the review input hash, so the same candidate is reviewed automatically
+    at most once; if that review did not unblock the update, the second attempt
+    records the block and stops instead of asking again. A queued/running review
+    for this development wins (mutual exclusion), never a second job.
+    """
+    identity = input_hash or "no-input"
+    key = f"{AUTOMATIC_LISTING_REVIEW_IDEMPOTENCY_PREFIX}{dev_slug}:{identity}"
+    prior = db.get_job_by_idempotency_key(key)
+    if prior:
+        if prior.get("status") in {"queued", "running"}:
+            return {
+                "status": "review_queued", "dev_slug": dev_slug, "job": prior,
+                "input_hash": input_hash, "already_active": True, "reason": reason,
+            }
+        return _record_listing_review_block(
+            dev_slug, decision=None, input_hash=input_hash,
+            reason=("an automatic review already ran for this candidate and did "
+                    f"not authorize it: {reason}"),
+            repeated=True, actor=actor,
+        )
+    active = db.get_active_job(LISTING_REVIEW_JOB, dev_slug)
+    if active:
+        return {
+            "status": "review_queued", "dev_slug": dev_slug, "job": active,
+            "input_hash": input_hash, "already_active": True, "reason": reason,
+        }
+    job = job_service.enqueue(
+        LISTING_REVIEW_JOB, dev_slug, requested_by=actor,
+        progress={
+            "workflow": LISTING_PUBLICATION_WORKFLOW,
+            "trigger": "automatic_update_blocked",
+            "reason": "no_review_decision",
+            "review_input_hash": input_hash,
+            "automatic": True,
+            "stage": "queued",
+        },
+        idempotency_key=key,
+    )
+    db.record_change_event(
+        "listing_review_queued", "info", "operations",
+        f"Automatic listing review queued for {dev_slug}", dev_slug=dev_slug,
+        job_id=job.get("id"),
+        details={"trigger": "automatic_update_blocked", "input_hash": input_hash},
+        dedupe_key=f"listing_review_queued:{dev_slug}:{identity}",
+    )
+    return {
+        "status": "review_queued", "dev_slug": dev_slug, "job": job,
+        "input_hash": input_hash, "already_active": False, "reason": reason,
+    }
+
+
+def resume_automatic_after_review(dev_slug: str, *, decision: str | None,
+                                  input_hash: str | None = None,
+                                  reason: str | None = None,
+                                  fields: list[dict] | None = None,
+                                  evidence_requests: list[str] | None = None,
+                                  actor: str = "listing-review") -> dict:
+    """Hand a stored review decision back to the delivery it governs (§3f S12).
+
+    An approving decision re-drives the source-driven automatic update for a
+    development that already has a live consumer item, so the chain continues
+    from evidence to delivery without an operator step. The first-publication gate
+    is unchanged: a development with no consumer item never creates one here.
+    `needs_evidence` and `refuse` never publish; they record a durable blocked
+    state carrying the reviewer's reason and the exact fields at issue.
+    """
+    label = str(decision or "")
+    if label not in LISTING_REVIEW_APPROVALS:
+        return _record_listing_review_block(
+            dev_slug, decision=label or None, input_hash=input_hash,
+            reason=str(reason or "").strip()
+            or "the review did not approve the listing",
+            fields=fields, evidence_requests=evidence_requests, actor=actor,
+        )
+    if not any(live_consumer_items(dev_slug).values()):
+        return {
+            "status": "first_publish_required", "dev_slug": dev_slug,
+            "reason": "no live Susi or Casamigo item",
+        }
+    return queue_automatic_listing_update(
+        dev_slug, actor=actor, resume_after_review=True,
+    )
+
+
+def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
+                                   resume_after_review: bool = False) -> dict:
     """Queue a source-driven update for a development with a live consumer item.
 
     This is intentionally separate from the first-publication action. A
@@ -1934,6 +2117,12 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     create or publish a new consumer item without the original operator gate.
     Eligibility is the local ``live_consumer_items`` read (Susi ``Listings``
     link or Casamigo product); nothing here publishes a new consumer item.
+
+    A block caused only by a missing review decision hands off to
+    `queue_automatic_listing_review` (status ``review_queued``); any other block
+    records the review's own reason and stops. `resume_after_review` is set by
+    `resume_automatic_after_review`: the draft a blocked attempt already
+    materialized must not read as "unchanged" once its review approved it.
     """
     _dev(dev_slug)
     consumers = live_consumer_items(dev_slug)
@@ -1958,9 +2147,14 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
     generated = build_mcp_generated_payload(dev_slug)
     current_mcp_draft = db.get_publication_draft(dev_slug, "mcp")
     latest_mcp = db.get_latest_publication_revision(dev_slug, "mcp")
-    if current_mcp_draft and current_mcp_draft.get("generated_payload") == generated:
-        return {"status": "unchanged", "dev_slug": dev_slug}
+    # The published revision already carries this exact candidate: nothing to
+    # deliver. A draft that merely holds it is not proof of delivery — a blocked
+    # attempt materializes that draft — so only a resumed (approved) update skips
+    # the draft check.
     if latest_mcp and latest_mcp.get("payload") == generated:
+        return {"status": "unchanged", "dev_slug": dev_slug}
+    if (current_mcp_draft and current_mcp_draft.get("generated_payload") == generated
+            and not resume_after_review):
         return {"status": "unchanged", "dev_slug": dev_slug}
 
     preflight = listing_publication_preflight(dev_slug, materialize=True, actor=actor)
@@ -1984,8 +2178,17 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner") -> 
             actor=actor,
         )
     except PublicationReviewBlocked as exc:
-        return {"status": "review_blocked", "dev_slug": dev_slug,
-                "reason": exc.reason, "decision": exc.decision}
+        if exc.decision is None:
+            # Nothing has reviewed this candidate yet. That is a missing step in
+            # the chain, not a human decision: queue the review, once per
+            # candidate, and let its approving decision re-drive this update.
+            return queue_automatic_listing_review(
+                dev_slug, input_hash=exc.input_hash, reason=exc.reason, actor=actor,
+            )
+        return _record_listing_review_block(
+            dev_slug, decision=exc.decision, input_hash=exc.input_hash,
+            reason=exc.reason, actor=actor,
+        )
 
     confirmation = f"{AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX}{dev_slug}"
     progress = {

@@ -27,6 +27,7 @@ from mcp_server import config, wix_service  # noqa: E402
 # here when `build_listings_fields` starts emitting one.
 FIELDS = [
     {"key": "priceHistory", "displayName": "Price history", "type": "TEXT"},
+    {"key": "priceShape", "displayName": "Price shape", "type": "SHORT_TEXT"},
 ]
 
 

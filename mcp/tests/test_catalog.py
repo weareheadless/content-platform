@@ -506,6 +506,142 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
                          resolved["size_m2_min"])
 
 
+class TypedPriceSubjectTest(unittest.TestCase):
+    """S11: the price is one typed fact about a named subject.
+
+    Measured live defects: `acacia` resolved `from 3,626,405 MXN` and published
+    it as an exact asking price; `aak-g01` (one resale unit) published a USD
+    figure while its Spanish copy quoted `MXN 2,600,000`.
+    """
+
+    def _payload(self, *, slug="typed-price", docs=(), extractions=(),
+                 **dev_fields):
+        dev = {"slug": slug, "name": dev_fields.pop("name", "Typed Price"),
+               "location": "Tulum", "zone": "Region 15",
+               "property_type": "Condo", **dev_fields}
+        with mock.patch.object(catalog.db, "get_documents",
+                               return_value=list(docs)), \
+             mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=list(extractions)), \
+             mock.patch.object(catalog.db, "get_price_sqm_for_dev",
+                               return_value=[]), \
+             mock.patch.object(catalog.db, "get_development_sale_class",
+                               return_value=None), \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
+            return catalog.build_payload(dev)
+
+    def test_acacia_keeps_its_from_shape(self):
+        extras = _doc("price_list", "Lista Acacia.pdf", "/s/acacia/lista.pdf")
+        extractions = [{
+            "drive_file_id": "Lista Acacia.pdf", "doc_type": "price_list",
+            "data": {"price_range": "from 3,626,405 MXN", "currency": "MXN",
+                     "unit_types": "1, 2 & 3 Bedroom, Local Mediano"},
+        }]
+        payload = self._payload(slug="acacia", name="Acacia", docs=[extras],
+                                extractions=extractions)
+        structured = payload["structured"]
+        self.assertEqual(structured["price"]["shape"], "from")
+        self.assertEqual(structured["price"]["amount_min"], 3_626_405)
+        self.assertEqual(structured["price"]["amount_max"], 3_626_405)
+        self.assertEqual(structured["price"]["currency"], "MXN")
+        self.assertEqual(structured["price"]["subject_kind"], "development")
+        # Backward compatible display string, derived from the fact.
+        self.assertEqual(structured["price_range"], "from 3,626,405 MXN")
+        self.assertEqual(structured["currency"], "MXN")
+
+    def test_aak_g01_publishes_its_own_units_exact_price(self):
+        doc = _doc("technical_specs", "Unit specs.pdf", "/docs/unit.pdf")
+        technical = {
+            "drive_file_id": "Unit specs.pdf", "doc_type": "technical_specs",
+            "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN",
+                     "unit_types": "1 Bedroom"},
+        }
+        payload = self._payload(
+            slug="aak-g01", name="AAK G01", source="manual",
+            price_range="MXN 2,600,000",
+            last_verified="2026-10-19T14:51:42.744272+00:00",
+            subject_kind="unit", parent_slug="aak", unit_code="G01",
+            summary="Current G01 unit sale price: MXN 2,600,000",
+            docs=[doc], extractions=[technical],
+        )
+        structured = payload["structured"]
+        self.assertEqual(structured["subject_kind"], "unit")
+        self.assertEqual(structured["price"]["shape"], "exact")
+        self.assertEqual(structured["price"]["subject_kind"], "unit")
+        self.assertEqual(structured["price"]["amount_min"], 2_600_000)
+        self.assertEqual(structured["price"]["amount_max"], 2_600_000)
+        self.assertEqual(structured["price"]["currency"], "MXN")
+        # Dated by the operator's own entry, not the project's spec sheet.
+        self.assertEqual(structured["price"]["observed_at"], "2026-10-19")
+        self.assertEqual(structured["price_range"], "MXN 2,600,000")
+        self.assertEqual(payload["development"]["price_range"], "MXN 2,600,000")
+        # The project's "from" figure is refused by name, not silently used.
+        self.assertEqual(
+            [item["reason"] for item in structured["price_rejected"]],
+            ["subject_scope_mismatch"],
+        )
+
+    def test_a_unit_without_an_operator_price_states_the_project_price_reason(self):
+        doc = _doc("technical_specs", "Unit specs.pdf", "/docs/unit.pdf")
+        technical = {
+            "drive_file_id": "Unit specs.pdf", "doc_type": "technical_specs",
+            "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN"},
+        }
+        payload = self._payload(
+            slug="aak-g01", name="AAK G01", source="basetotal",
+            subject_kind="unit", parent_slug="aak", unit_code="G01",
+            docs=[doc], extractions=[technical],
+        )
+        structured = payload["structured"]
+        self.assertIsNone(structured["price_range"])
+        self.assertIsNone(structured["price"]["amount_min"])
+        self.assertEqual(structured["price"]["shape"], "on_request")
+        self.assertIn("project price", structured["price_reason"])
+        self.assertIn("no price for this unit", structured["price_reason"])
+
+    def test_the_operator_unit_price_survives_a_project_level_extraction(self):
+        docs = [{"doc_type": "price_list", "drive_name": "lista.pdf",
+                 "drive_file_id": "p1", "local_path": "/s/lista.pdf",
+                 "size_bytes": 1, "modified_time": "2026-11-01T00:00:00.000Z",
+                 "publicly_shareable": 1}]
+        extractions = [{
+            "drive_file_id": "p1", "doc_type": "price_list",
+            "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN"},
+        }]
+        payload = self._payload(
+            slug="aak-g01", name="AAK G01", source="manual",
+            price_range="MXN 2,600,000",
+            last_verified="2026-10-19T00:00:00+00:00",
+            subject_kind="unit", parent_slug="aak", unit_code="G01",
+            docs=docs, extractions=extractions,
+        )
+        structured = payload["structured"]
+        # An extracted price wins over an operator row on a *development*; on a
+        # unit the extracted project figure is inadmissible and never wins.
+        self.assertEqual(structured["price"]["amount_min"], 2_600_000)
+        self.assertEqual(structured["price"]["source_kind"], "operator")
+
+    def test_the_display_string_is_derived_from_the_fact(self):
+        doc = _doc("price_list", "Lista.pdf", "/s/lista.pdf")
+        extractions = [{
+            "drive_file_id": "Lista.pdf", "doc_type": "price_list",
+            "data": {"price_range": "2,460,092 - 10,436,205 MXN",
+                     "currency": "MXN"},
+        }]
+        structured = self._payload(docs=[doc],
+                                   extractions=extractions)["structured"]
+        self.assertEqual(structured["price"]["shape"], "range")
+        self.assertEqual(structured["price_range"], "2,460,092 - 10,436,205 MXN")
+        # The string is the fact's own rendering: withdrawing the fact
+        # withdraws the string with it.
+        self.assertEqual(
+            catalog.facts.price_display({**structured["price"],
+                                         "shape": "on_request"}),
+            None,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

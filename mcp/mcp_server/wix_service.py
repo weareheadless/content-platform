@@ -20,8 +20,9 @@ from urllib.parse import quote
 
 import requests
 
-from . import (catalog, config, db, freshness as freshness_module, links, normalize,
-               payload_listing, rental_listing, wix_content, wix_translation)
+from . import (catalog, config, currency as currency_module, db, facts,
+               freshness as freshness_module, links, normalize, rental_listing,
+               wix_content, wix_translation)
 
 log = logging.getLogger(__name__)
 
@@ -310,7 +311,7 @@ def build_fields(dev: dict, payload: dict | None = None, *,
         ) or ""
     else:
         price_range = str(
-            wix_content.usd_price_display(structured)
+            wix_content.listed_price_display(structured)
             or structured.get("price_range")
             or development.get("price_range")
             or ""
@@ -550,6 +551,127 @@ def _price_history_field(history: dict, display_currency: str) -> str:
     return json.dumps(field, separators=(",", ":"), sort_keys=True)
 
 
+def _delivered_price(price: dict) -> dict:
+    """The amounts and note text a listing delivers, from the typed fact alone.
+
+    ``exact`` → one `priceFrom`; ``from`` → `priceFrom` plus a qualifier;
+    ``range`` → `priceFrom` + `priceTo`; ``on_request`` → no amount and the
+    reason. The qualifier is produced in both languages (`note_en`/`note_es`)
+    from the delivered amounts, so a translator never has to re-derive them. A
+    `unit` subject keeps the currency its asking price states (the
+    price is the contract); a development keeps the collection's USD display
+    convention and is converted, so a numeric field never contradicts the note's
+    currency. An amount that cannot be delivered in a stated currency is
+    withheld rather than guessed.
+    """
+    price = price if isinstance(price, dict) else {}
+    shape = str(price.get("shape") or "unknown")
+    currency = str(price.get("currency") or "").strip().upper() or None
+    delivered = {
+        "shape": shape, "currency": None, "amount_min": None, "amount_max": None,
+        "note_en": "", "note_es": "", "reason": price.get("reason"),
+    }
+    if shape in {"on_request", "unknown"}:
+        delivered["reason"] = price.get("reason") or (
+            "the source does not state a price for this listing")
+        return delivered
+    low = price.get("amount_min", price.get("min"))
+    high = price.get("amount_max", price.get("max"))
+    try:
+        low = float(low) if low is not None else None
+        high = float(high) if high is not None else None
+    except (TypeError, ValueError):
+        low = high = None
+    if low is None:
+        delivered["shape"] = "on_request"
+        delivered["reason"] = "the price observation carries no amount"
+        return delivered
+    if high is None:
+        high = low
+    subject_kind = str(price.get("subject_kind") or "development")
+    if subject_kind == "unit":
+        if not currency:
+            delivered["shape"] = "on_request"
+            delivered["reason"] = "the stated price does not name its currency"
+            return delivered
+        delivered["currency"] = currency
+    else:
+        if not currency:
+            delivered["shape"] = "on_request"
+            delivered["reason"] = "the stated price does not name its currency"
+            return delivered
+        converted_low = currency_module.convert(low, currency, "USD")
+        converted_high = currency_module.convert(high, currency, "USD")
+        if converted_low is None or converted_high is None:
+            delivered["shape"] = "on_request"
+            delivered["reason"] = "the price could not be converted to USD"
+            return delivered
+        # Whole dollars: a converted figure carries cents that read as false
+        # precision on a listing page and in the card price string.
+        low, high = round(float(converted_low)), round(float(converted_high))
+        delivered["currency"] = "USD"
+    # A `from` price has one amount and a qualifier; a range that collapsed to
+    # one amount is exact, not a range with equal bounds.
+    delivered["shape"] = ("exact" if shape == "range" and low == high else shape)
+    if delivered["shape"] == "exact":
+        high = low
+    delivered["amount_min"] = float(low)
+    delivered["amount_max"] = float(high)
+    delivered["note_en"] = facts.price_note(
+        {**price, "shape": delivered["shape"]}, low, high,
+        delivered["currency"], locale="en",
+    ) or ""
+    delivered["note_es"] = facts.price_note(
+        {**price, "shape": delivered["shape"]}, low, high,
+        delivered["currency"], locale="es",
+    ) or ""
+    return delivered
+
+
+def _payload_subject_kind(payload: dict) -> str:
+    """What the payload's listing is selling: a development or one unit."""
+    structured = (payload or {}).get("structured") or {}
+    kind = str(structured.get("subject_kind")
+               or (structured.get("price") or {}).get("subject_kind")
+               or "development").strip().casefold()
+    return kind if kind in {"development", "unit"} else "development"
+
+
+def _price_currency_pin(payload: dict, fields: dict) -> dict:
+    """The currency a unit's asking price states, which the pin must follow.
+
+    Identity pinning deliberately keeps the currency a live item already has
+    (`_pinned_identity`), because deriving it from a *converted* catalogue value
+    rewrote 128 prices (§5.6). A unit's price is not converted: it is the amount
+    its operator stated, in the currency they stated, so the pin follows it.
+    """
+    if _payload_subject_kind(payload) != "unit":
+        return {}
+    if not fields.get("currency"):
+        return {}
+    return {"currency": fields["currency"]}
+
+
+def _freshness_for(slug: str, price: dict, *, subject_kind: str) -> dict:
+    """The freshness state, dated by the fact the page states.
+
+    The documents decide the state. A *unit's* asking price is itself dated
+    evidence — its operator stated it on a date — so when that date is newer than
+    the newest document the state moves with it: an AAK G01 page must not keep
+    quoting the project's April price-list date beside its October price. An
+    expired source stays expired: a newer price never revives a listing whose
+    source stopped being shared.
+    """
+    state = freshness_module.state_for(slug)
+    if subject_kind != "unit" or state.get("state") == freshness_module.EXPIRED:
+        return state
+    fact_date = str((price or {}).get("observed_at") or "")[:10]
+    if not fact_date or (state.get("as_of") or "") >= fact_date:
+        return state
+    return {**state, "state": freshness_module.state_from_date(fact_date),
+            "as_of": fact_date}
+
+
 def build_listings_fields(dev: dict, payload: dict | None = None, *,
                  generated_content: dict | None = None) -> dict:
     """Map the canonical MCP payload to the Headless `Listings` collection.
@@ -594,13 +716,18 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         fields["neighbourhood"] = str(dev.get("zone") or development.get("zone")).strip()
 
     # ── price ────────────────────────────────────────────────────────────────
-    # Sale prices are stated in USD by this collection; rentals stay in their own
-    # currency per month. `usd_price` is the documented numeric conversion and
-    # returns minor units.
-    price_display = (
-        wix_content.rental_listing.format_monthly_rent(structured.get("rental_price"))
-        if rental else wix_content.usd_price_display(structured)
-    ) or ""
+    # Every price field is projected from the one typed fact (S11): its amount,
+    # its currency, its shape. Nothing here re-reads `price_range`. Sale prices
+    # are stated in USD by this collection, so a development is converted; a
+    # unit's asking price is a contract and keeps the currency it states.
+    # Rentals stay in their own currency per month.
+    subject_kind = str(structured.get("subject_kind")
+                       or (structured.get("price") or {}).get("subject_kind")
+                       or db.subject_identity(dev).get("subject_kind")
+                       or "development")
+    price_fact = facts.structured_price(structured, subject_kind=subject_kind)
+    delivered_price: dict = {}
+    price_display = ""
     if rental:
         rent = structured.get("rental_price")
         fields["currency"] = str(
@@ -612,16 +739,24 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
             if rent.get("amount_max") is not None and rent.get("amount_max") != rent.get("amount"):
                 fields["priceTo"] = float(rent["amount_max"])
         fields["pricePeriod"] = "month"
+        price_display = (
+            wix_content.rental_listing.format_monthly_rent(structured.get("rental_price"))
+        ) or ""
     else:
-        low_minor, high_minor = payload_listing.usd_price(structured, dev)
-        fields["currency"] = "USD"
+        delivered_price = _delivered_price(price_fact)
+        fields["currency"] = delivered_price.get("currency") or "USD"
         fields["pricePeriod"] = "total"
-        # Whole dollars: a converted figure carries cents ($253,256.15) that read
-        # as false precision on a listing page and in the card price string.
-        if low_minor is not None:
-            fields["priceFrom"] = float(round(low_minor / 100))
-        if high_minor is not None and high_minor != low_minor:
-            fields["priceTo"] = float(round(high_minor / 100))
+        if delivered_price.get("amount_min") is not None:
+            fields["priceFrom"] = float(delivered_price["amount_min"])
+        if (delivered_price.get("amount_max") is not None
+                and delivered_price["amount_max"] != delivered_price["amount_min"]):
+            fields["priceTo"] = float(delivered_price["amount_max"])
+        # The shape travels as data beside the amounts, so the site can say
+        # "From"/"Desde" from the typed fact instead of re-reading prose. Without
+        # it a `from` price reads as one exact asking price (`acacia`).
+        if delivered_price.get("shape"):
+            fields["priceShape"] = str(delivered_price["shape"])
+        price_display = delivered_price.get("note_en") or ""
     # ── freshness ────────────────────────────────────────────────────────────
     # A price is a present-tense claim (docs/listing-content-architecture.md §11).
     # When the evidence is expired the listing says so instead of asserting a
@@ -634,17 +769,23 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     # printed under the price on the Spanish page too, and it was never the
     # `warning` band: that band is titled "Buyer beware", and an old price list is
     # not a reason to warn anyone about a developer.
-    freshness = freshness_module.state_for(slug)
+    freshness = _freshness_for(slug, price_fact, subject_kind=subject_kind)
     notice = freshness_module.notice(freshness)
     fields["notice"] = notice.get("en", "")
     fields["noticeEs"] = notice.get("es", "")
     if freshness["state"] == freshness_module.EXPIRED:
         fields["priceOnRequest"] = True
+        # A withdrawn amount is not an exact asking price: the shape states what
+        # the item now delivers, so nothing renders a qualifier for no figure.
+        fields["priceShape"] = "on_request"
         for stale in ("priceFrom", "priceTo"):
             fields.pop(stale, None)
         fields["priceNote"] = ""
     else:
         fields["priceOnRequest"] = "priceFrom" not in fields
+        # The qualifier is delivered with the amount it qualifies: both come
+        # from the same fact, so a note can never state a different currency or
+        # shape than the numeric fields.
         if price_display:
             fields["priceNote"] = price_display
 
@@ -1701,6 +1842,7 @@ def _price_source_range(structured: dict, dev: dict) -> str:
 # value is cleared rather than kept (see the merge in `sync_development`).
 _FACT_OWNED_CLEARABLE = (
     "notice", "noticeEs", "priceNote", "priceFrom", "priceTo", "priceHistory",
+    "priceShape",
     # A range that collapses to one value must clear its old upper bound;
     # otherwise a live item keeps `bedsTo=3` beside `bedsFrom=5` and the page
     # title reads "5-3 BR" (measured `baay`, `singular-dream`).
@@ -2000,6 +2142,12 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # Pin the title too: the live slug was derived from it, so rewriting the title
     # without the slug leaves the URL contradicting the page.
     identity = _pinned_identity(item, fields, pinned=stored or {})
+    # A unit's asking price is a statement in the currency it names, not a
+    # converted catalogue figure: the price is the contract, so the pinned
+    # currency follows the price the row states. (§5.6 protects against deriving
+    # identity from *converted* values; this is the operator's own amount.)
+    subject_kind = _payload_subject_kind(payload)
+    identity.update(_price_currency_pin(payload, fields))
     if item is not None:
         remote_title = str(_item_data(item).get("title") or "").strip()
         if remote_title:
@@ -2015,9 +2163,14 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # price that freshness has withdrawn. Expired removes `priceFrom` from the
     # fields, and an expired listing must not get its old figure back from the
     # live item.
-    frozen = "priceFrom" in fields and _price_is_frozen(
-        live_data, str((stored or {}).get("pinned_price_source") or ""), source_range,
-    )
+    # The frozen-price rule stops exchange-rate drift on a *converted* figure. A
+    # unit states its price in its own currency, so there is no rate to drift
+    # and nothing to freeze; freezing it would keep the wrong currency live.
+    frozen = (subject_kind != "unit" and "priceFrom" in fields
+              and _price_is_frozen(
+                  live_data, str((stored or {}).get("pinned_price_source") or ""),
+                  source_range,
+              ))
     if frozen:
         # Keep the published figure and the pin that justified it.
         for key in ("priceFrom", "priceTo", "priceNote", "priceOnRequest"):

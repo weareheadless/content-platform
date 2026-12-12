@@ -97,6 +97,42 @@ class IdentityPinTest(unittest.TestCase):
         )
 
 
+class UnitPriceCurrencyPinTest(unittest.TestCase):
+    """A unit's stated asking price decides its currency, not the live item."""
+
+    def _payload(self, subject_kind="development"):
+        return {"structured": {
+            "subject_kind": subject_kind,
+            "price": {"shape": "exact", "currency": "MXN", "amount_min": 2600000,
+                      "amount_max": 2600000, "subject_kind": subject_kind,
+                      "observed_at": "2026-10-19"},
+        }}
+
+    def test_a_unit_price_pins_its_own_currency(self):
+        pin = wix_service._price_currency_pin(
+            self._payload("unit"), {"currency": "MXN"})
+        self.assertEqual(pin, {"currency": "MXN"})
+
+    def test_a_development_keeps_the_identity_pin(self):
+        self.assertEqual(
+            wix_service._price_currency_pin(
+                self._payload("development"), {"currency": "USD"}),
+            {},
+        )
+
+    def test_a_legacy_payload_is_a_development(self):
+        self.assertEqual(
+            wix_service._price_currency_pin({"structured": {}}, {"currency": "USD"}),
+            {},
+        )
+
+    def test_the_subject_kind_is_read_from_the_payload(self):
+        self.assertEqual(
+            wix_service._payload_subject_kind(self._payload("unit")), "unit")
+        self.assertEqual(
+            wix_service._payload_subject_kind({"structured": {}}), "development")
+
+
 class DiffTest(unittest.TestCase):
     def test_float_noise_is_not_a_change(self):
         self.assertFalse(wix_service._differs(168644.05, 168644.0499))

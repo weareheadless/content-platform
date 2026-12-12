@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 
 from . import wix_writer
 
-from . import catalog, config, currency, db, extract_info, rental_listing
+from . import catalog, config, currency, db, extract_info, facts, rental_listing
 
 
 class WixContentError(RuntimeError):
@@ -117,6 +117,22 @@ def usd_price_display(structured: dict) -> str | None:
     return f"{prefix}{body} USD"
 
 
+def listed_price_display(structured: dict) -> str | None:
+    """The price as *this listing* states it, in the currency it states.
+
+    A unit's asking price is a contract in its own currency: converting it for
+    display makes the published figure depend on the exchange rate rather than
+    on the sheet, and the prose would then disagree with the delivered field
+    (`aak-g01`: `MXN 2,600,000` in the price field, `$148,800 USD` in prose). A
+    development keeps the house USD convention. Both read the one typed fact in
+    `structured.price`; neither re-parses the display string for its currency.
+    """
+    structured = structured or {}
+    if str(structured.get("subject_kind") or "") == "unit":
+        return facts.price_display(facts.structured_price(structured))
+    return usd_price_display(structured)
+
+
 def _convert_mxn_mentions(value: str) -> str:
     """Convert explicit MXN amounts in source prose so the writer never sees MXN."""
     def replace(match):
@@ -164,7 +180,7 @@ def _source_text(dev: dict, payload: dict) -> str:
     rent_display = rental_listing.format_monthly_rent(structured.get("rental_price")) if rental else None
     price_value = (
         rent_display if rental
-        else (usd_price_display(structured)
+        else (listed_price_display(structured)
               or structured.get("price_range") or development.get("price_range"))
     )
     for label, value in (
@@ -249,10 +265,13 @@ def _source_text(dev: dict, payload: dict) -> str:
     text = "\n\n".join(pieces)[:24000]
     if not rental:
         original_price = str(structured.get("price_range") or "").strip()
-        usd_price = usd_price_display(structured)
+        usd_price = listed_price_display(structured)
         if original_price and usd_price and original_price != usd_price:
             text = text.replace(original_price, usd_price)
-        text = _convert_mxn_mentions(text)
+        if str(structured.get("subject_kind") or "") != "unit":
+            # A unit's prose keeps its stated currency; converting it would put
+            # a second currency on the same page as the delivered price.
+            text = _convert_mxn_mentions(text)
     return text
 
 
@@ -294,7 +313,7 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
     rental_price = structured.get("rental_price") if rental else None
     price_display = (
         rental_listing.format_monthly_rent(rental_price)
-        if rental else (usd_price_display(structured)
+        if rental else (listed_price_display(structured)
                         or structured.get("price_range") or development.get("price_range"))
     )
     documents = db.get_documents(dev["slug"])

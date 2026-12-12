@@ -276,6 +276,10 @@ In one `BEGIN IMMEDIATE`:
    values implied by the readings plus the current resolved view. Reject on
    any error, before any write.
 6. Insert the decision, rotate readings, commit. Any error rolls back all of it.
+   (§3f amends the order for a decision that carries corrections: the readings
+   are written first so the corrected candidate can be measured, and the
+   decision is then inserted under that candidate's hash, still inside this one
+   transaction.)
 
 `listing_review.review_listing` passes `source_documents` from the packet
 (`{document_id: {"md5": ...}}`) and `evidence_as_of=packet["as_of"]`; on replay
@@ -812,7 +816,10 @@ Identity rule: the decision key is `(dev_slug, input_hash, REVIEW_VERSION)`, wit
 any change to the candidate — a new extraction, a corrected reading, or an
 operator override that changes a fact the packet covers — changes the hash and
 invalidates the decision, so publication blocks until the listing is reviewed
-again. A copy-only override (for example `description`) does not change the
+again. **Amended by §3f (S11):** a decision taken with `apply_readings=True` is
+keyed by the candidate its *own* corrections produce, so a corrected review
+authorizes the corrected candidate; a correction the review did not make still
+moves the hash and blocks. A copy-only override (for example `description`) does not change the
 packet and stays authorized; a draft override that changes a typed fact
 (`price_range`) makes the draft's effective payload a different identity from the
 candidate, so the candidate's review does not authorize it and only the audited
@@ -920,6 +927,197 @@ verified. `facts._currency_source` treats an explicit token in the price text as
 `MXN 2,600,000` / `operator` and `validate_mcp_payload` returns no
 `price_required`. Tests: 4 catalog cases, 2 price-typing cases, 1 operations
 fixture; full isolated suite green. `aak-g01` is retried after the batch.
+
+### 3f. Slice S11 — an approval authorizes its own corrections
+
+S9 made the review and the boundary build the same packet, but the review then
+*wrote* the corrections it had just approved. `review_listing(apply_readings=True)`
+inserts the settled readings through `db.commit_review`, and the next
+`build_mcp_generated_payload` composes them. The decision stayed keyed to the
+pre-correction packet, so the payload the boundary asserted afterwards had a
+different `input_hash`: approving a listing with a correction could never
+authorize the payload that correction produced. Census (read-only, counts only):
+of 112 linked+approved listings, 98 completed reviews had no decision row for the
+rebuilt candidate (64 `approve_with_omissions`, 34 `needs_evidence`, 2 `approve`)
+and 5 passed.
+
+**Cause, field by field.** `listing_review.build_packet` fingerprints
+`unresolved`, `typed_facts`, `candidate_basis`, `gates` and the settled readings
+that entered the candidate (`applied_readings`), all derived from the resolved
+facts (`_apply_fact_readings` → `facts.resolve_facts`). A correction to a
+readable field removes that field from `unresolved` (measured: correcting
+`bathrooms` to 3 removed `bathrooms` from the packet's unresolved list and moved
+the hash); a size or lot correction also changes `typed_facts.areas`, and either
+can change `candidate_basis.changed`/`kept_pending_review` and the gates.
+Reproduced in `test_a_correction_moves_the_identity_and_the_review_authorizes_it`
+(red before this slice: `assert_publishable` raised "no listing review decision
+exists for the current input").
+
+`applied_readings` is new in this slice and is load-bearing: `bathrooms`,
+`bedrooms` and `garage_spaces` are readable fields but not typed facts, so once a
+review settles one it disappears from `unresolved` and nothing else in the packet
+names the value. Measured with the value left out: an operator reading that
+changed the candidate's `bathrooms` from 3 to 9 kept the same `input_hash` and
+`assert_publishable` allowed it — the approval would have authorized a value no
+review verified. `PROMPT_VERSION` is `listing-review-prompt-4` for the packet
+change; `REVIEW_VERSION` stays `listing-review-1` because the decision contract
+did not change. Decisions taken against the prompt-3 packet are invalid for the
+new identity and must be reviewed again.
+
+Rules:
+
+1. The decision an `apply_readings` commit stores is keyed by the candidate its
+   own corrections produce. `db.commit_review(record, readings, *,
+   source_documents=None, expected_input_hash=None, authorized_input_hash=None)`:
+   with both supplied it writes the readings, then calls `authorized_input_hash()`
+   **inside the same transaction** and stores the decision under the hash it
+   returns. `listing_review._corrected_candidate_hash` supplies it and measures
+   the corrected candidate with `operations_service.build_mcp_generated_payload`
+   plus `listing_review.build_packet` — the same candidate builder, packet and
+   single `facts.resolve_facts` the review and the boundary already use. There is
+   no second resolution path and no simulated composition.
+2. Before the readings are written, the commit rebuilds the candidate and
+   requires it to still hash to `expected_input_hash`; a candidate that moved
+   after the review is refused with `db.ReviewConflict` and nothing is stored
+   (decision or reading). An approval therefore never authorizes a candidate it
+   did not review plus its own corrections.
+3. The stored payload records both identities: `review_input_hash` (the candidate
+   the model read, also the packet's own `input_hash`) and `authorized_input_hash`
+   (the corrected candidate). When the corrections do not change the packet — a
+   typology-scope reading, or a correction equal to the current value — the two
+   hashes are equal and the S9 identity is stored unchanged.
+4. The boundary is unchanged. `assert_publishable` still rebuilds the packet for
+   the payload being published and looks up `(dev_slug, input_hash,
+   REVIEW_VERSION)` exactly. No slug-only match, no "latest decision", no skipped
+   hash check, no new override. A later extraction, a changed source document, a
+   different review version, a later reading for a field the review settled, or
+   any other unreviewed change still moves the hash and blocks.
+5. The packet carries `applied_readings` — the settled readings that entered the
+   candidate (field, value, source, quote, reading version). It is the only part
+   of the identity that covers a readable count, so removing it reopens the case
+   above.
+
+**Tests:** `CorrectionAuthorizationTest` in `tests/test_listing_review.py`
+(census case; the corrected value is inside the identity; a non-moving correction
+keeps one identity; replay reuses the decision with no model call and one
+reading; an unreviewed field change, a later reading for the corrected field, a
+changed source document, a different review version, a refusal and an
+unoverridden `needs_evidence` still block; a candidate that moves during the
+review is refused with nothing written) and in
+`tests/test_publication_review_boundary.py` (a corrected listing publishes and
+records the corrected hash; an unreviewed change afterwards blocks the operator
+publish and creates no revision).
+
+**Exit:** approving review N authorizes the candidate review N's corrections
+produce, and nothing else. A review is no longer required twice for one
+correction.
+
+### 3g. Slice S11b — price is a typed fact about a named subject
+
+The pipeline could not answer *whose* price it was publishing. Read-only audit of
+the 147 linked listings (2026-12-12): 97 carried a price — 24 with a `from`
+qualifier, 71 ranges, 2 exact — and **none** carried the shape as data. Every
+layer re-parsed the display string and each lost a different part.
+
+Measured consequences on live items:
+
+- `acacia`: resolved `from 3,626,405 MXN`; the item held `priceFrom 182960`, no
+  `priceTo`, and the page printed `$182,960 USD` — a starting price presented as
+  an exact asking price. Same for the other 23.
+- `aak-g01`: one resale unit with an operator-confirmed `MXN 2,600,000`; the item
+  held `priceFrom 148800 / currency USD` while its Spanish copy quoted
+  `MXN 2,600,000` — one page, two currencies.
+- The catalogue had no field stating whether a row sells a development or a
+  single unit, so a unit could inherit its project's "from" price and a
+  development could inherit a unit's exact one.
+
+Cause: `_build_structured` chose a price by document type (`price_list` →
+`availability_map` → brochure → operator) with no notion of subject, and every
+consumer (`wix_service`, `wix_content`, `wix_translation`, the site) re-derived
+shape and currency from the string.
+
+Rules:
+
+1. One typed fact per listing: `structured.price` is
+   `{amount_min, amount_max, currency, shape, subject_kind, observed_at,
+   evidence}`. `structured.price_range` is its rendering (`facts.price_display`)
+   and is never computed independently; `facts.structured_price` types a legacy
+   payload once, through the same builder.
+2. `shape` ∈ `exact | from | range | on_request | unknown` is derived once, in
+   `facts.price_shape`, from the amount text and the number of distinct amounts.
+   Consumers never re-parse the string to learn it.
+3. Listing subject identity is a row fact: `subject_kind`
+   (`development | unit`), `parent_slug`, `unit_code`, derived where provable and
+   operator-overridable. It is identity, not configuration: no env var, flag or
+   tenant key.
+4. Admissibility precedes precedence. A price observation whose `scope` cannot
+   describe the subject is rejected with `subject_scope_mismatch`; source rank
+   only orders *admissible* facts (`price_list` < `availability_map` < brochure <
+   `technical_specs` < operator). An operator price on a unit row is evidence
+   about that unit and is not overridden by a project-level figure.
+5. A unit whose source states only a project price resolves `on_request` with the
+   reason "the source publishes the project price and no price for this unit" —
+   a fact about the source, not a pipeline warning.
+6. Delivery is a projection of the fact: `exact` → `priceFrom`; `from` →
+   `priceFrom` + a qualifier in both languages; `range` → `priceFrom`+`priceTo`;
+   `on_request` → no amount + reason. `priceShape` carries the shape to the
+   consumer. `priceNote` is generated from the delivered amounts, so it cannot
+   disagree with them.
+7. A unit keeps its stated currency (`MXN 2,600,000` stays MXN); a development
+   keeps the house USD convention. Prose follows the delivered currency for both
+   — `wix_content.listed_price_display` and `wix_translation._currency_mentions`
+   replace the unconditional MXN→USD rewrite for a unit.
+8. Freshness ages the typed fact. Expired withdraws amount and shape together;
+   stale keeps the amount with the dated notice.
+
+Migration: three nullable columns on `developments` plus a NULL-only backfill
+(`db.backfill_subject_identity`); live census `development 775 / unit 1`. Verify
+with `db.subject_identity_census()`; down with `db.clear_subject_identity`.
+
+**Tests:** `TypedPriceSubjectTest` (`test_catalog`), shape/scope and
+`resolve_price` cases in `test_facts`, delivery shapes in
+`test_wix_listings_fields`, identity in `test_subject_identity`, prose currency in
+`test_wix_content` / `test_wix_translation`; `tests/test_ensure_wix_listing_fields`
+covers the `priceShape` field provisioning.
+
+**Exit:** the page for `aak-g01` states `MXN 2,600,000`, exact, unit, with the
+project price recorded as rejected; `acacia` states `From …` in both languages;
+no consumer infers a shape.
+
+### 3h. Slice S12 — the chain closes itself
+
+S9 and S11 make a decision authorize the right candidate, but nothing connected
+the stages: `queue_automatic_listing_update` caught a missing decision, logged a
+warning and stopped; a completed `listing_review` job recorded its decision and
+returned. A source change therefore could not reach the website without two
+operator steps, which is the conditional behaviour the owner rejects.
+
+Rules:
+
+1. A missing decision is a missing pipeline step: the automatic update queues the
+   durable `listing_review` job and returns `review_queued`. One review per
+   review input hash (`automatic-listing-review:<dev>:<input_hash>`); a
+   queued/running job for the development wins.
+2. An approving review (`approve`, `approve_with_omissions`) re-drives the
+   automatic update for a development that already has a live consumer item, and
+   the resulting revision dispatches the delivery job. `needs_evidence` and
+   `refuse` never publish: they record a durable block carrying the reviewer's
+   reason and the exact fields at issue, and are never overridden.
+3. First publication is unchanged: `first_publish_required` for a development
+   with no live item. A source change never creates one.
+4. If a review already ran for this candidate and the update is still blocked,
+   the second attempt records the block (`repeated=True`) instead of queueing
+   another review. No loop.
+5. Atlas obligations stay `blocked` (no adapter); a successful review does not
+   mark them delivered.
+
+**Tests:** `tests/test_automatic_chain.py` (13 cases: queue-once, active job wins,
+repeat block, approval re-drives delivery, corrected candidate delivers its own
+result, first-publication gate, needs_evidence/refuse recorded and not
+overridden, Atlas blocked).
+
+**Exit:** a source change reaches a reviewed revision and a verified consumer
+write with no operator action unless the source evidence itself is insufficient.
 
 ## 4. Slice S4 — independent validation
 

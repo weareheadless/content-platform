@@ -65,6 +65,47 @@ PRICE_BASES = ("total", "monthly", "deposit", "per_m2", "unknown")
 AREA_KINDS = ("interior", "built", "total", "terrace", "lot", "parking", "unspecified")
 SCOPES = ("development", "typology", "unit", "project")
 
+# What an amount *is*, decided once from the amount text and its distinct
+# amounts (S11). Every consumer used to re-infer this from the display string,
+# which is how 24 starting prices were published as exact asking prices.
+PRICE_SHAPES = ("exact", "from", "range", "on_request", "unknown")
+
+# What the listing row is selling. Listing identity, not configuration: a unit
+# is one home of a parent development, and a unit can never publish the
+# project's price.
+SUBJECT_KINDS = ("development", "unit")
+
+# A qualifier is only a qualifier when it introduces the amount. `from` in
+# ordinary prose ("From the developer") is not a price shape.
+_FROM_QUALIFIER_RE = re.compile(
+    r"(?i)(?:^|[\s(])(?:from|desde|starting\s+at|starts\s+at|a\s+partir\s+de)"
+    r"\s*[$€]?\s*\d"
+)
+_PRICE_ON_REQUEST_RE = re.compile(
+    r"(?i)\b(?:price\s+on\s+request|on\s+request|call\s+for\s+price|poa|"
+    r"precio\s+a\s+consultar|precio\s+bajo\s+consulta|consultar\s+precio|"
+    r"a\s+consultar|por\s+consultar)\b"
+)
+
+# Which observation scopes can describe which subject. A development price sheet
+# describes the project; one unit's asking price describes that unit. Anything
+# else is rejected by name (`subject_scope_mismatch`), never silently preferred.
+_TYPOLOGY_SCOPES = frozenset({
+    "typology", "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse",
+})
+_PRICE_SCOPES_FOR_SUBJECT = {
+    "unit": frozenset({"unit"}),
+    "development": frozenset({"development", "project", "inventory"}) | _TYPOLOGY_SCOPES,
+}
+
+# Precedence among *compatible* observations. Which document a price is quoted
+# from is unchanged (the preferred price sheet first); the resolver only refuses
+# an amount whose subject does not match, it does not invent a new order.
+_PRICE_SOURCE_ORDER = {
+    "price_list": 0, "availability_map": 1, "brochure": 2,
+    "technical_specs": 3, "operator": 4,
+}
+
 # A scope that could not be proved from the source. It is deliberately *not*
 # "development": guessing a filename into development scope is how a studio and
 # a one-bedroom were majority-voted into one unit (`maia`).
@@ -223,18 +264,30 @@ class PriceFact:
     issued_at: str | None = None
     observed_at: str = field(default_factory=_now)
     evidence: tuple = ()
+    # S11: what the amount is (exact/from/range/...) and what it is about
+    # (a development or one unit). Additive defaults keep every existing caller
+    # working; a caller that never sets them gets the pre-S11 reading.
+    shape: str = "unknown"
+    subject_kind: str | None = None
+    source_kind: str | None = None
 
     def as_dict(self) -> dict:
         return {
             "raw": self.raw,
             "min": self.minimum,
             "max": self.maximum,
+            # The typed names. `min`/`max` stay for the existing callers.
+            "amount_min": self.minimum,
+            "amount_max": self.maximum,
             "currency": self.currency,
             "currency_explicit": self.currency_explicit,
             "currency_source": self.currency_source,
             "basis": self.basis,
             "scope": self.scope,
             "status": self.status,
+            "shape": self.shape,
+            "subject_kind": self.subject_kind,
+            "source_kind": self.source_kind,
             "subject": self.subject,
             "source": self.source,
             "issued_at": self.issued_at,
@@ -305,21 +358,54 @@ def _currency_source(value, *, text_stated: bool,
     return "none"
 
 
+def price_shape(raw, parsed: dict | None = None) -> str:
+    """What an amount *is*: exact, from, range, on request, or unknown.
+
+    Derived once here, from the amount text and the number of distinct amounts,
+    so no consumer has to re-infer it:
+
+    - two distinct amounts (`from 2M to 3M`, `2M - 3M`) are a ``range``;
+    - a qualifier that introduces a single amount (`from`, `desde`,
+      `a partir de`, `starting at`) is ``from``;
+    - one amount is ``exact``;
+    - an explicit "price on request" statement with no amount is
+      ``on_request``;
+    - nothing at all is ``unknown``.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "unknown"
+    parsed = parsed if isinstance(parsed, dict) else normalize.parse_price_range(text)
+    low, high = parsed.get("min"), parsed.get("max")
+    if not parsed.get("has_price") or (low is None and high is None):
+        return "on_request" if _PRICE_ON_REQUEST_RE.search(text) else "unknown"
+    if low is not None and high is not None and not values_equal(low, high):
+        return "range"
+    return "from" if _FROM_QUALIFIER_RE.search(text) else "exact"
+
+
 def build_price_fact(raw, *, currency: str | None = None,
                      currency_evidence: str | None = None,
                      listing_type: str | None = None,
                      source: str | None = None, issued_at=None,
                      observed_at=None, subject: str | None = None,
-                     scope: str = "development") -> PriceFact:
+                     scope: str = "development",
+                     subject_kind: str | None = None,
+                     source_kind: str | None = None) -> PriceFact:
     """One typed price observation from an extracted price string.
 
     `currency_evidence` is the *provenance* of the supplied `currency` (one of
     `CURRENCY_SOURCES`). Only a currency the text states or the model read is
     evidence-backed; a parser default leaves the status `currency_unknown` even
     when a currency string is present.
+
+    `shape` is typed here and nowhere else (S11). `subject_kind` and
+    `source_kind` label the observation so the resolver can refuse an amount
+    whose scope cannot describe the listing's subject.
     """
     observed = observed_at or _now()
     text = str(raw or "").strip() or None
+    shape = price_shape(text)
     if not text:
         return PriceFact(
             raw=None, minimum=None, maximum=None, currency=None,
@@ -329,6 +415,7 @@ def build_price_fact(raw, *, currency: str | None = None,
             basis="unknown", scope=scope,
             status="on_request", subject=subject, source=source,
             issued_at=_as_date(issued_at), observed_at=observed,
+            shape=shape, subject_kind=subject_kind, source_kind=source_kind,
         )
 
     parsed = normalize.parse_price_range(text)
@@ -344,6 +431,7 @@ def build_price_fact(raw, *, currency: str | None = None,
             basis=basis, scope=scope,
             status="unparsed", subject=subject, source=source,
             issued_at=_as_date(issued_at), observed_at=observed,
+            shape=shape, subject_kind=subject_kind, source_kind=source_kind,
         )
 
     explicit_currency = str(currency or "").strip().upper() or None
@@ -380,6 +468,9 @@ def build_price_fact(raw, *, currency: str | None = None,
         source=source,
         issued_at=_as_date(issued_at),
         observed_at=observed,
+        shape=shape,
+        subject_kind=subject_kind,
+        source_kind=source_kind,
     )
 
 
@@ -820,6 +911,285 @@ def normalize_conflicts(conflicts: list | None) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# One typed price: facts.resolve_price is the single precedence rule for the
+# amount a listing publishes. The subject decides which observations are even
+# admissible; the source decides which admissible one is quoted.
+# ---------------------------------------------------------------------------
+
+def _price_scope_reason(observation: dict, subject_kind: str) -> str | None:
+    """Why an observation's scope cannot describe the subject, or None.
+
+    An observation with no stated scope is `scope_unknown` (the source did not
+    say what it prices); a stated scope that describes something else is
+    `subject_scope_mismatch`. Both are refusals, never a silent preference.
+    """
+    scope = str(observation.get("scope") or "").strip().casefold()
+    compatible = _PRICE_SCOPES_FOR_SUBJECT.get(subject_kind,
+                                               _PRICE_SCOPES_FOR_SUBJECT["development"])
+    if not scope or scope == SCOPE_UNKNOWN:
+        return "scope_unknown"
+    if scope not in compatible:
+        return "subject_scope_mismatch"
+    return None
+
+
+def _price_observation_summary(observation: dict) -> dict:
+    return {
+        key: observation.get(key)
+        for key in ("source_kind", "source_document", "source_id", "scope",
+                    "raw", "observed_at", "currency", "currency_source", "status")
+        if observation.get(key) not in (None, "")
+    }
+
+
+def _price_observation_rank(observation: dict) -> tuple:
+    """Precedence among compatible observations: the documented source order.
+
+    Lower is better, and the order is the one the catalogue already quoted from
+    (preferred price sheet, then availability map, then brochure, then the
+    operator row). The subject decides admissibility; this only orders what is
+    left, so it cannot reintroduce an incompatible amount.
+    """
+    kind = str(observation.get("source_kind") or "").strip()
+    return (_PRICE_SOURCE_ORDER.get(kind, len(_PRICE_SOURCE_ORDER)),
+            str(observation.get("observed_at") or ""))
+
+
+def _on_request_price(subject_kind: str, *, shape: str, reason: str | None,
+                      evidence: list | None = None,
+                      observed_at: str | None = None) -> dict:
+    return {
+        "raw": None,
+        "amount_min": None,
+        "amount_max": None,
+        "currency": None,
+        "currency_explicit": False,
+        "currency_source": "none",
+        "basis": "unknown",
+        "scope": None,
+        "status": "on_request",
+        "shape": shape,
+        "subject_kind": subject_kind,
+        "source_kind": None,
+        "subject": None,
+        "source": None,
+        "issued_at": None,
+        "observed_at": observed_at,
+        "evidence": list(evidence or []),
+        "reason": reason,
+    }
+
+
+def resolve_price(observations, *, subject_kind: str = "development") -> dict:
+    """The one price a listing's subject may publish, from typed observations.
+
+    Pure: it compares what the caller already built, and never re-reads a
+    display string. An observation whose `scope` cannot describe `subject_kind`
+    is rejected with a named reason (`subject_scope_mismatch`, or
+    `scope_unknown` when the source stated no scope). A `unit` subject therefore
+    can never resolve a project price: it resolves `on_request` with a reason
+    that says the source publishes the project price, not a price for this unit.
+    """
+    subject_kind = (subject_kind or "development").strip().casefold()
+    if subject_kind not in SUBJECT_KINDS:
+        subject_kind = "development"
+    observations = [item for item in (observations or []) if isinstance(item, dict)]
+
+    accepted: list[dict] = []
+    rejected: list[dict] = []
+    for observation in observations:
+        reason = _price_scope_reason(observation, subject_kind)
+        if reason:
+            rejected.append({**_price_observation_summary(observation),
+                             "reason": reason})
+            continue
+        accepted.append(observation)
+
+    result = {
+        "price": None,
+        "rejected": rejected,
+        "reason": None,
+        "observations": [_price_observation_summary(item) for item in observations],
+    }
+    if accepted:
+        winner = min(accepted, key=_price_observation_rank)
+        low = _finite_number(winner.get("amount_min", winner.get("min")))
+        high = _finite_number(winner.get("amount_max", winner.get("max")))
+        if low is None and high is None:
+            # A stated but unreadable amount is not a price, and it is not
+            # silence either: the text stays on the fact so the publication gate
+            # and the reviewer can see that the source stated something a person
+            # has to read. It renders no amount.
+            price = dict(winner)
+            price.update({
+                "amount_min": None, "amount_max": None,
+                "shape": "unknown", "subject_kind": subject_kind,
+                "observed_at": _as_date(winner.get("observed_at")),
+                "evidence": [_price_observation_summary(item) for item in accepted],
+                "reason": None,
+            })
+            price.setdefault("raw", None)
+            result["price"] = price
+            return result
+        else:
+            if low is None:
+                low = high
+            if high is None:
+                high = low
+            price = dict(winner)
+            price.update({
+                "amount_min": low,
+                "amount_max": high,
+                "shape": winner.get("shape") or "exact",
+                "subject_kind": subject_kind,
+                "observed_at": _as_date(winner.get("observed_at")),
+                "evidence": [_price_observation_summary(item) for item in accepted],
+                "reason": None,
+            })
+            price.setdefault("raw", None)
+            result["price"] = price
+            return result
+
+    # Nothing admissible. Say why, and never fall back to an incompatible amount.
+    evidence = rejected or [_price_observation_summary(item) for item in observations]
+    dates = sorted(str(item.get("observed_at") or "")[:10]
+                   for item in evidence if item.get("observed_at"))
+    observed_at = dates[-1] if dates else None
+    mismatched = [item for item in rejected
+                  if item.get("reason") == "subject_scope_mismatch"]
+    if mismatched and subject_kind == "unit":
+        shape = "on_request"
+        reason = ("the source publishes the project price and no price for this unit")
+    elif mismatched:
+        shape = "on_request"
+        reason = ("the source states a price for one unit, not for this development")
+    elif rejected:
+        shape = "on_request"
+        reason = "the source does not say what its price describes"
+    elif observations:
+        shape = "on_request"
+        reason = "the price observation carries no amount"
+    else:
+        shape = "unknown"
+        reason = "no price observation"
+    result["price"] = _on_request_price(
+        subject_kind, shape=shape, reason=reason, evidence=evidence,
+        observed_at=observed_at,
+    )
+    result["reason"] = reason
+    return result
+
+
+def _amount_text(amount: float, currency: str | None) -> str:
+    """One amount in its own currency, in the form the page shows it."""
+    code = str(currency or "").strip().upper()
+    if code == "USD":
+        return f"${amount:,.0f} USD"
+    number = f"{amount:,.0f}"
+    return f"{number} {code}" if code else number
+
+
+def _amount_span(low: float, high: float, currency: str | None) -> str:
+    code = str(currency or "").strip().upper()
+    if code == "USD":
+        return f"${low:,.0f} - ${high:,.0f} USD"
+    first = f"{low:,.0f}"
+    second = f"{high:,.0f}"
+    body = f"{first} - {second}"
+    return f"{body} {code}" if code else body
+
+
+def price_note(price, low, high, currency: str | None, *,
+               locale: str = "en") -> str | None:
+    """The qualifier text for a delivered amount, in each published language.
+
+    Callers pass the amounts they actually deliver (converted for a development,
+    as stated for a unit), so the note and the numeric fields cannot disagree
+    about currency. `from` is the only shape whose wording changes by locale.
+    """
+    price = price if isinstance(price, dict) else (price or {})
+    shape = str(price.get("shape") or "unknown")
+    if low is None:
+        return None
+    low = float(low)
+    high = float(high) if high is not None else low
+    if shape == "range" and not values_equal(low, high):
+        return _amount_span(low, high, currency)
+    text = _amount_text(low, currency)
+    if shape == "from":
+        return f"Desde {text}" if str(locale).lower().startswith("es") else f"From {text}"
+    return text
+
+
+def price_display(price) -> str | None:
+    """The display string a typed price renders to, or None when it has none.
+
+    `structured.price_range` is this value: the fact's own text, so the string
+    can never outlive the fact's scope or currency decision. A fact withdrawn by
+    subject scope (`on_request`) renders nothing; a stated but unreadable amount
+    keeps its text so the publication gate can reject it instead of mistaking it
+    for silence.
+    """
+    price = price if isinstance(price, dict) else (price or {})
+    raw = str(price.get("raw") or "").strip()
+    shape = str(price.get("shape") or "unknown")
+    if shape == "on_request":
+        # Withdrawn by subject scope: the amount and the string go together.
+        return None
+    if price.get("amount_min") is None and price.get("amount_max") is None:
+        # A stated but unreadable amount keeps its text: the gate must reject it
+        # rather than mistake it for a price nobody stated.
+        return raw or None
+    if raw:
+        return raw
+    low = price.get("amount_min")
+    high = price.get("amount_max")
+    return _amount_span(float(low), float(high if high is not None else low),
+                        price.get("currency"))
+
+
+def structured_price(structured: dict | None, *, subject_kind: str | None = None) -> dict:
+    """The typed price of a payload, from `structured.price` alone.
+
+    A payload stored before S11 has no typed fact; for those the one builder
+    reads the legacy display string once, so an adapter never re-parses it.
+    New code reads `structured["price"]` and nothing else.
+    """
+    structured = structured or {}
+    price = structured.get("price")
+    display = str(structured.get("price_range") or "").strip()
+    if isinstance(price, dict) and price.get("shape"):
+        typed = str(price.get("raw") or "").strip()
+        withdrawn = str(price.get("shape")) in {"on_request", "unknown"}
+        if display and not withdrawn and display != typed:
+            # The payload's display string no longer matches its typed fact, so
+            # it was edited after composition. One fact, one answer: the string
+            # a consumer would render is the amount this payload states, and a
+            # review identity has to notice it.
+            price = None
+        else:
+            if subject_kind and not price.get("subject_kind"):
+                price = {**price, "subject_kind": subject_kind}
+            return price
+    raw = display
+    if not raw:
+        return _on_request_price(
+            subject_kind or "development", shape="unknown",
+            reason="no price observation",
+        )
+    fact = build_price_fact(
+        raw,
+        currency=structured.get("currency"),
+        currency_evidence=structured.get("currency_source"),
+        listing_type=structured.get("listing_type"),
+        subject_kind=subject_kind,
+        source_kind="legacy_payload",
+    ).as_dict()
+    fact["reason"] = None
+    return fact
+
+
+# ---------------------------------------------------------------------------
 # One resolver: facts.resolve_facts is the single precedence rule. Everything
 # else (structured fields, top-level size_m2_*, typed facts, copy) is a
 # projection of its output.
@@ -932,7 +1302,8 @@ def _readings_by_field(current_readings) -> dict[str, dict]:
 
 
 def resolve_facts(structured: dict | None, *, current_readings=None,
-                  overrides: dict | None = None) -> dict:
+                  overrides: dict | None = None,
+                  subject_kind: str | None = None) -> dict:
     """One canonical resolved view of a development's readable facts.
 
     Pure: no DB, no clock, no model. Precedence per field is operator override,
@@ -941,6 +1312,9 @@ def resolve_facts(structured: dict | None, *, current_readings=None,
     typed min/max across compatible subjects, and `conflict`/`scope_unknown`/
     nothing is `None`. Paired bounds resolve together; an inverted range
     resolves both to `None` with `inverted_range`, never a half-applied pair.
+
+    The typed price is resolved by the same call (`price`, `price_rejected`,
+    `price_reason`): one amount, for one subject, chosen once.
     """
     structured = structured or {}
     overrides = overrides if isinstance(overrides, dict) else {}
@@ -1034,12 +1408,31 @@ def resolve_facts(structured: dict | None, *, current_readings=None,
                     "observations": by_field.get(field) or [],
                 })
 
+    price = _resolved_structured_price(structured, subject_kind=subject_kind)
     return {
         "values": values,
         "provenance": provenance,
         "unresolved": unresolved,
         "suppressed": suppressed,
+        "price": price.get("price"),
+        "price_rejected": price.get("rejected") or [],
+        "price_reason": price.get("reason"),
     }
+
+
+def _resolved_structured_price(structured: dict, *,
+                               subject_kind: str | None = None) -> dict:
+    """Resolve the payload's typed price, or pass an already-resolved one on."""
+    kind = (subject_kind or structured.get("subject_kind") or "development")
+    kind = str(kind).strip().casefold()
+    observations = structured.get("price_observations")
+    if isinstance(observations, list):
+        return resolve_price(observations, subject_kind=kind)
+    price = structured.get("price")
+    if isinstance(price, dict) and price.get("shape"):
+        return {"price": price, "rejected": structured.get("price_rejected") or [],
+                "reason": structured.get("price_reason")}
+    return {"price": None, "rejected": [], "reason": None}
 
 
 def validate_resolved_set(values: dict | None) -> list[str]:
@@ -1085,14 +1478,14 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
     dev = dev or {}
     observed = as_of or _now()
 
-    price = build_price_fact(
-        structured.get("price_range") or dev.get("price_range"),
-        currency=structured.get("currency"),
-        currency_evidence=structured.get("currency_source"),
-        listing_type=structured.get("listing_type") or dev.get("listing_type"),
-        source=source,
-        observed_at=observed,
-    )
+    # The typed price is read, never re-derived from a second parse: a payload
+    # composed after S11 carries `structured.price`, and a legacy payload is
+    # typed once here by the one builder.
+    if not structured.get("price") and dev.get("price_range") \
+            and not structured.get("price_range"):
+        structured = {**structured, "price_range": dev.get("price_range")}
+    price = structured_price(structured)
+    price = {**price, "observed_at": price.get("observed_at") or observed}
 
     areas = []
     size = build_area_fact(
@@ -1114,8 +1507,8 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
     return {
         "version": FACTS_VERSION,
         "as_of": observed,
-        "price": price.as_dict(),
-        "price_status": price.status,
+        "price": price,
+        "price_status": price.get("status"),
         "areas": [fact.as_dict() for fact in areas],
         "area_issues": area_issues(areas),
         "delivery": delivery_fact(dev, as_of=as_of),

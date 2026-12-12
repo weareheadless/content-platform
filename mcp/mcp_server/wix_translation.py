@@ -541,6 +541,18 @@ def _spanish_seo_meta(source: dict, dev: dict, price: str | None) -> str:
     return value[:155].rstrip(" ,;.") + "."
 
 
+def _currency_mentions(html: str, structured: dict) -> str:
+    """Convert MXN prose for a development, keep it for a unit.
+
+    A unit's asking price is stated in the currency the operator or the sheet
+    gives; rewriting it to USD would make the copy contradict the delivered
+    price field (the whole page must state one currency for one fact).
+    """
+    if str(structured.get("subject_kind") or "") == "unit":
+        return html
+    return wix_content._convert_mxn_mentions(html)
+
+
 def generate_spanish_content(dev: dict, payload: dict) -> dict:
     """Generate the Spanish copy for one listing from MCP source data."""
     source = wix_content.legacy_source_payload(dev, payload)
@@ -568,7 +580,7 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
     else:
         # Mirror build_fields so the Spanish price matches the English item.
         price = str(
-            wix_content.usd_price_display(structured)
+            wix_content.listed_price_display(structured)
             or structured.get("price_range")
             or development.get("price_range")
             or ""
@@ -576,26 +588,26 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
         if price:
             price = re.sub(r"(?i)^from\s+", "Desde ", price)
 
-    intro = wix_content._convert_mxn_mentions(wix_content.add_paragraph_spacing(
+    intro = _currency_mentions(wix_content.add_paragraph_spacing(
         wix_content.strip_investment_analysis_html(
             wix_content._clean_html(
                 _spanish_intro(name, city, summary, listing_type), centered=True,
             )
         )
-    ))
-    description = wix_content._convert_mxn_mentions(wix_content.add_paragraph_spacing(
+    ), structured)
+    description = _currency_mentions(wix_content.add_paragraph_spacing(
         wix_content.strip_investment_analysis_html(
             wix_content._clean_html(
                 _spanish_description(name, city, details, listing_type),
             )
         )
-    ))
-    amenities = wix_content._convert_mxn_mentions(
+    ), structured)
+    amenities = _currency_mentions(
         wix_content.strip_investment_analysis_html(
             wix_content._clean_html(
                 _spanish_amenities(name, source.get("amenities_list") or [], details),
             )
-        )
+        ), structured
     )
     if not all(str(value or "").strip() for value in (intro, description, amenities)):
         raise WixTranslationError(
