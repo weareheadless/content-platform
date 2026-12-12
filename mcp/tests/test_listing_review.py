@@ -127,6 +127,34 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(result["input_hash"], "abc")
         self.assertEqual(result["review_version"], listing_review.REVIEW_VERSION)
 
+    def test_a_one_sided_range_correction_is_returned_with_the_missing_bound(self):
+        """A pair resolves together; half a correction can invert a legacy max."""
+        packet = _packet()
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [
+                    {"name": "bedrooms_min", "action": "correct", "value": 2,
+                     "scope": "development",
+                     "evidence": {"document": "d1", "quote": "2 bedroom residences"}},
+                ]}, packet, TEXTS, sources=SOURCES,
+            )
+        message = " ".join(caught.exception.errors)
+        self.assertIn("bedrooms_max", message)
+        self.assertIn("both bounds", message)
+
+    def test_both_bounds_of_a_pair_are_accepted_together(self):
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [
+                {"name": "bedrooms_min", "action": "correct", "value": 2,
+                 "scope": "development",
+                 "evidence": {"document": "d1", "quote": "2 bedroom residences"}},
+                {"name": "bedrooms_max", "action": "correct", "value": 2,
+                 "scope": "development",
+                 "evidence": {"document": "d1", "quote": "2 bedroom residences"}},
+            ]}, _packet(), TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["decision"], "approve")
+
     def test_approve_cannot_override_a_hard_gate(self):
         packet = _packet(hard=[{"code": "mapping_required", "field": "development.drive_url"}])
         with self.assertRaises(listing_review.ReviewInvalid) as caught:
@@ -174,11 +202,14 @@ class DecisionTest(unittest.TestCase):
 
     def test_a_verified_correction_is_accepted(self):
         result = listing_review.validate_decision(
-            {"decision": "approve", "fields": [{
-                "name": "bedrooms_min", "action": "correct", "value": 2,
-                "evidence": {"document": "price-list.pdf",
-                             "quote": "2 bedroom residences from 3,150,000 MXN"},
-            }]}, _packet(), TEXTS, sources=SOURCES,
+            {"decision": "approve", "fields": [
+                {"name": "bedrooms_min", "action": "correct", "value": 2,
+                 "evidence": {"document": "price-list.pdf",
+                              "quote": "2 bedroom residences from 3,150,000 MXN"}},
+                {"name": "bedrooms_max", "action": "correct", "value": 2,
+                 "evidence": {"document": "price-list.pdf",
+                              "quote": "2 bedroom residences from 3,150,000 MXN"}},
+            ]}, _packet(), TEXTS, sources=SOURCES,
         )
         evidence = result["fields"][0]["evidence"]
         self.assertEqual(evidence["document_id"], "d1")
@@ -309,11 +340,14 @@ class DecisionTest(unittest.TestCase):
                     "text": "DEPÓSITO en efectivo por 50 m²."}]
         texts = {"d4": sources[0]["text"]}
         result = listing_review.validate_decision(
-            {"decision": "approve", "fields": [{
-                "name": "lot_area_m2_min", "action": "correct", "value": 50,
-                "evidence": {"document": "Brochure.pdf",
-                             "quote": "deposito  en EFECTIVO por 50 m²."},
-            }]}, _packet(), texts, sources=sources,
+            {"decision": "approve", "fields": [
+                {"name": "lot_area_m2_min", "action": "correct", "value": 50,
+                 "evidence": {"document": "Brochure.pdf",
+                              "quote": "deposito  en EFECTIVO por 50 m²."}},
+                {"name": "lot_area_m2_max", "action": "correct", "value": 50,
+                 "evidence": {"document": "Brochure.pdf",
+                              "quote": "deposito  en EFECTIVO por 50 m²."}},
+            ]}, _packet(), texts, sources=sources,
         )
         self.assertEqual(result["fields"][0]["action"], "correct")
 

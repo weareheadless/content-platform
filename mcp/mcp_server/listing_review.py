@@ -695,6 +695,43 @@ def validate_decision(answer: dict, packet: dict, source_texts: dict[str, str],
         # ignored rather than rejected, because the omission is the claim.
         fields.append(normalized)
 
+    # A pair is one decision: the resolver never applies half a range (a lone
+    # minimum can invert a legacy maximum). A correction that names one bound is
+    # returned to the model in the repair round with the missing bound spelled
+    # out, rather than committed and rejected later.
+    corrected: set[str] = set()
+    for item in fields:
+        if item["action"] != "correct" or item.get("value") in (None, "", [], {}):
+            continue
+        name = _canonical_field_name(item["name"])
+        if name in {"areas", "area"}:
+            areas = item["value"] if isinstance(item["value"], list) else [item["value"]]
+            for area in areas:
+                if not isinstance(area, dict):
+                    continue
+                kind = str(area.get("kind") or "unspecified").casefold()
+                pair = (
+                    ("lot_area_m2_min", "lot_area_m2_max")
+                    if kind == "lot" else
+                    ("size_m2_min", "size_m2_max")
+                    if kind in {"unspecified", "built", "interior", "total"} else None
+                )
+                if pair:
+                    for field_name, raw in zip(pair, (area.get("min"), area.get("max"))):
+                        if raw is not None:
+                            corrected.add(field_name)
+        elif name in facts.READABLE_FIELDS:
+            corrected.add(name)
+    for low_field, high_field in facts.BOUND_PAIRS:
+        if (low_field in corrected) == (high_field in corrected):
+            continue
+        present = low_field if low_field in corrected else high_field
+        missing = high_field if present == low_field else low_field
+        errors.append(
+            f"{present} is corrected without {missing}: a range is one decision. "
+            f"Return both bounds, quoting a source that states both values."
+        )
+
     media = []
     for index, item in enumerate(answer.get("media") or []):
         where = f"media[{index}]"
