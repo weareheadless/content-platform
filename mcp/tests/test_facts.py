@@ -36,6 +36,19 @@ class PriceFactTest(unittest.TestCase):
         self.assertIsNone(fact.currency)
         self.assertFalse(fact.currency_explicit)
 
+    def test_explicit_text_currency_overrides_none_evidence(self):
+        fact = facts.build_price_fact(
+            "MXN 2,600,000", currency_evidence="none",
+        )
+        self.assertEqual((fact.status, fact.currency, fact.minimum),
+                         ("stated", "MXN", 2_600_000))
+
+    def test_number_without_currency_and_evidence_stays_unknown(self):
+        fact = facts.build_price_fact(
+            "2,600,000", currency_evidence="none",
+        )
+        self.assertEqual(fact.status, "currency_unknown")
+
     def test_structured_currency_is_used_when_the_string_omits_it(self):
         fact = facts.build_price_fact(
             "450,000 - 1,200,000", currency="USD", listing_type="Presale",

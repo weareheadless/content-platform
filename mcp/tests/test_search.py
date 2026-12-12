@@ -56,7 +56,7 @@ class SearchByCriteriaTest(unittest.TestCase):
              mock.patch.object(catalog.db, "get_documents",
                                side_effect=lambda slug: docs_map.get(slug, [])), \
              mock.patch.object(catalog, "_build_structured",
-                               side_effect=lambda slug, docs: structured_map.get(slug, {})):
+                               side_effect=lambda slug, docs, dev=None: structured_map.get(slug, {})):
             return catalog.search_by_criteria(**kwargs)
 
     def test_returns_devs_with_no_structured_data_on_basic_filters(self):

@@ -127,9 +127,38 @@ class OperationsDbTest(unittest.TestCase):
         dev = self.add_ready_dev()
         payload = operations_service.build_mcp_generated_payload(dev["slug"])
         self.assertTrue(operations_service.validate_mcp_payload(dev["slug"], payload)["valid"])
+        payload["structured"]["price_range"] = "450,000 - 1,200,000"
         payload["structured"]["currency_source"] = "default"
         result = operations_service.validate_mcp_payload(dev["slug"], payload)
         self.assertIn("price_required", {item["code"] for item in result["blockers"]})
+
+    def test_a_single_unit_resale_price_comes_from_the_operator_row(self):
+        """AAK G01: one resale unit, price only on the development row.
+
+        The payload used to carry no price while the row stated
+        `MXN 2,600,000`, so the reviewer was asked to omit a `price_range` that
+        the gate then refused (docs/listing-pipeline-contract-repair.md §3e).
+        """
+        dev = self.add_ready_dev()
+        extract_info.store_extraction(
+            dev["slug"], "brochure", "brochure",
+            {"description": "A useful description", "amenities": []}, "test",
+        )
+        self.conn.execute(
+            "UPDATE developments SET source='manual', price_range=?, summary=? "
+            "WHERE slug=?",
+            ("MXN 2,600,000",
+             "Current G01 unit sale price: MXN 2,600,000", dev["slug"]),
+        )
+        self.conn.commit()
+        payload = operations_service.build_mcp_generated_payload(dev["slug"])
+        structured = payload["structured"]
+        self.assertEqual(structured["price_range"], "MXN 2,600,000")
+        self.assertEqual(structured["currency_source"], "operator")
+        result = operations_service.validate_mcp_payload(dev["slug"], payload)
+        codes = {item["code"] for item in result["blockers"]}
+        self.assertNotIn("price_required", codes)
+        self.assertTrue(result["valid"], result["blockers"])
 
     def test_readiness_does_not_require_a_map_location(self):
         """A pin is an optional fact with an empty state, not a precondition.

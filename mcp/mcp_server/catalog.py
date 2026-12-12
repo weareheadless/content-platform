@@ -248,7 +248,7 @@ def _collect_search_results(location: str | None = None,
         dev = dict(dev_row)
         slug = dev["slug"]
         docs = db.get_documents(slug)
-        structured = _build_structured(slug, docs)
+        structured = _build_structured(slug, docs, dev)
 
         searchable_location = " ".join(
             str(dev.get(field) or "") for field in ("location", "zone")
@@ -449,7 +449,7 @@ def compare_developments(names: list[str], currency: str = "USD") -> dict:
 
         slug = dev["slug"]
         docs = db.get_documents(slug)
-        structured = _build_structured(slug, docs)
+        structured = _build_structured(slug, docs, dev)
 
         # Price converted to the requested currency (same logic as
         # _search_by_criteria in server.py).
@@ -641,7 +641,9 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
     if not fact or not fact.get("sale_class"):
         return payload
     structured = dict(payload.get("structured") or {})
-    development_row = db.get_development(slug) or {}
+    # The caller already holds the row (build_payload/find/search); reuse it
+    # rather than reading it again.
+    development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
     operator_resale = str(development_row.get("status") or "").strip().casefold() in {
         "resale", "re-sale", "reventa",
     }
@@ -863,7 +865,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     # Build structured source facts before gallery selection so a documented
     # resale can use the unit-listing image policy even when the canonical
     # status field is blank or a generic "Development" label.
-    structured = _build_structured(slug, documents)
+    structured = _build_structured(slug, documents, dev)
     canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
     listing_type = (
         canonical_listing_type
@@ -1309,7 +1311,8 @@ def _dimension_observation(*, document_name, file_id, unit_types=None,
     return observation
 
 
-def _build_structured(slug: str, documents: list[dict]) -> dict:
+def _build_structured(slug: str, documents: list[dict],
+                      dev: dict | None = None) -> dict:
     """Merge lightweight extraction results into a clean per-development view.
 
     Returns:
@@ -1333,6 +1336,9 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # raw database rows rather than build_payload's normalized copy. Apply the
     # same effective type here so a legacy payment sheet cannot contribute as a
     # price list through one of those paths.
+    # The caller already holds the row (build_payload/find/search); reuse it
+    # rather than reading it again.
+    development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
     documents = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         if doc.get("doc_type") == "price_list" else doc
@@ -1785,6 +1791,28 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         price_range = brochure["price_range"]
         currency = brochure.get("currency")
 
+    # A manual row is an operator-authored asking price, but only when no
+    # source-document extraction supplied one.
+    operator_price = str(development_row.get("price_range") or "").strip()
+    operator_price_used = False
+    if (not price_range and development_row.get("source") == "manual"
+            and operator_price):
+        price_range = operator_price
+        currency = None
+        currency_source = "operator"
+        operator_price_used = True
+        dimension_evidence.append({
+            "field": "price_range",
+            "value": price_range,
+            "scope": "development",
+            "source_kind": "operator",
+            "source_id": slug,
+            "source_document": slug,
+            "quote": (development_row.get("summary") or price_range),
+            "observed_at": (development_row.get("last_verified")
+                            or development_row.get("updated_at")),
+        })
+
     unit_types = None
     if brochure and brochure.get("unit_types"):
         unit_types = brochure["unit_types"]
@@ -1811,7 +1839,16 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
         parsed = normalize.parse_price_range(price_range)
         detected = parsed["currency"]
         llm_cur = (currency or "").upper() if currency else None
-        if llm_cur in ("USD", "MXN", "CAD", "EUR"):
+        if operator_price_used:
+            # The operator wrote the price string; a currency inside it is
+            # stated evidence. Without one, a detected default is not evidence.
+            if parsed.get("currency_explicit"):
+                currency = detected
+                currency_source = "operator"
+            else:
+                currency = None
+                currency_source = "default"
+        elif llm_cur in ("USD", "MXN", "CAD", "EUR"):
             # LLM has context — it decides the currency.
             currency = llm_cur
             currency_source = "model"
@@ -2073,7 +2110,9 @@ def _build_structured(slug: str, documents: list[dict]) -> dict:
     # describing the unit on offer. An operator statement wins, and the reading is
     # kept as evidence of what the building is.
     sale_class_fact = db.get_development_sale_class(slug)
-    development_row = db.get_development(slug) or {}
+    # The caller already holds the row (build_payload/find/search); reuse it
+    # rather than reading it again.
+    development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
     operator_resale = str(development_row.get("status") or "").strip().casefold() in {
         "resale", "re-sale", "reventa",
     }

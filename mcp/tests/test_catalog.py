@@ -508,3 +508,64 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperatorPriceTest(unittest.TestCase):
+    """A manual row's price is an operator-authored asking price.
+
+    `aak-g01` is one resale unit: the operator recorded `MXN 2,600,000` on the
+    development row (with its provenance in `summary`), and no price list
+    extraction exists. Composition used to publish the listing as
+    price-on-request while the row stated a price, so a review had nothing to
+    adjudicate (docs/listing-pipeline-contract-repair.md §3e).
+    """
+
+    def _payload(self, docs=(), extractions=(), **dev_fields):
+        dev = {"slug": "op-dev", "name": "Op Dev", "location": "Tulum",
+               "zone": "Region 15", "property_type": "Condo", **dev_fields}
+        with mock.patch.object(catalog.db, "get_documents",
+                               return_value=list(docs)), \
+             mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=list(extractions)), \
+             mock.patch.object(catalog.db, "get_price_sqm_for_dev",
+                               return_value=[]), \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
+            return catalog.build_payload(dev)
+
+    def test_a_manual_rows_price_is_the_operators_asking_price(self):
+        payload = self._payload(source="manual", price_range="MXN 2,600,000",
+                                summary="Current unit sale price: MXN 2,600,000")
+        structured = payload["structured"]
+        self.assertEqual(structured["price_range"], "MXN 2,600,000")
+        self.assertEqual(structured["currency"], "MXN")
+        self.assertEqual(structured["currency_source"], "operator")
+        evidence = [e for e in structured["fact_evidence"]
+                    if e.get("field") == "price_range"]
+        self.assertTrue(evidence)
+        self.assertEqual(evidence[0]["source_kind"], "operator")
+        self.assertEqual(evidence[0]["source_id"], "op-dev")
+
+    def test_an_extracted_price_wins_over_the_row(self):
+        docs = [{"doc_type": "price_list", "drive_name": "lista.pdf",
+                 "drive_file_id": "p1", "local_path": "/s/lista.pdf",
+                 "size_bytes": 1, "modified_time": "t"}]
+        extractions = [{"drive_file_id": "p1", "doc_type": "price_list",
+                        "data": {"price_range": "1,000,000 - 2,000,000 USD",
+                                 "currency": "USD"}}]
+        payload = self._payload(docs=docs, extractions=extractions,
+                                source="manual", price_range="MXN 2,600,000")
+        structured = payload["structured"]
+        self.assertIn("USD", structured["price_range"])
+        self.assertNotEqual(structured["currency_source"], "operator")
+
+    def test_a_non_manual_row_price_is_ignored(self):
+        payload = self._payload(source="basetotal", price_range="MXN 9,999,999")
+        self.assertIsNone(payload["structured"]["price_range"])
+
+    def test_an_operator_price_without_a_currency_token_is_not_evidence(self):
+        payload = self._payload(source="manual", price_range="2,600,000")
+        structured = payload["structured"]
+        self.assertEqual(structured["price_range"], "2,600,000")
+        self.assertEqual(structured["currency_source"], "default")
+        self.assertIsNone(structured["currency"])

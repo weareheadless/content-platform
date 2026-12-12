@@ -203,7 +203,8 @@ def reading_value_error(field_name: str, scope: str, value) -> str | None:
 # How a price's currency was determined. It is a provenance label, not a value:
 # `stated_in_text` and `model` are evidence-backed, `default` is the legacy
 # parser fallback (MXN) and `none` means nothing stated one.
-CURRENCY_SOURCES = ("stated_in_text", "model", "default", "none")
+# `operator` is evidence-backed: the value is explicitly recorded by an operator.
+CURRENCY_SOURCES = ("stated_in_text", "model", "default", "none", "operator")
 
 
 @dataclass(frozen=True)
@@ -293,10 +294,12 @@ def _currency_source(value, *, text_stated: bool,
     is `none`. A parser default is never promoted to evidence.
     """
     evidence = str(value or "").strip().casefold()
+    if text_stated:
+        if evidence in {"model", "stated_in_text", "operator"}:
+            return evidence
+        return "stated_in_text"
     if evidence in CURRENCY_SOURCES:
         return evidence
-    if text_stated:
-        return "stated_in_text"
     if currency:
         return "model"
     return "none"
@@ -358,7 +361,7 @@ def build_price_fact(raw, *, currency: str | None = None,
         # default/none: keep the string value for display but do not trust it.
         resolved_currency = explicit_currency or (stated_currency if text_stated else None)
     status = "stated"
-    if resolved_currency is None or evidence not in ("stated_in_text", "model"):
+    if resolved_currency is None or evidence not in ("stated_in_text", "model", "operator"):
         status = "currency_unknown"
     elif basis == "unknown":
         status = "basis_unknown"

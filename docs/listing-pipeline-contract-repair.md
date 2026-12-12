@@ -867,6 +867,60 @@ reviewed none of them — that needs a model call per listing, which this run di
 not make — so nothing became publishable here; what changed is that a review can
 now authorize the payload a listing actually publishes.
 
+### 3e. Slice S10 — the price a single unit states
+
+The first live review batch failed `aak-g01` with "hard gate price_required is
+not addressed by an omission of price_range". The reviewer was right: AAK G01 is
+one resale unit, so it has a price, not a range, and `price_range` is genuinely
+absent. Three separate defects met on that one listing:
+
+1. **The operator's price never reaches the payload.** `developments.price_range`
+   holds `MXN 2,600,000` with the provenance in `summary` ("current G01 unit sale
+   price … supersedes the general 'from MXN 3,400,000' figure extracted from the
+   technical-spec PDF"), and `source='manual'`. Composition only reads extracted
+   price lists, so the listing publishes as price-on-request while the row states
+   a price. A model cannot review a price the payload does not carry.
+2. **A currency written in the text was not treated as evidence.**
+   `facts._currency_source` returns the caller's `none`/`default` even when
+   `parse_price_range` reports `currency_explicit` (the price string itself says
+   `MXN`). `MXN 2,600,000` therefore types `currency_unknown`, and the gate turns
+   that into `price_required`.
+Rules:
+
+1. `facts._currency_source`: an explicit currency token in the price text is
+   `stated_in_text` evidence and is not downgraded by a caller's `none`/`default`.
+   A caller's `model` or `stated_in_text` still wins. A parser default (no token)
+   stays untrusted.
+2. Operator price: when a development row is operator-authored (`source='manual'`)
+   and carries a non-empty `price_range`, and no extracted price exists, that
+   price is the listing's asking price. It is composed into
+   `structured.price_range` with `currency_source='operator'` (a new
+   evidence-backed source) and a `fact_evidence` entry with
+   `source_kind='operator'`, `source_id=<slug>` and the row's `summary` as quote.
+   An extracted price always wins; a non-manual row never contributes a price
+   this way. A project-wide "from" figure is never presented as a unit range.
+
+**Tests:** `MXN 2,600,000` with `currency_source='none'` types `stated`/MXN; a
+number with no token and no evidence stays `currency_unknown`; a manual row's
+price fills an otherwise empty payload with operator provenance; an extracted
+price wins over the row; a non-manual row's price is ignored; an operator price
+string without a currency token is not evidence; a fixture shaped like AAK G01
+produces no `price_required` gate and a priced payload. **Exit:** a single-unit
+resale reviews and publishes the price its operator recorded. The reviewer's
+omission is no longer needed because the payload carries the price; an omission
+that tries to clear a hard-gated value still blocks.
+
+S10 status (2026-12-12, run LISTINGS-S10-2026-12-12-02): implemented and
+verified. `facts._currency_source` treats an explicit token in the price text as
+`stated_in_text` unless the caller supplies `model`/`stated_in_text`/`operator`;
+`operator` is a new evidence-backed source. Composition uses a manual row's own
+`price_range` only when no extracted price exists, records `currency_source` as
+`operator` only when the string states its currency, and appends an operator
+`fact_evidence` entry (quote is the row summary). AAK G01's candidate carries
+`MXN 2,600,000` / `operator` and `validate_mcp_payload` returns no
+`price_required`. Tests: 4 catalog cases, 2 price-typing cases, 1 operations
+fixture; full isolated suite green. `aak-g01` is retried after the batch.
+
 ## 4. Slice S4 — independent validation
 
 S4 status (2026-12-10, run LISTINGS-S4-2026-12-10-01): validated independently;
