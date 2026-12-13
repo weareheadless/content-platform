@@ -1749,6 +1749,64 @@ class OmissionTest(unittest.TestCase):
                 self._payload(), self._decision("bedroom_count"))
         self.assertEqual(caught.exception.names, ["bedroom_count"])
 
+    def test_an_omission_the_payload_already_lacks_is_satisfied(self):
+        """`lot_area` with no lot-area key anywhere is not a lost instruction.
+
+        Measured on paravian: the reviewer said "do not publish the lot area",
+        the payload has no lot area, and the publication was refused with
+        "the review omitted lot_area, which the payload has no field for".
+        """
+        payload = self._payload()
+        for container in (
+            payload, payload["structured"], payload["typed_facts"],
+            payload["development"], payload["geography"],
+        ):
+            for key in ("lot_area", "lot_area_m2", "lot_area_m2_min",
+                        "lot_area_m2_max", "areas"):
+                container.pop(key, None)
+        before = json.dumps(payload, sort_keys=True)
+
+        for name in ("lot_area", "lot_area_m2", "Lot Area"):
+            effective, removed = listing_review.apply_omissions(
+                payload, self._decision(name))
+
+            self.assertEqual(removed, [], name)
+            self.assertEqual(json.dumps(effective, sort_keys=True), before, name)
+            self.assertNotIn("_review_omitted_fields", effective, name)
+
+    def test_a_known_range_alias_withholds_both_bounds_when_present(self):
+        payload = self._payload()
+        payload["structured"]["lot_area_m2_min"] = 120
+        payload["structured"]["lot_area_m2_max"] = 150
+        payload["lot_area_m2_min"] = 120
+        payload["lot_area_m2_max"] = 150
+
+        effective, removed = listing_review.apply_omissions(
+            payload, self._decision("lot_area"))
+
+        self.assertEqual(removed, ["lot_area_m2_max", "lot_area_m2_min"])
+        for container in (effective, effective["structured"]):
+            self.assertNotIn("lot_area_m2_min", container)
+            self.assertNotIn("lot_area_m2_max", container)
+
+    def test_an_unknown_name_on_a_non_empty_payload_is_still_refused(self):
+        """The rule that stayed: an unrecognised name could be payload data.
+
+        The payload is non-empty, so a name the pipeline does not know could
+        have meant a value it failed to locate; publishing would drop the
+        instruction silently.
+        """
+        with self.assertRaises(listing_review.OmissionUnresolved) as caught:
+            listing_review.apply_omissions(
+                self._payload(), self._decision("water_rights"))
+        self.assertEqual(caught.exception.names, ["water_rights"])
+
+    def test_an_omission_on_an_empty_payload_is_satisfied(self):
+        effective, removed = listing_review.apply_omissions(
+            {}, self._decision("bedroom_count"))
+        self.assertEqual(removed, [])
+        self.assertEqual(effective, {})
+
     def test_a_field_the_reviewed_packet_showed_is_not_refused(self):
         decision = self._decision("location_coordinates")
         decision["packet"] = {"gates": [{

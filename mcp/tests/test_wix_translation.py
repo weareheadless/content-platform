@@ -342,6 +342,140 @@ class SpanishCopyTest(unittest.TestCase):
                 wix_translation.generate_spanish_content(dev, payload)
 
 
+class SpanishMetaSubjectScopeTest(unittest.TestCase):
+    """The /es meta describes the subject the listing is, and nothing smaller.
+
+    Measured 2026-12-13: `es.meta_description` was the single most frequent refusal
+    across 56 real publications (33 findings), always because the deterministic
+    block described the wrong subject — akasha called a "departamento" with one
+    unit's 262.45 m² and 2 bathrooms, idilik's December-2025 delivery called
+    "entrega inmediata", ixuh's 1–2 bedroom development given one bathroom. The
+    block is built from typed facts, so the rules live here rather than in an edit
+    to the generated sentence.
+    """
+
+    def test_a_development_states_its_area_range_not_the_smallest_units_area(self):
+        source = {"development_name": "Idilik Residences", "city": "Playa del Carmen",
+                  "unit_types": "1 Bedroom", "bedrooms_min": 1, "bedrooms_max": 2,
+                  "bathrooms": 1, "size_m2_min": 51.73, "size_m2_max": 122.75,
+                  "listing_type": "Presale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, None, subject_kind="development",
+        )
+        self.assertIn("51.73 a 122.75 m² construidos", meta)
+        self.assertNotIn("51.73 m² construidos", meta)
+        self.assertIn("1 a 2 recámaras", meta)
+
+    def test_a_development_never_states_one_units_bathroom_or_parking_count(self):
+        source = {"development_name": "Ixuh", "city": "Playa del Carmen",
+                  "unit_types": "1 Bedroom", "bedrooms_min": 1, "bedrooms_max": 2,
+                  "bathrooms": 1, "garage_spaces": 2, "listing_type": "Presale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, None, subject_kind="development",
+        )
+        self.assertIn("recámaras", meta)
+        self.assertNotIn("baño", meta)
+        self.assertNotIn("estacionamiento", meta)
+
+    def test_a_mixed_development_is_not_called_an_apartment(self):
+        source = {"development_name": "Akasha", "city": "Tulum",
+                  "unit_types": "3-bedroom houses, 9 apartments",
+                  "bedrooms_min": 1, "bedrooms_max": 3, "bathrooms": 2,
+                  "size_m2_min": 262.45, "size_m2_max": 295.0,
+                  "listing_type": "ForSale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Casas"}, None, subject_kind="development",
+        )
+        self.assertNotIn("departamento", meta)
+        self.assertNotIn("casa", meta.split(":")[0])
+        self.assertIn("desarrollo residencial de 1 a 3 recámaras", meta)
+
+    def test_a_presale_never_claims_immediate_delivery(self):
+        source = {"development_name": "Ixuh", "city": "Playa del Carmen",
+                  "unit_types": "1 Bedroom", "bedrooms_min": 1, "bedrooms_max": 2,
+                  "listing_type": "Presale"}
+        # The delivery column reads "Inmediata" for this presale; the class decides.
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo", "delivery": "Inmediata"}, None,
+            subject_kind="development",
+        )
+        self.assertNotIn("inmediata", meta)
+        self.assertIn("preventa", meta)
+
+    def test_a_delivery_date_the_catalog_states_is_not_published_as_a_property_fact(self):
+        source = {"development_name": "Idilik Residences", "city": "Playa del Carmen",
+                  "unit_types": "1 Bedroom", "listing_type": "ForSale",
+                  "size_m2_min": 51.73, "size_m2_max": 122.75}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo", "delivery": "dic-2025"}, None,
+            subject_kind="development",
+        )
+        # The evidence never states that month, and a catalog date is not evidence for
+        # a delivery claim; the meta states none.
+        self.assertNotIn("2025", meta)
+        self.assertNotIn("inmediata", meta)
+        self.assertIn("m² construidos", meta)
+
+    def test_a_finished_listing_states_immediate_delivery_only_when_it_is_delivered(self):
+        source = {"development_name": "Akasha", "city": "Tulum",
+                  "unit_types": "3 Bedroom", "listing_type": "ForSale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo", "delivery": "Inmediata"}, None,
+            subject_kind="development",
+        )
+        self.assertIn("entrega inmediata", meta)
+        self.assertNotIn("entrega inmediata", wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, None, subject_kind="development",
+        ))
+
+    def test_a_unit_subject_states_its_own_area_and_price(self):
+        source = {"development_name": "Akasha G01", "city": "Tulum",
+                  "unit_types": "2 Bedroom", "bedrooms_min": 2, "bedrooms_max": 2,
+                  "size_m2_min": 120.0, "size_m2_max": 120.0,
+                  "listing_type": "Presale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, "MXN 2,600,000", subject_kind="unit",
+        )
+        self.assertIn("departamento de 2 recámaras", meta)
+        self.assertIn("120 m² construidos", meta)
+        self.assertIn("MXN 2,600,000", meta)
+
+    def test_an_unavailable_area_is_omitted_rather_than_borrowed(self):
+        source = {"development_name": "Ixuh", "city": "Playa del Carmen",
+                  "unit_types": "1 Bedroom", "bedrooms_min": 1, "bedrooms_max": 2,
+                  "listing_type": "Presale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, None, subject_kind="development",
+        )
+        self.assertNotIn("m²", meta)
+
+    def test_the_cap_is_respected_in_plain_text(self):
+        source = {"development_name": "Aldea Kalan Residencial de Lujo Frente a la "
+                                      "Laguna Nichupté Cancún",
+                  "city": "Cancún", "unit_types": "2 Bedroom",
+                  "bedrooms_min": 2, "bedrooms_max": 3, "bathrooms": 2,
+                  "size_m2_min": 98.0, "size_m2_max": 297.055,
+                  "listing_type": "Presale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, "Desde $250,000 USD",
+            subject_kind="development",
+        )
+        self.assertLessEqual(len(meta), wix_translation.META_MAX_CHARS)
+        self.assertLessEqual(len(meta), 160)
+        self.assertNotIn("<", meta)
+        self.assertNotIn("\n", meta)
+        self.assertTrue(meta.endswith("."))
+
+    def test_markup_in_a_source_value_is_not_published(self):
+        source = {"development_name": "Casa <b>Kaa</b>", "city": "Tulum",
+                  "unit_types": "1 Bedroom", "listing_type": "Presale"}
+        meta = wix_translation._spanish_seo_meta(
+            source, {"property_type": "Condo"}, None, subject_kind="development",
+        )
+        self.assertNotIn("<", meta)
+        self.assertNotIn(">", meta)
+
+
 class SpanishOverviewRulesTest(unittest.TestCase):
     """The /es overview describes the property, never the source document's inventory.
 

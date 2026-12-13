@@ -33,7 +33,10 @@ LOCALE = "es"
 # Bumped with the general description rules: the /es overview now states the same
 # property rules as the English one and passes the same guard, so cached Spanish
 # copy written under the old brief is never reused.
-WRITER_VERSION = "wix-es-writer-v2"
+# v3: the Spanish meta is built for the subject the listing is — the typology and
+# range of areas a development covers, the sale/delivery status it carries — instead
+# of one unit's area, bathroom count and a "departamento" that a development is not.
+WRITER_VERSION = "wix-es-writer-v3"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -736,6 +739,141 @@ def _spanish_count(value, singular: str, plural: str) -> str | None:
     return f"{rendered} {singular if rendered in {'1', '1.0'} else plural}"
 
 
+# The class of property a source names for its inventory. Two classes in
+# `unit_types` mean the subject is a mixed development ("3-bedroom houses, 9
+# apartments"), which is described as such rather than as one of its classes.
+_UNIT_CLASS_WORDS = (
+    ("houses", (r"houses?", r"casas?")),
+    ("villas", (r"villas?",)),
+    ("townhouses", (r"town\s?houses?", r"casas?\s+adosadas?")),
+    ("penthouses", (r"penthouses?", r"penthouses?\s+units?")),
+    ("apartments", (r"apartments?", r"apartamentos?", r"departamentos?", r"condos?",
+                    r"departments?", r"flats?")),
+    ("studios", (r"studios?", r"estudios?", r"lofts?")),
+    ("lots", (r"\blots?\b", r"terrenos?", r"\bland\b")),
+)
+# The catalog's own property-type label, as a class. `PROPERTY_TYPE_LABELS` is the
+# singular vocabulary of the SEO title and is not reused here: its absence must not
+# fall back to "departamento", which is how akasha — a development of houses and
+# apartments — was published as an apartment (2026-12-13).
+_PROPERTY_TYPE_CLASS = {
+    "condo": "apartments", "condos": "apartments", "apartment": "apartments",
+    "apartments": "apartments", "departamento": "apartments",
+    "departamentos": "apartments", "flat": "apartments",
+    "house": "houses", "houses": "houses", "casa": "houses", "casas": "houses",
+    "villa": "villas", "villas": "villas",
+    "townhouse": "townhouses", "townhouses": "townhouses",
+    "casa adosada": "townhouses", "casas adosadas": "townhouses",
+    "penthouse": "penthouses", "penthouses": "penthouses",
+    "studio": "studios", "studios": "studios", "estudio": "studios",
+    "loft": "studios", "lofts": "studios",
+    "lot": "lots", "lots": "lots", "land": "lots", "terreno": "lots",
+    "terrenos": "lots",
+}
+# Plural for a development, singular for a unit: the meta states the inventory a
+# buyer searches for ("departamentos de 1 a 3 recámaras") but one unit is one unit.
+_CLASS_LABELS = {
+    "apartments": ("departamentos", "departamento"),
+    "houses": ("casas", "casa"),
+    "villas": ("villas", "villa"),
+    "townhouses": ("casas adosadas", "casa adosada"),
+    "penthouses": ("penthouses", "penthouse"),
+    "studios": ("estudios", "estudio"),
+    "lots": ("terrenos", "terreno"),
+}
+
+
+# A delivery the catalog states as already done. "Entrega inmediata" is a claim about
+# the building, not a sales mode, so it is published only when this field says so.
+_READY_DELIVERY_RE = re.compile(
+    r"(?i)\b(?:inmediat[ao]s?|ready|immediate|entregad[ao]|terminad[ao]|"
+    r"concluid[ao]|complet(?:ed|o|a)|list[ao]\s+para\s+(?:entregar|habitar))\b"
+)
+
+
+def _spanish_subject_class(source: dict, dev: dict) -> str | None:
+    """The one class of property this subject is, or ``None`` when it is mixed.
+
+    The source's own inventory statement decides first; the catalog label is the
+    fallback only when the source names no class at all.
+    """
+    unit_types = str(source.get("unit_types") or "")
+    classes = {
+        key for key, patterns in _UNIT_CLASS_WORDS
+        if any(re.search(pattern, unit_types) for pattern in patterns)
+    }
+    if len(classes) == 1:
+        return classes.pop()
+    if len(classes) > 1:
+        return None
+    for value in (source.get("property_type"), dev.get("property_type")):
+        key = _PROPERTY_TYPE_CLASS.get(str(value or "").strip().casefold())
+        if key:
+            return key
+    return None
+
+
+def _spanish_typology(source: dict, dev: dict, *, unit: bool) -> str:
+    """The subject word: ``departamentos``, ``casas``, ``desarrollo residencial``."""
+    subject_class = _spanish_subject_class(source, dev)
+    if subject_class:
+        plural, singular = _CLASS_LABELS[subject_class]
+        return singular if unit else plural
+    # A mixed or unknown inventory is a development; a unit whose class the source
+    # never names states no class rather than inheriting one from its neighbours.
+    return "" if unit else "desarrollo residencial"
+
+
+def _spanish_bedrooms_range(source: dict) -> str | None:
+    """The typology summary in Spanish: ``1 a 3 recámaras`` / ``2 recámaras``."""
+    label = wix_content._seo_bedroom_label(
+        str(source.get("unit_types") or ""),
+        source.get("bedrooms_min"), source.get("bedrooms_max"),
+    )
+    if not label:
+        return None
+    numbers = label.replace(" BR", "")
+    low, _, high = numbers.partition("-")
+    if high:
+        return f"{low} a {high} recámaras"
+    return f"{low} {'recámaras' if low not in {'1', '1.0'} else 'recámara'}"
+
+
+def _spanish_area_fact(source: dict, subject_class: str | None) -> str | None:
+    """The area **range** the subject covers, never one unit's measurement."""
+    if subject_class == "lots":
+        low, high, suffix = (source.get("lot_area_m2_min"),
+                             source.get("lot_area_m2_max"), " m² de terreno")
+    else:
+        low, high, suffix = (source.get("size_m2_min"),
+                             source.get("size_m2_max"), " m² construidos")
+    low_text, high_text = _num(low), _num(high)
+    if low_text and high_text and low_text != high_text:
+        return f"{low_text} a {high_text}{suffix}"
+    single = low_text or high_text
+    return f"{single}{suffix}" if single else None
+
+
+def _spanish_delivery_phrase(source: dict, dev: dict) -> str:
+    """How the property is sold and delivered: ``preventa``, ``reventa``, ``entrega inmediata``.
+
+    "Preventa", "Reventa" and "Renta" name how the property is sold — the site's own
+    class of listing, which the English meta states too — so they are published as
+    the class states them. "Entrega inmediata" is a claim about the building, and the
+    copy gate refuses it unless a source states a delivery or construction status:
+    idilik's catalog delivery field dates it to a month the evidence never mentions,
+    and the claim was refused (2026-12-13). It is therefore published only when the
+    delivery field says the property is delivered, and a presale never states it.
+    """
+    label = LISTING_TYPE_LABELS.get(
+        str(source.get("listing_type") or "").strip().casefold(), "",
+    ).lower()
+    if label != "entrega inmediata":
+        return label
+    delivery = str(dev.get("delivery") or source.get("delivery") or "").strip()
+    return "entrega inmediata" if _READY_DELIVERY_RE.search(delivery) else ""
+
+
 def _spanish_seo_title(source: dict, dev: dict) -> str:
     name = str(source.get("development_name") or "").strip()
     city = str(source.get("city") or "").strip()
@@ -759,53 +897,61 @@ def _spanish_seo_title(source: dict, dev: dict) -> str:
     return candidate[:SEO_TITLE_MAX_CHARS].rstrip(" -|,")
 
 
-def _spanish_seo_meta(source: dict, dev: dict, price: str | None) -> str:
+def _spanish_seo_meta(source: dict, dev: dict, price: str | None, *,
+                      subject_kind: str | None = None) -> str:
+    """The Spanish meta description, scoped to the subject the listing is.
+
+    Same facts as the English meta — who the subject is, where it is, what its
+    inventory is, how big it is and how it is delivered — stated for *this*
+    subject. A development states the range its typologies cover and the delivery
+    it carries; it never borrows one unit's area, bathroom count or price, and it
+    is never called an apartment it is not. That substitution is what refused 33
+    publications on 2026-12-13 (akasha, idilik-residences, ixuh): a minimum area
+    read as the whole development's, and "entrega inmediata" claimed for a
+    delivery the source dates to December 2025. A unit *is* its own area and
+    price, so its subject states them.
+    """
     name = str(source.get("development_name") or "").strip()
-    city = str(source.get("city") or "").strip()
-    kind = PROPERTY_TYPE_LABELS.get(
-        str(dev.get("property_type") or "").strip().casefold(), "departamento",
-    ).lower()
-    status = LISTING_TYPE_LABELS.get(
-        str(source.get("listing_type") or "").strip().casefold(), "",
-    ).lower()
-    status_phrase = f"en {status}" if status else ""
-    opening = " ".join(
-        part for part in (f"{name},", kind, status_phrase,
-                          f"en {city}" if city else "") if part
-    )
-    facts: list[str] = []
-    built = _num(source.get("size_m2_min"))
-    if built is not None:
-        facts.append(f"{built} m² construidos")
-    lot = _num(source.get("lot_area_m2_min"))
-    if lot is not None:
-        facts.append(f"{lot} m² de terreno")
-    beds = _spanish_bedrooms(source)
-    if beds:
-        facts.append(beds)
-    bathrooms = _spanish_count(source.get("bathrooms"), "baño", "baños")
-    if bathrooms:
-        facts.append(bathrooms)
-    parking = _spanish_count(
-        source.get("garage_spaces"), "estacionamiento", "estacionamientos",
-    )
-    if parking:
-        facts.append(parking)
-    value = f"{opening}: {', '.join(facts)}" if facts else opening
-    if price:
-        value = f"{value}. {price}"
-    value += "."
-    if len(value) <= META_MAX_CHARS:
-        return value
-    for drop in ("estacionamientos", "baños", "de terreno"):
+    city = str(source.get("city") or source.get("region") or "").strip()
+    unit = str(subject_kind or dev.get("subject_kind") or "").strip().casefold() == "unit"
+    subject_class = _spanish_subject_class(source, dev)
+    typology = _spanish_typology(source, dev, unit=unit)
+    bedrooms = None if subject_class == "lots" else _spanish_bedrooms_range(source)
+    status = _spanish_delivery_phrase(source, dev)
+    area = _spanish_area_fact(source, subject_class)
+
+    def build(*, with_area: bool = True, with_bedrooms: bool = True,
+              with_status: bool = True, with_price: bool = True) -> str:
+        noun = typology
+        if with_bedrooms and bedrooms and typology:
+            noun = f"{typology} de {bedrooms}"
+        elif with_bedrooms and bedrooms:
+            noun = bedrooms
+        place = f"{noun} en {city}".strip() if city else noun
+        opening = f"{name}, {place}" if place else name
+        if with_status and status:
+            opening = f"{opening}, {status}" if opening else status
+        facts = [area] if with_area and area else []
+        value = f"{opening}: {', '.join(facts)}" if facts else opening
+        if with_price and price:
+            value = f"{value}. {price}" if value else price
+        value += "."
+        # The column is TEXT: a source value that carries markup is published as
+        # the words it contains, not as the markup.
+        return " ".join(re.sub(r"<[^>]*>", "", value).split())
+
+    value = build()
+    # Lower-priority facts go first; the cap is never met by cutting a figure in
+    # half, and the price is the last thing dropped.
+    for options in ({"with_area": False},
+                    {"with_area": False, "with_bedrooms": False},
+                    {"with_area": False, "with_bedrooms": False, "with_status": False},
+                    {"with_area": False, "with_bedrooms": False, "with_status": False,
+                     "with_price": False}):
         if len(value) <= META_MAX_CHARS:
             break
-        facts = [fact for fact in facts if drop not in fact]
-        value = f"{opening}: {', '.join(facts)}" if facts else opening
-        if price:
-            value = f"{value}. {price}"
-        value += "."
-    return value[:META_MAX_CHARS].rstrip(" ,;.") + "."
+        value = build(**options)
+    return value[:META_MAX_CHARS - 1].rstrip(" ,;:.") + "."
 
 
 def _currency_mentions(html: str, structured: dict) -> str:
@@ -872,7 +1018,10 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> st
     if key == "seo_title":
         return _spanish_seo_title(source, dev)
     if key == "meta_description":
-        return _spanish_seo_meta(source, dev, price)
+        return _spanish_seo_meta(
+            source, dev, price,
+            subject_kind=structured.get("subject_kind") or dev.get("subject_kind"),
+        )
     generate = _section_writer(generate)
     name, city = source["development_name"], source["city"]
     summary = source["summary"] or source["details"]
@@ -972,7 +1121,10 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
 
     return {
         "seo_title": _spanish_seo_title(source, dev),
-        "meta_description": _spanish_seo_meta(source, dev, price),
+        "meta_description": _spanish_seo_meta(
+            source, dev, price,
+            subject_kind=structured.get("subject_kind") or dev.get("subject_kind"),
+        ),
         "intro_html": intro,
         "description_html": description,
         "amenities_html": amenities,

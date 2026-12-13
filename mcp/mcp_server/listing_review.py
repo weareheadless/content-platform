@@ -798,8 +798,73 @@ _DERIVED_FACT_FIELDS = frozenset({
 })
 
 
+# Field names the pipeline itself knows: the resolver's fields and their pairs,
+# the names a reviewer uses for a range it cannot address bound by bound, the
+# typed and derived views, the price fact, identity, and the text blocks the
+# prompt tells the reviewer it may omit.
+#
+# Naming one of these that the candidate does not carry is *satisfied by that
+# absence*. "Do not publish the lot area" on a payload with no lot-area key
+# anywhere is a review agreeing with the extraction, not an instruction the
+# pipeline lost: nothing is removed and nothing is refused. Only a name outside
+# this vocabulary could point at payload data the pipeline failed to locate, and
+# that is the case `OmissionUnresolved` exists for.
+_KNOWN_FIELD_NAMES = frozenset(
+    set(facts.RESOLVED_FIELDS)
+    | {name for pair in facts.BOUND_PAIRS for name in pair}
+    | set(_AREA_ALIASES)
+    | {bound for bounds in _AREA_ALIASES.values() for bound in bounds}
+    | set(_DERIVED_FACT_FIELDS)
+    | set(_PRICE_FACT_FIELDS)
+    | set(IDENTITY_FIELDS)
+    | {"description", "introduction", "short_description", "summary", "title",
+       "price_on_request", "price_status"}
+)
+
+
+def _is_known_field_name(name: str) -> bool:
+    """True when the pipeline has a canonical meaning for this omission name.
+
+    Spelling drift (`Lot Area`, `lot-area`, `lot_area_m2`) is the same field;
+    a dotted sub-key is known when the field it starts with is known.
+    """
+    key = re.sub(r"[\s\-]+", "_", str(name or "").strip()).strip("_").casefold()
+    if not key:
+        return False
+    if key in _KNOWN_FIELD_NAMES:
+        return True
+    return key.partition(".")[0] in _KNOWN_FIELD_NAMES
+
+
+def _payload_carries_data(payload: dict) -> bool:
+    """True when the payload has any value a review could have been addressing."""
+    blocks = (None,) + _FIELD_BLOCKS
+    for block in blocks:
+        node = payload if block is None else payload.get(block)
+        if not isinstance(node, dict):
+            continue
+        for key, value in node.items():
+            if key == "_review_omitted_fields":
+                continue
+            if isinstance(value, (dict, list)) and value:
+                return True
+            if value not in (None, "", {}, []):
+                return True
+    return False
+
+
+def _omission_is_satisfied(payload: dict, name: str) -> bool:
+    """True when an unlocatable omission is already true of this payload.
+
+    Either the name is one the pipeline knows and the payload simply has no
+    such value, or the payload carries no field data at all, so an unknown name
+    cannot be an instruction about anything in it.
+    """
+    return _is_known_field_name(name) or not _payload_carries_data(payload)
+
+
 class OmissionUnresolved(ReviewError):
-    """An omission names a field the payload has no location for."""
+    """An omission names a field the payload cannot locate, and may carry."""
 
     def __init__(self, names: list[str]):
         self.names = list(names)
@@ -973,9 +1038,12 @@ def apply_omissions(payload: dict, decision_payload: dict, *,
     still delivered from a copy, and nothing is invented to replace it. A
     payload with no omissions is returned untouched (the same object).
 
-    It raises `OmissionUnresolved` when the decision names a field that is
-    neither a payload location nor a field the reviewed packet showed:
-    publishing would silently ignore an instruction the review gave. `replay`
+    It raises `OmissionUnresolved` when the decision names a field the payload
+    does not carry *and* the name cannot be shown to be already satisfied:
+    publishing would silently ignore an instruction the review gave. An
+    omission of a field the pipeline knows by name is satisfied by its absence
+    (`lot_area` on a payload with no lot-area key: there is nothing to withhold),
+    as is any omission against a payload that carries no field data. `replay`
     is set by a caller applying the same decision to a payload it already
     reduced (the freshness path republishes an approved revision): a withheld
     field has no address there by design, and anything still addressable is a
@@ -999,8 +1067,18 @@ def apply_omissions(payload: dict, decision_payload: dict, *,
     }
     for name in names:
         if not addressable[name]:
-            if not replay and name not in vocabulary:
-                unresolved.append(name)
+            if replay or name in vocabulary:
+                continue
+            if _omission_is_satisfied(effective, name):
+                # The instruction is already true of this payload: nothing to
+                # withhold, nothing lost. It is not a removal, so it is not
+                # reported as one (a replay must not see it as still carried).
+                log.info(
+                    "omission %r is already satisfied: the payload carries no "
+                    "such field", name,
+                )
+                continue
+            unresolved.append(name)
             continue
         # A source value is what the listing states; the derived blocks follow
         # from it. A name that only a derived block carries is dropped there,
