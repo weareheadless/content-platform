@@ -2155,11 +2155,21 @@ def sync_development(dev_slug: str, *, confirmation: str,
     )
     # Spanish copy is generated before the CMS write so a writer failure aborts
     # the sync instead of leaving an English-only item live on a bilingual site.
+    # An approved bundle carries its own Spanish: it is what the copy gate read
+    # and approved, so a later writer-version bump must not regenerate it behind
+    # that approval. Only a sync with no approved bundle generates here.
     spanish_content = None
     if config.WIX_SPANISH_ENABLED:
-        spanish_content = wix_translation.get_or_generate(
-            dev, payload, generated=generated_content,
+        frozen_spanish = (
+            generated_content.get("es")
+            if isinstance(generated_content_override, dict) else None
         )
+        if isinstance(frozen_spanish, dict) and frozen_spanish.get("description_html"):
+            spanish_content = frozen_spanish
+        else:
+            spanish_content = wix_translation.get_or_generate(
+                dev, payload, generated=generated_content,
+            )
     headers = _headers()
     # Importing a photo uploads it to the consumer's media manager, which is a
     # write. A dry-run mapping of a held target therefore reports the source
