@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import catalog, config, db, extract_info, facts, listing_review, operations_service
+from mcp_server import (catalog, config, db, extract_info, facts, listing_review,
+                        operations_service, source_context)
 
 SOURCES = [{
     "document_id": "d1",
@@ -1585,6 +1586,308 @@ class OmissionTest(unittest.TestCase):
             self._payload(), decision)
         self.assertEqual(removed, [])
         self.assertEqual(effective, self._payload())
+
+
+class SourceContextTest(unittest.TestCase):
+    """The reviewer sees layout: pages, headings, a table with its header, notes.
+
+    The measured defect: `_read_sources` flattened the text and `_render_sources`
+    then cut head+tail, so a terrace area could be read as a built area because
+    the row and column it sat in were gone before the model saw it.
+    """
+
+    DOCUMENT = (
+        "PROYECTO EJEMPLO\n"
+        "\n"
+        "Departamentos de 2 y 3 recámaras en la Region 15.\n"
+        "\n"
+        "page 1\n"
+        "\n"
+        "SUPERFICIES Y PRECIOS\n"
+        "\n"
+        "| Unidad | Interior | Terraza | Precio |\n"
+        "| G01 | 68 m2 | 12 m2 | 2,400,000 |\n"
+        "| G02 | 74 m2 | 15 m2 | 2,650,000 |\n"
+        "\n"
+        "Entrega diciembre 2027.\n"
+        "\n"
+        "page 2\n"
+        "\n"
+        "AMENIDADES\n"
+        "\n"
+        "Alberca, gimnasio y roof garden.\n"
+        "\n"
+        "* La terraza no forma parte de la superficie construida.\n"
+    )
+
+    def test_the_table_header_stays_attached_to_its_rows(self):
+        blocks = source_context.parse(self.DOCUMENT)
+        table = [block for block in blocks if block["kind"] == "table"]
+        self.assertEqual(len(table), 1)
+        lines = table[0]["text"].split("\n")
+        self.assertEqual(lines[0], "| Unidad | Interior | Terraza | Precio |")
+        self.assertIn("| G01 | 68 m2 | 12 m2 | 2,400,000 |", lines[1:])
+
+    def test_the_page_boundary_is_visible_and_ordered(self):
+        excerpt = source_context.render(self.DOCUMENT, budget=8000)["excerpt"]
+        self.assertIn("[page 1]", excerpt)
+        self.assertIn("[page 2]", excerpt)
+        self.assertLess(excerpt.index("[page 1]"), excerpt.index("| G01 |"))
+        self.assertLess(excerpt.index("| G02 |"), excerpt.index("[page 2]"))
+        self.assertLess(excerpt.index("[page 2]"), excerpt.index("AMENIDADES"))
+
+    def test_a_heading_and_a_footnote_are_rendered_as_themselves(self):
+        excerpt = source_context.render(self.DOCUMENT, budget=8000)["excerpt"]
+        self.assertIn("SUPERFICIES Y PRECIOS", excerpt)
+        self.assertIn("[table]", excerpt)
+        self.assertIn("[note]", excerpt)
+        self.assertIn("La terraza no forma parte", excerpt)
+
+    def test_a_number_in_the_table_is_quotable_against_the_whole_document(self):
+        """The excerpt is a rendering, not a rewrite: quotes still verify."""
+        text = " ".join(self.DOCUMENT.split())
+        excerpt = source_context.render(self.DOCUMENT, budget=8000)["excerpt"]
+        for quote in ("| G01 | 68 m2 | 12 m2 | 2,400,000 |", "68 m2", "page 2"):
+            self.assertIn(quote, excerpt)
+            self.assertIn(listing_review._normalize_quote(quote),
+                          listing_review._normalize_quote(text))
+
+    def test_a_document_with_no_layout_is_one_paragraph(self):
+        blocks = source_context.parse("Una sola frase sin estructura.")
+        self.assertEqual([block["kind"] for block in blocks], ["paragraph"])
+
+    def test_a_bare_number_is_not_a_page_marker(self):
+        """A price list's cells are numbers; a page marker needs a page shape."""
+        blocks = source_context.parse("45.36 m2\n10.72 m2\n56.08 m2\n2\n3")
+        self.assertEqual([block["kind"] for block in blocks], ["paragraph"])
+        marked = source_context.parse("1 of 9\n2 of 9\n")
+        self.assertEqual([block["kind"] for block in marked], ["page", "page"])
+
+    def test_an_over_budget_document_keeps_whole_blocks_and_reports_the_rest(self):
+        documents = []
+        for index in range(40):
+            documents.append(f"FICHA {index}")
+            documents.append("")
+            documents.append(f"Unidad G{index:02d} de 68 m2 y terraza de 12 m2 "
+                             f"desde 2,400,000 MXN.")
+            documents.append("")
+        document = "\n".join(documents)
+        result = source_context.render(document, budget=1200)
+        self.assertTrue(result["truncated"])
+        self.assertGreater(result["chars_total"], result["chars_shown"])
+        self.assertLess(result["blocks_shown"], result["blocks_total"])
+        self.assertGreater(len(result["omitted_sections"]), 0)
+        self.assertIn("[...]", result["excerpt"])
+        # What is kept is kept whole: every shown block is one of the document's
+        # blocks, never a character cut.
+        blocks = {block["text"] for block in source_context.parse(document)}
+        shown = [line for line in result["excerpt"].split("\n\n")
+                 if line and not line.startswith(("[page", "[table", "[note", "[...]"))]
+        for piece in shown:
+            self.assertIn(piece, blocks)
+
+    def test_a_document_over_the_limit_reports_the_limit(self):
+        result = source_context.render("Contenido.", budget=0, reason="document_limit")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["chars_shown"], 0)
+        self.assertTrue(any(entry.get("kind") == "summary"
+                            for entry in result["omitted_sections"]))
+
+    def test_selection_is_deterministic(self):
+        first = source_context.render(self.DOCUMENT, budget=250)
+        second = source_context.render(self.DOCUMENT, budget=250)
+        self.assertEqual(first, second)
+
+
+class SourceCoveragePacketTest(unittest.TestCase):
+    """Coverage is recorded in the packet and moves the review fingerprint."""
+
+    SLUG = "coverage"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": self.SLUG, "name": "Coverage", "location": "Tulum",
+             "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        self.texts = {}
+
+    def _add_document(self, drive_file_id, name, doc_type, text):
+        path = Path(self.dir.name) / f"{drive_file_id}.txt"
+        path.write_text(text, encoding="utf-8")
+        self.texts[drive_file_id] = path
+        db.upsert_document({
+            "dev_slug": self.SLUG, "drive_file_id": drive_file_id,
+            "drive_name": name, "doc_type": doc_type, "md5": f"md5-{drive_file_id}",
+            "local_path": f"docs/{drive_file_id}.pdf", "text_path": str(path),
+            "text_chars": len(text),
+        })
+
+    def test_the_packet_carries_per_document_coverage(self):
+        self._add_document("d1", "price-list.pdf", "price_list",
+                           "Unidad G01 68 m2, terraza 12 m2, 2,400,000 MXN.")
+        packet = listing_review.build_packet(self.SLUG)
+        coverage = packet["source_coverage"]
+        self.assertEqual(coverage["render_version"], source_context.RENDER_VERSION)
+        self.assertEqual(len(coverage["documents"]), 1)
+        entry = coverage["documents"][0]
+        self.assertEqual(entry["document_id"], "d1")
+        self.assertEqual(entry["name"], "price-list.pdf")
+        self.assertTrue(entry["content_hash"])
+        self.assertGreater(entry["chars_shown"], 0)
+        self.assertGreaterEqual(entry["blocks_shown"], 1)
+        self.assertFalse(entry["truncated"])
+        self.assertEqual(coverage["total"]["chars_shown"], entry["chars_shown"])
+        self.assertEqual(packet["render_version"], source_context.RENDER_VERSION)
+
+    def test_the_full_text_is_still_available_for_quote_verification(self):
+        import itertools
+        import string
+
+        names = ["".join(parts) for parts in itertools.islice(
+            itertools.product(string.ascii_lowercase, repeat=3), 0, 900)]
+        filler = "\n\n".join(f"Relleno {name} sin cifras." for name in names)
+        long_text = ("Encabezado.\n\n" + filler
+                     + "\n\nUnidad G01 68 m2 y terraza de 12 m2.")
+        self._add_document("d1", "brochure.pdf", "brochure", long_text)
+        source = listing_review._read_sources(self.SLUG)[0]
+        # `text` is the whole document, so a quote from a section the excerpt did
+        # not carry still verifies against it.
+        self.assertEqual(source["text"], " ".join(long_text.split()))
+        self.assertTrue(source["coverage"]["truncated"])
+        dropped = next(entry for entry in source["coverage"]["omitted_sections"]
+                       if entry.get("preview"))
+        self.assertIn(dropped["preview"].rstrip("…"), source["text"])
+        self.assertNotIn(dropped["preview"].rstrip("…"), source["excerpt"])
+
+    def test_the_rendered_excerpt_is_bounded_but_keeps_the_table(self):
+        rows = "\n".join(f"| G{index:04d} | 68 m2 | 12 m2 | 2,400,000 |"
+                         for index in range(1600))
+        document = "PRECIOS\n\n| Unidad | Interior | Terraza | Precio |\n" + rows
+        self._add_document("d1", "price-list.pdf", "price_list", document)
+        sources = listing_review._read_sources(self.SLUG)
+        self.assertLessEqual(len(sources[0]["excerpt"]), listing_review._MAX_TOTAL)
+        self.assertIn("| Unidad | Interior | Terraza | Precio |", sources[0]["excerpt"])
+        self.assertTrue(sources[0]["coverage"]["truncated"])
+        self.assertGreater(len(sources[0]["coverage"]["omitted_sections"]), 0)
+
+    def test_the_shared_budget_keeps_the_price_list_ahead_of_a_technical_file(self):
+        rows = "\n".join(f"| G{index:02d} | 68 m2 | 12 m2 | 2,400,000 |"
+                         for index in range(600))
+        price = "PRECIOS\n\n| Unidad | Interior | Terraza | Precio |\n" + rows
+        technical = "\n\n".join(f"ESPECIFICACION {index}\n" + "Sin cifras. " * 60
+                                for index in range(40))
+        self._add_document("d1", "technical.pdf", "technical_specs", technical)
+        self._add_document("d2", "price-list.pdf", "price_list", price)
+        sources = listing_review._read_sources(self.SLUG)
+        self.assertEqual(sources[0]["document_id"], "d2")
+        self.assertIn("| Unidad | Interior | Terraza | Precio |", sources[0]["excerpt"])
+        self.assertGreater(sources[0]["coverage"]["chars_shown"], 0)
+        self.assertLessEqual(
+            sum(len(source["excerpt"]) for source in sources),
+            listing_review._MAX_TOTAL,
+        )
+
+    def test_coverage_is_deterministic_across_builds(self):
+        self._add_document("d1", "price-list.pdf", "price_list",
+                           "Unidad G01 68 m2, terraza 12 m2, 2,400,000 MXN.")
+        first = listing_review.build_packet(self.SLUG)
+        second = listing_review.build_packet(self.SLUG)
+        self.assertEqual(first["source_coverage"], second["source_coverage"])
+        self.assertEqual(first["input_hash"], second["input_hash"])
+
+    def test_a_changed_document_changes_the_fingerprint(self):
+        self._add_document("d1", "price-list.pdf", "price_list",
+                           "Unidad G01 68 m2, terraza 12 m2, 2,400,000 MXN.")
+        before = listing_review.build_packet(self.SLUG)["input_hash"]
+        self._add_document("d1", "price-list.pdf", "price_list",
+                           "Unidad G01 70 m2, terraza 12 m2, 2,400,000 MXN.")
+        self.assertNotEqual(before, listing_review.build_packet(self.SLUG)["input_hash"])
+
+    def test_dropping_source_coverage_from_the_packet_moves_the_hash(self):
+        packet = {"dev_slug": "d", "typed_facts": {},
+                  "source_coverage": {"total": {"chars_shown": 10}},
+                  "render_version": source_context.RENDER_VERSION}
+        without = {key: value for key, value in packet.items()
+                   if key != "source_coverage"}
+        self.assertNotEqual(listing_review.input_hash(packet),
+                            listing_review.input_hash(without))
+        other_render = {**packet, "render_version": "source-context-0"}
+        self.assertNotEqual(listing_review.input_hash(packet),
+                            listing_review.input_hash(other_render))
+
+    def test_a_calendar_change_still_does_not_move_the_hash(self):
+        self._add_document("d1", "price-list.pdf", "price_list",
+                           "Unidad G01 68 m2, terraza 12 m2, 2,400,000 MXN.")
+        packet = listing_review.build_packet(self.SLUG)
+        self.assertIn("source_coverage", packet)
+        later = {**packet, "as_of": "2099-01-01"}
+        self.assertEqual(listing_review.input_hash(packet),
+                         listing_review.input_hash(later))
+
+    def test_the_prompt_shows_page_and_table_structure(self):
+        document = (
+            "FICHA\n\npage 1\n\nSUPERFICIES Y PRECIOS\n\n"
+            "| Unidad | Terraza | Precio |\n"
+            "| G01 | 12 m2 | 2,400,000 |\n"
+            "| G02 | 15 m2 | 2,650,000 |\n\n"
+            "page 2\n\nENTREGA\n\nDiciembre 2027.\n"
+        )
+        self._add_document("d1", "price-list.pdf", "price_list", document)
+        packet = listing_review.build_packet(self.SLUG)
+        prompt = listing_review._render_prompt(
+            packet, listing_review._read_sources(self.SLUG))
+        documents = prompt.split("DOCUMENTS", 1)[1]
+        self.assertIn("[page 1]", documents)
+        self.assertIn("[page 2]", documents)
+        self.assertIn(
+            "[table]\n| Unidad | Terraza | Precio |\n| G01 | 12 m2 | 2,400,000 |",
+            documents,
+        )
+        self.assertIn("Never quote a mark", documents)
+
+    def test_a_document_without_line_breaks_is_still_shown(self):
+        """A PDF text extract can be one long line; it must not be all-or-nothing."""
+        document = " ".join(["Ficha tecnica de la unidad de 68 m2.", "Sin saltos."]
+                            * 900)
+        self._add_document("d1", "flat.pdf", "technical_specs", document)
+        source = listing_review._read_sources(self.SLUG)[0]
+        self.assertGreater(source["coverage"]["chars_shown"], 0)
+        self.assertLessEqual(len(source["excerpt"]), listing_review._MAX_TOTAL)
+
+    def test_documents_past_the_per_review_limit_are_recorded_not_shown(self):
+        for index in range(8):
+            self._add_document(f"d{index}", f"doc{index}.pdf", "brochure",
+                               f"Documento {index}.\n\nUnidad de 68 m2.")
+        packet = listing_review.build_packet(self.SLUG)
+        coverage = packet["source_coverage"]["documents"]
+        self.assertEqual(len(coverage), 8)
+        hidden = [entry for entry in coverage if not entry["chars_shown"]]
+        self.assertEqual(len(hidden), 2)
+        self.assertTrue(all(entry["truncated"] for entry in hidden))
+        self.assertTrue(all(entry["omitted_sections"] for entry in hidden))
+
+    def test_a_document_without_text_is_reported_as_unreadable(self):
+        self._add_document("d1", "price-list.pdf", "price_list",
+                           "Unidad G01 68 m2.")
+        db.upsert_document({
+            "dev_slug": self.SLUG, "drive_file_id": "img1",
+            "drive_name": "plan.pdf", "doc_type": "master_plan",
+            "md5": "md5-img1", "local_path": "docs/plan.pdf",
+        })
+        coverage = listing_review.build_packet(self.SLUG)["source_coverage"]
+        entry = next(item for item in coverage["documents"]
+                     if item["document_id"] == "img1")
+        self.assertFalse(entry["readable"])
+        self.assertEqual(entry["chars_shown"], 0)
 
 
 if __name__ == "__main__":

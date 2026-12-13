@@ -36,7 +36,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import catalog, db, facts, places
+from . import catalog, db, facts, places, source_context
 
 log = logging.getLogger(__name__)
 
@@ -86,9 +86,18 @@ MIN_QUOTE_CHARS = 12
 # occur in the named document, but the 12-character floor is for prose.
 MIN_NUMERIC_QUOTE_CHARS = 5
 _MAX_DOCS = 6
+# Characters of one document offered to the reviewer, and the ceiling for all of
+# them together. Selection is block-based (`source_context`): a budget is shared
+# fairly between the documents so every priority document is represented, and
+# whatever does not fit is recorded in the packet's `source_coverage` instead of
+# being cut off silently.
+_MAX_DOC_CHARS = 6000
+_MAX_TOTAL = 24000
+# Retained at their historical values: other modules (`copy_review`) reuse the
+# review's truncation policy, and the old head/tail shape is still what a
+# pre-rendered excerpt is not.
 _HEAD_CHARS = 4000
 _TAIL_CHARS = 1500
-_MAX_TOTAL = 24000
 
 
 class ReviewError(ValueError):
@@ -214,8 +223,17 @@ def _override_material(overrides) -> dict:
 
 
 def build_packet(dev_slug: str, *, payload: dict | None = None,
-                 as_of: str | None = None) -> dict:
-    """The bounded, fingerprinted input to one listing review."""
+                 as_of: str | None = None,
+                 sources: list[dict] | None = None) -> dict:
+    """The bounded, fingerprinted input to one listing review.
+
+    `source_coverage` is part of the packet on purpose: a decision made from a
+    reduced excerpt (a printed pack that fits, a document past the per-review
+    limit) is not the same evidence as one made from the whole of it, so the
+    fingerprint has to move when what the model could see changes. Passing
+    `sources` reuses a caller's already-read documents; the rendering is
+    deterministic, so the fingerprint is the same either way.
+    """
     dev = db.get_development(dev_slug)
     if not dev:
         raise ReviewError(f"unknown development: {dev_slug}")
@@ -224,6 +242,8 @@ def build_packet(dev_slug: str, *, payload: dict | None = None,
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
     documents = _document_metadata(dev_slug)
+    if sources is None:
+        sources = _read_sources(dev_slug)
     evidence_date = as_of or _evidence_date(dev, documents)
     # Rebuild rather than reuse `payload["typed_facts"]`: the packet needs the
     # evidence date, not whatever moment the payload was assembled.
@@ -280,14 +300,159 @@ def build_packet(dev_slug: str, *, payload: dict | None = None,
         },
         "review_version": REVIEW_VERSION,
         "prompt_version": PROMPT_VERSION,
+        "render_version": source_context.RENDER_VERSION,
+        # What the reviewer could and could not see, per document and in total.
+        # It is identity material: the same facts read from a different rendering
+        # are different evidence, and a decision must not be reused across that.
+        "source_coverage": _source_coverage(sources, documents),
         "as_of": evidence_date,
     }
     packet["input_hash"] = input_hash(packet)
     return packet
 
 
+def _document_header(index: int, source: dict) -> str:
+    return (f"--- DOCUMENT {index}: {source['name']} "
+            f"(type: {source['type']}, id: {source['document_id']})")
+
+
+_DOCUMENTS_LEGEND = (
+    "Layout marks, not document text: [page N] starts a page, [table] marks a "
+    "table whose next line is the header row, [note] marks a footnote, [...] "
+    "marks a part of a document omitted for length. Never quote a mark.\n"
+)
+
+
+def _canonical_text(text: str) -> str:
+    """The document text with one line ending, for hashing and length counts."""
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _coverage_entry(source: dict, result: dict) -> dict:
+    """One document's coverage: what the model could and could not see."""
+    return {
+        "document_id": source.get("document_id"),
+        "name": source.get("name"),
+        "readable": True,
+        "content_hash": hashlib.sha256(
+            _canonical_text(source.get("_raw")).encode("utf-8")
+        ).hexdigest(),
+        "chars_total": result["chars_total"],
+        "chars_shown": result["chars_shown"],
+        "blocks_total": result["blocks_total"],
+        "blocks_shown": result["blocks_shown"],
+        "omitted_sections": result["omitted_sections"],
+        "truncated": result["truncated"],
+        "render_version": result["render_version"],
+    }
+
+
+def _plan_sources(sources: list[dict]) -> None:
+    """Attach `excerpt` and `coverage` to every source, sharing one budget.
+
+    The budget is divided between the documents in review order (the priority
+    order `_read_sources` established) so a long technical file cannot consume
+    the whole prompt before the price list is reached; whatever one document
+    leaves unused is offered again to a document that had to be cut. Documents
+    past `_MAX_DOCS` are recorded as not shown, never dropped silently.
+    """
+    shown = sources[:_MAX_DOCS]
+    remaining = _MAX_TOTAL - len(_DOCUMENTS_LEGEND)
+    # One document's ceiling: never less than the historical per-document size,
+    # but never more than a fair share of the total, so a single technical file
+    # cannot crowd out the price list and a lone document can still use the pack.
+    cap = min(_MAX_TOTAL, max(_MAX_DOC_CHARS, _MAX_TOTAL // max(1, len(shown))))
+    for index, source in enumerate(shown, 1):
+        source["_raw"] = _canonical_text(source.get("_raw") or source.get("text"))
+        header = _document_header(index, source)
+        share = remaining // (len(shown) - index + 1) - len(header) - 4
+        result = source_context.render(
+            source["_raw"], budget=min(cap, max(0, share)),
+        )
+        source["excerpt"] = result["excerpt"]
+        source["coverage"] = _coverage_entry(source, result)
+        remaining -= len(header) + len(result["excerpt"]) + 4
+
+    # A second pass offers the unspent budget back to whatever had to be cut,
+    # in review order, up to the per-document cap, until nothing improves or the
+    # budget is gone.
+    for index, source in enumerate(shown, 1):
+        if remaining <= 200 or not source["coverage"]["truncated"]:
+            continue
+        if len(source["excerpt"]) >= cap:
+            continue
+        result = source_context.render(
+            source["_raw"], budget=min(cap, len(source["excerpt"]) + remaining),
+        )
+        if len(result["excerpt"]) <= len(source["excerpt"]):
+            continue
+        remaining -= len(result["excerpt"]) - len(source["excerpt"])
+        source["excerpt"] = result["excerpt"]
+        source["coverage"] = _coverage_entry(source, result)
+
+    for source in sources[_MAX_DOCS:]:
+        source["_raw"] = _canonical_text(source.get("_raw") or source.get("text"))
+        source["excerpt"] = ""
+        source["coverage"] = _coverage_entry(source, source_context.render(
+            source["_raw"], budget=0, reason="document_limit",
+        ))
+    for source in sources:
+        source.pop("_raw", None)
+
+
+def _source_coverage(sources: list[dict], documents: list[dict] | None = None) -> dict:
+    """The packet's `source_coverage`: per-document entries plus the total.
+
+    A document with no readable text is listed too: an auditor must be able to
+    tell "the model never saw this file" from "the file does not exist".
+    """
+    entries = [source["coverage"] for source in sources if source.get("coverage")]
+    seen = {str(entry.get("document_id")) for entry in entries}
+    for document in documents or []:
+        if document.get("kind") != "document":
+            continue
+        key = str(document.get("document_id"))
+        if key in seen:
+            continue
+        entries.append({
+            "document_id": document.get("document_id"),
+            "name": document.get("name"),
+            "readable": False,
+            "content_hash": None,
+            "chars_total": 0,
+            "chars_shown": 0,
+            "blocks_total": 0,
+            "blocks_shown": 0,
+            "omitted_sections": [],
+            "truncated": False,
+            "render_version": source_context.RENDER_VERSION,
+        })
+    shown = [entry for entry in entries if entry.get("chars_shown")]
+    return {
+        "render_version": source_context.RENDER_VERSION,
+        "documents": entries,
+        "total": {
+            "documents": len(entries),
+            "documents_shown": len(shown),
+            "chars_total": sum(entry["chars_total"] for entry in entries),
+            "chars_shown": sum(entry["chars_shown"] for entry in entries),
+            "blocks_total": sum(entry["blocks_total"] for entry in entries),
+            "blocks_shown": sum(entry["blocks_shown"] for entry in entries),
+            "omitted_blocks": sum(len(entry["omitted_sections"]) for entry in entries),
+            "truncated": any(entry["truncated"] for entry in entries),
+        },
+    }
+
+
 def _read_sources(dev_slug: str) -> list[dict]:
-    """Readable document text for the prompt and for quote verification."""
+    """Readable document text for the prompt and for quote verification.
+
+    `text` stays the whole document, whitespace-normalized, because evidence is
+    verified against it: a quote only has to occur contiguously somewhere in the
+    document, not in the excerpt the model happened to be shown. `excerpt` is the
+    position-preserving render the prompt uses, and `coverage` records exactly
+    how much of the document that render carried.
+    """
     sources = []
     for doc in db.get_documents(dev_slug):
         if not doc.get("publicly_shareable", 1):
@@ -296,10 +461,10 @@ def _read_sources(dev_slug: str) -> list[dict]:
         if not path:
             continue
         try:
-            text = Path(path).read_text(encoding="utf-8", errors="ignore")
+            raw = Path(path).read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        text = " ".join(text.split())
+        text = " ".join(raw.split())
         if not text:
             continue
         sources.append({
@@ -307,29 +472,32 @@ def _read_sources(dev_slug: str) -> list[dict]:
             "name": str(doc.get("drive_name") or path),
             "type": str(doc.get("doc_type") or "other"),
             "text": text,
+            "_raw": raw,
         })
     priority = {"price_list": 0, "availability_map": 0, "brochure": 1,
                 "other": 2, "technical_specs": 3, "financing_plan": 4,
                 "master_plan": 5, "promo": 6, "developer_profile": 8}
     sources.sort(key=lambda item: (priority.get(item["type"], 9), -len(item["text"])))
+    _plan_sources(sources)
     return sources
 
 
 def _render_sources(sources: list[dict]) -> str:
-    parts, total = [], 0
+    """The bounded, layout-preserving document text shown to the reviewer."""
+    parts = []
     for index, source in enumerate(sources[:_MAX_DOCS], 1):
-        text = source["text"]
-        if len(text) > _HEAD_CHARS + _TAIL_CHARS:
-            text = text[:_HEAD_CHARS] + " [...] " + text[-_TAIL_CHARS:]
-        block = (
-            f"--- DOCUMENT {index}: {source['name']} "
-            f"(type: {source['type']}, id: {source['document_id']})\n{text}"
-        )
-        if total + len(block) > _MAX_TOTAL:
-            break
-        parts.append(block)
-        total += len(block)
-    return "\n\n".join(parts)
+        excerpt = source.get("excerpt")
+        if excerpt is None:
+            # A caller that did not plan its sources (a fixture, or a direct
+            # caller) still gets a position-preserving excerpt, rendered alone.
+            excerpt = source_context.render(
+                _canonical_text(source.get("text")),
+                budget=min(_MAX_DOC_CHARS, _MAX_TOTAL),
+            )["excerpt"]
+        parts.append(_document_header(index, source) + "\n" + excerpt)
+    if not parts:
+        return ""
+    return _DOCUMENTS_LEGEND + "\n" + "\n\n".join(parts)
 
 
 PROMPT = """You review one property listing before it is published. You decide from
@@ -1509,7 +1677,11 @@ def review_listing(dev_slug: str, *, apply: bool = False,
         raise ReviewError(
             f"cannot build the publishable candidate for {dev_slug}: {exc}"
         ) from exc
-    packet = build_packet(dev_slug, payload=candidate, as_of=as_of)
+    # Read the evidence once: the packet's coverage and the prompt must describe
+    # the same rendering, and a second read could straddle a document change.
+    sources = _read_sources(dev_slug)
+    packet = build_packet(dev_slug, payload=candidate, as_of=as_of,
+                          sources=sources)
     stored = db.get_listing_review_decision(
         dev_slug, packet["input_hash"], REVIEW_VERSION,
     )
@@ -1548,7 +1720,6 @@ def review_listing(dev_slug: str, *, apply: bool = False,
         )
         return {**repaired, "reused": True}
 
-    sources = _read_sources(dev_slug)
     if not sources:
         decision = validate_decision({
             "decision": "needs_evidence",
