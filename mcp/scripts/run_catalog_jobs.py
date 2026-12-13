@@ -407,6 +407,29 @@ def _run_wix_sync(job: dict) -> dict:
         if not revision or revision.get("dev_slug") != dev["slug"]:
             raise JobExecutionError(
                 f"delivery obligation revision {revision_id} is unavailable")
+    # A held consumer is never written, including by a job that was already
+    # queued when the hold was set. The obligation goes back to `held` (never
+    # `failed`) and no attempt is consumed, so releasing the hold dispatches the
+    # newest eligible revision once instead of the worker retrying a refusal.
+    # This is read before the write for the same reason it is read at dispatch:
+    # `sync_development` refuses too, and a refusal that looks like a crash would
+    # hide the hold in a failure log.
+    hold = wix_service.delivery_hold(dev["slug"])
+    if hold:
+        reason = wix_service.delivery_hold_error(hold)
+        if revision_id:
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="held",
+                             last_error=reason[:500])
+            return _with_progress(
+                job, stage="delivery_held",
+                delivery={"status": "held", "revision_id": revision_id,
+                          "reason": reason[:500]},
+                blockers=[reason],
+            )
+        # An operator or catalogue sync has no obligation to park, so it fails
+        # visibly: the job's error names the hold instead of a write attempt.
+        raise JobExecutionError(reason)
+    if revision_id:
         latest = db.get_latest_publication_revision(dev["slug"], "mcp")
         if latest and latest.get("id") != revision_id:
             db.mark_delivery(dev["slug"], revision_id, "wix", state="superseded")

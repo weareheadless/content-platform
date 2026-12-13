@@ -2799,6 +2799,11 @@ def _publication_delivery_targets(dev_slug: str, payload: dict) -> list[str]:
 
 ATLAS_BLOCKED_REASON = "no Atlas consumer adapter configured"
 
+# A hold can be released only for a consumer this repository can actually write.
+# `atlas` has no adapter, so releasing it would turn `blocked` into an eligible
+# delivery with nothing behind it.
+RELEASABLE_DELIVERY_TARGETS = ("wix",)
+
 
 def _publication_delivery_states(targets) -> dict:
     """A consumer under a release hold records what is owed, but dispatches
@@ -2828,13 +2833,32 @@ def release_delivery_hold(target: str, *, actor: str = "operator") -> dict:
 
     Only the latest approved revision of a development is owed; an older held
     obligation is `superseded` rather than written after a newer publication.
+
+    Releasing is resumable. Clearing the hold and dispatching are two steps, so a
+    crash between them leaves held obligations with no hold row; calling release
+    again then resumes from those obligations instead of reporting `no_hold` and
+    leaving them stuck. A second release after a completed one finds neither a
+    hold nor a held obligation and is a no-op, and dispatch itself is keyed per
+    revision, so replay cannot queue a second write.
+
+    Only a consumer this repository can actually write is releasable. `atlas` has
+    no adapter, so its obligation stays `blocked`/`held`: releasing it would
+    fabricate an eligible delivery with nothing behind it.
     """
     target = str(target or "").strip()
-    if not db.get_delivery_hold(target):
+    if target not in RELEASABLE_DELIVERY_TARGETS:
+        return {"target": target, "status": "no_adapter", "released": [],
+                "reason": (f"{target or 'target'} has no consumer adapter in this "
+                           "repository; its delivery stays blocked")}
+    hold = db.get_delivery_hold(target)
+    waiting = db.held_deliveries(target)
+    if not hold and not waiting:
         return {"target": target, "status": "no_hold", "released": []}
-    db.clear_delivery_hold(target)
+    status = "released" if hold else "resumed"
+    if hold:
+        db.clear_delivery_hold(target)
     released, superseded, failed = [], [], []
-    for delivery in db.held_deliveries(target):
+    for delivery in waiting:
         dev_slug = str(delivery.get("dev_slug") or "")
         revision_id = int(delivery.get("revision_id") or 0)
         latest = db.get_latest_publication_revision(dev_slug, "mcp")
@@ -2852,7 +2876,7 @@ def release_delivery_hold(target: str, *, actor: str = "operator") -> dict:
             db.mark_delivery(dev_slug, revision_id, target,
                              state="failed", last_error=str(exc)[:500])
             failed.append({"dev_slug": dev_slug, "error": str(exc)[:200]})
-    return {"target": target, "status": "released",
+    return {"target": target, "status": status,
             "released": released, "superseded": superseded, "failed": failed,
             "actor": actor}
 
@@ -2896,6 +2920,19 @@ def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
             continue
         if delivery.get("state") not in {"pending", "failed", "delivered"}:
             entry["status"] = f"already_{delivery.get('state')}"
+            results.append(entry)
+            continue
+        # A hold set after this obligation was created must reach it too: a
+        # pending/failed/delivered obligation would otherwise dispatch a job that
+        # is now forbidden to write. The obligation becomes `held`, which keeps
+        # what is owed without a dispatch, and release picks it up from there.
+        hold = db.get_delivery_hold("wix")
+        if hold:
+            reason = "held: " + str(hold.get("reason") or "release hold")
+            db.mark_delivery(dev_slug, revision_id, "wix", state="held",
+                             last_error=reason)
+            entry["status"] = "held"
+            entry["reason"] = reason[:500]
             results.append(entry)
             continue
         if current_id is not None and current_id != revision_id:

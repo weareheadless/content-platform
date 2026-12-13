@@ -122,6 +122,14 @@ def main() -> int:
     if not config.WIX_API_KEY or not config.WIX_SITE_ID:
         log.error("Wix credentials are not configured")
         return 2
+    # Spanish content is a write to the same held consumer as the listing item,
+    # so this direct CMS path honours the release hold too. It is not a batch
+    # that may run "just for translations" while Wix is deliberately not being
+    # written; a dry run still reports what a release would translate.
+    hold = wix_service.delivery_hold()
+    if hold and not args.dry_run:
+        log.error(wix_service.delivery_hold_error(hold))
+        return 2
 
     links = {
         str(row["item_id"]): row["dev_slug"]

@@ -107,6 +107,14 @@ def main() -> int:
         missing = wix_service.missing_configuration()
         log.error("Wix sync is not configured: %s", "; ".join(missing))
         return 2
+    # A hold is on the consumer, not on one listing, so a catalogue-wide batch
+    # cannot be "just queued" while it stands: every job would be refused at the
+    # write and report a failure. Refuse once, here, and let the release dispatch
+    # what is owed.
+    hold = wix_service.delivery_hold()
+    if hold and not args.dry_run:
+        log.error(wix_service.delivery_hold_error(hold))
+        return 2
 
     rows = select(args)
     if not rows:

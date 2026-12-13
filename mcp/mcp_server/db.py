@@ -6863,6 +6863,7 @@ def set_delivery_hold(target: str, *, reason: str | None = None,
     """
     _require(target, DELIVERY_TARGETS, "delivery target")
     now = _now()
+    reason_text = "held: " + str(reason or "release hold")
     with transaction() as conn:
         conn.execute(
             """INSERT INTO delivery_holds(target, reason, created_by, created_at)
@@ -6871,6 +6872,24 @@ def set_delivery_hold(target: str, *, reason: str | None = None,
                     reason=excluded.reason, created_by=excluded.created_by,
                     created_at=excluded.created_at""",
             (target, reason, actor, now),
+        )
+        # Obligations written before the hold are owed too. Park every outstanding
+        # one in `held` here, so the state on disk is the state of the release
+        # (not only what the next dispatch would notice) and a release finds what
+        # it must dispatch. `delivered` is included: that write landed, but its
+        # verification would write again, and a release re-verifies it.
+        # The original failure stays readable: parking is a release decision, not
+        # a reason to forget why a delivery had failed.
+        conn.execute(
+            """UPDATE publication_deliveries
+                  SET state='held',
+                      last_error=CASE
+                          WHEN last_error IS NULL OR last_error='' THEN ?
+                          ELSE last_error || ' | ' || ?
+                      END,
+                      updated_at=?
+                WHERE target=? AND state IN ('pending', 'failed', 'delivered')""",
+            (reason_text, reason_text, now, target),
         )
     return get_delivery_hold(target) or {}
 

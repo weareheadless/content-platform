@@ -147,6 +147,38 @@ def confirmation_token(dev_slug: str) -> str:
     return f"sync-wix:{dev_slug}"
 
 
+# The consumer a Wix sync writes. A release hold is recorded against the
+# consumer, not against one development or one revision (`db.delivery_holds`).
+DELIVERY_TARGET = "wix"
+
+
+def delivery_hold(dev_slug: str | None = None) -> dict | None:
+    """The active release hold on the Wix consumer, if any.
+
+    Read here as well as at dispatch, because a hold has to stop the write and
+    not merely the queue: an obligation queued before the hold, a retried job, a
+    scheduled pass or an operator calling ``sync_development`` directly all reach
+    this module. A hold names a consumer, so every Wix development (and every
+    rental) is held by it; ``dev_slug`` is accepted for call-site clarity only.
+    """
+    return db.get_delivery_hold(DELIVERY_TARGET)
+
+
+def delivery_hold_error(hold: dict) -> str:
+    """The refusal message: what is held, since when, and why."""
+    hold = hold or {}
+    reason = str(hold.get("reason") or "release hold").strip() or "release hold"
+    created = str(hold.get("created_at") or "").strip()[:10]
+    actor = str(hold.get("created_by") or "").strip()
+    detail = ", ".join(part for part in (created and f"since {created}",
+                                         actor and f"by {actor}") if part)
+    suffix = f" ({detail})" if detail else ""
+    return (
+        f"Wix delivery is on hold: {reason}{suffix}. Nothing was written; "
+        "release the hold before syncing (operations release_delivery_hold)."
+    )
+
+
 def _html_block(tag: str, text: str) -> str:
     value = html.escape(str(text or "").strip())
     return f"<{tag}>{value}</{tag}>" if value else ""
@@ -2068,6 +2100,17 @@ def sync_development(dev_slug: str, *, confirmation: str,
     blockers = sync_blockers(dev_slug)
     if blockers:
         raise WixSyncError("Wix sync is blocked: " + "; ".join(blockers))
+    # A release hold is a property of the consumer, and it is checked here — at
+    # the write — not only where an obligation is created or dispatched: a job
+    # queued before the hold, a retried job, a scheduled pass or a caller that
+    # passes an approved payload straight in all land on this line. It sits
+    # before payload extraction, copy generation, media import and the Spanish
+    # write, so a refusal leaves no side effect behind on a held consumer.
+    # `dry_run` writes nothing (it reviews the mapping against the live item), so
+    # an operator can still read what a release would change.
+    hold = delivery_hold(dev_slug)
+    if hold and not dry_run:
+        raise WixSyncError(delivery_hold_error(hold))
     dev = db.get_development(dev_slug)
     # A sync is a consumer: it reads approved facts, or it refuses — checked before
     # the read, because the read is what extracts. Extracting here made the same
@@ -2118,7 +2161,12 @@ def sync_development(dev_slug: str, *, confirmation: str,
             dev, payload, generated=generated_content,
         )
     headers = _headers()
-    gallery = _gallery_items(dev, payload, headers)
+    # Importing a photo uploads it to the consumer's media manager, which is a
+    # write. A dry-run mapping of a held target therefore reports the source
+    # gallery instead of uploading it: the refusal must leave the held consumer
+    # untouched, and a preview is still readable.
+    held_dry_run = bool(hold) and dry_run
+    gallery = [] if held_dry_run else _gallery_items(dev, payload, headers)
     if gallery:
         gallery_top, gallery_bottom = _split_wix_gallery(gallery)
         if config.WIX_HEADLESS_ENABLED:
@@ -2267,7 +2315,8 @@ def sync_development(dev_slug: str, *, confirmation: str,
             "kept": kept,
             "fields_written": len(fields),
             "identity_pinned": identity,
-            "images_available": len(gallery),
+            "images_available": (len(payload.get("gallery") or [])
+                                 if held_dry_run else len(gallery)),
             "payload_source": "approved_publication" if payload_approved else "extracted_on_read",
         }
 
