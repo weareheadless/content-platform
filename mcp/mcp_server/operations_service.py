@@ -346,6 +346,26 @@ def listing_publication_preflight(dev_slug: str, *, materialize: bool = False,
     }
     preflight["blockers"] = _publication_blockers(dev_slug, preflight)
     preflight["ready"] = not preflight["blockers"]
+    # Facts readiness is not copy readiness. The copy gate needs a model, so it
+    # is not run on a dashboard read; instead the preflight reports what is
+    # already frozen and says so when the publication will have to run the gate.
+    # "Ready" therefore never claims the words have been approved.
+    latest = db.get_latest_publication_revision(dev_slug, "mcp")
+    frozen = (latest or {}).get("generated_content")
+    preflight["copy_review"] = {
+        "state": "frozen" if frozen else "pending",
+        "revision_id": (latest or {}).get("id"),
+        "bundle_hash": (latest or {}).get("generated_content_hash"),
+        "detail": ("the words this listing would publish are approved and frozen"
+                   if frozen else
+                   "no approved copy yet: publishing runs the copy review before "
+                   "any revision or delivery is written"),
+    }
+    if not frozen and preflight["ready"]:
+        preflight.setdefault("warnings", []).append({
+            "code": "copy_review_pending", "field": "copy",
+            "message": preflight["copy_review"]["detail"],
+        })
     return preflight
 
 
