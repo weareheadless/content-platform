@@ -522,3 +522,40 @@ class OmittedFactDeliveryTest(unittest.TestCase):
         fields = self.build(payload, omitted=["bedrooms_min"])
         self.assertNotIn("bedsFrom", fields)
         self.assertNotIn("bedsTo", fields)
+
+
+class FrozenCopyOwnershipTest(unittest.TestCase):
+    """Approved copy is written; a facts refresh may not replace it.
+
+    `_pinned_copy` protects live prose from being replaced by a catalog fallback.
+    It must not protect it from the bundle the copy gate approved for this
+    revision — that was the whole point of freezing it.
+    """
+
+    PIN = {"summary": "live intro", "description": "live body",
+           "metaDescription": "live meta"}
+
+    def test_a_bundle_supplying_a_field_owns_it(self):
+        # The summary is derived from intro_html or description_html, so a body
+        # owns both; only the SEO string is left to the bundle as well.
+        bundle = {"description_html": "<p>approved body</p>",
+                  "meta_description": "approved meta"}
+        self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), {})
+
+    def test_a_bundle_with_only_the_seo_string_leaves_the_prose_pinned(self):
+        bundle = {"meta_description": "approved meta"}
+        owned = wix_service._content_owned(dict(self.PIN), bundle)
+        self.assertEqual(sorted(owned), ["description", "summary"])
+
+    def test_a_bundle_supplying_every_copy_field_owns_all_of_them(self):
+        bundle = {"intro_html": "<p>intro</p>", "description_html": "<p>body</p>",
+                  "meta_description": "meta"}
+        self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), {})
+
+    def test_no_bundle_keeps_every_pinned_field(self):
+        self.assertEqual(wix_service._content_owned(dict(self.PIN), None), self.PIN)
+        self.assertEqual(wix_service._content_owned(dict(self.PIN), {}), self.PIN)
+
+    def test_an_empty_block_does_not_claim_the_field(self):
+        bundle = {"description_html": "   ", "meta_description": ""}
+        self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), self.PIN)

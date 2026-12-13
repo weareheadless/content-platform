@@ -1882,6 +1882,30 @@ def _fields_hash(fields: dict) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+# Which public field a frozen content bundle owns. `_pinned_copy` protects prose
+# a writer produced for the live item from being replaced by a facts refresh; it
+# must not protect it from the copy that was explicitly reviewed and approved for
+# this revision. A key the bundle supplies is written; a key it does not supply
+# stays pinned.
+_CONTENT_OWNED_FIELDS = {
+    "summary": ("intro_html", "description_html"),
+    "description": ("description_html",),
+    "metaDescription": ("meta_description",),
+}
+
+
+def _content_owned(pin: dict, generated_content: dict | None) -> dict:
+    if not isinstance(generated_content, dict):
+        return pin
+    owned = set()
+    for field, keys in _CONTENT_OWNED_FIELDS.items():
+        if any(str(generated_content.get(key) or "").strip() for key in keys):
+            owned.add(field)
+    if not owned:
+        return pin
+    return {key: value for key, value in pin.items() if key not in owned}
+
+
 def _pinned_copy(live_data: dict, fields: dict) -> dict:
     """Copy that is written by a writer, not by the facts.
 
@@ -2302,7 +2326,8 @@ def sync_development(dev_slug: str, *, confirmation: str,
             else:
                 fields.pop(key, None)
     if item is not None:
-        identity.update(_pinned_copy(live_data, fields))
+        identity.update(_content_owned(_pinned_copy(live_data, fields),
+                                      generated_content_override))
         identity.update(_pinned_classification(live_data))
     if dry_run:
         # Report what the facts would write, and separately what identity is
