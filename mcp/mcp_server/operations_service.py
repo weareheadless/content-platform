@@ -2801,13 +2801,60 @@ ATLAS_BLOCKED_REASON = "no Atlas consumer adapter configured"
 
 
 def _publication_delivery_states(targets) -> dict:
-    return {target: ("blocked" if target == "atlas" else "pending")
-            for target in targets}
+    """A consumer under a release hold records what is owed, but dispatches
+    nothing. The hold is checked when the obligation is written, so a new
+    publication cannot quietly write a held consumer."""
+    states = {}
+    for target in targets:
+        if db.get_delivery_hold(target):
+            states[target] = "held"
+        else:
+            states[target] = "blocked" if target == "atlas" else "pending"
+    return states
 
 
 def _publication_delivery_errors(targets) -> dict:
-    return {target: ATLAS_BLOCKED_REASON
-            for target in targets if target == "atlas"}
+    errors = {target: ATLAS_BLOCKED_REASON
+              for target in targets if target == "atlas"}
+    for target in targets:
+        hold = db.get_delivery_hold(target)
+        if hold:
+            errors[target] = "held: " + str(hold.get("reason") or "release hold")
+    return errors
+
+
+def release_delivery_hold(target: str, *, actor: str = "operator") -> dict:
+    """Lift a consumer hold and dispatch what was held for the current revisions.
+
+    Only the latest approved revision of a development is owed; an older held
+    obligation is `superseded` rather than written after a newer publication.
+    """
+    target = str(target or "").strip()
+    if not db.get_delivery_hold(target):
+        return {"target": target, "status": "no_hold", "released": []}
+    db.clear_delivery_hold(target)
+    released, superseded, failed = [], [], []
+    for delivery in db.held_deliveries(target):
+        dev_slug = str(delivery.get("dev_slug") or "")
+        revision_id = int(delivery.get("revision_id") or 0)
+        latest = db.get_latest_publication_revision(dev_slug, "mcp")
+        if not latest or int(latest.get("id") or 0) != revision_id:
+            db.mark_delivery(dev_slug, revision_id, target, state="superseded")
+            superseded.append({"dev_slug": dev_slug, "revision_id": revision_id})
+            continue
+        db.mark_delivery(dev_slug, revision_id, target, state="pending",
+                         clear_error=True)
+        try:
+            result = dispatch_deliveries(dev_slug, revision_id)
+            released.append({"dev_slug": dev_slug, "revision_id": revision_id,
+                             "dispatch": result})
+        except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
+            db.mark_delivery(dev_slug, revision_id, target,
+                             state="failed", last_error=str(exc)[:500])
+            failed.append({"dev_slug": dev_slug, "error": str(exc)[:200]})
+    return {"target": target, "status": "released",
+            "released": released, "superseded": superseded, "failed": failed,
+            "actor": actor}
 
 
 def _ensure_publication_deliveries(dev_slug: str, revision: dict) -> dict:

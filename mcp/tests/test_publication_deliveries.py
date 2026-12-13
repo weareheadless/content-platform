@@ -297,3 +297,47 @@ class CompletePublicationTest(_DbTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeliveryHoldTest(_DbTest):
+    """A held consumer records what is owed and dispatches nothing.
+
+    Owner decision 2026-12-13: approved facts may be published to MCP while the
+    website is deliberately not written. The hold is a release state on the
+    consumer, not a flag on one revision, so a new publication cannot bypass it.
+    """
+
+    def test_a_held_target_records_the_obligation_without_dispatching(self):
+        self._link()
+        db.set_delivery_hold("wix", reason="release review", actor="owner")
+        revision = self._revision()
+        deliveries = {d["target"]: d for d in db.list_publication_deliveries(
+            self.slug, revision["id"])}
+        self.assertEqual(deliveries["wix"]["state"], "held")
+        self.assertIn("release review", deliveries["wix"]["last_error"])
+        result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        states = {entry["target"]: entry.get("status") for entry in result["deliveries"]}
+        self.assertEqual(states["wix"], "already_held")
+        queued = [job for job in db.list_jobs()
+                  if job.get("job_type") == "sync_wix_listing"]
+        self.assertEqual(queued, [])
+
+    def test_release_dispatches_only_the_current_revision(self):
+        self._link()
+        db.set_delivery_hold("wix", reason="release review", actor="owner")
+        first = self._revision(content_hash="hash-1")
+        second = self._revision(content_hash="hash-2")
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            released = operations_service.release_delivery_hold("wix", actor="owner")
+        self.assertEqual(released["status"], "released")
+        superseded = {item["revision_id"] for item in released["superseded"]}
+        self.assertEqual(superseded, {first["id"]})
+        deliveries = {d["target"]: d for d in db.list_publication_deliveries(
+            self.slug, second["id"])}
+        self.assertIn(deliveries["wix"]["state"], {"pending", "delivered", "verified"})
+        self.assertIsNone(db.get_delivery_hold("wix"))
+
+    def test_releasing_without_a_hold_is_a_no_op(self):
+        self.assertIsNone(db.get_delivery_hold("wix"))
+        self.assertEqual(
+            operations_service.release_delivery_hold("wix")["status"], "no_hold")

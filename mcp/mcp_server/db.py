@@ -76,6 +76,7 @@ PUBLICATION_DRAFT_STATUSES = {"draft", "ready", "stale", "published"}
 DELIVERY_TARGETS = ("mcp", "wix", "atlas")
 DELIVERY_STATES = (
     "pending", "delivered", "verified", "failed", "blocked", "superseded",
+    "held",
 )
 
 
@@ -877,6 +878,13 @@ def init_db() -> None:
             ON publication_deliveries(dev_slug, revision_id);
         CREATE INDEX IF NOT EXISTS idx_publication_deliveries_state
             ON publication_deliveries(target, state);
+
+        CREATE TABLE IF NOT EXISTS delivery_holds (
+            target      TEXT PRIMARY KEY,
+            reason      TEXT,
+            created_by  TEXT,
+            created_at  TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS development_pipeline_state (
             dev_slug                    TEXT PRIMARY KEY REFERENCES developments(slug),
@@ -6836,6 +6844,55 @@ def get_publication_delivery(dev_slug: str, revision_id: int,
         (dev_slug, revision_id, target),
     ).fetchone()
     return dict(row) if row else None
+
+
+def get_delivery_hold(target: str) -> dict | None:
+    """The active release hold for one consumer, if any."""
+    row = get_conn().execute(
+        "SELECT * FROM delivery_holds WHERE target=?", (target,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_delivery_hold(target: str, *, reason: str | None = None,
+                      actor: str | None = None) -> dict:
+    """Hold a consumer: revisions still record what is owed, nothing dispatches.
+
+    This is a release state, not a per-revision flag: it survives new
+    publications, so an operator can publish approved facts while the consumer
+    is deliberately not being written.
+    """
+    _require(target, DELIVERY_TARGETS, "delivery target")
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO delivery_holds(target, reason, created_by, created_at)
+                VALUES (?,?,?,?)
+                ON CONFLICT(target) DO UPDATE SET
+                    reason=excluded.reason, created_by=excluded.created_by,
+                    created_at=excluded.created_at""",
+            (target, reason, actor, now),
+        )
+    return get_delivery_hold(target) or {}
+
+
+def clear_delivery_hold(target: str) -> bool:
+    with transaction() as conn:
+        cursor = conn.execute("DELETE FROM delivery_holds WHERE target=?", (target,))
+    return bool(cursor.rowcount)
+
+
+def list_delivery_holds() -> list[dict]:
+    rows = get_conn().execute(
+        "SELECT * FROM delivery_holds ORDER BY target").fetchall()
+    return [dict(row) for row in rows]
+
+
+def held_deliveries(target: str) -> list[dict]:
+    rows = get_conn().execute(
+        """SELECT * FROM publication_deliveries
+            WHERE target=? AND state='held' ORDER BY dev_slug, revision_id""",
+        (target,)).fetchall()
+    return [dict(row) for row in rows]
 
 
 def mark_delivery(dev_slug: str, revision_id: int, target: str, *,

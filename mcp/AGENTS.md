@@ -1,5 +1,9 @@
 # MCP pipeline runbook
 
+For sale/presale pipeline implementation, start with the
+[implementation and acceptance contract](../docs/listing-pipeline-implementation.md).
+It gives the execution order; this runbook governs live operations.
+
 This is the canonical operator/agent runbook for the MCP development catalog.
 Choose the workflow by listing type. Sale/presale listings use the durable
 Operations pipeline below. Rentals use the distinct Wix-only rental workflow
