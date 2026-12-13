@@ -998,6 +998,47 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     if meta:
         fields["metaDescription"] = str(meta)[:160]
 
+    # ── Spanish copy, on the row ─────────────────────────────────────────────
+    # The Headless `Listings` collection carries row-level Spanish twins beside
+    # the English columns — `titleEs`, `summaryEs`, `descriptionEs` (RICH_TEXT)
+    # and `metaDescriptionEs`, alongside the `noticeEs`/`warningEs` pair — and
+    # the site reads them straight off the collection. The Translation Manager
+    # path cannot work on this project (no Multilingual schema; config.py), so
+    # the frozen `es` bundle would otherwise be approved and then reach nothing.
+    #
+    # Only what the bundle carries is written. A block the copy gate withheld is
+    # absent from the frozen bundle, and English is never substituted into a
+    # `*Es` column: a Spanish field holding English words looks translated and
+    # is worse than one that is empty. With no `es` at all this writes nothing,
+    # so the field map is byte-identical to the English-only one.
+    spanish = generated_content.get("es")
+    if isinstance(spanish, dict) and any(
+        str(spanish.get(key) or "").strip()
+        for key in ("seo_title", "intro_html", "description_html",
+                    "amenities_html", "meta_description")
+    ):
+        spanish_title = str(spanish.get("seo_title") or "").strip()
+        # The listing name is the same noun in both languages; the English
+        # marketing title is not, which is why it is never the fallback.
+        fields["titleEs"] = spanish_title or name
+        spanish_intro = spanish.get("intro_html") or ""
+        if spanish_intro:
+            # TEXT column: the same plain-text projection and cap as `summary`.
+            fields["summaryEs"] = _plain_text(spanish_intro)[:600]
+        spanish_description = spanish.get("description_html") or ""
+        if spanish_description:
+            # RICH_TEXT: the same composition as `description`, description then
+            # amenities. An amenities list alone is not the Spanish overview, so
+            # a withheld description is omitted rather than half-written.
+            fields["descriptionEs"] = "".join(
+                part for part in (spanish_description,
+                                  spanish.get("amenities_html") or "")
+                if part
+            )
+        spanish_meta = spanish.get("meta_description") or ""
+        if spanish_meta:
+            fields["metaDescriptionEs"] = str(spanish_meta)[:160]
+
     videos = payload.get("videos") or []
     if videos and isinstance(videos[0], dict) and videos[0].get("url"):
         fields["videoUrl"] = str(videos[0]["url"])
@@ -1961,7 +2002,25 @@ _FACT_OWNED_CLEARABLE = (
     # otherwise a live item keeps `bedsTo=3` beside `bedsFrom=5` and the page
     # title reads "5-3 BR" (measured `baay`, `singular-dream`).
     "bedsFrom", "bedsTo", "baths",
+    # The Spanish twins are written from the approved `es` bundle, so a revision
+    # whose copy gate withheld a Spanish block must clear the value the previous
+    # one wrote: a stale approved sentence is still not the current one.
+    "titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs",
 )
+
+# The Spanish twins exist on the Headless `Listings` collection only. The legacy
+# Editor map keeps its own field names, so clearing by these would name a column
+# the Editor collection may not have.
+_SPANISH_TWIN_FIELDS = frozenset(
+    {"titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"})
+
+
+def _fact_owned_clearable() -> tuple:
+    """The fields this target's write clears when the facts no longer carry them."""
+    if config.WIX_HEADLESS_ENABLED:
+        return _FACT_OWNED_CLEARABLE
+    return tuple(key for key in _FACT_OWNED_CLEARABLE
+                 if key not in _SPANISH_TWIN_FIELDS)
 
 
 def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str) -> bool:
@@ -2363,9 +2422,17 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # carry would keep its old value: a listing back to fresh would keep its
     # notice, and an expired one its old `priceFrom` — which the site's price
     # filters read. These are owned by the facts; absent means empty.
-    for owned in _FACT_OWNED_CLEARABLE:
-        if owned not in fields:
-            merged_fields[owned] = None
+    #
+    # A Spanish twin is cleared only when the live item actually carries one.
+    # There is nothing to clear otherwise, and a create must not send a null for
+    # a column it has no value for: `descriptionEs` is rich text, unlike the
+    # nullable English fields this loop already writes that way.
+    for owned in _fact_owned_clearable():
+        if owned in fields:
+            continue
+        if owned in _SPANISH_TWIN_FIELDS and not str(live_data.get(owned) or "").strip():
+            continue
+        merged_fields[owned] = None
     merged_fields.update(identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
 

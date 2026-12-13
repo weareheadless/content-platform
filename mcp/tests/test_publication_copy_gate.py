@@ -371,7 +371,10 @@ class DeliverySubmitTest(_GateTest):
                 fields, kwargs["generated_content_override"]["es"])
         self.assertEqual(fields["metaDescription"], FROZEN["meta_description"])
         self.assertIn(FROZEN["description_html"], fields["description"])
-        self.assertEqual(spanish["introduction2"], FROZEN["es"]["description_html"])
+        # The Headless `Listings` target keys Spanish copy by its own fields, so the
+        # frozen description lands in `description` (RICH_TEXT), not the retired
+        # Editor `introduction2`.
+        self.assertIn(FROZEN["es"]["description_html"], spanish["description"])
         self.assertEqual(spanish["metaDescription"],
                          FROZEN["es"]["meta_description"])
 

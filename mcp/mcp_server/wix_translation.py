@@ -63,15 +63,55 @@ PROPERTY_TYPE_LABELS = {
     "studio": "Estudio", "lot": "Terreno", "land": "Terreno",
 }
 
-# Fields whose Spanish value differs from the English item. Everything else
-# (url, image, videoUrl, _id, city/zone names) is left to the primary locale.
-TRANSLATED_FIELDS = (
-    "title", "title1", "title2", "title12",
-    "shortDescription", "shortDescription1", "metaDescription",
-    "introduction2", "introduction22",
-    "type", "bed", "bath", "price", "priceRange",
-    "category", "availability", "priceDetail",
-)
+# The field the Spanish value is keyed by has to be a field of the collection the
+# translation schema describes, so each listing target gets its own map. The
+# values are the type the *collection* declares: Wix stores a TEXT column as plain
+# text, so HTML sent to one is either rejected or rendered literally, and a
+# RICH_TEXT column must keep its markup.
+#
+# `Listings` — the Headless project's typed collection — as read from the live
+# collection schema on 2026-12-13 (`wix-data/v2/collections/Listings`). Every
+# language-dependent text column of that collection is listed; the typed,
+# language-neutral columns (priceFrom, bedsFrom, baths, builtArea, slug, city,
+# saleStatus, propertyTypes, heroImage, gallery, ...) are deliberately absent
+# because translating them is how a listing states a different fact in Spanish.
+LISTINGS_FIELDS: dict[str, str] = {
+    "title": "TEXT",
+    "summary": "TEXT",
+    "description": "RICH_TEXT",
+    "metaDescription": "TEXT",
+    "priceNote": "TEXT",
+    "warning": "TEXT",
+    "notice": "TEXT",
+    "developer": "TEXT",
+}
+
+# The retired Editor `Recipes` collection, kept only so `wix_service.build_fields`
+# (the legacy map, selected when no Headless project is configured) still gets the
+# field names its own CMS item uses. `title1`/`introduction2`/`shortDescription`/
+# `priceRange` are Editor-only keys: they must never appear for `Listings`.
+RECIPES_FIELDS: dict[str, str] = {
+    "title": "TEXT",
+    "title1": "HTML",
+    "title2": "TEXT",
+    "title12": "TEXT",
+    "shortDescription": "HTML",
+    "shortDescription1": "TEXT",
+    "metaDescription": "TEXT",
+    "introduction2": "HTML",
+    "introduction22": "HTML",
+    "type": "TEXT",
+    "bed": "TEXT",
+    "bath": "TEXT",
+    "price": "TEXT",
+    "priceRange": "TEXT",
+    "category": "TEXT",
+    "availability": "TEXT",
+    "priceDetail": "TEXT",
+}
+
+# Field types Wix treats as rich text: markup is the value, not decoration.
+RICH_TEXT_TYPES = frozenset({"RICH_TEXT", "HTML"})
 
 STYLE_GUIDE = """\
 ROL: Analista senior de bienes raíces y editor de estilo de vida de lujo.
@@ -129,9 +169,12 @@ def _request(method, url: str, **kwargs) -> dict:
 
 _SCHEMA_CACHE: dict[str, str] = {}
 
-# The fields of `Listings` whose value changes language. Typed, language-neutral
-# values (price, area, bedrooms, images) are carried over from the English item and
-# are deliberately absent: translating a number is how a price drifts.
+# The fields of `Listings` whose value changes language, as declared to Wix when
+# the collection's translation schema is created. The keys are the collection's own
+# field keys and the types follow the collection's own types: `description` is the
+# only RICH_TEXT column, so it is the only one declared as HTML here. Typed,
+# language-neutral values (price, area, bedrooms, images) are deliberately absent:
+# translating a number is how a price drifts.
 TRANSLATABLE_FIELDS: dict[str, dict] = {
     "title": {"type": "SHORT_TEXT", "displayName": "Listing title", "maxLength": 200},
     "summary": {"type": "LONG_TEXT", "displayName": "Summary", "maxLength": 1000},
@@ -139,6 +182,10 @@ TRANSLATABLE_FIELDS: dict[str, dict] = {
     "metaDescription": {"type": "LONG_TEXT", "displayName": "Meta description", "maxLength": 320},
     "priceNote": {"type": "SHORT_TEXT", "displayName": "Price note", "maxLength": 300},
     "warning": {"type": "LONG_TEXT", "displayName": "Buyer warning", "maxLength": 2000},
+    # `notice` / `noticeEs` are the freshness call to action; the Spanish one is
+    # written on the row by `wix_service.build_listings_fields`, so the notice a
+    # buyer reads in /es is already decided there and is not re-worded here.
+    "notice": {"type": "LONG_TEXT", "displayName": "Freshness notice", "maxLength": 400},
     # A developer is a company name and does not translate, but Spanish pages
     # carry the locally used spelling where one exists, so the field belongs here
     # rather than being copied English-only.
@@ -855,16 +902,95 @@ def _spanish_price(value) -> str | None:
     return re.sub(r"(?i)^from\s+", "Desde ", text)
 
 
-def translation_fields(fields: dict, generated: dict, *,
-                       source: dict | None = None) -> dict[str, str]:
-    """Map the English Wix field set to Spanish translation-content values.
+def translation_target(target: str | None = None) -> str:
+    """Which collection's field names the Spanish values are keyed by.
 
-    ``fields`` is the English CMS payload keyed by Wix field name, so typed,
-    language-neutral values (bedrooms, price, area) are carried across unchanged
-    instead of being recomputed and risking a mismatch with the English item.
+    `wix_service.listing_field_map()` picks the same way: the Headless project's
+    `Listings` collection when one is configured, the retired Editor `Recipes`
+    collection only as the legacy fallback.
     """
-    generated = generated or {}
-    source = source or {}
+    if target in {"headless", "editor"}:
+        return target
+    return "headless" if config.WIX_HEADLESS_ENABLED else "editor"
+
+
+def _target_field_types(target: str, schema=None) -> dict[str, str]:
+    """The field keys (and types) the target collection can receive.
+
+    ``schema`` narrows this to a live collection read: a mapping of field key to
+    Wix type, or any iterable of keys. A field the collection does not have is not
+    produced — writing a translation-content value for a key that is not a field
+    of the schema stores nothing usable and hides the mismatch.
+    """
+    declared = LISTINGS_FIELDS if target == "headless" else RECIPES_FIELDS
+    if schema is None:
+        return dict(declared)
+    if isinstance(schema, dict):
+        return {
+            str(key): str(value.get("type") if isinstance(value, dict) else value)
+            for key, value in schema.items()
+        }
+    return {str(key): declared.get(str(key), "") for key in schema}
+
+
+def _plain(value: str) -> str:
+    """The same words as plain text: Wix stores a TEXT column verbatim."""
+    text = re.sub(r"(?i)</(?:p|div|h[1-6]|li|ul|ol)>", " ", str(value or ""))
+    text = re.sub(r"(?i)<br\s*/?>", " ", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _typed_value(key: str, value: str, types: dict[str, str]) -> str:
+    """The value shaped for the field it lands in: no HTML where the schema says text."""
+    text = str(value or "")
+    if types.get(key, "").upper() in RICH_TEXT_TYPES:
+        return text.strip()
+    return _plain(text)
+
+
+def _listings_values(fields: dict, generated: dict, *, source: dict) -> dict[str, str]:
+    """Spanish values keyed by the Headless `Listings` collection's own fields.
+
+    ``description`` holds the whole Spanish body — description and amenities —
+    because `Listings` has one rich-text body column and the English item puts the
+    same two sections there. ``notice``/``warning`` are not re-worded: the row
+    already carries their Spanish form (`noticeEs`, written by the freshness
+    module; `warningEs`, read straight off the collection by the site), so English
+    copy is never copied into the Spanish locale and no notice is invented.
+    """
+    english = {key: value for key, value in (fields or {}).items()
+               if isinstance(value, str)}
+    spanish: dict[str, str] = {}
+
+    name = english.get("title")
+    if name:
+        spanish["title"] = name
+    intro = generated.get("intro_html")
+    if intro:
+        # The English `summary` is the intro as plain text with the same cap.
+        spanish["summary"] = _plain(intro)[:600]
+    meta = generated.get("meta_description")
+    if meta:
+        spanish["metaDescription"] = meta
+    body = "".join(
+        str(generated.get(key) or "")
+        for key in ("description_html", "amenities_html")
+    )
+    if body.strip():
+        spanish["description"] = body
+    price_note = generated.get("price_display") or english.get("priceNote")
+    if price_note:
+        spanish["priceNote"] = _spanish_price(price_note) or ""
+    if english.get("noticeEs"):
+        spanish["notice"] = english["noticeEs"]
+    if english.get("warningEs"):
+        spanish["warning"] = english["warningEs"]
+    return {key: value for key, value in spanish.items() if str(value).strip()}
+
+
+def _recipes_values(fields: dict, generated: dict, *, source: dict) -> dict[str, str]:
+    """The legacy Editor `Recipes` values, unchanged by the Headless repointing."""
     english = {key: value for key, value in (fields or {}).items()
                if isinstance(value, str)}
     spanish: dict[str, str] = {}
@@ -909,6 +1035,32 @@ def translation_fields(fields: dict, generated: dict, *,
         if english.get(key):
             spanish[key] = english[key]
     return {key: value for key, value in spanish.items() if str(value).strip()}
+
+
+def translation_fields(fields: dict, generated: dict, *,
+                       source: dict | None = None,
+                       target: str | None = None,
+                       schema=None) -> dict[str, str]:
+    """Map the English Wix field set to Spanish translation-content values.
+
+    ``fields`` is the English CMS payload keyed by Wix field name, so typed,
+    language-neutral values (bedrooms, price, area) are carried across unchanged
+    instead of being recomputed and risking a mismatch with the English item.
+
+    The output is keyed by the field names of ``target``'s collection — the
+    Headless `Listings` collection by default, selected exactly as
+    ``wix_service.listing_field_map()`` selects it. ``schema`` narrows the result
+    to the fields a live collection actually declares, and its types decide
+    whether a value keeps its HTML.
+    """
+    generated = generated or {}
+    source = source or {}
+    target = translation_target(target)
+    types = _target_field_types(target, schema)
+    builder = _listings_values if target == "headless" else _recipes_values
+    values = builder(fields, generated, source=source)
+    shaped = ((key, _typed_value(key, value, types)) for key, value in values.items())
+    return {key: value for key, value in shaped if key in types and str(value).strip()}
 
 
 def sync_translation(dev: dict, payload: dict, item_id: str, *,

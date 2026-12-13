@@ -7,7 +7,9 @@ size, a conflicted field, and a price/m² that must not become a unit price.
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from mcp_server import wix_service
@@ -559,3 +561,308 @@ class FrozenCopyOwnershipTest(unittest.TestCase):
     def test_an_empty_block_does_not_claim_the_field(self):
         bundle = {"description_html": "   ", "meta_description": ""}
         self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), self.PIN)
+
+
+class SpanishRowFieldsTest(unittest.TestCase):
+    """The approved Spanish copy is written onto the row's `*Es` columns.
+
+    The Headless `Listings` collection carries row-level Spanish twins and the
+    site reads them directly. The Translation Manager path is not available on
+    this project, so a frozen `es` bundle that only went there reached nothing.
+    """
+
+    SPANISH = {
+        "seo_title": "Test Dev | Departamento en Playa del Carmen",
+        "intro_html": '<div style="text-align: center;"><h2>Test Dev</h2>'
+                      "<p>Introducción en español.</p></div>",
+        "description_html": "<h2>Descripción</h2><p>Cuerpo en español.</p>",
+        "amenities_html": "<h2>Amenidades</h2><ul><li>Alberca</li></ul>",
+        "meta_description": "Test Dev, departamento en preventa en Playa del Carmen.",
+        # Writer metadata that is not copy: it must not be mistaken for text.
+        "price_display": "Desde $300,000 USD",
+        "source_hash": "abc123",
+        "writer_version": "wix-translation-9",
+    }
+
+    ENGLISH = {
+        "seo_title": "English marketing title",
+        "intro_html": "<p>English intro.</p>",
+        "description_html": "<h2>English</h2><p>English body.</p>",
+        "amenities_html": "<h2>Amenities</h2><ul><li>Pool</li></ul>",
+        "meta_description": "English meta.",
+    }
+
+    def build(self, generated):
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=_fresh()):
+            return wix_service.build_listings_fields(
+                _dev(), _payload(), generated_content=generated,
+            )
+
+    def spanish_build(self, **over):
+        spanish = dict(self.SPANISH)
+        spanish.update(over)
+        return self.build({**self.ENGLISH, "es": spanish})
+
+    def test_the_twins_are_the_spanish_values_not_the_english_ones(self):
+        fields = self.spanish_build()
+        self.assertEqual(fields["titleEs"], self.SPANISH["seo_title"])
+        self.assertEqual(fields["summaryEs"], "Test Dev Introducción en español.")
+        self.assertEqual(
+            fields["descriptionEs"],
+            self.SPANISH["description_html"] + self.SPANISH["amenities_html"],
+        )
+        self.assertEqual(fields["metaDescriptionEs"],
+                         self.SPANISH["meta_description"])
+        for key in ("titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"):
+            self.assertNotIn("English", fields[key], key)
+
+    def test_the_summary_is_plain_text_in_a_text_column(self):
+        fields = self.spanish_build()
+        self.assertNotIn("<", fields["summaryEs"])
+        self.assertNotIn("Introducción</p>", fields["summaryEs"])
+
+    def test_the_plain_text_summary_keeps_the_same_cap_as_the_english_one(self):
+        fields = self.spanish_build(intro_html="<p>" + ("palabra " * 200) + "</p>")
+        self.assertEqual(len(fields["summaryEs"]), 600)
+
+    def test_the_meta_keeps_the_same_cap_as_the_english_one(self):
+        fields = self.spanish_build(meta_description="m" * 200)
+        self.assertEqual(len(fields["metaDescriptionEs"]), 160)
+
+    def test_the_rich_text_description_follows_the_english_composition(self):
+        fields = self.spanish_build()
+        self.assertEqual(fields["descriptionEs"],
+                         self.SPANISH["description_html"]
+                         + self.SPANISH["amenities_html"])
+        self.assertEqual(fields["description"],
+                         self.ENGLISH["description_html"]
+                         + self.ENGLISH["amenities_html"])
+
+    def test_the_title_falls_back_to_the_listing_name_not_the_english_title(self):
+        spanish = {key: value for key, value in self.SPANISH.items()
+                   if key != "seo_title"}
+        fields = self.build({**self.ENGLISH, "es": spanish})
+        self.assertEqual(fields["titleEs"], "Test Dev")
+        self.assertNotEqual(fields["titleEs"], self.ENGLISH["seo_title"])
+
+    def test_a_bundle_without_spanish_writes_no_twin_field(self):
+        writer_metadata = {
+            "price_display": "Desde $300,000 USD",
+            "source_hash": "abc123",
+            "writer_version": "wix-translation-9",
+        }
+        for bundle in ({}, self.ENGLISH,
+                       {**self.ENGLISH, "es": {}},
+                       {**self.ENGLISH, "es": writer_metadata},
+                       {**self.ENGLISH, "es": "not a bundle"}):
+            with self.subTest(bundle=bundle.get("es", "absent")):
+                fields = self.build(bundle)
+                # The same bundle with no `es` key at all is the reference: the
+                # Spanish block must add nothing and remove nothing.
+                baseline = self.build({key: value for key, value in bundle.items()
+                                       if key != "es"})
+                self.assertEqual(
+                    json.dumps(fields, sort_keys=True),
+                    json.dumps(baseline, sort_keys=True),
+                    "a bundle with no Spanish copy must map exactly as before",
+                )
+                for key in ("titleEs", "summaryEs", "descriptionEs",
+                            "metaDescriptionEs"):
+                    self.assertNotIn(key, fields)
+
+    def test_a_withheld_spanish_description_is_absent_and_cleared(self):
+        # `es.description_html` is a required block, so a bundle missing it is
+        # the copy gate's refusal. Amenities alone are not the Spanish overview.
+        spanish = {key: value for key, value in self.SPANISH.items()
+                   if key != "description_html"}
+        fields = self.build({**self.ENGLISH, "es": spanish})
+        self.assertNotIn("descriptionEs", fields)
+        # The live item's previous Spanish body is cleared, never kept beside the
+        # revision that no longer carries it.
+        self.assertIn("descriptionEs", wix_service._FACT_OWNED_CLEARABLE)
+        self.assertIn("descriptionEs", wix_service._fact_owned_clearable())
+        self.assertNotIn("Cuerpo en español", json.dumps(fields))
+
+    def test_a_withheld_spanish_intro_or_meta_is_not_filled_from_english(self):
+        spanish = {key: value for key, value in self.SPANISH.items()
+                   if key not in {"intro_html", "meta_description", "seo_title"}}
+        fields = self.build({**self.ENGLISH, "es": spanish})
+        self.assertNotIn("summaryEs", fields)
+        self.assertNotIn("metaDescriptionEs", fields)
+        # The title still has an honest Spanish source: the listing name.
+        self.assertEqual(fields["titleEs"], "Test Dev")
+
+    def test_every_twin_is_cleared_when_the_copy_no_longer_carries_it(self):
+        for key in ("titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"):
+            self.assertIn(key, wix_service._FACT_OWNED_CLEARABLE)
+
+    def test_the_notice_pair_is_never_duplicated_from_the_bundle(self):
+        spanish = dict(self.SPANISH, notice="Aviso del paquete")
+        stale = {"state": "stale", "as_of": "2026-06-01", "text": "",
+                 "verdict_allowed": True}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=stale):
+            fields = wix_service.build_listings_fields(
+                _dev(), _payload(), generated_content={**self.ENGLISH, "es": spanish},
+            )
+        self.assertEqual(fields["noticeEs"], wix_service.freshness_module.notice(
+            stale)["es"])
+        self.assertNotEqual(fields["noticeEs"], "Aviso del paquete")
+        self.assertNotIn("Aviso del paquete", json.dumps(fields))
+
+    def test_the_editor_target_is_unchanged(self):
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=_fresh()):
+            without = wix_service.build_fields(
+                _dev(), _payload(), generated_content=dict(self.ENGLISH))
+            with_es = wix_service.build_fields(
+                _dev(), _payload(),
+                generated_content={**self.ENGLISH, "es": dict(self.SPANISH)})
+        self.assertEqual(json.dumps(with_es, sort_keys=True),
+                         json.dumps(without, sort_keys=True))
+        self.assertEqual(
+            sorted(set(with_es) & {"titleEs", "summaryEs", "descriptionEs",
+                                   "metaDescriptionEs"}),
+            [],
+        )
+
+    def test_the_editor_target_does_not_clear_the_twins(self):
+        with mock.patch.object(wix_service.config, "WIX_HEADLESS_ENABLED", False):
+            clearable = wix_service._fact_owned_clearable()
+        self.assertNotIn("titleEs", clearable)
+        self.assertIn("notice", clearable)
+
+
+class SpanishDryRunReportTest(unittest.TestCase):
+    """The dry run must show the Spanish fields as changes like any other."""
+
+    SITE_ID = "site-id"
+    COLLECTION = "Listings"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(wix_service.config, "CATALOG_DB",
+                                  Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        wix_service.db._local.conn = None
+        self.addCleanup(setattr, wix_service.db._local, "conn", None)
+        wix_service.db.init_db()
+        self.slug = "test-dev"
+        wix_service.db.insert_development(
+            {"slug": self.slug, "name": "Test Dev", "location": "Playa del Carmen",
+             "zone": "Centro", "property_type": "Condo"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        wix_service.db.update_development_fields(self.slug, {"data_state": "current"})
+
+    def _run(self, generated, *, dry_run=True, live_spanish=None):
+        from contextlib import ExitStack
+        live = {
+            "title": "Test Dev", "slug": "test-dev---playa-del-carmen",
+            "city": "playa-del-carmen", "_publishStatus": "PUBLISHED",
+        }
+        live.update(live_spanish or {})
+        self.bodies = []
+        stored = dict(live)
+
+        def fake_request(method, url, *, headers=None, json=None, **kwargs):
+            if json and isinstance(json, dict) and "dataItem" in json:
+                self.bodies.append(json)
+                stored.update(json["dataItem"].get("data") or {})
+            return {"dataItem": {"id": "item-1",
+                                 "data": {**stored, "_publishStatus": "PUBLISHED"}},
+                    "dataItems": [{"id": "item-1",
+                                   "data": {**stored, "_publishStatus": "PUBLISHED"}}]}
+
+        with ExitStack() as stack:
+            for name, value in (("WIX_SYNC_ENABLED", True),
+                                ("WIX_API_KEY", "test-key"),
+                                ("WIX_HEADLESS_ENABLED", True),
+                                ("WIX_SPANISH_ENABLED", False),
+                                ("WIX_LISTINGS_SITE_ID", self.SITE_ID),
+                                ("WIX_LISTINGS_COLLECTION", self.COLLECTION),
+                                ("WIX_SITE_ID", self.SITE_ID),
+                                ("WIX_COLLECTION_ID", self.COLLECTION)):
+                stack.enter_context(mock.patch.object(wix_service.config, name, value))
+            wix_service.db.save_wix_link(self.slug, site_id=self.SITE_ID,
+                                         collection_id=self.COLLECTION,
+                                         item_id="item-1")
+            stack.enter_context(mock.patch.object(
+                wix_service, "sync_blockers", return_value=[]))
+            stack.enter_context(mock.patch.object(
+                wix_service, "is_listing_target", return_value=True))
+            stack.enter_context(mock.patch.object(
+                wix_service.db, "get_latest_publication_revision",
+                return_value={"id": 1, "payload": {}}))
+            stack.enter_context(mock.patch.object(
+                wix_service.freshness_module, "state_for", return_value=_fresh()))
+            stack.enter_context(mock.patch.object(
+                wix_service, "_gallery_items", return_value=[]))
+            stack.enter_context(mock.patch.object(
+                wix_service, "_request", side_effect=fake_request))
+            return wix_service.sync_development(
+                self.slug,
+                confirmation=wix_service.confirmation_token(self.slug),
+                payload_override=_payload(),
+                generated_content_override=generated,
+                dry_run=dry_run,
+            )
+
+    def written_data(self):
+        """The `data` of the one item write this run made."""
+        writes = [body for body in self.bodies
+                  if isinstance(body, dict) and "dataItem" in body
+                  and "dataCollectionId" in body]
+        self.assertEqual(len(writes), 1, writes)
+        return writes[0]["dataItem"]["data"]
+
+    def test_the_spanish_values_are_reported_as_changes(self):
+        result = self._run({**SpanishRowFieldsTest.ENGLISH,
+                            "es": dict(SpanishRowFieldsTest.SPANISH)})
+        self.assertEqual(result["status"], "dry_run")
+        changes = result["changes"]
+        self.assertEqual(changes["titleEs"]["would_write"],
+                         SpanishRowFieldsTest.SPANISH["seo_title"])
+        self.assertIn("Introducción en español.", changes["summaryEs"]["would_write"])
+        self.assertIn("Cuerpo en español.", changes["descriptionEs"]["would_write"])
+        self.assertEqual(changes["metaDescriptionEs"]["would_write"],
+                         SpanishRowFieldsTest.SPANISH["meta_description"])
+
+    def test_without_spanish_the_report_has_no_spanish_change(self):
+        result = self._run(dict(SpanishRowFieldsTest.ENGLISH))
+        for key in ("titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"):
+            self.assertNotIn(key, result["changes"])
+
+    def test_the_write_carries_the_spanish_values(self):
+        self._run({**SpanishRowFieldsTest.ENGLISH,
+                   "es": dict(SpanishRowFieldsTest.SPANISH)}, dry_run=False)
+        data = self.written_data()
+        self.assertEqual(data["titleEs"], SpanishRowFieldsTest.SPANISH["seo_title"])
+        self.assertIn("Cuerpo en español.", data["descriptionEs"])
+        self.assertEqual(data["metaDescriptionEs"],
+                         SpanishRowFieldsTest.SPANISH["meta_description"])
+
+    def test_a_stale_spanish_value_is_cleared_when_the_copy_carries_none(self):
+        self._run({"description_html": "<h2>English</h2><p>body</p>"},
+                  dry_run=False,
+                  live_spanish={"titleEs": "Título anterior",
+                                "descriptionEs": "<h2>Descripción anterior</h2>",
+                                "metaDescriptionEs": "Meta anterior"})
+        data = self.written_data()
+        # Written as an explicit clear, not left from the older revision.
+        self.assertIsNone(data["titleEs"])
+        self.assertIsNone(data["descriptionEs"])
+        self.assertIsNone(data["metaDescriptionEs"])
+        self.assertNotIn("Título anterior", json.dumps(data))
+
+    def test_a_create_does_not_send_a_null_for_an_unwritten_twin(self):
+        self._run({"description_html": "<h2>English</h2><p>body</p>"},
+                  dry_run=False)
+        data = self.written_data()
+        for key in ("titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"):
+            self.assertNotIn(key, data)
+
+

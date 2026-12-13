@@ -18,7 +18,158 @@ def _provider(name):
     )
 
 
-class SpanishFieldMappingTest(unittest.TestCase):
+# The live Headless `Listings` collection, read from
+# `wix-data/v2/collections/Listings` on 2026-12-13 (keys and types as returned).
+# A fixture, not production data: the contract being pinned is that the Spanish
+# writer keys its values by *these* names, never by the retired Editor ones.
+LISTINGS_SCHEMA = {
+    "title": "TEXT", "slug": "TEXT", "city": "TEXT", "neighbourhood": "TEXT",
+    "propertyTypes": "ARRAY_STRING", "saleStatus": "TEXT", "currency": "TEXT",
+    "priceFrom": "NUMBER", "priceTo": "NUMBER", "priceOnRequest": "BOOLEAN",
+    "priceNote": "TEXT", "pricePeriod": "TEXT", "priceShape": "SHORT_TEXT",
+    "bedsFrom": "NUMBER", "bedsTo": "NUMBER", "baths": "NUMBER",
+    "builtArea": "NUMBER", "summary": "TEXT", "description": "RICH_TEXT",
+    "metaDescription": "TEXT", "notice": "TEXT", "noticeEs": "TEXT",
+    "warning": "TEXT", "warningEs": "TEXT", "titleEs": "TEXT",
+    "summaryEs": "TEXT", "descriptionEs": "RICH_TEXT", "metaDescriptionEs": "TEXT",
+    "developer": "TEXT", "developerSlug": "TEXT", "published": "BOOLEAN",
+    "heroImage": "MEDIA_IMAGE", "gallery": "MEDIA_GALLERY", "videoUrl": "URL",
+    "latitude": "NUMBER", "longitude": "NUMBER", "address": "TEXT",
+    "priceHistory": "TEXT", "_id": "TEXT",
+}
+
+# Keys the retired Editor `Recipes` collection used. If any of these is produced
+# for the Headless target, the Spanish content is written into fields the site
+# does not read and the /es page silently falls back to English.
+EDITOR_ONLY_KEYS = {
+    "title1", "title2", "title12", "shortDescription", "shortDescription1",
+    "introduction2", "introduction22", "priceRange", "type", "bed", "bath",
+    "price", "category", "availability", "priceDetail", "location", "location1",
+}
+
+
+class SpanishListingsFieldMappingTest(unittest.TestCase):
+    """The Spanish values must be keyed by the Headless `Listings` fields."""
+
+    def headless_fields(self):
+        return {
+            "title": "AAK G01",
+            "slug": "aak-g01---tulum",
+            "city": "tulum",
+            "priceFrom": 120000.0,
+            "priceTo": 180000.0,
+            "priceShape": "from",
+            "priceNote": "From $120,000 USD",
+            "pricePeriod": "total",
+            "currency": "USD",
+            "saleStatus": "resale",
+            "propertyTypes": ["condo"],
+            "bedsFrom": 1,
+            "bedsTo": 2,
+            "baths": 1.0,
+            "builtArea": 68.0,
+            "summary": "English intro, plain text",
+            "description": "<h2>English</h2><p>body</p>",
+            "metaDescription": "English meta",
+            "notice": "Price as of 2026-11-01",
+            "noticeEs": "Precio con fecha del 1 de noviembre de 2026",
+            "warning": "English buyer warning",
+            "warningEs": "Advertencia para el comprador",
+            "published": True,
+            "heroImage": "wix:image://v1/abc.jpg/abc.jpg#originWidth=1200",
+        }
+
+    def generated(self):
+        return {
+            "seo_title": "AAK G01 | Departamento de 1 recámara en Tulum",
+            "meta_description": "AAK G01, departamento en reventa en Tulum: 68 m².",
+            "intro_html": '<div style="text-align: center;"><h2>AAK G01</h2><p>Introducción</p></div>',
+            "description_html": "<h2>Descripción</h2><p>Cuerpo</p>",
+            "amenities_html": "<h2>Amenidades</h2><ul><li>Alberca</li></ul>",
+            "price_display": "Desde $120,000 USD",
+        }
+
+    def values(self, **kwargs):
+        kwargs.setdefault("source", {"city": "Tulum"})
+        kwargs.setdefault("target", "headless")
+        return wix_translation.translation_fields(
+            self.headless_fields(), self.generated(), **kwargs,
+        )
+
+    def test_every_key_is_a_field_of_the_listings_collection(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        self.assertTrue(values)
+        unknown = sorted(set(values) - set(LISTINGS_SCHEMA))
+        self.assertEqual(unknown, [], "Spanish values keyed outside the collection")
+
+    def test_no_editor_only_key_is_produced(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        self.assertEqual(sorted(set(values) & EDITOR_ONLY_KEYS), [])
+
+    def test_spanish_description_keeps_the_bundle_html_in_the_rich_text_field(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        self.assertEqual(
+            values["description"],
+            self.generated()["description_html"] + self.generated()["amenities_html"],
+        )
+        self.assertIn("<h2>Amenidades</h2>", values["description"])
+
+    def test_meta_and_summary_are_plain_text_in_their_text_columns(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        self.assertEqual(values["metaDescription"], self.generated()["meta_description"])
+        self.assertNotIn("<", values["summary"])
+        self.assertIn("Introducción", values["summary"])
+
+    def test_notice_and_warning_carry_the_rows_spanish_copy(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        self.assertEqual(values["notice"], "Precio con fecha del 1 de noviembre de 2026")
+        self.assertEqual(values["warning"], "Advertencia para el comprador")
+        self.assertNotIn("English", values["notice"])
+        self.assertNotIn("English", values["warning"])
+
+    def test_price_note_is_spanish_and_the_amount_is_unchanged(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        self.assertEqual(values["priceNote"], "Desde $120,000 USD")
+        self.assertIn("120,000", values["priceNote"])
+
+    def test_typed_language_neutral_values_are_not_translated(self):
+        values = self.values(schema=LISTINGS_SCHEMA)
+        for key in ("priceFrom", "priceTo", "priceShape", "pricePeriod", "currency",
+                    "saleStatus", "propertyTypes", "bedsFrom", "bedsTo", "baths",
+                    "builtArea", "slug", "city", "published", "heroImage",
+                    "developerSlug", "titleEs", "descriptionEs"):
+            self.assertNotIn(key, values)
+
+    def test_a_field_the_collection_lacks_is_omitted_not_forced_elsewhere(self):
+        schema = {key: value for key, value in LISTINGS_SCHEMA.items()
+                  if key not in {"description", "notice", "warning"}}
+        values = self.values(schema=schema)
+        self.assertNotIn("description", values)
+        self.assertNotIn("notice", values)
+        self.assertNotIn("warning", values)
+        self.assertNotIn("description_html", values)
+        self.assertNotIn("introduction2", values)
+        self.assertIn("metaDescription", values)
+
+    def test_a_plain_text_column_receives_no_html(self):
+        schema = dict(LISTINGS_SCHEMA, description="TEXT", summary="TEXT")
+        values = self.values(schema=schema)
+        self.assertNotIn("<", values["description"])
+        self.assertNotIn("<", values["summary"])
+        self.assertIn("Alberca", values["description"])
+
+    def test_the_default_target_follows_the_configured_listing_collection(self):
+        with mock.patch.object(wix_translation.config, "WIX_HEADLESS_ENABLED", False):
+            values = wix_translation.translation_fields(
+                self.headless_fields(), self.generated(), source={"city": "Tulum"},
+            )
+        self.assertIn("title1", values)
+        self.assertIn("introduction2", values)
+
+
+class SpanishEditorFieldMappingTest(unittest.TestCase):
+    """The legacy Editor target keeps its own field names when it is selected."""
+
     def base_fields(self):
         return {
             "title": "AAK G01",
@@ -48,36 +199,40 @@ class SpanishFieldMappingTest(unittest.TestCase):
             "amenities_html": "<h2>Amenidades</h2><ul><li>Alberca</li></ul>",
         }
 
-    def test_prose_fields_use_the_spanish_copy(self):
-        values = wix_translation.translation_fields(
-            self.base_fields(), self.generated(),
-            source={"city": "Tulum"},
+    def values(self, **kwargs):
+        kwargs.setdefault("source", {"city": "Tulum"})
+        kwargs.setdefault("target", "editor")
+        return wix_translation.translation_fields(
+            self.base_fields(), self.generated(), **kwargs,
         )
+
+    def test_prose_fields_use_the_spanish_copy_on_their_own_keys(self):
+        values = self.values()
         self.assertEqual(values["title2"], "AAK G01 | Departamento de 1 recámara en Tulum")
         self.assertEqual(values["shortDescription"], "<p>Introducción</p>")
         self.assertEqual(values["introduction2"], "<p>Descripción</p>")
         self.assertEqual(values["introduction22"], "<h2>Amenidades</h2><ul><li>Alberca</li></ul>")
         self.assertEqual(values["shortDescription1"], self.generated()["meta_description"])
         self.assertEqual(values["metaDescription"], self.generated()["meta_description"])
+        self.assertEqual(values["title1"], '<p class="font_8"><strong>AAK G01</strong></p>')
+
+    def test_the_editor_target_does_not_produce_headless_keys(self):
+        values = self.values()
+        for key in ("summary", "description", "notice", "priceNote", "saleStatus"):
+            self.assertNotIn(key, values)
 
     def test_language_neutral_and_non_text_fields_are_left_to_the_primary_locale(self):
-        values = wix_translation.translation_fields(
-            self.base_fields(), self.generated(), source={"city": "Tulum"},
-        )
+        values = self.values()
         for key in ("url", "location", "location1", "image", "videoUrl", "_id"):
             self.assertNotIn(key, values)
 
     def test_listing_type_and_studio_bedroom_are_translated(self):
-        values = wix_translation.translation_fields(
-            self.base_fields(), self.generated(), source={"city": "Tulum"},
-        )
+        values = self.values()
         self.assertEqual(values["type"], "Reventa")
         self.assertEqual(values["bed"], "Estudio")
 
     def test_price_prefix_is_spanish_but_the_amount_is_unchanged(self):
-        values = wix_translation.translation_fields(
-            self.base_fields(), self.generated(), source={"city": "Tulum"},
-        )
+        values = self.values()
         self.assertEqual(values["price"], "Desde $120,000 USD")
         self.assertEqual(values["priceRange"], "Desde $120,000 USD")
 
@@ -85,7 +240,7 @@ class SpanishFieldMappingTest(unittest.TestCase):
         fields = self.base_fields()
         fields["type"] = "Lease To Own"
         values = wix_translation.translation_fields(
-            fields, self.generated(), source={"city": "Tulum"},
+            fields, self.generated(), source={"city": "Tulum"}, target="editor",
         )
         self.assertEqual(values["type"], "Lease To Own")
 
@@ -93,7 +248,7 @@ class SpanishFieldMappingTest(unittest.TestCase):
         fields = self.base_fields()
         fields["type"] = "Rental"
         values = wix_translation.translation_fields(
-            fields, self.generated(), source={"city": "Tulum"},
+            fields, self.generated(), source={"city": "Tulum"}, target="editor",
         )
         self.assertEqual(values["type"], "Renta")
 
