@@ -3,7 +3,19 @@
 import unittest
 from unittest import mock
 
-from mcp_server import wix_translation
+from mcp_server import llm_chain, llm_provider, wix_translation
+
+
+def _response(content, finish_reason=None):
+    return {"choices": [{"message": {"content": content},
+                         "finish_reason": finish_reason}]}
+
+
+def _provider(name):
+    return llm_provider.Provider(
+        name=name, base_url="https://example.test/v1", api_key="unused",
+        model="deepseek-v4.1-flash",
+    )
 
 
 class SpanishFieldMappingTest(unittest.TestCase):
@@ -143,7 +155,7 @@ class SpanishCopyTest(unittest.TestCase):
         payload = {"structured": {}, "development": {}}
         seen = []
 
-        def fake_generate(prompt, max_tokens=1200):
+        def fake_generate(prompt):
             seen.append(prompt)
             return "<p>copy</p>"
 
@@ -172,6 +184,115 @@ class SpanishCopyTest(unittest.TestCase):
             },
         ), mock.patch.object(wix_translation.config, "DEFAULT_LISTING_TYPE", "unknown"):
             with self.assertRaises(wix_translation.WixTranslationError):
+                wix_translation.generate_spanish_content(dev, payload)
+
+
+class SpanishWriterBudgetTest(unittest.TestCase):
+    """The writer's budget, not a content defect.
+
+    With the 600-1,400-token caps this module used to send, `deepseek-v4.1-flash`
+    spent the whole cap reasoning and answered `finish_reason='length'` with empty
+    content, so every Spanish section failed and the bilingual site fell back to
+    English. The budget is now explicit and large, reasoning is requested off, a
+    truncated answer is retried once with more room, and partial HTML is never
+    returned as copy.
+    """
+
+    def generate(self, answers, providers=("provider-a",)):
+        chain = [_provider(name) for name in providers]
+        with mock.patch.object(wix_translation, "_providers", return_value=chain), \
+                mock.patch.object(llm_chain, "chat", side_effect=answers) as chat:
+            try:
+                return wix_translation._generate("PROMPT"), chat
+            except wix_translation.WixTranslationError as exc:
+                return exc, chat
+
+    def test_a_truncated_section_is_retried_with_more_room_and_the_retry_is_used(self):
+        answers = [
+            (_response("<p>a mitad de la oración", "length"), _provider("provider-a")),
+            (_response("<p>sección completa</p>", "stop"), _provider("provider-a")),
+        ]
+        text, chat = self.generate(answers)
+
+        self.assertEqual(text, "<p>sección completa</p>")
+        budgets = [call.kwargs["payload"]["max_tokens"]
+                   for call in chat.call_args_list]
+        self.assertEqual(budgets, [wix_translation.MAX_OUTPUT_TOKENS,
+                                   wix_translation.RETRY_OUTPUT_TOKENS])
+        self.assertGreater(wix_translation.MAX_OUTPUT_TOKENS, 1400)
+
+    def test_reasoning_is_requested_off_and_the_budget_is_explicit(self):
+        with mock.patch.object(wix_translation.config, "TEXT_DISABLE_THINKING", True):
+            _text, chat = self.generate([(_response("<p>ok</p>", "stop"), _provider("provider-a"))])
+
+        payload = chat.call_args.kwargs["payload"]
+        self.assertEqual(payload["reasoning"], {"enabled": False})
+        self.assertEqual(payload["thinking"], {"type": "disabled"})
+        self.assertEqual(payload["temperature"], 0.0)
+        self.assertNotIn("model", payload)  # the chain assigns the provider's model
+
+    def test_truncation_twice_is_an_error_and_no_partial_copy_is_returned(self):
+        truncated = (_response("<p>media oración", "length"), _provider("provider-a"))
+        result, chat = self.generate([truncated, truncated])
+
+        self.assertIsInstance(result, wix_translation.WixTranslationError)
+        message = str(result)
+        self.assertIn("finish_reason=length", message)
+        self.assertNotIn("shareable", message)  # not reported as missing source
+        self.assertNotIn("media oración", message)
+        self.assertEqual(chat.call_count, 2)
+
+    def test_a_content_filtered_answer_is_refused_without_a_retry(self):
+        filtered = (_response("recortado", "content_filter"), _provider("provider-a"))
+        result, chat = self.generate([filtered])
+
+        self.assertIsInstance(result, wix_translation.WixTranslationError)
+        self.assertIn("content_filter", str(result))
+        self.assertEqual(chat.call_count, 1)
+
+    def test_the_next_provider_answers_when_the_first_cannot(self):
+        answers = [
+            llm_chain.LLMUnavailable("provider-a: 402 insufficient balance"),
+            (_response("<p>desde el segundo</p>", "stop"), _provider("provider-b")),
+        ]
+        text, chat = self.generate(answers, providers=("provider-a", "provider-b"))
+
+        self.assertEqual(text, "<p>desde el segundo</p>")
+        pinned = [call.kwargs["providers"][0].name for call in chat.call_args_list]
+        self.assertEqual(pinned, ["provider-a", "provider-b"])
+
+    def test_an_empty_answer_moves_to_the_next_provider_instead_of_being_stored(self):
+        answers = [
+            (_response("   ", "stop"), _provider("provider-a")),
+            (_response("<p>completo</p>", "stop"), _provider("provider-b")),
+        ]
+        text, _chat = self.generate(answers, providers=("provider-a", "provider-b"))
+        self.assertEqual(text, "<p>completo</p>")
+
+    def test_no_configured_provider_is_a_writer_failure(self):
+        with mock.patch.object(wix_translation, "_providers", return_value=[]):
+            with self.assertRaisesRegex(
+                wix_translation.WixTranslationError, "not a missing source",
+            ):
+                wix_translation._generate("PROMPT")
+
+    def test_a_real_empty_source_keeps_its_own_message(self):
+        dev = {"slug": "x", "name": "X", "location": "Tulum"}
+        payload = {"structured": {}, "development": {}}
+        with mock.patch.object(
+            wix_translation.wix_content, "legacy_source_payload",
+            return_value={
+                "development_name": "X", "city": "Tulum",
+                "summary": "", "details": "", "listing_type": "Resale",
+                "source_hash": "h", "amenities_list": [],
+            },
+        ), mock.patch.object(
+            wix_translation, "_generate",
+            side_effect=AssertionError("no model call without source text"),
+        ):
+            with self.assertRaisesRegex(
+                wix_translation.WixTranslationError, "No shareable source text",
+            ):
                 wix_translation.generate_spanish_content(dev, payload)
 
 

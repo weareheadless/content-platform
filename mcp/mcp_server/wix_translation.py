@@ -20,7 +20,7 @@ import re
 
 import requests
 
-from . import config, db, extract_info, extractor, rental_listing, wix_content
+from . import config, db, extract_info, rental_listing, wix_content
 
 log = logging.getLogger(__name__)
 
@@ -275,43 +275,135 @@ def write_content(item_id: str, fields: dict, *, publish: bool | None = None) ->
 
 # ── copy generation ────────────────────────────────────────────────────────
 
-def _generate(prompt: str, *, max_tokens: int = 1200) -> str:
-    """Generate Spanish HTML/plain copy from the configured text model.
+# A Spanish section is a few hundred words of HTML, but the budget must still be
+# explicit and large. The host model is a reasoning model: it spends part of the
+# cap thinking before it writes. The 600-1400 caps this module used to send made
+# `deepseek-v4.1-flash` finish *every* section at `finish_reason='length'` with
+# empty content (measured 2026-12-13 on alba, acacia, adhonai, akasha, akua:
+# 0-212 chars at 1,400 tokens, complete HTML at 4,000 with reasoning off). Same
+# policy as `wix_writer.GeminiRewriter`: room to spare, then one larger retry.
+MAX_OUTPUT_TOKENS = 8000
+RETRY_OUTPUT_TOKENS = 16000
+REQUEST_TIMEOUT = 180
 
-    Providers are tried in order, because the host rotates between them by
-    credit. A pinned provider turns an empty balance into "the Spanish writer
-    returned empty copy", which reads as a content defect and aborts the whole
-    listing sync — the failure this chain exists to prevent.
+
+def _providers():
+    """The host's ordered text providers, resolved per call.
+
+    Thin wrapper so the writer's rotation can be exercised without keys on the
+    box. The order is `llm_chain`'s: a provider out of credit is a reason to ask
+    the next account, never a content defect.
     """
     from . import llm_provider
 
-    chain = llm_provider.providers()
-    if not chain:
-        raise WixTranslationError("no text provider is configured")
-    last: Exception | None = None
-    for provider in chain:
-        try:
-            content, _finish = extractor.chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                model=provider.model,
-                max_tokens=max_tokens,
-                api_key=provider.api_key,
-                base_url=provider.base_url,
-                extra_body=(
-                    {"thinking": {"type": "disabled"}}
-                    if config.TEXT_DISABLE_THINKING else None
-                ),
-            )
-            if (content or "").strip():
-                return content.strip()
-        except Exception as exc:  # noqa: BLE001 - decide by status below
-            if not llm_provider.is_provider_failure(exc):
-                raise
-            last = exc
-            log.warning("Spanish writer: %s unavailable (%s)", provider.name, str(exc)[:100])
-    if last:
-        raise WixTranslationError(f"every text provider failed: {last}")
-    return ""
+    return llm_provider.providers()
+
+
+def _writer_payload(budget: int) -> dict:
+    """Request body for one Spanish section, with reasoning off and a real cap.
+
+    Reasoning is what consumed the budget: the same model on the same prompt
+    with `reasoning.enabled=false` answered `finish_reason='stop'` and the whole
+    section, while its reasoning pass alone ran past 1,400 tokens. Both gateways
+    with credit accept the flag (verified 2026-12-13: `reasoning_tokens` 0).
+    """
+    payload: dict = {
+        "max_tokens": budget,
+        "temperature": 0.0,
+        "reasoning": {"enabled": False},
+    }
+    if config.TEXT_DISABLE_THINKING:
+        payload["thinking"] = {"type": "disabled"}
+    return payload
+
+
+def _generate(prompt: str) -> str:
+    """One complete Spanish section from the host chain, or an explicit error.
+
+    A truncated answer (`finish_reason='length'`) is retried once with more room
+    on the same provider and then never stored: partial HTML is not copy. A
+    `content_filter` answer is refused for the same reason — it is known to be
+    incomplete — and is not retried, because the prompt, not the budget, caused
+    it. Only a non-truncated, non-empty answer is returned.
+
+    An empty return is not a possible outcome: the caller's "the source has no
+    copy" check must never be reached because a writer or budget failed, which is
+    what made an exhausted account read as a content defect.
+    """
+    from . import llm_chain
+
+    providers = _providers()
+    if not providers:
+        raise WixTranslationError(
+            "no text provider is configured for Spanish copy; this is a writer "
+            "failure, not a missing source"
+        )
+    budgets = [MAX_OUTPUT_TOKENS]
+    if RETRY_OUTPUT_TOKENS > MAX_OUTPUT_TOKENS:
+        budgets.append(RETRY_OUTPUT_TOKENS)
+
+    failures: list[str] = []
+    truncated = False
+    for provider in providers:
+        for budget in budgets:
+            try:
+                response, _answered_by = llm_chain.chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    payload=_writer_payload(budget),
+                    timeout=REQUEST_TIMEOUT,
+                    # One provider per call: this loop is the rotation, so a
+                    # failure here is attributable to a named account.
+                    providers=[provider],
+                )
+            except Exception as exc:  # noqa: BLE001 - classified below
+                if not _is_transport_failure(exc):
+                    raise
+                failures.append(f"{provider.name}: {str(exc).strip()[:200]}")
+                log.warning(
+                    "Spanish writer: %s unavailable (%s)", provider.name,
+                    str(exc).strip()[:100],
+                )
+                break
+            choice = (response.get("choices") or [{}])[0] or {}
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "content_filter":
+                failures.append(f"{provider.name}: finish_reason=content_filter")
+                break
+            if finish_reason == "length":
+                truncated = True
+                failures.append(f"{provider.name}: stopped at {budget} tokens (length)")
+                log.warning(
+                    "Spanish writer: %s stopped at finish_reason=length on a "
+                    "%s-token budget", provider.name, budget,
+                )
+                continue
+            content = str((choice.get("message") or {}).get("content") or "").strip()
+            if content:
+                return content
+            failures.append(f"{provider.name}: empty content (finish_reason={finish_reason!r})")
+            break
+
+    detail = "; ".join(failures) or "the chain returned no answer"
+    if truncated:
+        raise WixTranslationError(
+            "no complete Spanish copy: every provider stopped at "
+            "finish_reason=length before finishing the section (output budget "
+            "exhausted), so no partial copy was stored — the source has copy, "
+            f"the writer has no room: {detail}"
+        )
+    raise WixTranslationError(
+        "no text provider produced Spanish copy (writer/transport failure, not a "
+        f"missing source): {detail}"
+    )
+
+
+def _is_transport_failure(exc: BaseException) -> bool:
+    """Whether a failed call means "this account could not answer"."""
+    from . import llm_chain, llm_provider
+
+    if isinstance(exc, llm_chain.LLMUnavailable):
+        return True
+    return llm_provider.is_provider_failure(exc)
 
 
 def _type_context(listing_type: str) -> str:
@@ -359,7 +451,7 @@ REQUISITOS:
 - Usa únicamente datos afirmados en DATOS FUENTE. No inventes amenidades ni
   sugieras retornos de renta, demanda de la zona, plusvalía o aprobación de obras.
 DATOS FUENTE: {summary}"""
-    value = _generate(prompt, max_tokens=600)
+    value = _generate(prompt)
     if value and "<div" not in value:
         return f'<div style="text-align: center;">{value}</div>'
     return value
@@ -381,7 +473,7 @@ REQUISITOS:
 - NO enlistes amenidades en esta sección; se presentan aparte.
 - Comienza directamente con HTML.
 DATOS FUENTE: {details}"""
-    return _generate(prompt, max_tokens=1400)
+    return _generate(prompt)
 
 
 def _spanish_amenities(name: str, amenities: list[str], source_facts: str) -> str:
@@ -398,7 +490,7 @@ REQUISITOS:
 - No incluyas superficies, precios ni sección de especificaciones: se agregan aparte.
 AMENIDADES: {', '.join(amenities) if amenities else 'ninguna declarada'}
 EVIDENCIA TEXTUAL: {source_facts}"""
-    return _generate(prompt, max_tokens=900)
+    return _generate(prompt)
 
 
 def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> str:
@@ -610,8 +702,13 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
         ), structured
     )
     if not all(str(value or "").strip() for value in (intro, description, amenities)):
+        # The writer refuses empty and truncated answers itself, so reaching this
+        # means the cleanup stripped a section to nothing (e.g. only disallowed
+        # markup came back). Keep it distinct from the writer/budget message so
+        # a transport failure is never reported as missing source copy.
         raise WixTranslationError(
-            "Spanish writer returned empty copy; refusing a shallow translation"
+            "Spanish copy was empty after HTML cleanup; refusing to store a "
+            "listing with a missing section"
         )
     specs = _spanish_specs_section(source, payload, price)
     if specs:
