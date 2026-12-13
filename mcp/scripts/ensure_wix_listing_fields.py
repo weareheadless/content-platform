@@ -103,6 +103,13 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print(f"Wix is not configured: {', '.join(missing)}", file=sys.stderr)
         return 2
+    # Schema provisioning is not listing content, but a held consumer is not
+    # written to at all — the same rule the sync path enforces, so nobody
+    # releases inventory by first changing the collection underneath it.
+    if args.apply and wix_service.delivery_hold(None):
+        hold = wix_service.delivery_hold(None)
+        print(wix_service.delivery_hold_error(hold), file=sys.stderr)
+        return 2
     ensure(apply=args.apply)
     return 0
 
