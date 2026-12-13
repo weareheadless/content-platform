@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from mcp_server import wix_content
+from mcp_server import wix_content, wix_writer
 
 
 class WixSourceHashTest(unittest.TestCase):
@@ -345,6 +345,164 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
         self.assertIn("Location", rendered)
         self.assertNotIn("ROI", rendered)
         self.assertNotIn("Investment Analysis", rendered)
+
+
+class PropertyOverviewRulesTest(unittest.TestCase):
+    """The overview describes the property, never the source document's inventory.
+
+    Measured 2026-12-13: 7 of 17 publications were refused by the copy gate and
+    the dominant block was `description_html` - the writer copied unit codes,
+    per-unit amounts, reservation arithmetic and document names out of the price
+    list (blume, amira-district, aldea-kalan, adhonai, akasha). These tests drive
+    the real `generate_long_description` with a stubbed completion, so the guard
+    and the retake are exercised without a model call.
+    """
+
+    PRICE_LIST = (
+        "Price range: $970,000 - $1,198,000 USD\n"
+        "Delivery: Inmediata\n"
+        "Amenities: lounge, security\n"
+        "Financing: Reserva $10,000,000 + precio con IVA, pago unico a 30 dias\n"
+        "Public source document (LISTA DE PRECIOS BLUME.pdf):\n"
+        "| PH1 | PH2 | PH3 | PH4 |\n"
+        "| 19A | 19B | 19C | 19D | 19E | 19F |\n"
+        "| TORRE A | 101 | 247 | Garden 2 Rec. | $ 30,002 | $ 7,396,000 |\n"
+        "| TORRE A | 301 | 297 | PH 3 Rec. | $ 32,660 | $ 9,700,000 |\n"
+    )
+
+    def _writer(self, *answers):
+        writer = wix_writer.GeminiRewriter(api_key="unused")
+        prompts = []
+
+        def complete(prompt):
+            prompts.append(prompt)
+            return answers[min(len(prompts) - 1, len(answers) - 1)]
+
+        writer._complete = complete
+        return writer, prompts
+
+    def test_a_price_list_never_becomes_the_property_description(self):
+        debris = (
+            "<h2>Blume in Puerto Cancun</h2>"
+            "<p>Blume is a condominium development in Puerto Cancun, Cancun.</p>"
+            "<p>The price list references PH1, PH2, PH3, PH4, 19A, 19B, 19C, 19D, 19E, "
+            "and 19F.</p>"
+            "<p>Unit 19C is listed at $7,396,000 MXN with a reservation deposit payable "
+            "within 30 days.</p>"
+        )
+        retake = (
+            "<h2>Blume in Puerto Cancun</h2>"
+            "<p>Blume is a condominium development in Puerto Cancun, Cancun. The interior "
+            "space is planned around a large white coral-inspired ceiling installation, "
+            "wood slat walls, and stone cladding.</p>"
+            "<p>Residents share a lounge and security, and delivery is immediate.</p>"
+        )
+        writer, prompts = self._writer(debris, retake)
+
+        result = writer.generate_long_description(
+            "Blume", "Cancun", self.PRICE_LIST, "Presale",
+        )
+
+        for code in ("PH1", "PH2", "PH3", "PH4", "19A", "19B", "19C", "19D", "19E", "19F"):
+            self.assertNotIn(code, result)
+        self.assertNotIn("$", result)
+        self.assertNotIn("price list", result.casefold())
+        self.assertNotIn("reservation", result.casefold())
+        self.assertIn("Puerto Cancun", result)
+        self.assertIn("lounge and security", result)
+        self.assertIn("delivery is immediate", result.casefold())
+        # Mostly inventory in the first answer: the overview was written again.
+        self.assertEqual(len(prompts), 2)
+
+    def test_debris_sentences_leave_the_rest_of_the_paragraph_intact(self):
+        answer = (
+            "<h2>Blume in Puerto Cancun</h2>"
+            "<p>Blume is a condominium development in Puerto Cancun, Cancun, in the north "
+            "of Quintana Roo. The interiors are planned around a large white coral-inspired "
+            "ceiling installation, wood slat walls and stone cladding. Shared areas include "
+            "a lounge and security, and delivery is immediate. The price list references "
+            "PH1, PH2, PH3 and 19A, and Unit 19C is listed at $7,396,000 MXN.</p>"
+            "<table><tr><td>PH4</td><td>$9,700,000</td></tr></table>"
+        )
+        writer, prompts = self._writer(answer)
+
+        result = writer.generate_long_description(
+            "Blume", "Cancun", self.PRICE_LIST, "Presale",
+        )
+
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("in the north of Quintana Roo", result)
+        self.assertIn("wood slat walls and stone cladding", result)
+        self.assertIn("lounge and security", result)
+        self.assertNotIn("PH1", result)
+        self.assertNotIn("PH4", result)
+        self.assertNotIn("$", result)
+        self.assertNotIn("<table", result)
+
+    def test_a_caption_only_source_yields_no_invented_area(self):
+        source = (
+            "Catalog description: Interior space featuring a large white coral-inspired "
+            "ceiling installation, wood slat walls, stone cladding, and blue velvet seating."
+        )
+        answer = (
+            "<h2>Coral-Inspired Interiors</h2>"
+            "<p>The interior features a large white coral-inspired ceiling installation, "
+            "wood slat walls, stone cladding, and blue velvet seating.</p>"
+            "<p>Each home also includes a 35.35 m2 private terrace facing the lagoon.</p>"
+        )
+        writer, _prompts = self._writer(answer)
+
+        result = writer.generate_long_description("Blume", "Cancun", source, "Presale")
+
+        self.assertIn("coral-inspired ceiling installation", result)
+        self.assertNotIn("35.35", result)
+        self.assertNotIn("terrace", result.casefold())
+
+    def test_a_normal_brochure_still_yields_a_complete_overview(self):
+        source = (
+            "Construction: 118 m2\nBedrooms: 2\n9.8 m2 private balcony\n"
+            "24-hour security\nFully equipped gym\nDelivery: March 2027"
+        )
+        answer = (
+            "<h2>Design and location</h2>"
+            "<p>Magia 102G is a two-bedroom condominium of 118 m2 in Playa del Carmen.</p>"
+            "<p>The living area opens onto a 9.8 m2 private balcony, and the building "
+            "provides 24-hour security and a fully equipped gym.</p>"
+            "<p>Delivery is stated for March 2027.</p>"
+        )
+        writer, prompts = self._writer(answer)
+
+        result = writer.generate_long_description(
+            "Magia 102G", "Playa del Carmen", source, "Resale",
+        )
+
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("118 m2 in Playa del Carmen", result)
+        self.assertIn("9.8 m2 private balcony", result)
+        self.assertIn("24-hour security and a fully equipped gym", result)
+        self.assertIn("March 2027", result)
+
+    def test_the_prompt_states_the_same_rules_for_every_listing(self):
+        writer, prompts = self._writer("<h2>Any</h2><p>A property overview.</p>")
+
+        writer.generate_long_description("Blume", "Cancun", "facts", "Presale")
+
+        prompt = prompts[0]
+        self.assertIn("Never name or enumerate individual units", prompt)
+        self.assertIn('never write "the price list"', prompt)
+        self.assertIn("recompute a currency or an area", prompt)
+        self.assertIn("never transcribe the inventory", prompt)
+
+    def test_the_rule_version_participates_in_the_copy_cache_hash(self):
+        dev = {"slug": "unit", "name": "Unit", "location": "Tulum"}
+        payload = {"structured": {"description": "A useful description"}}
+        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+             mock.patch.object(wix_content.db, "get_webflow_link", return_value={}):
+            current = wix_content._source_hash(dev, payload)
+            with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
+                previous = wix_content._source_hash(dev, payload)
+        self.assertNotEqual(current, previous)
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v42",))
 
 
 if __name__ == "__main__":

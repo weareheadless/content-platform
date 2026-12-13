@@ -402,7 +402,7 @@ def _source_hash(dev: dict, payload: dict) -> str:
     details = _source_text(dev, payload)
     rental = is_rental_listing(dev, payload.get("structured") or {})
     material = {
-        "writer_version": "legacy-wix-writer-v40",
+        "writer_version": wix_writer.WRITER_VERSION,
         "name": dev.get("name"), "location": dev.get("location"),
         "zone": dev.get("zone"), "status": dev.get("status"),
         "property_type": dev.get("property_type"),
@@ -1842,7 +1842,18 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
     seo_title = _seo_title(dev, source)
     seo_title = re.sub(r"\s+", " ", seo_title).strip().strip('"“”')[:60]
     meta = _seo_meta(dev, source)
-    long_desc = rewriter.generate_long_description(name, city, details, listing_type)
+    approved_figures = " ".join(
+        str(value) for value in (
+            source.get("size_m2_min"), source.get("size_m2_max"),
+            source.get("lot_area_m2_min"), source.get("lot_area_m2_max"),
+            source.get("bedrooms_min"), source.get("bedrooms_max"),
+            source.get("bathrooms"), source.get("garage_spaces"),
+            source.get("unit_types"),
+        ) if value not in (None, "")
+    )
+    long_desc = rewriter.generate_long_description(
+        name, city, details, listing_type, approved_figures,
+    )
     specs_html = rewriter.generate_specs_and_roi(
         name, amenities, specs, size, roi, listing_type,
         source_facts=details, lot_area_range=lot_size,
