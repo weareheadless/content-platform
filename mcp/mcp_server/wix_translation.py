@@ -694,11 +694,31 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
             facts.append(
                 f"<li><strong>Recámaras:</strong> {html.escape(bedrooms)}</li>"
             )
+    subject_kind = str(
+        (payload.get("structured") or {}).get("subject_kind") or "development"
+    ).strip() or "development"
     for label, key, singular, plural in (
         ("Baños", "bathrooms", "baño", "baños"),
         ("Estacionamientos", "garage_spaces", "estacionamiento", "estacionamientos"),
     ):
-        rendered = _spanish_count(source.get(key), singular, plural)
+        structured_value = (payload.get("structured") or {}).get(key)
+        value = structured_value if structured_value not in (None, "", []) \
+            else source.get(key)
+        # A count is a unit's fact. For a development, only a range is the
+        # development's own statement; one unit's bathroom count is not the
+        # property's, and publishing it as such is how "1 baño" contradicted a
+        # two-bath lock-off in the same listing.
+        if subject_kind != "unit":
+            bounds = [float(item) for item in (value if isinstance(value, (list, tuple))
+                                               else [value])
+                      if isinstance(item, (int, float))]
+            rendered = (f"{min(bounds):g}-{max(bounds):g}"
+                        if len(set(bounds)) > 1 else None)
+            if rendered:
+                facts.append(f"<li><strong>{label}:</strong> "
+                             f"{html.escape(f'{rendered} {plural}')}</li>")
+            continue
+        rendered = _spanish_count(value, singular, plural)
         if rendered:
             facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
     if unit_types:

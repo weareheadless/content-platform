@@ -271,7 +271,9 @@ class SpanishCopyTest(unittest.TestCase):
             "bedrooms_min": 1, "bedrooms_max": 1,
             "bathrooms": 1, "garage_spaces": 2,
         }
-        section = wix_translation._spanish_specs_section(source, {}, "MXN 2,600,000")
+        # A count is the unit's own fact; this fixture is one unit (68 m2, 1 bed).
+        payload = {"structured": {"subject_kind": "unit"}}
+        section = wix_translation._spanish_specs_section(source, payload, "MXN 2,600,000")
         self.assertIn("<h2>Especificaciones del inmueble</h2>", section)
         self.assertIn("68 m²", section)
         self.assertIn("1 recámara", section)
@@ -279,6 +281,19 @@ class SpanishCopyTest(unittest.TestCase):
         self.assertIn("2 estacionamientos", section)
         self.assertIn("MXN 2,600,000", section)
         self.assertNotIn("Bedrooms", section)
+
+    def test_a_development_states_a_range_and_not_one_units_count(self):
+        source = {"size_m2_min": 60, "size_m2_max": 120,
+                  "bedrooms_min": 1, "bedrooms_max": 3,
+                  "bathrooms": 1, "garage_spaces": 2}
+        payload = {"structured": {"subject_kind": "development",
+                                  "bathrooms": [1, 2]}}
+        section = wix_translation._spanish_specs_section(source, payload, "$200,000")
+        # One unit's bathroom count is not the development's fact.
+        self.assertNotIn("1 baño", section)
+        self.assertIn("1-2 baños", section)
+        # A single garage count is likewise not stated for a development.
+        self.assertNotIn("estacionamiento", section)
 
     def test_specs_section_is_omitted_without_facts(self):
         self.assertEqual(wix_translation._spanish_specs_section({}, {}, None), "")
