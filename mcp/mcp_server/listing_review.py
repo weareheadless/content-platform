@@ -1028,11 +1028,25 @@ def validate_decision(answer: dict, packet: dict, source_texts: dict[str, str],
                             corrected.add(field_name)
         elif name in facts.READABLE_FIELDS:
             corrected.add(name)
+    unresolved_fields = {
+        str(item.get("field") or "")
+        for item in (packet.get("unresolved") or [])
+        if isinstance(item, dict)
+    }
+    # A packet states which fields it could not resolve. A correction of one
+    # bound is one decision when the other bound is settled there: a
+    # studio-to-N sheet states one number because that is what the sheet states.
+    # When the companion is unresolved (or the packet does not say), the pair is
+    # still returned for both bounds. An inverted result is dropped by the
+    # resolver, never published as half a range.
+    knows_unresolved = isinstance(packet.get("unresolved"), list)
     for low_field, high_field in facts.BOUND_PAIRS:
         if (low_field in corrected) == (high_field in corrected):
             continue
         present = low_field if low_field in corrected else high_field
         missing = high_field if present == low_field else low_field
+        if knows_unresolved and missing not in unresolved_fields:
+            continue
         errors.append(
             f"{present} is corrected without {missing}: a range is one decision. "
             f"Return both bounds, quoting a source that states both values."
@@ -1111,7 +1125,12 @@ def validate_decision(answer: dict, packet: dict, source_texts: dict[str, str],
                 )
                 continue
             gate_field = str(gate.get("field") or "").split(".")[-1]
-            if gate_field and gate_field not in omitted and gate["code"] != "source_unavailable":
+            # The gate names the legacy display field; a review that omits the
+            # typed price has addressed the same one fact.
+            addressed = {gate_field} if gate_field else set()
+            if gate_field in {"price_range", "price"}:
+                addressed = {"price_range", "price"}
+            if gate_field and not (addressed & omitted) and gate["code"] != "source_unavailable":
                 errors.append(
                     f"hard gate {gate['code']} is not addressed by an omission "
                     f"of {gate_field}"

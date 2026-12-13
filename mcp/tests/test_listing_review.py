@@ -155,6 +155,39 @@ class DecisionTest(unittest.TestCase):
         )
         self.assertEqual(result["decision"], "approve")
 
+    def test_a_one_sided_correction_is_accepted_when_the_other_bound_is_settled(self):
+        """A studio-to-N sheet states one number because that is what it states."""
+        packet = {**_packet(), "manual_fact_overrides": {}, "unresolved": []}
+        result = listing_review.validate_decision(
+            {"decision": "approve", "fields": [
+                {"name": "bedrooms_min", "action": "correct", "value": 2,
+                 "scope": "development",
+                 "evidence": {"document": "d1", "quote": "2 bedroom residences"}},
+            ]}, packet, TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["decision"], "approve")
+
+    def test_a_one_sided_correction_is_refused_when_the_pair_is_unresolved(self):
+        packet = {**_packet(), "unresolved": [{"field": "bedrooms_max", "reason": "conflict"}]}
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            listing_review.validate_decision(
+                {"decision": "approve", "fields": [
+                    {"name": "bedrooms_min", "action": "correct", "value": 2,
+                     "scope": "development",
+                     "evidence": {"document": "d1", "quote": "2 bedroom residences"}},
+                ]}, packet, TEXTS, sources=SOURCES,
+            )
+        self.assertIn("both bounds", " ".join(caught.exception.errors))
+
+    def test_an_omitted_typed_price_addresses_the_legacy_price_gate(self):
+        packet = _packet(hard=[{"code": "price_required", "field": "structured.price_range"}])
+        result = listing_review.validate_decision(
+            {"decision": "approve_with_omissions", "fields": [
+                {"name": "price", "action": "omit", "reason_code": "price_on_request"},
+            ]}, packet, TEXTS, sources=SOURCES,
+        )
+        self.assertEqual(result["decision"], "approve_with_omissions")
+
     def test_approve_cannot_override_a_hard_gate(self):
         packet = _packet(hard=[{"code": "mapping_required", "field": "development.drive_url"}])
         with self.assertRaises(listing_review.ReviewInvalid) as caught:
