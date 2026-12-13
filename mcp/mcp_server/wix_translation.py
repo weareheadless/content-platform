@@ -20,7 +20,7 @@ import re
 
 import requests
 
-from . import config, db, extract_info, rental_listing, wix_content
+from . import config, db, extract_info, rental_listing, wix_content, wix_writer
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +30,10 @@ class WixTranslationError(RuntimeError):
 
 
 LOCALE = "es"
-WRITER_VERSION = "wix-es-writer-v1"
+# Bumped with the general description rules: the /es overview now states the same
+# property rules as the English one and passes the same guard, so cached Spanish
+# copy written under the old brief is never reused.
+WRITER_VERSION = "wix-es-writer-v2"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -509,23 +512,142 @@ DATOS FUENTE: {summary}"""
     return value
 
 
+def _approved_figures(source: dict) -> str:
+    """The typed figures the Spanish overview may state, as the English call passes them.
+
+    Same keys `wix_content.generate_legacy_content` hands to the English
+    `generate_long_description`: they are the approved typed facts of *this*
+    subject, so a figure the source states for the property survives the guard and
+    a per-unit measurement the source states for one unit does not.
+    """
+    return " ".join(
+        str(value) for value in (
+            source.get("size_m2_min"), source.get("size_m2_max"),
+            source.get("lot_area_m2_min"), source.get("lot_area_m2_max"),
+            source.get("bedrooms_min"), source.get("bedrooms_max"),
+            source.get("bathrooms"), source.get("garage_spaces"),
+            source.get("unit_types"),
+        ) if value not in (None, "")
+    )
+
+
+# The Spanish counterpart of `wix_writer._OVERVIEW_RETRY_NOTE`: a description the
+# guard reduced to less than the copy gate's own minimum was mostly inventory and is
+# written once more before it is accepted (the gate refuses a fragment).
+_ES_OVERVIEW_RETRY_NOTE = """
+
+REESCRITURA: la respuesta anterior describió los documentos de la fuente y sus
+tablas en lugar de la propiedad. Escribe de nuevo la descripción solo con hechos de
+la propiedad: ubicación, configuración, amenidades verificadas y entrega. Nunca
+menciones precios, claves de unidad, condiciones de pago, inventario ni documentos.
+"""
+
+# One unit's spec sheet line: "M2 TERRAZA: 35.35 M2", "M2 INTERIORES: 127.40M2",
+# "M2 TOTALES: 297.055 M2". A price list or a floor plan states the measurements of
+# the unit it belongs to, not the development's, and the extraction keeps them as
+# their own lines, away from the unit header they were under.
+_UNIT_MEASUREMENT_RE = re.compile(
+    r"(?i)^\s*(?:m2|m²|mt2|ft2|ft²|sq\.?\s*f?t)\b[^:\n]{0,40}:\s*\d"
+)
+
+
+def _subject_figures(details: str, supported_facts: str) -> str:
+    """The evidence a figure must be stated in to survive the guard below.
+
+    `wix_writer.scrub_property_overview` admits a figure the *source* states, and a
+    price list states one unit's measurements as well as the development's. Passing
+    the details through unchanged therefore let one unit's 35.35 m² terrace become
+    the development's area — the aldea-kalan refusal (2026-12-13). A source sentence
+    the guard itself reads as inventory (a unit code, a named unit, a table row, a
+    price) states its figures for that unit, so it is not evidence for the property;
+    neither is a per-unit spec-sheet line ("M2 TERRAZA: 35.35 M2", "M2 INTERIORES:
+    127.40M2"), which is how a floor plan states one unit's schedule. The approved
+    typed facts (`_approved_figures`) still are. Only figures are read from this
+    string, so filtering it cannot drop text from the description.
+    """
+    figures = wix_writer._figure_values(details)
+    kept: list[str] = []
+    for line in str(details or "").splitlines():
+        if _UNIT_MEASUREMENT_RE.match(line):
+            continue
+        for chunk in wix_writer._SENTENCE_SPLIT_RE.split(line):
+            chunk = chunk.strip()
+            if chunk and not wix_writer._is_inventory_sentence(chunk, figures):
+                kept.append(chunk)
+    if supported_facts:
+        kept.append(supported_facts)
+    return "\n".join(kept)
+
+
 def _spanish_description(name: str, city: str, details: str,
-                         listing_type: str, *, generate=None) -> str:
+                         listing_type: str, *, supported_facts: str = "",
+                         generate=None) -> str:
+    """The Spanish property overview: what the property is, not its inventory.
+
+    The rules are the English overview's (`wix_writer.GeminiRewriter.
+    generate_long_description`) stated in Spanish for the same reason: the writer
+    copied the price list into the prose — unit codes, per-unit amounts, reservation
+    arithmetic, document names — and the copy gate refused the publication (measured
+    2026-12-13 on aldea-kalan, where one unit's terrace became the property's area).
+    The mechanical half of those rules is enforced by the same guard the English
+    overview uses, not by a second Spanish one.
+    """
     prompt = f"""{STYLE_GUIDE}
 {_type_context(listing_type)}
 
-TAREA: Escribe una descripción detallada (máximo 180 palabras) para "{name}" en {city}.
+TAREA: Escribe la descripción detallada (máximo 180 palabras) para "{name}" en {city}.
+Escríbela para un comprador que está decidiendo si vale la pena visitar esta
+propiedad: qué es, dónde está, cómo está configurada, y las amenidades y el estado
+de entrega que la fuente declara para ella.
 REQUISITOS:
-- Encabezado <h2> descriptivo en HTML.
-- Cuerpo en etiquetas <p>.
-- Incluye solo hechos específicos de DATOS FUENTE: tipologías, superficies,
-  distribución, estacionamiento, bodega, balcón, amenidades y ubicación cuando existan.
+- Encabezado <h2> descriptivo en HTML. Cuerpo en etiquetas <p>: sin <ul>, sin
+  <table> y sin filas de tabla.
+- La fuente es un conjunto de datos, no un borrador: puede traer listas de precios,
+  tablas de unidades, esquemas de pago y material de folleto. Describe la propiedad y
+  nunca transcribas el inventario.
+- Nunca nombres ni enumeres unidades individuales ni claves de unidad (por ejemplo
+  PH1, 19A, A-001, DLX-102), y nunca presentes el precio, la superficie o las
+  condiciones de pago de una unidad como los de la propiedad.
+- Nunca indiques un precio, un descuento, un apartado o depósito, una mensualidad, un
+  porcentaje ni un calendario de pagos: el precio del listado tiene su propio campo y
+  las condiciones de pago no pertenecen a esta descripción.
+- Una cifra solo puede aparecer cuando la fuente la declara para este sujeto. Prefiere
+  el rango que la fuente declara antes que una lista de importes por unidad. Nunca
+  conviertas ni recalcules una moneda ni una superficie: conserva las cifras y las
+  unidades de la fuente.
+- Indica la entrega solo como la declara el dato de entrega; nunca infieras una fecha.
+- Menciona una vista, un frente o un acceso a playa solo como la fuente lo declara y
+  como característica del desarrollo, nunca de cada unidad: un desarrollo frente a la
+  laguna no es un departamento frente a la laguna.
+- Sin frases del documento fuente: nunca escribas "la lista de precios", "el
+  documento", "la tabla 2", "según el folleto" ni "como se muestra en el archivo", y
+  nunca nombres un documento fuente.
+- Menciona de paso las amenidades verificadas; no reproduzcas la lista de amenidades:
+  se presenta aparte.
 - No calcules precio por metro cuadrado, no compares con otro inventario y no
   describas la zona como de alta demanda o alto crecimiento sin evidencia textual.
-- NO enlistes amenidades en esta sección; se presentan aparte.
 - Comienza directamente con HTML.
+CIFRAS APROBADAS (usables tal cual): {supported_facts or 'ninguna suministrada'}
 DATOS FUENTE: {details}"""
-    return (generate or _generate)(prompt)
+    writer = generate or _generate
+    # Imported here: `copy_review` reaches back into this module for its section
+    # writer, and only its own floor for a description is needed here.
+    from . import copy_review
+
+    evidence = _subject_figures(details, supported_facts)
+    value = wix_writer.scrub_property_overview(writer(prompt), evidence)
+    # English retakes below `wix_writer.MIN_OVERVIEW_BODY_WORDS` (40) as a comfort
+    # margin. Here the retake exists for one reason: the guard removed so much that the
+    # section is no longer a description at all, which is the copy gate's own floor —
+    # a legitimately short overview must not cost a second model call.
+    if wix_writer._overview_body_words(value) >= copy_review.MIN_DESCRIPTION_WORDS:
+        return value
+    # Mostly inventory: write the overview once more before accepting a thin one.
+    retake = wix_writer.scrub_property_overview(
+        writer(prompt + _ES_OVERVIEW_RETRY_NOTE), evidence,
+    )
+    return (retake if wix_writer._overview_body_words(retake)
+            > wix_writer._overview_body_words(value) else value)
 
 
 def _spanish_amenities(name: str, amenities: list[str], source_facts: str,
@@ -770,6 +892,7 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> st
             wix_content.strip_investment_analysis_html(
                 wix_content._clean_html(
                     _spanish_description(name, city, details, listing_type,
+                                         supported_facts=_approved_figures(source),
                                          generate=generate),
                 )
             )
@@ -822,7 +945,8 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
     description = _currency_mentions(wix_content.add_paragraph_spacing(
         wix_content.strip_investment_analysis_html(
             wix_content._clean_html(
-                _spanish_description(name, city, details, listing_type),
+                _spanish_description(name, city, details, listing_type,
+                                     supported_facts=_approved_figures(source)),
             )
         )
     ), structured)

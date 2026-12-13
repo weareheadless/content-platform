@@ -3,7 +3,7 @@
 import unittest
 from unittest import mock
 
-from mcp_server import llm_chain, llm_provider, wix_translation
+from mcp_server import llm_chain, llm_provider, wix_translation, wix_writer
 
 
 def _response(content, finish_reason=None):
@@ -340,6 +340,251 @@ class SpanishCopyTest(unittest.TestCase):
         ), mock.patch.object(wix_translation.config, "DEFAULT_LISTING_TYPE", "unknown"):
             with self.assertRaises(wix_translation.WixTranslationError):
                 wix_translation.generate_spanish_content(dev, payload)
+
+
+class SpanishOverviewRulesTest(unittest.TestCase):
+    """The /es overview describes the property, never the source document's inventory.
+
+    Measured 2026-12-13: the copy gate refused aldea-kalan because the Spanish
+    description stated one unit's terrace ("terraza de 35.35 m²") as the property's
+    area. The English writer already carries the general rules and a guard
+    (`wix_writer.scrub_property_overview`); the Spanish writer now states the same
+    rules in Spanish and passes the same guard, with the approved figures handed
+    over exactly as `wix_content.generate_legacy_content` hands them to English.
+    """
+
+    # A Spanish price list: unit codes, per-unit amounts, reservation arithmetic and
+    # a named source document. Nothing in this block describes the property.
+    PRICE_LIST = (
+        "Rango de precios: $970,000 - $1,198,000 USD\n"
+        "Entrega: Inmediata\n"
+        "Amenidades: lounge, seguridad\n"
+        "Financiamiento: apartado de $10,000,000 más IVA, pago único a 30 días\n"
+        "Documento público de la fuente (LISTA DE PRECIOS ALDEA.pdf):\n"
+        "| PH1 | PH2 | PH3 |\n"
+        "| 19A | 19B | 19C |\n"
+        "| TORRE A | 101 | 247 | Garden 2 Rec. | $ 30,002 | $ 7,396,000 |\n"
+    )
+
+    def _writer(self, *answers):
+        prompts = []
+
+        def generate(prompt):
+            prompts.append(prompt)
+            return answers[min(len(prompts) - 1, len(answers) - 1)]
+
+        return generate, prompts
+
+    def test_a_spanish_price_list_never_becomes_the_property_description(self):
+        debris = (
+            "<h2>Aldea Kalan en Tulum</h2>"
+            "<p>Aldea Kalan es un desarrollo de departamentos en Tulum, con tipologías de "
+            "dos y tres recámaras alrededor de un patio central y áreas comunes de uso "
+            "diario para sus residentes.</p>"
+            "<p>La lista de precios incluye PH1, PH2, PH3, 19A y 19B.</p>"
+            "<p>El departamento 19C se ofrece en $7,396,000 MXN con un apartado de $100,000 "
+            "y el saldo se cubre en mensualidades.</p>"
+            "<p>Las áreas comunes incluyen lounge y seguridad, la entrega es inmediata y la "
+            "ubicación permite llegar al centro de Tulum en pocos minutos.</p>"
+        )
+        generate, prompts = self._writer(debris)
+
+        result = wix_translation._spanish_description(
+            "Aldea Kalan", "Tulum", self.PRICE_LIST, "Presale", generate=generate,
+        )
+
+        for code in ("PH1", "PH2", "PH3", "19A", "19B", "19C"):
+            self.assertNotIn(code, result)
+        self.assertNotIn("$", result)
+        for term in ("precios", "apartado", "mensualidades", "documento", "USD", "MXN"):
+            self.assertNotIn(term, result.casefold())
+        # What the source does say about the property survives.
+        self.assertIn("patio central", result)
+        self.assertIn("lounge y seguridad", result)
+        self.assertIn("entrega es inmediata", result)
+        # The description was complete enough to accept on the first answer.
+        self.assertEqual(len(prompts), 1)
+
+    def test_the_prompt_states_the_same_general_rules_as_the_english_overview(self):
+        generate, prompts = self._writer(
+            "<h2>Aldea Kalan</h2><p>Un desarrollo de departamentos en Tulum.</p>"
+        )
+
+        wix_translation._spanish_description(
+            "Aldea Kalan", "Tulum", "Departamentos en Tulum.", "Presale",
+            supported_facts="118 2 2", generate=generate,
+        )
+
+        prompt = prompts[0]
+        self.assertIn("máximo 180 palabras", prompt)
+        self.assertIn("nunca transcribas el inventario", prompt)
+        self.assertIn("claves de unidad", prompt)
+        self.assertIn("condiciones de pago de una unidad como los de la propiedad", prompt)
+        self.assertIn("Un calendario de pagos".casefold(), prompt.casefold())
+        self.assertIn("la fuente la declara para este sujeto", prompt)
+        self.assertIn('nunca escribas "la lista de precios"', prompt)
+        self.assertIn("nunca infieras una fecha", prompt)
+        self.assertIn("CIFRAS APROBADAS (usables tal cual): 118 2 2", prompt)
+
+    def test_a_per_unit_terrace_is_not_the_property_area_and_a_stated_area_is_kept(self):
+        source = (
+            "Proyecto: Aldea Kalan\n"
+            "Superficie construida: 118 m²\n"
+            "Unidad PH3: terraza de 35.35 m²\n"
+            "Entrega: Diciembre 2026\n"
+            "Amenidades: alberca, gimnasio\n"
+        )
+        answer = (
+            "<h2>Vida en Aldea Kalan</h2>"
+            "<p>Aldea Kalan ofrece departamentos de 118 m² en Tulum, con alberca y gimnasio "
+            "entre sus áreas comunes y un patio central que organiza el acceso a cada torre "
+            "del conjunto residencial.</p>"
+            "<p>La propiedad incluye una terraza de 35.35 m² frente a la laguna.</p>"
+            "<p>La entrega está prevista para diciembre de 2026 y las áreas comunes se "
+            "terminan junto con las viviendas del desarrollo.</p>"
+        )
+        generate, prompts = self._writer(answer)
+        approved = wix_translation._approved_figures(
+            {"size_m2_min": 118, "size_m2_max": 118, "bedrooms_min": 2,
+             "bedrooms_max": 3, "bathrooms": 2, "unit_types": "2 y 3 recámaras"},
+        )
+
+        result = wix_translation._spanish_description(
+            "Aldea Kalan", "Tulum", source, "Presale",
+            supported_facts=approved, generate=generate,
+        )
+
+        self.assertNotIn("35.35", result)
+        self.assertNotIn("terraza", result.casefold())
+        self.assertIn("118 m²", result)
+        self.assertIn("diciembre de 2026", result.casefold())
+        self.assertIn("alberca y gimnasio", result)
+        self.assertEqual(len(prompts), 1)
+
+    def test_a_floor_plan_spec_line_is_not_the_property_area(self):
+        """The shape that actually produced the aldea-kalan refusal.
+
+        The extraction keeps a unit's floor plan as its own lines ("M2 TERRAZA:
+        35.35 M2") away from the unit header they belonged to, so a line-level
+        filter that only looked at inventory markers let one unit's terrace through
+        as the development's measurement.
+        """
+        source = (
+            "Catalog description: Aldea Kalan is a residential development in Bacalar, "
+            "facing a tranquil lagoon.\n"
+            "Superficie construida: 98 m² - 297 m²\n"
+            "Public source document (TORRE HORMIGA D N2 + ROOF 301.pdf):\n"
+            "DEPARTAMENTO D 301\n"
+            "M2 INTERIORES: 127.40M2\n"
+            "M2 TERRAZA: 35.35 M2\n"
+            "M2 TOTALES: 297.055 M2\n"
+            "Fecha de entrega: Diciembre 2028\n"
+        )
+        answer = (
+            "<h2>Aldea Kalan frente a la laguna</h2>"
+            "<p>Aldea Kalan es un desarrollo residencial en Bacalar, frente a una laguna "
+            "tranquila, con departamentos de 98 a 297 m² de superficie construida.</p>"
+            "<p>Cada departamento incluye una terraza de 35.35 m² orientada a la laguna.</p>"
+            "<p>Las amenidades incluyen clubhouse, alberca, gimnasio y seguridad.</p>"
+            "<p>La entrega está prevista para diciembre de 2028.</p>"
+        )
+        generate, prompts = self._writer(answer)
+
+        result = wix_translation._spanish_description(
+            "Aldea Kalan", "Bacalar", source, "Presale",
+            supported_facts="98.0 297.0", generate=generate,
+        )
+
+        self.assertNotIn("35.35", result)
+        self.assertNotIn("127.40", result)
+        self.assertNotIn("terraza", result.casefold())
+        self.assertIn("98 a 297 m²", result)
+        self.assertIn("diciembre de 2028", result.casefold())
+        self.assertIn("clubhouse", result)
+        self.assertEqual(len(prompts), 1)
+
+    def test_the_spanish_vocabulary_removes_a_document_voice_sentence(self):
+        value = (
+            "<p>El desarrollo se ubica en Tulum. Según el folleto, cuenta con alberca y "
+            "gimnasio. El documento indica dos tipologías distintas.</p>"
+        )
+        cleaned = wix_writer.scrub_property_overview(
+            value, "El desarrollo se ubica en Tulum y cuenta con alberca y gimnasio.",
+        )
+
+        self.assertIn("El desarrollo se ubica en Tulum.", cleaned)
+        self.assertNotIn("folleto", cleaned.casefold())
+        self.assertNotIn("El documento", cleaned)
+
+    def test_the_answer_keeps_the_h2_and_paragraph_shape(self):
+        answer = (
+            "<h2>Aldea Kalan</h2>"
+            "<p>Aldea Kalan es un desarrollo de departamentos en Tulum, con áreas comunes "
+            "de uso diario para sus residentes y un patio central que ordena el acceso a "
+            "cada una de las torres del conjunto residencial.</p>"
+            "<ul><li>PH1</li><li>Alberca</li></ul>"
+        )
+        generate, _prompts = self._writer(answer)
+
+        result = wix_translation._spanish_description(
+            "Aldea Kalan", "Tulum", "Departamentos en Tulum con alberca.", "Presale",
+            generate=generate,
+        )
+
+        self.assertTrue(result.lstrip().startswith("<h2"))
+        self.assertIn("<p", result)
+        self.assertNotIn("<ul", result)
+        self.assertNotIn("<li", result)
+        self.assertNotIn("PH1", result)
+
+    def test_a_thin_answer_is_written_once_more(self):
+        debris = (
+            "<h2>Aldea Kalan</h2>"
+            "<p>La lista de precios incluye PH1 y 19A. El departamento 19C se ofrece en "
+            "$7,396,000 MXN.</p>"
+        )
+        retake = (
+            "<h2>Aldea Kalan</h2>"
+            "<p>Aldea Kalan es un desarrollo de departamentos en Tulum, con alberca y "
+            "gimnasio entre sus áreas comunes y un patio central que ordena el acceso a "
+            "cada una de las torres del conjunto residencial.</p>"
+            "<p>La entrega es inmediata y la ubicación permite llegar al centro de Tulum "
+            "en pocos minutos, junto a los servicios de la zona.</p>"
+        )
+        generate, prompts = self._writer(debris, retake)
+
+        result = wix_translation._spanish_description(
+            "Aldea Kalan", "Tulum", self.PRICE_LIST, "Presale", generate=generate,
+        )
+
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("REESCRITURA", prompts[1])
+        self.assertIn("patio central", result)
+        self.assertNotIn("$", result)
+
+
+class EnglishOverviewUnchangedTest(unittest.TestCase):
+    """The shared guard still meets the English suite's own expectations.
+
+    The Spanish vocabulary lives in the same regexes as the English rules (the
+    guard is one function, not two), so the regression is asserted by *reusing* the
+    English tests rather than copying their sentences here: if a Spanish
+    alternative changed what English debris matches, these fail.
+    """
+
+    def test_the_english_property_overview_expectations_still_hold(self):
+        # Imported here, not at module level: a TestCase bound in this module's
+        # namespace is collected again by unittest, which would run the English
+        # tests twice instead of reusing their expectations once.
+        from test_wix_content import PropertyOverviewRulesTest
+
+        for name in (
+            "test_a_price_list_never_becomes_the_property_description",
+            "test_debris_sentences_leave_the_rest_of_the_paragraph_intact",
+            "test_a_normal_brochure_still_yields_a_complete_overview",
+        ):
+            with self.subTest(english_test=name):
+                getattr(PropertyOverviewRulesTest(name), name)()
 
 
 class SpanishWriterBudgetTest(unittest.TestCase):

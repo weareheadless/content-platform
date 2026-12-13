@@ -85,6 +85,14 @@ _DOCUMENT_VOICE_RE = re.compile(
     r"|\baccording\s+to\b"
     r"|\bper\s+the\s+(?:source|document|brochure|list)\b"
     r"|\b(?:lista\s+de\s+precios|hoja\s+de\s+c[aá]lculo|folleto)\b"
+    # Spanish vocabulary for the same rule. `wix_translation` reuses this guard on
+    # the /es overview, and "el documento" / "según el folleto" is the same defect
+    # as "the document" / "according to the brochure". None of these alternatives
+    # can match English prose, so the English path is unchanged.
+    r"|\b(?:el|este|ese|dicho|mismo|nuestro)\s+"
+    r"(?:documento|archivo|pdf|folleto|listado)\b"
+    r"|\bseg[uú]n\s+(?:el|la|los|las)\b"
+    r"|\bcomo\s+se\s+(?:muestra|indica|se[nñ]ala|detalla)\s+en\b"
     r")"
 )
 
@@ -98,10 +106,13 @@ _UNIT_CODE_RE = re.compile(
     r")(?![A-Za-z0-9])"
 )
 
-# A specific unit named in words: "Unit D 301", "Apartment 1012".
+# A specific unit named in words: "Unit D 301", "Apartment 1012". The unit prefix is
+# case-sensitive on purpose: this pattern is otherwise `/i`, so `[A-Z]{1,3}` used to
+# match an ordinary word and read "departamento de 68 m²" as a unit reference — which
+# dropped the sentence from the /es overview, where that phrasing is the normal one.
 _UNIT_REFERENCE_RE = re.compile(
-    r"(?i)\b(?:unit|unidad|departamento|depto|apartamento|apartment|suite|m[oó]dulo)"
-    r"\s+(?:[A-Z]{1,3}[\s-]*)?\d{2,4}\b"
+    r"(?i:\b(?:unit|unidad|departamento|depto|apartamento|apartment|suite|m[oó]dulo))"
+    r"[\s-]+(?:[A-Z]{1,3}[\s-]+)?\d{2,4}\b"
 )
 
 # Any price. The listing price is its own CMS field; per-unit amounts are inventory.
@@ -110,12 +121,15 @@ _CURRENCY_RE = re.compile(
     r"|\b\d[\d,]*(?:\.\d+)?\s*(?:USD|MXN|EUR|pesos?|d[oó]lares)\b"
 )
 
-# Discount tables and payment arithmetic are never description material.
+# Discount tables and payment arithmetic are never description material. The
+# Spanish terms are the same rule for the /es overview (`wix_translation` reuses
+# this guard); "apartado" is the local word for a reservation deposit.
 _PERCENT_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*%")
 _FINANCING_RE = re.compile(
     r"(?i)\b(?:down\s+payment|reservation\s+deposit|monthly\s+instal?ments?|"
     r"instal?ments?|payment\s+plan|payment\s+schedule|financing|discounts?|"
-    r"enganche|esquema\s+de\s+pago|escrituraci[oó]n|closing\s+costs?|IVA)\b"
+    r"enganche|esquema\s+de\s+pago|escrituraci[oó]n|closing\s+costs?|IVA|"
+    r"apartado|mensualidades?|pago\s+inicial|plan\s+de\s+pagos|descuentos?)\b"
 )
 
 # A figure and the area unit that may follow it. The unit decides whether a small
@@ -129,10 +143,14 @@ _AREA_UNIT_RE = re.compile(
 
 # A sentence that only makes sense with the sentence before it. When a debris
 # sentence is removed ("Unit D 301 measures ..."), the next one ("Its interior
-# includes ...") would otherwise be left pointing at nothing.
+# includes ...") would otherwise be left pointing at nothing. The Spanish forms
+# are the same rule for the /es overview, which reuses this guard.
 _REFERS_BACK_RE = re.compile(
     r"(?i)^(?:its|it|they|their)\b"
     r"|^(?:this|the)\s+(?:unit|home|residence|apartment|layout|penthouse)\b"
+    r"|^(?:su|sus)\b"
+    r"|^(?:este|esta|dicho|dicha)\s+"
+    r"(?:unidad|departamento|residencia|propiedad|torre|edificio)\b"
 )
 
 # After the guard, a description shorter than this was mostly debris; it is

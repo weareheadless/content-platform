@@ -14,7 +14,10 @@ DEV = {"slug": "demo", "name": "Demo Residences", "location": "Tulum",
 PAYLOAD = {
     "development": {"name": "Demo Residences", "location": "Tulum", "zone": "Region 15",
                     "property_type": "Condo", "status": "Presale",
-                    "price_range": "MXN 3,150,000"},
+                    "price_range": "MXN 3,150,000",
+                    # The listing's own delivery fact, so the payload and EVIDENCE agree:
+                    # the section writer may state a date only as the Delivery fact states it.
+                    "delivery": "December 2027"},
     "structured": {
         "subject_kind": "unit",
         "bedrooms": 2, "bedrooms_min": 2, "bedrooms_max": 2, "bathrooms": 2,
