@@ -15,6 +15,7 @@ still owed to a consumer. These tests pin the contract:
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import tempfile
 import unittest
@@ -295,8 +296,189 @@ class CompletePublicationTest(_DbTest):
                  if j["job_type"] == "sync_wix_listing"]), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class GeneratedContentFreezeTest(_DbTest):
+    """A revision must carry the exact public content it was approved with.
+
+    The approved facts already live in `payload_json`; this pins that the
+    generated public copy (description, title, SEO, notices, Spanish) is frozen
+    on the same revision, so a delivery reads back what a reviewer approved
+    instead of generating something new at sync time.
+    """
+
+    CONTENT = {
+        "title": "Casa AAK G01",
+        "description": "A two-bedroom unit with a private terrace.",
+        "seo": {"title": "Casa AAK G01, Tulum",
+                "description": "Two bedrooms, private terrace, Region 15."},
+        "notices": ["Delivery 2027"],
+        "es": {"title": "Casa AAK G01",
+               "description": "Unidad de dos recámaras con terraza privada."},
+    }
+
+    def _draft(self, payload=None, *, content_hash="hash-freeze", slug=None):
+        payload = payload or {"development": {"name": "Freeze"}, "structured": {}}
+        return db.save_publication_draft(
+            slug or self.slug, "mcp", generated_payload=payload, overrides={},
+            effective_payload=payload, validation_result={"valid": True},
+            content_hash=content_hash,
+        )
+
+    def _create(self, draft, *, generated_content=None, slug=None):
+        payload = db.get_publication_draft(
+            slug or self.slug, "mcp", draft_id=draft["id"])["effective_payload"]
+        return db.create_publication_with_deliveries(
+            slug or self.slug, "mcp", payload=payload,
+            content_hash=draft["content_hash"],
+            delivery_targets=["atlas"],
+            draft_id=draft["id"], draft_revision=draft["revision"],
+            generated_content=generated_content,
+        )["revision"]
+
+    @staticmethod
+    def _canonical(content):
+        return hashlib.sha256(json.dumps(
+            content, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def _revision_rows(self, slug=None):
+        return db.get_conn().execute(
+            "SELECT COUNT(*) FROM publication_revisions WHERE dev_slug=?",
+            (slug or self.slug,)).fetchone()[0]
+
+    def test_the_approved_content_round_trips_from_every_read_helper(self):
+        draft = self._draft()
+        created = self._create(draft, generated_content=self.CONTENT)
+        expected_hash = self._canonical(self.CONTENT)
+        self.assertEqual(created["generated_content"], self.CONTENT)
+        self.assertEqual(created["generated_content_hash"], expected_hash)
+
+        by_snapshot = db.get_publication_revision(
+            self.slug, "mcp", draft_id=draft["id"],
+            draft_revision=draft["revision"],
+            content_hash=draft["content_hash"])
+        latest = db.get_latest_publication_revision(self.slug, "mcp")
+        by_id = db.get_publication_revision_by_id(created["id"])
+        for revision in (by_snapshot, latest, by_id):
+            self.assertEqual(revision["generated_content"], self.CONTENT)
+            self.assertEqual(revision["generated_content_hash"], expected_hash)
+            self.assertNotIn("generated_content_json", revision)
+
+        stored = db.get_conn().execute(
+            """SELECT generated_content_json FROM publication_revisions
+               WHERE id=?""", (created["id"],)).fetchone()[0]
+        self.assertEqual(stored, json.dumps(
+            self.CONTENT, sort_keys=True, ensure_ascii=False))
+
+    def test_the_hash_is_canonical_not_insertion_ordered(self):
+        reordered = {key: self.CONTENT[key]
+                     for key in reversed(list(self.CONTENT))}
+        first = self._create(self._draft(content_hash="hash-a"),
+                            generated_content=self.CONTENT)
+        second = self._create(self._draft(content_hash="hash-b"),
+                             generated_content=reordered)
+        self.assertEqual(second["generated_content"], self.CONTENT)
+        self.assertEqual(first["generated_content_hash"],
+                         second["generated_content_hash"])
+
+        changed = dict(self.CONTENT, description="A different description.")
+        third = self._create(self._draft(content_hash="hash-c"),
+                            generated_content=changed)
+        self.assertNotEqual(first["generated_content_hash"],
+                            third["generated_content_hash"])
+
+    def test_a_revision_without_frozen_content_reads_none(self):
+        draft = self._draft()
+        created = self._create(draft)
+        reads = [
+            created,
+            db.get_publication_revision(
+                self.slug, "mcp", draft_id=draft["id"],
+                draft_revision=draft["revision"],
+                content_hash=draft["content_hash"]),
+            db.get_latest_publication_revision(self.slug, "mcp"),
+            db.get_publication_revision_by_id(created["id"]),
+        ]
+        for revision in reads:
+            self.assertIsNone(revision["generated_content"])
+            self.assertNotEqual(revision["generated_content"], "")
+            self.assertNotEqual(revision["generated_content"], {})
+            self.assertIsNone(revision["generated_content_hash"])
+
+    def test_a_replay_fills_missing_content_on_the_existing_row(self):
+        draft = self._draft()
+        first = self._create(draft)
+        self.assertIsNone(first["generated_content"])
+        self.assertEqual(self._revision_rows(), 1)
+
+        replays = [self._create(draft, generated_content=self.CONTENT)
+                   for _ in range(2)]
+        expected_hash = self._canonical(self.CONTENT)
+        for replay in replays:
+            self.assertEqual(replay["id"], first["id"])
+            self.assertEqual(replay["generated_content"], self.CONTENT)
+            self.assertEqual(replay["generated_content_hash"], expected_hash)
+        self.assertEqual(self._revision_rows(), 1)
+
+        # A replay carrying different content does not rewrite an approved
+        # revision: the first freeze wins and the stored hash stays consistent.
+        other = self._create(draft, generated_content={"title": "Something else"})
+        self.assertEqual(other["id"], first["id"])
+        self.assertEqual(other["generated_content"], self.CONTENT)
+        self.assertEqual(other["generated_content_hash"], expected_hash)
+
+    def test_an_older_database_gains_the_columns_and_keeps_null(self):
+        """The additive migration is what an existing database goes through."""
+        draft = self._draft()
+        created = self._create(draft)
+        with db.transaction() as conn:
+            conn.execute(
+                "ALTER TABLE publication_revisions DROP COLUMN generated_content_json")
+            conn.execute(
+                "ALTER TABLE publication_revisions DROP COLUMN generated_content_hash")
+        db.init_db()
+        columns = {row[1] for row in db.get_conn().execute(
+            "PRAGMA table_info(publication_revisions)").fetchall()}
+        self.assertIn("generated_content_json", columns)
+        self.assertIn("generated_content_hash", columns)
+        legacy = db.get_publication_revision_by_id(created["id"])
+        self.assertIsNone(legacy["generated_content"])
+        self.assertIsNone(legacy["generated_content_hash"])
+        db.update_revision_generated_content(
+            self.slug, created["id"], self.CONTENT)
+        self.assertEqual(
+            db.get_publication_revision_by_id(
+                created["id"])["generated_content"], self.CONTENT)
+
+    def test_update_freezes_content_on_an_existing_revision(self):
+        draft = self._draft()
+        created = self._create(draft)
+        db.insert_development(
+            {"slug": "other-dev", "name": "Other", "location": "Tulum",
+             "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        other = self._create(
+            self._draft(content_hash="hash-other", slug="other-dev"),
+            slug="other-dev")
+
+        # A revision is addressed by (development, id): a foreign slug cannot
+        # write this development's revision.
+        with self.assertRaises(ValueError):
+            db.update_revision_generated_content(
+                "other-dev", created["id"], self.CONTENT)
+        self.assertIsNone(
+            db.get_publication_revision_by_id(created["id"])["generated_content"])
+
+        self.assertTrue(db.update_revision_generated_content(
+            self.slug, created["id"], self.CONTENT))
+        updated = db.get_publication_revision_by_id(created["id"])
+        self.assertEqual(updated["generated_content"], self.CONTENT)
+        self.assertEqual(updated["generated_content_hash"],
+                         self._canonical(self.CONTENT))
+        # The other development's revision is untouched.
+        self.assertIsNone(
+            db.get_publication_revision_by_id(other["id"])["generated_content"])
+
 
 
 class DeliveryHoldTest(_DbTest):
@@ -341,3 +523,7 @@ class DeliveryHoldTest(_DbTest):
         self.assertIsNone(db.get_delivery_hold("wix"))
         self.assertEqual(
             operations_service.release_delivery_hold("wix")["status"], "no_hold")
+
+
+if __name__ == "__main__":
+    unittest.main()

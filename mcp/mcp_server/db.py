@@ -850,6 +850,14 @@ def init_db() -> None:
             -- withheld (§3c S8). The revision's payload is the reviewed
             -- candidate minus these, so the row explains its own payload.
             review_omitted_fields  TEXT,
+            -- The exact public content the revision was approved with: the
+            -- description, title, SEO, notices and Spanish copy that a buyer
+            -- reads. It is frozen here so a later delivery for this revision
+            -- reads it back instead of generating something the reviewer never
+            -- saw. NULL means "content not frozen" (an older revision, or one
+            -- approved before the text was written).
+            generated_content_json TEXT,
+            generated_content_hash TEXT,
             created_at      TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_publication_revisions_dev
@@ -1415,6 +1423,14 @@ def init_db() -> None:
         "PRAGMA table_info(publication_revisions)").fetchall()}
     for column in ("review_input_hash", "review_decision",
                    "review_override_reason", "review_omitted_fields"):
+        if revision_cols and column not in revision_cols:
+            conn.execute(
+                f"ALTER TABLE publication_revisions ADD COLUMN {column} TEXT")
+
+    # The public content a revision was approved with, frozen on the revision.
+    # Additive: an older revision keeps NULL, which reads as "content not
+    # frozen", not as empty content.
+    for column in ("generated_content_json", "generated_content_hash"):
         if revision_cols and column not in revision_cols:
             conn.execute(
                 f"ALTER TABLE publication_revisions ADD COLUMN {column} TEXT")
@@ -6458,7 +6474,31 @@ def create_publication_revision(dev_slug: str, target: str, *, draft_id: int,
         row = conn.execute(
             "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,)
         ).fetchone()
-    return dict(row)
+    return _revision_generated_content(dict(row))
+
+
+def _freeze_generated_content(
+        generated_content: dict | None) -> tuple[str | None, str | None]:
+    """Canonical JSON for the frozen public content, and its sha256.
+
+    The hash is over exactly the bytes stored, so two equal dicts always produce
+    the same hash regardless of insertion order, and a changed value always
+    produces a different one. Omitted content stays NULL: "not frozen" is a
+    different statement from "frozen, and empty".
+    """
+    if generated_content is None:
+        return None, None
+    if not isinstance(generated_content, dict):
+        raise TypeError("generated_content must be a dict or None")
+    body = json.dumps(generated_content, sort_keys=True, ensure_ascii=False)
+    return body, hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _revision_generated_content(result: dict) -> dict:
+    """Decode the frozen-content column on a revision dict, in place."""
+    result["generated_content"] = _decode_json(
+        result.pop("generated_content_json", None))
+    return result
 
 
 def get_publication_revision(dev_slug: str, target: str, *, draft_id: int,
@@ -6479,7 +6519,7 @@ def get_publication_revision(dev_slug: str, target: str, *, draft_id: int,
     result["payload"] = _decode_json(result.pop("payload_json", None))
     result["review_omitted_fields"] = _decode_json(
         result.get("review_omitted_fields")) or []
-    return result
+    return _revision_generated_content(result)
 
 
 def record_publication(dev_slug: str, target: str, *, payload: dict,
@@ -6543,7 +6583,7 @@ def record_publication(dev_slug: str, target: str, *, payload: dict,
         ).fetchone()
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
-    return result
+    return _revision_generated_content(result)
 
 
 def get_latest_publication_for_target(dev_slug: str, target: str) -> dict | None:
@@ -6579,6 +6619,30 @@ def update_publication_revision(revision_id: int, *, status: str,
     return cur.rowcount > 0
 
 
+def update_revision_generated_content(dev_slug: str, revision_id: int,
+                                      generated_content: dict) -> bool:
+    """Freeze the public content on a revision that already exists.
+
+    Approved facts can be recorded before the description, title, SEO, notices
+    and Spanish copy are written; this fills those in once they are approved.
+    The revision is addressed by (development, id), so a caller holding one
+    development's slug can never write another development's revision.
+    """
+    body, body_hash = _freeze_generated_content(generated_content)
+    if body is None:
+        raise ValueError("generated_content is required")
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE publication_revisions
+                  SET generated_content_json=?, generated_content_hash=?
+                WHERE dev_slug=? AND id=?""",
+            (body, body_hash, dev_slug, revision_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError("publication revision not found for development")
+    return True
+
+
 def get_latest_publication_revision(dev_slug: str, target: str, *,
                                     status: str = "succeeded") -> dict | None:
     _require(target, PUBLICATION_TARGETS, "publication target")
@@ -6594,7 +6658,7 @@ def get_latest_publication_revision(dev_slug: str, target: str, *,
     result["payload"] = _decode_json(result.pop("payload_json", None))
     result["review_omitted_fields"] = _decode_json(
         result.get("review_omitted_fields")) or []
-    return result
+    return _revision_generated_content(result)
 
 
 # ── Durable delivery obligations (§3) ──────────────────────────────────────
@@ -6612,7 +6676,7 @@ def get_publication_revision_by_id(revision_id: int) -> dict | None:
         return None
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
-    return result
+    return _revision_generated_content(result)
 
 
 def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
@@ -6626,8 +6690,16 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
                                  review_decision: str | None = None,
                                  review_override_reason: str | None = None,
                                  review_omitted_fields: list | None = None,
+                                 generated_content: dict | None = None,
                                  ) -> sqlite3.Row:
-    """Insert one revision on an open transaction, reusing an exact one."""
+    """Insert one revision on an open transaction, reusing an exact one.
+
+    A replay of the same draft/revision/content hash reuses the stored row. If
+    that row predates the frozen public content and the replay supplies it, the
+    content is filled in on the existing row (first freeze wins) rather than
+    creating a second row for the same approved facts.
+    """
+    body, body_hash = _freeze_generated_content(generated_content)
     existing = conn.execute(
         """SELECT * FROM publication_revisions
             WHERE dev_slug=? AND target=? AND draft_id=? AND draft_revision=?
@@ -6636,6 +6708,17 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
         (dev_slug, target, draft_id, draft_revision, content_hash),
     ).fetchone()
     if existing is not None:
+        if existing["generated_content_json"] is None and body is not None:
+            conn.execute(
+                """UPDATE publication_revisions
+                      SET generated_content_json=?, generated_content_hash=?
+                    WHERE id=?""",
+                (body, body_hash, existing["id"]),
+            )
+            existing = conn.execute(
+                "SELECT * FROM publication_revisions WHERE id=?",
+                (existing["id"],),
+            ).fetchone()
         return existing
     cur = conn.execute(
         """INSERT INTO publication_revisions
@@ -6643,14 +6726,14 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
             status, remote_item_id, remote_revision, requested_by, job_id,
             error, published_at, created_at,
             review_input_hash, review_decision, review_override_reason,
-            review_omitted_fields)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            review_omitted_fields, generated_content_json, generated_content_hash)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (dev_slug, target, draft_id, draft_revision, content_hash,
          json.dumps(payload, sort_keys=True), status, remote_item_id,
          remote_revision, requested_by, job_id, error,
          now if status == "succeeded" else None, now,
          review_input_hash, review_decision, review_override_reason,
-         json.dumps(list(review_omitted_fields or []))),
+         json.dumps(list(review_omitted_fields or [])), body, body_hash),
     )
     return conn.execute(
         "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,),
@@ -6674,6 +6757,7 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                                        review_decision: str | None = None,
                                        review_override_reason: str | None = None,
                                        review_omitted_fields: list | None = None,
+                                       generated_content: dict | None = None,
                                        ) -> dict:
     """Create a revision and one delivery obligation per target, atomically.
 
@@ -6683,6 +6767,12 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
     revision is reused rather than duplicated, and obligations are written with
     `INSERT OR IGNORE`, so a replay after a crash between the revision and its
     obligations repairs the missing ones.
+
+    `generated_content` is the exact public content the revision is approved
+    with (description, title, SEO, notices, Spanish copy). It is frozen on the
+    row as canonical JSON plus the sha256 of those bytes, so a delivery reads
+    back what was approved instead of generating something new. Omitted, the
+    revision stores NULL and behaves exactly as before.
     """
     _require(target, PUBLICATION_TARGETS, "publication target")
     if not content_hash:
@@ -6714,6 +6804,7 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                 review_decision=review_decision,
                 review_override_reason=review_override_reason,
                 review_omitted_fields=review_omitted_fields,
+                generated_content=generated_content,
             )
         else:
             latest = conn.execute(
@@ -6745,13 +6836,15 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                 review_decision=review_decision,
                 review_override_reason=review_override_reason,
                 review_omitted_fields=review_omitted_fields,
+                generated_content=generated_content,
             )
         _insert_deliveries(conn, dev_slug, row["id"], delivery_targets,
                            states=states, errors=errors, now=now)
         deliveries = _deliveries_for(conn, dev_slug, row["id"])
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
-    return {"revision": result, "deliveries": deliveries}
+    return {"revision": _revision_generated_content(result),
+            "deliveries": deliveries}
 
 
 # The spec names this call `record_publication_with_deliveries`; the task names
