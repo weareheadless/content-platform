@@ -26,6 +26,7 @@ the adapters still enforce eligibility and write. No adapter imports this module
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -110,16 +111,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _today() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
-
-
 def input_hash(packet: dict) -> str:
     """Stable fingerprint of everything a decision depends on.
 
     `as_of` and the generated timestamp are excluded: the calendar moving does
     not change the evidence. The source identities, the extracted facts, the
     gates, the place vocabulary and the prompt version do.
+
+    The packet carries evidence only. No fact, list or mapping in it may be
+    stamped, ordered or defaulted by the build clock or by the process's hash
+    seed: two builds of the same evidence, in any process, must produce one
+    hash. A value that is not evidence is removed at its source rather than
+    filtered here, so a *real* change (a document, an extraction, a reading, an
+    override, a gate, a prompt version or the place vocabulary) always moves it.
     """
     material = {
         key: value for key, value in packet.items()
@@ -169,13 +173,17 @@ def _gate_codes(dev_slug: str, payload: dict) -> list[dict]:
     return gates
 
 
-def _evidence_date(dev: dict, documents: list[dict]) -> str:
+def _evidence_date(dev: dict, documents: list[dict]) -> str | None:
     """The date the evidence is *as of*, not the date of the review.
 
     Using today's date would change the input fingerprint every midnight and
     re-run the model for no new evidence. The newest source modification is the
     honest anchor; without one, the development row's creation date. A scheduled
     ageing event (WP4) supplies an explicit date when it wants a new decision.
+
+    When neither exists the packet carries no evidence date at all. The build
+    clock is never a substitute: it would make the review identity of unchanged
+    evidence move on its own.
     """
     candidates = []
     for doc in documents:
@@ -185,7 +193,24 @@ def _evidence_date(dev: dict, documents: list[dict]) -> str:
     created = str(dev.get("created_at") or "")[:10]
     if created:
         candidates.append(created)
-    return max(candidates) if candidates else _today()
+    return max(candidates) if candidates else None
+
+
+# The parts of an operator override that are evidence. A row's `created_at` and
+# `updated_at` are database write times: re-saving an unchanged override must not
+# re-key the review of the listing it applies to.
+_OVERRIDE_EVIDENCE_KEYS = ("value", "source_label", "source_quote", "actor")
+
+
+def _override_material(overrides) -> dict:
+    """The overrides as evidence, without their row write times."""
+    if not isinstance(overrides, dict):
+        return {}
+    return {
+        str(field): {key: item.get(key) for key in _OVERRIDE_EVIDENCE_KEYS}
+        for field, item in overrides.items()
+        if isinstance(item, dict)
+    }
 
 
 def build_packet(dev_slug: str, *, payload: dict | None = None,
@@ -236,7 +261,8 @@ def build_packet(dev_slug: str, *, payload: dict | None = None,
         # this the identity would not notice a later reading that changes the
         # published value after a review settled it (§3f).
         "applied_readings": structured.get("applied_readings") or [],
-        "manual_fact_overrides": structured.get("manual_fact_overrides") or {},
+        "manual_fact_overrides": _override_material(
+            structured.get("manual_fact_overrides")),
         # §3d S9: the publishable candidate's held/unresolved values, so the
         # reviewer sees the facts it is actually approving, not a fresh view.
         "candidate_basis": structured.get("candidate_basis") or {},
@@ -555,6 +581,278 @@ def _canonical_field_name(name) -> str:
                 value = value[len(prefix):]
                 changed = True
     return value.strip()
+
+
+# ── Omissions: a review authorises a payload, it does not veto one ─────────
+#
+# The reviewer's `omit` means "do not publish this value", not "the candidate
+# must already lack it". The candidate deliberately keeps a value from the
+# approved revision (`kept_pending_review`), so a check that refused while an
+# omitted field was present could never pass: the review had to be satisfied by
+# a payload nobody could produce. The transformation belongs here, beside the
+# field-name canonicalisation it uses, and every publication path applies it
+# before it writes.
+
+# The payload blocks that carry a field the review can withhold. `structured`
+# and `development` (with `basic_info`/`stats`) are *source* blocks: removing a
+# field there changes what the listing states. `typed_facts` and `geography` are
+# *derived* blocks: they are recomposed from the source, so a removal is applied
+# by recomposition and, where recomposition would restore the value, by dropping
+# the derived key.
+_SOURCE_BLOCKS = ("structured", "development", "basic_info", "stats")
+_DERIVED_BLOCKS = ("typed_facts", "geography")
+_FIELD_BLOCKS = _SOURCE_BLOCKS + _DERIVED_BLOCKS
+
+# One fact, two spellings. The typed price and its display string are the same
+# amount, and `facts.structured_price` falls back from one to the other; naming
+# either withholds the amount from both, or the string would re-supply the price
+# the typed fact had just dropped.
+_PRICE_FACT_FIELDS = frozenset({"price", "price_range"})
+
+# Names the reviewer uses for a range it cannot address one bound at a time.
+_AREA_ALIASES = {
+    "area": ("size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max"),
+    "areas": ("size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max"),
+    "lot_area": ("lot_area_m2_min", "lot_area_m2_max"),
+    "lot_area_m2": ("lot_area_m2_min", "lot_area_m2_max"),
+}
+
+# Facts the derived views are projections of. Removing one means the projection
+# must be rebuilt from what is left, or the omitted value survives in a copy: a
+# size gone from `structured` is still in `typed_facts.areas`, and a zone gone
+# from `development` is still in `geography.raw`. `facts.typed_facts` and
+# `places.geography` are the same builders the payload was composed with, so
+# this is not a second resolution path.
+_DERIVED_FACT_FIELDS = frozenset({
+    "price", "price_range", "currency", "currency_source",
+    "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+    "delivery", "property_type", "location", "zone", "region",
+})
+
+
+class OmissionUnresolved(ReviewError):
+    """An omission names a field the payload has no location for."""
+
+    def __init__(self, names: list[str]):
+        self.names = list(names)
+        super().__init__(
+            "the review omitted " + ", ".join(self.names)
+            + ", which the payload has no field for"
+        )
+
+
+def omitted_field_names(decision_payload) -> list[str]:
+    """The canonical field names a stored decision omits, in decision order."""
+    names: list[str] = []
+    fields = (decision_payload or {}).get("fields") if isinstance(decision_payload, dict) else None
+    for item in fields or []:
+        if not isinstance(item, dict) or str(item.get("action") or "") != "omit":
+            continue
+        name = _canonical_field_name(item.get("name"))
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _expanded_omissions(names: list[str]) -> list[str]:
+    """The omission set with every paired or aliased field named beside it.
+
+    A half range is never published: naming one bound withholds both. `price`
+    and `price_range` are one fact, and a price whose currency is withheld has
+    no denomination to publish, so the amount goes with it. `currency_source`
+    is the currency's provenance.
+    """
+    expanded = list(names)
+    seen = set(expanded)
+
+    def add(name: str) -> None:
+        if name not in seen:
+            seen.add(name)
+            expanded.append(name)
+
+    for name in names:
+        for bound in _AREA_ALIASES.get(name, ()):
+            add(bound)
+    for low, high in facts.BOUND_PAIRS:
+        if low in seen or high in seen:
+            add(low)
+            add(high)
+    if _PRICE_FACT_FIELDS & seen:
+        for name in _PRICE_FACT_FIELDS:
+            add(name)
+    if "currency" in seen:
+        # An amount whose currency the review withheld has no denomination to
+        # publish, so the price fact is withheld with it; `currency_source` is
+        # the same fact's provenance.
+        add("currency_source")
+        for name in _PRICE_FACT_FIELDS:
+            add(name)
+    return expanded
+
+
+def _known_field_names(decision_payload) -> set[str]:
+    """Fields the reviewed packet named, whether or not the payload carries them.
+
+    The gate list is the reviewer's own vocabulary: the prompt tells it to omit
+    a gate's field, and a gate may name a field the payload deliberately does
+    not carry (`development.location_coordinates` is a warning, not a payload
+    key). Such an omission is already satisfied and must not be refused.
+    """
+    packet = (decision_payload or {}).get("packet") \
+        if isinstance(decision_payload, dict) else None
+    names: set[str] = set()
+    for gate in (packet or {}).get("gates") or []:
+        if not isinstance(gate, dict):
+            continue
+        name = _canonical_field_name(gate.get("field"))
+        if name:
+            names.add(name)
+    return names
+
+
+def _addresses_in(payload: dict, name: str,
+                  blocks: tuple[str, ...]) -> list[tuple[dict, str]]:
+    """The (container, key) locations where the payload carries `name`.
+
+    A dotted name (`delivery.planned`, `price.raw`) addresses a sub-key of the
+    field it starts with.
+    """
+    head, _, tail = name.partition(".")
+    containers = [payload]
+    for block in blocks:
+        node = payload.get(block)
+        if isinstance(node, dict):
+            containers.append(node)
+    addresses: list[tuple[dict, str]] = []
+    for container in containers:
+        if tail:
+            node = container.get(head)
+            if isinstance(node, dict) and tail in node:
+                addresses.append((node, tail))
+        elif head in container:
+            addresses.append((container, head))
+    if name == "currency":
+        # The typed price carries its own currency; withholding the currency
+        # without it would leave an amount denominated in a currency the review
+        # refused to publish.
+        for container in containers:
+            price = container.get("price")
+            if isinstance(price, dict) and "currency" in price:
+                addresses.append((price, "currency"))
+    return addresses
+
+
+def _source_addresses(payload: dict, name: str) -> list[tuple[dict, str]]:
+    return _addresses_in(payload, name, _SOURCE_BLOCKS)
+
+
+def _any_addresses(payload: dict, name: str) -> list[tuple[dict, str]]:
+    return _addresses_in(payload, name, _FIELD_BLOCKS)
+
+
+def _rebuild_derived(payload: dict) -> None:
+    """Recompose the typed and geography views from the reduced payload."""
+    structured = payload.get("structured")
+    development = payload.get("development")
+    if not isinstance(structured, dict):
+        return
+    typed = payload.get("typed_facts")
+    as_of = typed.get("as_of") if isinstance(typed, dict) else None
+    try:
+        payload["typed_facts"] = facts.typed_facts(structured, development, as_of=as_of)
+        if isinstance(development, dict):
+            payload["geography"] = places.geography(development, structured)
+    except Exception as exc:  # noqa: BLE001 - never authorize a stale copy
+        raise ReviewError(
+            f"cannot recompose the derived view after an omission: {exc}"
+        ) from exc
+
+
+def _drop_derived(payload: dict, names: list[str]) -> None:
+    """Drop a withheld name from the derived blocks.
+
+    Recomposing with the value gone is enough for a size or a zone, but a whole
+    derived key (`typed_facts.price`, `geography.neighbourhood`) is regenerated
+    on every build, and leaving it would publish the value the review withheld.
+    """
+    derived = [
+        payload.get(block) for block in _DERIVED_BLOCKS
+        if isinstance(payload.get(block), dict)
+    ]
+    for name in names:
+        head, _, tail = name.partition(".")
+        for node in derived:
+            if tail:
+                parent = node.get(head)
+                if isinstance(parent, dict):
+                    parent.pop(tail, None)
+            else:
+                node.pop(head, None)
+
+
+def apply_omissions(payload: dict, decision_payload: dict, *,
+                    replay: bool = False) -> tuple[dict, list[str]]:
+    """The payload a review authorises: the candidate minus what it omitted.
+
+    Pure, and idempotent on the payload: applying it again to its own output
+    (with `replay`) changes nothing. It removes only the fields the decision names with
+    `action: "omit"` (with `_canonical_field_name`, so `structured.price_range`
+    and `price_range` are one field), from `structured` and the payload's
+    top-level blocks, and withholds both bounds when either is named.
+
+    Absence propagates honestly: the derived `typed_facts` and `geography`
+    views are recomposed from what is left, so an omitted size or price is not
+    still delivered from a copy, and nothing is invented to replace it. A
+    payload with no omissions is returned untouched (the same object).
+
+    It raises `OmissionUnresolved` when the decision names a field that is
+    neither a payload location nor a field the reviewed packet showed:
+    publishing would silently ignore an instruction the review gave. `replay`
+    is set by a caller applying the same decision to a payload it already
+    reduced (the freshness path republishes an approved revision): a withheld
+    field has no address there by design, and anything still addressable is a
+    value that must not be published.
+    """
+    if not isinstance(payload, dict):
+        raise ReviewError("cannot apply omissions to a payload that is not an object")
+    names = _expanded_omissions(omitted_field_names(decision_payload))
+    if not names:
+        return payload, []
+
+    vocabulary = _known_field_names(decision_payload)
+    effective = copy.deepcopy(payload)
+    removed: list[str] = []
+    unresolved: list[str] = []
+    # Resolution is measured on the payload as given, before anything is
+    # removed: naming both `delivery` and `delivery.planned` must not make the
+    # second look unresolvable because the first was applied.
+    addressable = {
+        name: bool(_any_addresses(effective, name)) for name in names
+    }
+    for name in names:
+        if not addressable[name]:
+            if not replay and name not in vocabulary:
+                unresolved.append(name)
+            continue
+        # A source value is what the listing states; the derived blocks follow
+        # from it. A name that only a derived block carries is dropped there,
+        # so the omission still reaches the payload.
+        for container, key in _source_addresses(effective, name):
+            container.pop(key, None)
+        if name not in removed:
+            removed.append(name)
+    if unresolved:
+        raise OmissionUnresolved(unresolved)
+    if removed and _DERIVED_FACT_FIELDS & set(removed):
+        _rebuild_derived(effective)
+    _drop_derived(effective, list(removed))
+    # Delivery reads this: an omitted fact must not come back through a second
+    # source (a regex over unit-type prose, a row fallback) on its way to a
+    # consumer. Top-level with a leading underscore, like `_source_manifest`, so
+    # it is payload metadata rather than a published CMS field.
+    if removed:
+        effective["_review_omitted_fields"] = sorted(removed)
+    return effective, sorted(removed)
 
 
 def _numeric_leaves(value) -> list[float]:

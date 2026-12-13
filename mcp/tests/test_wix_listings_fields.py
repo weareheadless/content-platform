@@ -474,3 +474,51 @@ class UnitPriceFreshnessTest(unittest.TestCase):
         self.assertTrue(fields["priceOnRequest"])
         self.assertNotIn("priceFrom", fields)
         self.assertNotIn("priceTo", fields)
+
+
+class OmittedFactDeliveryTest(unittest.TestCase):
+    """A fact the review withheld is not delivered by any route.
+
+    Measured live: seven listings had `bedrooms_min`/`bedrooms_max` omitted by an
+    approving review, and the field map still published a count parsed out of the
+    unit-type prose. The effective payload is the authorisation; the adapter must
+    not re-derive what it does not carry.
+    """
+
+    def build(self, payload, *, omitted=None):
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=_fresh()):
+            return wix_service.build_listings_fields(
+                _dev(), payload, generated_content={}, omitted=omitted,
+            )
+
+    def test_omitted_bedrooms_are_not_parsed_back_out_of_unit_types(self):
+        payload = _payload(unit_types="1-4 Bedroom", bedrooms_min=None,
+                           bedrooms_max=None)
+        payload["_review_omitted_fields"] = ["bedrooms_min", "bedrooms_max"]
+        fields = self.build(payload)
+        self.assertNotIn("bedsFrom", fields)
+        self.assertNotIn("bedsTo", fields)
+
+    def test_the_same_payload_without_the_omission_still_derives_bedrooms(self):
+        payload = _payload(unit_types="1-4 Bedroom", bedrooms_min=None,
+                           bedrooms_max=None)
+        fields = self.build(payload)
+        self.assertEqual(fields["bedsFrom"], 4)
+
+    def test_an_omitted_price_is_price_on_request_not_the_old_figure(self):
+        payload = _typed_payload(
+            _price("exact", 2_600_000, raw="MXN 2,600,000"),
+            subject_kind="unit",
+        )
+        payload["_review_omitted_fields"] = ["price_range", "currency"]
+        fields = self.build(payload)
+        self.assertTrue(fields["priceOnRequest"])
+        for key in ("priceFrom", "priceTo", "priceNote", "priceShape"):
+            self.assertNotIn(key, fields)
+
+    def test_an_explicit_omitted_argument_wins_over_the_payload(self):
+        payload = _payload(bedrooms_min=3, bedrooms_max=3)
+        fields = self.build(payload, omitted=["bedrooms_min"])
+        self.assertNotIn("bedsFrom", fields)
+        self.assertNotIn("bedsTo", fields)

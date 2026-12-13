@@ -240,7 +240,8 @@ def _public_document_links(dev: dict, payload: dict) -> list[dict]:
 
 
 def build_fields(dev: dict, payload: dict | None = None, *,
-                 generated_content: dict | None = None) -> dict:
+                 generated_content: dict | None = None,
+                 omitted=None) -> dict:
     """Map supported current-catalog fields to the legacy Wix collection.
 
     Missing facts are omitted instead of being replaced with made-up defaults;
@@ -459,15 +460,66 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     clearable_property_facts = {
         WIX_FIELD_BY_KEY["bedrooms"], WIX_FIELD_BY_KEY["bathrooms"],
     }
-    return {
+    return _without_omitted({
         key: value for key, value in fields.items()
         if value not in (None, "", [], {}) or key in clearable_property_facts
-    }
+    }, omitted if omitted is not None else (payload or {}).get("_review_omitted_fields"))
 
 
 def _city_slug(value: object) -> str:
     """The Headless collection stores cities as kebab slugs (`playa-del-carmen`)."""
     return re.sub(r"[^a-z0-9]+", "-", str(value or "").casefold()).strip("-")
+
+
+# A fact the review withheld must not reach the item by any route. The field map
+# derives some values from a second source — bedroom counts out of unit-type
+# prose, a neighbourhood out of the row's zone — so suppression has to happen on
+# the produced fields, not only on the payload.
+_PRICE_WIX_FIELDS = (
+    "priceFrom", "priceTo", "priceNote", "priceShape", "price", "priceRange",
+    "priceOnRequest",
+)
+_OMITTED_WIX_FIELDS = {
+    "bedrooms_min": ("bedsFrom", "bedsTo"),
+    "bedrooms_max": ("bedsFrom", "bedsTo"),
+    "bathrooms": ("baths",),
+    "size_m2_min": ("builtArea",),
+    "size_m2_max": ("builtArea",),
+    "lot_area_m2_min": ("lotArea",),
+    "lot_area_m2_max": ("lotArea",),
+    "zone": ("neighbourhood",),
+    "region": ("neighbourhood",),
+    "location": ("neighbourhood",),
+    "price": _PRICE_WIX_FIELDS,
+    "price_range": _PRICE_WIX_FIELDS,
+    "currency": _PRICE_WIX_FIELDS,
+}
+
+
+def _canonical_omitted(name: object) -> str:
+    text = str(name or "").strip().casefold()
+    for prefix in ("structured.", "development."):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return text.replace(" ", "_")
+
+
+def _without_omitted(fields: dict, omitted) -> dict:
+    """Drop every field a review withheld, including a re-derived one."""
+    names = {_canonical_omitted(name) for name in (omitted or ())}
+    names.discard("")
+    if not names:
+        return fields
+    suppressed: set[str] = set()
+    for name in names:
+        suppressed.update(_OMITTED_WIX_FIELDS.get(name, ()))
+    if not suppressed:
+        return fields
+    result = {key: value for key, value in fields.items() if key not in suppressed}
+    if suppressed.intersection(_PRICE_WIX_FIELDS):
+        # A withheld amount is price-on-request, never the previous figure.
+        result["priceOnRequest"] = True
+    return result
 
 
 # The recorded per-m² series and unit counts are keyed by DB column
@@ -673,7 +725,8 @@ def _freshness_for(slug: str, price: dict, *, subject_kind: str) -> dict:
 
 
 def build_listings_fields(dev: dict, payload: dict | None = None, *,
-                 generated_content: dict | None = None) -> dict:
+                 generated_content: dict | None = None,
+                 omitted=None) -> dict:
     """Map the canonical MCP payload to the Headless `Listings` collection.
 
     This is the Wix adapter's field map and it is a shape change only: every
@@ -942,7 +995,12 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         if evidence.get("slug"):
             fields["developerSlug"] = str(evidence["slug"])
 
-    return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
+    return _without_omitted(
+        {key: value for key, value in fields.items()
+         if value not in (None, "", [], {})},
+        omitted if omitted is not None
+        else (payload or {}).get("_review_omitted_fields"),
+    )
 
 
 def _field_mismatches(remote_item: dict, fields: dict) -> list[str]:
@@ -2044,7 +2102,14 @@ def sync_development(dev_slug: str, *, confirmation: str,
         generated_content_override if isinstance(generated_content_override, dict)
         else wix_content.get_or_generate(dev, payload)
     )
-    fields = listing_field_map()(dev, payload, generated_content=generated_content)
+    # Delivery is the projection of the payload the review authorised: a fact it
+    # withheld is suppressed on the item too, even where the field map could
+    # derive it from a second source.
+    approved_revision = db.get_latest_publication_revision(dev_slug, "mcp") or {}
+    fields = listing_field_map()(
+        dev, payload, generated_content=generated_content,
+        omitted=approved_revision.get("review_omitted_fields") or None,
+    )
     # Spanish copy is generated before the CMS write so a writer failure aborts
     # the sync instead of leaving an English-only item live on a bilingual site.
     spanish_content = None

@@ -2,7 +2,12 @@
 """Typed facts: a price has a basis, an area has a scope, 68 equals 68.0."""
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 from mcp_server import facts
 
@@ -603,6 +608,89 @@ class DeliveryFactTest(unittest.TestCase):
         self.assertEqual(delivery["state"], "ready")
         self.assertIsNone(delivery["planned"])
         self.assertEqual(delivery["issues"], [])
+
+
+class FactDateTest(unittest.TestCase):
+    """A fact's date is evidence; the build clock never stamps a fact."""
+
+    def test_a_price_without_an_evidence_date_carries_no_date(self):
+        fact = facts.build_price_fact("3,150,000 MXN", listing_type="Presale")
+        self.assertIsNone(fact.observed_at)
+        self.assertIsNone(fact.as_dict()["observed_at"])
+
+    def test_an_area_without_an_evidence_date_carries_no_date(self):
+        area = facts.build_area_fact("built", 80, 120)
+        self.assertIsNone(area.observed_at)
+        self.assertIsNone(area.as_dict()["observed_at"])
+
+    def test_an_evidence_date_is_kept_verbatim(self):
+        fact = facts.build_price_fact("3,150,000 MXN", observed_at="2026-10-19")
+        self.assertEqual(fact.as_dict()["observed_at"], "2026-10-19")
+
+    def test_typed_facts_without_a_date_carry_none(self):
+        typed = facts.typed_facts(
+            {"price_range": "3,150,000 MXN", "size_m2_min": 70, "size_m2_max": 90},
+            {"delivery": "dic-2025"},
+        )
+        self.assertIsNone(typed["as_of"])
+        self.assertIsNone(typed["price"]["observed_at"])
+        self.assertTrue(typed["areas"])
+        self.assertEqual({area["observed_at"] for area in typed["areas"]}, {None})
+        self.assertIsNone(typed["delivery"]["as_of"])
+        # With no evidence date it cannot claim the plan is late either.
+        self.assertFalse(typed["delivery"]["planned_in_past"])
+
+    def test_typed_facts_use_the_payload_evidence_date_when_one_exists(self):
+        typed = facts.typed_facts(
+            {"as_of": "2026-11-19", "price_range": "3,150,000 MXN"},
+            {"delivery": "dic-2025"},
+        )
+        self.assertEqual(typed["as_of"], "2026-11-19")
+        self.assertEqual(typed["price"]["observed_at"], "2026-11-19")
+        self.assertTrue(typed["delivery"]["planned_in_past"])
+
+
+class ResolutionOrderTest(unittest.TestCase):
+    """The resolver's lists are review identity: one order in every process."""
+
+    def test_the_resolved_field_order_is_canonical_not_hash_seeded(self):
+        self.assertIsInstance(facts.RESOLVED_FIELDS, tuple)
+        # Fixed on purpose: any other order re-keys every stored review decision
+        # (see the comment in mcp_server/facts.py). Appending is safe; reordering
+        # is not.
+        self.assertEqual(
+            facts.RESOLVED_FIELDS,
+            ("bedrooms_max", "size_m2_min", "lot_area_m2_min", "garage_spaces",
+             "size_m2_max", "lot_area_m2_max", "bedrooms_min", "bathrooms"),
+        )
+        self.assertEqual(set(facts.READABLE_FIELDS), set(facts.RESOLVED_FIELDS))
+
+    def test_two_hash_seeds_produce_the_same_lists(self):
+        observations = [
+            {"field": "bathrooms", "value": 2},
+            {"field": "bathrooms", "value": 3},
+            {"field": "garage_spaces", "value": 1},
+            {"field": "garage_spaces", "value": 2},
+        ]
+        script = (
+            "import json, sys; sys.path.insert(0, {root!r});"
+            "from mcp_server import facts;"
+            "r = facts.resolve_facts({{'fact_observations': {observations!r}}});"
+            "print(json.dumps([u['field'] for u in r['unresolved']]))"
+        ).format(root=str(Path(__file__).resolve().parent.parent),
+                 observations=observations)
+        orders = []
+        for seed in ("1", "2"):
+            env = {**os.environ, "PYTHONHASHSEED": seed}
+            result = subprocess.run(
+                [sys.executable, "-c", script], capture_output=True, text=True,
+                env=env, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            orders.append(json.loads(result.stdout))
+        self.assertEqual(orders[0], orders[1])
+        # Every unsettled field is listed, in the canonical order.
+        self.assertEqual(orders[0], list(facts.RESOLVED_FIELDS))
 
 
 class FactsAsOfTest(unittest.TestCase):

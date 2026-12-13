@@ -682,6 +682,30 @@ class OperatorPriceTest(unittest.TestCase):
         self.assertEqual(evidence[0]["source_kind"], "operator")
         self.assertEqual(evidence[0]["source_id"], "op-dev")
 
+    def test_a_manual_rows_price_is_dated_by_the_operators_evidence(self):
+        payload = self._payload(
+            source="manual", price_range="MXN 2,600,000",
+            created_at="2026-10-09T14:29:02+00:00",
+            updated_at="2026-12-13T00:22:07+00:00",
+        )
+        evidence = [e for e in payload["structured"]["fact_evidence"]
+                    if e.get("field") == "price_range"]
+        self.assertTrue(evidence)
+        # The row's write time is not evidence: any job touching the row updates
+        # it, which would re-key the review of an unchanged listing.
+        self.assertEqual(evidence[0]["observed_at"], "2026-10-09T14:29:02+00:00")
+
+    def test_a_verified_manual_row_is_dated_by_its_verification(self):
+        payload = self._payload(
+            source="manual", price_range="MXN 2,600,000",
+            last_verified="2026-10-19T14:51:42+00:00",
+            created_at="2026-10-09T14:29:02+00:00",
+            updated_at="2026-12-13T00:22:07+00:00",
+        )
+        evidence = [e for e in payload["structured"]["fact_evidence"]
+                    if e.get("field") == "price_range"]
+        self.assertEqual(evidence[0]["observed_at"], "2026-10-19T14:51:42+00:00")
+
     def test_an_extracted_price_wins_over_the_row(self):
         docs = [{"doc_type": "price_list", "drive_name": "lista.pdf",
                  "drive_file_id": "p1", "local_path": "/s/lista.pdf",

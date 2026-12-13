@@ -718,17 +718,22 @@ identity with `listing_review.build_packet` and reads the exact decision by
 `PublicationReviewBlocked` (a `ValueError` subclass carrying `decision`,
 `reason`, `input_hash`); `needs_evidence` and "no decision" block every automatic
 path and are allowed only by an operator with `allow_incomplete_review=True` and
-a non-empty `override_reason`; `approve`/`approve_with_omissions` are allowed,
-and an omitted field the payload still carries blocks. Every path that creates an
-approved revision or queues a consumer passes through it: `publish_listing` and
+a non-empty `override_reason`; `approve`/`approve_with_omissions` are allowed and
+return the **effective payload** — the reviewed candidate minus the fields the
+decision omitted, produced by `listing_review.apply_omissions` — so an omission
+is applied, not treated as a veto the candidate can never satisfy. Every path
+that creates an approved revision or queues a consumer passes through it:
+`publish_listing` and
 `publish_mcp` (which accept the override fields and carry them into the job),
 `queue_automatic_listing_update` and `queue_freshness_update` (which never
 override and return `review_blocked`), and the workers
 `complete_listing_publication`/`complete_mcp_publication` immediately before the
 revision is created (re-checking, so a review changed after queueing cannot slip
 through). `publication_revisions` gains additive `review_input_hash` /
-`review_decision` / `review_override_reason` (idempotent ALTER), recorded on every
-revision the boundary authorizes. The only other `publication_revisions` writers
+`review_decision` / `review_override_reason` / `review_omitted_fields`
+(idempotent ALTER), recorded on every revision the boundary authorizes; the last
+one names the fields the publication withheld, so the stored revision explains
+its own payload. The only other `publication_revisions` writers
 are receipt-only adapter calls (`wix_service.sync_development` and
 `payload_listing` call `db.record_publication` for the `wix`/`casamigo` target
 after a consumer write); they create no `mcp` approval, are invoked only from an
@@ -761,10 +766,16 @@ Rules:
    `allow_incomplete_review=True` and a non-empty `override_reason`, recorded.
 4. No decision for this input → blocked for every automatic path; an operator
    may proceed only with the same explicit override and reason.
-5. `approve` / `approve_with_omissions` → allowed. A field the review omitted must
-   be absent from the payload; if it is present with a value, block.
-6. Every created revision records `review_input_hash`, `review_decision` and any
-   `review_override_reason` (additive columns on `publication_revisions`).
+5. `approve` / `approve_with_omissions` → allowed. The published payload is the
+   reviewed candidate **minus** the fields the decision omits
+   (`listing_review.apply_omissions`, §3f); the boundary no longer refuses
+   because an omitted field is present. It refuses when the decision names a
+   field it cannot locate in the payload (a review instruction it would
+   silently ignore).
+6. Every created revision records `review_input_hash`, `review_decision`, any
+   `review_override_reason`, and `review_omitted_fields` — the fields the
+   publication withheld, beside the review identity (additive columns on
+   `publication_revisions`).
 7. The worker re-checks the boundary immediately before creating the revision, so
    a review changed after queueing cannot slip through.
 8. No adapter or script may create an approved revision another way. Audit every
@@ -778,8 +789,57 @@ success. The freshness path, which asserts no new fact, still passes only when
 its decision is `approve`/`approve_with_omissions` or the same explicit operator
 override applies.
 
+**Omission application (measured 2026-12-12).** An `omit` is part of the
+authorisation, not a veto: the reviewer said "this value is not supported, do not
+publish it", and the candidate keeps that value from the approved revision
+(`candidate_basis.kept_pending_review`), so a boundary that refused while the field was
+present could never be satisfied. Read-only census before the change: of 119 live
+linked listings with documents, 42 passed, **37 were `approve_with_omissions`
+blocked by exactly this check** (`bedrooms_*`, `size_m2_*`, `price_range`,
+`currency`), 34 `needs_evidence`, 6 no decision. Rules:
+
+1. One function owns the transformation:
+   `listing_review.apply_omissions(payload, decision_payload) -> (effective,
+   removed)`. Pure (deep-copies its input) and idempotent on the payload; a
+   payload with no omissions is returned untouched.
+2. It removes only the fields the decision names with `action: "omit"`, after
+   `_canonical_field_name` (`structured.price_range` and `price_range` are one
+   field), from `structured`, the payload's top level and `development`. Naming
+   either bound of `bedrooms`, `size_m2` or `lot_area_m2` withholds both: a half
+   range is never published. `price` and `price_range` are one fact, and a price
+   whose `currency` is withheld has no denomination to publish, so the amount
+   goes with it.
+3. Absence propagates: `typed_facts` and `geography` are recomposed from the
+   reduced payload with the same `facts.typed_facts` / `places.geography`
+   builders the payload was composed with, and a derived key the recomposition
+   would restore (`typed_facts.price`, `geography.neighbourhood`) is dropped. An
+   omitted price therefore delivers as price-on-request with no amount; an
+   omitted size pair leaves no sizes. Nothing is invented.
+4. `assert_publishable` keeps its identity check against the **unmodified**
+   candidate (the hash the decision is stored under), returns
+   `effective_payload` and `omitted_fields`, and lets the caller write the
+   effective payload. It still refuses `refuse`, an unoverridden
+   `needs_evidence`, a missing decision, and a decision that names a field it
+   cannot locate (unless the reviewed packet itself showed that field, e.g. a
+   gate field the payload does not carry).
+5. Every publication path writes the effective payload: `publish_listing` and
+   the automatic chain through `complete_mcp_publication`, and the freshness
+   path, which republishes an approved revision and passes the revision's own
+   `review_input_hash` as the identity (`decision_input_hash`), requiring that
+   the payload it holds carries nothing further the decision omits. The revision
+   records `review_input_hash` and `review_omitted_fields` together.
+6. `refuse` and `needs_evidence` semantics are unchanged: neither is an omission
+   and neither is applied.
+
+Measured after the change (same rebuild, read-only): **79 publishable** (the 42
+unchanged, with identical hashes, plus all 37 that were blocked), 34
+`needs_evidence`, 6 no decision. What a human should look at: four of the 37
+withhold the price but still carry `price_per_sqm` (and `sonni` a price-history
+chart), and `delivery` is withheld from the payload for 19 of them, which removes
+the Delivery bullet the Wix writer builds from `development.delivery`.
+
 **Exit:** no entrypoint can publish a refused or unapproved revision, and the
-revision records which review authorized it.
+revision records which review authorized it and what the review withheld.
 
 ### 3d. Slice S9 — review the candidate that will be published
 
@@ -986,16 +1046,28 @@ Rules:
    (the corrected candidate). When the corrections do not change the packet — a
    typology-scope reading, or a correction equal to the current value — the two
    hashes are equal and the S9 identity is stored unchanged.
-4. The boundary is unchanged. `assert_publishable` still rebuilds the packet for
-   the payload being published and looks up `(dev_slug, input_hash,
+4. The boundary identity is unchanged. `assert_publishable` still rebuilds the
+   packet for the **unmodified** candidate and looks up `(dev_slug, input_hash,
    REVIEW_VERSION)` exactly. No slug-only match, no "latest decision", no skipped
    hash check, no new override. A later extraction, a changed source document, a
    different review version, a later reading for a field the review settled, or
    any other unreviewed change still moves the hash and blocks.
+   What changed is what the approval *authorises*: the review authorises a
+   payload, and an omission is applied to it. `assert_publishable` returns the
+   effective payload (`listing_review.apply_omissions`, §3c rule 5) and every
+   publication path writes that, so an `omit` is never a veto the candidate can
+   fail to satisfy. The revision records `review_omitted_fields` beside
+   `review_input_hash`, and the freshness path re-checks the approved payload
+   under the revision's recorded identity rather than a fresh hash of the
+   reduced payload.
 5. The packet carries `applied_readings` — the settled readings that entered the
    candidate (field, value, source, quote, reading version). It is the only part
    of the identity that covers a readable count, so removing it reopens the case
    above.
+6. The packet is evidence only (§3g-bis). No value in it may be stamped, defaulted
+   or ordered by the build clock or by the process's hash seed: two builds of the
+   same evidence, in any process, must produce one hash. A stored decision
+   authorizes its listing only because of that.
 
 **Tests:** `CorrectionAuthorizationTest` in `tests/test_listing_review.py`
 (census case; the corrected value is inside the identity; a non-moving correction
@@ -1083,6 +1155,102 @@ covers the `priceShape` field provisioning.
 **Exit:** the page for `aak-g01` states `MXN 2,600,000`, exact, unit, with the
 project price recorded as rejected; `acacia` states `From …` in both languages;
 no consumer infers a shape.
+
+### 3g-bis. Amendment (2026-12-13) — a fact never carries build time; the review identity is evidence only
+
+§3f made an approval authorize its own corrections, and §3g made the price a
+typed fact. Both depend on one property neither had: **the packet must be a
+function of the evidence alone.** It was not. Measured on the live catalogue:
+
+- `adhonai` and `casa-kaa` produced a different `typed_facts.price.observed_at` —
+  microseconds apart — on two consecutive builds of unchanged evidence, and
+  therefore a different `listing_review.build_packet(...)["input_hash"]`.
+  `db.commit_review(..., expected_input_hash=...)` refused with `ReviewConflict:
+  the reviewed candidate changed before its corrections could be committed`,
+  forever. Six live listings were blocked this way: `adhonai`, `aldea-muk`,
+  `bakaba`, `casa-kaa`, `galia`, `sonni`.
+- `aak-g01` produced five distinct review hashes across `PYTHONHASHSEED` 0–25 for
+  the same evidence; its stored prompt-4 decision reproduced under three seeds
+  and not under the others. A stored approval therefore authorized its listing
+  only by luck of the seed of the process that later asserted the boundary.
+
+Four separate paths put a non-evidence value into the identity:
+
+1. **The fact constructors stamped the clock.** `facts.PriceFact` and
+   `facts.AreaFact` defaulted `observed_at` to `_now()`, and
+   `build_price_fact`, `build_area_fact`, `typed_facts` and `delivery_fact`
+   defaulted to `now()`/`today()` when no evidence date was supplied.
+2. **The candidate re-typed a held price with the clock.** When
+   `catalog.build_candidate_payload` keeps the approved revision's `price_range`
+   (a currency held for review, or a fresh composition that lost the price), it
+   also keeps the typed fact. A legacy approved revision has no `structured.price`
+   to keep, so the retained string was re-typed through `facts.structured_price`
+   with no date — a fresh stamp on every build — and `_build_structured`'s
+   `price_range` display then differed from its typed fact on the next read.
+3. **A set made the output order hash-seeded.** `facts.RESOLVED_FIELDS` was a
+   `set`. `facts.resolve_facts` emits `unresolved` and `applied_readings` in its
+   iteration order, so both lists reordered per process.
+4. **An operator price was dated by the row's write time.** Its
+   `fact_evidence.observed_at` was `developments.updated_at`, which any job that
+   touches the row refreshes.
+
+Rules:
+
+1. **A fact's date is evidence, never build time.** No fact constructor, typed
+   view or delivery projection defaults a date to `now()`. `observed_at` stays
+   optional; a fact with no evidence date carries none, and `as_dict()` keeps
+   carrying it when it is known. `delivery_fact` only calls a plan past against
+   the payload's evidence date — with none, it makes no claim.
+2. **A retained value is typed from its evidence date.** The candidate builder
+   dates the kept `price_range` by the approved revision's evidence date (else
+   the composing payload's), through the same `facts.structured_price` builder.
+   A legacy approved revision with no `structured.price` therefore produces the
+   same typed fact on every build.
+3. **Order is fixed, not seeded.** `RESOLVED_FIELDS` is an ordered tuple and
+   `READABLE_FIELDS` a frozenset of it. The sequence is the one the catalogue's
+   approved prompt-4 decisions were taken under, so enforcing determinism did not
+   re-key them; it has no other meaning, and *reordering it re-keys every stored
+   decision* (append, never reorder).
+4. **A row's write time is not evidence.** An operator price observation is
+   dated by `last_verified`, else `created_at`, never `updated_at`.
+5. **Backstop, not substitute.** Nothing in `listing_review.input_hash` filters a
+   field to keep the check passing: the values above were removed at their source,
+   and an operator override enters the packet as evidence only (value, source
+   label, quote, actor — never its row's write times). The packet still carries no
+   build timestamp, and a real change — document content hash, extraction,
+   reading, override, gate, `PROMPT_VERSION`, place vocabulary — still moves the
+   hash. `db.commit_review`'s `expected_input_hash` check, `assert_publishable` and
+   the refusal semantics are unchanged.
+
+Measured effect: 111 prompt-4 decisions; rebuilding every candidate and calling
+`operations_service.assert_publishable` finds the stored decision for 107 of them
+(4 identities moved: three — `waye`, `polo-5ta`, `singular-dream` — were taken
+under a different hash seed and cannot be reproduced by any single fixed order,
+and `ikebana-boulevard-luxury-villa` carried the row's `updated_at`; all four need
+one re-review). Before the change, the same rebuild matched between 0 and 6 of 111
+depending on the process's hash seed — 0 in this one, 6 in the one that happened
+to share the review's seed. Of the 107 that now match, 42 pass the whole boundary;
+the other 65 are stopped by their own decision content (`needs_evidence`, or an
+`approve_with_omissions` field the payload still carries), not by identity. The
+six blocked listings were re-reviewed and committed; their decisions are now found
+by identity, and what still stops them is that same omission check — the reviewer
+omitted a field the candidate keeps from the approved revision (`price_range`,
+`size_m2_min/max`, `bedrooms_*`), a §3a/§3f content question that identity was
+masking.
+
+**Tests:** `tests/test_facts.py` (`FactDateTest`: a price/area/typed view with no
+evidence date carries none; a payload's own date is used when present;
+`ResolutionOrderTest`: the field order is fixed and two hash seeds produce the
+same lists), `tests/test_listing_review.py` (`HeldPriceIdentityTest`: three
+builds of a held price with no typed fact give one hash; the held price is dated
+by the document; a changed document md5, reading, override and prompt version each
+move the hash), `tests/test_extraction_versions.py` (the candidate re-types a
+legacy held price from evidence and is reproducible) and `tests/test_catalog.py`
+(an operator price is dated by the row's verification/creation, not its write
+time). All red before the change.
+
+**Exit:** a stored decision authorizes the same evidence in any process, and a
+listing whose price is held for review can be reviewed and commit.
 
 ### 3h. Slice S12 — the chain closes itself
 

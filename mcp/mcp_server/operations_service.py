@@ -1846,19 +1846,36 @@ def retry_job(job_id: int) -> dict:
 
 def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None,
                        allow_incomplete_review: bool = False,
-                       override_reason: str | None = None) -> dict:
-    """Block a payload no stored review authorizes; return what to record.
+                       override_reason: str | None = None,
+                       decision_input_hash: str | None = None) -> dict:
+    """Read the stored review that authorizes a payload; return what to publish.
 
-    Returns ``{"input_hash", "decision", "override_reason"}`` for the caller to
-    store on the revision. Raises `PublicationReviewBlocked` when the review for
-    this exact input is a refusal, an unoverridden `needs_evidence`, a missing
-    decision, or an `approve_with_omissions` whose omitted field is present in
-    the payload.
+    The identity check is against the **unmodified** candidate: the payload the
+    review was taken of, which is the hash the decision is stored under. An
+    `approve_with_omissions` does not block because the candidate still carries
+    an omitted value — an omission is part of the authorisation. The returned
+    `effective_payload` is the candidate minus the fields the decision omits,
+    and that is what every publication path writes.
+
+    `decision_input_hash` is for a caller that holds an already-approved
+    revision (the freshness path republishes the revision's own payload): the
+    recorded identity selects the decision, and the payload is then required to
+    carry nothing further the decision omits.
+
+    Returns ``{"input_hash", "decision", "override_reason", "effective_payload",
+    "omitted_fields"}`` for the caller to store on the revision. Raises
+    `PublicationReviewBlocked` when there is no decision, when it is a refusal,
+    when an unoverridden `needs_evidence` blocks, when the decision names a field
+    the payload cannot locate, or when a payload presented under a recorded
+    identity still carries a value that identity omits.
     """
     from . import listing_review
 
-    packet = listing_review.build_packet(dev_slug, payload=payload)
-    input_hash = packet["input_hash"]
+    supplied_identity = str(decision_input_hash or "").strip() or None
+    input_hash = supplied_identity
+    if not input_hash:
+        packet = listing_review.build_packet(dev_slug, payload=payload)
+        input_hash = packet["input_hash"]
     reason = str(override_reason or "").strip()
     override = bool(allow_incomplete_review) and bool(reason)
     stored = db.get_listing_review_decision(
@@ -1871,7 +1888,8 @@ def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None
                 reason="no listing review decision exists for the current input",
             )
         return {"input_hash": input_hash, "decision": "operator_override",
-                "override_reason": reason}
+                "override_reason": reason, "effective_payload": payload,
+                "omitted_fields": []}
 
     decision = str(stored.get("decision") or "")
     decision_payload = stored.get("payload") or {}
@@ -1888,17 +1906,35 @@ def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None
                            or "the review requires more evidence"),
             )
         return {"input_hash": input_hash, "decision": decision,
-                "override_reason": reason}
+                "override_reason": reason, "effective_payload": payload,
+                "omitted_fields": []}
     if decision in {"approve", "approve_with_omissions"}:
-        present = _omitted_fields_present(payload, decision_payload)
-        if present:
+        try:
+            effective, removed = listing_review.apply_omissions(
+                payload, decision_payload,
+                # A payload read from an approved revision was reduced by this
+                # same decision: its omitted names no longer have an address,
+                # which is the outcome we want, not an unresolvable one.
+                replay=supplied_identity is not None,
+            )
+        except listing_review.ReviewError as exc:
             raise PublicationReviewBlocked(
                 dev_slug, decision=decision, input_hash=input_hash,
-                reason=("the review omitted " + ", ".join(sorted(present))
-                        + " but the payload still carries a value"),
+                reason=str(exc),
+            ) from exc
+        if supplied_identity and removed:
+            # The revision was approved without these values already. Carrying
+            # one now means the approved payload is no longer the one that was
+            # authorised.
+            raise PublicationReviewBlocked(
+                dev_slug, decision=decision, input_hash=input_hash,
+                reason=("the approved payload still carries "
+                        + ", ".join(removed)
+                        + " which its review omitted"),
             )
         return {"input_hash": input_hash, "decision": decision,
-                "override_reason": None}
+                "override_reason": None, "effective_payload": effective,
+                "omitted_fields": removed}
     raise PublicationReviewBlocked(
         dev_slug, decision=decision or None, input_hash=input_hash,
         reason=f"unknown review decision {decision!r}",
@@ -1906,7 +1942,11 @@ def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None
 
 
 def _omitted_fields_present(payload: dict, decision_payload: dict) -> list[str]:
-    """Fields the review omitted that the payload still carries with a value."""
+    """Fields the review omitted that the payload still carries with a value.
+
+    Read-only measurement for reports and tests; publication applies the
+    omission with `listing_review.apply_omissions` instead of refusing.
+    """
     from . import listing_review
 
     fields = decision_payload.get("fields") if isinstance(decision_payload, dict) else None
@@ -2271,9 +2311,16 @@ def queue_freshness_update(dev_slug: str, *, source_revision: int,
 
     # §3c S8: a freshness pass adds no fact, but it still creates an approved
     # revision, so it needs an approving decision for the payload it republishes.
-    # The pass never carries an operator override.
+    # The pass never carries an operator override. The payload is the approved
+    # revision's own (already minus the review's omissions), so the identity is
+    # the one that revision recorded, not a fresh fingerprint of the reduced
+    # payload; the boundary then requires the payload to carry nothing further
+    # that decision omits.
     try:
-        assert_publishable(dev_slug, payload, actor=actor)
+        assert_publishable(
+            dev_slug, payload, actor=actor,
+            decision_input_hash=latest.get("review_input_hash"),
+        )
     except PublicationReviewBlocked as exc:
         return {"status": "review_blocked", "dev_slug": dev_slug,
                 "reason": exc.reason, "decision": exc.decision}
@@ -2682,9 +2729,12 @@ def complete_mcp_publication(job: dict) -> dict:
         allow_incomplete_review=bool(progress.get("allow_incomplete_review")),
         override_reason=progress.get("override_reason"),
     )
-    targets = _publication_delivery_targets(job["dev_slug"], draft["effective_payload"])
+    # §3c S8: the review authorises a payload. What is written is the candidate
+    # minus the fields the decision omits, never the raw candidate.
+    published_payload = review.get("effective_payload") or draft["effective_payload"]
+    targets = _publication_delivery_targets(job["dev_slug"], published_payload)
     created = db.create_publication_with_deliveries(
-        job["dev_slug"], "mcp", payload=draft["effective_payload"],
+        job["dev_slug"], "mcp", payload=published_payload,
         content_hash=draft["content_hash"], delivery_targets=targets,
         delivery_states=_publication_delivery_states(targets),
         delivery_errors=_publication_delivery_errors(targets),
@@ -2694,6 +2744,7 @@ def complete_mcp_publication(job: dict) -> dict:
         review_input_hash=review.get("input_hash"),
         review_decision=review.get("decision"),
         review_override_reason=review.get("override_reason"),
+        review_omitted_fields=review.get("omitted_fields") or [],
     )
     revision = created["revision"]
     db.update_publication_draft_status(draft["id"], "published")
@@ -2709,7 +2760,7 @@ def complete_mcp_publication(job: dict) -> dict:
     # what was published.
     try:
         from . import price_history
-        price_history.record(job["dev_slug"], draft["effective_payload"],
+        price_history.record(job["dev_slug"], published_payload,
                              approved_at=revision.get("created_at") or db._now(),
                              revision_id=revision.get("id"))
     except Exception:  # noqa: BLE001 - history must not fail a publication

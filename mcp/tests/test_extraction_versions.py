@@ -52,12 +52,14 @@ class _Base(unittest.TestCase):
 
     def _insert_document(self, *, drive_file_id="d1", md5="hash-1",
                          name="pricelist.pdf", doc_type="price_list",
-                         text="Two bedroom residences from 3,150,000 MXN.\n"):
+                         text="Two bedroom residences from 3,150,000 MXN.\n",
+                         modified_time="2026-11-19T10:00:00Z"):
         text_path = Path(self.dir.name) / f"{drive_file_id}.txt"
         text_path.write_text(text, encoding="utf-8")
         db.upsert_document({
             "dev_slug": self.slug, "drive_file_id": drive_file_id,
             "drive_name": name, "doc_type": doc_type, "md5": md5,
+            "modified_time": modified_time,
             "local_path": f"docs/{drive_file_id}.pdf",
             "text_path": str(text_path), "text_chars": len(text),
         })
@@ -278,6 +280,36 @@ class CandidateBuilderTest(_Base):
             {"size_m2_min", "size_m2_max"}
             & set(candidate["structured"]["candidate_basis"]["changed"]),
         )
+
+    def test_a_held_price_is_typed_from_evidence_not_the_build_clock(self):
+        """A legacy approved revision has no typed price; the kept string is
+        re-typed once, dated by the evidence, so the candidate is reproducible."""
+        self._insert_document(text="Two bedroom residences.\n")
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        # The evidence date is the document's, older than the row's creation.
+        db.get_conn().execute(
+            "UPDATE developments SET created_at='2026-01-01T00:00:00+00:00' "
+            "WHERE slug=?", (self.slug,),
+        )
+        db.get_conn().commit()
+        approved = self._fresh_payload()
+        # A pre-S11 approved revision: a display string, no typed fact.
+        approved["structured"].pop("price", None)
+        approved.pop("typed_facts", None)
+        self._approve(approved)
+
+        self._extract({"price_range": "200,000 USD", "currency": "USD"})
+        first = catalog.build_candidate_payload(self.slug)
+        second = catalog.build_candidate_payload(self.slug)
+
+        kept = self._kept(first)
+        self.assertEqual(kept.get("price_range"), "currency_change_pending_review")
+        price = first["structured"]["price"]
+        self.assertEqual(price["raw"], "3,150,000 MXN")
+        self.assertEqual(price["observed_at"], "2026-11-19")
+        self.assertEqual(price["observed_at"], second["structured"]["price"]["observed_at"])
+        self.assertEqual(first["structured"]["price"],
+                         second["structured"]["price"])
 
     def test_a_currency_change_is_held_and_holds_the_price(self):
         """A pinned currency never moves, nor does the amount pinned with it."""

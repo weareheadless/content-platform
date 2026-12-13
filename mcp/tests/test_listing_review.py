@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, facts, listing_review, operations_service
+from mcp_server import catalog, config, db, extract_info, facts, listing_review, operations_service
 
 SOURCES = [{
     "document_id": "d1",
@@ -707,6 +707,166 @@ class QueueTest(unittest.TestCase):
         complete.assert_not_called()
 
 
+class HeldPriceIdentityTest(unittest.TestCase):
+    """A fact never carries the build clock, so the review identity is evidence.
+
+    The live defect: six listings keep `price_range` from an approved revision
+    that predates the typed price (the price is held for a currency change, or
+    the fresh composition lost it). Re-typing that string at read time stamped
+    it with `now()`, so two builds of the same evidence produced two review
+    hashes and `db.commit_review` refused forever with `ReviewConflict`.
+    """
+
+    SLUG = "held"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": self.SLUG, "name": "Held",
+             "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.get_conn().execute(
+            "UPDATE developments SET created_at='2026-01-01T00:00:00+00:00' "
+            "WHERE slug=?", (self.SLUG,),
+        )
+        db.get_conn().commit()
+        db.update_development_fields(self.SLUG, {"data_state": "current"})
+        self.text_path = Path(self.dir.name) / "pricelist.txt"
+        self.text_path.write_text(
+            "Two bedroom residences from 3,150,000 MXN.\n", encoding="utf-8")
+        db.upsert_document({
+            "dev_slug": self.SLUG, "drive_file_id": "d1",
+            "drive_name": "pricelist.pdf", "doc_type": "price_list",
+            "md5": "hash-1", "modified_time": "2026-11-19T10:00:00Z",
+            "local_path": "docs/pricelist.pdf", "text_path": str(self.text_path),
+            "text_chars": 46,
+        })
+        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        # A pre-S11 approved revision: the display string, no typed price.
+        approved = catalog.build_payload(
+            db.get_development(self.SLUG), include_published=False)
+        approved["structured"].pop("price", None)
+        approved.pop("typed_facts", None)
+        self._approve(approved)
+        # A currency move holds the price from the approved revision; the fresh
+        # composition therefore carries no typed price of its own.
+        self._extract({"price_range": "200,000 USD", "currency": "USD"})
+
+    def _extract(self, data):
+        extract_info.store_extraction(
+            self.SLUG, "d1", "price_list", data, "test-model")
+
+    def _approve(self, payload):
+        conn = db.get_conn()
+        now = db._now()
+        cur = conn.execute(
+            """INSERT INTO publication_drafts
+               (dev_slug, target, revision, generated_payload_json, overrides_json,
+                effective_payload_json, validation_json, content_hash, status,
+                created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.SLUG, "mcp", 1, "{}", "{}", json.dumps(payload),
+             "{}", "hash-1", "published", now, now),
+        )
+        conn.execute(
+            """INSERT INTO publication_revisions
+               (dev_slug, target, draft_id, draft_revision, content_hash,
+                payload_json, status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (self.SLUG, "mcp", cur.lastrowid, 1, "hash-1",
+             json.dumps(payload, sort_keys=True), "succeeded", now),
+        )
+        conn.commit()
+
+    def _candidate(self):
+        return operations_service.build_mcp_generated_payload(self.SLUG)
+
+    def _packet(self, payload=None):
+        return listing_review.build_packet(
+            self.SLUG, payload=payload if payload is not None else self._candidate())
+
+    def test_a_held_price_produces_one_hash_across_three_builds(self):
+        candidate = self._candidate()
+        kept = {item["field"]: item["reason"] for item in
+                candidate["structured"]["candidate_basis"]["kept_pending_review"]}
+        self.assertEqual(kept.get("price_range"),
+                         "currency_change_pending_review")
+        self.assertEqual(candidate["structured"]["price"]["source_kind"],
+                         "legacy_payload")
+
+        packets = [self._packet() for _ in range(3)]
+        hashes = {packet["input_hash"] for packet in packets}
+        self.assertEqual(len(hashes), 1, packets[0]["typed_facts"]["price"])
+
+    def test_the_held_price_is_dated_by_evidence_not_by_the_build(self):
+        packet = self._packet()
+        price = packet["typed_facts"]["price"]
+        self.assertEqual(price["observed_at"], packet["as_of"])
+        # The evidence date is the source document's, and it is a date: a build
+        # timestamp (which carries a time) would be the defect.
+        self.assertEqual(packet["as_of"], "2026-11-19")
+        self.assertEqual(len(str(price["observed_at"])), 10)
+
+    def test_a_changed_document_moves_the_hash(self):
+        before = self._packet()["input_hash"]
+        db.upsert_document({
+            "dev_slug": self.SLUG, "drive_file_id": "d1",
+            "drive_name": "pricelist.pdf", "doc_type": "price_list",
+            "md5": "hash-2", "modified_time": "2026-11-19T10:00:00Z",
+            "local_path": "docs/pricelist.pdf", "text_path": str(self.text_path),
+            "text_chars": 46,
+        })
+        self.assertNotEqual(before, self._packet()["input_hash"])
+
+    def test_a_changed_reading_moves_the_hash(self):
+        before = self._packet()["input_hash"]
+        payload = self._candidate()
+        payload["structured"]["applied_readings"] = [{
+            "field": "bathrooms", "value": 3, "source": "brochure.pdf",
+            "quote": "Unit 3 is available", "reading_version": "listing-reading-1",
+        }]
+        self.assertNotEqual(before, listing_review.build_packet(
+            self.SLUG, payload=payload)["input_hash"])
+
+    def test_a_changed_override_moves_the_hash(self):
+        before = self._packet()["input_hash"]
+        payload = self._candidate()
+        payload["structured"]["manual_fact_overrides"] = {
+            "bathrooms": {"value": 3, "source_label": "operator"},
+        }
+        self.assertNotEqual(before, listing_review.build_packet(
+            self.SLUG, payload=payload)["input_hash"])
+
+    def test_an_overrides_write_time_does_not_move_the_hash(self):
+        payload = self._candidate()
+        payload["structured"]["manual_fact_overrides"] = {
+            "bathrooms": {"value": 3, "source_label": "operator",
+                          "source_quote": "3 bathrooms",
+                          "created_at": "2026-11-01T00:00:00+00:00",
+                          "updated_at": "2026-11-19T00:00:00+00:00"},
+        }
+        first = listing_review.build_packet(self.SLUG, payload=payload)["input_hash"]
+        payload["structured"]["manual_fact_overrides"]["bathrooms"]["updated_at"] = \
+            "2026-12-13T00:00:00+00:00"
+        self.assertEqual(first, listing_review.build_packet(
+            self.SLUG, payload=payload)["input_hash"])
+
+    def test_a_changed_prompt_version_moves_the_hash(self):
+        before = self._packet()["input_hash"]
+        with mock.patch.object(listing_review, "PROMPT_VERSION",
+                               "listing-review-prompt-5"):
+            after = self._packet()["input_hash"]
+        self.assertNotEqual(before, after)
+
+
 class ApplyReadingsTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -1259,6 +1419,139 @@ class CorrectionAuthorizationTest(unittest.TestCase):
         # Nothing is stored: not the decision, not the reading.
         self.assertEqual(db.list_listing_review_decisions(), [])
         self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+
+class OmissionTest(unittest.TestCase):
+    """§3c S8: the transform that turns a reviewed candidate into its payload.
+
+    Pure, no database: the same payload in gives the same payload out, and the
+    input is never mutated.
+    """
+
+    def _payload(self):
+        return {
+            "dev_slug": "d",
+            "price_range": "100 - 200 MXN",
+            "size_m2_min": 50,
+            "size_m2_max": 80,
+            "structured": {
+                "price": {"shape": "range", "currency": "MXN",
+                          "amount_min": 100, "amount_max": 200,
+                          "raw": "100 - 200 MXN"},
+                "price_range": "100 - 200 MXN",
+                "currency": "MXN",
+                "currency_source": "document",
+                "size_m2_min": 50,
+                "size_m2_max": 80,
+                "lot_area_m2_min": None,
+                "lot_area_m2_max": None,
+                "bedrooms_min": 1,
+                "bedrooms_max": 2,
+                "bathrooms": 2,
+                "description": "A residential development.",
+                "unresolved": [],
+            },
+            "development": {
+                "price_range": "100 - 200 MXN",
+                "zone": "Tulum",
+                "delivery": "2027",
+                "property_type": "Condo",
+            },
+            "typed_facts": {
+                "as_of": "2026-01-01",
+                "price": {"shape": "range", "currency": "MXN",
+                          "amount_min": 100.0, "amount_max": 200.0},
+                "price_status": "stated",
+                "areas": [{"kind": "unspecified", "min": 50, "max": 80}],
+                "delivery": {"planned": "2027"},
+            },
+            "geography": {
+                "neighbourhood": "Centro", "zone": "Tulum",
+                "raw": {"zone": "Tulum"},
+            },
+        }
+
+    def _decision(self, *names):
+        return {"decision": "approve_with_omissions",
+                "fields": [{"name": name, "action": "omit",
+                            "reason_code": "conflict"} for name in names]}
+
+    def test_no_omission_returns_the_same_payload(self):
+        payload = self._payload()
+        for decision in ({"decision": "approve"}, {"fields": []}):
+            effective, removed = listing_review.apply_omissions(payload, decision)
+            self.assertIs(effective, payload)
+            self.assertEqual(removed, [])
+
+    def test_the_transform_is_pure_and_idempotent(self):
+        payload = self._payload()
+        before = json.dumps(payload, sort_keys=True)
+        effective, removed = listing_review.apply_omissions(
+            payload, self._decision("price_range", "bedrooms_min"))
+        self.assertEqual(json.dumps(payload, sort_keys=True), before)
+        self.assertEqual(removed, ["bedrooms_max", "bedrooms_min",
+                                   "price", "price_range"])
+        again, removed_again = listing_review.apply_omissions(
+            effective, self._decision("price_range", "bedrooms_min"), replay=True)
+        self.assertEqual(again, effective)
+        self.assertEqual(removed_again, [])
+
+    def test_a_named_bound_withholds_both_bounds(self):
+        effective, removed = listing_review.apply_omissions(
+            self._payload(), self._decision("size_m2_max"))
+        self.assertEqual(removed, ["size_m2_max", "size_m2_min"])
+        for container in (effective["structured"], effective):
+            self.assertNotIn("size_m2_min", container)
+            self.assertNotIn("size_m2_max", container)
+        self.assertEqual(
+            [area for area in effective["typed_facts"]["areas"]
+             if area.get("kind") == "unspecified"], [])
+
+    def test_the_price_fact_is_withheld_wherever_it_is_carried(self):
+        effective, _ = listing_review.apply_omissions(
+            self._payload(), self._decision("price_range"))
+        self.assertNotIn("price_range", effective["structured"])
+        self.assertNotIn("price", effective["structured"])
+        self.assertNotIn("price_range", effective)
+        self.assertNotIn("price_range", effective["development"])
+        self.assertNotIn("price", effective["typed_facts"])
+        self.assertEqual(effective["typed_facts"]["price_status"], "on_request")
+
+    def test_a_withheld_currency_withholds_the_amount(self):
+        effective, removed = listing_review.apply_omissions(
+            self._payload(), self._decision("currency"))
+        self.assertEqual(removed, ["currency", "currency_source",
+                                   "price", "price_range"])
+        self.assertNotIn("currency", effective["structured"])
+        self.assertNotIn("currency_source", effective["structured"])
+        self.assertNotIn("price", effective["typed_facts"])
+
+    def test_a_derived_only_field_is_withheld_from_its_block(self):
+        effective, removed = listing_review.apply_omissions(
+            self._payload(),
+            self._decision("neighbourhood", "delivery", "delivery.planned"))
+        self.assertEqual(removed, ["delivery", "delivery.planned",
+                                   "neighbourhood"])
+        self.assertNotIn("neighbourhood", effective["geography"])
+        self.assertNotIn("delivery", effective["development"])
+        self.assertNotIn("delivery", effective["typed_facts"])
+
+    def test_an_unaddressable_name_is_refused(self):
+        with self.assertRaises(listing_review.OmissionUnresolved) as caught:
+            listing_review.apply_omissions(
+                self._payload(), self._decision("bedroom_count"))
+        self.assertEqual(caught.exception.names, ["bedroom_count"])
+
+    def test_a_field_the_reviewed_packet_showed_is_not_refused(self):
+        decision = self._decision("location_coordinates")
+        decision["packet"] = {"gates": [{
+            "code": "location_optional",
+            "field": "development.location_coordinates",
+        }]}
+        effective, removed = listing_review.apply_omissions(
+            self._payload(), decision)
+        self.assertEqual(removed, [])
+        self.assertEqual(effective, self._payload())
 
 
 if __name__ == "__main__":

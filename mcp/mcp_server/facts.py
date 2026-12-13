@@ -26,8 +26,8 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime
 
 from . import normalize
 
@@ -37,12 +37,23 @@ READING_VERSION = "listing-reading-1"
 # Fields a settled reading may override on the resolved payload. Price and
 # currency are deliberately excluded: they carry basis and currency risk and
 # belong to the audited correction path (WP3), not to a size/bedroom reading.
-READABLE_FIELDS = {
-    "size_m2_min", "size_m2_max",
-    "lot_area_m2_min", "lot_area_m2_max",
-    "bedrooms_min", "bedrooms_max",
-    "bathrooms", "garage_spaces",
-}
+#
+# This is an ordered tuple, not a set. `resolve_facts` emits `unresolved` and
+# `applied_readings` in this order, and both lists are review-identity material:
+# iterating a set made their order depend on the process's string-hash seed, so
+# the same evidence produced a different review hash in a different process and
+# a stored approval stopped authorizing its own listing.
+#
+# The exact sequence is the one the catalogue's approved prompt-4 decisions were
+# taken under (measured from their stored packets), so making the order fixed did
+# not re-key 108 live approvals. It carries no other meaning: it is arbitrary but
+# constant, and *changing it re-keys every stored review decision*. Append a new
+# field; never reorder these.
+RESOLVED_FIELDS = (
+    "bedrooms_max", "size_m2_min", "lot_area_m2_min", "garage_spaces",
+    "size_m2_max", "lot_area_m2_max", "bedrooms_min", "bathrooms",
+)
+READABLE_FIELDS = frozenset(RESOLVED_FIELDS)
 
 # Scopes a settled reading may be written at. The coarse `SCOPES` enums plus the
 # concrete typologies `observation_scope` derives, so a typology reading can be
@@ -137,10 +148,6 @@ _PRICE_BASIS_PATTERNS = (
     ("monthly", re.compile(
         r"(?i)\b(monthly|mensual|per\s*month|por\s*mes|/\s*mes|renta\s*mensual)\b")),
 )
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _as_date(value) -> str | None:
@@ -262,7 +269,9 @@ class PriceFact:
     subject: str | None = None
     source: str | None = None
     issued_at: str | None = None
-    observed_at: str = field(default_factory=_now)
+    # A fact's date is evidence, never build time. When no source supplies one
+    # the fact carries no date, so its fingerprint cannot move on its own.
+    observed_at: str | None = None
     evidence: tuple = ()
     # S11: what the amount is (exact/from/range/...) and what it is about
     # (a development or one unit). Additive defaults keep every existing caller
@@ -304,7 +313,8 @@ class AreaFact:
     scope: str = "development"
     unit: str = "m2"
     source: str | None = None
-    observed_at: str = field(default_factory=_now)
+    # Same rule as `PriceFact`: no evidence date, no date.
+    observed_at: str | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -402,8 +412,13 @@ def build_price_fact(raw, *, currency: str | None = None,
     `shape` is typed here and nowhere else (S11). `subject_kind` and
     `source_kind` label the observation so the resolver can refuse an amount
     whose scope cannot describe the listing's subject.
+
+    `observed_at` is the date the *source* states or was last modified. It is
+    never defaulted to the build clock: a fact without evidence of when it was
+    observed carries no date, so the review identity of unchanged evidence
+    cannot move between builds.
     """
-    observed = observed_at or _now()
+    observed = observed_at
     text = str(raw or "").strip() or None
     shape = price_shape(text)
     if not text:
@@ -489,7 +504,7 @@ def build_area_fact(kind: str, minimum, maximum, *, scope: str = "development",
         maximum=_number(maximum),
         scope=scope,
         source=source,
-        observed_at=observed_at or _now(),
+        observed_at=observed_at,
     )
 
 
@@ -540,11 +555,17 @@ def delivery_fact(dev: dict, *, as_of: str | None = None) -> dict:
     `normalize.parse_delivery` derives "ready" from a past date. That is a useful
     scheduling signal and not proof that the building was delivered, so the typed
     fact keeps the plan and the evidence apart.
+
+    "Past" is measured against the payload's evidence date. Without one there is
+    no date and no verdict: the build clock never decides that a planned delivery
+    is late.
     """
     raw = str(dev.get("delivery") or "").strip() or None
     planned, state = normalize.parse_delivery(raw)
-    today = as_of or datetime.now(timezone.utc).date().isoformat()
-    planned_in_past = bool(planned and planned[:10] <= str(today)[:10])
+    today = as_of
+    planned_in_past = bool(
+        planned and today and planned[:10] <= str(today)[:10]
+    )
     issues = []
     if planned_in_past:
         issues.append({
@@ -1148,12 +1169,17 @@ def price_display(price) -> str | None:
                         price.get("currency"))
 
 
-def structured_price(structured: dict | None, *, subject_kind: str | None = None) -> dict:
+def structured_price(structured: dict | None, *, subject_kind: str | None = None,
+                     as_of: str | None = None) -> dict:
     """The typed price of a payload, from `structured.price` alone.
 
     A payload stored before S11 has no typed fact; for those the one builder
     reads the legacy display string once, so an adapter never re-parses it.
     New code reads `structured["price"]` and nothing else.
+
+    `as_of` is the payload's own evidence date. A re-typed legacy amount is
+    dated by it (or by `structured["as_of"]`), never by the build clock: the
+    same payload must type the same fact on every build.
     """
     structured = structured or {}
     price = structured.get("price")
@@ -1184,6 +1210,7 @@ def structured_price(structured: dict | None, *, subject_kind: str | None = None
         listing_type=structured.get("listing_type"),
         subject_kind=subject_kind,
         source_kind="legacy_payload",
+        observed_at=as_of or structured.get("as_of"),
     ).as_dict()
     fact["reason"] = None
     return fact
@@ -1195,9 +1222,9 @@ def structured_price(structured: dict | None, *, subject_kind: str | None = None
 # projection of its output.
 # ---------------------------------------------------------------------------
 
-# Fields the resolver settles. Kept equal to the readable fields so the catalogue
-# and the reading write-path agree on what "one value" means.
-RESOLVED_FIELDS = READABLE_FIELDS
+# Fields the resolver settles: `RESOLVED_FIELDS` above, in that order. They stay
+# equal to the readable fields so the catalogue and the reading write-path agree
+# on what "one value" means.
 
 # Fields that must be resolved as a pair: either both are resolved or both are
 # withheld, so no half-applied range is ever emitted.
@@ -1473,18 +1500,24 @@ def validate_resolved_set(values: dict | None) -> list[str]:
 
 def typed_facts(structured: dict | None, dev: dict | None = None, *,
                 as_of: str | None = None, source: str | None = None) -> dict:
-    """Assemble the typed view of one development's published facts."""
+    """Assemble the typed view of one development's published facts.
+
+    `as_of` is the evidence date of the payload (the newest source modification,
+    or an explicit date from a scheduled event). Nothing here is stamped with the
+    build clock: without an evidence date a fact carries no date at all, so the
+    same payload types the same facts on every build.
+    """
     structured = structured or {}
     dev = dev or {}
-    observed = as_of or _now()
+    observed = as_of or structured.get("as_of") or None
 
     # The typed price is read, never re-derived from a second parse: a payload
     # composed after S11 carries `structured.price`, and a legacy payload is
-    # typed once here by the one builder.
+    # typed once here by the one builder, dated by the payload's evidence.
     if not structured.get("price") and dev.get("price_range") \
             and not structured.get("price_range"):
         structured = {**structured, "price_range": dev.get("price_range")}
-    price = structured_price(structured)
+    price = structured_price(structured, as_of=observed)
     price = {**price, "observed_at": price.get("observed_at") or observed}
 
     areas = []
@@ -1511,7 +1544,7 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
         "price_status": price.get("status"),
         "areas": [fact.as_dict() for fact in areas],
         "area_issues": area_issues(areas),
-        "delivery": delivery_fact(dev, as_of=as_of),
+        "delivery": delivery_fact(dev, as_of=observed),
         "conflicts": normalize_conflicts(structured.get("fact_conflicts")),
         "property_type": {"raw": raw_type, "canonical": canonical_type},
     }

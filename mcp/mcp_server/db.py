@@ -845,6 +845,10 @@ def init_db() -> None:
             review_input_hash      TEXT,
             review_decision        TEXT,
             review_override_reason TEXT,
+            -- The fields the review omitted and the publication therefore
+            -- withheld (§3c S8). The revision's payload is the reviewed
+            -- candidate minus these, so the row explains its own payload.
+            review_omitted_fields  TEXT,
             created_at      TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_publication_revisions_dev
@@ -1402,7 +1406,7 @@ def init_db() -> None:
     revision_cols = {r[1] for r in conn.execute(
         "PRAGMA table_info(publication_revisions)").fetchall()}
     for column in ("review_input_hash", "review_decision",
-                   "review_override_reason"):
+                   "review_override_reason", "review_omitted_fields"):
         if revision_cols and column not in revision_cols:
             conn.execute(
                 f"ALTER TABLE publication_revisions ADD COLUMN {column} TEXT")
@@ -6465,6 +6469,8 @@ def get_publication_revision(dev_slug: str, target: str, *, draft_id: int,
         return None
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
+    result["review_omitted_fields"] = _decode_json(
+        result.get("review_omitted_fields")) or []
     return result
 
 
@@ -6578,6 +6584,8 @@ def get_latest_publication_revision(dev_slug: str, target: str, *,
         return None
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
+    result["review_omitted_fields"] = _decode_json(
+        result.get("review_omitted_fields")) or []
     return result
 
 
@@ -6608,7 +6616,8 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
                                  error: str | None, now: str,
                                  review_input_hash: str | None = None,
                                  review_decision: str | None = None,
-                                 review_override_reason: str | None = None
+                                 review_override_reason: str | None = None,
+                                 review_omitted_fields: list | None = None,
                                  ) -> sqlite3.Row:
     """Insert one revision on an open transaction, reusing an exact one."""
     existing = conn.execute(
@@ -6625,13 +6634,15 @@ def _insert_publication_revision(conn: sqlite3.Connection, dev_slug: str,
            (dev_slug, target, draft_id, draft_revision, content_hash, payload_json,
             status, remote_item_id, remote_revision, requested_by, job_id,
             error, published_at, created_at,
-            review_input_hash, review_decision, review_override_reason)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            review_input_hash, review_decision, review_override_reason,
+            review_omitted_fields)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (dev_slug, target, draft_id, draft_revision, content_hash,
          json.dumps(payload, sort_keys=True), status, remote_item_id,
          remote_revision, requested_by, job_id, error,
          now if status == "succeeded" else None, now,
-         review_input_hash, review_decision, review_override_reason),
+         review_input_hash, review_decision, review_override_reason,
+         json.dumps(list(review_omitted_fields or []))),
     )
     return conn.execute(
         "SELECT * FROM publication_revisions WHERE id=?", (cur.lastrowid,),
@@ -6653,7 +6664,8 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                                        error: str | None = None,
                                        review_input_hash: str | None = None,
                                        review_decision: str | None = None,
-                                       review_override_reason: str | None = None
+                                       review_override_reason: str | None = None,
+                                       review_omitted_fields: list | None = None,
                                        ) -> dict:
     """Create a revision and one delivery obligation per target, atomically.
 
@@ -6693,6 +6705,7 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                 review_input_hash=review_input_hash,
                 review_decision=review_decision,
                 review_override_reason=review_override_reason,
+                review_omitted_fields=review_omitted_fields,
             )
         else:
             latest = conn.execute(
@@ -6723,6 +6736,7 @@ def create_publication_with_deliveries(dev_slug: str, target: str, *,
                 review_input_hash=review_input_hash,
                 review_decision=review_decision,
                 review_override_reason=review_override_reason,
+                review_omitted_fields=review_omitted_fields,
             )
         _insert_deliveries(conn, dev_slug, row["id"], delivery_targets,
                            states=states, errors=errors, now=now)

@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import catalog, config, db, extract_info, job_service
-from mcp_server import listing_review, operations_service, wix_service
+from mcp_server import facts, listing_review, operations_service, wix_service
 
 
 class _Base(unittest.TestCase):
@@ -266,18 +266,117 @@ class ApprovalTest(_Base):
         self.assertEqual(revision["review_decision"], "approve")
         self.assertIsNone(revision["review_override_reason"])
 
-    def test_an_omitted_field_present_in_the_payload_blocks(self):
+
+class OmissionAuthorizationTest(_Base):
+    """§3c S8: an omission is part of the authorisation, not a veto.
+
+    The reviewer's `omit` means "do not publish this value". The candidate keeps
+    an approved value for a fact the fresh composition withheld, so a boundary
+    that refused while the omitted field was present could never be satisfied:
+    the review had to approve a payload nobody could produce. The published
+    payload is now the reviewed candidate minus the omitted fields.
+    """
+
+    def _publish(self, fields, *, decision="approve_with_omissions"):
         draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self.assertIsNotNone(draft["effective_payload"]["structured"].get("price_range"))
+        input_hash = self._decision(draft["effective_payload"], decision, fields=fields)
+        queued = operations_service.publish_listing(
+            self.slug, confirmation="publish-listing:alpha", actor="test")
+        self.assertEqual(queued["status"], "queued")
+        with mock.patch.object(
+                operations_service.investment_analysis_service, "run_stage",
+                return_value={"status": "reused"}):
+            operations_service.complete_listing_publication(
+                db.get_job(queued["job"]["id"]))
+        job_service.succeed(queued["job"]["id"])
+        return draft, input_hash, db.get_latest_publication_revision(
+            self.slug, "mcp")
+
+    def _size_readings(self):
+        for field, value in (("size_m2_min", 50), ("size_m2_max", 80)):
+            db.save_fact_reading({
+                "dev_slug": self.slug, "field_name": field, "scope": "development",
+                "value": value, "source_label": "operator", "method": "operator",
+                "source_quote": "operator verified the built area",
+                "reading_version": facts.READING_VERSION,
+            })
+
+    def test_an_omitted_field_is_withheld_from_the_published_payload(self):
+        draft, input_hash, revision = self._publish([
+            {"name": "price_range", "action": "omit", "reason_code": "price_review"},
+        ])
+        # The candidate still carries it: that is the whole point.
+        self.assertIsNotNone(
+            draft["effective_payload"]["structured"].get("price_range"))
+        payload = revision["payload"]
+        self.assertNotIn("price_range", payload["structured"])
+        self.assertNotIn("price", payload["structured"])
+        self.assertNotIn("price_range", payload)
+        self.assertNotIn("price_range", payload["development"])
+        # The price fact is withheld from the payload; the typed view says so
+        # without carrying an amount.
+        self.assertNotIn("price", payload["typed_facts"])
+        self.assertEqual(payload["typed_facts"]["price_status"], "on_request")
+        self.assertIsNone(payload["typed_facts"].get("price"))
+        self.assertEqual(revision["review_input_hash"], input_hash)
+        self.assertEqual(revision["review_decision"], "approve_with_omissions")
+        self.assertEqual(
+            revision["review_omitted_fields"], ["price", "price_range"])
+
+    def test_a_named_bound_withholds_both_bounds(self):
+        self._size_readings()
+        draft, _, revision = self._publish([
+            {"name": "size_m2_max", "action": "omit", "reason_code": "conflict"},
+        ])
+        candidate = draft["effective_payload"]
+        self.assertEqual(candidate["structured"]["size_m2_min"], 50)
+        self.assertEqual(candidate["structured"]["size_m2_max"], 80)
+        payload = revision["payload"]
+        for container in (payload["structured"], payload):
+            self.assertNotIn("size_m2_min", container)
+            self.assertNotIn("size_m2_max", container)
+        self.assertEqual(
+            revision["review_omitted_fields"], ["size_m2_max", "size_m2_min"])
+        # The typed view is recomposed, not left holding the pair.
+        self.assertEqual(
+            [area for area in payload["typed_facts"]["areas"]
+             if area.get("kind") == "unspecified"], [])
+
+    def test_the_published_payload_cannot_carry_an_omitted_field(self):
+        _, input_hash, revision = self._publish([
+            {"name": "price_range", "action": "omit", "reason_code": "price_review"},
+        ])
+        published = revision["payload"]
+        # Replaying the decision on the approved payload removes nothing: the
+        # check is structural, not a message.
+        review = operations_service.assert_publishable(
+            self.slug, published, actor="test",
+            decision_input_hash=input_hash,
+        )
+        self.assertEqual(review["effective_payload"], published)
+        self.assertEqual(review["omitted_fields"], [])
+
+        tampered = json.loads(json.dumps(published))
+        tampered["structured"]["price_range"] = "999,000 USD"
+        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
+            operations_service.assert_publishable(
+                self.slug, tampered, actor="test",
+                decision_input_hash=input_hash,
+            )
+        self.assertIn("price_range", caught.exception.reason)
+
+    def test_an_omission_the_payload_cannot_locate_blocks(self):
+        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
         self._decision(
             draft["effective_payload"], "approve_with_omissions",
-            fields=[{"name": "price_range", "action": "omit",
-                     "reason_code": "price_review"}],
+            fields=[{"name": "bedroom_count", "action": "omit",
+                     "reason_code": "conflict"}],
         )
         with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
             operations_service.publish_listing(
                 self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertIn("price_range", caught.exception.reason)
+        self.assertIn("bedroom_count", caught.exception.reason)
+        self.assertEqual(self._revisions(), 0)
 
     def test_an_omitted_field_absent_from_the_payload_is_allowed(self):
         draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
@@ -289,6 +388,19 @@ class ApprovalTest(_Base):
         queued = operations_service.publish_listing(
             self.slug, confirmation="publish-listing:alpha", actor="test")
         self.assertEqual(queued["status"], "queued")
+
+    def test_the_freshness_path_republishes_the_withheld_payload(self):
+        self._link()
+        _, input_hash, revision = self._publish([
+            {"name": "price_range", "action": "omit", "reason_code": "price_review"},
+        ])
+        result = operations_service.queue_freshness_update(
+            self.slug, source_revision=revision["id"], freshness_state="stale")
+        self.assertEqual(result["status"], "queued")
+        # The new draft is the approved payload, unchanged: the freshness pass
+        # adds no fact and resurrects no omission.
+        draft = db.get_publication_draft(self.slug, "mcp")
+        self.assertEqual(draft["effective_payload"], revision["payload"])
 
 
 class FreshnessBoundaryTest(_Base):

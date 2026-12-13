@@ -1173,12 +1173,22 @@ def build_candidate_payload(dev_slug: str) -> dict:
             if isinstance(approved_price, dict) and approved_price.get("shape"):
                 structured["price"] = dict(approved_price)
             else:
+                # A legacy approved revision has no typed price. Re-typing the
+                # retained string is part of the candidate, so it is dated by the
+                # payload's evidence (the approved revision's date when it has
+                # one, else this composition's), never by the build clock: a
+                # clock here moved the review identity of unchanged evidence and
+                # made the held listing impossible to review.
+                evidence_date = (
+                    (approved_payload.get("typed_facts") or {}).get("as_of")
+                    or (payload.get("typed_facts") or {}).get("as_of")
+                )
                 structured["price"] = facts.structured_price({
                     "price_range": value,
                     "currency": approved_structured.get("currency"),
                     "currency_source": approved_structured.get("currency_source"),
                     "listing_type": approved_structured.get("listing_type"),
-                })
+                }, as_of=evidence_date)
             # `currency` is its own fact-owned field and is recorded by its own
             # iteration; only the price fact (which carries its currency) is
             # replaced here.
@@ -1916,8 +1926,7 @@ def _build_structured(slug: str, documents: list[dict],
             document_name=slug,
             file_id=None,
             observed_at=(str(development_row.get("last_verified")
-                            or development_row.get("created_at")
-                            or development_row.get("updated_at") or "")[:10] or None),
+                            or development_row.get("created_at") or "")[:10] or None),
             scope=operator_scope,
         )
         dimension_evidence.append({
@@ -1928,8 +1937,12 @@ def _build_structured(slug: str, documents: list[dict],
             "source_id": slug,
             "source_document": slug,
             "quote": (development_row.get("summary") or operator_price),
+            # Dated by the operator's own evidence: the row's verification date,
+            # else the date the row was entered. `updated_at` is a database write
+            # time, not evidence — it moves whenever anything touches the row
+            # and would re-key the review of an unchanged listing.
             "observed_at": (development_row.get("last_verified")
-                            or development_row.get("updated_at")),
+                            or development_row.get("created_at")),
         })
 
     # A technical-specification sheet is not a price source for a development
