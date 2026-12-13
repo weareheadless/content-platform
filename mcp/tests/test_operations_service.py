@@ -28,6 +28,13 @@ class OperationsDbTest(unittest.TestCase):
         self.patcher.start()
         db.init_db()
         self.storage = Path(tempfile.mkdtemp())
+        # The copy gate (item 4) is exercised by `test_publication_copy_gate`;
+        # these tests pin the publication, draft and analysis behaviour around it.
+        gate = mock.patch.object(
+            operations_service, "ensure_approved_copy",
+            return_value={"description_html": "<p>Approved copy.</p>"})
+        gate.start()
+        self.addCleanup(gate.stop)
 
     def tearDown(self):
         self.patcher.stop()

@@ -2696,6 +2696,154 @@ def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
     return {"job": job, "draft": draft}
 
 
+# ── the one copy gate before a write ─────────────────────────────────────────
+#
+# The listing review approves facts; `copy_review` approves the words a buyer
+# reads. One helper owns that decision, so the dashboard publication, an
+# automatic update, a delivery of a pinned revision and an operator or catalog
+# sync all ask the same question of the same bundle and none of them can write
+# copy the gate never approved.
+
+_COPY_BLOCK_MAX_ITEMS = 6
+_COPY_BLOCK_MAX_CHARS = 900
+
+
+class PublicationCopyBlocked(RuntimeError):
+    """The public copy a publication would write did not pass the copy gate.
+
+    `findings` is the reviewer's list (the unresolved ones are the reason) and
+    `blockers` the codes a withheld block adds. Nothing was frozen on a revision
+    and nothing was published when this is raised: a rejected bundle is never
+    stored, and a withheld block is a blocker rather than filler.
+    """
+
+    def __init__(self, dev_slug: str, findings=None, blockers=None, *,
+                 bundle_hash: str | None = None, revision_id: int | None = None):
+        self.dev_slug = str(dev_slug)
+        self.findings = list(findings or [])
+        self.blockers = list(blockers or [])
+        self.bundle_hash = bundle_hash
+        self.revision_id = revision_id
+        super().__init__(_copy_block_message(
+            self.dev_slug, self.findings, self.blockers))
+
+
+def _copy_block_message(dev_slug: str, findings: list[dict],
+                        blockers: list[dict]) -> str:
+    """The blocking findings in one operator-readable line.
+
+    A job records this as its error, so it names what is wrong and what to
+    change instead of only saying that a gate refused.
+    """
+    items: list[str] = []
+    for finding in findings:
+        if finding.get("resolved"):
+            continue
+        problem = " ".join(str(finding.get("problem") or "").split())
+        if not problem:
+            continue
+        instruction = " ".join(str(finding.get("instruction") or "").split())
+        items.append(f"{finding.get('block') or 'copy'}: {problem}"
+                     + (f" (fix: {instruction})" if instruction else ""))
+    for blocker in blockers:
+        problem = " ".join(str(blocker.get("problem") or "").split())
+        if problem and not any(problem in item for item in items):
+            items.append(f"{blocker.get('block') or blocker.get('code') or 'copy'}: "
+                         f"{problem}")
+    shown = items[:_COPY_BLOCK_MAX_ITEMS]
+    message = (f"copy review blocked the publication of {dev_slug}: "
+               + ("; ".join(shown) or "the public copy was rejected"))
+    if len(items) > len(shown):
+        message += f"; and {len(items) - len(shown)} further finding(s)"
+    if len(message) > _COPY_BLOCK_MAX_CHARS:
+        message = message[:_COPY_BLOCK_MAX_CHARS - 3].rstrip(" ;,") + "..."
+    return message
+
+
+def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
+                         payload: dict | None = None, complete=None,
+                         refresh: bool = False) -> dict:
+    """The public copy a listing may be published with, approved by the gate.
+
+    Returns the `wix_content` bundle the consumer writes: the English blocks
+    (title, SEO, intro, description, amenities) plus `es` from
+    `wix_translation`, after `copy_review.review_copy` approved it.
+
+    - A `revision` that already carries `generated_content` is returned as-is:
+      no model call and no write, which is what makes a retry of a delivery
+      free. `refresh=True` re-runs the gate and overwrites the freeze only for
+      an explicit re-approval.
+    - Otherwise the copy is generated from the effective payload — the pinned
+      revision's own payload when one is given, so a revision N job can never
+      review or freeze N+1's facts — reviewed with the review evidence
+      (`listing_review._read_sources`), and frozen on the revision when one is
+      given.
+    - A refusal raises `PublicationCopyBlocked` carrying the findings. Nothing is
+      frozen and nothing is published.
+
+    Generation memoises its own input-keyed output (`wix_content_cache`); that is
+    a cache of what a writer produced, not an approval, and the gate runs again
+    for the same input. This function never writes a CMS field.
+    """
+    from . import copy_review, listing_review, wix_content, wix_translation
+
+    dev = _dev(dev_slug)
+    slug = str(dev["slug"])
+    revision_id: int | None = None
+    if revision is not None:
+        if not isinstance(revision, dict) or revision.get("id") is None:
+            raise ValueError("ensure_approved_copy needs a stored revision with an id")
+        if str(revision.get("dev_slug") or slug) != slug:
+            raise ValueError(
+                f"revision {revision.get('id')} does not belong to {slug}")
+        revision_id = int(revision["id"])
+        frozen = revision.get("generated_content")
+        if not refresh and isinstance(frozen, dict):
+            return frozen
+        pinned = revision.get("payload")
+        if isinstance(pinned, dict) and pinned:
+            if isinstance(payload, dict) and payload \
+                    and content_hash(payload) != content_hash(pinned):
+                raise ValueError(
+                    f"revision {revision_id} pins its own approved payload; refusing "
+                    "to review a different payload against it")
+            effective = pinned
+        else:
+            effective = payload if isinstance(payload, dict) and payload \
+                else catalog.build_payload(dev)
+    else:
+        effective = payload if isinstance(payload, dict) and payload \
+            else catalog.build_payload(dev)
+
+    bundle = wix_content.get_or_generate(dev, effective)
+    if not isinstance(bundle, dict):
+        raise ValueError("Wix copy generation did not return a content bundle")
+    # Spanish is not optional: Wix resolves `/es` from translation content and
+    # falls back to English silently, so the gate blocks an English-only bundle.
+    spanish = wix_translation.get_or_generate(dev, effective, generated=bundle)
+    if isinstance(spanish, dict) and spanish and bundle.get("es") is not spanish:
+        bundle = {**bundle, "es": spanish}
+
+    review = copy_review.review_copy(
+        dev, effective, evidence=listing_review._read_sources(slug),
+        generated=bundle, complete=complete,
+    )
+    if not review.get("approved"):
+        raise PublicationCopyBlocked(
+            slug, review.get("findings"), review.get("blockers"),
+            bundle_hash=review.get("bundle_hash"), revision_id=revision_id,
+        )
+    approved = review.get("bundle") or bundle
+    if revision_id is not None:
+        # Freeze exactly what passed, on the revision it was reviewed for. A
+        # repaired bundle is stored on the revision (whose identity is the
+        # revision), never back into the input-keyed generation cache.
+        db.update_revision_generated_content(slug, revision_id, approved)
+        log.info("approved copy frozen on revision %s for %s (findings=%s)",
+                 revision_id, slug, len(review.get("findings") or []))
+    return approved
+
+
 def complete_mcp_publication(job: dict) -> dict:
     progress = db._decode_json(job.get("progress_json")) or {}
     draft = db.get_publication_draft(job["dev_slug"], "mcp", draft_id=progress.get("draft_id"))
@@ -2732,6 +2880,13 @@ def complete_mcp_publication(job: dict) -> dict:
     # §3c S8: the review authorises a payload. What is written is the candidate
     # minus the fields the decision omits, never the raw candidate.
     published_payload = review.get("effective_payload") or draft["effective_payload"]
+    # The words a buyer reads are approved before the revision exists, so the
+    # revision and its delivery obligations record only copy the gate accepted.
+    # A refusal raises here: no revision, no obligation, and the job's error
+    # names the blocking findings. No transaction is open while the model runs.
+    generated_content = ensure_approved_copy(
+        job["dev_slug"], payload=published_payload,
+    )
     targets = _publication_delivery_targets(job["dev_slug"], published_payload)
     created = db.create_publication_with_deliveries(
         job["dev_slug"], "mcp", payload=published_payload,
@@ -2745,6 +2900,7 @@ def complete_mcp_publication(job: dict) -> dict:
         review_decision=review.get("decision"),
         review_override_reason=review.get("override_reason"),
         review_omitted_fields=review.get("omitted_fields") or [],
+        generated_content=generated_content,
     )
     revision = created["revision"]
     db.update_publication_draft_status(draft["id"], "published")

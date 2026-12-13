@@ -29,6 +29,18 @@ _spec = importlib.util.spec_from_file_location("run_catalog_jobs_delivery", _WOR
 run_catalog_jobs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run_catalog_jobs)
 
+# The copy a revision is approved with. These tests pin delivery mechanics, not
+# the copy gate (see `test_publication_copy_gate`), so a frozen bundle stands in
+# for what the gate approved.
+FROZEN_COPY = {
+    "seo_title": "Delivery Test in Tulum",
+    "meta_description": "Delivery test listing.",
+    "intro_html": "<p>Delivery Test in Tulum.</p>",
+    "description_html": "<p>A frozen description of Delivery Test in Tulum.</p>",
+    "amenities_html": "<ul><li>Pool</li></ul>",
+    "es": {"description_html": "<p>Una descripción congelada de Delivery Test.</p>"},
+}
+
 
 class _DbTest(unittest.TestCase):
     def setUp(self):
@@ -61,6 +73,10 @@ class _DbTest(unittest.TestCase):
             delivery_targets=targets,
             delivery_states=operations_service._publication_delivery_states(targets),
             delivery_errors=operations_service._publication_delivery_errors(targets),
+            # An approved revision carries the public copy it was approved with;
+            # the delivery must write that, not generate its own (item 4). The
+            # gate itself is exercised by `test_publication_copy_gate`.
+            generated_content=dict(FROZEN_COPY),
         )
         return created["revision"]
 
@@ -284,7 +300,10 @@ class CompletePublicationTest(_DbTest):
                 "override_reason": "test fixture",
             }),
         }
-        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]), \
+             mock.patch.object(
+                 operations_service, "ensure_approved_copy",
+                 return_value=dict(FROZEN_COPY)):
             result = operations_service.complete_mcp_publication(job)
         revision_id = result["publication_revision"]["id"]
         deliveries = {d["target"]: d for d in db.list_publication_deliveries(

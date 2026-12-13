@@ -487,6 +487,9 @@ class DeliveryTest(_Base):
         with mock.patch.object(
                 operations_service.investment_analysis_service, "run_stage",
                 return_value={"status": "reused"}), \
+             mock.patch.object(
+                 operations_service, "ensure_approved_copy",
+                 return_value={"description_html": "<p>Approved copy.</p>"}), \
              mock.patch.object(wix_service, "sync_blockers", return_value=[]):
             progress = run_catalog_jobs._run_auto_update_listing(job)
         revision_id = progress["mcp_publication"]["publication_revision"]["id"]

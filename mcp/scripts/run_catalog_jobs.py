@@ -440,6 +440,33 @@ def _run_wix_sync(job: dict) -> dict:
         # One attempt per job run, recorded on the obligation.
         db.mark_delivery(dev["slug"], revision_id, "wix", attempt=True)
 
+    # The copy gate, before any write. A delivery reviews (and freezes) the copy
+    # of the revision its obligation pins — never the latest one — and reuses a
+    # freeze a previous attempt stored, so a retry costs no model call. An
+    # operator or catalogue sync pins no revision, so it gates the latest
+    # approved revision: the same freeze and the same refusal.
+    reference = revision if revision is not None else db.get_latest_publication_revision(
+        dev["slug"], "mcp")
+    approved_copy = None
+    if reference is not None:
+        job_service.update(job["id"], stage="copy_review",
+                           progress=_with_progress(job, stage="copy_review"))
+        try:
+            approved_copy = operations_service.ensure_approved_copy(
+                dev["slug"], revision=reference)
+        except operations_service.PublicationCopyBlocked as exc:
+            # A content decision, not a transient failure: record why on the
+            # obligation and fail the job. The worker does not retry a failed
+            # job by itself, so this cannot become a retry storm.
+            if revision_id:
+                db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
+                                 last_error=str(exc)[:500])
+            raise JobExecutionError(str(exc)) from exc
+        except Exception as exc:
+            if revision_id:
+                db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
+                                 last_error=str(exc)[:500])
+            raise
     stage = "wix_sync"
     job_service.update(job["id"], stage=stage,
                        progress=_with_progress(job, stage=stage))
@@ -448,6 +475,9 @@ def _run_wix_sync(job: dict) -> dict:
         # Pin the exact approved revision's payload, never the latest one.
         sync_kwargs.update(payload_override=revision.get("payload") or {},
                            payload_approved=True)
+    if approved_copy is not None:
+        # Write exactly the copy the gate approved, not a fresh generation.
+        sync_kwargs["generated_content_override"] = approved_copy
     try:
         result = wix_service.sync_development(dev["slug"], **sync_kwargs)
     except wix_service.WixSyncError as exc:

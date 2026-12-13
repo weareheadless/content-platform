@@ -39,6 +39,13 @@ class _Base(unittest.TestCase):
         db.init_db()
         self.slug = "alpha"
         self._ready_dev()
+        # The copy gate (item 4) is exercised by `test_publication_copy_gate`;
+        # this file pins the fact-review boundary at the same call sites.
+        gate = mock.patch.object(
+            operations_service, "ensure_approved_copy",
+            return_value={"description_html": "<p>Approved copy.</p>"})
+        gate.start()
+        self.addCleanup(gate.stop)
 
     def _cleanup(self):
         for path in self.storage.glob("*"):

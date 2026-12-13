@@ -131,6 +131,17 @@ Do not hand-write or patch listing copy, pick replacement photos, or call
 content or media is wrong, correct its source data or generator, invalidate its
 cache as appropriate, then republish through this pipeline.
 
+The words a buyer reads are approved by `copy_review` before they are stored or
+written: `operations_service.ensure_approved_copy` generates the bundle (English
+plus Spanish), reviews it against the source evidence, freezes it on the revision
+when one exists, and raises `PublicationCopyBlocked` otherwise. A publication
+records no revision and no obligation on a refusal, and a Wix delivery writes that
+frozen bundle instead of generating its own copy. The operator-visible symptom is
+a failed job whose error starts `copy review blocked the publication of <slug>:`
+and names each block and its fix. That is a content decision, not a transient
+failure: correct the source or the copy generator and republish — do not retry
+blindly and do not hand-patch the copy.
+
 The listing **Overview** describes the specific property's source-backed
 configuration, location, and verified amenities. It may add brief, neutral,
 neighborhood-level facts, but not citywide market, pricing, rental-demand, yield,
