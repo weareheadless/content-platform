@@ -31,6 +31,10 @@ class WixTranslationError(RuntimeError):
 
 LOCALE = "es"
 WRITER_VERSION = "wix-es-writer-v1"
+# The slots the SEO values are written into. They are caps, not style: a repaired
+# block is accepted only if it still fits the field it replaces.
+SEO_TITLE_MAX_CHARS = 60
+META_MAX_CHARS = 155
 # The collection this schema translates. It was "Recipes" — the retired Editor
 # collection — so even a successful lookup would have pointed at the wrong CMS.
 # It must match what `wix_service` writes.
@@ -439,7 +443,8 @@ def _range(low, high, suffix: str = " m²") -> str | None:
     return f"{low_text}{suffix} - {high_text}{suffix}"
 
 
-def _spanish_intro(name: str, city: str, summary: str, listing_type: str) -> str:
+def _spanish_intro(name: str, city: str, summary: str, listing_type: str,
+                   *, generate=None) -> str:
     prompt = f"""{STYLE_GUIDE}
 {_type_context(listing_type)}
 
@@ -451,14 +456,14 @@ REQUISITOS:
 - Usa únicamente datos afirmados en DATOS FUENTE. No inventes amenidades ni
   sugieras retornos de renta, demanda de la zona, plusvalía o aprobación de obras.
 DATOS FUENTE: {summary}"""
-    value = _generate(prompt)
+    value = (generate or _generate)(prompt)
     if value and "<div" not in value:
         return f'<div style="text-align: center;">{value}</div>'
     return value
 
 
 def _spanish_description(name: str, city: str, details: str,
-                         listing_type: str) -> str:
+                         listing_type: str, *, generate=None) -> str:
     prompt = f"""{STYLE_GUIDE}
 {_type_context(listing_type)}
 
@@ -473,10 +478,11 @@ REQUISITOS:
 - NO enlistes amenidades en esta sección; se presentan aparte.
 - Comienza directamente con HTML.
 DATOS FUENTE: {details}"""
-    return _generate(prompt)
+    return (generate or _generate)(prompt)
 
 
-def _spanish_amenities(name: str, amenities: list[str], source_facts: str) -> str:
+def _spanish_amenities(name: str, amenities: list[str], source_facts: str,
+                       *, generate=None) -> str:
     prompt = f"""{STYLE_GUIDE}
 
 TAREA: Escribe la sección de amenidades de "{name}" en español.
@@ -490,7 +496,7 @@ REQUISITOS:
 - No incluyas superficies, precios ni sección de especificaciones: se agregan aparte.
 AMENIDADES: {', '.join(amenities) if amenities else 'ninguna declarada'}
 EVIDENCIA TEXTUAL: {source_facts}"""
-    return _generate(prompt)
+    return (generate or _generate)(prompt)
 
 
 def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> str:
@@ -575,13 +581,13 @@ def _spanish_seo_title(source: dict, dev: dict) -> str:
     place = f"en {city}" if city else ""
     tail = " ".join(part for part in (middle, place) if part)
     candidate = f"{name} | {tail}".strip(" |") if tail else name
-    if len(candidate) <= 60:
+    if len(candidate) <= SEO_TITLE_MAX_CHARS:
         return candidate
     tail = " ".join(part for part in (kind, place) if part)
     candidate = f"{name} | {tail}".strip(" |") if tail else name
-    if len(candidate) <= 60:
+    if len(candidate) <= SEO_TITLE_MAX_CHARS:
         return candidate
-    return candidate[:60].rstrip(" -|,")
+    return candidate[:SEO_TITLE_MAX_CHARS].rstrip(" -|,")
 
 
 def _spanish_seo_meta(source: dict, dev: dict, price: str | None) -> str:
@@ -620,17 +626,17 @@ def _spanish_seo_meta(source: dict, dev: dict, price: str | None) -> str:
     if price:
         value = f"{value}. {price}"
     value += "."
-    if len(value) <= 155:
+    if len(value) <= META_MAX_CHARS:
         return value
     for drop in ("estacionamientos", "baños", "de terreno"):
-        if len(value) <= 155:
+        if len(value) <= META_MAX_CHARS:
             break
         facts = [fact for fact in facts if drop not in fact]
         value = f"{opening}: {', '.join(facts)}" if facts else opening
         if price:
             value = f"{value}. {price}"
         value += "."
-    return value[:155].rstrip(" ,;.") + "."
+    return value[:META_MAX_CHARS].rstrip(" ,;.") + "."
 
 
 def _currency_mentions(html: str, structured: dict) -> str:
@@ -643,6 +649,99 @@ def _currency_mentions(html: str, structured: dict) -> str:
     if str(structured.get("subject_kind") or "") == "unit":
         return html
     return wix_content._convert_mxn_mentions(html)
+
+
+def _listing_price(dev: dict, payload: dict) -> str | None:
+    """The price sentence the Spanish copy carries, matching the English item."""
+    structured = payload.get("structured") or {}
+    development = payload.get("development") or {}
+    if wix_content.is_rental_listing(dev, structured):
+        price = rental_listing.format_monthly_rent(structured.get("rental_price"))
+        return f"Renta mensual: {price}" if price else None
+    # Mirror build_fields so the Spanish price matches the English item.
+    price = str(
+        wix_content.listed_price_display(structured)
+        or structured.get("price_range")
+        or development.get("price_range")
+        or ""
+    ).strip() or None
+    return re.sub(r"(?i)^from\s+", "Desde ", price) if price else None
+
+
+def _section_writer(generate):
+    """The one-prompt callable a section writer calls, with its answer checked.
+
+    `_generate` already refuses an empty or truncated answer. An injected callable (tests, a
+    benchmark) can answer anything, so a non-text answer is the same writer failure instead of an
+    `AttributeError` deep inside the HTML cleanup.
+    """
+    writer = generate or _generate
+
+    def call(prompt: str) -> str:
+        value = writer(prompt)
+        if not isinstance(value, str) or not value.strip():
+            raise WixTranslationError("the Spanish writer returned no text for a section")
+        return value
+
+    return call
+
+
+def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> str:
+    """One Spanish block, written by the section writer that already owns it.
+
+    A block the bundle does not carry cannot be *repaired*: there is no rejected
+    text to correct. It is written once here by the same section writer the
+    bundle generator uses, and the copy gate then judges it with the same
+    acceptance checks as a repair. `generate` is the injectable one-prompt model
+    callable; `None` uses this module's writer, so the gate and production share
+    one prompt per section.
+    """
+    key = block[len(LOCALE) + 1:] if block.startswith(LOCALE + ".") else block
+    source = wix_content.legacy_source_payload(dev, payload)
+    structured = payload.get("structured") or {}
+    price = _listing_price(dev, payload)
+    if key == "seo_title":
+        return _spanish_seo_title(source, dev)
+    if key == "meta_description":
+        return _spanish_seo_meta(source, dev, price)
+    generate = _section_writer(generate)
+    name, city = source["development_name"], source["city"]
+    summary = source["summary"] or source["details"]
+    details = source["details"] or summary
+    listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
+    if key == "intro_html":
+        value = wix_content.add_paragraph_spacing(
+            wix_content.strip_investment_analysis_html(
+                wix_content._clean_html(
+                    _spanish_intro(name, city, summary, listing_type, generate=generate),
+                    centered=True,
+                )
+            )
+        )
+    elif key == "description_html":
+        value = wix_content.add_paragraph_spacing(
+            wix_content.strip_investment_analysis_html(
+                wix_content._clean_html(
+                    _spanish_description(name, city, details, listing_type,
+                                         generate=generate),
+                )
+            )
+        )
+    elif key == "amenities_html":
+        value = _currency_mentions(
+            wix_content.strip_investment_analysis_html(
+                wix_content._clean_html(
+                    _spanish_amenities(name, source.get("amenities_list") or [], details,
+                                       generate=generate),
+                )
+            ), structured)
+        # The specs section is typed facts, appended after the prose exactly as
+        # `generate_spanish_content` builds the full block.
+        specs = _spanish_specs_section(source, payload, price)
+        return f"{value}{specs}" if specs else value
+    else:
+        return ""
+    return _currency_mentions(value, structured)
 
 
 def generate_spanish_content(dev: dict, payload: dict) -> dict:
@@ -663,22 +762,8 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
             f"{listing_type or 'unclassified'}"
         )
 
-    rental = wix_content.is_rental_listing(dev, payload.get("structured") or {})
     structured = payload.get("structured") or {}
-    development = payload.get("development") or {}
-    if rental:
-        price = rental_listing.format_monthly_rent(structured.get("rental_price"))
-        price = f"Renta mensual: {price}" if price else None
-    else:
-        # Mirror build_fields so the Spanish price matches the English item.
-        price = str(
-            wix_content.listed_price_display(structured)
-            or structured.get("price_range")
-            or development.get("price_range")
-            or ""
-        ).strip() or None
-        if price:
-            price = re.sub(r"(?i)^from\s+", "Desde ", price)
+    price = _listing_price(dev, payload)
 
     intro = _currency_mentions(wix_content.add_paragraph_spacing(
         wix_content.strip_investment_analysis_html(

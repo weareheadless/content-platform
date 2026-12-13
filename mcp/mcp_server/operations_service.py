@@ -2854,6 +2854,13 @@ def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
             bundle_hash=review.get("bundle_hash"), revision_id=revision_id,
         )
     approved = review.get("bundle") or bundle
+    # What the gate refused to publish is part of the record: a withheld optional
+    # block is an omission a reader can see on the item, and the revision should
+    # explain it rather than leave only a shorter description.
+    if review.get("warnings") or review.get("withheld"):
+        approved = {**approved,
+                    "copy_withheld": list(review.get("withheld") or []),
+                    "copy_warnings": list(review.get("warnings") or [])}
     if revision_id is not None:
         # Freeze exactly what passed, on the revision it was reviewed for. A
         # repaired bundle is stored on the revision (whose identity is the
