@@ -1052,6 +1052,179 @@ class ApplyReadingsTest(unittest.TestCase):
         self.assertEqual(db.get_active_fact_readings("d"), {})
 
 
+class AppliedResolvedSetTest(unittest.TestCase):
+    """A correction that applies to an unpublishable fact set is a repair turn.
+
+    `facts.resolve_facts` stays strict: it never emits half a range. The review
+    must therefore validate the *applied* decision before committing, or the
+    commit's `ValueError` escapes the review as a crash the model never sees and
+    the operator cannot act on.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        conn = db.get_conn()
+        conn.execute(
+            """INSERT INTO documents
+               (dev_slug, drive_file_id, drive_name, doc_type, md5, local_path, created_at)
+               VALUES ('d', 'doc-1', 'brochure.pdf', 'brochure', 'h1',
+                       'docs/doc-1.pdf', '2026-12-08T00:00:00+00:00')"""
+        )
+        conn.commit()
+        self.sources = [{
+            "document_id": "doc-1",
+            "name": "brochure.pdf",
+            "type": "brochure",
+            "text": "3 bedroom residences from 3,150,000 MXN. "
+                    "Rooftop with pool and gym.",
+        }]
+        candidate = mock.patch.object(
+            operations_service, "build_mcp_generated_payload",
+            return_value={"development": {}, "structured": {}},
+        )
+        candidate.start()
+        self.addCleanup(candidate.stop)
+
+    def _packet(self):
+        """The reviewed view bakaba showed: no bedroom bound listed unresolved.
+
+        `unresolved` is the candidate payload's projection, so it can omit a
+        field the resolver still leaves unset. That is what let a one-bound
+        correction pass answer validation while the resolved set held half a
+        range.
+        """
+        return {
+            "dev_slug": "d", "input_hash": "abc",
+            "review_version": listing_review.REVIEW_VERSION,
+            "documents": [{"document_id": "doc-1", "name": "brochure.pdf",
+                           "md5": "h1"}],
+            "as_of": "2026-12-08",
+            "hard_blockers": [], "gates": [], "typed_facts": {}, "identity": {},
+            "geography": {}, "place_vocabulary": {},
+            "fact_evidence": [
+                {"field": "bedrooms_min", "value": 3, "scope": "development"},
+            ],
+            "unresolved": [
+                {"field": "lot_area_m2_min", "status": "unresolved",
+                 "reason": "no_observation"},
+                {"field": "garage_spaces", "status": "unresolved",
+                 "reason": "no_observation"},
+            ],
+        }
+
+    def _half(self):
+        """A correction answer validation accepts: the companion is unresolved."""
+        return {
+            "decision": "approve",
+            "fields": [{
+                "name": "bedrooms_min", "action": "correct", "value": 3,
+                "scope": "development",
+                "evidence": {"document": "doc-1", "quote": "3 bedroom residences"},
+            }],
+        }
+
+    def _both(self):
+        field = {
+            "action": "correct", "value": 3, "scope": "development",
+            "evidence": {"document": "doc-1", "quote": "3 bedroom residences"},
+        }
+        return {
+            "decision": "approve",
+            "fields": [
+                {"name": "bedrooms_min", **field},
+                {"name": "bedrooms_max", **field},
+            ],
+        }
+
+    def _review(self, answers, **kwargs):
+        with mock.patch.object(listing_review, "build_packet",
+                               return_value=self._packet()), \
+             mock.patch.object(listing_review, "_read_sources", return_value=self.sources), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=None), \
+             mock.patch.object(listing_review, "_complete",
+                               side_effect=answers) as complete:
+            result = listing_review.review_listing("d", **kwargs)
+        return result, complete
+
+    def test_a_half_pair_is_repaired_then_commits_with_both_bounds(self):
+        result, complete = self._review([self._half(), self._both()],
+                                        apply=True, apply_readings=True)
+        self.assertEqual(complete.call_count, 2)
+        repair = complete.call_args_list[1][0][0]
+        self.assertIn("bedrooms_min/bedrooms_max", repair)
+        self.assertIn("both bounds", repair)
+        self.assertIn("omit both", repair)
+        readings = db.get_active_fact_readings("d")
+        self.assertEqual(readings["bedrooms_min:development"]["value"], 3)
+        self.assertEqual(readings["bedrooms_max:development"]["value"], 3)
+        self.assertEqual(result["decision"], "approve")
+        _, values = listing_review._proposed_resolved_values(
+            self._packet(), result["payload"])
+        self.assertEqual(values["bedrooms_min"], values["bedrooms_max"])
+
+    def test_the_same_half_pair_twice_is_a_review_refusal_not_a_crash(self):
+        with self.assertRaises(listing_review.ReviewInvalid) as caught:
+            self._review([self._half(), self._half()],
+                         apply=True, apply_readings=True)
+        message = " ".join(caught.exception.errors)
+        self.assertIn("bedrooms_min/bedrooms_max", message)
+        self.assertIn("both bounds", message)
+        # Nothing was written: no readings, no partial commit.
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+        self.assertIsNone(db.get_listing_review_decision(
+            "d", "abc", listing_review.REVIEW_VERSION))
+
+    def test_an_invalid_set_outside_a_pair_is_a_readable_review_error(self):
+        answer = {"decision": "approve", "fields": []}
+        with mock.patch.object(listing_review, "build_packet",
+                               return_value=self._packet()), \
+             mock.patch.object(listing_review, "_read_sources",
+                               return_value=self.sources), \
+             mock.patch.object(listing_review.db, "get_listing_review_decision",
+                               return_value=None), \
+             mock.patch.object(listing_review, "_snapshot_resolved_values",
+                               return_value={"bathrooms": -2}), \
+             mock.patch.object(listing_review, "_complete",
+                               return_value=answer) as complete:
+            with self.assertRaises(listing_review.ReviewInvalid) as caught:
+                listing_review.review_listing("d", apply=True, apply_readings=True)
+        self.assertEqual(complete.call_count, 2)
+        message = str(caught.exception)
+        self.assertIn("bathrooms", message)
+        self.assertIn("cannot be negative", message)
+        self.assertIn("Correct the field from the documents", message)
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+    def test_replaying_a_stored_half_pair_refuses_without_writing(self):
+        """A legacy decision that was stored without a valid set is a refusal."""
+        db.save_listing_review_decision({
+            "dev_slug": "d", "input_hash": "abc",
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": "approve",
+            "payload": {"decision": "approve", "fields": self._half()["fields"]},
+        })
+        with mock.patch.object(listing_review, "build_packet",
+                               return_value=self._packet()), \
+             mock.patch.object(listing_review, "_complete") as complete:
+            with self.assertRaises(listing_review.ReviewInvalid) as caught:
+                listing_review.review_listing("d", apply_readings=True)
+        complete.assert_not_called()
+        self.assertIn("bedrooms_min/bedrooms_max", " ".join(caught.exception.errors))
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+
 class CandidateReviewTest(unittest.TestCase):
     """S9 (§3d): the review and the publication boundary speak about one payload."""
 

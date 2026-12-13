@@ -1621,6 +1621,74 @@ def _snapshot_resolved_values(packet: dict) -> dict:
     return facts.resolve_facts(structured, overrides=overrides)["values"]
 
 
+def _proposed_resolved_values(packet: dict, decision: dict) -> tuple[list[dict], dict]:
+    """The readings a decision asks for and the resolved set they produce.
+
+    The commit validates exactly this set (`db._commit_review` falls back to the
+    recorded `resolved_values`), so measuring it here is the same composition,
+    not a second resolution path.
+    """
+    readings = readings_from_decision(decision, packet)
+    values = dict(_snapshot_resolved_values(packet))
+    for reading in readings:
+        values[reading["field_name"]] = reading["value"]
+    return readings, values
+
+
+def _resolved_set_errors(values: dict) -> list[str]:
+    """A proposed resolved set expressed as correctable review errors.
+
+    `facts.validate_resolved_set` is the resolver's contract and stays the only
+    check; this turns its verdict into an instruction the reviewer can act on. An
+    error about a bound pair is answered with the one thing that fixes it —
+    return both bounds, each quoting a source, or omit both — because returning
+    one bound produced the set the commit refused. Every other defect is
+    reported as it stands, so the model can correct or omit the field.
+    """
+    problems: list[str] = []
+    for error in facts.validate_resolved_set(values):
+        pair = next(
+            (item for item in facts.BOUND_PAIRS
+             if error.startswith(f"{item[0]}/{item[1]}:")),
+            None,
+        )
+        if pair:
+            problems.append(
+                f"{error}. Return both bounds, each quoting a source that states "
+                f"it, or omit both with a reason_code."
+            )
+            continue
+        problems.append(
+            f"the corrected fact set is not valid: {error}. Correct the field "
+            f"from the documents, or omit it with a reason_code."
+        )
+    return problems
+
+
+def _validate_applied_decision(decision: dict, packet: dict) -> None:
+    """Refuse a decision whose corrections leave the fact set unpublishable.
+
+    Answer validation cannot see this: a correction of one bound is legal when
+    the packet reports the companion as unresolved, yet the resolved set still
+    holds half a range. The commit would refuse it as a bare `ValueError` after
+    the review had already returned, so it is raised here as `ReviewInvalid`
+    instead and the review loop spends its one repair turn on it.
+    """
+    errors = _resolved_set_errors(_proposed_resolved_values(packet, decision)[1])
+    if errors:
+        raise ReviewInvalid(errors)
+
+
+def _validated_decision(answer, packet: dict, sources: list[dict]) -> dict:
+    """One answer validated both as an answer and as an applied decision."""
+    decision = validate_decision(
+        answer, packet, {}, sources=sources,
+        documents=packet.get("documents") or sources,
+    )
+    _validate_applied_decision(decision, packet)
+    return decision
+
+
 def _corrected_candidate_hash(dev_slug: str, *, as_of: str | None = None):
     """Measure the candidate the review's own corrections produce.
 
@@ -1708,11 +1776,12 @@ def review_listing(dev_slug: str, *, apply: bool = False,
             "payload": decision,
             "model": stored.get("model"),
         }
-        readings = readings_from_decision(decision, snapshot)
-        resolved_values = dict(_snapshot_resolved_values(snapshot))
-        for reading in readings:
-            resolved_values[reading["field_name"]] = reading["value"]
+        readings, resolved_values = _proposed_resolved_values(snapshot, decision)
         record["resolved_values"] = resolved_values
+        # A replay has no model turn to spend, but the same contract holds: a
+        # stored decision whose readings leave the resolved set invalid is a
+        # readable review refusal, never the commit's bare `ValueError`.
+        _validate_applied_decision(decision, snapshot)
         repaired = db.commit_review(
             record, readings, source_documents=_source_documents(snapshot),
             expected_input_hash=packet["input_hash"],
@@ -1735,12 +1804,12 @@ def review_listing(dev_slug: str, *, apply: bool = False,
                 f"no provider answered the review for {dev_slug}"
             )
         try:
-            decision = validate_decision(answer, packet, {}, sources=sources,
-                                         documents=packet.get("documents") or sources)
+            decision = _validated_decision(answer, packet, sources)
         except ReviewInvalid as exc:
-            # One bounded repair: show the model why its JSON was rejected.
-            # A second failure is a refusal to produce a valid decision, not a
-            # reason to loop or to store partial work.
+            # One bounded repair: show the model why its JSON was rejected —
+            # including a correction whose applied fact set the commit would
+            # refuse. A second failure is a refusal to produce a valid decision,
+            # not a reason to loop or to store partial work.
             repair = (
                 prompt
                 + "\n\nYour previous JSON answer was rejected by the validator:\n- "
@@ -1753,8 +1822,7 @@ def review_listing(dev_slug: str, *, apply: bool = False,
                 raise ReviewUnavailable(
                     f"no provider answered the repair for {dev_slug}"
                 )
-            decision = validate_decision(answer, packet, {}, sources=sources,
-                                         documents=packet.get("documents") or sources)
+            decision = _validated_decision(answer, packet, sources)
 
     record = {
         "dev_slug": dev_slug,
@@ -1774,10 +1842,7 @@ def review_listing(dev_slug: str, *, apply: bool = False,
             # commit validates the whole proposed fact set before any write, and
             # stores the decision under the candidate those readings produce, so
             # approving review N authorizes the result of review N's corrections.
-            readings = readings_from_decision(decision, packet)
-            resolved_values = dict(_snapshot_resolved_values(packet))
-            for reading in readings:
-                resolved_values[reading["field_name"]] = reading["value"]
+            readings, resolved_values = _proposed_resolved_values(packet, decision)
             record["resolved_values"] = resolved_values
             stored = db.commit_review(
                 record, readings, source_documents=_source_documents(packet),
