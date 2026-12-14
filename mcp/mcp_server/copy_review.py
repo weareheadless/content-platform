@@ -602,36 +602,60 @@ def _unsupported_number_findings(block: str, text: str, allowed: set[float],
 _AREA_FIELDS = ("size_m2", "lot_area_m2")
 
 
+def _area_claim_field(text: str, start: int, end: int, facts: dict) -> str:
+    """Which area field an area figure in prose refers to, from its own wording."""
+    context = str(text or "")[max(0, start - 100):min(len(text or ""), end + 50)]
+    context = re.sub(r"(?is)<[^>]+>", " ", context)
+    if re.search(r"(?i)\b(?:lots?|lands?|terrenos?|lotes?|parcelas?|terrains?|plots?)\b",
+                 context):
+        return "lot_area_m2"
+    if re.search(r"(?i)\b(?:built|construction|construc\w*|interior|superficie|"
+                 r"metraje|size|área|area)\b", context):
+        return "size_m2"
+    return "size_m2" if facts.get("size_m2") else "lot_area_m2"
+
+
 def _supported_area_conflicts(text: str, facts: dict, sources: list[dict]) -> list[dict]:
     """Area figures the *source* states that a structured area fact contradicts.
 
     A figure the evidence states is not an invented number — the structured value is what disagrees
     with the source, so the copy is right and the fact is what has to be resolved. Only figures that
     appear in the evidence count: an unsupported area is an invented number, which the number check
-    already decides.
+    already decides. Each figure is attributed to the area field its own sentence names, so a built
+    area does not conflict with the lot-area fact.
     """
     evidence = set()
     for source in sources:
         evidence.update(round(value, 2) for value in _numbers_in_text(source.get("text") or ""))
-    conflicts: list[dict] = []
-    for field in _AREA_FIELDS:
+    conflicts: dict[str, list[float]] = {}
+    for match in _NUMBER_RE.finditer(
+            _SPACED_DIGITS_RE.sub(lambda m: m.group(0).replace(" ", ""), str(text or ""))):
+        body = match.string
+        unit = _area_unit_after(body, match)
+        if unit is None:
+            continue
+        try:
+            value = float(match.group(1).replace(" ", "").replace(",", ""))
+        except ValueError:
+            continue
+        field = _area_claim_field(body, match.start(), match.end(), facts)
         bounds = facts.get(field)
         if not bounds:
             continue
         low, high = float(bounds[0]), float(bounds[1])
-        values: list[float] = []
-        for value, unit in _area_claims(text):
-            stated = value if unit == "m2" else value / SQM_PER_SQFT
-            if low - 1e-9 <= stated <= high + 1e-9:
-                continue
-            if round(value, 2) not in evidence and round(stated, 2) not in evidence:
-                continue
-            if any(abs(value - seen) < 1e-9 for seen in values):
-                continue
+        stated = value if unit == "m2" else value / SQM_PER_SQFT
+        if low - 1e-9 <= stated <= high + 1e-9:
+            continue
+        if round(value, 2) not in evidence and round(stated, 2) not in evidence:
+            continue
+        values = conflicts.setdefault(field, [])
+        if not any(abs(value - seen) < 1e-9 for seen in values):
             values.append(value)
-        if values:
-            conflicts.append({"field": field, "values": values, "bounds": (low, high)})
-    return conflicts
+    return [
+        {"field": field, "values": values,
+         "bounds": (float(facts[field][0]), float(facts[field][1]))}
+        for field, values in conflicts.items()
+    ]
 
 
 def _figure(value: float) -> str:
@@ -760,6 +784,7 @@ RULES:
 - If the evidence does not support a claim, say to remove or qualify it. Do not ask for a fact the evidence does not contain.
 - A number inside a quotation is not proof of what it measures. A caption's words are not an overview.
 - An area stated in the other unit is the same measurement, not an extra claim: 228 m² and 2,454 sq ft are one figure.
+- Range facts (bedrooms, bathrooms, parking, size_m2, lot_area_m2) are written as [min, max] and mean the inclusive span from min to max; [0, 2] includes 1 and is not a list of discrete values.
 - When the copy and a structured fact disagree and the evidence supports the copy, report it as a contradiction to be resolved, not as a defect in the wording: say which structured field disagrees and that the fact must be resolved in review.
 - When proposed words contradict a structured fact, set code to "fact_conflict" and add dispute with field, claim, structured_value, observed and evidence_refs when cited. Fact adjudication uses original documents: state which structured field and observation conflict; do not guess which side is right. Unsupported prose alone is an ordinary writer defect with no code or dispute.
 - Keep neighbourhood facts, investment research and market claims in their own sections; they are not evidence for the property's description.
@@ -898,8 +923,11 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
     # mention a field only as context for a plain prose complaint.
     text = problem if re.search(r"\bstructured\b", problem, re.I) else (
         f"{problem} {finding.get('instruction') or ''}")
-    for match in re.finditer(r"\bstructured\b", text, re.I):
-        window = text[match.end():match.end() + 90]
+    scan_text = re.sub(
+        r"\b(?:es\.)?(?:intro_html|description_html|amenities_html|"
+        r"meta_description|seo_title)\b", " ", text)
+    for match in re.finditer(r"\bstructured\b", scan_text, re.I):
+        window = scan_text[match.end():match.end() + 90]
         for field, pattern in _STRUCTURED_FIELD_PATTERNS:
             if not pattern.search(window):
                 continue

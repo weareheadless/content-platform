@@ -927,6 +927,17 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         self.assertNotIn("code", out)
         self.assertNotIn("dispute", out)
 
+    def test_a_built_area_claim_is_not_checked_against_the_lot_area_fact(self):
+        facts = {"size_m2": [149.29, 149.29], "lot_area_m2": [212.0, 212.0],
+                 "subject_kind": "development"}
+        sources = [{"text": "CONSTRUCCIÓN 165 M2 TERRENO 212 M2; total constructed area 149.29 m²"}]
+        self.assertEqual(copy_review._supported_area_conflicts(
+            "The villas have 149.29 m² of built area.", facts, sources), [])
+        lot_conflict = copy_review._supported_area_conflicts(
+            "The lots measure 190 m².", facts,
+            [{"text": "TERRENO 212 M2 and 190 M2"}])
+        self.assertEqual([item["field"] for item in lot_conflict], ["lot_area_m2"])
+
     def test_a_model_dispute_on_a_field_without_a_path_is_a_prose_finding(self):
         finding = {
             "block": "intro_html",
@@ -940,6 +951,17 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
         self.assertNotEqual(out.get("code"), "fact_conflict")
         self.assertNotIn("dispute", out)
+
+    def test_a_block_name_in_a_finding_is_not_a_structured_field_mention(self):
+        finding = {
+            "block": "amenities_html",
+            "problem": "The old area label conflicts with the source; it also appears in es.amenities_html.",
+            "instruction": "Use the structured size_m2 value and remove the label.",
+            "evidence_ref": "structured",
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
+        self.assertEqual(out.get("field"), "size_m2")
+        self.assertNotEqual(out.get("field"), "amenities")
 
     def test_an_unsupported_amenity_roster_becomes_a_structured_amenities_dispute(self):
         finding = {

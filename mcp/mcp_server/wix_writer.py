@@ -62,7 +62,7 @@ FIELD_MAPPING = {
 # per-unit amounts, reservation arithmetic, document names. A prompt asks for the
 # property; the guard enforces the mechanical part of the same rules on whatever
 # the model actually returned, so the site never receives the price list as prose.
-WRITER_VERSION = "legacy-wix-writer-v49"
+WRITER_VERSION = "legacy-wix-writer-v50"
 
 # A paragraph from `_generate`, tolerant of the inline spacing styles it adds.
 _PARAGRAPH_RE = re.compile(r"(?is)(<p\b[^>]*>)(.*?)(</p>)")
@@ -526,7 +526,7 @@ class GeminiRewriter:
         **CURRENCY RULE:** The pricing provided is ALREADY in USD. Use it exactly as written. Do not convert.
         
         SECTION 1: Amenities
-        - H2 Title: "Turnkey Amenities for [Creative Title]"
+        - H2 Title: "Amenities at {dev_name}"
         - Format: HTML <ul> list with <li> items.
         - **CRITICAL FORMATTING**: 
           1. **Group related items** into categories (Wellness, Social, Services).
@@ -542,14 +542,15 @@ class GeminiRewriter:
         - Exact source evidence: {source_facts}
         - Do not expand a generic amenity into a more specific facility. Omit amenities
           whose details are not present in the source text.
+        - Do not add unsupported qualifiers such as "turnkey" unless the source facts use that exact word.
         
-        SECTION 2: Asset Specifications
-        - H2 Title: "Asset Specifications: {listing_type} in {dev_name}"
+        SECTION 2: Property Specifications
+        - H2 Title: "Property Specifications"
         - Format: HTML <ul> list with <li> items.
-        - Bullet 1: Surface Area: "{size_range}". (Condition: If this value is empty, do NOT create this bullet point).
-        - Lot Area: "{lot_area_range}". Include as a separate bullet only when explicitly supplied; never merge it with built surface.
-        - Bullet 2: Typologies & Pricing: {specs_summary}
-        - Bullet 3: Call to Action: "Contact us for detailed inventory and pricing lists."
+        - Bullet 1: Area: "{size_range}". (Condition: If this value is empty, do NOT create this bullet point).
+        - Land Area: "{lot_area_range}". Include as a separate bullet only when explicitly supplied; never merge it with the surface area.
+        - Bullet 2: Pricing: {specs_summary}
+        - Do NOT print a raw listing class (such as ForSale) or a call-to-action row.
         
         SECTION 3: Investment Analysis & Market Potential
         - H2 Title: "Investment Analysis & Market Potential"

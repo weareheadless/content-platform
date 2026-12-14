@@ -36,7 +36,7 @@ LOCALE = "es"
 # v3: the Spanish meta is built for the subject the listing is — the typology and
 # range of areas a development covers, the sale/delivery status it carries — instead
 # of one unit's area, bathroom count and a "departamento" that a development is not.
-WRITER_VERSION = "wix-es-writer-v8"
+WRITER_VERSION = "wix-es-writer-v9"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -682,7 +682,7 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
     facts: list[str] = []
     built = _range(source.get("size_m2_min"), source.get("size_m2_max"))
     if built:
-        facts.append(f"<li><strong>Área construida:</strong> {html.escape(built)}</li>")
+        facts.append(f"<li><strong>Área:</strong> {html.escape(built)}</li>")
     lot = _range(source.get("lot_area_m2_min"), source.get("lot_area_m2_max"))
     if lot:
         facts.append(f"<li><strong>Área de terreno:</strong> {html.escape(lot)}</li>")
@@ -936,7 +936,7 @@ def _spanish_area_fact(source: dict, subject_class: str | None) -> str | None:
                              source.get("lot_area_m2_max"), " m² de terreno")
     else:
         low, high, suffix = (source.get("size_m2_min"),
-                             source.get("size_m2_max"), " m² construidos")
+                             source.get("size_m2_max"), " m²")
     low_text, high_text = _num(low), _num(high)
     if low_text and high_text and low_text != high_text:
         return f"{low_text} a {high_text}{suffix}"
@@ -1211,6 +1211,7 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
             "Spanish copy was empty after HTML cleanup; refusing to store a "
             "listing with a missing section"
         )
+    description = wix_content._drop_duplicate_opening_heading(intro, description)
     specs = _spanish_specs_section(source, payload, price)
     if specs:
         amenities = f"{amenities}{specs}"

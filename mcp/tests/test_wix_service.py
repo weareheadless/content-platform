@@ -355,10 +355,11 @@ class WixFieldMappingTest(unittest.TestCase):
 
         self.assertEqual(fields["bed"], "5")
         self.assertEqual(fields["bath"], "4.5")
-        self.assertIn("350 m² built", fields["metaDescription"])
+        self.assertIn("350 m²", fields["metaDescription"])
+        self.assertNotIn("350 m² built", fields["metaDescription"])
         self.assertIn("500 m² lot", fields["metaDescription"])
         html = fields["introduction22"]
-        self.assertIn("Built Area:</strong> 350 m²", html)
+        self.assertIn("Area:</strong> 350 m²", html)
         self.assertIn("Lot Area:</strong> 500 m²", html)
         self.assertIn("Bathrooms:</strong> 4.5", html)
         self.assertNotIn("360 m²", html)

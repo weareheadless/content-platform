@@ -377,8 +377,8 @@ class SpanishMetaSubjectScopeTest(unittest.TestCase):
         meta = wix_translation._spanish_seo_meta(
             source, {"property_type": "Condo"}, None, subject_kind="development",
         )
-        self.assertIn("51.73 a 122.75 m² construidos", meta)
-        self.assertNotIn("51.73 m² construidos", meta)
+        self.assertIn("51.73 a 122.75 m²", meta)
+        self.assertNotIn("51.73 m²", meta)
         self.assertIn("1 a 2 recámaras", meta)
 
     def test_a_development_never_states_one_units_bathroom_or_parking_count(self):
@@ -429,7 +429,7 @@ class SpanishMetaSubjectScopeTest(unittest.TestCase):
         # a delivery claim; the meta states none.
         self.assertNotIn("2025", meta)
         self.assertNotIn("inmediata", meta)
-        self.assertIn("m² construidos", meta)
+        self.assertIn("m²", meta)
 
     def test_a_finished_listing_states_immediate_delivery_only_when_it_is_delivered(self):
         source = {"development_name": "Akasha", "city": "Tulum",
@@ -452,7 +452,7 @@ class SpanishMetaSubjectScopeTest(unittest.TestCase):
             source, {"property_type": "Condo"}, "MXN 2,600,000", subject_kind="unit",
         )
         self.assertIn("departamento de 2 recámaras", meta)
-        self.assertIn("120 m² construidos", meta)
+        self.assertIn("120 m²", meta)
         self.assertIn("MXN 2,600,000", meta)
 
     def test_an_unavailable_area_is_omitted_rather_than_borrowed(self):

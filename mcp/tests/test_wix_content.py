@@ -115,7 +115,7 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
             rewriter._get_type_context("Resale"),
         )
         self.assertIn("118 m² condo", rewriter.generate_long_description.call_args.args[2])
-        self.assertIn("2 Bedrooms (convertible to 3)", rewriter.generate_specs_and_roi.call_args.args[2])
+        self.assertIn("Price: from 319,000 USD", rewriter.generate_specs_and_roi.call_args.args[2])
         self.assertIn('style="text-align: center;"', result["intro_html"])
         self.assertIn('style="margin-bottom: 16px;"', result["description_html"])
         self.assertIn("118 m²", result["amenities_html"])
@@ -221,7 +221,8 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
         meta = wix_content._seo_meta(dev, source)
 
         self.assertIn("5 BR", title)
-        self.assertIn("350 m² built", meta)
+        self.assertIn("350 m²", meta)
+        self.assertNotIn("350 m² built", meta)
         self.assertIn("500 m² lot", meta)
         self.assertIn("4.5BA", meta)
         self.assertIn("4 parking", meta)
@@ -241,7 +242,7 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
             "bathrooms": 4.5, "garage_spaces": 4,
         })
 
-        self.assertIn("Built Area:</strong> 350 m²", updated)
+        self.assertIn("Area:</strong> 350 m²", updated)
         self.assertIn("Lot Area:</strong> 500 m²", updated)
         self.assertIn("Bathrooms:</strong> 4.5", updated)
         self.assertIn("Bedrooms:</strong> 5", updated)
@@ -325,6 +326,17 @@ class WixLegacySourceAdapterTest(unittest.TestCase):
             wix_content.usd_price_display({"price_range": "500,000 USD", "currency": "USD"}),
             "500,000 USD",
         )
+
+    def test_a_description_heading_repeating_the_intro_heading_is_dropped(self):
+        intro = '<div><h2 style="margin-bottom: 16px;">Serenata: departamentos boutique</h2><p>Uno.</p></div>'
+        description = '<h2 style="margin-bottom: 16px;">Serenata: departamentos boutique</h2><p>Dos.</p>'
+        self.assertEqual(
+            wix_content._drop_duplicate_opening_heading(intro, description),
+            "<p>Dos.</p>",
+        )
+        different = '<h2>Otro título</h2><p>Dos.</p>'
+        self.assertEqual(
+            wix_content._drop_duplicate_opening_heading(intro, different), different)
 
     def test_adjacent_paragraphs_get_a_blank_spacer(self):
         rendered = wix_content.add_paragraph_spacing(
@@ -502,7 +514,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v49",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v50",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):

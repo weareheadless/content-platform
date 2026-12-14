@@ -782,7 +782,7 @@ def _new_rental_writer():
                 **CURRENCY RULE:** The pricing provided is ALREADY in USD. Use it exactly as written. Do not convert.
 
                 SECTION 1: Amenities
-                - H2 Title: "Turnkey Amenities for [Creative Title]"
+                - H2 Title: "Amenities at {dev_name}"
                 - Format: HTML <ul> list with <li> items.
                 - Group related items into categories (Wellness, Social, Services).
                 - Use a MAXIMUM of 6-8 bullet points total.
@@ -792,14 +792,16 @@ def _new_rental_writer():
                 - Exact source evidence: {source_facts}
                 - Do not expand a generic amenity into a more specific facility. Omit amenities
                   whose details are not present in the source text.
+                - Do not add unsupported qualifiers such as "turnkey" unless the source facts
+                  use that exact word.
 
-                SECTION 2: Asset Specifications
-                - H2 Title: "Asset Specifications: {listing_type} in {dev_name}"
+                SECTION 2: Property Specifications
+                - H2 Title: "Property Specifications"
                 - Format: HTML <ul> list with <li> items.
-                - Bullet 1: Surface Area: "{size_range}". (Condition: If this value is empty, do NOT create this bullet point).
-                - Lot Area: "{lot_area_range}". Include as a separate bullet only when explicitly supplied; never merge it with built surface.
-                - Bullet 2: Typologies & Pricing: {specs_summary}
-                - Bullet 3: Call to Action: "Contact us for detailed inventory and pricing lists."
+                - Bullet 1: Area: "{size_range}". (Condition: If this value is empty, do NOT create this bullet point).
+                - Land Area: "{lot_area_range}". Include as a separate bullet only when explicitly supplied; never merge it with the surface area.
+                - Bullet 2: Pricing: {specs_summary}
+                - Do NOT print a raw listing class (such as ForSale) or a call-to-action row.
                 - Do NOT include an investment analysis, ROI, yield, rental-demand,
                   appreciation, or market-potential section. That content belongs to a
                   different site and must not appear in this Wix listing.
@@ -1246,6 +1248,21 @@ def generate_rental_content(dev: dict, payload: dict) -> dict:
     }
 
 
+def _drop_duplicate_opening_heading(intro: str, description: str) -> str:
+    """Remove a description heading that repeats the intro heading verbatim."""
+    def heading_text(match: "re.Match") -> str:
+        text = html.unescape(re.sub(r"(?is)<[^>]+>", "", match.group(1)))
+        return " ".join(text.split()).casefold()
+
+    primary = re.search(r"(?is)<h2\b[^>]*>(.*?)</h2>", str(intro or ""))
+    secondary = re.match(r"(?is)^\s*<h2\b[^>]*>(.*?)</h2>\s*", str(description or ""))
+    if not primary or not secondary:
+        return description or ""
+    if heading_text(primary) != heading_text(secondary):
+        return description
+    return description[secondary.end():]
+
+
 def _clean_html(value: str, *, centered: bool = False) -> str:
     text = (value or "").strip().replace("```html", "").replace("```", "").strip()
     text = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", text)
@@ -1258,8 +1275,8 @@ def _clean_html(value: str, *, centered: bool = False) -> str:
         "", text,
     )
     for heading in (
-        "Turnkey Amenities[^<]*",
-        "Asset Specifications[^<]*",
+        "(?:Turnkey\\s+)?Amenities[^<]*",
+        "(?:Asset|Property) Specifications[^<]*",
         "Investment Analysis &amp; Market Potential",
         "Investment Analysis & Market Potential",
     ):
@@ -1469,7 +1486,7 @@ def ensure_property_fact_bullets(
     structured = structured or {}
     facts = []
     for label, low_key, high_key, suffix in (
-        ("Built Area", "size_m2_min", "size_m2_max", " m²"),
+        ("Area", "size_m2_min", "size_m2_max", " m²"),
         ("Lot Area", "lot_area_m2_min", "lot_area_m2_max", " m²"),
     ):
         rendered = _format_fact_range(structured.get(low_key), structured.get(high_key))
@@ -1552,12 +1569,13 @@ def ensure_property_fact_bullets(
             replacement_patterns = []
             if structured.get("size_m2_min") is not None or structured.get("size_m2_max") is not None:
                 replacement_patterns.append(
-                    r"(?is)<li\b[^>]*>.*?(?:Built\s+Area|Construction\s+Area|"
+                    r"(?is)<li\b[^>]*>.*?(?:\bArea\b|Built\s+Area|Construction\s+Area|"
                     r"Interior\s+Area|Surface\s+Area).*?</li>"
                 )
             if structured.get("lot_area_m2_min") is not None or structured.get("lot_area_m2_max") is not None:
                 replacement_patterns.append(
-                    r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area).*?</li>"
+                    r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area|"
+                    r"Área de terreno).*?</li>"
                 )
             if (structured.get("bedrooms_min") is not None
                     or structured.get("bedrooms_max") is not None
@@ -1879,7 +1897,7 @@ def _seo_meta(dev: dict, source: dict) -> str:
     opening = " ".join(part for part in (name, status, type_word, "in", city) if part)
     facts = []
     if size_text:
-        facts.append(f"{size_text} m² built")
+        facts.append(f"{size_text} m²")
     if lot_text:
         facts.append(f"{lot_text} m² lot")
     if beds:
@@ -1986,7 +2004,7 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
     types = str((payload.get("structured") or {}).get("unit_types") or "").strip()
     if not types:
         types = ", ".join(sorted({f"{row['bedrooms']} Bedroom" for row in source["unit_prices"]})) or "Various Layouts"
-    specs = f"Available Typologies: {types}. Price Range: {price}"
+    specs = f"Price: {price}"
     legacy = _legacy_writer_module()
     try:
         rewriter = legacy.GeminiRewriter(
@@ -2038,6 +2056,7 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
     long_desc = _convert_mxn_mentions(add_paragraph_spacing(
         strip_investment_analysis_html(_clean_html(long_desc))
     ))
+    long_desc = _drop_duplicate_opening_heading(intro, long_desc)
     specs_html = _convert_mxn_mentions(
         strip_investment_analysis_html(_clean_html(specs_html))
     )
