@@ -927,6 +927,20 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         self.assertNotIn("code", out)
         self.assertNotIn("dispute", out)
 
+    def test_a_model_dispute_on_a_field_without_a_path_is_a_prose_finding(self):
+        finding = {
+            "block": "intro_html",
+            "problem": "The intro says Centro while the structured city field is Playa del Carmen.",
+            "instruction": "use Playa del Carmen",
+            "evidence_ref": "structured",
+            "code": "fact_conflict",
+            "field": "city",
+            "dispute": {"field": "city", "claim": "Centro", "subject": "development"},
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
+        self.assertNotEqual(out.get("code"), "fact_conflict")
+        self.assertNotIn("dispute", out)
+
     def test_an_unsupported_amenity_roster_becomes_a_structured_amenities_dispute(self):
         finding = {
             "block": "amenities_html",

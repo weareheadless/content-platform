@@ -884,10 +884,14 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
     classifies only a finding that explicitly names a structured field; a plain
     unsupported-claim finding is left to the writer.
     """
-    if finding.get("code") == "fact_conflict" and isinstance(finding.get("dispute"), dict):
-        return finding
     if finding.get("code") == "fact_conflict":
-        finding.pop("code", None)
+        dispute = finding.get("dispute") if isinstance(finding.get("dispute"), dict) else {}
+        field_name = str(dispute.get("field") or finding.get("field") or "")
+        if dispute and listing_review._dispute_field_allowed(field_name):
+            return finding
+        # A field with no evidence-backed correction path stays a copy repair.
+        for key in ("code", "dispute", "field"):
+            finding.pop(key, None)
     facts = _structured_facts(payload)
     problem = str(finding.get("problem") or "")
     # The problem statement carries the contradiction; the instruction can
