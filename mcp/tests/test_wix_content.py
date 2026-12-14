@@ -502,7 +502,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v47",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v48",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
@@ -611,6 +611,46 @@ class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
                          "subject_kind": "development"},
             include_financial=False)
         self.assertIn("Bedrooms:</strong> 1, 2, 4", specs)
+
+
+    def test_studio_beside_only_three_bedroom_villas_does_not_invent_a_range(self):
+        from mcp_server import wix_translation
+        dev = {"name": "Villas IICH", "property_type": "Casas"}
+        source = {
+            "development_name": "Villas IICH", "city": "Tulum",
+            "listing_type": "Presale",
+            "unit_types": "3-Bedroom Villas, Studio",
+            "bedrooms_min": 0, "bedrooms_max": 3,
+        }
+        title = wix_content._seo_title(dev, source)
+        self.assertIn("Studio, 3 BR", title)
+        self.assertNotIn("1-3", title)
+        self.assertNotIn("1-3", wix_content._seo_meta(dev, source))
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>x</p>", {"unit_types": source["unit_types"],
+                         "bedrooms_min": 0, "bedrooms_max": 3,
+                         "subject_kind": "development"},
+            include_financial=False)
+        self.assertIn("Layout:</strong> Studio, 3 Bedrooms", specs)
+        es_specs = wix_translation._spanish_specs_section(
+            source, {"structured": {"unit_types": source["unit_types"]}}, None)
+        self.assertIn("Distribución:</strong> Estudio, 3 recámaras", es_specs)
+
+    def test_commercial_local_is_kept_in_the_layout_specs(self):
+        from mcp_server import wix_translation
+        source = {
+            "development_name": "Musa del Puerto", "city": "Puerto Morelos",
+            "listing_type": "Presale",
+            "unit_types": "1 Bedroom, 2 Bedroom, 3 Bedroom, Loft, Local",
+        }
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>x</p>", {"unit_types": source["unit_types"],
+                         "subject_kind": "development"},
+            include_financial=False)
+        self.assertIn("Layout:</strong> Loft, 1–3 Bedrooms, Commercial Unit", specs)
+        es_specs = wix_translation._spanish_specs_section(
+            source, {"structured": {"unit_types": source["unit_types"]}}, None)
+        self.assertIn("Distribución:</strong> Loft, 1-3 recámaras, Local comercial", es_specs)
 
     def test_villa_inventory_uses_villa_type_in_titles_and_meta(self):
         from mcp_server import wix_translation

@@ -1493,18 +1493,24 @@ def ensure_property_fact_bullets(
     except (TypeError, ValueError):
         pass
     rendered = _format_fact_range(bed_low, bed_high)
-    if rendered is None and str(unit_types).strip():
-        parsed = _seo_bedroom_label(str(unit_types)).replace(" BR", "").strip()
-        rendered = parsed.replace("-", "–") if parsed else None
-    if studio and rendered is not None:
+    explicit = (_seo_bedroom_label(str(unit_types)).replace(" BR", "").strip()
+                if str(unit_types).strip() else "")
+    if explicit and (studio or rendered is None):
+        rendered = explicit.replace("-", "–")
+    extras = _extra_layout_labels(str(unit_types))
+    layout_parts = []
+    if studio:
+        layout_parts.append(studio)
+    if rendered is not None:
+        layout_parts.append(f"{rendered} Bedrooms")
+    layout_parts.extend(extras)
+    if studio or extras:
         # A single row states the whole inventory; a separate "Layout: Studio"
         # row reads as if the development were only studios.
         facts.append(
-            f"<li><strong>Layout:</strong> {html.escape(studio)}, "
-            f"{html.escape(rendered)} Bedrooms</li>"
+            f"<li><strong>Layout:</strong> "
+            f"{html.escape(', '.join(layout_parts))}</li>"
         )
-    elif studio:
-        facts.append(f"<li><strong>Layout:</strong> {html.escape(studio)}</li>")
     elif rendered is not None:
         facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
     development = str(structured.get("subject_kind") or "").strip().casefold() == "development"
@@ -1554,7 +1560,8 @@ def ensure_property_fact_bullets(
                     r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area).*?</li>"
                 )
             if (structured.get("bedrooms_min") is not None
-                    or structured.get("bedrooms_max") is not None or studio):
+                    or structured.get("bedrooms_max") is not None
+                    or rendered is not None or studio or extras):
                 replacement_patterns.append(
                     r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>"
                 )
@@ -1709,6 +1716,52 @@ def _named_property_type(unit_types: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _bedroom_counts_from_types(unit_types: str) -> list[int]:
+    text = str(unit_types or "")
+    counts: set[int] = set()
+    for match in re.finditer(
+            r"(?i)(\d+)\s*[-–]\s*(\d+)\s*bed(?:room)?s?", text):
+        low, high = int(match.group(1)), int(match.group(2))
+        if 0 <= low <= high <= 20:
+            counts.update(range(low, high + 1))
+    for match in re.finditer(
+            r"(?i)(\d+)\s*(?:&|and|y)\s*(\d+)\s*bed(?:room)?s?", text):
+        low, high = sorted((int(match.group(1)), int(match.group(2))))
+        if 0 <= low <= high <= 20:
+            counts.update(range(low, high + 1))
+    for match in re.finditer(r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?", text):
+        value = int(match.group(1))
+        if 0 <= value <= 20:
+            counts.add(value)
+    return sorted(counts)
+
+
+def _bedroom_label_from_counts(counts: list[int]) -> str:
+    if not counts:
+        return ""
+    if len(counts) == 1:
+        return f"{counts[0]} BR"
+    if counts == list(range(counts[0], counts[-1] + 1)):
+        return f"{counts[0]}-{counts[-1]} BR"
+    # Discrete layouts with a gap (1, 2 and 4) are not a 1-4 range: that
+    # would advertise a 3-bedroom product the development does not sell.
+    return ", ".join(str(value) for value in counts) + " BR"
+
+
+def _extra_layout_labels(unit_types: str) -> list[str]:
+    text = str(unit_types or "")
+    labels: list[str] = []
+    for pattern, label in (
+        (r"(?i)\b(?:local(?:es)?|commercial\s+(?:units?|spaces?)|retail)\b",
+         "Commercial Unit"),
+        (r"(?i)\b(?:oficinas?|offices?)\b", "Office"),
+        (r"(?i)\b(?:bodegas?|storage)\b", "Storage"),
+    ):
+        if re.search(pattern, text) and label not in labels:
+            labels.append(label)
+    return labels
+
+
 def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) -> str:
     match = re.search(
         r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?\s*\(\s*convertible\s+to\s+(\d+)\s*\)",
@@ -1716,14 +1769,14 @@ def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) ->
     )
     if match:
         return f"{match.group(1)}-{match.group(2)} BR"
-    beds = sorted({
-        int(value) for value in
-        re.findall(r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?", unit_types)
-    })
-    if len(beds) > 1 and beds != list(range(beds[0], beds[-1] + 1)):
-        # Discrete layouts with a gap (1, 2 and 4) are not a 1-4 range: that
-        # would advertise a 3-bedroom product the development does not sell.
-        return ", ".join(str(value) for value in beds) + " BR"
+    beds = _bedroom_counts_from_types(unit_types)
+    studio_present = bool(re.search(r"(?i)\b(?:studios?|lofts?)\b", str(unit_types or "")))
+    if beds and (
+            (bedrooms_min is None and bedrooms_max is None)
+            or studio_present):
+        # The inventory's own bedroom layouts win over a loose min/max bound,
+        # especially when a studio sits beside a single bedroom count.
+        return _bedroom_label_from_counts(beds)
     if bedrooms_min is not None or bedrooms_max is not None:
         try:
             low = int(bedrooms_min if bedrooms_min is not None else bedrooms_max)
@@ -1739,7 +1792,7 @@ def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) ->
         except (TypeError, ValueError):
             pass
     if beds:
-        return f"{beds[0]} BR" if len(beds) == 1 else f"{min(beds)}-{max(beds)} BR"
+        return _bedroom_label_from_counts(beds)
     return ""
 
 
