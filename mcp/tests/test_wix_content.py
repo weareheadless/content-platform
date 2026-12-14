@@ -502,7 +502,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v46",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v47",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
@@ -592,6 +592,37 @@ class VariedViewScrubTest(unittest.TestCase):
             spanish, "Residences", view_source=source)
         self.assertNotIn("totalmente despejadas", cleaned_es)
         self.assertIn("gimnasio y alberca", cleaned_es)
+
+
+class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
+    def test_discrete_bedroom_layouts_do_not_collapse_into_a_range(self):
+        dev = {"name": "Adhonai", "property_type": "Condo"}
+        source = {
+            "development_name": "Adhonai", "city": "Tulum",
+            "listing_type": "Presale",
+            "unit_types": "1 Bedroom, 2 Bedroom, 4 Bedroom 2-Story Penthouse",
+        }
+        self.assertIn("1, 2, 4 BR", wix_content._seo_title(dev, source))
+        meta = wix_content._seo_meta(dev, source)
+        self.assertIn("1, 2, 4BR", meta)
+        self.assertNotIn("1-4BR", meta)
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>x</p>", {"unit_types": source["unit_types"],
+                         "subject_kind": "development"},
+            include_financial=False)
+        self.assertIn("Bedrooms:</strong> 1, 2, 4", specs)
+
+    def test_villa_inventory_uses_villa_type_in_titles_and_meta(self):
+        from mcp_server import wix_translation
+        dev = {"name": "Bespoke", "property_type": "Condo"}
+        source = {
+            "development_name": "Bespoke", "city": "Tankah",
+            "listing_type": "Presale", "unit_types": "Villas",
+        }
+        self.assertIn("Villa in Tankah", wix_content._seo_title(dev, source))
+        self.assertIn("presale villa in Tankah", wix_content._seo_meta(dev, source))
+        self.assertEqual(wix_translation._spanish_seo_title(source, dev),
+                         "Bespoke | Villa en Tankah")
 
 
 if __name__ == "__main__":

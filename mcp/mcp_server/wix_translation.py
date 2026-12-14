@@ -36,7 +36,7 @@ LOCALE = "es"
 # v3: the Spanish meta is built for the subject the listing is — the typology and
 # range of areas a development covers, the sale/delivery status it carries — instead
 # of one unit's area, bathroom count and a "departamento" that a development is not.
-WRITER_VERSION = "wix-es-writer-v6"
+WRITER_VERSION = "wix-es-writer-v7"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -952,7 +952,13 @@ def _spanish_seo_title(source: dict, dev: dict) -> str:
     name = str(source.get("development_name") or "").strip()
     city = str(source.get("city") or "").strip()
     beds = _spanish_bedrooms(source)
-    kind = PROPERTY_TYPE_LABELS.get(
+    named_type = wix_content._named_property_type(
+        str(source.get("unit_types") or ""))
+    named_spanish = {
+        "Villa": "Villa", "House": "Casa", "Townhouse": "Casa adosada",
+        "Penthouse": "Penthouse", "Loft": "Loft",
+    }.get(named_type)
+    kind = named_spanish or PROPERTY_TYPE_LABELS.get(
         str(dev.get("property_type") or "").strip().casefold(), "",
     )
     if kind and beds:

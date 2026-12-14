@@ -1687,7 +1687,43 @@ def _layout_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) -> str:
     return ", ".join(parts)
 
 
+def _named_property_type(unit_types: str) -> str | None:
+    """The building type the inventory itself names, when it is not a condo.
+
+    A phrase like "4 Bedroom 2-Story Penthouse" names a layout, not the whole
+    development's type, so only a single class word with no bedroom counts
+    (e.g. "Villas") overrides the catalog property type.
+    """
+    text = str(unit_types or "")
+    if re.search(r"(?i)\b\d+\s*(?:bed(?:room)?s?|rec[aá]maras?)\b", text):
+        return None
+    matches = [
+        label for pattern, label in (
+            (r"(?i)\b(?:town\s?houses?|casas?\s+adosadas?)\b", "Townhouse"),
+            (r"(?i)\bpenthouses?\b", "Penthouse"),
+            (r"(?i)\bvillas?\b", "Villa"),
+            (r"(?i)\b(?:houses?|casas?)\b", "House"),
+            (r"(?i)\b(?:lofts?)\b", "Loft"),
+        ) if re.search(pattern, text)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) -> str:
+    match = re.search(
+        r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?\s*\(\s*convertible\s+to\s+(\d+)\s*\)",
+        unit_types,
+    )
+    if match:
+        return f"{match.group(1)}-{match.group(2)} BR"
+    beds = sorted({
+        int(value) for value in
+        re.findall(r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?", unit_types)
+    })
+    if len(beds) > 1 and beds != list(range(beds[0], beds[-1] + 1)):
+        # Discrete layouts with a gap (1, 2 and 4) are not a 1-4 range: that
+        # would advertise a 3-bedroom product the development does not sell.
+        return ", ".join(str(value) for value in beds) + " BR"
     if bedrooms_min is not None or bedrooms_max is not None:
         try:
             low = int(bedrooms_min if bedrooms_min is not None else bedrooms_max)
@@ -1702,20 +1738,14 @@ def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) ->
                 return f"{low} BR" if low == high else f"{low}-{high} BR"
         except (TypeError, ValueError):
             pass
-    match = re.search(
-        r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?\s*\(\s*convertible\s+to\s+(\d+)\s*\)",
-        unit_types,
-    )
-    if match:
-        return f"{match.group(1)}-{match.group(2)} BR"
-    beds = re.findall(r"(?i)(\d+)\s*[- ]?\s*bed(?:room)?s?", unit_types)
     if beds:
-        return f"{beds[0]} BR" if len(set(beds)) == 1 else f"{min(beds)}-{max(beds)} BR"
+        return f"{beds[0]} BR" if len(beds) == 1 else f"{min(beds)}-{max(beds)} BR"
     return ""
 
 
 def _seo_title(dev: dict, source: dict) -> str:
-    structured_type = str(dev.get("property_type") or "Condo").strip()
+    structured_type = (_named_property_type(source.get("unit_types"))
+                       or str(dev.get("property_type") or "Condo").strip())
     beds = _layout_label(
         str(source.get("unit_types") or ""),
         source.get("bedrooms_min"), source.get("bedrooms_max"),
@@ -1789,7 +1819,9 @@ def _seo_meta(dev: dict, source: dict) -> str:
     has_gym = bool(re.search(r"(?i)\bgym\b|gimnasio", details))
     has_security = bool(re.search(r"(?i)(?:24[- ]hour|24/7)\s+security|security\s+24\s+hours", details))
 
-    opening = " ".join(part for part in (name, status, str(dev.get("property_type") or "condo").lower(), "in", city) if part)
+    type_word = (_named_property_type(unit_types)
+                 or str(dev.get("property_type") or "condo")).lower()
+    opening = " ".join(part for part in (name, status, type_word, "in", city) if part)
     facts = []
     if size is not None:
         facts.append(f"{size:g} m² built")

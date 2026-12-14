@@ -62,7 +62,7 @@ FIELD_MAPPING = {
 # per-unit amounts, reservation arithmetic, document names. A prompt asks for the
 # property; the guard enforces the mechanical part of the same rules on whatever
 # the model actually returned, so the site never receives the price list as prose.
-WRITER_VERSION = "legacy-wix-writer-v46"
+WRITER_VERSION = "legacy-wix-writer-v47"
 
 # A paragraph from `_generate`, tolerant of the inline spacing styles it adds.
 _PARAGRAPH_RE = re.compile(r"(?is)(<p\b[^>]*>)(.*?)(</p>)")
