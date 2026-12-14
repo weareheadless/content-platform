@@ -498,9 +498,11 @@ def _read_sources(dev_slug: str) -> list[dict]:
 
 def _dispute_terms(dispute: dict) -> list[str]:
     terms = list(_DISPUTE_ALIASES.get(str(dispute.get("field") or ""), ()))
-    for value in (dispute.get("claim"), dispute.get("structured_value"),
-                  *(dispute.get("prose_values") or []),
-                  *(dispute.get("observed") or [])):
+    def add_value(value, depth=0):
+        if isinstance(value, (list, tuple)) and depth < 2:
+            for item in value:
+                add_value(item, depth + 1)
+            return
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             terms.extend((str(value), f"{value:,}", f"{value:,.2f}"))
         elif value is not None:
@@ -508,6 +510,11 @@ def _dispute_terms(dispute: dict) -> list[str]:
             terms.append(text)
             terms.extend(re.findall(r"(?<!\w)\d[\d,.]*(?:\s*(?:m2|m²))?", text,
                                     re.IGNORECASE))
+
+    for value in (dispute.get("claim"), dispute.get("structured_value"),
+                  *(dispute.get("prose_values") or []),
+                  *(dispute.get("observed") or [])):
+        add_value(value)
     # Include meaningful claim tokens, not connective words.
     terms.extend(re.findall(r"[\wáéíóúñü²]+", str(dispute.get("claim") or ""),
                             re.IGNORECASE))
