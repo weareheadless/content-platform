@@ -779,22 +779,19 @@ class FactConflictTest(unittest.TestCase):
         self.assertFalse(result["approved"])
         conflicts = [item for item in result["findings"]
                      if item.get("code") == "fact_conflict"]
-        self.assertEqual(len(conflicts), 1)
+        self.assertGreaterEqual(len(conflicts), 1)
         self.assertEqual(conflicts[0]["field"], "size_m2")
         self.assertFalse(conflicts[0]["repairable"])
-        self.assertIn("333.07", conflicts[0]["problem"])
-        self.assertIn("178", conflicts[0]["problem"])
+        self.assertIsInstance(conflicts[0].get("dispute"), dict)
         self.assertIn("fact_conflict", [item["code"] for item in result["blockers"]])
-        # The copy is correct: it is neither rewritten nor withheld.
+        # The copy is correct against the evidence: it is neither rewritten nor
+        # withheld, and no writer repair is attempted — the fact is adjudicated.
         self.assertEqual(result["bundle"]["description_html"], prose)
         self.assertNotIn("description_html", result["withheld"])
         self.assertNotIn("description_required", [item["code"] for item in result["blockers"]])
-        # The writer was told to keep the figure the evidence states.
         description_repairs = [prompt for prompt in stub.repair_prompts()
                                if "BLOCK: description_html" in prompt]
-        self.assertEqual(len(description_repairs), 1)
-        self.assertIn("DO NOT REWRITE THESE FIGURES", description_repairs[0])
-        self.assertIn("333.07", description_repairs[0])
+        self.assertEqual(description_repairs, [])
 
     def test_editor_conflicts_are_structured_and_not_repaired_without_settlement(self):
         dispute = {"field": "bedrooms", "claim": "two bedrooms", "structured_value": "1 Bedroom",
@@ -886,3 +883,40 @@ class HashTest(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class StructuredConflictClassificationTest(unittest.TestCase):
+    def test_a_finding_naming_a_structured_field_becomes_a_dispute(self):
+        finding = {
+            "block": "amenities_html",
+            "problem": ("The copy says '2 Bed: 2 full bathrooms' but the structured `bathrooms` "
+                        "field is [1.0, 1.0]. Evidence supports the copy."),
+            "instruction": "resolve the structured bathrooms fact",
+            "evidence_ref": "EVIDENCE 2",
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
+        self.assertEqual(out["code"], "fact_conflict")
+        self.assertEqual(out["dispute"]["field"], "bathrooms")
+        self.assertEqual(out["dispute"]["structured_value"], [2.0, 2.0])
+        self.assertEqual(out["dispute"]["block"], "amenities_html")
+
+    def test_a_plain_prose_finding_is_not_turned_into_a_dispute(self):
+        finding = {
+            "block": "description_html",
+            "problem": "the overview describes the architect's company, not this property",
+            "instruction": "replace it with a description of this unit",
+            "evidence_ref": "d1: Two bedroom residences",
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
+        self.assertNotIn("code", out)
+        self.assertNotIn("dispute", out)
+
+    def test_a_correction_must_actually_reach_the_payload(self):
+        structured = {"size_m2_min": 178.0, "size_m2_max": 333.07}
+        self.assertTrue(copy_review._correction_reached_payload(
+            structured, "size_m2", [178, 333.07]))
+        self.assertFalse(copy_review._correction_reached_payload(
+            structured, "size_m2", [150, 400]))
+        self.assertTrue(copy_review._correction_reached_payload(
+            {"unit_types": "Studio, 1 Bedroom"}, "unit_types",
+            "Studio, 1 Bedroom"))

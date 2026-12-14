@@ -142,6 +142,18 @@ and names each block and its fix. That is a content decision, not a transient
 failure: correct the source or the copy generator and republish — do not retry
 blindly and do not hand-patch the copy.
 
+When the editor finds that a **structured fact** contradicts the source, the
+gate labels it a `fact_conflict` dispute rather than a prose defect. During a
+publication `listing_review.resolve_disputes` reopens every readable document,
+shows the windows around the disputed terms, and adjudicates the fact with a
+mandatory quote: confirmed facts let the writer repair the copy, corrected facts
+are committed as evidence-bound readings (or, for `unit_types`/`delivery`, as
+the corrected payload field) and the corrected candidate is reviewed again,
+while unresolved disputes stop the job as `PublicationFactDispute` with the
+competing citations. Verdicts and attempts live in `listing_disputes`; an open
+dispute blocks dispatch and Wix delivery of any revision for that listing.
+Do not route around this by rewriting prose or deleting the conflicting claim.
+
 The listing **Overview** describes the specific property's source-backed
 configuration, location, and verified amenities. It may add brief, neutral,
 neighborhood-level facts, but not citywide market, pricing, rental-demand, yield,
