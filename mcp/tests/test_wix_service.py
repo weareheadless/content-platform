@@ -1289,3 +1289,127 @@ class AutomaticWixUpdateTest(unittest.TestCase):
         self.assertEqual(result["item_id"], "item-1")
         self.assertTrue(request.call_args_list[0].args[1].endswith("/items/item-1"))
         self.assertIs(request.call_args_list[1].args[0], wix_service.requests.put)
+
+
+class OmittedFactDeliverySyncTest(unittest.TestCase):
+    """The write is a projection of the payload the review authorised.
+
+    `sync_development` threads the publication revision's `review_omitted_fields`
+    into the field map, so a fact the review withheld is not delivered by a route
+    the payload no longer carries: the map re-derives bedroom counts out of the
+    unit-type prose, and the revision's record is what suppresses them.
+    """
+
+    DEV = {
+        "slug": "manual-villas", "name": "Manual Villas", "location": "Tulum",
+        "zone": "Centro", "status": "Presale", "property_type": "Villa",
+        "lifecycle_state": "active", "data_state": "current",
+    }
+    PAYLOAD = {
+        "development": {"summary": "A source-backed project"},
+        "structured": {
+            "price_range": "$200,000 USD", "currency": "USD",
+            "unit_types": "1-4 Bedroom", "description": "Verified details",
+        },
+        "gallery": [], "documents": {"primary": [], "secondary": []},
+    }
+    GENERATED = {
+        "seo_title": "Manual Villas in Tulum",
+        "meta_description": "Source-backed villa details in Tulum.",
+        "intro_html": "<p>Manual Villas</p>",
+        "description_html": "<p>Verified details</p>",
+        "amenities_html": "<h2>Amenities</h2><ul><li>Pool</li></ul>",
+    }
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        for name, value in (
+            ("WIX_SYNC_ENABLED", True),
+            ("WIX_API_KEY", "test-key"),
+            ("WIX_SITE_ID", "site-id"),
+            ("WIX_COLLECTION_ID", "collection-id"),
+            ("WIX_LISTINGS_SITE_ID", "site-id"),
+            ("WIX_LISTINGS_COLLECTION", "collection-id"),
+            ("WIX_HEADLESS_ENABLED", True),
+            ("WIX_SPANISH_ENABLED", False),
+        ):
+            self.stack.enter_context(mock.patch.object(wix_service.config, name, value))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_development", return_value=dict(self.DEV)))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_current_drive_mapping",
+            return_value={"mapping_state": "verified", "folder_kind": "development_root"}))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_wix_link", return_value=None))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "get_documents", return_value=[]))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "save_wix_link"))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.db, "record_publication", return_value={"id": 1}))
+        self.stack.enter_context(mock.patch.object(
+            wix_service, "_headers", return_value={}))
+        self.stack.enter_context(mock.patch.object(
+            wix_service, "_gallery_items", return_value=[]))
+        self.stack.enter_context(mock.patch.object(
+            wix_service, "_find_listings_item_by_slug", return_value=None))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.wix_content, "get_or_generate",
+            return_value=dict(self.GENERATED)))
+        self.created = {
+            "id": "item-9",
+            "data": {"title": "Manual Villas", "_publishStatus": "PUBLISHED"},
+        }
+        self.stack.enter_context(mock.patch.object(
+            wix_service, "_query_dev_candidates",
+            side_effect=[[], [self.created]]))
+        self.stack.enter_context(mock.patch.object(
+            wix_service.freshness_module, "state_for",
+            return_value={"state": "fresh", "as_of": "2026-12-01", "age_days": 5,
+                          "document": "Prices.pdf", "doc_type": "price_list",
+                          "reason": "", "verdict_allowed": True, "text": "x"}))
+
+    def revision(self, omitted):
+        return {
+            "id": 7, "status": "succeeded", "payload": dict(self.PAYLOAD),
+            "review_omitted_fields": list(omitted),
+        }
+
+    def sync(self, revision, **kwargs):
+        with mock.patch.object(
+                wix_service.db, "get_latest_publication_revision",
+                return_value=revision), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 {"dataItem": dict(self.created)},
+             ]) as request:
+            result = wix_service.sync_development(
+                self.DEV["slug"],
+                confirmation=wix_service.confirmation_token(self.DEV["slug"]),
+                payload_override=dict(self.PAYLOAD),
+                payload_approved=True,
+                **kwargs,
+            )
+        writes = [call for call in request.call_args_list
+                  if call.args[1].endswith("/wix-data/v2/items")]
+        self.assertEqual(len(writes), 1)
+        return result, writes[0].kwargs["json"]["dataItem"]["data"]
+
+    def test_the_revisions_omitted_fields_are_withheld_from_the_write(self):
+        result, submitted = self.sync(self.revision(["bedrooms_min", "bedrooms_max"]))
+        self.assertEqual(result["status"], "succeeded")
+        # Withheld, and cleared explicitly so no previous value survives.
+        self.assertIsNone(submitted.get("bedsFrom"))
+        self.assertIsNone(submitted.get("bedsTo"))
+        self.assertNotIn("bed", submitted)
+
+    def test_without_the_omission_the_regex_fallback_still_delivers(self):
+        _result, submitted = self.sync(self.revision([]))
+        self.assertEqual(submitted.get("bedsFrom"), 4)
+
+    def test_an_explicit_omitted_argument_pins_the_named_revision(self):
+        _result, submitted = self.sync(
+            self.revision([]), omitted=["bedrooms_min"],
+        )
+        self.assertIsNone(submitted.get("bedsFrom"))
+        self.assertIsNone(submitted.get("bedsTo"))

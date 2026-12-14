@@ -428,6 +428,19 @@ class RejectionOnDeliveryTest(_GateTest):
 
 
 class OperatorSyncTest(_GateTest):
+    def test_a_pinned_delivery_passes_the_revisions_recorded_omissions(self):
+        created = db.create_publication_with_deliveries(
+            SLUG, "mcp", payload=PAYLOAD, content_hash="hash-1",
+            delivery_targets=["atlas", "wix"], generated_content=FROZEN,
+            review_omitted_fields=["bedrooms_min", "bedrooms_max"],
+        )
+        job = self._delivery_job(created["revision"]["id"])
+        with self._sync_ok() as sync:
+            run_catalog_jobs._run_wix_sync(job)
+        self.assertEqual(sync.call_args.kwargs["omitted"],
+                         ["bedrooms_min", "bedrooms_max"])
+        self.assertEqual(sync.call_args.kwargs["payload_override"], PAYLOAD)
+
     def test_an_operator_sync_uses_the_latest_revisions_freeze(self):
         self._revision(generated=FROZEN)
         job = self._operator_job()

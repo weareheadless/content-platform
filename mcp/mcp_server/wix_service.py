@@ -14,6 +14,7 @@ import logging
 import re
 import shutil
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -292,6 +293,8 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     name = (rental_listing.extract_rental_property_name(
         dev, db.get_documents(slug),
     ) if rental else canonical_name)
+    omitted = omitted if omitted is not None else (payload or {}).get("_review_omitted_fields")
+    withheld = _omitted_wix_fields(omitted, legacy=True)
 
     # Preserve the URL shape produced by the legacy Wix writer so a sync does
     # not invent a new canonical path from the SQLite slug.
@@ -338,7 +341,10 @@ def build_fields(dev: dict, payload: dict | None = None, *,
             f"<h2>{html.escape(name)} Property Overview</h2><p>{html.escape(summary)}</p>"
         )
 
-    if rental:
+    if withheld.intersection(_PRICE_WIX_FIELDS):
+        # A withheld amount is not stated in the price fields or in a section.
+        price_range = ""
+    elif rental:
         price_range = wix_content.rental_listing.format_monthly_rent(
             structured.get("rental_price"),
         ) or ""
@@ -401,9 +407,9 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     has_studio_layout = rental and any(
         re.search(r"(?i)\bstudios?\b", value) for value in unit_types
     )
-    if has_studio_layout:
+    if has_studio_layout and "bed" not in withheld:
         fields[WIX_FIELD_BY_KEY["bedrooms"]] = "Studio"
-    elif bedrooms:
+    elif bedrooms and "bed" not in withheld:
         low, high = min(bedrooms), max(bedrooms)
         fields[WIX_FIELD_BY_KEY["bedrooms"]] = str(low) if low == high else f"{low}-{high}"
     else:
@@ -413,11 +419,11 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     if bathrooms is None:
         bathrooms = dev.get("bathrooms")
     detail_text = str(structured.get("description") or development.get("summary") or "")
-    if bathrooms is None:
+    if bathrooms is None and "bath" not in withheld:
         match = re.search(r"(?i)\b(\d+(?:\.\d+)?)\s*(?:full\s*)?(?:bathrooms?|baths?)\b", detail_text)
         bathrooms = match.group(1) if match else None
     fields[WIX_FIELD_BY_KEY["bathrooms"]] = (
-        str(bathrooms) if bathrooms is not None else None
+        str(bathrooms) if bathrooms is not None and "bath" not in withheld else None
     )
 
     amenities = structured.get("amenities") or []
@@ -437,13 +443,13 @@ def build_fields(dev: dict, payload: dict | None = None, *,
             ))
         min_size = structured.get("size_m2_min", payload.get("size_m2_min"))
         max_size = structured.get("size_m2_max", payload.get("size_m2_max"))
-        if min_size is not None or max_size is not None:
+        if "builtArea" not in withheld and (min_size is not None or max_size is not None):
             size_text = (f"{min_size}–{max_size} m²" if min_size is not None and max_size is not None
                          and min_size != max_size else f"{min_size if min_size is not None else max_size} m²")
             rich_sections.append("<h2>Built area</h2>" + _html_block("p", size_text))
         min_lot = structured.get("lot_area_m2_min", payload.get("lot_area_m2_min"))
         max_lot = structured.get("lot_area_m2_max", payload.get("lot_area_m2_max"))
-        if min_lot is not None or max_lot is not None:
+        if "lotArea" not in withheld and (min_lot is not None or max_lot is not None):
             lot_text = (f"{min_lot}–{max_lot} m²" if min_lot is not None and max_lot is not None
                         and min_lot != max_lot else f"{min_lot if min_lot is not None else max_lot} m²")
             rich_sections.append("<h2>Lot area</h2>" + _html_block("p", lot_text))
@@ -472,6 +478,18 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     ):
         if fact_structured.get(key) is None and payload.get(key) is not None:
             fact_structured[key] = payload[key]
+    # The fact bullets are a second route to the same number, so a withheld fact
+    # is removed from them too (`unit_types` is the studio-layout claim, i.e. a
+    # bedroom count of zero).
+    for keys, withheld_key in (
+        (("size_m2_min", "size_m2_max"), "builtArea"),
+        (("lot_area_m2_min", "lot_area_m2_max"), "lotArea"),
+        (("bedrooms_min", "bedrooms_max", "unit_types"), "bed"),
+        (("bathrooms",), "bath"),
+    ):
+        if withheld_key in withheld:
+            for key in keys:
+                fact_structured.pop(key, None)
     # Investment/ROI analysis belongs to CasaMigo, not the Wix listing.
     amenities_html = wix_content.ensure_property_fact_bullets(
         amenities_html, fact_structured, include_financial=False,
@@ -495,7 +513,7 @@ def build_fields(dev: dict, payload: dict | None = None, *,
     return _without_omitted({
         key: value for key, value in fields.items()
         if value not in (None, "", [], {}) or key in clearable_property_facts
-    }, omitted if omitted is not None else (payload or {}).get("_review_omitted_fields"))
+    }, omitted, legacy=True)
 
 
 def _city_slug(value: object) -> str:
@@ -509,7 +527,7 @@ def _city_slug(value: object) -> str:
 # the produced fields, not only on the payload.
 _PRICE_WIX_FIELDS = (
     "priceFrom", "priceTo", "priceNote", "priceShape", "price", "priceRange",
-    "priceOnRequest",
+    "priceHistory", "priceOnRequest",
 )
 _OMITTED_WIX_FIELDS = {
     "bedrooms_min": ("bedsFrom", "bedsTo"),
@@ -519,35 +537,82 @@ _OMITTED_WIX_FIELDS = {
     "size_m2_max": ("builtArea",),
     "lot_area_m2_min": ("lotArea",),
     "lot_area_m2_max": ("lotArea",),
+    # The reviewer's own names for a range it cannot address bound by bound. The
+    # review expands them before it records an omission; a caller that passes the
+    # decision's spelling straight through is answered the same way here.
+    "area": ("builtArea", "lotArea"),
+    "areas": ("builtArea", "lotArea"),
+    "lot_area": ("lotArea",),
+    "lot_area_m2": ("lotArea",),
     "zone": ("neighbourhood",),
-    "region": ("neighbourhood",),
-    "location": ("neighbourhood",),
+    "region": ("neighbourhood", "city"),
+    "neighbourhood": ("neighbourhood",),
+    "location": ("neighbourhood", "city"),
+    # No listing field carries the delivery state today; naming it keeps a future
+    # one from delivering what the review withheld.
+    "delivery": ("delivery",),
     "price": _PRICE_WIX_FIELDS,
     "price_range": _PRICE_WIX_FIELDS,
     "currency": _PRICE_WIX_FIELDS,
 }
+# The retired Editor collection names the same facts differently. Its keys are
+# added only for that target, because writing `bed` or `location1` to the
+# Headless `Listings` collection names columns it does not have.
+_OMITTED_LEGACY_FIELDS = {
+    "bedrooms_min": ("bed",),
+    "bedrooms_max": ("bed",),
+    "bathrooms": ("bath",),
+    "zone": ("location1",),
+    "region": ("location1",),
+    "neighbourhood": ("location1",),
+    "location": ("location",),
+}
 
 
 def _canonical_omitted(name: object) -> str:
+    """A review field name in the vocabulary this map answers.
+
+    Mirrors `listing_review._canonical_field_name` — an adapter does not import
+    the reviewer — so `structured.zone`, `development.zone` and `payload.zone`
+    are one name here exactly as they are there.
+    """
     text = str(name or "").strip().casefold()
-    for prefix in ("structured.", "development."):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-    return text.replace(" ", "_")
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("structured.", "development.", "payload."):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                changed = True
+    return text.strip().replace(" ", "_")
 
 
-def _without_omitted(fields: dict, omitted) -> dict:
-    """Drop every field a review withheld, including a re-derived one."""
+def _omitted_wix_fields(omitted, *, legacy: bool = False) -> set[str]:
+    """The delivered fields a set of review omissions suppresses."""
+    if isinstance(omitted, str):
+        omitted = [omitted]
     names = {_canonical_omitted(name) for name in (omitted or ())}
     names.discard("")
-    if not names:
-        return fields
     suppressed: set[str] = set()
     for name in names:
         suppressed.update(_OMITTED_WIX_FIELDS.get(name, ()))
+        if legacy:
+            suppressed.update(_OMITTED_LEGACY_FIELDS.get(name, ()))
+    return suppressed
+
+
+def _without_omitted(fields: dict, omitted, *, legacy: bool = False) -> dict:
+    """Drop every field a review withheld, including a re-derived one.
+
+    An explicit `None` on a withheld field is kept: that is the clear the legacy
+    map sends for a property fact it no longer states, and dropping the key would
+    leave the previous value on the item instead.
+    """
+    suppressed = _omitted_wix_fields(omitted, legacy=legacy)
     if not suppressed:
         return fields
-    result = {key: value for key, value in fields.items() if key not in suppressed}
+    result = {key: value for key, value in fields.items()
+              if key not in suppressed or value is None}
     if suppressed.intersection(_PRICE_WIX_FIELDS):
         # A withheld amount is price-on-request, never the previous figure.
         result["priceOnRequest"] = True
@@ -2166,7 +2231,8 @@ def sync_development(dev_slug: str, *, confirmation: str,
                      generated_content_override: dict | None = None,
                      dry_run: bool = False,
                      payload_approved: bool = False,
-                     expected_item_id: str | None = None) -> dict:
+                     expected_item_id: str | None = None,
+                     omitted: Iterable[str] | None = None) -> dict:
     """Create or update one Wix CMS item after explicit operator confirmation.
 
     ``payload_approved`` marks a payload read from an approved MCP publication.
@@ -2177,6 +2243,13 @@ def sync_development(dev_slug: str, *, confirmation: str,
     link must be the same live item on the configured target, only that exact
     item is read, and a create or a candidate adopted by slug/title is refused.
     An operator sync omits it and keeps the reviewed upsert behavior.
+
+    ``omitted`` names the facts the publication review withheld. Delivery is a
+    projection of the approved payload, so each of them is suppressed on the item
+    even where the field map could derive it from a second input (a bedroom count
+    read out of unit-type prose). A caller pinning an exact revision passes that
+    revision's ``review_omitted_fields``; without it the latest approved
+    revision's record is read, so neither route delivers a withheld fact.
     """
     if confirmation != confirmation_token(dev_slug):
         raise WixSyncError("Wix sync confirmation is required")
@@ -2230,11 +2303,17 @@ def sync_development(dev_slug: str, *, confirmation: str,
     )
     # Delivery is the projection of the payload the review authorised: a fact it
     # withheld is suppressed on the item too, even where the field map could
-    # derive it from a second source.
+    # derive it from a second source. A caller pinning an exact revision names
+    # its record; otherwise the latest approved revision's record is the one this
+    # payload was published under.
     approved_revision = db.get_latest_publication_revision(dev_slug, "mcp") or {}
+    if isinstance(omitted, str):
+        omitted = [omitted]
+    omitted_fields = (list(omitted) if omitted is not None
+                      else approved_revision.get("review_omitted_fields") or None)
     fields = listing_field_map()(
         dev, payload, generated_content=generated_content,
-        omitted=approved_revision.get("review_omitted_fields") or None,
+        omitted=omitted_fields,
     )
     # Spanish copy is generated before the CMS write so a writer failure aborts
     # the sync instead of leaving an English-only item live on a bilingual site.
@@ -2433,6 +2512,14 @@ def sync_development(dev_slug: str, *, confirmation: str,
         if owned in _SPANISH_TWIN_FIELDS and not str(live_data.get(owned) or "").strip():
             continue
         merged_fields[owned] = None
+    # A field the review withheld is cleared like any other fact-owned field, even
+    # where it is not in the list above: a suppressed `builtArea` must not survive
+    # from the previous write because the map simply stopped emitting it.
+    for owned in _omitted_wix_fields(
+        omitted_fields, legacy=not config.WIX_HEADLESS_ENABLED,
+    ):
+        if owned not in fields:
+            merged_fields[owned] = None
     merged_fields.update(identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
 

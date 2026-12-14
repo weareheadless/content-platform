@@ -6819,6 +6819,8 @@ def get_publication_revision_by_id(revision_id: int) -> dict | None:
         return None
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
+    result["review_omitted_fields"] = _decode_json(
+        result.get("review_omitted_fields")) or []
     return _revision_generated_content(result)
 
 

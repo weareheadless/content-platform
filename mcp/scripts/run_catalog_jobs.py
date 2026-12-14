@@ -480,9 +480,12 @@ def _run_wix_sync(job: dict) -> dict:
                        progress=_with_progress(job, stage=stage))
     sync_kwargs = {"confirmation": confirmation, "expected_item_id": expected_item_id}
     if revision is not None:
-        # Pin the exact approved revision's payload, never the latest one.
+        # Pin the exact approved revision's payload, never the latest one. Its
+        # recorded omissions travel with it: delivery is a projection of what
+        # the review authorised, not only of the payload it reduced.
         sync_kwargs.update(payload_override=revision.get("payload") or {},
-                           payload_approved=True)
+                           payload_approved=True,
+                           omitted=revision.get("review_omitted_fields") or None)
     if approved_copy is not None:
         # Write exactly the copy the gate approved, not a fresh generation.
         sync_kwargs["generated_content_override"] = approved_copy

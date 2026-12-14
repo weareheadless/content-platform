@@ -525,6 +525,93 @@ class OmittedFactDeliveryTest(unittest.TestCase):
         self.assertNotIn("bedsFrom", fields)
         self.assertNotIn("bedsTo", fields)
 
+    def test_omitted_size_withholds_built_area(self):
+        payload = _payload(size_m2_min=80, size_m2_max=120)
+        self.assertNotIn("builtArea", self.build(payload, omitted=["size_m2_min"]))
+        self.assertNotIn("builtArea", self.build(payload, omitted=["size_m2_min", "size_m2_max"]))
+        self.assertEqual(self.build(payload)["builtArea"], 120.0)
+
+    def test_a_named_bound_withholds_both_bounds_of_a_pair(self):
+        payload = _payload(bedrooms_min=1, bedrooms_max=4, unit_types="1-4 Bedroom")
+        for name in ("bedrooms_min", "bedrooms_max", "structured.bedrooms_min"):
+            with self.subTest(omitted=name):
+                fields = self.build(payload, omitted=[name])
+                self.assertNotIn("bedsFrom", fields)
+                self.assertNotIn("bedsTo", fields)
+        fields = self.build(payload, omitted=["bathrooms"])
+        self.assertNotIn("baths", fields)
+        self.assertEqual(self.build(payload)["baths"], 2.0)
+
+    def test_an_omitted_zone_or_location_withholds_place_fields(self):
+        payload = _payload()
+        zone_omitted = self.build(payload, omitted=["zone"])
+        self.assertNotIn("neighbourhood", zone_omitted)
+        self.assertIn("city", zone_omitted)
+        for name in ("location", "region"):
+            with self.subTest(omitted=name):
+                fields = self.build(payload, omitted=["zone", name])
+                self.assertNotIn("neighbourhood", fields)
+                self.assertNotIn("city", fields)
+        fields = self.build(payload, omitted=["neighbourhood"])
+        self.assertNotIn("neighbourhood", fields)
+        self.assertIn("city", fields)
+
+    def test_a_withheld_field_is_named_for_clearing_on_the_item(self):
+        self.assertIn("builtArea", wix_service._omitted_wix_fields(["size_m2_min"]))
+        self.assertIn("lotArea", wix_service._omitted_wix_fields(["lot_area_m2_max"]))
+        self.assertIn("bedsTo", wix_service._omitted_wix_fields(["structured.bedrooms_max"]))
+        self.assertIn("neighbourhood", wix_service._omitted_wix_fields(["payload.region"]))
+        self.assertEqual(wix_service._omitted_wix_fields(["garage_spaces"]), set())
+        self.assertEqual(wix_service._omitted_wix_fields(None), set())
+
+    def test_no_omission_leaves_the_field_map_untouched(self):
+        # The suppression is a pass-through with no omission: the map is the one
+        # this adapter produced before it answered review omissions at all.
+        payload = _payload(unit_types="1-4 Bedroom", bedrooms_min=1, bedrooms_max=4)
+        baseline = self.build(payload)
+        self.assertEqual(self.build(payload, omitted=[]), baseline)
+        self.assertEqual(
+            json.dumps(self.build(payload, omitted=None), sort_keys=True),
+            json.dumps(baseline, sort_keys=True),
+        )
+        unchanged = dict(baseline)
+        self.assertIs(wix_service._without_omitted(unchanged, None), unchanged)
+        self.assertIs(wix_service._without_omitted(unchanged, []), unchanged)
+        for key in ("title", "slug", "city", "neighbourhood", "currency",
+                    "priceFrom", "priceTo", "priceShape", "priceNote", "pricePeriod",
+                    "priceOnRequest", "bedsFrom", "bedsTo", "baths", "builtArea"):
+            self.assertIn(key, baseline)
+
+    def test_the_legacy_editor_map_honours_the_same_omission(self):
+        payload = _payload(unit_types="1-4 Bedroom", bedrooms_min=None, bedrooms_max=None)
+        fields = wix_service.build_fields(
+            _dev(), payload, generated_content={},
+            omitted=["bedrooms_min", "bedrooms_max"],
+        )
+        self.assertIsNone(fields[wix_service.WIX_FIELD_BY_KEY["bedrooms"]])
+        self.assertEqual(
+            wix_service.build_fields(_dev(), payload, generated_content={})[
+                wix_service.WIX_FIELD_BY_KEY["bedrooms"]],
+            "4",
+        )
+        posted = wix_service.build_fields(
+            _dev(), payload, generated_content={}, omitted=["price_range"],
+        )
+        self.assertNotIn(wix_service.WIX_FIELD_BY_KEY["price"], posted)
+        self.assertNotIn(wix_service.WIX_FIELD_BY_KEY["price_range"], posted)
+        self.assertNotIn(
+            "Current price range",
+            posted.get(wix_service.WIX_FIELD_BY_KEY["amenities_html"], ""),
+        )
+        sized = wix_service.build_fields(
+            _dev(), _payload(), generated_content={},
+            omitted=["size_m2_min", "size_m2_max"],
+        )
+        self.assertNotIn(
+            "Built area",
+            sized.get(wix_service.WIX_FIELD_BY_KEY["amenities_html"], ""),
+        )
+
 
 class FrozenCopyOwnershipTest(unittest.TestCase):
     """Approved copy is written; a facts refresh may not replace it.
