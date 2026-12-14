@@ -2771,7 +2771,7 @@ def open_listing_dispute(dev_slug: str) -> dict | None:
 def clear_listing_dispute(dev_slug: str, fingerprint: str, status: str,
                           **fields) -> dict:
     if status not in {"confirmed", "corrected", "scope_split", "unresolved",
-                      "needs_evidence", "refused"}:
+                      "needs_evidence", "refused", "superseded"}:
         raise ValueError("dispute status must be a terminal adjudication outcome")
     current = get_listing_dispute(dev_slug, fingerprint) or {}
     current.update(fields)

@@ -852,14 +852,17 @@ class DisputeFingerprintTest(unittest.TestCase):
             {"code": "fact_conflict", "dispute": a}, {"code": "fact_conflict", "dispute": b}]})
         self.assertEqual(len(result), 1)
 
-    def test_fingerprint_changes_with_structured_value_or_observed_set(self):
+    def test_fingerprint_is_the_field_subject_and_structured_value(self):
         dispute = {"field": "bedrooms", "subject": "unit", "claim": "two bedrooms",
                    "structured_value": "1 Bedroom", "observed": ["2 bedroom"]}
         fingerprint = copy_review.dispute_fingerprint(dispute)
         self.assertNotEqual(fingerprint, copy_review.dispute_fingerprint(
             {**dispute, "structured_value": "2 Bedroom"}))
-        self.assertNotEqual(fingerprint, copy_review.dispute_fingerprint(
-            {**dispute, "observed": ["2 bedroom", "studio"]}))
+        # The editor's observed phrasing is not part of the identity: a
+        # paraphrased or more detailed observation is the same dispute, so its
+        # durable attempt budget cannot be reset by rewording.
+        self.assertEqual(fingerprint, copy_review.dispute_fingerprint(
+            {**dispute, "observed": ["2 bedroom", "studio"], "claim": "other wording"}))
 
 
 class HashTest(unittest.TestCase):

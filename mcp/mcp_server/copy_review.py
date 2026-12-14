@@ -944,16 +944,19 @@ def _repair_prompt(payload: dict, sources: list[dict], block: str, current: str,
 
 
 def dispute_fingerprint(dispute_or_finding: dict) -> str:
+    """Identity of a dispute: the field, subject and value it is about.
+
+    Deliberately excludes the model's wording, evidence refs and the editor's
+    ``observed`` phrasing: the same conflict reported in both languages, in two
+    blocks, or paraphrased on another run must resolve to one durable dispute
+    (and one attempt budget).
+    """
     dispute = dispute_or_finding.get("dispute") or dispute_or_finding
-    observed = []
-    for item in dispute.get("observed") or []:
-        value = re.sub(r"\s+", " ", str(item).casefold()).strip()
-        value = re.sub(r"^[^\w]+|[^\w]+$", "", value, flags=re.UNICODE)
-        observed.append(value)
     return hashlib.sha256(json.dumps([
-        dispute.get("field"), dispute.get("subject"),
+        dispute.get("field"),
+        str(dispute.get("subject") or "development").strip().casefold(),
         json.loads(json.dumps(dispute.get("structured_value"), sort_keys=True, default=str)),
-        sorted(observed)], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def _make_dispute(field, claim, block, structured_value, prose_values=None,
