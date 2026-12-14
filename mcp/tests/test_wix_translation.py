@@ -954,5 +954,58 @@ class SpanishContentApiTest(unittest.TestCase):
                 )
 
 
+class MixedStudioLayoutTest(unittest.TestCase):
+    """A development selling studios beside bedrooms states both everywhere."""
+
+    def _source(self, unit_types="Studio, 1 Bedroom, 2 Bedroom", **extra):
+        source = {
+            "development_name": "Costera", "city": "Playa del Carmen",
+            "unit_types": unit_types, "bedrooms_min": 0, "bedrooms_max": 2,
+            "size_m2_min": 25.83, "size_m2_max": 66.92,
+            "listing_type": "Presale",
+        }
+        source.update(extra)
+        return source
+
+    def test_spanish_title_and_meta_name_the_studio_and_the_bedroom_range(self):
+        source = self._source()
+        dev = {"property_type": "Condo"}
+        title = wix_translation._spanish_seo_title(source, dev)
+        meta = wix_translation._spanish_seo_meta(source, dev, None)
+        # Title may trim to the development/city form at the length cap, but it
+        # must never state a bedroom-only inventory that omits the studio.
+        self.assertNotIn("1-2 recámaras", title)
+        self.assertIn("estudio y 1 a 2 recámaras", meta)
+
+    def test_spanish_specs_list_the_studio_and_the_bedroom_range_as_rows(self):
+        source = self._source()
+        payload = {"structured": {
+            "unit_types": source["unit_types"], "bedrooms_min": 0,
+            "bedrooms_max": 2, "bathrooms": 2, "subject_kind": "development",
+        }}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        self.assertIn("<strong>Distribución:</strong> Estudio", specs)
+        self.assertIn("<strong>Recámaras:</strong> 1-2 recámaras", specs)
+        self.assertIn("Studio, 1 Bedroom, 2 Bedroom", specs)
+
+    def test_a_loft_layout_keeps_its_name_and_is_not_called_studio(self):
+        source = self._source("Loft, 1 Bedroom, 2 Bedroom",
+                              bedrooms_min=None, bedrooms_max=None)
+        payload = {"structured": {"unit_types": source["unit_types"]}}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        self.assertIn("<strong>Distribución:</strong> Loft", specs)
+        self.assertIn("<strong>Recámaras:</strong> 1-2 recámaras", specs)
+
+    def test_spanish_specs_render_per_layout_count_bounds_as_a_range(self):
+        source = self._source(bathrooms=None)
+        payload = {"structured": {
+            "unit_types": source["unit_types"], "bedrooms_min": 0,
+            "bedrooms_max": 2, "bathrooms_min": 1, "bathrooms_max": 2,
+            "subject_kind": "development",
+        }}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        self.assertIn("<strong>Baños:</strong> 1-2 baños", specs)
+
+
 if __name__ == "__main__":
     unittest.main()

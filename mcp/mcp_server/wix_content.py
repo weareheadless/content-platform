@@ -1479,15 +1479,23 @@ def ensure_property_fact_bullets(
     unit_types = structured.get("unit_types") or ""
     if isinstance(unit_types, list):
         unit_types = " ".join(str(item) for item in unit_types)
-    is_studio = bool(re.search(r"(?i)\bstudios?\b", str(unit_types)))
-    if is_studio:
-        facts.append("<li><strong>Layout:</strong> Studio</li>")
-    else:
-        rendered = _format_fact_range(
-            structured.get("bedrooms_min"), structured.get("bedrooms_max"),
-        )
-        if rendered is not None:
-            facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
+    studio = _studio_label(str(unit_types))
+    if studio:
+        facts.append(f"<li><strong>Layout:</strong> {html.escape(studio)}</li>")
+    bed_low, bed_high = structured.get("bedrooms_min"), structured.get("bedrooms_max")
+    try:
+        if bed_low is not None or bed_high is not None:
+            low_number = int(bed_low if bed_low is not None else bed_high)
+            high_number = int(bed_high if bed_high is not None else bed_low)
+            if low_number == 0 and high_number > 0:
+                bed_low, low_number = 1, 1
+            elif low_number <= 0 and high_number <= 0:
+                bed_low = bed_high = None
+    except (TypeError, ValueError):
+        pass
+    rendered = _format_fact_range(bed_low, bed_high)
+    if rendered is not None:
+        facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
     for label, key in (("Bathrooms", "bathrooms"), ("Garage Spaces", "garage_spaces")):
         low, high = structured.get(f"{key}_min"), structured.get(f"{key}_max")
         if isinstance(low, (int, float)) and isinstance(high, (int, float)):
@@ -1531,10 +1539,9 @@ def ensure_property_fact_bullets(
                     r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area).*?</li>"
                 )
             if (structured.get("bedrooms_min") is not None
-                    or structured.get("bedrooms_max") is not None or is_studio):
+                    or structured.get("bedrooms_max") is not None or studio):
                 replacement_patterns.append(
                     r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>"
-                    if is_studio else r"(?is)<li\b[^>]*>.*?\bBedrooms?\b.*?</li>"
                 )
             if structured.get("bathrooms") is not None or structured.get("bathrooms_min") is not None:
                 replacement_patterns.append(r"(?is)<li\b[^>]*>.*?\bBathrooms?\b.*?</li>")
@@ -1639,12 +1646,44 @@ def append_source_financial_evidence(value: str, structured: dict) -> str:
     return value + financial_content
 
 
+def _studio_label(unit_types: str) -> str | None:
+    """The studio-type layout the inventory names (Studio or Loft)."""
+    text = str(unit_types or "")
+    if re.search(r"(?i)\blofts?\b", text):
+        return "Loft"
+    if re.search(r"(?i)\bstudios?\b", text):
+        return "Studio"
+    return None
+
+
+def _layout_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) -> str:
+    """The complete layout range: studio and/or bedroom counts together.
+
+    A development that sells studios beside 1- and 2-bedroom units is not
+    '1-2 BR'; saying just that drops the studio from the title and meta.
+    """
+    parts = []
+    studio = _studio_label(unit_types)
+    if studio:
+        parts.append(studio)
+    beds = _seo_bedroom_label(unit_types, bedrooms_min, bedrooms_max)
+    if beds:
+        parts.append(beds)
+    return ", ".join(parts)
+
+
 def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) -> str:
     if bedrooms_min is not None or bedrooms_max is not None:
         try:
             low = int(bedrooms_min if bedrooms_min is not None else bedrooms_max)
             high = int(bedrooms_max if bedrooms_max is not None else bedrooms_min)
             if 0 <= low <= high <= 20:
+                # Zero bedrooms is a studio, named as a layout of its own; the
+                # bedroom range starts at the smallest real bedroom count.
+                if low == 0:
+                    if high == 0:
+                        return ""
+                    low = 1
                 return f"{low} BR" if low == high else f"{low}-{high} BR"
         except (TypeError, ValueError):
             pass
@@ -1662,7 +1701,7 @@ def _seo_bedroom_label(unit_types: str, bedrooms_min=None, bedrooms_max=None) ->
 
 def _seo_title(dev: dict, source: dict) -> str:
     structured_type = str(dev.get("property_type") or "Condo").strip()
-    beds = _seo_bedroom_label(
+    beds = _layout_label(
         str(source.get("unit_types") or ""),
         source.get("bedrooms_min"), source.get("bedrooms_max"),
     )
@@ -1692,7 +1731,7 @@ def _seo_meta(dev: dict, source: dict) -> str:
     size = source.get("size_m2_min")
     lot_size = source.get("lot_area_m2_min")
     unit_types = str(source.get("unit_types") or "")
-    beds = _seo_bedroom_label(
+    beds = _layout_label(
         unit_types, source.get("bedrooms_min"), source.get("bedrooms_max"),
     )
     if beds:
@@ -1715,6 +1754,10 @@ def _seo_meta(dev: dict, source: dict) -> str:
     balcony_match = re.search(r"(?i)(\d+(?:\.\d+)?)\s*m²\s+(?:private\s+)?balcony", details)
     parking_match = re.search(r"(?i)(\d+)\s+(?:assigned\s+)?parking\s+spaces", details)
     parking_value = source.get("garage_spaces")
+    parking_min, parking_max = source.get("garage_spaces_min"), source.get("garage_spaces_max")
+    if isinstance(parking_min, (int, float)) and isinstance(parking_max, (int, float)):
+        parking_value = (f"{parking_min:g}-{parking_max:g}"
+                         if parking_min != parking_max else f"{parking_min:g}")
     if parking_value is None and not parking_match:
         parking_match = re.search(r"(?im)^\s*Parking:\s*(\d+)\b", details)
     storage_match = re.search(r"(?i)(\d+(?:\.\d+)?)\s*m²\s+(?:private\s+)?storage", details)

@@ -502,7 +502,45 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v42",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v43",))
+
+
+class MixedStudioLayoutEnglishTest(unittest.TestCase):
+    """English title, meta and specs keep studio and bedroom layouts together."""
+
+    def _source(self):
+        return {
+            "development_name": "Costera", "city": "Playa del Carmen",
+            "unit_types": "Studio, 1 Bedroom, 2 Bedroom",
+            "bedrooms_min": 0, "bedrooms_max": 2, "bathrooms": 2,
+            "size_m2_min": 25.83, "size_m2_max": 66.92,
+            "listing_type": "Presale",
+        }
+
+    def test_seo_title_and_meta_name_the_studio_and_bedroom_range(self):
+        dev = {"property_type": "Condo"}
+        source = self._source()
+        title = wix_content._seo_title(dev, source)
+        meta = wix_content._seo_meta(dev, source)
+        self.assertIn("Studio, 1-2 BR", title)
+        self.assertIn("Studio, 1-2BR", meta)
+        self.assertNotIn("0-2 BR", title)
+
+    def test_specs_list_layout_studio_and_bedroom_range_separately(self):
+        structured = {
+            "unit_types": "Studio, 1 Bedroom, 2 Bedroom",
+            "bedrooms_min": 0, "bedrooms_max": 2, "bathrooms": 2,
+        }
+        original = (
+            "<h2>Asset Specifications</h2><ul>"
+            "<li><strong>Layout:</strong> Studio</li>"
+            "<li><strong>Bedrooms:</strong> 2</li></ul>"
+        )
+        updated = wix_content.ensure_property_fact_bullets(
+            original, structured, include_financial=False)
+        self.assertIn("<strong>Layout:</strong> Studio", updated)
+        self.assertIn("<strong>Bedrooms:</strong> 1–2", updated)
+        self.assertNotIn("<strong>Bedrooms:</strong> 2<", updated)
 
 
 if __name__ == "__main__":

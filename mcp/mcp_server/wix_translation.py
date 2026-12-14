@@ -36,7 +36,7 @@ LOCALE = "es"
 # v3: the Spanish meta is built for the subject the listing is — the typology and
 # range of areas a development covers, the sale/delivery status it carries — instead
 # of one unit's area, bathroom count and a "departamento" that a development is not.
-WRITER_VERSION = "wix-es-writer-v3"
+WRITER_VERSION = "wix-es-writer-v4"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -686,22 +686,35 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
     if lot:
         facts.append(f"<li><strong>Área de terreno:</strong> {html.escape(lot)}</li>")
     unit_types = str(source.get("unit_types") or "").strip()
-    if re.search(r"(?i)\bstudios?\b", unit_types):
-        facts.append("<li><strong>Distribución:</strong> Estudio</li>")
-    else:
-        bedrooms = _spanish_bedrooms(source)
-        if bedrooms:
-            facts.append(
-                f"<li><strong>Recámaras:</strong> {html.escape(bedrooms)}</li>"
-            )
+    structured = payload.get("structured") or {}
+    studio_word = _spanish_studio_word(unit_types)
+    if studio_word:
+        facts.append(
+            f"<li><strong>Distribución:</strong> {html.escape(studio_word)}</li>"
+        )
+    bedroom_numbers = _spanish_bedroom_numbers(source)
+    if bedroom_numbers:
+        phrase = _spanish_bedroom_phrase(bedroom_numbers)
+        facts.append(
+            f"<li><strong>Recámaras:</strong> {html.escape(phrase)}</li>"
+        )
     subject_kind = str(
-        (payload.get("structured") or {}).get("subject_kind") or "development"
+        structured.get("subject_kind") or "development"
     ).strip() or "development"
     for label, key, singular, plural in (
         ("Baños", "bathrooms", "baño", "baños"),
         ("Estacionamientos", "garage_spaces", "estacionamiento", "estacionamientos"),
     ):
-        structured_value = (payload.get("structured") or {}).get(key)
+        low_bound = structured.get(f"{key}_min")
+        high_bound = structured.get(f"{key}_max")
+        if isinstance(low_bound, (int, float)) and isinstance(high_bound, (int, float)):
+            rendered = (f"{low_bound:g}-{high_bound:g}" if low_bound != high_bound
+                        else _spanish_count(low_bound, singular, plural))
+            if rendered:
+                facts.append(f"<li><strong>{label}:</strong> "
+                             f"{html.escape(f'{rendered} {plural}' if low_bound != high_bound else rendered)}</li>")
+            continue
+        structured_value = structured.get(key)
         value = structured_value if structured_value not in (None, "", []) \
             else source.get(key)
         # A count is a unit's fact. For a development, only a range is the
@@ -739,17 +752,43 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
             + "".join(facts) + "</ul>")
 
 
-def _spanish_bedrooms(source: dict) -> str | None:
-    """Spanish bedroom phrase, e.g. ``1 recámara`` / ``2-3 recámaras``."""
+def _spanish_studio_word(unit_types: str) -> str | None:
+    text = str(unit_types or "")
+    if re.search(r"(?i)\blofts?\b", text):
+        return "Loft"
+    if re.search(r"(?i)\bstudios?\b|\bestudios?\b", text):
+        return "Estudio"
+    return None
+
+
+def _spanish_bedroom_numbers(source: dict) -> str | None:
     label = wix_content._seo_bedroom_label(
         str(source.get("unit_types") or ""),
         source.get("bedrooms_min"), source.get("bedrooms_max"),
     )
-    if not label:
-        return None
-    numbers = label.replace(" BR", "")
+    numbers = label.replace(" BR", "").strip()
+    return numbers or None
+
+
+def _spanish_bedroom_phrase(numbers: str) -> str:
     plural = "-" in numbers or numbers not in {"1", "1.0"}
     return f"{numbers} {'recámaras' if plural else 'recámara'}"
+
+
+def _spanish_bedrooms(source: dict) -> str | None:
+    """Spanish bedroom phrase, e.g. ``1 recámara`` / ``2-3 recámaras``.
+
+    When the inventory also has studios, they are named alongside the bedroom
+    range rather than dropped.
+    """
+    numbers = _spanish_bedroom_numbers(source)
+    if not numbers:
+        return None
+    phrase = _spanish_bedroom_phrase(numbers)
+    studio = _spanish_studio_word(str(source.get("unit_types") or ""))
+    if studio:
+        return f"{studio.lower()} y {phrase}"
+    return phrase
 
 
 def _spanish_count(value, singular: str, plural: str) -> str | None:
@@ -820,8 +859,13 @@ def _spanish_subject_class(source: dict, dev: dict) -> str | None:
     unit_types = str(source.get("unit_types") or "")
     classes = {
         key for key, patterns in _UNIT_CLASS_WORDS
-        if any(re.search(pattern, unit_types) for pattern in patterns)
+        if any(re.search(pattern, unit_types, re.I) for pattern in patterns)
     }
+    if classes == {"studios"} and wix_content._seo_bedroom_label(
+            unit_types, source.get("bedrooms_min"), source.get("bedrooms_max")):
+        # Studios sold beside 1- and 2-bedroom units are apartments, not an
+        # all-studio development; the meta still names the studio layout.
+        classes = set()
     if len(classes) == 1:
         return classes.pop()
     if len(classes) > 1:
@@ -846,17 +890,18 @@ def _spanish_typology(source: dict, dev: dict, *, unit: bool) -> str:
 
 def _spanish_bedrooms_range(source: dict) -> str | None:
     """The typology summary in Spanish: ``1 a 3 recámaras`` / ``2 recámaras``."""
-    label = wix_content._seo_bedroom_label(
-        str(source.get("unit_types") or ""),
-        source.get("bedrooms_min"), source.get("bedrooms_max"),
-    )
-    if not label:
+    numbers = _spanish_bedroom_numbers(source)
+    if not numbers:
         return None
-    numbers = label.replace(" BR", "")
     low, _, high = numbers.partition("-")
     if high:
-        return f"{low} a {high} recámaras"
-    return f"{low} {'recámaras' if low not in {'1', '1.0'} else 'recámara'}"
+        phrase = f"{low} a {high} recámaras"
+    else:
+        phrase = f"{low} {'recámaras' if low not in {'1', '1.0'} else 'recámara'}"
+    studio = _spanish_studio_word(str(source.get("unit_types") or ""))
+    if studio:
+        return f"{studio.lower()} y {phrase}"
+    return phrase
 
 
 def _spanish_area_fact(source: dict, subject_class: str | None) -> str | None:
