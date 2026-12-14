@@ -21,6 +21,7 @@ moves to the next one.
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -40,7 +41,12 @@ USER_AGENT = (
 PROVIDERS: dict[str, tuple[str, str]] = {
     "commandcode": ("https://api.commandcode.ai/provider/v1", "deepseek/deepseek-v4.1-flash"),
     "openrouter": ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash"),
-    "opencode": ("https://opencode.ai/inference/openai/v1", "deepseek-v4.1-flash"),
+    # OpenCode has two gateways. `/inference/openai/v1` bills a wallet balance;
+    # `/inference/go/v1` is the Go subscription and requires an
+    # `x-opencode-session` header, without which it answers
+    # `400 MissingSessionID` for every request (measured 2026-12-14). The app
+    # runs on the Go plan, so this is the endpoint it must speak to.
+    "opencode": ("https://opencode.ai/inference/go/v1", "deepseek-v4.1-flash"),
 }
 DEFAULT_ORDER = ("commandcode", "openrouter", "opencode")
 
@@ -74,6 +80,14 @@ class Provider:
     base_url: str
     api_key: str
     model: str
+    headers: dict[str, str] | None = None
+
+
+# The Go gateway routes a request by session, so the value is stable for this
+# process and overridable when a caller wants its own. It is not a secret: it
+# identifies the request stream, not the account.
+OPencode_SESSION = os.getenv("LLM_OPENCODE_SESSION", "") or (
+    "ses_" + uuid.uuid4().hex[:24])
 
 
 def _read_env(path: str) -> dict[str, str]:
@@ -108,13 +122,31 @@ def chain(*, keys_file: str | None = None, order: Iterable[str] | None = None) -
         model = os.getenv(f"LLM_{name.upper()}_MODEL", "").strip() or model
         if not base or not model:
             continue
-        providers.append(Provider(name=name, base_url=base, api_key=key, model=model))
+        headers = ({"x-opencode-session": OPencode_SESSION}
+                   if name == "opencode" else None)
+        providers.append(Provider(name=name, base_url=base, api_key=key,
+                                  model=model, headers=headers))
     return providers
 
 
 def available() -> bool:
     """Whether at least one provider in ``llm.env`` has a key."""
     return bool(chain())
+
+
+def output_ceiling() -> int:
+    """The largest output budget a gateway here accepts before refusing.
+
+    Measured on 2026-12-14: opencode answers `deepseek-v4.1-flash` at 4,000
+    tokens and returns an empty body at 6,000, although the model's advertised
+    limit is far larger. A caller may ask for more; the transport falls back to
+    this ceiling rather than reporting the provider as exhausted.
+    """
+    try:
+        value = int(os.getenv("LLM_OUTPUT_CEILING", "4000"))
+    except ValueError:
+        value = 4000
+    return max(512, value)
 
 
 def is_exhausted(status: int, body: str) -> bool:
@@ -131,44 +163,66 @@ def chat(
     timeout: float = 240.0,
     providers: list[Provider] | None = None,
 ) -> tuple[dict, Provider]:
-    """One chat completion, from the first provider that can answer."""
+    """One chat completion, from the first provider that can answer.
+
+    A gateway can refuse a large `max_tokens` while answering the same prompt at
+    a smaller one (measured 2026-12-14: opencode answers at 4,000 and returns an
+    empty body at 6,000+ regardless of the model's own limit). An empty answer is
+    therefore retried once on the same provider at `LLM_OUTPUT_CEILING` before
+    the chain moves on — otherwise a working provider looks exhausted and a
+    caller that legitimately asks for 32k gets "no provider answered".
+    """
     candidates = providers if providers is not None else chain()
     if not candidates:
         raise LLMUnavailable(
             "no LLM provider is configured; put OPENCODE / COMMANDCODE / OPENROUTER "
             f"keys in {os.getenv('LLM_KEYS_FILE', DEFAULT_KEYS_FILE)}"
         )
+    ceiling = output_ceiling()
     reasons: list[str] = []
     for provider in candidates:
         body = dict(payload or {})
         body["model"] = provider.model
         body["messages"] = messages
-        try:
-            response = requests.post(
-                f"{provider.base_url}/chat/completions",
-                json=body,
-                timeout=timeout,
-                headers={
-                    "Authorization": f"Bearer {provider.api_key}",
-                    "Content-Type": "application/json",
-                    "User-Agent": USER_AGENT,
-                },
-            )
-        except requests.RequestException as exc:
-            reasons.append(f"{provider.name}: {type(exc).__name__}: {exc}")
-            continue
-        if response.status_code == 200:
+        attempted = [body]
+        requested = body.get("max_tokens")
+        if isinstance(requested, int) and requested > ceiling:
+            attempted.append({**body, "max_tokens": ceiling})
+        for attempt in attempted:
             try:
-                return response.json(), provider
+                response = requests.post(
+                    f"{provider.base_url}/chat/completions",
+                    json=attempt,
+                    timeout=timeout,
+                    headers={
+                        "Authorization": f"Bearer {provider.api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": USER_AGENT,
+                        **(provider.headers or {}),
+                    },
+                )
+            except requests.RequestException as exc:
+                reasons.append(f"{provider.name}: {type(exc).__name__}: {exc}")
+                break
+            if response.status_code != 200:
+                text = response.text[:300]
+                if not is_exhausted(response.status_code, text):
+                    raise LLMUnavailable(
+                        f"{provider.name} rejected the request ({response.status_code}): {text}"
+                    )
+                reasons.append(f"{provider.name}: {response.status_code} {text}")
+                break
+            try:
+                data = response.json()
             except ValueError as exc:
                 reasons.append(f"{provider.name}: unreadable JSON: {exc}")
-                continue
-        text = response.text[:300]
-        if not is_exhausted(response.status_code, text):
-            raise LLMUnavailable(
-                f"{provider.name} rejected the request ({response.status_code}): {text}"
-            )
-        reasons.append(f"{provider.name}: {response.status_code} {text}")
+                break
+            if content_of(data).strip():
+                return data, provider
+            # A 200 with nothing in it: the budget may be the reason, so try the
+            # ceiling once before treating the provider as unusable.
+            reasons.append(
+                f"{provider.name}: empty answer at {attempt.get('max_tokens')} tokens")
     raise LLMUnavailable("every provider in the chain refused:\n  " + "\n  ".join(reasons))
 
 

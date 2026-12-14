@@ -40,6 +40,10 @@ class Provider:
     base_url: str
     api_key: str
     model: str
+    # Gateway-required request headers (the Go gateway routes by session id).
+    # Carried through from `llm_chain` so a caller that builds its own request
+    # does not drop them and get `400 MissingSessionID`.
+    headers: dict | None = None
 
     def __repr__(self) -> str:  # never leak the key into a log line
         return f"Provider({self.name!r}, model={self.model!r})"
@@ -107,7 +111,8 @@ def providers() -> list[Provider]:
     """
     from . import llm_chain
 
-    return [Provider(name=p.name, base_url=p.base_url, api_key=p.api_key, model=p.model)
+    return [Provider(name=p.name, base_url=p.base_url, api_key=p.api_key,
+                     model=p.model, headers=p.headers)
             for p in llm_chain.chain()]
 
 def primary() -> Provider | None:
