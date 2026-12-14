@@ -2165,7 +2165,8 @@ def _dispute_correction_values(field: str, value) -> tuple[list[tuple[str, objec
 
 
 def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict],
-                      sources_by_id: dict, packet: dict, input_hash: str):
+                      sources_by_id: dict, packet: dict, input_hash: str,
+                      subject_kind: str | None = None):
     """The readings corrections ask for; errors are attributed per dispute field.
 
     One invalid correction must not poison the valid ones in the same answer:
@@ -2189,7 +2190,10 @@ def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict
             continue
         items, shape_errors = _dispute_correction_values(field, value)
         item_errors.setdefault(field, []).extend(shape_errors)
-        scope = "unit" if str(dispute.get("subject") or "").lower() == "unit" else "development"
+        # The listing's own subject kind decides whether a corrected reading
+        # applies to it; a model-supplied dispute subject can be wrong.
+        scope = ("unit" if str(subject_kind or dispute.get("subject") or "").lower() == "unit"
+                 else "development")
         for field_name, field_value in items:
             if field_name in _STRUCTURED_CORRECTION_FIELD_NAMES:
                 continue
@@ -2378,7 +2382,9 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
 
         partial, model_errors = _parse_answers(raw_list)
         readings, item_errors, global_errors = _dispute_readings(
-            dev_slug, eligible_disputes, partial, sources_by_id, packet, input_hash)
+            dev_slug, eligible_disputes, partial, sources_by_id, packet, input_hash,
+            subject_kind=str((candidate.get("structured") or {}).get("subject_kind")
+                             or "development"))
         all_errors = (model_errors + [msg for msgs in item_errors.values() for msg in msgs]
                       + global_errors)
         if all_errors:
@@ -2387,7 +2393,9 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
             if isinstance(repaired, list) and len(repaired) == len(eligible):
                 partial, model_errors = _parse_answers(repaired)
                 readings, item_errors, global_errors = _dispute_readings(
-                    dev_slug, eligible_disputes, partial, sources_by_id, packet, input_hash)
+                    dev_slug, eligible_disputes, partial, sources_by_id, packet, input_hash,
+                    subject_kind=str((candidate.get("structured") or {}).get("subject_kind")
+                                     or "development"))
                 all_errors = (model_errors + [msg for msgs in item_errors.values() for msg in msgs]
                               + global_errors)
         if len(partial) != len(eligible):
