@@ -1826,8 +1826,10 @@ def _seo_meta(dev: dict, source: dict) -> str:
         "forsale": "move-in ready", "for-sale": "move-in ready",
         "rental": "rental",
     }.get(str(source.get("listing_type") or "").strip().casefold(), "")
-    size = source.get("size_m2_min")
-    lot_size = source.get("lot_area_m2_min")
+    size_text = _format_fact_range(
+        source.get("size_m2_min"), source.get("size_m2_max"))
+    lot_text = _format_fact_range(
+        source.get("lot_area_m2_min"), source.get("lot_area_m2_max"))
     unit_types = str(source.get("unit_types") or "")
     beds = _layout_label(
         unit_types, source.get("bedrooms_min"), source.get("bedrooms_max"),
@@ -1876,10 +1878,10 @@ def _seo_meta(dev: dict, source: dict) -> str:
                  or str(dev.get("property_type") or "condo")).lower()
     opening = " ".join(part for part in (name, status, type_word, "in", city) if part)
     facts = []
-    if size is not None:
-        facts.append(f"{size:g} m² built")
-    if lot_size is not None:
-        facts.append(f"{lot_size:g} m² lot")
+    if size_text:
+        facts.append(f"{size_text} m² built")
+    if lot_text:
+        facts.append(f"{lot_text} m² lot")
     if beds:
         facts.append(beds)
     if bathroom_label is not None:

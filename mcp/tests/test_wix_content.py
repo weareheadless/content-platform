@@ -502,7 +502,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v48",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v49",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
