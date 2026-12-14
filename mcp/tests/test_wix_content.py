@@ -502,7 +502,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v45",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v46",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
@@ -566,6 +566,32 @@ class MixedStudioLayoutEnglishTest(unittest.TestCase):
         self.assertNotIn("2BA", meta)
         ranged = {**source, "bathrooms_min": 1, "bathrooms_max": 2}
         self.assertIn("1-2BA", wix_content._seo_meta(dev, ranged))
+
+
+class VariedViewScrubTest(unittest.TestCase):
+    """A universal view claim is dropped when the unit schedule lists varied views."""
+
+    def test_overclaim_sentence_is_removed_for_each_language(self):
+        source = ("Unit 101 Ocean View; N2 *Vista parcial al mar; City Skyline. "
+                  "Residences will enjoy completely unobstructed views.")
+        english = (
+            "<h2>IXUH</h2><p>It has 30 suites and six homes per floor. "
+            "Its location and design offer unobstructed ocean views and panoramic "
+            "Caribbean Sea and skyline views. Amenities include a gym and pool.</p>"
+        )
+        cleaned = wix_writer.scrub_property_overview(english, source)
+        self.assertNotIn("unobstructed", cleaned)
+        self.assertNotIn("panoramic", cleaned)
+        self.assertIn("30 suites", cleaned)
+        self.assertIn("gym and pool", cleaned)
+        spanish = (
+            "<h2>IXUH</h2><p>Cada condo-suite disfruta de vistas totalmente "
+            "despejadas y del Caribe. Las amenidades incluyen gimnasio y alberca.</p>"
+        )
+        cleaned_es = wix_writer.scrub_property_overview(
+            spanish, "Residences", view_source=source)
+        self.assertNotIn("totalmente despejadas", cleaned_es)
+        self.assertIn("gimnasio y alberca", cleaned_es)
 
 
 if __name__ == "__main__":

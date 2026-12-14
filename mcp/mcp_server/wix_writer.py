@@ -62,7 +62,7 @@ FIELD_MAPPING = {
 # per-unit amounts, reservation arithmetic, document names. A prompt asks for the
 # property; the guard enforces the mechanical part of the same rules on whatever
 # the model actually returned, so the site never receives the price list as prose.
-WRITER_VERSION = "legacy-wix-writer-v45"
+WRITER_VERSION = "legacy-wix-writer-v46"
 
 # A paragraph from `_generate`, tolerant of the inline spacing styles it adds.
 _PARAGRAPH_RE = re.compile(r"(?is)(<p\b[^>]*>)(.*?)(</p>)")
@@ -213,7 +213,22 @@ def _is_inventory_sentence(sentence: str, figures: set) -> bool:
     )
 
 
-def scrub_property_overview(value: str, source: str = "") -> str:
+def _varied_views_in_source(source: str) -> bool:
+    """Whether the source lists views that differ by unit/layout."""
+    return bool(re.search(
+        r"(?i)(?:vista\s+parcial|partial\s+(?:ocean\s+|sea\s+)?views?|"
+        r"vistas?\s+laterales?|city\s+skyline|skyline\s+view)", str(source or "")))
+
+
+_OVERCLAIM_VIEW_RE = re.compile(
+    r"(?i)\b(?:unobstructed|uninterrupted|panor[aá]mic[ao]s?|"
+    r"totalmente\s+despejadas?|completamente\s+despejadas?|sin\s+obstrucciones)\b")
+_VIEW_TERMS_RE = re.compile(
+    r"(?i)\b(?:views?|vistas?|sea|mar|ocean|caribbean|caribe|skyline)\b")
+
+
+def scrub_property_overview(value: str, source: str = "", *,
+                            view_source: str | None = None) -> str:
     """Drop the source document's inventory from generated description HTML.
 
     Operates on paragraphs only, so headings and the HTML shape the site renders
@@ -224,6 +239,8 @@ def scrub_property_overview(value: str, source: str = "") -> str:
     if not value:
         return value
     figures = _figure_values(source)
+    varied_views = _varied_views_in_source(
+        source if view_source is None else view_source)
 
     def clean(match: "re.Match") -> str:
         kept = []
@@ -233,6 +250,10 @@ def scrub_property_overview(value: str, source: str = "") -> str:
             if not sentence:
                 continue
             if _is_inventory_sentence(sentence, figures):
+                removed = True
+                continue
+            if (varied_views and _OVERCLAIM_VIEW_RE.search(sentence)
+                    and _VIEW_TERMS_RE.search(sentence)):
                 removed = True
                 continue
             if removed and _REFERS_BACK_RE.match(re.sub(r"(?is)<[^>]+>", "", sentence).strip()):

@@ -36,7 +36,7 @@ LOCALE = "es"
 # v3: the Spanish meta is built for the subject the listing is — the typology and
 # range of areas a development covers, the sale/delivery status it carries — instead
 # of one unit's area, bathroom count and a "departamento" that a development is not.
-WRITER_VERSION = "wix-es-writer-v5"
+WRITER_VERSION = "wix-es-writer-v6"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -638,7 +638,8 @@ DATOS FUENTE: {details}"""
     from . import copy_review
 
     evidence = _subject_figures(details, supported_facts)
-    value = wix_writer.scrub_property_overview(writer(prompt), evidence)
+    value = wix_writer.scrub_property_overview(
+        writer(prompt), evidence, view_source=details)
     # English retakes below `wix_writer.MIN_OVERVIEW_BODY_WORDS` (40) as a comfort
     # margin. Here the retake exists for one reason: the guard removed so much that the
     # section is no longer a description at all, which is the copy gate's own floor —
@@ -647,7 +648,7 @@ DATOS FUENTE: {details}"""
         return value
     # Mostly inventory: write the overview once more before accepting a thin one.
     retake = wix_writer.scrub_property_overview(
-        writer(prompt + _ES_OVERVIEW_RETRY_NOTE), evidence,
+        writer(prompt + _ES_OVERVIEW_RETRY_NOTE), evidence, view_source=details,
     )
     return (retake if wix_writer._overview_body_words(retake)
             > wix_writer._overview_body_words(value) else value)
