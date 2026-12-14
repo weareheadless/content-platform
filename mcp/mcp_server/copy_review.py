@@ -899,7 +899,9 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
         for field, pattern in _STRUCTURED_FIELD_PATTERNS:
             if not pattern.search(window):
                 continue
-            if field not in facts:
+            if field not in facts or not listing_review._dispute_field_allowed(field):
+                # A field with no evidence-backed correction path is handled
+                # as prose repair, not as a refused dispute that blocks release.
                 continue
             finding["code"] = "fact_conflict"
             finding["field"] = field
