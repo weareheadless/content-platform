@@ -401,6 +401,30 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_listing_review_dev
             ON listing_review_decisions(dev_slug, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS listing_disputes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dev_slug TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,
+            field TEXT NOT NULL,
+            block TEXT,
+            claim TEXT NOT NULL,
+            status TEXT NOT NULL,
+            outcome TEXT,
+            supported_value_json TEXT,
+            quote TEXT,
+            evidence_json TEXT,
+            reason TEXT,
+            prose_action TEXT,
+            input_hash TEXT,
+            source_manifest_hash TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(dev_slug, fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_listing_disputes_dev
+            ON listing_disputes(dev_slug, status);
+
         -- Settled readings: one active, evidence-backed value per field and
         -- scope. A new reading supersedes the previous one instead of editing
         -- it, so the history of what the pipeline believed is preserved. The
@@ -1388,6 +1412,11 @@ def init_db() -> None:
         conn.execute(
             "ALTER TABLE drive_scan_state ADD COLUMN last_structure_plan TEXT"
         )
+
+    dispute_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(listing_disputes)").fetchall()}
+    if dispute_cols and "prose_action" not in dispute_cols:
+        conn.execute("ALTER TABLE listing_disputes ADD COLUMN prose_action TEXT")
 
     # Evidence identity on a settled reading: the source content hash, locator
     # hash, mapping revision and the review input that produced it. A reading is
@@ -2637,6 +2666,120 @@ def list_listing_review_decisions(*, limit: int = 500) -> list[dict]:
         (int(limit),),
     ).fetchall()
     return [_review_row(row) for row in rows]
+
+
+def _listing_dispute_row(row) -> dict:
+    if not row:
+        return None
+    item = dict(row)
+    item["supported_value"] = _decode_json(item.pop("supported_value_json", None))
+    item["evidence"] = _decode_json(item.pop("evidence_json", None)) or {}
+    return item
+
+
+def record_listing_dispute(record: dict, *, count_attempt: bool = True) -> dict:
+    """Upsert one durable dispute and increment its adjudication attempt count.
+
+    `count_attempt=False` records the outcome of an adjudication that already
+    counted its attempt (or a terminal status written after it), so writing a
+    verdict does not consume the budget a second time.
+    """
+    now = record.get("updated_at") or _now()
+    columns = (
+        "dev_slug", "fingerprint", "field", "block", "claim", "status",
+        "outcome", "supported_value_json", "quote", "evidence_json", "reason",
+        "prose_action", "input_hash", "source_manifest_hash",
+    )
+    values = [record.get(key) for key in columns]
+    values[columns.index("supported_value_json")] = (
+        json.dumps(record["supported_value"], ensure_ascii=False, sort_keys=True)
+        if record.get("supported_value") is not None else None
+    )
+    values[columns.index("evidence_json")] = (
+        json.dumps(record.get("evidence") or {}, ensure_ascii=False, sort_keys=True)
+    )
+    with transaction() as conn:
+        conn.execute(
+            f"""INSERT INTO listing_disputes
+                ({",".join(columns)}, attempts, created_at, updated_at)
+                VALUES ({",".join("?" for _ in columns)},1,?,?)
+                ON CONFLICT(dev_slug,fingerprint) DO UPDATE SET
+                {", ".join(f"{key}=excluded.{key}" for key in columns
+                           if key not in ("dev_slug", "fingerprint"))},
+                attempts=CASE
+                    WHEN listing_disputes.source_manifest_hash
+                         IS NOT excluded.source_manifest_hash THEN 1
+                    WHEN ? THEN listing_disputes.attempts+1
+                    ELSE listing_disputes.attempts END,
+                updated_at=excluded.updated_at""",
+            (*values, record.get("created_at") or now, now, 1 if count_attempt else 0),
+        )
+        row = conn.execute(
+            "SELECT * FROM listing_disputes WHERE dev_slug=? AND fingerprint=?",
+            (record["dev_slug"], record["fingerprint"]),
+        ).fetchone()
+    return _listing_dispute_row(row)
+
+
+def get_listing_dispute(dev_slug: str, fingerprint: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT * FROM listing_disputes WHERE dev_slug=? AND fingerprint=?",
+        (dev_slug, fingerprint),
+    ).fetchone()
+    return _listing_dispute_row(row)
+
+
+def list_listing_disputes(dev_slug: str, *, statuses=None) -> list[dict]:
+    sql, params = "SELECT * FROM listing_disputes WHERE dev_slug=?", [dev_slug]
+    if statuses:
+        statuses = list(statuses)
+        sql += f" AND status IN ({','.join('?' for _ in statuses)})"
+        params.extend(statuses)
+    sql += " ORDER BY created_at DESC, id DESC"
+    return [_listing_dispute_row(row) for row in get_conn().execute(sql, params)]
+
+
+def get_corrected_dispute(dev_slug: str, field: str,
+                          source_manifest_hash: str) -> dict | None:
+    """The latest evidence-backed correction of a structured field, if current.
+
+    A correction applies only while the documents and mapping are the ones it
+    was adjudicated against; a changed manifest returns None and reopens it.
+    """
+    if not source_manifest_hash:
+        return None
+    row = get_conn().execute(
+        """SELECT * FROM listing_disputes
+            WHERE dev_slug=? AND field=? AND status IN ('corrected','scope_split')
+              AND source_manifest_hash=?
+            ORDER BY updated_at DESC, id DESC LIMIT 1""",
+        (dev_slug, field, source_manifest_hash),
+    ).fetchone()
+    return _listing_dispute_row(row)
+
+
+def open_listing_dispute(dev_slug: str) -> dict | None:
+    row = get_conn().execute(
+        """SELECT * FROM listing_disputes WHERE dev_slug=?
+             AND status IN ('open','unresolved','needs_evidence','refused')
+             ORDER BY updated_at DESC, id DESC LIMIT 1""",
+        (dev_slug,),
+    ).fetchone()
+    return _listing_dispute_row(row)
+
+
+def clear_listing_dispute(dev_slug: str, fingerprint: str, status: str,
+                          **fields) -> dict:
+    if status not in {"confirmed", "corrected", "scope_split", "unresolved",
+                      "needs_evidence", "refused"}:
+        raise ValueError("dispute status must be a terminal adjudication outcome")
+    current = get_listing_dispute(dev_slug, fingerprint) or {}
+    current.update(fields)
+    current.update({"dev_slug": dev_slug, "fingerprint": fingerprint,
+                    "status": status})
+    if not current.get("field") or not current.get("claim"):
+        raise ValueError("a dispute needs field and claim")
+    return record_listing_dispute(current)
 
 
 def _fact_reading_row(row) -> dict:

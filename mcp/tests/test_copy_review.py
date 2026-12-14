@@ -95,12 +95,12 @@ class Stub:
         return [prompt for prompt in self.calls if "EDITOR FINDINGS" not in prompt]
 
 
-def review(stub, *, content=None, evidence=None, payload=None, previous=None):
+def review(stub, *, content=None, evidence=None, payload=None, previous=None, settled=None):
     return copy_review.review_copy(
         DEV, payload if payload is not None else copy.deepcopy(PAYLOAD),
         evidence=EVIDENCE if evidence is None else evidence,
         generated=bundle() if content is None else content,
-        complete=stub, previous=previous)
+        complete=stub, previous=previous, settled=settled)
 
 
 class WrongSubjectTest(unittest.TestCase):
@@ -795,6 +795,74 @@ class FactConflictTest(unittest.TestCase):
         self.assertEqual(len(description_repairs), 1)
         self.assertIn("DO NOT REWRITE THESE FIGURES", description_repairs[0])
         self.assertIn("333.07", description_repairs[0])
+
+    def test_editor_conflicts_are_structured_and_not_repaired_without_settlement(self):
+        dispute = {"field": "bedrooms", "claim": "two bedrooms", "structured_value": "1 Bedroom",
+                   "observed": ["2 bedroom"], "evidence_refs": ["EVIDENCE 1"]}
+        finding = {**FINDING, "code": "fact_conflict", "dispute": dispute}
+        result = review(Stub(editor=lambda prompt: {"findings": [finding]}))
+        conflict = next(item for item in result["findings"] if item.get("code") == "fact_conflict")
+        self.assertFalse(conflict["repairable"])
+        self.assertEqual(result["budget_used"]["repair_calls"], 0)
+        self.assertNotIn("description_html", result["withheld"])
+        self.assertEqual(result["bundle"]["description_html"], EN_DESCRIPTION)
+        self.assertEqual(len(copy_review.disputes_from_review(result)), 1)
+
+    def test_settled_confirmed_repair_and_recheck_approves(self):
+        dispute = {"field": "bedrooms", "claim": "two bedrooms", "structured_value": "1 Bedroom",
+                   "observed": ["2 bedroom"]}
+        finding = {**FINDING, "code": "fact_conflict", "dispute": dispute}
+        good = ("<p>This 68 m² one-bedroom condo in Region 15, Tulum is part of Demo Residences "
+                "and is delivered in December 2027 with a rooftop pool.</p>")
+        answers = iter([{"findings": [finding]}, {"findings": []}])
+        stub = Stub(editor=lambda prompt: next(answers, {"findings": []}), writer=lambda prompt: good)
+        result = review(stub, settled=[{"field": "bedrooms", "outcome": "confirmed",
+                                        "supported_value": [1, 1], "prose_action": "repair",
+                                        "reason": "source confirms one bedroom"}])
+        self.assertTrue(result["approved"])
+        self.assertEqual(result["budget_used"]["repair_calls"], 1)
+        self.assertIn("SETTLED FACTS", stub.repair_prompts()[0])
+        self.assertIn("bedrooms = [1, 1]", stub.repair_prompts()[0])
+
+    def test_corrected_conflict_requires_payload_value(self):
+        finding = {**FINDING, "code": "fact_conflict", "dispute": {
+            "field": "bathrooms", "claim": "two bathrooms", "structured_value": "1",
+            "observed": ["2 bathrooms"]}}
+        settled = [{"field": "bathrooms", "outcome": "corrected", "supported_value": [2, 2],
+                    "prose_action": "keep"}]
+        result = review(Stub(editor=lambda prompt: {"findings": [finding]}), settled=settled)
+        self.assertFalse(result["approved"])
+        self.assertIn("correction did not reach the payload",
+                      next(x for x in result["findings"] if x.get("code") == "fact_conflict")["resolution"])
+
+    def test_invalid_dispute_is_dropped_without_invalidating_finding(self):
+        validated = copy_review._validate_editor({"findings": [{**FINDING, "code": "fact_conflict",
+                                                                "dispute": {"field": "", "claim": 1}}]})
+        self.assertEqual(len(validated["findings"]), 1)
+        self.assertNotIn("dispute", validated["findings"][0])
+        self.assertNotIn("code", validated["findings"][0])
+
+
+class DisputeFingerprintTest(unittest.TestCase):
+    def test_locale_does_not_change_fingerprint_and_dedupes(self):
+        a = {"code": "fact_conflict", "field": "bedrooms", "block": "description_html",
+             "subject": "unit", "claim": "two bedrooms", "structured_value": "1 Bedroom",
+             "observed": [" 2 BEDROOM! "]}
+        b = {**a, "block": "es.description_html", "locale": "es",
+             "claim": "la vivienda tiene dos dormitorios", "observed": ["2 bedroom"]}
+        self.assertEqual(copy_review.dispute_fingerprint(a), copy_review.dispute_fingerprint(b))
+        result = copy_review.disputes_from_review({"findings": [
+            {"code": "fact_conflict", "dispute": a}, {"code": "fact_conflict", "dispute": b}]})
+        self.assertEqual(len(result), 1)
+
+    def test_fingerprint_changes_with_structured_value_or_observed_set(self):
+        dispute = {"field": "bedrooms", "subject": "unit", "claim": "two bedrooms",
+                   "structured_value": "1 Bedroom", "observed": ["2 bedroom"]}
+        fingerprint = copy_review.dispute_fingerprint(dispute)
+        self.assertNotEqual(fingerprint, copy_review.dispute_fingerprint(
+            {**dispute, "structured_value": "2 Bedroom"}))
+        self.assertNotEqual(fingerprint, copy_review.dispute_fingerprint(
+            {**dispute, "observed": ["2 bedroom", "studio"]}))
 
 
 class HashTest(unittest.TestCase):

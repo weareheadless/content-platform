@@ -437,6 +437,14 @@ def _run_wix_sync(job: dict) -> dict:
                 job, stage="delivery_superseded",
                 delivery={"status": "superseded", "revision_id": revision_id},
             )
+    if revision_id:
+        dispute = db.open_listing_dispute(dev["slug"])
+        if dispute:
+            error = (f"fact_dispute: {dispute.get('field')}: "
+                     f"{dispute.get('claim')}; status={dispute.get('status')}")
+            db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
+                             last_error=error[:500])
+            raise JobExecutionError(error)
         # One attempt per job run, recorded on the obligation.
         db.mark_delivery(dev["slug"], revision_id, "wix", attempt=True)
 

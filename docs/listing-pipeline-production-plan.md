@@ -628,6 +628,14 @@ platform contracts; if a remote sandbox is unavailable, mark that gate blocked.
 
 | Scenario | Required outcome |
 | --- | --- |
+| Editor disputes a fact in optional Spanish SEO; writer paraphrases it | Stage 3A runs before omission or repair; the structured dispute remains open even if the sentence disappears |
+| Truncated extract says 2 m²; original plan distinguishes 178 m² interior and 333.07 m² total | Reopen original page outside initial excerpt; cite labels; correct only the supported measures, regenerate both locales and verify persisted readings |
+| Inventory includes studios and 1, 2 and 4 bedrooms; one layout has two baths | Preserve discrete mix without inventing 3 bedrooms or assigning one bathroom count to all layouts; catch the error even in structured-only output |
+| Furnishing is optional; source confirms existing fact but prose says included | Repair prose only, preserve supported facts, independently recheck both languages |
+| Equally applicable sheets disagree; original unreadable or missing | Record competing citations or missing evidence; no guessed winner, stale fallback or automatic release; resume once on relevant new evidence |
+| Unrelated company profile, parent price or changed mapping during adjudication | Reject cross-subject evidence; discard stale work before commit; protected identity changes require reconciliation |
+| Same conflict after restart, duplicate worker, or crash after fact commit | Shared two-round limit, one active decision, no duplicate revision or delivery; reuse valid decision without repeating interpretation |
+| New material refusal after earlier frozen approval; held delivery later resumed | Report both states separately; old disputed revision cannot dispatch, including via retries; no replacement obligation until final approval |
 | New project with unit folders and shared developer root | Correct subject/mapping; no parent/unit cross-contamination |
 | New usable listing with authorized first approval | Exactly one item per consumer; correct locale relation; public URL verified |
 | Identical rescan and job replay | No duplicate item, revision, history, chargeable model call or media upload |

@@ -562,6 +562,20 @@ class StorageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.save_listing_review_decision(self._record("refuse"))
 
+    def test_dispute_attempts_upsert_and_terminal_records_are_not_open(self):
+        record = {
+            "dev_slug": "d", "fingerprint": "claim-1", "field": "bathrooms",
+            "claim": "two bathrooms", "status": "open",
+        }
+        first = db.record_listing_dispute(record)
+        second = db.record_listing_dispute(record)
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(second["attempts"], 2)
+        self.assertEqual(len(db.list_listing_disputes("d")), 1)
+        db.clear_listing_dispute("d", "claim-1", "confirmed",
+                                 outcome="confirmed", reason="supported")
+        self.assertIsNone(db.open_listing_dispute("d"))
+
 
 class ReviewListingTest(unittest.TestCase):
     def setUp(self):
@@ -2055,6 +2069,20 @@ class SourceCoveragePacketTest(unittest.TestCase):
         self.assertNotEqual(listing_review.input_hash(packet),
                             listing_review.input_hash(other_render))
 
+    def test_dispute_sources_reads_documents_beyond_normal_limit_and_reports_no_window(self):
+        for index in range(listing_review._MAX_DOCS + 2):
+            text = "Original evidence: 178 m2 interior." if index == 0 else \
+                f"Unrelated document number {index}."
+            self._add_document(f"doc-{index}", f"file-{index}.txt", "other", text)
+        sources, coverage = listing_review.dispute_sources(
+            self.SLUG, [{"field": "size_m2_min", "claim": "178 m2 interior",
+                         "structured_value": 2}],
+        )
+        self.assertEqual(len(sources), listing_review._MAX_DOCS + 2)
+        self.assertIn("178 m2", sources[0]["excerpt"])
+        self.assertTrue(any(item["reason"] == "no_window"
+                            for item in coverage["documents"]))
+
     def test_a_calendar_change_still_does_not_move_the_hash(self):
         self._add_document("d1", "price-list.pdf", "price_list",
                            "Unidad G01 68 m2, terraza 12 m2, 2,400,000 MXN.")
@@ -2123,3 +2151,221 @@ class SourceCoveragePacketTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DisputeResolutionTest(unittest.TestCase):
+    """§3A: a disputed fact reopens the original documents before any rewrite."""
+
+    DOC_TEXT = (
+        "A residential development in Tulum. Unit 3 is available. "
+        "INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2. "
+        "Unit types: Studio, 1 Bedroom, 2 Bedroom. "
+        "Bathrooms: 1 and 2. Delivery: June 2027. Prices in USD."
+    )
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(config, "CATALOG_DB", Path(self.dir.name) / "t.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.update_development_fields("d", {"data_state": "current"})
+        self.text_path = Path(self.dir.name) / "brochure.txt"
+        self.text_path.write_text(self.DOC_TEXT, encoding="utf-8")
+        db.upsert_document({
+            "dev_slug": "d", "drive_file_id": "d1", "drive_name": "brochure.pdf",
+            "doc_type": "brochure", "md5": "hash-1",
+            "local_path": "docs/brochure.pdf", "text_path": str(self.text_path),
+            "text_chars": len(self.DOC_TEXT),
+        })
+        extract_info.store_extraction(
+            "d", "d1", "brochure",
+            {"price_range": "500,000 USD", "currency": "USD",
+             "unit_types": "1 Bedroom", "description": "A useful description"},
+            "test",
+        )
+        validate = mock.patch.object(
+            operations_service, "validate_mcp_payload",
+            return_value={"valid": True, "blockers": [], "warnings": [], "checks": {}},
+        )
+        validate.start()
+        self.addCleanup(validate.stop)
+
+    def _dispute(self, field, *, fingerprint=None, **extra):
+        value = {
+            "fingerprint": fingerprint or f"fp-{field}",
+            "field": field, "block": "description_html",
+            "claim": f"the evidence disagrees with structured {field}",
+            "structured_value": extra.pop("structured_value", "2"),
+            "observed": extra.pop("observed", ["178 m2", "333.07 m2"]),
+        }
+        value.update(extra)
+        return value
+
+    def _call(self, disputes, answer, **kwargs):
+        retry = kwargs.pop("retry", None)
+        answers = [answer] if retry is None else [answer, retry]
+        calls = []
+
+        def complete(prompt):
+            calls.append(prompt)
+            return answers[min(len(calls) - 1, len(answers) - 1)]
+
+        result = listing_review.resolve_disputes(
+            "d", disputes, complete=complete, **kwargs)
+        return result, calls
+
+    def _resolution(self, field, fp, outcome, **extra):
+        value = {"dispute_fingerprint": fp, "field": field, "outcome": outcome}
+        value.update(extra)
+        return {"resolutions": [value]}
+
+    def test_a_size_conflict_is_corrected_from_the_original_document(self):
+        dispute = self._dispute("size_m2")
+        answer = self._resolution(
+            "size_m2", "fp-size_m2", "corrected",
+            supported_value=[178, 333.07],
+            quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
+            evidence={"document_id": "d1", "name": "brochure.pdf"},
+            reason="the plan states interior and total built area",
+            prose_action="regenerate",
+        )
+        result, calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        self.assertEqual(len(calls), 1)
+        readings = db.get_active_fact_readings("d")
+        self.assertEqual(readings["size_m2_min:development"]["value"], 178)
+        self.assertEqual(readings["size_m2_max:development"]["value"], 333.07)
+        # A correction never creates a listing approval at the normal version.
+        self.assertIsNone(db.get_listing_review_decision(
+            "d", result["input_hash"], listing_review.REVIEW_VERSION))
+        stored = db.get_listing_dispute("d", "fp-size_m2")
+        self.assertEqual(stored["status"], "corrected")
+        self.assertEqual(stored["quote"],
+                         "INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.")
+        payload = operations_service.build_mcp_generated_payload("d")
+        self.assertEqual(payload["structured"]["size_m2_min"], 178)
+        self.assertEqual(payload["structured"]["size_m2_max"], 333.07)
+
+    def test_a_confirmed_fact_asks_for_prose_repair_and_is_reused(self):
+        dispute = self._dispute("bathrooms", structured_value=2)
+        answer = self._resolution(
+            "bathrooms", "fp-bathrooms", "confirmed",
+            quote="Bathrooms: 1 and 2.", evidence={"name": "brochure.pdf"},
+            reason="the structured value stands; the copy is wrong",
+            prose_action="repair",
+        )
+        first, calls = self._call([dispute], answer)
+        self.assertEqual(first["status"], "confirmed")
+        self.assertFalse(first["committed"])
+        self.assertEqual(first["resolutions"][0]["prose_action"], "repair")
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        # Same candidate and manifest: reused without a model call, and the
+        # prose action is preserved (a repair must not become a no-op).
+        second, calls2 = self._call([dispute], answer)
+        self.assertTrue(second["reused"])
+        self.assertEqual(len(calls2), 0)
+        self.assertEqual(second["resolutions"][0]["prose_action"], "repair")
+
+    def test_a_claim_in_no_document_asks_for_evidence_without_a_model_call(self):
+        dispute = self._dispute("garage_spaces", structured_value=2,
+                                observed=["jacuzzi privado zzz"])
+        dispute["claim"] = "jacuzzi privado zzz"
+        result, calls = self._call([dispute], {"resolutions": []})
+        self.assertEqual(result["status"], "needs_evidence")
+        self.assertEqual(len(calls), 0)
+
+    def test_a_protected_field_is_refused_without_a_write(self):
+        dispute = self._dispute("currency", structured_value="USD",
+                                observed=["MXN"])
+        dispute["claim"] = "the advertised currency is USD not MXN"
+        answer = self._resolution("currency", "fp-currency", "corrected",
+                                  supported_value="MXN",
+                                  quote="bathrooms 1 2", prose_action="regenerate")
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "refused")
+        self.assertFalse(result["committed"])
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+
+    def test_a_text_correction_changes_the_candidate_payload(self):
+        dispute = self._dispute("unit_types", structured_value="1 Bedroom",
+                                observed=["Studio", "2 Bedroom"])
+        answer = self._resolution(
+            "unit_types", "fp-unit_types", "corrected",
+            supported_value="Studio, 1 Bedroom, 2 Bedroom",
+            quote="Unit types: Studio, 1 Bedroom, 2 Bedroom.",
+            evidence={"name": "brochure.pdf"},
+            reason="the brochure lists studios and two-bedroom units too",
+            prose_action="regenerate",
+        )
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        payload = operations_service.build_mcp_generated_payload("d")
+        self.assertEqual(payload["structured"]["unit_types"],
+                         "Studio, 1 Bedroom, 2 Bedroom")
+        self.assertEqual(
+            payload["_structured_corrections"]["unit_types"]["quote"],
+            "Unit types: Studio, 1 Bedroom, 2 Bedroom.")
+
+    def test_an_unpaired_range_gets_one_repair_then_succeeds(self):
+        dispute = self._dispute("size_m2")
+        bad = self._resolution("size_m2", "fp-size_m2", "corrected",
+                               supported_value=[178],
+                               quote="INTERIOR 178 M2.",
+                               evidence={"name": "brochure.pdf"})
+        good = self._resolution(
+            "size_m2", "fp-size_m2", "corrected",
+            supported_value=[178, 333.07],
+            quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
+            evidence={"name": "brochure.pdf"}, prose_action="regenerate")
+        result, calls = self._call([dispute], bad, retry=good)
+        self.assertEqual(result["status"], "corrected")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("rejected by the validator", calls[1])
+
+    def test_a_value_missing_from_the_quote_is_not_corrected(self):
+        dispute = self._dispute("size_m2")
+        answer = self._resolution(
+            "size_m2", "fp-size_m2", "corrected",
+            supported_value=[150, 400],
+            quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
+            evidence={"name": "brochure.pdf"})
+        result, calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "unresolved")
+        self.assertFalse(result["committed"])
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        self.assertEqual(len(calls), 2)
+
+    def test_the_attempt_budget_survives_repeated_runs(self):
+        dispute = self._dispute("bathrooms", structured_value=2)
+        dispute["claim"] = "bathrooms conflict"
+        answer = self._resolution("bathrooms", "fp-bathrooms", "unresolved",
+                                  reason="the units disagree")
+        for _ in range(3):
+            self._call([dispute], answer)
+        total = self._call([dispute], answer)[1]
+        stored = db.get_listing_dispute("d", "fp-bathrooms")
+        self.assertEqual(stored["attempts"], 2)
+        self.assertEqual(stored["status"], "unresolved")
+
+    def test_dry_run_writes_nothing(self):
+        dispute = self._dispute("size_m2")
+        answer = self._resolution(
+            "size_m2", "fp-size_m2", "corrected",
+            supported_value=[178, 333.07],
+            quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
+            evidence={"name": "brochure.pdf"})
+        result, _ = self._call([dispute], answer, apply=False)
+        self.assertEqual(result["status"], "corrected")
+        self.assertFalse(result["committed"])
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        self.assertIsNone(db.get_listing_dispute("d", "fp-size_m2"))

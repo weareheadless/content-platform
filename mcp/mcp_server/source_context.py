@@ -356,3 +356,82 @@ def render(text: str, *, budget: int, reason: str = "budget") -> dict:
         "truncated": bool(omitted),
         "render_version": RENDER_VERSION,
     }
+
+
+def render_windows(text: str, terms: list[str], *, budget: int,
+                   context_blocks: int = 3) -> dict:
+    """Render term-bearing blocks and nearby context in document order.
+
+    A table is already represented as a header-attached block by :func:`parse`,
+    so selecting a matching row retains its header. A budget can omit whole
+    windows, but never reorders the windows that it does show.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = parse(raw)
+    normalized_terms = []
+    for term in terms or []:
+        term = str(term or "").strip()
+        if term and term.casefold() not in {t.casefold() for t in normalized_terms}:
+            normalized_terms.append(term)
+
+    hits: list[dict] = []
+    for index, block in enumerate(blocks):
+        for term in normalized_terms:
+            if re.search(re.escape(term), block.get("text", ""), re.IGNORECASE):
+                heading = next(
+                    (blocks[pos]["text"] for pos in range(index, -1, -1)
+                     if blocks[pos].get("kind") == "heading"
+                     and blocks[pos].get("page") == block.get("page")),
+                    None,
+                )
+                hits.append({"block_index": index, "term": term, "heading": heading})
+
+    radius = max(0, int(context_blocks))
+    ranges = []
+    for hit in hits:
+        lo = max(0, hit["block_index"] - radius)
+        hi = min(len(blocks) - 1, hit["block_index"] + radius)
+        if ranges and lo <= ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+        else:
+            ranges.append((lo, hi))
+
+    parts = [_render_block(block) for block in blocks]
+    selected = []
+    used = 0
+    for lo, hi in ranges:
+        window = "\n\n".join(parts[lo:hi + 1])
+        if selected and used + len(window) + len(OMITTED_LABEL) + 2 > budget:
+            continue
+        if not selected and len(window) > budget:
+            # Preserve the claim-bearing block, even if its surrounding context
+            # must be omitted to fit.
+            matching = [hit["block_index"] for hit in hits
+                        if lo <= hit["block_index"] <= hi]
+            if matching:
+                window = parts[matching[0]]
+                if len(window) > budget:
+                    window = window[:max(0, budget)]
+        selected.append((lo, hi, window))
+        used += len(window) + (len(OMITTED_LABEL) + 2 if len(selected) > 1 else 0)
+
+    excerpts = []
+    previous_hi = None
+    shown_indexes = set()
+    for lo, hi, window in selected:
+        if previous_hi is not None and lo > previous_hi + 1:
+            excerpts.append(OMITTED_LABEL)
+        excerpts.append(window)
+        shown_indexes.update(range(lo, hi + 1))
+        previous_hi = hi
+
+    # Report only occurrences in windows that were actually rendered.
+    windows = [hit for hit in hits if hit["block_index"] in shown_indexes]
+    excerpt = "\n\n".join(item for item in excerpts if item)
+    return {
+        "excerpt": excerpt,
+        "windows": windows,
+        "chars_total": len(raw),
+        "chars_shown": sum(len(parts[i]) for i in shown_indexes),
+        "truncated": len(shown_indexes) < len(blocks),
+    }

@@ -243,8 +243,29 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
     marked `pending_review`. It is deliberately not the consumer read path
     (`catalog.build_payload(include_published=True)`), which is unchanged.
     """
+    from . import listing_review
+
     _dev(dev_slug)
     payload = catalog.build_candidate_payload(dev_slug)
+    manifest_hash = listing_review.source_manifest_hash(dev_slug)
+    structured = payload.get("structured") if isinstance(payload.get("structured"), dict) else {}
+    corrections: dict = {}
+    for field in listing_review._STRUCTURED_DISPUTE_FIELDS:
+        correction = db.get_corrected_dispute(dev_slug, field, manifest_hash)
+        if not correction or correction.get("supported_value") in (None, ""):
+            continue
+        value = correction["supported_value"]
+        structured[field] = value
+        if field == "delivery":
+            payload.setdefault("development", {})["delivery"] = value
+        corrections[field] = {
+            "value": value, "quote": correction.get("quote"),
+            "document": (correction.get("evidence") or {}).get("name"),
+            "fingerprint": correction.get("fingerprint"),
+        }
+    if corrections:
+        payload["structured"] = structured
+        payload["_structured_corrections"] = corrections
     payload["_source_manifest"] = [
         {
             key: doc.get(key)
@@ -2748,6 +2769,23 @@ class PublicationCopyBlocked(RuntimeError):
             self.dev_slug, self.findings, self.blockers))
 
 
+class PublicationFactDispute(PublicationCopyBlocked):
+    """A source-backed fact conflict requiring a decision."""
+
+    def __init__(self, dev_slug, findings=None, blockers=None, *, resolutions=None,
+                 reason=None):
+        super().__init__(dev_slug, findings, blockers)
+        self.resolutions = list(resolutions or [])
+        self.reason = str(reason or "a decision is needed")
+        details = [f"{r.get('field')}: observations "
+                   f"{r.get('observations') or r.get('values') or r.get('supported_value') or 'unresolved'}; "
+                   f"evidence {r.get('evidence') or r.get('quote') or 'not cited'}"
+                   for r in self.resolutions]
+        self.args = (f"fact dispute blocks publication of {dev_slug}: "
+                     + ("; ".join(details) or self.reason)
+                     + f"; decision needed: {self.reason}",)
+
+
 def _copy_block_message(dev_slug: str, findings: list[dict],
                         blockers: list[dict]) -> str:
     """The blocking findings in one operator-readable line.
@@ -2782,7 +2820,8 @@ def _copy_block_message(dev_slug: str, findings: list[dict],
 
 def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
                          payload: dict | None = None, complete=None,
-                         refresh: bool = False) -> dict:
+                         refresh: bool = False,
+                         settled: list[dict] | None = None) -> dict:
     """The public copy a listing may be published with, approved by the gate.
 
     Returns the `wix_content` bundle the consumer writes: the English blocks
@@ -2803,7 +2842,9 @@ def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
 
     Generation memoises its own input-keyed output (`wix_content_cache`); that is
     a cache of what a writer produced, not an approval, and the gate runs again
-    for the same input. This function never writes a CMS field.
+    for the same input. This function never writes a CMS field or adjudicates
+    facts itself. `settled` supplies prior resolutions; pinned revisions do not
+    change facts.
     """
     from . import copy_review, listing_review, wix_content, wix_translation
 
@@ -2846,7 +2887,7 @@ def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
 
     review = copy_review.review_copy(
         dev, effective, evidence=listing_review._read_sources(slug),
-        generated=bundle, complete=complete,
+        generated=bundle, complete=complete, settled=settled,
     )
     if not review.get("approved"):
         raise PublicationCopyBlocked(
@@ -2898,22 +2939,57 @@ def complete_mcp_publication(job: dict) -> dict:
     # §3c S8: re-assert the boundary immediately before the revision is created,
     # so a review that changed after queueing cannot slip through. The override
     # flags (if any) came from the operator action that queued this job.
-    review = assert_publishable(
-        job["dev_slug"], draft["effective_payload"],
-        actor=job.get("requested_by"),
-        allow_incomplete_review=bool(progress.get("allow_incomplete_review")),
-        override_reason=progress.get("override_reason"),
-    )
-    # §3c S8: the review authorises a payload. What is written is the candidate
-    # minus the fields the decision omits, never the raw candidate.
-    published_payload = review.get("effective_payload") or draft["effective_payload"]
-    # The words a buyer reads are approved before the revision exists, so the
-    # revision and its delivery obligations record only copy the gate accepted.
-    # A refusal raises here: no revision, no obligation, and the job's error
-    # names the blocking findings. No transaction is open while the model runs.
-    generated_content = ensure_approved_copy(
-        job["dev_slug"], payload=published_payload,
-    )
+    from . import copy_review, listing_review
+    actor = job.get("requested_by")
+    incomplete = bool(progress.get("allow_incomplete_review"))
+    override = progress.get("override_reason")
+    candidate = draft["effective_payload"]
+    adjudications = 0
+    settled: list[dict] = []
+    while True:
+        review = assert_publishable(
+            job["dev_slug"], candidate, actor=actor,
+            allow_incomplete_review=incomplete, override_reason=override)
+        published_payload = review.get("effective_payload") or candidate
+        try:
+            generated_content = ensure_approved_copy(
+                job["dev_slug"], payload=published_payload,
+                settled=settled or None)
+            break
+        except PublicationCopyBlocked as exc:
+            disputes = copy_review.disputes_from_review(
+                {"findings": exc.findings, "blockers": exc.blockers})
+            if not disputes:
+                raise
+            if adjudications >= 2:
+                raise PublicationFactDispute(
+                    exc.dev_slug, exc.findings, exc.blockers,
+                    resolutions=None,
+                    reason="the dispute budget for this publication was exhausted") from exc
+            outcome = listing_review.resolve_disputes(job["dev_slug"], disputes)
+            adjudications += 1
+            status = outcome.get("status")
+            if status == "unavailable":
+                raise
+            if status in ("corrected", "scope_split") and outcome.get("committed"):
+                candidate = build_mcp_generated_payload(job["dev_slug"])
+                try:
+                    assert_publishable(
+                        job["dev_slug"], candidate, actor=actor,
+                        allow_incomplete_review=incomplete, override_reason=override)
+                except PublicationReviewBlocked:
+                    listing_review.review_listing(
+                        job["dev_slug"], apply=True, apply_readings=True)
+                    candidate = build_mcp_generated_payload(job["dev_slug"])
+                settled = []
+                continue
+            if status == "confirmed":
+                settled = settled + (outcome.get("resolutions") or [])
+                continue
+            raise PublicationFactDispute(
+                exc.dev_slug, exc.findings, exc.blockers,
+                resolutions=outcome.get("resolutions"),
+                reason=outcome.get("reason")) from exc
     targets = _publication_delivery_targets(job["dev_slug"], published_payload)
     created = db.create_publication_with_deliveries(
         job["dev_slug"], "mcp", payload=published_payload,
@@ -3103,6 +3179,15 @@ def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
             continue
         if delivery.get("state") not in {"pending", "failed", "delivered"}:
             entry["status"] = f"already_{delivery.get('state')}"
+            results.append(entry)
+            continue
+        dispute = db.open_listing_dispute(dev_slug)
+        if dispute:
+            error = (f"fact_dispute: {dispute.get('field')}: "
+                     f"{dispute.get('claim')}; status={dispute.get('status')}")
+            db.mark_delivery(dev_slug, revision_id, "wix", state="failed",
+                             last_error=error[:500])
+            entry.update(status="blocked_by_dispute", reason=error[:500])
             results.append(entry)
             continue
         # A hold set after this obligation was created must reach it too: a

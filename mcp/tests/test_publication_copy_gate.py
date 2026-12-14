@@ -204,9 +204,9 @@ class _GateTest(unittest.TestCase):
         real = copy_review.review_copy
 
         def call(dev, payload, *, evidence=None, generated, complete=None,
-                 previous=None):
+                 previous=None, settled=None):
             return real(dev, payload, evidence=evidence, generated=generated,
-                        complete=stub, previous=previous)
+                        complete=stub, previous=previous, settled=settled)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(

@@ -1,6 +1,6 @@
 # Listing pipeline — implementation and acceptance contract
 
-**Start here. 2026-12-13.** This is the execution order for the coding AI
+**Start here. Revised 2026-12-14.** This is the execution order for the coding AI
 responsible for the sale and presale pipeline. Finish the entire path. The goal
 is a listing a buyer can trust, updated without an operator coordinating jobs.
 The work ends when that happens reliably, not when a new reviewer exists.
@@ -195,8 +195,76 @@ retry policy and idempotency keys. No automatic override. An allowed manual
 exception requires a recorded reason and may not bypass identity, source,
 privacy, refusal or safety constraints.
 
-**Exit:** a bad initial listing is corrected and independently approved, or
-stops with an actionable reason. Demonstrate both paths with unseen fixtures.
+#### 3A. Resolve disputed facts against the original documents
+
+**Open production gap, required before another cleanup batch.** The current
+`copy_review._fact_conflict_findings` checks structured areas on an unchanged
+block. `operations_service.ensure_approved_copy` can stop publication, but a
+stop is not a source investigation. Prove the following loop on a disposable
+listing through the actual publication entry point, not just a reviewer script.
+
+1. **Route by cause before rewriting or dropping a block.** Have the independent
+   editor distinguish a prose error, a disputed fact, missing evidence and a
+   protected identity/mapping conflict. Record the public field, locale, claim,
+   competing values, subject, affected canonical paths and evidence locators.
+   Check structured fields even when neither description mentions them. A
+   paraphrase, optional SEO omission or translated sentence cannot close a
+   dispute. Validate paths; an unmapped material finding stays open. A writer
+   inventing a feature against clear evidence needs a prose repair only.
+2. **Reopen the evidence.** Use the verified mapping and original Drive file
+   versions behind the extraction. Reuse a hash-matched full local original;
+   otherwise retrieve it read-only through ingestion. Inspect cited pages and
+   competing applicable sources, including material excluded from the first
+   packet. Recover table headings, row labels, units, footnotes, dates, phase
+   and inventory status. For ambiguous OCR inspect the original page image.
+   Save what was actually examined and what was inaccessible. Never substitute
+   generated text, an old approval or the same truncated excerpt for this step.
+   A changed file or mapping invalidates the attempt; restart from current
+   extraction. Respect source withdrawal and freshness rules.
+3. **Adjudicate the claim, not the wording.** Give `listing_review` the question,
+   competing observations and expanded evidence. Require a supported confirmation,
+   correction, scope split or unresolved decision. Explain why each competing
+   reading applies or does not, with exact quotes and page/row references.
+   Compare equivalent subjects, dates and measures before preferring a source.
+   A newer brochure does not override a unit sheet by date alone. Preserve
+   discrete layout sets, optional versus included features, planned versus
+   confirmed delivery, interior versus total area and developer versus designer.
+   Never infer a project-wide fact from one unit. Verified overrides retain
+   precedence; route protected discrepancies for reconciliation, not auto-edit.
+4. **Rebuild from the decision.** Validate evidence and run `facts.resolve_facts`
+   in memory. A confirmed fact corrects the writer; a changed fact invalidates
+   dependent caches. Rebuild affected structured fields, derived values, both
+   languages, titles, SEO, specifications and consumer projections. Independently
+   review the full effective result, including omissions, against the expanded
+   evidence. An unsupported optional claim can disappear only if it also
+   disappears from dependent outputs and stale consumer fields. Apply the
+   existing price, required-content and image policies. Never hide an unresolved
+   material contradiction by deleting the sentence.
+5. **Remember the resolution.** Persist final validated readings and review
+   together through `db.commit_review`, retaining prior history, both candidate
+   hashes, evidence identity, competing interpretations and rationale. Recheck
+   inputs before commit and freeze. Bind the approved bilingual bundle to that
+   exact result; a crash between commit and freeze resumes from the matching
+   decision, never an older bundle. Reuse on unchanged replay. Reopen on a
+   relevant document change or addition, remap, override, interpretation change
+   or new contradictory evidence. Recompute time-based notices separately.
+6. **Bound recovery across jobs.** Share stage 3's two corrective rounds across
+   interpretation, writing and editing. Record attempts and unresolved findings
+   in existing durable job/review data. Deduplicate by subject, input fingerprint
+   and disputed claim; a restart must not reset the budget. Stop repeated
+   identical conflicts. For insufficient evidence name the missing document,
+   page or decision, and resume once on relevant change. For irreconcilable
+   material claims request human adjudication with both citations. Provider
+   failures are technical retries, never evidence decisions.
+
+**Exit:** Demonstrate a corrected approval, a confirmed fact with repaired copy,
+and a genuinely unresolved stop on unseen fixtures. Trace each finding through
+source inspection, decision and final output or blocker. For the 73-listing
+baseline report latest attempt and last frozen revision separately per subject.
+An older frozen revision with a newer material dispute is not release-ready;
+prevent delayed dispatch of that revision, including after the hold is lifted.
+Report distinct conflicts resolved, withheld, escalated and technically failed,
+with evidence links. A higher publication count alone is not acceptance.
 
 ### 4. Freeze one result and deliver only that result
 
