@@ -502,7 +502,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v44",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v45",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
@@ -544,6 +544,14 @@ class MixedStudioLayoutEnglishTest(unittest.TestCase):
         self.assertNotIn("<strong>Bedrooms:</strong> 2<", updated)
         # A development does not publish one unit's scalar bathroom count.
         self.assertNotIn("Bathrooms:</strong>", updated)
+        # The range is parsed from unit_types when no numeric bounds were set.
+        parsed = wix_content.ensure_property_fact_bullets(
+            "<p>x</p>",
+            {"unit_types": "Loft, 1 Bedroom, 2 Bedroom", "subject_kind": "development"},
+            include_financial=False,
+        )
+        self.assertIn("<strong>Layout:</strong> Loft, 1–2 Bedrooms", parsed)
+        self.assertNotIn("<strong>Layout:</strong> Loft<", parsed)
 
     def test_development_meta_omits_scalar_bathroom_and_uses_a_range(self):
         dev = {"property_type": "Condo"}

@@ -1493,6 +1493,9 @@ def ensure_property_fact_bullets(
     except (TypeError, ValueError):
         pass
     rendered = _format_fact_range(bed_low, bed_high)
+    if rendered is None and str(unit_types).strip():
+        parsed = _seo_bedroom_label(str(unit_types)).replace(" BR", "").strip()
+        rendered = parsed.replace("-", "–") if parsed else None
     if studio and rendered is not None:
         # A single row states the whole inventory; a separate "Layout: Studio"
         # row reads as if the development were only studios.
