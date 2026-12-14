@@ -2261,24 +2261,29 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
     fingerprints = [_dispute_fingerprint(d) for d in disputes]
     stored = [db.get_listing_dispute(dev_slug, fp) for fp in fingerprints]
     terminal = {"confirmed", "corrected", "scope_split"}
-    if stored and all(row and row.get("status") in terminal
-                      and row.get("input_hash") == input_hash
-                      and row.get("source_manifest_hash") == manifest_hash
-                      for row in stored):
-        resolutions = [{
-            "dispute_fingerprint": row["fingerprint"], "field": row["field"],
-            "outcome": row["outcome"] or row["status"],
-            **({"supported_value": row["supported_value"]}
-               if row.get("supported_value") is not None else {}),
-            "quote": row.get("quote"), "evidence": row.get("evidence") or {},
-            "reason": row.get("reason"),
-            "prose_action": row.get("prose_action") or "keep",
-        } for row in stored]
+    reused_map: dict[str, dict] = {}
+    for dispute, fp, row in zip(disputes, fingerprints, stored):
+        if (row and row.get("status") in terminal
+                and row.get("input_hash") == input_hash
+                and row.get("source_manifest_hash") == manifest_hash):
+            reused_map[fp] = {
+                "dispute_fingerprint": row["fingerprint"], "field": row["field"],
+                "outcome": row["outcome"] or row["status"],
+                **({"supported_value": row["supported_value"]}
+                   if row.get("supported_value") is not None else {}),
+                "quote": row.get("quote"), "evidence": row.get("evidence") or {},
+                "reason": row.get("reason"),
+                "prose_action": row.get("prose_action") or "keep",
+                "_reused": True,
+            }
+    if reused_map and len(reused_map) == len(disputes):
+        resolutions = [reused_map[fp] for fp in fingerprints]
         return {"status": "corrected" if any(r["outcome"] in {"corrected", "scope_split"}
                                              for r in resolutions) else "confirmed",
                 "resolutions": resolutions, "committed": False,
                 "input_hash": input_hash, "corrected_input_hash": None,
-                "attempts": max((r["attempts"] for r in stored), default=0),
+                "attempts": max((int((row or {}).get("attempts") or 0)
+                                 for row in stored), default=0),
                 "reused": True, "reason": "reused matching dispute resolutions"}
 
     missing = {str(item.get("fingerprint")) for item in coverage.get("missing") or []}
@@ -2292,17 +2297,33 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
                     re.search(re.escape(term), source["text"], re.IGNORECASE)
                     for term in terms_for_dispute) for source in sources):
                 missing.add(fp)
-    eligible = [(index, dispute, fp) for index, (dispute, fp) in
-                enumerate(zip(disputes, fingerprints)) if fp not in missing]
-    run_attempt = max((int(row.get("attempts") or 0) for row in stored
-                       if row and row.get("source_manifest_hash") == manifest_hash),
-                      default=0) + 1
-    if run_attempt > 2 and eligible:
-        resolutions = [{
-            "dispute_fingerprint": fp, "field": dispute.get("field"),
-            "outcome": "unresolved", "reason": "adjudication attempt budget (2) exhausted",
-            "prose_action": "withhold",
-        } for dispute, fp in zip(disputes, fingerprints)]
+    eligible = []
+    exhausted: set[str] = set()
+    prior_attempts = 0
+    for index, (dispute, fp) in enumerate(zip(disputes, fingerprints)):
+        if fp in missing or fp in reused_map:
+            continue
+        row = stored[index]
+        previous = (int(row.get("attempts") or 0)
+                    if row and row.get("source_manifest_hash") == manifest_hash else 0)
+        if previous >= 2:
+            exhausted.add(fp)
+            continue
+        eligible.append((index, dispute, fp))
+        prior_attempts = max(prior_attempts, previous)
+    run_attempt = prior_attempts + 1
+    if not eligible and exhausted:
+        resolutions = []
+        for dispute, fp in zip(disputes, fingerprints):
+            if fp in reused_map:
+                resolutions.append(reused_map[fp])
+            elif fp in exhausted:
+                resolutions.append({
+                    "dispute_fingerprint": fp, "field": dispute.get("field"),
+                    "outcome": "unresolved",
+                    "reason": "adjudication attempt budget (2) exhausted",
+                    "prose_action": "withhold", "_skip_write": True,
+                })
         return {"status": "unresolved", "resolutions": resolutions,
                 "committed": False, "input_hash": input_hash,
                 "corrected_input_hash": None, "attempts": 2, "reused": False,
@@ -2404,6 +2425,16 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
                 "reason": "no readable source window contains the disputed claim",
                 "quote": None, "evidence": {}, "prose_action": "withhold",
             })
+        elif fp in reused_map:
+            normalized.append(reused_map[fp])
+        elif fp in exhausted:
+            normalized.append({
+                "dispute_fingerprint": fp, "field": dispute.get("field"),
+                "outcome": "unresolved",
+                "reason": "adjudication attempt budget (2) exhausted",
+                "quote": None, "evidence": {}, "prose_action": "withhold",
+                "_skip_write": True,
+            })
         else:
             normalized.append(eligible_map.get(fp) or {
                 "dispute_fingerprint": fp, "field": dispute.get("field"),
@@ -2453,6 +2484,8 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
 
     if apply:
         for dispute, resolution in zip(disputes, normalized):
+            if resolution.get("_reused") or resolution.get("_skip_write"):
+                continue
             record = {
                 "dev_slug": dev_slug, "fingerprint": resolution["dispute_fingerprint"],
                 "field": dispute["field"], "block": dispute.get("block"),

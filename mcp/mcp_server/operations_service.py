@@ -2998,7 +2998,8 @@ def complete_mcp_publication(job: dict) -> dict:
             status = outcome.get("status")
             if status == "unavailable":
                 raise
-            if status in ("corrected", "scope_split") and outcome.get("committed"):
+            if status in ("corrected", "scope_split") and (
+                    outcome.get("committed") or outcome.get("reused")):
                 candidate = build_mcp_generated_payload(job["dev_slug"])
                 try:
                     assert_publishable(
