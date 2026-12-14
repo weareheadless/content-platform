@@ -251,6 +251,7 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
     structured = payload.get("structured") if isinstance(payload.get("structured"), dict) else {}
     corrections: dict = {}
     correction_fields = (*listing_review._STRUCTURED_DISPUTE_FIELDS,
+                         *listing_review._STRUCTURED_LIST_DISPUTE_FIELDS,
                          *listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS)
     for field in correction_fields:
         correction = db.get_corrected_dispute(dev_slug, field, manifest_hash)
@@ -274,6 +275,12 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
                 structured[high_field] = float(bounds[1])
             except (TypeError, ValueError):
                 continue
+        elif field in listing_review._STRUCTURED_LIST_DISPUTE_FIELDS:
+            items = ([part.strip() for part in value.split(",") if part.strip()]
+                     if isinstance(value, str) else value)
+            if not isinstance(items, (list, tuple)) or not items:
+                continue
+            structured[field] = [str(item).strip() for item in items if str(item).strip()]
         elif field in listing_review._STRUCTURED_DISPUTE_FIELDS:
             structured[field] = value
             if field == "delivery":

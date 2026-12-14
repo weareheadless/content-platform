@@ -1913,6 +1913,9 @@ _PROTECTED_DISPUTE_FIELDS = IDENTITY_FIELDS | {
 # text rather than numeric readings: an adjudicated correction is applied to the
 # candidate payload while the same documents and mapping stand.
 _STRUCTURED_DISPUTE_FIELDS = ("unit_types", "delivery")
+# Structured lists whose individual entries are evidence facts (the source's
+# amenity list), corrected as one list value.
+_STRUCTURED_LIST_DISPUTE_FIELDS = ("amenities",)
 
 # Counts that can still be a range when the source gives different counts per
 # layout (1 bath for a 1-bedroom, 2 for the 2-bedroom suite). A scalar reading
@@ -1925,6 +1928,7 @@ _STRUCTURED_RANGE_CORRECTION_FIELDS = {
 }
 _STRUCTURED_CORRECTION_FIELD_NAMES = (
     set(_STRUCTURED_DISPUTE_FIELDS)
+    | set(_STRUCTURED_LIST_DISPUTE_FIELDS)
     | {"bathrooms_min", "bathrooms_max", "garage_spaces_min", "garage_spaces_max"}
 )
 
@@ -1941,7 +1945,8 @@ _DISPUTE_FIELD_MAP = {
 
 def _dispute_field_allowed(field: str) -> bool:
     return (field in facts.RESOLVED_FIELDS or field in _DISPUTE_FIELD_MAP
-            or field in _STRUCTURED_DISPUTE_FIELDS)
+            or field in _STRUCTURED_DISPUTE_FIELDS
+            or field in _STRUCTURED_LIST_DISPUTE_FIELDS)
 
 
 def _dispute_fingerprint(dispute: dict) -> str:
@@ -1979,7 +1984,8 @@ def _dispute_prompt(dev: dict, disputes: list[dict], sources: list[dict],
         "supported_value is stored in the structured payload and is language-neutral "
         "English even when the quote is Spanish: unit_types is one plain string of the "
         "discrete layouts the source names (e.g. 'Studio, 1 Bedroom, 2 Bedroom'), "
-        "delivery is the source's own statement. Range fields (size_m2, lot_area_m2, "
+        "delivery is the source's own statement, amenities is the list of amenity "
+        "names the source states. Range fields (size_m2, lot_area_m2, "
         "bedrooms) take exactly two ordered bounds [min, max]. Count fields (bathrooms, "
         "garage_spaces) take ONE number when every layout agrees, or two ordered bounds "
         "[min, max] when layouts differ (never a per-layout map); use the evidence's own "
@@ -2115,6 +2121,13 @@ def _dispute_correction_values(field: str, value) -> tuple[list[tuple[str, objec
         if isinstance(value, (dict, list)) or value in (None, ""):
             return [], [f"{field}: a text correction needs a non-empty value"]
         return [(field, str(value).strip())], []
+    if field in _STRUCTURED_LIST_DISPUTE_FIELDS:
+        if isinstance(value, str):
+            value = [part.strip() for part in value.split(",") if part.strip()]
+        if not isinstance(value, (list, tuple)) or not value or any(
+                not isinstance(item, str) or not item.strip() for item in value):
+            return [], [f"{field}: a list correction needs a non-empty list of names"]
+        return [(field, [item.strip() for item in value])], []
     if field in _STRUCTURED_RANGE_CORRECTION_FIELDS:
         low_field, high_field = _STRUCTURED_RANGE_CORRECTION_FIELDS[field]
         if isinstance(value, (list, tuple)):

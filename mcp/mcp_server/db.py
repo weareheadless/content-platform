@@ -2723,7 +2723,8 @@ def record_listing_dispute(record: dict, *, count_attempt: bool = True) -> dict:
 
 def get_listing_dispute(dev_slug: str, fingerprint: str) -> dict | None:
     row = get_conn().execute(
-        "SELECT * FROM listing_disputes WHERE dev_slug=? AND fingerprint=?",
+        """SELECT * FROM listing_disputes WHERE dev_slug=? AND fingerprint=?
+            ORDER BY updated_at DESC, id DESC LIMIT 1""",
         (dev_slug, fingerprint),
     ).fetchone()
     return _listing_dispute_row(row)

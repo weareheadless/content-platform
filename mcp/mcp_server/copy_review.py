@@ -851,12 +851,20 @@ def _correction_reached_payload(structured: dict, field, supported) -> bool:
             return None
         return _bounds(current)
 
-    if field in {"size_m2", "lot_area_m2", "bedrooms"}:
-        current = _range_of(field)
+    if field in {"size_m2", "lot_area_m2", "bedrooms", "bathrooms",
+                 "garage_spaces", "parking"}:
+        range_name = {"parking": "garage_spaces"}.get(field, field)
+        current = _range_of(range_name)
         wanted = _bounds(supported)
-        if current is None or wanted is None:
-            return current is None and wanted is None
-        return all(abs(a - b) <= tiny for a, b in zip(current, wanted))
+        if current is not None and wanted is not None:
+            return all(abs(a - b) <= tiny for a, b in zip(current, wanted))
+        # A scalar count correction lands on the structured scalar rather than
+        # a min/max pair.
+        if wanted is None and current is None:
+            scalar = structured.get(range_name)
+            if isinstance(supported, (int, float)) and isinstance(scalar, (int, float)):
+                return abs(float(scalar) - float(supported)) <= tiny
+        return False
     current = structured.get(field)
     if isinstance(current, (int, float)) and isinstance(supported, (int, float)) \
             and not isinstance(current, bool) and not isinstance(supported, bool):
