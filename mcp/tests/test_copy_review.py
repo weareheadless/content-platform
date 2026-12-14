@@ -914,6 +914,19 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         self.assertNotIn("code", out)
         self.assertNotIn("dispute", out)
 
+    def test_an_instruction_mentioning_a_field_does_not_make_a_title_a_dispute(self):
+        finding = {
+            "block": "seo_title",
+            "problem": ("The title describes the development as a single 'Condo' rather "
+                        "than the 72-unit development given in the structured facts."),
+            "instruction": ("Use the development wording from the structured unit_types "
+                            "instead of listing a single condo."),
+            "evidence_ref": "structured",
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
+        self.assertNotIn("code", out)
+        self.assertNotIn("dispute", out)
+
     def test_a_correction_must_actually_reach_the_payload(self):
         structured = {"size_m2_min": 178.0, "size_m2_max": 333.07}
         self.assertTrue(copy_review._correction_reached_payload(

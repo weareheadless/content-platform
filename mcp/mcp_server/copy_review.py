@@ -52,7 +52,7 @@ log = logging.getLogger(__name__)
 
 COPY_REVIEW_VERSION = "copy-review-2"
 EDITOR_PROMPT_VERSION = "copy-editor-2"
-REPAIR_PROMPT_VERSION = "copy-repair-2"
+REPAIR_PROMPT_VERSION = "copy-repair-3"
 
 # The blocks a listing publishes. Absent blocks are simply not produced;
 # `developer_profile_html` and `notice` are optional because dedicated generators own them.
@@ -792,6 +792,7 @@ SUBJECT AND STRUCTURED FACTS
 {evidence}
 
 RULES:
+- Apply every FIX literally. When a FIX says a claim is unsupported, overstated or not true of every unit, delete or qualify that claim instead of repeating the source's general marketing sentence. Do not carry a removed or corrected phrase into the new text.
 - Use only facts in the structured facts or quoted in the evidence. Do not add a number, name, date, unit type, amenity or claim that is not there.
 - Do not describe a company, an architect or a developer as if it were the property. Do not use a caption or a slogan as the overview.
 - `price_display` is the amount and currency this listing publishes: keep it exactly as displayed. Never convert it to another currency and never write the source amount instead.
@@ -885,8 +886,14 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
     """
     if finding.get("code") == "fact_conflict" and isinstance(finding.get("dispute"), dict):
         return finding
+    if finding.get("code") == "fact_conflict":
+        finding.pop("code", None)
     facts = _structured_facts(payload)
-    text = f"{finding.get('problem') or ''} {finding.get('instruction') or ''}"
+    problem = str(finding.get("problem") or "")
+    # The problem statement carries the contradiction; the instruction can
+    # mention a field only as context for a plain prose complaint.
+    text = problem if re.search(r"\bstructured\b", problem, re.I) else (
+        f"{problem} {finding.get('instruction') or ''}")
     for match in re.finditer(r"\bstructured\b", text, re.I):
         window = text[match.end():match.end() + 90]
         for field, pattern in _STRUCTURED_FIELD_PATTERNS:
