@@ -1914,6 +1914,20 @@ _PROTECTED_DISPUTE_FIELDS = IDENTITY_FIELDS | {
 # candidate payload while the same documents and mapping stand.
 _STRUCTURED_DISPUTE_FIELDS = ("unit_types", "delivery")
 
+# Counts that can still be a range when the source gives different counts per
+# layout (1 bath for a 1-bedroom, 2 for the 2-bedroom suite). A scalar reading
+# cannot express that; the correction is stored as structured bounds, which the
+# copy gate already reads ahead of the scalar.
+_STRUCTURED_RANGE_CORRECTION_FIELDS = {
+    "bathrooms": ("bathrooms_min", "bathrooms_max"),
+    "garage_spaces": ("garage_spaces_min", "garage_spaces_max"),
+    "parking": ("garage_spaces_min", "garage_spaces_max"),
+}
+_STRUCTURED_CORRECTION_FIELD_NAMES = (
+    set(_STRUCTURED_DISPUTE_FIELDS)
+    | {"bathrooms_min", "bathrooms_max", "garage_spaces_min", "garage_spaces_max"}
+)
+
 # Dispute field -> the readable field(s) that carry it in the resolved view.
 _DISPUTE_FIELD_MAP = {
     "size_m2": ("size_m2_min", "size_m2_max"),
@@ -1966,10 +1980,10 @@ def _dispute_prompt(dev: dict, disputes: list[dict], sources: list[dict],
         "English even when the quote is Spanish: unit_types is one plain string of the "
         "discrete layouts the source names (e.g. 'Studio, 1 Bedroom, 2 Bedroom'), "
         "delivery is the source's own statement. Range fields (size_m2, lot_area_m2, "
-        "bedrooms) take exactly two ordered bounds [min, max]. Scalar fields (bathrooms, "
-        "garage_spaces) take ONE number, never a per-layout map; if the count differs by "
-        "layout and a single scalar cannot express it, return unresolved and name the "
-        "per-layout counts in the reason."
+        "bedrooms) take exactly two ordered bounds [min, max]. Count fields (bathrooms, "
+        "garage_spaces) take ONE number when every layout agrees, or two ordered bounds "
+        "[min, max] when layouts differ (never a per-layout map); use the evidence's own "
+        "counts for the bounds."
     )
     subject = {
         "name": packet.get("name"), "city": (packet.get("identity") or {}).get("city"),
@@ -2101,6 +2115,21 @@ def _dispute_correction_values(field: str, value) -> tuple[list[tuple[str, objec
         if isinstance(value, (dict, list)) or value in (None, ""):
             return [], [f"{field}: a text correction needs a non-empty value"]
         return [(field, str(value).strip())], []
+    if field in _STRUCTURED_RANGE_CORRECTION_FIELDS:
+        low_field, high_field = _STRUCTURED_RANGE_CORRECTION_FIELDS[field]
+        if isinstance(value, (list, tuple)):
+            if len(value) != 2:
+                return [], [f"{field}: a range needs both ordered bounds"]
+            return [(low_field, value[0]), (high_field, value[1])], []
+        if isinstance(value, dict):
+            if "min" in value or "max" in value:
+                if value.get("min") is None or value.get("max") is None:
+                    return [], [f"{field}: a range correction needs both bounds"]
+                return [(low_field, value["min"]), (high_field, value["max"])], []
+            if set(value) == {low_field, high_field}:
+                return [(low_field, value[low_field]), (high_field, value[high_field])], []
+            return [], [f"{field}: return both bounds [min, max]"]
+        return [(field, value)], []
     mapped = _DISPUTE_FIELD_MAP.get(field, (field,))
     if len(mapped) == 2:
         low_field, high_field = mapped
@@ -2149,7 +2178,7 @@ def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict
         item_errors.setdefault(field, []).extend(shape_errors)
         scope = "unit" if str(dispute.get("subject") or "").lower() == "unit" else "development"
         for field_name, field_value in items:
-            if field_name in _STRUCTURED_DISPUTE_FIELDS:
+            if field_name in _STRUCTURED_CORRECTION_FIELD_NAMES:
                 continue
             if field_name.casefold() in _PROTECTED_DISPUTE_FIELDS \
                     or field_name in {"currency", "price_currency"}:
@@ -2175,7 +2204,7 @@ def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict
                 "mapping_revision": packet.get("mapping_revision"),
                 "evidence_as_of": packet.get("as_of"),
             })
-        if items and all(name in _STRUCTURED_DISPUTE_FIELDS for name, _ in items):
+        if items and all(name in _STRUCTURED_CORRECTION_FIELD_NAMES for name, _ in items):
             # A structured text correction is committed as the dispute record;
             # the candidate builder applies it while the same manifest stands.
             resolution["_structured_correction"] = True

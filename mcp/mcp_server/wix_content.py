@@ -368,7 +368,11 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         "bedrooms_min": structured.get("bedrooms_min"),
         "bedrooms_max": structured.get("bedrooms_max"),
         "bathrooms": structured.get("bathrooms"),
+        "bathrooms_min": structured.get("bathrooms_min"),
+        "bathrooms_max": structured.get("bathrooms_max"),
         "garage_spaces": structured.get("garage_spaces"),
+        "garage_spaces_min": structured.get("garage_spaces_min"),
+        "garage_spaces_max": structured.get("garage_spaces_max"),
         "listing_type": (
             "Rental" if rental else extract_info.normalize_listing_type(
                 structured.get("listing_type") or dev.get("listing_type")
@@ -1485,8 +1489,11 @@ def ensure_property_fact_bullets(
         if rendered is not None:
             facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
     for label, key in (("Bathrooms", "bathrooms"), ("Garage Spaces", "garage_spaces")):
-        raw = structured.get(key)
-        rendered = _format_fact_range(raw)
+        low, high = structured.get(f"{key}_min"), structured.get(f"{key}_max")
+        if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+            rendered = (f"{low:g} - {high:g}" if low != high else f"{low:g}")
+        else:
+            rendered = _format_fact_range(structured.get(key))
         if rendered is not None:
             facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
 
@@ -1529,9 +1536,10 @@ def ensure_property_fact_bullets(
                     r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>"
                     if is_studio else r"(?is)<li\b[^>]*>.*?\bBedrooms?\b.*?</li>"
                 )
-            if structured.get("bathrooms") is not None:
+            if structured.get("bathrooms") is not None or structured.get("bathrooms_min") is not None:
                 replacement_patterns.append(r"(?is)<li\b[^>]*>.*?\bBathrooms?\b.*?</li>")
-            if structured.get("garage_spaces") is not None:
+            if (structured.get("garage_spaces") is not None
+                    or structured.get("garage_spaces_min") is not None):
                 replacement_patterns.append(
                     r"(?is)<li\b[^>]*>.*?(?:Garage\s+Spaces?|Parking\s+Spaces?).*?</li>"
                 )
@@ -1689,12 +1697,21 @@ def _seo_meta(dev: dict, source: dict) -> str:
     )
     if beds:
         beds = beds.replace(" BR", "BR")
-    bathroom_value = source.get("bathrooms")
+    # A count that differs by layout is stated as a range (the structure may
+    # hold bounds, which the copy gate reads ahead of the scalar).
+    bathroom_value = None
+    bath_min, bath_max = source.get("bathrooms_min"), source.get("bathrooms_max")
+    if isinstance(bath_min, (int, float)) and isinstance(bath_max, (int, float)):
+        bathroom_value = (f"{bath_min:g}-{bath_max:g}" if bath_min != bath_max
+                          else f"{bath_min:g}")
+    if bathroom_value is None:
+        bathroom_value = source.get("bathrooms")
     if bathroom_value is None:
         bathroom_match = re.search(
             r"(?i)(\d+(?:\.\d+)?)\s*(?:full\s*)?bathrooms?", details,
         )
         bathroom_value = bathroom_match.group(1) if bathroom_match else None
+    bathroom_label = f"{bathroom_value}BA" if bathroom_value is not None else None
     balcony_match = re.search(r"(?i)(\d+(?:\.\d+)?)\s*m²\s+(?:private\s+)?balcony", details)
     parking_match = re.search(r"(?i)(\d+)\s+(?:assigned\s+)?parking\s+spaces", details)
     parking_value = source.get("garage_spaces")
@@ -1713,8 +1730,8 @@ def _seo_meta(dev: dict, source: dict) -> str:
         facts.append(f"{lot_size:g} m² lot")
     if beds:
         facts.append(beds)
-    if bathroom_value is not None:
-        facts.append(f"{bathroom_value}BA")
+    if bathroom_label is not None:
+        facts.append(bathroom_label)
     if balcony_match:
         facts.append(f"{balcony_match.group(1)} m² balcony")
     if parking_value is not None:

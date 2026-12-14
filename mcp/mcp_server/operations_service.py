@@ -250,14 +250,34 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
     manifest_hash = listing_review.source_manifest_hash(dev_slug)
     structured = payload.get("structured") if isinstance(payload.get("structured"), dict) else {}
     corrections: dict = {}
-    for field in listing_review._STRUCTURED_DISPUTE_FIELDS:
+    correction_fields = (*listing_review._STRUCTURED_DISPUTE_FIELDS,
+                         *listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS)
+    for field in correction_fields:
         correction = db.get_corrected_dispute(dev_slug, field, manifest_hash)
         if not correction or correction.get("supported_value") in (None, ""):
             continue
         value = correction["supported_value"]
-        structured[field] = value
-        if field == "delivery":
-            payload.setdefault("development", {})["delivery"] = value
+        if field in listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS:
+            low_field, high_field = listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS[field]
+            bounds = None
+            if isinstance(value, (list, tuple)) and len(value) == 2:
+                bounds = (value[0], value[1])
+            elif isinstance(value, dict):
+                if value.get("min") is not None and value.get("max") is not None:
+                    bounds = (value["min"], value["max"])
+                elif value.get(low_field) is not None and value.get(high_field) is not None:
+                    bounds = (value[low_field], value[high_field])
+            if bounds is None:
+                continue  # a scalar count was committed as a reading
+            try:
+                structured[low_field] = float(bounds[0])
+                structured[high_field] = float(bounds[1])
+            except (TypeError, ValueError):
+                continue
+        elif field in listing_review._STRUCTURED_DISPUTE_FIELDS:
+            structured[field] = value
+            if field == "delivery":
+                payload.setdefault("development", {})["delivery"] = value
         corrections[field] = {
             "value": value, "quote": correction.get("quote"),
             "document": (correction.get("evidence") or {}).get("name"),

@@ -2369,3 +2369,33 @@ class DisputeResolutionTest(unittest.TestCase):
         self.assertFalse(result["committed"])
         self.assertEqual(db.get_active_fact_readings("d"), {})
         self.assertIsNone(db.get_listing_dispute("d", "fp-size_m2"))
+
+
+class DisputeCountRangeTest(DisputeResolutionTest):
+    """A count that differs per layout is settled as bounds, not one unit's count."""
+
+    def test_bathrooms_range_is_a_structured_correction_and_reaches_the_gate(self):
+        from mcp_server import copy_review, wix_content
+
+        dispute = self._dispute("bathrooms", structured_value=1,
+                                observed=["1 bath", "2 baths"])
+        answer = self._resolution(
+            "bathrooms", "fp-bathrooms", "corrected",
+            supported_value=[1, 2],
+            quote="Bathrooms: 1 and 2.", evidence={"name": "brochure.pdf"},
+            reason="1-bedroom suites have 1 bath; the 2-bedroom suite has 2",
+            prose_action="regenerate",
+        )
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        payload = operations_service.build_mcp_generated_payload("d")
+        structured = payload["structured"]
+        self.assertEqual(structured["bathrooms_min"], 1.0)
+        self.assertEqual(structured["bathrooms_max"], 2.0)
+        self.assertEqual(copy_review._structured_facts(payload)["bathrooms"], (1.0, 2.0))
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Demo</p>", structured, include_financial=False)
+        self.assertIn("Bathrooms", specs)
+        self.assertIn("1 - 2", specs)

@@ -814,6 +814,7 @@ _STRUCTURED_FIELD_PATTERNS = (
     ("currency", re.compile(r"currency", re.I)),
     ("amenities", re.compile(r"amenities|amenidades", re.I)),
     ("property_type", re.compile(r"property[_ ]type", re.I)),
+    ("garage_spaces", re.compile(r"garage[_ ]spaces?|parking", re.I)),
     ("price", re.compile(r"price[_ ]range|\bprice\b", re.I)),
 )
 
