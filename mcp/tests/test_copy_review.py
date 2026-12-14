@@ -927,6 +927,19 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         self.assertNotIn("code", out)
         self.assertNotIn("dispute", out)
 
+    def test_an_unsupported_amenity_roster_becomes_a_structured_amenities_dispute(self):
+        finding = {
+            "block": "amenities_html",
+            "problem": ("Lists pool, jacuzzi, lounge, terrace, and rooftop as amenities; "
+                        "the evidence only establishes jungle jacuzzi and co-working bar "
+                        "lounge as amenities."),
+            "instruction": "remove the unsupported amenities",
+            "evidence_ref": "EVIDENCE 2",
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), PAYLOAD)
+        self.assertEqual(out.get("code"), "fact_conflict")
+        self.assertEqual(out.get("field"), "amenities")
+
     def test_a_correction_must_actually_reach_the_payload(self):
         structured = {"size_m2_min": 178.0, "size_m2_max": 333.07}
         self.assertTrue(copy_review._correction_reached_payload(

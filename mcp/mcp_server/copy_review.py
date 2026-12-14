@@ -909,6 +909,19 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
                 "unit" if facts.get("subject_kind") == "unit" else "development",
                 [finding.get("evidence_ref")] if finding.get("evidence_ref") else [])
             return finding
+    if (_block_key(finding.get("block") or "") == "amenities_html"
+            and "amenities" in facts
+            and re.search(r"(?i)\bamenit(?:y|ies)|amenidad(?:es)?\b", problem)
+            and re.search(r"(?i)\b(?:not\s+supported|unsupported|instead|"
+                          r"contradict\w*|conflict\w*|evidence|source|s[oó]lo|"
+                          r"only|does\s+not|no\s+menciona|no\s+aparece)\b", problem)):
+        finding["code"] = "fact_conflict"
+        finding["field"] = "amenities"
+        finding["dispute"] = _make_dispute(
+            "amenities", problem, finding.get("block") or "",
+            facts.get("amenities"), [], [], "development",
+            [finding.get("evidence_ref")] if finding.get("evidence_ref") else [])
+        return finding
     return finding
 
 
