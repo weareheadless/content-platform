@@ -36,7 +36,7 @@ LOCALE = "es"
 # v3: the Spanish meta is built for the subject the listing is — the typology and
 # range of areas a development covers, the sale/delivery status it carries — instead
 # of one unit's area, bathroom count and a "departamento" that a development is not.
-WRITER_VERSION = "wix-es-writer-v4"
+WRITER_VERSION = "wix-es-writer-v5"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -688,12 +688,20 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
     unit_types = str(source.get("unit_types") or "").strip()
     structured = payload.get("structured") or {}
     studio_word = _spanish_studio_word(unit_types)
-    if studio_word:
+    bedroom_numbers = _spanish_bedroom_numbers(source)
+    if studio_word and bedroom_numbers:
+        # One row for the whole inventory: "Distribución: Estudio" alone reads
+        # as if every unit were a studio.
+        phrase = _spanish_bedroom_phrase(bedroom_numbers)
+        facts.append(
+            f"<li><strong>Distribución:</strong> "
+            f"{html.escape(studio_word)}, {html.escape(phrase)}</li>"
+        )
+    elif studio_word:
         facts.append(
             f"<li><strong>Distribución:</strong> {html.escape(studio_word)}</li>"
         )
-    bedroom_numbers = _spanish_bedroom_numbers(source)
-    if bedroom_numbers:
+    elif bedroom_numbers:
         phrase = _spanish_bedroom_phrase(bedroom_numbers)
         facts.append(
             f"<li><strong>Recámaras:</strong> {html.escape(phrase)}</li>"

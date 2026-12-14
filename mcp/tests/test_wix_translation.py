@@ -984,8 +984,8 @@ class MixedStudioLayoutTest(unittest.TestCase):
             "bedrooms_max": 2, "bathrooms": 2, "subject_kind": "development",
         }}
         specs = wix_translation._spanish_specs_section(source, payload, None)
-        self.assertIn("<strong>Distribución:</strong> Estudio", specs)
-        self.assertIn("<strong>Recámaras:</strong> 1-2 recámaras", specs)
+        self.assertIn("<strong>Distribución:</strong> Estudio, 1-2 recámaras", specs)
+        self.assertNotIn("<strong>Distribución:</strong> Estudio<", specs)
         self.assertIn("Studio, 1 Bedroom, 2 Bedroom", specs)
 
     def test_a_loft_layout_keeps_its_name_and_is_not_called_studio(self):
@@ -993,8 +993,8 @@ class MixedStudioLayoutTest(unittest.TestCase):
                               bedrooms_min=None, bedrooms_max=None)
         payload = {"structured": {"unit_types": source["unit_types"]}}
         specs = wix_translation._spanish_specs_section(source, payload, None)
-        self.assertIn("<strong>Distribución:</strong> Loft", specs)
-        self.assertIn("<strong>Recámaras:</strong> 1-2 recámaras", specs)
+        self.assertIn("<strong>Distribución:</strong> Loft, 1-2 recámaras", specs)
+        self.assertNotIn("<strong>Recámaras:</strong>", specs)
 
     def test_spanish_specs_render_per_layout_count_bounds_as_a_range(self):
         source = self._source(bathrooms=None)

@@ -502,7 +502,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v43",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v44",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
@@ -526,10 +526,11 @@ class MixedStudioLayoutEnglishTest(unittest.TestCase):
         self.assertIn("Studio, 1-2BR", meta)
         self.assertNotIn("0-2 BR", title)
 
-    def test_specs_list_layout_studio_and_bedroom_range_separately(self):
+    def test_specs_state_the_whole_layout_in_one_row(self):
         structured = {
             "unit_types": "Studio, 1 Bedroom, 2 Bedroom",
             "bedrooms_min": 0, "bedrooms_max": 2, "bathrooms": 2,
+            "subject_kind": "development",
         }
         original = (
             "<h2>Asset Specifications</h2><ul>"
@@ -538,9 +539,25 @@ class MixedStudioLayoutEnglishTest(unittest.TestCase):
         )
         updated = wix_content.ensure_property_fact_bullets(
             original, structured, include_financial=False)
-        self.assertIn("<strong>Layout:</strong> Studio", updated)
-        self.assertIn("<strong>Bedrooms:</strong> 1–2", updated)
+        self.assertIn("<strong>Layout:</strong> Studio, 1–2 Bedrooms", updated)
+        self.assertNotIn("<strong>Layout:</strong> Studio<", updated)
         self.assertNotIn("<strong>Bedrooms:</strong> 2<", updated)
+        # A development does not publish one unit's scalar bathroom count.
+        self.assertNotIn("Bathrooms:</strong>", updated)
+
+    def test_development_meta_omits_scalar_bathroom_and_uses_a_range(self):
+        dev = {"property_type": "Condo"}
+        source = {
+            "development_name": "Costera", "city": "Playa del Carmen",
+            "subject_kind": "development", "listing_type": "Presale",
+            "unit_types": "Studio, 1 Bedroom, 2 Bedroom",
+            "bedrooms_min": 0, "bedrooms_max": 2, "bathrooms": 2,
+            "size_m2_min": 25.83, "size_m2_max": 66.92,
+        }
+        meta = wix_content._seo_meta(dev, source)
+        self.assertNotIn("2BA", meta)
+        ranged = {**source, "bathrooms_min": 1, "bathrooms_max": 2}
+        self.assertIn("1-2BA", wix_content._seo_meta(dev, ranged))
 
 
 if __name__ == "__main__":

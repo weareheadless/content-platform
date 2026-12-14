@@ -362,6 +362,7 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         "lot_area_m2_max": structured.get("lot_area_m2_max"),
         "size_m2_min": size_min,
         "size_m2_max": size_max,
+        "subject_kind": structured.get("subject_kind"),
         "available_property_types": [dev.get("property_type") or development.get("property_type")]
         if (dev.get("property_type") or development.get("property_type")) else [],
         "bedrooms": structured.get("bedrooms"),
@@ -1480,8 +1481,6 @@ def ensure_property_fact_bullets(
     if isinstance(unit_types, list):
         unit_types = " ".join(str(item) for item in unit_types)
     studio = _studio_label(str(unit_types))
-    if studio:
-        facts.append(f"<li><strong>Layout:</strong> {html.escape(studio)}</li>")
     bed_low, bed_high = structured.get("bedrooms_min"), structured.get("bedrooms_max")
     try:
         if bed_low is not None or bed_high is not None:
@@ -1494,12 +1493,25 @@ def ensure_property_fact_bullets(
     except (TypeError, ValueError):
         pass
     rendered = _format_fact_range(bed_low, bed_high)
-    if rendered is not None:
+    if studio and rendered is not None:
+        # A single row states the whole inventory; a separate "Layout: Studio"
+        # row reads as if the development were only studios.
+        facts.append(
+            f"<li><strong>Layout:</strong> {html.escape(studio)}, "
+            f"{html.escape(rendered)} Bedrooms</li>"
+        )
+    elif studio:
+        facts.append(f"<li><strong>Layout:</strong> {html.escape(studio)}</li>")
+    elif rendered is not None:
         facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
+    development = str(structured.get("subject_kind") or "").strip().casefold() == "development"
     for label, key in (("Bathrooms", "bathrooms"), ("Garage Spaces", "garage_spaces")):
         low, high = structured.get(f"{key}_min"), structured.get(f"{key}_max")
         if isinstance(low, (int, float)) and isinstance(high, (int, float)):
             rendered = (f"{low:g} - {high:g}" if low != high else f"{low:g}")
+        elif development:
+            # One unit's count is not the development's fact.
+            rendered = None
         else:
             rendered = _format_fact_range(structured.get(key))
         if rendered is not None:
@@ -1737,15 +1749,19 @@ def _seo_meta(dev: dict, source: dict) -> str:
     if beds:
         beds = beds.replace(" BR", "BR")
     # A count that differs by layout is stated as a range (the structure may
-    # hold bounds, which the copy gate reads ahead of the scalar).
+    # hold bounds, which the copy gate reads ahead of the scalar). For a
+    # development a scalar is one unit's fact and is not published as the
+    # property's own count.
+    development = str(source.get("subject_kind") or "").strip().casefold() == "development"
     bathroom_value = None
     bath_min, bath_max = source.get("bathrooms_min"), source.get("bathrooms_max")
-    if isinstance(bath_min, (int, float)) and isinstance(bath_max, (int, float)):
+    has_bath_range = isinstance(bath_min, (int, float)) and isinstance(bath_max, (int, float))
+    if has_bath_range:
         bathroom_value = (f"{bath_min:g}-{bath_max:g}" if bath_min != bath_max
                           else f"{bath_min:g}")
-    if bathroom_value is None:
+    if bathroom_value is None and not development:
         bathroom_value = source.get("bathrooms")
-    if bathroom_value is None:
+    if bathroom_value is None and not development:
         bathroom_match = re.search(
             r"(?i)(\d+(?:\.\d+)?)\s*(?:full\s*)?bathrooms?", details,
         )
@@ -1753,13 +1769,18 @@ def _seo_meta(dev: dict, source: dict) -> str:
     bathroom_label = f"{bathroom_value}BA" if bathroom_value is not None else None
     balcony_match = re.search(r"(?i)(\d+(?:\.\d+)?)\s*m²\s+(?:private\s+)?balcony", details)
     parking_match = re.search(r"(?i)(\d+)\s+(?:assigned\s+)?parking\s+spaces", details)
-    parking_value = source.get("garage_spaces")
+    parking_value = None
     parking_min, parking_max = source.get("garage_spaces_min"), source.get("garage_spaces_max")
-    if isinstance(parking_min, (int, float)) and isinstance(parking_max, (int, float)):
+    has_parking_range = isinstance(parking_min, (int, float)) and isinstance(parking_max, (int, float))
+    if has_parking_range:
         parking_value = (f"{parking_min:g}-{parking_max:g}"
                          if parking_min != parking_max else f"{parking_min:g}")
-    if parking_value is None and not parking_match:
+    elif not development:
+        parking_value = source.get("garage_spaces")
+    if parking_value is None and not development and not parking_match:
         parking_match = re.search(r"(?im)^\s*Parking:\s*(\d+)\b", details)
+    elif development:
+        parking_match = None
     storage_match = re.search(r"(?i)(\d+(?:\.\d+)?)\s*m²\s+(?:private\s+)?storage", details)
     pools = bool(re.search(r"(?i)(?:two\s+(?:swimming\s+)?pools|dos\s+albercas)", details))
     has_gym = bool(re.search(r"(?i)\bgym\b|gimnasio", details))
