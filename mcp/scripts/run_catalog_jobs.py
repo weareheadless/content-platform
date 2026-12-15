@@ -425,10 +425,33 @@ def _run_wix_sync(job: dict) -> dict:
     if confirmation != wix_service.confirmation_token(dev["slug"]):
         raise JobExecutionError("Wix sync confirmation is missing or invalid")
     expected_item_id = str(progress.get("wix_item_id") or "").strip() or None
-    if _automatic_wix_sync(job, progress) and not expected_item_id:
+    first_publication = bool(progress.get("first_publication"))
+    if first_publication and expected_item_id:
+        raise JobExecutionError(
+            "first-publication Wix sync cannot pin an existing item ID")
+    if first_publication and not expected_item_id:
+        # A first publication starts with no local link. If a prior attempt
+        # already pinned a live item (a crash between the pin and delivery
+        # verification), resume the normal pinned update path. Any other
+        # existing link is an operator decision, not an automatic target.
+        link = db.get_wix_link(dev["slug"])
+        if link:
+            if (str(link.get("item_id") or "").strip()
+                    and wix_service.is_listing_target(link)
+                    and str(link.get("link_state") or "") == "linked"):
+                expected_item_id = str(link["item_id"]).strip()
+                first_publication = False
+            else:
+                raise JobExecutionError(
+                    "first-publication Wix sync found an existing Wix link that "
+                    "is not live on the listings target; refusing to write")
+    if (_automatic_wix_sync(job, progress) and not expected_item_id
+            and not first_publication):
         # An automatic update must rewrite the item the publication saw. Without
         # the queued ID there is nothing to verify, and the operator upsert could
-        # adopt a candidate by slug/title or create a second listing.
+        # adopt a candidate by slug/title or create a second listing. The one
+        # exception is the explicit first-publication delivery created by
+        # dispatch_deliveries when the development has no Wix link yet.
         raise JobExecutionError(
             "automatic Wix sync has no pinned Wix item ID; refusing to guess a target"
         )

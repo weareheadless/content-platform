@@ -2708,7 +2708,8 @@ def complete_listing_publication(job: dict) -> dict:
         if existing:
             # Replay: repair any delivery obligation/job missing from a crash
             # between the revision and its dispatch.
-            delivery = _ensure_publication_deliveries(dev_slug, existing)
+            delivery = _ensure_publication_deliveries(
+                dev_slug, existing, sync_wix=bool(progress.get("sync_wix", True)))
             mcp_publication = {
                 "publication_revision": existing,
                 "draft_revision": mcp_draft["revision"],
@@ -2993,7 +2994,9 @@ def complete_mcp_publication(job: dict) -> dict:
         # their jobs) may not — a crash between the revision and the dispatch
         # left them missing. Repair them instead of returning early.
         db.update_publication_draft_status(draft["id"], "published")
-        delivery = _ensure_publication_deliveries(job["dev_slug"], existing)
+        delivery = _ensure_publication_deliveries(
+            job["dev_slug"], existing,
+            sync_wix=bool(progress.get("sync_wix", True)))
         return {
             "publication_revision": existing,
             "draft_revision": draft["revision"],
@@ -3066,7 +3069,10 @@ def complete_mcp_publication(job: dict) -> dict:
                 exc.dev_slug, exc.findings, exc.blockers,
                 resolutions=outcome.get("resolutions"),
                 reason=outcome.get("reason")) from exc
-    targets = _publication_delivery_targets(job["dev_slug"], published_payload)
+    targets = _publication_delivery_targets(
+        job["dev_slug"], published_payload,
+        sync_wix=bool(progress.get("sync_wix", True)),
+    )
     created = db.create_publication_with_deliveries(
         job["dev_slug"], "mcp", payload=published_payload,
         content_hash=draft["content_hash"], delivery_targets=targets,
@@ -3109,26 +3115,39 @@ def complete_mcp_publication(job: dict) -> dict:
             "deliveries": created["deliveries"], "wix_sync": wix_sync}
 
 
-def _publication_delivery_targets(dev_slug: str, payload: dict) -> list[str]:
+def _publication_delivery_targets(dev_slug: str, payload: dict, *,
+                                  sync_wix: bool = True) -> list[str]:
     """Which consumer obligations a revision creates.
 
-    `wix` only for a development already linked to the live Headless `Listings`
-    collection. Rentals are excluded: they use their own Wix-only workflow and
-    are not synchronised by a sale publication. `atlas` is always recorded, but
-    `blocked`: this repository has no Atlas consumer adapter, so there is no
-    receipt to write and no green state to fabricate.
+    `wix` for a non-rental development that is already linked to the live
+    Headless `Listings` collection, or whose first publication has no Wix link
+    yet: that delivery creates the Headless item once and pins its id, so later
+    publications use the pinned update path (owner decision 2026-12-15). A
+    development with an existing but non-live or foreign link keeps its old
+    behavior: it is not an automatic create or update target. Rentals are
+    excluded: they use their own Wix-only workflow and are not synchronised by a
+    sale publication. `atlas` is always recorded, but `blocked`: this repository
+    has no Atlas consumer adapter, so there is no receipt to write and no green
+    state to fabricate.
     """
     targets = ["atlas"]
-    link = db.get_wix_link(dev_slug)
-    if link and link.get("link_state") == "linked" and wix_service.is_listing_target(link):
-        from . import wix_content
+    if not sync_wix:
+        return targets
+    from . import wix_content
 
-        source_payload = payload if isinstance(payload, dict) else {}
-        dev = _dev(dev_slug)
-        source_dev = {**dev, **(source_payload.get("development") or {})}
-        if not wix_content.is_rental_listing(
-                source_dev, source_payload.get("structured") or {}):
-            targets.append("wix")
+    source_payload = payload if isinstance(payload, dict) else {}
+    dev = _dev(dev_slug)
+    source_dev = {**dev, **(source_payload.get("development") or {})}
+    if wix_content.is_rental_listing(
+            source_dev, source_payload.get("structured") or {}):
+        return targets
+    link = db.get_wix_link(dev_slug)
+    linked_live = bool(
+        link and link.get("link_state") == "linked"
+        and wix_service.is_listing_target(link)
+    )
+    if linked_live or link is None:
+        targets.append("wix")
     return targets
 
 
@@ -3216,10 +3235,11 @@ def release_delivery_hold(target: str, *, actor: str = "operator") -> dict:
             "actor": actor}
 
 
-def _ensure_publication_deliveries(dev_slug: str, revision: dict) -> dict:
+def _ensure_publication_deliveries(dev_slug: str, revision: dict, *,
+                                   sync_wix: bool = True) -> dict:
     """Repair missing obligations for an already-created revision, then dispatch."""
     targets = _publication_delivery_targets(
-        dev_slug, revision.get("payload") or {})
+        dev_slug, revision.get("payload") or {}, sync_wix=sync_wix)
     db.ensure_publication_deliveries(
         dev_slug, revision["id"], targets,
         delivery_states=_publication_delivery_states(targets),
@@ -3288,6 +3308,7 @@ def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
 
         link = db.get_wix_link(dev_slug)
         expected_item_id = str((link or {}).get("item_id") or "").strip() or None
+        first_publication = link is None
         # A delivered-but-unverified obligation is a crash between the write and
         # its verification: re-run the pinned sync to record verification, under
         # a distinct key so the already-succeeded write job cannot short-circuit
@@ -3302,17 +3323,24 @@ def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
             entry.update(status=f"already_{prior['status']}", job_id=prior.get("id"))
             results.append(entry)
             continue
+        progress = {
+            "confirmation": wix_service.confirmation_token(dev_slug),
+            "mcp_publication_revision_id": revision_id,
+            "wix_item_id": expected_item_id,
+            "trigger": "delivery_obligation",
+            "delivery_repair": is_verify_repair,
+        }
+        if first_publication:
+            # No local link yet: this delivery may create the Headless item
+            # once, then pin it. A retry after a crash between create and pin
+            # keeps this flag and finds the item by slug instead of creating a
+            # duplicate.
+            progress["first_publication"] = True
         try:
             wix_job = job_service.enqueue(
                 "sync_wix_listing", dev_slug,
                 requested_by="mcp-publication",
-                progress={
-                    "confirmation": wix_service.confirmation_token(dev_slug),
-                    "mcp_publication_revision_id": revision_id,
-                    "wix_item_id": expected_item_id,
-                    "trigger": "delivery_obligation",
-                    "delivery_repair": is_verify_repair,
-                },
+                progress=progress,
                 idempotency_key=idempotency_key,
             )
         except ValueError as exc:

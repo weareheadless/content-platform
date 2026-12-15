@@ -67,18 +67,24 @@ class _Base(unittest.TestCase):
 
 
 class UpdateOnlyTest(_Base):
-    def test_a_development_with_no_wix_listing_gets_no_wix_obligation(self):
-        """A publication updates; it never creates. The first publish is explicit."""
+    def test_a_development_with_no_wix_listing_gets_a_first_publication_obligation(self):
+        """Owner decision 2026-12-15: a first publication creates the Wix item once."""
         revision = self._revision()
         obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
             self.slug, revision["id"])}
-        self.assertNotIn("wix", obligations)
+        self.assertIn("wix", obligations)
+        self.assertEqual(obligations["wix"]["state"], "pending")
         self.assertEqual(obligations["atlas"]["state"], "blocked")
         self.assertIn("no Atlas consumer adapter configured",
                       obligations["atlas"]["last_error"])
-        result = operations_service.dispatch_deliveries(self.slug, revision["id"])
-        self.assertEqual(result["status"], "no_op")
-        self.assertEqual(self._wix_jobs(), [])
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        self.assertEqual(result["status"], "dispatched")
+        jobs = self._wix_jobs()
+        self.assertEqual(len(jobs), 1)
+        progress = self.db._decode_json(jobs[0]["progress_json"])
+        self.assertTrue(progress.get("first_publication"))
+        self.assertIsNone(progress.get("wix_item_id"))
 
     def test_a_draft_link_is_not_treated_as_live(self):
         self.db.save_wix_link(self.slug, site_id=config.WIX_LISTINGS_SITE_ID,

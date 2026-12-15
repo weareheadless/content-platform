@@ -2399,7 +2399,9 @@ def sync_development(dev_slug: str, *, confirmation: str,
         # A linked item is authoritative even when its slug differs from the
         # catalog's: the live slug is the URL, and nine developments are live
         # under a city the catalog disagrees with. Creating a second page would
-        # orphan the indexed one.
+        # orphan the indexed one. A lookup by slug also makes a first-publication
+        # create idempotent when a retry follows a crash between the remote
+        # create and the local pin.
         if stored and stored.get("item_id"):
             item = _find_item_by_id(str(stored["item_id"]), headers)
         if item is None:
