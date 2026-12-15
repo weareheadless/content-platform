@@ -375,10 +375,10 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                     # automatic Property Listing update. The publication
                     # worker should consume the completed source snapshot.
                     scan_service.mark_ingestion_complete(dev["slug"])
-                    # Queue a durable automatic update for an already-live
-                    # listing. The helper refuses to create or first-publish an
-                    # item; that remains behind the explicit Operations
-                    # publication gate.
+                    # Queue the durable automatic publication: an update for a
+                    # live listing, or — once its review approves — the first
+                    # publication of a non-rental listing (owner decision
+                    # 2026-12-15). Delivery holds still apply.
                     try:
                         from . import operations_service
                         auto_result = operations_service.queue_automatic_listing_update(
