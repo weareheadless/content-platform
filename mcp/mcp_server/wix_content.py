@@ -296,11 +296,158 @@ def _source_text(dev: dict, payload: dict) -> str:
     return text
 
 
+# ── Transparency for unproven spec facts ──────────────────────────────────
+# Owner decision 2026-12-15: a spec fact the evidence cannot establish is
+# published as "N/A" (English) / "N/D" (Spanish), never silently dropped and
+# never guessed. A review omission or a `needs_evidence` dispute makes the fact
+# unknown exactly like an absent value.
+_SPEC_NA_EN = "N/A"
+_SPEC_NA_ES = "N/D"
+
+_SPEC_SIZE_FIELDS = frozenset({
+    "size_m2", "size_m2_min", "size_m2_max", "area", "areas", "built_area",
+})
+_SPEC_LOT_FIELDS = frozenset({
+    "lot_area", "lot_area_m2", "lot_area_m2_min", "lot_area_m2_max",
+    "area", "areas",
+})
+_SPEC_BED_BOUND_FIELDS = frozenset({
+    "bedrooms", "bedrooms_min", "bedrooms_max",
+})
+_SPEC_BED_FIELDS = _SPEC_BED_BOUND_FIELDS | {"unit_types"}
+_SPEC_BATH_FIELDS = frozenset({
+    "bathrooms", "bathrooms_min", "bathrooms_max",
+})
+_SPEC_PARKING_FIELDS = frozenset({
+    "garage_spaces", "garage_spaces_min", "garage_spaces_max",
+    "parking", "parking_spaces",
+})
+_SPEC_DELIVERY_FIELDS = frozenset({"delivery", "delivery.planned"})
+_SPEC_OMISSION_ALIASES = {
+    "area": ("size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max"),
+    "areas": ("size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max"),
+    "size_m2": ("size_m2_min", "size_m2_max"),
+    "size_m2_min": ("size_m2_min", "size_m2_max"),
+    "size_m2_max": ("size_m2_min", "size_m2_max"),
+    "lot_area": ("lot_area_m2_min", "lot_area_m2_max"),
+    "lot_area_m2": ("lot_area_m2_min", "lot_area_m2_max"),
+    "lot_area_m2_min": ("lot_area_m2_min", "lot_area_m2_max"),
+    "lot_area_m2_max": ("lot_area_m2_min", "lot_area_m2_max"),
+    "bedrooms": ("bedrooms_min", "bedrooms_max"),
+    "bedrooms_min": ("bedrooms_min", "bedrooms_max"),
+    "bedrooms_max": ("bedrooms_min", "bedrooms_max"),
+    "bathrooms": ("bathrooms",),
+    "bathrooms_min": ("bathrooms_min", "bathrooms_max"),
+    "bathrooms_max": ("bathrooms_min", "bathrooms_max"),
+    "parking": ("garage_spaces", "garage_spaces_min", "garage_spaces_max"),
+    "garage_spaces": ("garage_spaces", "garage_spaces_min", "garage_spaces_max"),
+    "garage_spaces_min": ("garage_spaces_min", "garage_spaces_max"),
+    "garage_spaces_max": ("garage_spaces_min", "garage_spaces_max"),
+}
+_LOT_PROPERTY_TYPE_TOKENS = frozenset({
+    "house", "houses", "villa", "villas", "lot", "lots", "land",
+    "casa", "casas", "terreno", "terrenos", "lote", "lotes",
+})
+
+
+def _canonical_spec_omission(name) -> str:
+    text = str(name or "").strip().casefold()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("structured.", "development.", "payload."):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                changed = True
+    return text.strip().replace(" ", "_")
+
+
+def _spec_omission_names(raw) -> set[str]:
+    if isinstance(raw, str):
+        raw = [raw]
+    names = set()
+    for item in raw or ():
+        key = _canonical_spec_omission(item)
+        if key:
+            names.add(key)
+    return names
+
+
+def _withheld_spec_names(*, structured=None, payload=None, omitted=None,
+                         dev_slug=None) -> set[str]:
+    """Canonical field names whose spec value is unknown/withheld.
+
+    Reads the review's `_review_omitted_fields` marker, an explicit omitted
+    list, and any `needs_evidence` dispute. Returns concrete field names (a
+    paired bound or its alias withholds the whole field).
+    """
+    names: set[str] = set()
+    names |= _spec_omission_names(omitted)
+    containers = []
+    for source in (structured, payload):
+        if isinstance(source, dict):
+            containers.append(source)
+            if isinstance(source.get("development"), dict):
+                containers.append(source["development"])
+    for container in containers:
+        for key in ("_review_omitted_fields", "review_omitted_fields"):
+            if key in container:
+                names |= _spec_omission_names(container.get(key))
+    if not dev_slug and isinstance(payload, dict):
+        dev_slug = payload.get("dev_slug")
+    if not dev_slug and isinstance(structured, dict):
+        dev_slug = structured.get("dev_slug")
+    if dev_slug:
+        try:
+            from . import listing_review
+            names |= set(listing_review.withheld_dispute_fields(dev_slug) or ())
+        except Exception:  # noqa: BLE001 - additive; never break rendering
+            pass
+    expanded = set(names)
+    for name in list(names):
+        expanded.update(_SPEC_OMISSION_ALIASES.get(name, ()))
+    return expanded
+
+
+def _spec_field_withheld(names: set[str], fields) -> bool:
+    return bool(names & set(fields))
+
+
+def _structured_is_rental(structured: dict | None) -> bool:
+    structured = structured or {}
+    values = [structured.get("listing_type"), structured.get("status")]
+    development = structured.get("development")
+    if isinstance(development, dict):
+        values.extend((development.get("listing_type"),
+                       development.get("status")))
+    return any(
+        re.sub(r"[^a-z]+", " ", str(value or "").casefold()).strip()
+        in {"rental", "rent", "for rent", "long term rental",
+            "short term rental", "renta"}
+        for value in values
+    )
+
+
+def _property_type_allows_lot(property_type) -> bool:
+    if isinstance(property_type, (list, tuple, set)):
+        property_type = " ".join(str(item) for item in property_type)
+    tokens = re.findall(r"[a-záéíóúüñ]+", str(property_type or "").casefold())
+    return any(token in _LOT_PROPERTY_TYPE_TOKENS for token in tokens)
+
+
+def _spec_row(label: str, value) -> str:
+    return (f"<li><strong>{label}:</strong> "
+            f"{html.escape(str(value))}</li>")
+
+
 def legacy_source_payload(dev: dict, payload: dict) -> dict:
     """Normalize the MCP catalog into the source keys consumed by the old writer."""
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
     rental = is_rental_listing(dev, structured)
+    spec_withheld = _withheld_spec_names(
+        structured=structured, payload=payload, dev_slug=dev.get("slug"),
+    )
     gallery = payload.get("gallery") or []
     price_values = (payload.get("price_per_sqm") or {}).get("values") or {}
     unit_prices = []
@@ -370,7 +517,7 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         if original_price and price_display and original_price != price_display:
             summary = summary.replace(original_price, price_display)
         summary = _convert_mxn_mentions(summary)
-    return {
+    source = {
         "development_name": display_name,
         "city": dev.get("location") or development.get("location") or "",
         "region": dev.get("zone") or development.get("zone") or structured.get("region") or "",
@@ -388,6 +535,12 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         "size_m2_min": size_min,
         "size_m2_max": size_max,
         "subject_kind": structured.get("subject_kind"),
+        "property_type": (dev.get("property_type")
+                          or development.get("property_type")),
+        "delivery": (dev.get("delivery")
+                     or development.get("delivery")
+                     or structured.get("delivery")),
+        "dev_slug": dev.get("slug"),
         "available_property_types": [dev.get("property_type") or development.get("property_type")]
         if (dev.get("property_type") or development.get("property_type")) else [],
         "bedrooms": structured.get("bedrooms"),
@@ -417,6 +570,29 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         "gmaps_lng": dev.get("gmaps_lng"),
         "source_hash": _source_hash(dev, payload),
     }
+    if spec_withheld:
+        if _spec_field_withheld(spec_withheld, _SPEC_SIZE_FIELDS):
+            source.update({"size_m2_min": None, "size_m2_max": None})
+        if _spec_field_withheld(spec_withheld, _SPEC_LOT_FIELDS):
+            source.update({"lot_area_m2_min": None, "lot_area_m2_max": None})
+        if _spec_field_withheld(spec_withheld, _SPEC_BED_BOUND_FIELDS):
+            source.update({"bedrooms": None, "bedrooms_min": None,
+                           "bedrooms_max": None})
+        if "unit_types" in spec_withheld:
+            source["unit_types"] = ""
+        if _spec_field_withheld(spec_withheld, _SPEC_BATH_FIELDS):
+            source.update({"bathrooms": None, "bathrooms_min": None,
+                           "bathrooms_max": None})
+        if _spec_field_withheld(spec_withheld, _SPEC_PARKING_FIELDS):
+            source.update({"garage_spaces": None, "garage_spaces_min": None,
+                           "garage_spaces_max": None,
+                           "parking": None, "parking_spaces": None})
+        if _spec_field_withheld(spec_withheld, _SPEC_DELIVERY_FIELDS):
+            source["delivery"] = None
+        if "property_type" in spec_withheld:
+            source.update({"property_type": None,
+                           "available_property_types": []})
+    return source
 
 
 def _casamigo_property_url(dev_slug: str) -> str | None:
@@ -568,8 +744,18 @@ def _remove_unsupported_area_claims(value: str, *, has_built_area: bool,
         labels.extend(("Lot\\s+Area", "Lot\\s+Size", "Land\\s+Area"))
     if labels:
         label_pattern = "|".join(labels)
+
+        def _drop_claim(match):
+            item = match.group(0)
+            # A transparency row (N/A / N/D) states that the evidence does not
+            # establish the measurement; it is not an unsupported area claim.
+            if re.search(r"(?i)>\s*(?:N/A|N/D)\s*<", item):
+                return item
+            return ""
+
         value = re.sub(
-            rf"(?is)<li\b[^>]*>.*?(?:{label_pattern}).*?</li>", "", value,
+            rf"(?is)<li\b[^>]*>.*?(?:{label_pattern}).*?</li>",
+            _drop_claim, value,
         )
     if not has_built_area:
         value = re.sub(
@@ -1506,24 +1692,61 @@ def _format_fact_range(low, high=None) -> str | None:
 
 def ensure_property_fact_bullets(
     value: str, structured: dict, *, include_financial: bool = True,
+    omitted=None, property_type=None, delivery=None,
 ) -> str:
-    """Make typed property facts explicit and replace stale labelled rows."""
+    """Make typed property facts explicit and replace stale labelled rows.
+
+    A spec fact the evidence cannot establish (missing, omitted by review, or
+    withheld by a `needs_evidence` dispute) is published as "N/A" for a sale
+    listing rather than silently dropped. Rentals keep their previous omission
+    behaviour. Lot Area is a core row only for a house/villa/lot/land; a condo
+    omits it when missing.
+    """
     structured = structured or {}
-    facts = []
-    for label, low_key, high_key, suffix in (
-        ("Area", "size_m2_min", "size_m2_max", " m²"),
-        ("Lot Area", "lot_area_m2_min", "lot_area_m2_max", " m²"),
-    ):
-        rendered = _format_fact_range(structured.get(low_key), structured.get(high_key))
-        if rendered is not None:
-            facts.append(
-                f"<li><strong>{label}:</strong> {html.escape(rendered)}{suffix}</li>"
-            )
-    unit_types = structured.get("unit_types") or ""
-    if isinstance(unit_types, list):
-        unit_types = " ".join(str(item) for item in unit_types)
-    studio = _studio_label(str(unit_types))
-    bed_low, bed_high = structured.get("bedrooms_min"), structured.get("bedrooms_max")
+    rental = _structured_is_rental(structured)
+    omitted_names = _withheld_spec_names(structured=structured, omitted=omitted)
+
+    def withheld(fields) -> bool:
+        return _spec_field_withheld(omitted_names, fields)
+
+    if property_type is None:
+        property_type = (
+            structured.get("property_type")
+            or (structured.get("development") or {}).get("property_type")
+            or next(iter(structured.get("available_property_types") or []), None)
+        )
+    if delivery is None:
+        delivery = (
+            structured.get("delivery")
+            or (structured.get("development") or {}).get("delivery")
+        )
+
+    facts: list[str] = []
+
+    rendered_area = None if withheld(_SPEC_SIZE_FIELDS) else _format_fact_range(
+        structured.get("size_m2_min"), structured.get("size_m2_max"))
+    if rendered_area is not None:
+        facts.append(_spec_row("Area", f"{rendered_area} m²"))
+    elif not rental:
+        facts.append(_spec_row("Area", _SPEC_NA_EN))
+
+    rendered_lot = None if withheld(_SPEC_LOT_FIELDS) else _format_fact_range(
+        structured.get("lot_area_m2_min"), structured.get("lot_area_m2_max"))
+    show_lot_missing = (not rental) and _property_type_allows_lot(property_type)
+    if rendered_lot is not None:
+        facts.append(_spec_row("Lot Area", f"{rendered_lot} m²"))
+    elif show_lot_missing:
+        facts.append(_spec_row("Lot Area", _SPEC_NA_EN))
+
+    unit_types = str(structured.get("unit_types") or "")
+    if "unit_types" in omitted_names:
+        unit_types = ""
+    studio = _studio_label(unit_types)
+    if withheld(_SPEC_BED_BOUND_FIELDS):
+        bed_low, bed_high = None, None
+    else:
+        bed_low, bed_high = (structured.get("bedrooms_min"),
+                             structured.get("bedrooms_max"))
     try:
         if bed_low is not None or bed_high is not None:
             low_number = int(bed_low if bed_low is not None else bed_high)
@@ -1535,38 +1758,53 @@ def ensure_property_fact_bullets(
     except (TypeError, ValueError):
         pass
     rendered = _format_fact_range(bed_low, bed_high)
-    explicit = (_seo_bedroom_label(str(unit_types)).replace(" BR", "").strip()
-                if str(unit_types).strip() else "")
+    explicit = (_seo_bedroom_label(unit_types).replace(" BR", "").strip()
+                if unit_types.strip() else "")
     if explicit and (studio or rendered is None):
         rendered = explicit.replace("-", "–")
-    extras = _extra_layout_labels(str(unit_types))
+    extras = _extra_layout_labels(unit_types)
     layout_parts = []
     if studio:
         layout_parts.append(studio)
     if rendered is not None:
         layout_parts.append(f"{rendered} Bedrooms")
     layout_parts.extend(extras)
+    layout_rendered = False
     if studio or extras:
         # A single row states the whole inventory; a separate "Layout: Studio"
         # row reads as if the development were only studios.
-        facts.append(
-            f"<li><strong>Layout:</strong> "
-            f"{html.escape(', '.join(layout_parts))}</li>"
-        )
+        facts.append(_spec_row("Layout", ", ".join(layout_parts)))
+        layout_rendered = True
     elif rendered is not None:
-        facts.append(f"<li><strong>Bedrooms:</strong> {html.escape(rendered)}</li>")
+        facts.append(_spec_row("Bedrooms", rendered))
+        layout_rendered = True
+    elif not rental:
+        facts.append(_spec_row("Bedrooms", _SPEC_NA_EN))
+
     development = str(structured.get("subject_kind") or "").strip().casefold() == "development"
-    for label, key in (("Bathrooms", "bathrooms"), ("Garage Spaces", "garage_spaces")):
-        low, high = structured.get(f"{key}_min"), structured.get(f"{key}_max")
-        if isinstance(low, (int, float)) and isinstance(high, (int, float)):
-            rendered = (f"{low:g} - {high:g}" if low != high else f"{low:g}")
-        elif development:
-            # One unit's count is not the development's fact.
-            rendered = None
-        else:
-            rendered = _format_fact_range(structured.get(key))
-        if rendered is not None:
-            facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
+    for label, key, group in (
+        ("Bathrooms", "bathrooms", _SPEC_BATH_FIELDS),
+        ("Garage Spaces", "garage_spaces", _SPEC_PARKING_FIELDS),
+    ):
+        bath_rendered = None
+        if not withheld(group):
+            low, high = structured.get(f"{key}_min"), structured.get(f"{key}_max")
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+                bath_rendered = f"{low:g} - {high:g}" if low != high else f"{low:g}"
+            elif development:
+                # One unit's count is not the development's fact.
+                bath_rendered = None
+            else:
+                bath_rendered = _format_fact_range(structured.get(key))
+        if bath_rendered is not None:
+            facts.append(_spec_row(label, bath_rendered))
+        elif not rental:
+            facts.append(_spec_row(label, _SPEC_NA_EN))
+
+    if not rental:
+        delivery_value = None if withheld(_SPEC_DELIVERY_FIELDS) else (
+            str(delivery).strip() if delivery not in (None, "") else None)
+        facts.append(_spec_row("Delivery", delivery_value or _SPEC_NA_EN))
 
     heading = re.search(
         r"(?is)<h2\b[^>]*>\s*(?:Asset Specifications|Property Details|"
@@ -1592,29 +1830,43 @@ def ensure_property_fact_bullets(
             # An unlabelled area could be a balcony, interior or lot and must
             # not be silently reclassified as the canonical built-area value.
             replacement_patterns = []
-            if structured.get("size_m2_min") is not None or structured.get("size_m2_max") is not None:
-                replacement_patterns.append(
+            if rental:
+                if structured.get("size_m2_min") is not None or structured.get("size_m2_max") is not None:
+                    replacement_patterns.append(
+                        r"(?is)<li\b[^>]*>.*?(?:\bArea\b|Built\s+Area|Construction\s+Area|"
+                        r"Interior\s+Area|Surface\s+Area).*?</li>"
+                    )
+                if structured.get("lot_area_m2_min") is not None or structured.get("lot_area_m2_max") is not None:
+                    replacement_patterns.append(
+                        r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area|"
+                        r"Área de terreno).*?</li>"
+                    )
+                if (structured.get("bedrooms_min") is not None
+                        or structured.get("bedrooms_max") is not None
+                        or layout_rendered or studio or extras):
+                    replacement_patterns.append(
+                        r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>"
+                    )
+                if structured.get("bathrooms") is not None or structured.get("bathrooms_min") is not None:
+                    replacement_patterns.append(r"(?is)<li\b[^>]*>.*?\bBathrooms?\b.*?</li>")
+                if (structured.get("garage_spaces") is not None
+                        or structured.get("garage_spaces_min") is not None):
+                    replacement_patterns.append(
+                        r"(?is)<li\b[^>]*>.*?(?:Garage\s+Spaces?|Parking\s+Spaces?).*?</li>"
+                    )
+            else:
+                # Every canonical row is re-emitted (with N/A when unknown), so
+                # any stale row under the same label is replaced, never kept.
+                replacement_patterns.extend((
                     r"(?is)<li\b[^>]*>.*?(?:\bArea\b|Built\s+Area|Construction\s+Area|"
-                    r"Interior\s+Area|Surface\s+Area).*?</li>"
-                )
-            if structured.get("lot_area_m2_min") is not None or structured.get("lot_area_m2_max") is not None:
-                replacement_patterns.append(
+                    r"Interior\s+Area|Surface\s+Area).*?</li>",
                     r"(?is)<li\b[^>]*>.*?(?:Lot\s+Area|Lot\s+Size|Land\s+Area|"
-                    r"Área de terreno).*?</li>"
-                )
-            if (structured.get("bedrooms_min") is not None
-                    or structured.get("bedrooms_max") is not None
-                    or rendered is not None or studio or extras):
-                replacement_patterns.append(
-                    r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>"
-                )
-            if structured.get("bathrooms") is not None or structured.get("bathrooms_min") is not None:
-                replacement_patterns.append(r"(?is)<li\b[^>]*>.*?\bBathrooms?\b.*?</li>")
-            if (structured.get("garage_spaces") is not None
-                    or structured.get("garage_spaces_min") is not None):
-                replacement_patterns.append(
-                    r"(?is)<li\b[^>]*>.*?(?:Garage\s+Spaces?|Parking\s+Spaces?).*?</li>"
-                )
+                    r"Área de terreno).*?</li>",
+                    r"(?is)<li\b[^>]*>.*?\b(?:Bedrooms?|Layout)\b.*?</li>",
+                    r"(?is)<li\b[^>]*>.*?\bBathrooms?\b.*?</li>",
+                    r"(?is)<li\b[^>]*>.*?(?:Garage\s+Spaces?|Parking\s+Spaces?).*?</li>",
+                    r"(?is)<li\b[^>]*>.*?\bDelivery\b.*?</li>",
+                ))
             for pattern in replacement_patterns:
                 items = re.sub(pattern, "", items)
             section = (section[:list_open.end()] + items + "".join(facts)
@@ -2092,8 +2344,24 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
     ):
         if fact_structured.get(key) is None and payload.get(key) is not None:
             fact_structured[key] = payload[key]
+    spec_withheld = _withheld_spec_names(
+        structured=fact_structured, payload=payload, dev_slug=dev.get("slug"),
+    )
+    for key in list(fact_structured):
+        if _canonical_spec_omission(key) in spec_withheld:
+            fact_structured.pop(key, None)
+    development = payload.get("development") or {}
+    spec_property_type = None if "property_type" in spec_withheld else (
+        dev.get("property_type") or development.get("property_type")
+        or fact_structured.get("property_type"))
+    spec_delivery = None if _spec_field_withheld(
+        spec_withheld, _SPEC_DELIVERY_FIELDS) else (
+        dev.get("delivery") or development.get("delivery")
+        or fact_structured.get("delivery"))
     specs_html = ensure_property_fact_bullets(
         specs_html, fact_structured, include_financial=False,
+        omitted=spec_withheld, property_type=spec_property_type,
+        delivery=spec_delivery,
     )
     property_url = source.get("property_url")
     if property_url:

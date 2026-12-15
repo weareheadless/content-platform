@@ -36,7 +36,7 @@ LOCALE = "es"
 # v3: the Spanish meta is built for the subject the listing is — the typology and
 # range of areas a development covers, the sale/delivery status it carries — instead
 # of one unit's area, bathroom count and a "departamento" that a development is not.
-WRITER_VERSION = "wix-es-writer-v9"
+WRITER_VERSION = "wix-es-writer-v10"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
@@ -678,18 +678,70 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
     Deterministic on purpose: the English path patches an LLM-written section
     with typed facts, so building it directly avoids a second place where the
     facts could drift from the English listing.
+
+    A fact the evidence cannot establish (missing, omitted by review, or a
+    `needs_evidence` dispute) publishes as "N/D" for sale listings instead of
+    being silently dropped. Rentals keep their previous omission behaviour.
     """
+    source = source or {}
+    payload = payload or {}
+    structured = payload.get("structured") or {}
+    development = payload.get("development") or {}
+    rental = any(
+        re.sub(r"[^a-z]+", " ", str(value or "").casefold()).strip()
+        in {"rental", "rent", "for rent", "long term rental",
+            "short term rental", "renta"}
+        for value in (
+            source.get("listing_type"), structured.get("listing_type"),
+            structured.get("status"), development.get("listing_type"),
+            development.get("status"),
+        )
+    )
+    omitted_names = wix_content._withheld_spec_names(
+        structured=structured, payload=payload,
+        dev_slug=(source.get("dev_slug") or payload.get("dev_slug")),
+    )
+
+    def withheld(fields) -> bool:
+        return wix_content._spec_field_withheld(omitted_names, fields)
+
+    na = wix_content._SPEC_NA_ES
     facts: list[str] = []
-    built = _range(source.get("size_m2_min"), source.get("size_m2_max"))
+    built = None if withheld(wix_content._SPEC_SIZE_FIELDS) else _range(
+        source.get("size_m2_min"), source.get("size_m2_max"))
     if built:
         facts.append(f"<li><strong>Área:</strong> {html.escape(built)}</li>")
-    lot = _range(source.get("lot_area_m2_min"), source.get("lot_area_m2_max"))
+    elif not rental:
+        facts.append(f"<li><strong>Área:</strong> {na}</li>")
+    lot = None if withheld(wix_content._SPEC_LOT_FIELDS) else _range(
+        source.get("lot_area_m2_min"), source.get("lot_area_m2_max"))
+    property_type = (
+        source.get("property_type")
+        or development.get("property_type")
+        or structured.get("property_type")
+        or next(iter(source.get("available_property_types") or []), None)
+    )
+    show_lot_missing = (not rental) and wix_content._property_type_allows_lot(
+        property_type)
     if lot:
         facts.append(f"<li><strong>Área de terreno:</strong> {html.escape(lot)}</li>")
-    unit_types = str(source.get("unit_types") or "").strip()
-    structured = payload.get("structured") or {}
+    elif show_lot_missing:
+        facts.append(f"<li><strong>Área de terreno:</strong> {na}</li>")
+    unit_types = str(source.get("unit_types")
+                     or structured.get("unit_types") or "").strip()
+    if "unit_types" in omitted_names:
+        unit_types = ""
+    structured_type = str(
+        structured.get("subject_kind") or "development"
+    ).strip() or "development"
     studio_word = _spanish_studio_word(unit_types)
-    bedroom_numbers = _spanish_bedroom_numbers(source)
+    bed_source = dict(source)
+    if withheld(wix_content._SPEC_BED_BOUND_FIELDS):
+        bed_source.update({"bedrooms": None, "bedrooms_min": None,
+                           "bedrooms_max": None})
+    if "unit_types" in omitted_names:
+        bed_source["unit_types"] = ""
+    bedroom_numbers = _spanish_bedroom_numbers(bed_source)
     extra_labels = [
         {"Commercial Unit": "Local comercial", "Office": "Oficina",
          "Storage": "Bodega"}[label]
@@ -701,11 +753,13 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
     if bedroom_numbers:
         layout_parts.append(_spanish_bedroom_phrase(bedroom_numbers))
     layout_parts.extend(extra_labels)
+    layout_rendered = False
     if extra_labels and layout_parts:
         facts.append(
             f"<li><strong>Distribución:</strong> "
             f"{html.escape(', '.join(layout_parts))}</li>"
         )
+        layout_rendered = True
     elif studio_word and bedroom_numbers:
         # One row for the whole inventory: "Distribución: Estudio" alone reads
         # as if every unit were a studio.
@@ -714,51 +768,69 @@ def _spanish_specs_section(source: dict, payload: dict, price: str | None) -> st
             f"<li><strong>Distribución:</strong> "
             f"{html.escape(studio_word)}, {html.escape(phrase)}</li>"
         )
+        layout_rendered = True
     elif studio_word:
         facts.append(
             f"<li><strong>Distribución:</strong> {html.escape(studio_word)}</li>"
         )
+        layout_rendered = True
     elif bedroom_numbers:
         phrase = _spanish_bedroom_phrase(bedroom_numbers)
         facts.append(
             f"<li><strong>Recámaras:</strong> {html.escape(phrase)}</li>"
         )
-    subject_kind = str(
-        structured.get("subject_kind") or "development"
-    ).strip() or "development"
-    for label, key, singular, plural in (
-        ("Baños", "bathrooms", "baño", "baños"),
-        ("Estacionamientos", "garage_spaces", "estacionamiento", "estacionamientos"),
+        layout_rendered = True
+    elif not rental:
+        facts.append(f"<li><strong>Recámaras:</strong> {na}</li>")
+    for label, key, singular, plural, group in (
+        ("Baños", "bathrooms", "baño", "baños", wix_content._SPEC_BATH_FIELDS),
+        ("Estacionamientos", "garage_spaces", "estacionamiento",
+         "estacionamientos", wix_content._SPEC_PARKING_FIELDS),
     ):
-        low_bound = structured.get(f"{key}_min")
-        high_bound = structured.get(f"{key}_max")
-        if isinstance(low_bound, (int, float)) and isinstance(high_bound, (int, float)):
-            rendered = (f"{low_bound:g}-{high_bound:g}" if low_bound != high_bound
-                        else _spanish_count(low_bound, singular, plural))
-            if rendered:
-                facts.append(f"<li><strong>{label}:</strong> "
-                             f"{html.escape(f'{rendered} {plural}' if low_bound != high_bound else rendered)}</li>")
-            continue
-        structured_value = structured.get(key)
-        value = structured_value if structured_value not in (None, "", []) \
-            else source.get(key)
-        # A count is a unit's fact. For a development, only a range is the
-        # development's own statement; one unit's bathroom count is not the
-        # property's, and publishing it as such is how "1 baño" contradicted a
-        # two-bath lock-off in the same listing.
-        if subject_kind != "unit":
-            bounds = [float(item) for item in (value if isinstance(value, (list, tuple))
-                                               else [value])
-                      if isinstance(item, (int, float))]
-            rendered = (f"{min(bounds):g}-{max(bounds):g}"
-                        if len(set(bounds)) > 1 else None)
-            if rendered:
-                facts.append(f"<li><strong>{label}:</strong> "
-                             f"{html.escape(f'{rendered} {plural}')}</li>")
-            continue
-        rendered = _spanish_count(value, singular, plural)
-        if rendered:
-            facts.append(f"<li><strong>{label}:</strong> {html.escape(rendered)}</li>")
+        rendered_value = None
+        if not withheld(group):
+            low_bound = structured.get(f"{key}_min")
+            high_bound = structured.get(f"{key}_max")
+            if (isinstance(low_bound, (int, float))
+                    and isinstance(high_bound, (int, float))):
+                rendered = (f"{low_bound:g}-{high_bound:g}"
+                            if low_bound != high_bound
+                            else _spanish_count(low_bound, singular, plural))
+                if rendered:
+                    rendered_value = (f"{rendered} {plural}"
+                                      if low_bound != high_bound else rendered)
+            else:
+                structured_value = structured.get(key)
+                value = structured_value if structured_value not in (None, "", []) \
+                    else source.get(key)
+                # A count is a unit's fact. For a development, only a range is the
+                # development's own statement; one unit's bathroom count is not the
+                # property's, and publishing it as such is how "1 baño" contradicted a
+                # two-bath lock-off in the same listing.
+                if structured_type != "unit":
+                    bounds = [float(item) for item in (
+                        value if isinstance(value, (list, tuple)) else [value])
+                        if isinstance(item, (int, float))]
+                    if len(set(bounds)) > 1:
+                        rendered_value = (f"{min(bounds):g}-{max(bounds):g} "
+                                          f"{plural}")
+                else:
+                    rendered_value = _spanish_count(value, singular, plural)
+        if rendered_value:
+            facts.append(f"<li><strong>{label}:</strong> "
+                         f"{html.escape(rendered_value)}</li>")
+        elif not rental:
+            facts.append(f"<li><strong>{label}:</strong> {na}</li>")
+    if not rental:
+        delivery_value = None if withheld(wix_content._SPEC_DELIVERY_FIELDS) else (
+            development.get("delivery")
+            or structured.get("delivery")
+            or source.get("delivery")
+        )
+        delivery_text = (str(delivery_value).strip()
+                         if delivery_value not in (None, "", []) else None)
+        facts.append(f"<li><strong>Entrega:</strong> "
+                     f"{html.escape(delivery_text or na)}</li>")
     if unit_types:
         typologies = f"<li><strong>Tipologías:</strong> {html.escape(unit_types)}</li>"
         if price:

@@ -25,7 +25,10 @@ restrictions take precedence. This brief grants no live writes or paid batch.
 3. Use DeepSeek V4.1 Flash only for model work. Check actual provider/model at
    runtime, including fallback. If unavailable, use fixtures for development
    and report the live benchmark as outstanding. No silent model substitution.
-4. **Wix is held.** Keep the hold, customer links, first-publication gate and
+4. **Wix is held** until the output quality is proven (owner decision
+   2026-12-15: release when the Stage 6 quality audit shows the frozen copy is
+   correct). Wix multilingual is active, and the provider chain (commandcode →
+   opencode → openrouter) is intentional rotation, not a gap. Keep the hold, customer links, first-publication gate and
    production data intact. No catalogue mutations, deployments, worker restarts,
    external publication or bulk inference without applicable authorization.
    Prove releases on disposable infrastructure. Never edit source documents.
@@ -307,8 +310,10 @@ and an incorrect remote value fails verification.
   → review. Resume idempotently after each interruption. Ambiguous, moved or
   shared roots require evidence; never repoint or merge by guesswork.
 - [ ] Existing linked sales follow the same path from changed evidence. Automatically
-  resume eligible delivery after approval, never from a review-only run. New
-  consumer identities stop at `first_publish_required` until explicitly authorized.
+  resume eligible delivery after approval, never from a review-only run. A new
+  consumer identity is published without an operator once its review approves,
+  the copy gate passes and no dispute is open (owner decision 2026-12-15); a
+  delivery hold still applies to it.
   Classify rentals before the sale workflow; use the separate rental importer.
 - [ ] Run freshness through the existing scanner and scheduler. Test threshold
   crossings with a controlled clock. Only deterministic freshness changes may
@@ -328,6 +333,7 @@ real job handlers without manual database edits or hand-triggering each step.
 | Subject and identity | Parent and unit remain separate. Verified overrides win with provenance. Protect mapping, classification, currency and identity changes for explicit review. No automatic links. |
 | Price | One unit has one exact asking amount in stated currency. A development may have an exact, starting or range price. Equal endpoints display once. Preserve qualifiers in EN/ES. Use existing USD display policy for developments, never guess currency. |
 | Missing or ambiguous | No price → price on request. Withhold ambiguous amounts and dependent claims. An unresolved hard blocker stays blocked. No invented replacement or fallback to a superseded price. |
+| Unproven fact | Transparency over omission (owner decision 2026-12-15): a spec field the evidence cannot establish — including a fact dispute that ends `needs_evidence` — is published as "N/A" / "N/D" in EN/ES, never guessed and never a reason to block the listing. Prose makes no claim about it. Only the hard gates (identity, description, images, price policy) block. |
 | Age | Removed/unavailable source or no dated sheet → expired, no amount. Dated price older than 90 days → retain with dated `notice` and `noticeEs`. Withdraw rating/verdict independently after 365 days. Distinguish a failed scan from confirmed absence. No build timestamps as evidence. |
 | Consumer pins | Existing Wix `slug`, `city`, `saleStatus`, `currency` stay pinned. Stop on a required currency correction, including a unit; never pair an MXN number with a USD label. Preserve FX freeze unless source price changes; withdrawal overrides freeze. Check `priceShape` schema and actual site rendering before release. |
 | Optional evidence | Omit unsupported optional claims. Keep pending historical values for review only. If no accurate useful overview or fewer than five suitable images, block rather than invent. |

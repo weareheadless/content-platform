@@ -1202,8 +1202,44 @@ class OperationsDbTest(unittest.TestCase):
 
         self.assertEqual(result["status"], "queued")
 
-    def test_no_live_consumer_item_requires_the_operator_first_publish(self):
+    def test_no_live_consumer_item_without_a_review_queues_the_review(self):
         dev = self.add_ready_dev()
+        result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(result["status"], "review_queued")
+        review_jobs = [
+            job for job in db.list_jobs(dev_slug=dev["slug"])
+            if job["job_type"] == operations_service.LISTING_REVIEW_JOB
+        ]
+        self.assertEqual([job["id"] for job in review_jobs],
+                         [result["job"]["id"]])
+
+    def test_no_live_consumer_item_queues_the_publication_once_approved(self):
+        dev = self.add_ready_dev()
+        with mock.patch.object(
+            operations_service, "listing_publication_preflight",
+            return_value={"ready": True, "mcp_draft": {
+                "id": "draft-4", "revision": 1, "content_hash": "hash-4",
+            }},
+        ), mock.patch.object(
+            operations_service, "assert_publishable",
+            return_value={"input_hash": "h", "decision": "approve",
+                          "override_reason": None},
+        ):
+            result = operations_service.queue_automatic_listing_update(dev["slug"])
+
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["job"]["job_type"],
+                         operations_service.LISTING_PUBLICATION_JOB)
+        self.assertEqual(result["job"]["requested_by"], "scanner")
+        self.assertIn(":automatic:", result["job"]["idempotency_key"])
+        self.assertEqual(
+            [job for job in db.list_jobs(dev_slug=dev["slug"])
+             if job["job_type"] == operations_service.LISTING_REVIEW_JOB], [])
+
+    def test_a_rental_with_no_live_consumer_keeps_the_operator_first_publish(self):
+        dev = self.add_ready_dev()
+        db.update_development_fields(dev["slug"], {"status": "Rental"})
         result = operations_service.queue_automatic_listing_update(dev["slug"])
 
         self.assertEqual(result["status"], "first_publish_required")
@@ -1220,8 +1256,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(consumers, {"wix": False, "casamigo": False})
         result = operations_service.queue_automatic_listing_update(dev["slug"])
 
-        self.assertEqual(result["status"], "first_publish_required")
-        self.assertEqual(result["reason"], "no live Susi or Casamigo item")
+        self.assertEqual(result["status"], "review_queued")
 
     def test_a_staged_casamigo_link_is_not_a_live_consumer_item(self):
         """A pipeline-created link that was never published is not live."""

@@ -998,3 +998,31 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         self.assertTrue(copy_review._correction_reached_payload(
             {"unit_types": "Studio, 1 Bedroom"}, "unit_types",
             "Studio, 1 Bedroom"))
+
+
+class UnprovenSpecRowsTest(unittest.TestCase):
+    """A spec row saying N/A/N/D is transparency, not a contradiction."""
+
+    def test_editor_prompt_explains_na_nd_rows(self):
+        self.assertIn(
+            "A spec row reading N/A / N/D means the evidence does not establish "
+            "that fact; it is correct, not a defect.",
+            copy_review.EDITOR_PROMPT,
+        )
+
+    def test_omitted_facts_are_not_given_to_the_editor_as_facts(self):
+        payload = copy.deepcopy(PAYLOAD)
+        payload["_review_omitted_fields"] = ["bathrooms"]
+        facts = copy_review._structured_facts(payload)
+        self.assertNotIn("bathrooms", facts)
+        self.assertIn("size_m2", facts)
+
+    def test_na_spec_rows_are_not_flagged_as_count_or_number_claims(self):
+        facts = {"bathrooms": (2.0, 2.0), "bedrooms": (2.0, 2.0)}
+        text = "Bedrooms: N/A Bathrooms: N/A Baños: N/D"
+        self.assertEqual(copy_review._count_findings("amenities_html", text, facts), [])
+        self.assertEqual(
+            copy_review._unsupported_number_findings(
+                "amenities_html", text, set(), set()),
+            [],
+        )

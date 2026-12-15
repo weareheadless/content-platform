@@ -2371,6 +2371,70 @@ class DisputeResolutionTest(unittest.TestCase):
         self.assertIsNone(db.get_listing_dispute("d", "fp-size_m2"))
 
 
+    def test_needs_evidence_dispute_withholds_the_field_and_does_not_block(self):
+        from mcp_server import wix_content, wix_translation
+
+        dispute = self._dispute("bathrooms", structured_value=2)
+        dispute["claim"] = "the sources do not state a bathroom count for every unit"
+        answer = self._resolution(
+            "bathrooms", "fp-bathrooms", "needs_evidence",
+            reason="the availability table has no bathroom count",
+            prose_action="withhold",
+        )
+        result, calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "needs_evidence")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(db.get_listing_dispute("d", "fp-bathrooms")["status"],
+                         "needs_evidence")
+        # needs_evidence means "unknown": it never blocks Wix dispatch.
+        self.assertIsNone(db.open_listing_dispute("d"))
+
+        payload = {
+            "dev_slug": "d",
+            "structured": {
+                "property_type": "Condo", "subject_kind": "development",
+                "bathrooms": 2, "unit_types": "1 Bedroom",
+            },
+            "development": {"property_type": "Condo"},
+        }
+        effective, removed = listing_review.apply_omissions(
+            payload, {"decision": "approve", "fields": []})
+        self.assertIn("bathrooms", removed)
+        self.assertNotIn("bathrooms", effective["structured"])
+        self.assertIn("bathrooms", effective["_review_omitted_fields"])
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Demo</p>", effective["structured"],
+            include_financial=False, property_type="Condo",
+        )
+        self.assertIn("Bathrooms:</strong> N/A", specs)
+        self.assertNotIn("Bathrooms:</strong> 2", specs)
+        es_specs = wix_translation._spanish_specs_section(
+            {"development_name": "D", "city": "Tulum",
+             "listing_type": "Presale", "property_type": "Condo",
+             "dev_slug": "d"},
+            effective, None,
+        )
+        self.assertIn("Baños:</strong> N/D", es_specs)
+        self.assertNotIn("Baños:</strong> 2", es_specs)
+
+    def test_an_unresolved_dispute_still_blocks_dispatch(self):
+        dispute = self._dispute("bathrooms", structured_value=2)
+        dispute["claim"] = "bathrooms conflict"
+        answer = self._resolution("bathrooms", "fp-bathrooms", "unresolved",
+                                  reason="the units disagree")
+        self._call([dispute], answer)
+        blocking = db.open_listing_dispute("d")
+        self.assertIsNotNone(blocking)
+        self.assertEqual(blocking["status"], "unresolved")
+        # The unresolved field is not silently withheld from the payload.
+        effective, removed = listing_review.apply_omissions(
+            {"dev_slug": "d", "structured": {"bathrooms": 2}},
+            {"decision": "approve", "fields": []},
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual(effective["structured"]["bathrooms"], 2)
+
+
 class DisputeCountRangeTest(DisputeResolutionTest):
     """A count that differs per layout is settled as bounds, not one unit's count."""
 

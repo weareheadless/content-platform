@@ -2191,10 +2191,12 @@ def resume_automatic_after_review(dev_slug: str, *, decision: str | None,
                                   actor: str = "listing-review") -> dict:
     """Hand a stored review decision back to the delivery it governs (§3f S12).
 
-    An approving decision re-drives the source-driven automatic update for a
-    development that already has a live consumer item, so the chain continues
-    from evidence to delivery without an operator step. The first-publication gate
-    is unchanged: a development with no consumer item never creates one here.
+    An approving decision re-drives the publication for the development so the
+    chain continues from evidence to delivery without an operator step —
+    including a non-rental listing with no live consumer item (owner decision
+    2026-12-15). That automatic first publication still waits for the copy gate
+    and refuses an open fact dispute; a Wix delivery hold still holds it.
+    Rentals keep the first-publication gate because they use separate workflow.
     `needs_evidence` and `refuse` never publish; they record a durable blocked
     state carrying the reviewer's reason and the exact fields at issue.
     """
@@ -2206,11 +2208,6 @@ def resume_automatic_after_review(dev_slug: str, *, decision: str | None,
             or "the review did not approve the listing",
             fields=fields, evidence_requests=evidence_requests, actor=actor,
         )
-    if not any(live_consumer_items(dev_slug).values()):
-        return {
-            "status": "first_publish_required", "dev_slug": dev_slug,
-            "reason": "no live Susi or Casamigo item",
-        }
     return queue_automatic_listing_update(
         dev_slug, actor=actor, resume_after_review=True,
     )
@@ -2218,13 +2215,15 @@ def resume_automatic_after_review(dev_slug: str, *, decision: str | None,
 
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
                                    resume_after_review: bool = False) -> dict:
-    """Queue a source-driven update for a development with a live consumer item.
+    """Queue the source-driven publication for a reviewed development.
 
-    This is intentionally separate from the first-publication action. A
-    source change may refresh MCP and the live consumer item, but it must never
-    create or publish a new consumer item without the original operator gate.
-    Eligibility is the local ``live_consumer_items`` read (Susi ``Listings``
-    link or Casamigo product); nothing here publishes a new consumer item.
+    A source change refreshes MCP and the consumer items the approved revision
+    is owed. A development with a live consumer item runs the automatic update
+    job; a non-rental development with no live consumer item proceeds through
+    the operator's publication job automatically once its review approves
+    (owner decision 2026-12-15) — the job still passes the copy gate, refuses an
+    open dispute, and honours a consumer delivery hold. Rentals keep the
+    first-publication gate because they use their separate workflow.
 
     A block caused only by a missing review decision hands off to
     `queue_automatic_listing_review` (status ``review_queued``); any other block
@@ -2232,13 +2231,9 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
     `resume_automatic_after_review`: the draft a blocked attempt already
     materialized must not read as "unchanged" once its review approved it.
     """
-    _dev(dev_slug)
+    dev = _dev(dev_slug)
     consumers = live_consumer_items(dev_slug)
-    if not any(consumers.values()):
-        return {
-            "status": "first_publish_required", "dev_slug": dev_slug,
-            "reason": "no live Susi or Casamigo item",
-        }
+    no_live_consumer = not any(consumers.values())
     if not db.get_documents(dev_slug):
         return {"status": "blocked", "dev_slug": dev_slug, "reason": "no ingested MCP documents"}
 
@@ -2253,6 +2248,16 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
     # generated MCP payload. Legacy links without a publication revision are
     # still eligible because the source-driven caller is the change signal.
     generated = build_mcp_generated_payload(dev_slug)
+    if no_live_consumer:
+        from . import wix_content
+
+        source_dev = {**dev, **(generated.get("development") or {})}
+        if wix_content.is_rental_listing(
+                source_dev, generated.get("structured") or {}):
+            return {
+                "status": "first_publish_required", "dev_slug": dev_slug,
+                "reason": "no live Susi or Casamigo item",
+            }
     current_mcp_draft = db.get_publication_draft(dev_slug, "mcp")
     latest_mcp = db.get_latest_publication_revision(dev_slug, "mcp")
     # The published revision already carries this exact candidate: nothing to
@@ -2298,27 +2303,62 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
             reason=exc.reason, actor=actor,
         )
 
-    confirmation = f"{AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX}{dev_slug}"
-    progress = {
-        "workflow": LISTING_PUBLICATION_WORKFLOW,
-        "confirmation": confirmation,
-        "automatic_update": True,
-        "reason": "source_change",
-        "stage": "queued",
-        "full_republish": False,
-        "mcp_draft_id": draft["id"],
-        "mcp_revision": draft["revision"],
-        "mcp_content_hash": draft["content_hash"],
-        "checkpoints": {},
-    }
-    job = job_service.enqueue(
-        AUTOMATIC_LISTING_UPDATE_JOB, dev_slug, requested_by=actor,
-        progress=progress,
-        idempotency_key=(
-            f"{AUTOMATIC_LISTING_UPDATE_JOB}:{dev_slug}:"
-            f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"
-        ),
-    )
+    if no_live_consumer:
+        # Owner decision 2026-12-15: an approving review lets a new non-rental
+        # identity use the operator's publication workflow without an operator.
+        # The confirmation token is supplied here (no prompt); the same copy
+        # gate, dispute and delivery-hold rules still run in the worker.
+        confirmation = f"{LISTING_PUBLICATION_CONFIRMATION_PREFIX}{dev_slug}"
+        progress = {
+            "workflow": LISTING_PUBLICATION_WORKFLOW,
+            "confirmation": confirmation,
+            "automatic_update": True,
+            "automatic": True,
+            "first_publication": True,
+            "reason": "source_change",
+            "stage": "queued",
+            "full_republish": False,
+            "refresh_overview": False,
+            "refresh_neighborhood": False,
+            "refresh_brochure": False,
+            "sync_wix": True,
+            "allow_incomplete_review": False,
+            "override_reason": None,
+            "mcp_draft_id": draft["id"],
+            "mcp_revision": draft["revision"],
+            "mcp_content_hash": draft["content_hash"],
+            "checkpoints": {},
+        }
+        job = job_service.enqueue(
+            LISTING_PUBLICATION_JOB, dev_slug, requested_by=actor,
+            progress=progress,
+            idempotency_key=(
+                f"{LISTING_PUBLICATION_JOB}:{dev_slug}:automatic:wix:"
+                f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"
+            ),
+        )
+    else:
+        confirmation = f"{AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX}{dev_slug}"
+        progress = {
+            "workflow": LISTING_PUBLICATION_WORKFLOW,
+            "confirmation": confirmation,
+            "automatic_update": True,
+            "reason": "source_change",
+            "stage": "queued",
+            "full_republish": False,
+            "mcp_draft_id": draft["id"],
+            "mcp_revision": draft["revision"],
+            "mcp_content_hash": draft["content_hash"],
+            "checkpoints": {},
+        }
+        job = job_service.enqueue(
+            AUTOMATIC_LISTING_UPDATE_JOB, dev_slug, requested_by=actor,
+            progress=progress,
+            idempotency_key=(
+                f"{AUTOMATIC_LISTING_UPDATE_JOB}:{dev_slug}:"
+                f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"
+            ),
+        )
     action = {
         "state": "publishing", "label": "Updating automatically...", "issue_count": 0,
         "job_id": job.get("id"), "stage": job.get("stage") or "queued",
@@ -3013,6 +3053,14 @@ def complete_mcp_publication(job: dict) -> dict:
                 continue
             if status == "confirmed":
                 settled = settled + (outcome.get("resolutions") or [])
+                continue
+            if status == "needs_evidence":
+                # Transparency policy (owner decision 2026-12-15): a fact the
+                # evidence cannot establish is unknown, not a blocker. The
+                # dispute withholds the field (rendered N/A / N/D) and the copy
+                # is regenerated without the claim.
+                candidate = build_mcp_generated_payload(job["dev_slug"])
+                settled = []
                 continue
             raise PublicationFactDispute(
                 exc.dev_slug, exc.findings, exc.blockers,

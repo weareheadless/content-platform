@@ -1168,10 +1168,13 @@ def apply_omissions(payload: dict, decision_payload: dict, *,
     if not isinstance(payload, dict):
         raise ReviewError("cannot apply omissions to a payload that is not an object")
     names = _expanded_omissions(omitted_field_names(decision_payload))
+    names, dispute_names = _apply_withheld_disputes(
+        payload, decision_payload, names)
+    names = _expanded_omissions(names)
     if not names:
         return payload, []
 
-    vocabulary = _known_field_names(decision_payload)
+    vocabulary = _known_field_names(decision_payload) | dispute_names
     effective = copy.deepcopy(payload)
     removed: list[str] = []
     unresolved: list[str] = []
@@ -1213,7 +1216,9 @@ def apply_omissions(payload: dict, decision_payload: dict, *,
     # consumer. Top-level with a leading underscore, like `_source_manifest`, so
     # it is payload metadata rather than a published CMS field.
     if removed:
-        effective["_review_omitted_fields"] = sorted(removed)
+        previous = effective.get("_review_omitted_fields") or []
+        effective["_review_omitted_fields"] = sorted(
+            set(previous) | set(removed))
     return effective, sorted(removed)
 
 
@@ -1911,7 +1916,11 @@ _DISPUTE_OUTCOMES = {
     "confirmed", "corrected", "scope_split", "unresolved",
     "needs_evidence", "refused",
 }
-_DISPUTE_OPEN = {"open", "unresolved", "needs_evidence", "refused"}
+_DISPUTE_OPEN = {"open", "unresolved", "refused"}
+# A fact dispute that ends `needs_evidence` means the evidence cannot establish
+# the fact: the field is withheld from the payload (it publishes as N/A / N/D)
+# and the dispute does not block delivery. `refused` and `unresolved` keep
+# their blocking semantics.
 _PROTECTED_DISPUTE_FIELDS = IDENTITY_FIELDS | {
     "subject", "parent", "subject_kind", "listing_type",
 }
@@ -1948,6 +1957,83 @@ _DISPUTE_FIELD_MAP = {
     "parking": ("garage_spaces",),
     "garage_spaces": ("garage_spaces",),
 }
+
+
+# Fields a `needs_evidence` dispute withholds from the payload. The spec rows
+# publish "N/A" / "N/D" for a withheld fact, and the field map cannot deliver a
+# value the payload no longer carries.
+_DISPUTE_WITHHOLD_FIELDS = {
+    "size_m2": ("size_m2_min", "size_m2_max", "size_m2"),
+    "lot_area_m2": ("lot_area_m2_min", "lot_area_m2_max", "lot_area_m2",
+                    "lot_area"),
+    "bedrooms": ("bedrooms_min", "bedrooms_max", "bedrooms", "unit_types"),
+    "bathrooms": ("bathrooms", "bathrooms_min", "bathrooms_max"),
+    "parking": ("garage_spaces", "garage_spaces_min", "garage_spaces_max"),
+    "garage_spaces": ("garage_spaces", "garage_spaces_min",
+                      "garage_spaces_max"),
+    "unit_types": ("unit_types", "bedrooms_min", "bedrooms_max", "bedrooms"),
+    "delivery": ("delivery", "delivery.planned"),
+    "amenities": ("amenities",),
+}
+
+
+def _withheld_fields_for_dispute(field: str) -> list[str]:
+    """Concrete payload fields one dispute outcome withholds."""
+    key = _canonical_field_name(field).replace(" ", "_")
+    if not key:
+        return []
+    if key in _PROTECTED_DISPUTE_FIELDS or key in {"currency", "price_currency",
+                                                   "price", "price_range"}:
+        return []
+    if key in _DISPUTE_WITHHOLD_FIELDS:
+        return list(_DISPUTE_WITHHOLD_FIELDS[key])
+    if key in facts.RESOLVED_FIELDS:
+        names = [key]
+        companion = facts.BOUND_COMPANIONS.get(key)
+        if companion:
+            names.append(companion)
+        return names
+    return [key]
+
+
+def withheld_dispute_fields(dev_slug: str) -> set[str]:
+    """Payload fields withheld because a fact dispute ended `needs_evidence`.
+
+    Such a dispute means "unknown": the evidence cannot establish the fact, so
+    the field is not published (the specs render N/A / N/D) and it is not an
+    open blocker. A missing table (a legacy process) withholds nothing.
+    """
+    slug = str(dev_slug or "").strip()
+    if not slug:
+        return set()
+    try:
+        rows = db.list_listing_disputes(slug, statuses=["needs_evidence"])
+    except Exception:  # noqa: BLE001 - additive table; never block on absence
+        return set()
+    names: set[str] = set()
+    for row in rows or []:
+        names.update(_withheld_fields_for_dispute(row.get("field")))
+    return names
+
+
+def _apply_withheld_disputes(payload: dict, decision_payload: dict,
+                             names: list[str]) -> tuple[list[str], set[str]]:
+    """Add needs_evidence dispute fields to the omission set of a payload."""
+    packet = (decision_payload or {}).get("packet") \
+        if isinstance(decision_payload, dict) else None
+    structured = payload.get("structured") if isinstance(payload, dict) else None
+    dev_slug = str(
+        payload.get("dev_slug")
+        or (decision_payload or {}).get("dev_slug")
+        or (packet or {}).get("dev_slug")
+        or (structured or {}).get("dev_slug")
+        or ""
+    ).strip()
+    dispute_names = sorted(withheld_dispute_fields(dev_slug))
+    if not dispute_names:
+        return names, set()
+    merged = list(dict.fromkeys([*names, *dispute_names]))
+    return merged, set(dispute_names)
 
 
 def _dispute_field_allowed(field: str) -> bool:

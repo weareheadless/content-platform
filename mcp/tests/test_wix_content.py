@@ -514,7 +514,7 @@ class PropertyOverviewRulesTest(unittest.TestCase):
             with mock.patch.object(wix_writer, "WRITER_VERSION", "legacy-wix-writer-v40"):
                 previous = wix_content._source_hash(dev, payload)
         self.assertNotEqual(current, previous)
-        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v50",))
+        self.assertIn(wix_writer.WRITER_VERSION, ("legacy-wix-writer-v51",))
 
 
 class MixedStudioLayoutEnglishTest(unittest.TestCase):
@@ -554,8 +554,10 @@ class MixedStudioLayoutEnglishTest(unittest.TestCase):
         self.assertIn("<strong>Layout:</strong> Studio, 1–2 Bedrooms", updated)
         self.assertNotIn("<strong>Layout:</strong> Studio<", updated)
         self.assertNotIn("<strong>Bedrooms:</strong> 2<", updated)
-        # A development does not publish one unit's scalar bathroom count.
-        self.assertNotIn("Bathrooms:</strong>", updated)
+        # A development does not publish one unit's scalar bathroom count; the
+        # unproven fact is stated transparently instead of dropped.
+        self.assertNotIn("Bathrooms:</strong> 2", updated)
+        self.assertIn("Bathrooms:</strong> N/A", updated)
         # The range is parsed from unit_types when no numeric bounds were set.
         parsed = wix_content.ensure_property_fact_bullets(
             "<p>x</p>",
@@ -675,6 +677,68 @@ class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
         self.assertIn("presale villa in Tankah", wix_content._seo_meta(dev, source))
         self.assertEqual(wix_translation._spanish_seo_title(source, dev),
                          "Bespoke | Villa en Tankah")
+
+
+
+class TransparencySpecRowsTest(unittest.TestCase):
+    """Owner decision: unproven spec facts publish as N/A, never guessed."""
+
+    def test_missing_core_rows_render_na_and_a_condo_omits_lot_area(self):
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Demo</p>", {"property_type": "Condo"},
+            include_financial=False,
+        )
+        for label in ("Area", "Bedrooms", "Bathrooms", "Garage Spaces",
+                      "Delivery"):
+            self.assertIn(f"<strong>{label}:</strong> N/A", specs)
+        self.assertNotIn("Lot Area", specs)
+
+    def test_a_house_or_villa_shows_lot_area_na_when_missing(self):
+        for property_type in ("House", "Villa", "Lot", "Land"):
+            specs = wix_content.ensure_property_fact_bullets(
+                "<p>Demo</p>", {"property_type": property_type},
+                include_financial=False,
+            )
+            self.assertIn("<strong>Lot Area:</strong> N/A", specs, property_type)
+
+    def test_omitted_or_disputed_values_render_na_instead_of_the_value(self):
+        structured = {
+            "property_type": "Condo",
+            "size_m2_min": 50, "size_m2_max": 60,
+            "bathrooms": 2,
+            "bedrooms_min": 1, "bedrooms_max": 2,
+            "garage_spaces": 1,
+            "delivery": "June 2027",
+            "_review_omitted_fields": ["bathrooms", "size_m2_min",
+                                       "size_m2_max"],
+        }
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Demo</p>", structured, include_financial=False,
+        )
+        self.assertIn("<strong>Area:</strong> N/A", specs)
+        self.assertIn("<strong>Bathrooms:</strong> N/A", specs)
+        self.assertNotIn("Bathrooms:</strong> 2", specs)
+        self.assertIn("<strong>Bedrooms:</strong> 1–2", specs)
+        self.assertIn("<strong>Garage Spaces:</strong> 1", specs)
+        self.assertIn("<strong>Delivery:</strong> June 2027", specs)
+
+    def test_the_rental_specs_keep_omitting_missing_rows(self):
+        structured = {"listing_type": "Rental", "bathrooms": 2}
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Rental</p>", structured, include_financial=False,
+        )
+        self.assertIn("Bathrooms:</strong> 2", specs)
+        self.assertNotIn("N/A", specs)
+
+    def test_removing_unsupported_area_claims_keeps_an_na_row(self):
+        value = ("<h2>Asset Specifications</h2><ul>"
+                 "<li><strong>Lot Area:</strong> N/A</li>"
+                 "<li><strong>Lot Area:</strong> 500 m²</li></ul>")
+        cleaned = wix_content._remove_unsupported_area_claims(
+            value, has_built_area=True, has_lot_area=False,
+        )
+        self.assertIn("Lot Area:</strong> N/A", cleaned)
+        self.assertNotIn("500 m²", cleaned)
 
 
 if __name__ == "__main__":

@@ -293,7 +293,44 @@ def _run_auto_update_listing(job: dict) -> dict:
                            "source_revision": source_revision,
                            "latest_revision": latest["id"]},
             )
-    return operations_service.complete_listing_publication(job)
+    try:
+        return operations_service.complete_listing_publication(job)
+    except operations_service.PublicationReviewBlocked as exc:
+        # The candidate may have moved after this automatic job was queued, so
+        # the worker can reach the boundary with no decision for its input. A
+        # missing decision is a missing step in the chain, not a human refusal:
+        # hand off to the durable review job (one per candidate) and finish as a
+        # non-failure outcome recording where the chain went. Refusals and
+        # needs_evidence keep their existing blocked/failed behaviour.
+        if exc.decision is not None:
+            raise
+        dev_slug = str(job.get("dev_slug") or "").strip()
+        if not dev_slug:
+            raise
+        handoff = operations_service.queue_automatic_listing_review(
+            dev_slug, input_hash=exc.input_hash, reason=exc.reason,
+            actor=job.get("requested_by") or "scanner",
+        )
+        latest = db.get_job(job["id"]) if job.get("id") else None
+        base = latest or job
+        return _with_progress(
+            base,
+            stage=handoff.get("status") or "review_queued",
+            handoff={
+                "status": handoff.get("status"),
+                "reason": handoff.get("reason") or exc.reason,
+                "input_hash": handoff.get("input_hash") or exc.input_hash,
+                "job_id": (handoff.get("job") or {}).get("id"),
+                "review_case_id": handoff.get("review_case_id"),
+                "already_active": bool(handoff.get("already_active")),
+            },
+            listing_review={
+                "decision": None,
+                "input_hash": exc.input_hash,
+                "review_version": None,
+                "reused": False,
+            },
+        )
 
 
 def _run_listing_review(job: dict) -> dict:

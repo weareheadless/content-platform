@@ -2761,9 +2761,15 @@ def get_corrected_dispute(dev_slug: str, field: str,
 
 
 def open_listing_dispute(dev_slug: str) -> dict | None:
+    """A dispute that blocks delivery.
+
+    `needs_evidence` means the evidence cannot establish the fact: the field is
+    withheld from the listing (published as N/A / N/D), never a reason to block
+    the listing. `refused` and `unresolved` still block.
+    """
     row = get_conn().execute(
         """SELECT * FROM listing_disputes WHERE dev_slug=?
-             AND status IN ('open','unresolved','needs_evidence','refused')
+             AND status IN ('open','unresolved','refused')
              ORDER BY updated_at DESC, id DESC LIMIT 1""",
         (dev_slug,),
     ).fetchone()

@@ -173,6 +173,27 @@ class PublicationDisputeLoopTest(_Fixture):
         self.assertEqual(self._revision_count(), 0)
         self.assertEqual(db.list_publication_deliveries(SLUG), [])
 
+    def test_a_needs_evidence_dispute_publishes_without_the_unknown_fact(self):
+        dispute = self._dispute("bathrooms")
+        resolutions = [{"field": "bathrooms", "outcome": "needs_evidence",
+                        "prose_action": "withhold", "reason": "no per-unit count",
+                        "dispute_fingerprint": "fp-bathrooms"}]
+        outcome = {"status": "needs_evidence", "committed": False,
+                   "resolutions": resolutions, "input_hash": "h", "attempts": 1,
+                   "reused": False, "reason": "no per-unit count"}
+        with mock.patch.object(
+                operations_service, "ensure_approved_copy",
+                side_effect=[_blocked(dispute), BUNDLE]) as gate, \
+             mock.patch.object(listing_review, "resolve_disputes",
+                               return_value=outcome), \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value=CORRECTED_PAYLOAD):
+            result = operations_service.complete_mcp_publication(self._job())
+
+        self.assertEqual(gate.call_count, 2)
+        self.assertEqual(result["publication_revision"]["payload"], CORRECTED_PAYLOAD)
+        self.assertEqual(self._revision_count(), 1)
+
     def test_a_provider_outage_is_not_recorded_as_a_content_refusal(self):
         dispute = self._dispute()
         outcome = {"status": "unavailable", "committed": False, "resolutions": [],

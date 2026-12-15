@@ -295,8 +295,14 @@ class SpanishCopyTest(unittest.TestCase):
         # A single garage count is likewise not stated for a development.
         self.assertNotIn("estacionamiento", section)
 
-    def test_specs_section_is_omitted_without_facts(self):
-        self.assertEqual(wix_translation._spanish_specs_section({}, {}, None), "")
+    def test_specs_section_states_nd_without_facts(self):
+        section = wix_translation._spanish_specs_section({}, {}, None)
+        self.assertIn("<h2>Especificaciones del inmueble</h2>", section)
+        self.assertIn("<strong>Área:</strong> N/D", section)
+        self.assertIn("<strong>Recámaras:</strong> N/D", section)
+        self.assertIn("<strong>Baños:</strong> N/D", section)
+        self.assertIn("<strong>Estacionamientos:</strong> N/D", section)
+        self.assertIn("<strong>Entrega:</strong> N/D", section)
 
     def test_seo_title_drops_the_connector_without_a_property_type(self):
         title = wix_translation._spanish_seo_title(
@@ -1005,6 +1011,49 @@ class MixedStudioLayoutTest(unittest.TestCase):
         }}
         specs = wix_translation._spanish_specs_section(source, payload, None)
         self.assertIn("<strong>Baños:</strong> 1-2 baños", specs)
+
+
+
+class TransparencySpanishSpecRowsTest(unittest.TestCase):
+    """Unproven Spanish spec rows publish N/D; condos omit a missing lot row."""
+
+    def test_missing_core_rows_render_nd_and_a_condo_omits_lot_area(self):
+        source = {"development_name": "Costera", "city": "Playa del Carmen",
+                  "listing_type": "Presale"}
+        payload = {"development": {"property_type": "Condo"},
+                   "structured": {"subject_kind": "development"}}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        for label in ("Área", "Recámaras", "Baños", "Estacionamientos",
+                      "Entrega"):
+            self.assertIn(f"<strong>{label}:</strong> N/D", specs)
+        self.assertNotIn("Área de terreno", specs)
+
+    def test_a_villa_shows_lot_area_nd_when_missing(self):
+        source = {"development_name": "Casa", "city": "Tulum",
+                  "listing_type": "Presale", "property_type": "Villa"}
+        payload = {"development": {"property_type": "Villa"},
+                   "structured": {"subject_kind": "development"}}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        self.assertIn("<strong>Área de terreno:</strong> N/D", specs)
+
+    def test_omitted_values_render_nd_instead_of_the_value(self):
+        source = {"development_name": "Costera", "city": "Playa del Carmen",
+                  "listing_type": "Presale", "bathrooms": 2}
+        payload = {"development": {"property_type": "Condo"},
+                   "structured": {"subject_kind": "development", "bathrooms": 2,
+                                  "_review_omitted_fields": ["bathrooms"]}}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        self.assertIn("<strong>Baños:</strong> N/D", specs)
+        self.assertNotIn("Baños:</strong> 2", specs)
+
+    def test_rental_spanish_specs_keep_omitting_missing_rows(self):
+        source = {"development_name": "Nalu", "city": "Playa del Carmen",
+                  "listing_type": "Rental", "bathrooms": 1}
+        payload = {"structured": {"listing_type": "Rental",
+                                  "subject_kind": "unit"}}
+        specs = wix_translation._spanish_specs_section(source, payload, None)
+        self.assertIn("Baños:</strong> 1 baño", specs)
+        self.assertNotIn("N/D", specs)
 
 
 if __name__ == "__main__":

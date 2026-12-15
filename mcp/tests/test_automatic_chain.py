@@ -12,7 +12,11 @@ nothing re-driving the publication. Both seams now hand off:
 * `needs_evidence` / `refuse` never publish: a durable, operator-visible blocked
   state carries the reviewer's reason and the exact fields at issue;
 * a second block on the same candidate records and stops — no review loop;
-* the first-publication gate is untouched and Atlas stays `blocked`.
+* a non-rental listing with no live consumer item publishes automatically once
+  its review approves (owner decision 2026-12-15), while rentals keep the
+  first-publication gate and Atlas stays `blocked`;
+* an automatic update job that reaches the boundary with no review decision for
+  its moved candidate hands off to the review job instead of failing.
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, extract_info, listing_review, operations_service
+from mcp_server import config, db, extract_info, job_service, listing_review, operations_service
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_chain", _WORKER_PATH)
@@ -249,13 +253,23 @@ class ApprovingReviewDeliversTest(_Base):
         self.assertIn("wix", deliveries)
         self.assertIn(deliveries["wix"]["state"], {"pending", "queued"})
 
-    def test_an_approval_with_no_live_consumer_item_never_creates_one(self):
+    def test_an_approval_with_no_live_consumer_item_queues_publication(self):
+        self._decision("approve")
         result = operations_service.resume_automatic_after_review(
             self.slug, decision="approve", input_hash=self._candidate_hash())
-        self.assertEqual(result["status"], "first_publish_required")
+        self.assertEqual(result["status"], "queued")
+        publication_jobs = self._jobs(operations_service.LISTING_PUBLICATION_JOB)
+        self.assertEqual([job["id"] for job in publication_jobs],
+                         [result["job"]["id"]])
+        self.assertEqual(result["job"]["requested_by"], "listing-review")
         self.assertEqual(self._update_jobs(), [])
         self.assertEqual(self._jobs("sync_wix_listing"), [])
         self.assertEqual(self._review_jobs(), [])
+
+        self._run(result["job"]["id"])
+        revision = db.get_latest_publication_revision(self.slug, "mcp")
+        self.assertIsNotNone(revision)
+        self.assertEqual(revision["review_decision"], "approve")
 
     def test_a_review_that_corrects_the_listing_delivers_its_own_result(self):
         self._link()
@@ -288,12 +302,24 @@ class ApprovingReviewDeliversTest(_Base):
         self.assertEqual(len(self._jobs("sync_wix_listing")), 1)
         self.assertEqual(self._review_jobs()[0]["id"], queued["job"]["id"])
 
-    def test_the_first_publication_gate_is_unchanged(self):
+    def test_a_new_listing_without_a_decision_queues_the_review(self):
+        result = operations_service.queue_automatic_listing_update(self.slug)
+        self.assertEqual(result["status"], "review_queued")
+        self.assertEqual(len(self._review_jobs()), 1)
+        self.assertEqual(self._jobs(operations_service.LISTING_PUBLICATION_JOB), [])
+        self.assertEqual(self._update_jobs(), [])
+
+    def test_a_rental_with_no_live_consumer_keeps_the_first_publication_gate(self):
+        db.update_development_fields(self.slug, {"status": "Rental"})
         result = operations_service.queue_automatic_listing_update(self.slug)
         self.assertEqual(result["status"], "first_publish_required")
         self.assertEqual(result["reason"], "no live Susi or Casamigo item")
-        self.assertEqual(self._review_jobs(), [])
+        resumed = operations_service.resume_automatic_after_review(
+            self.slug, decision="approve", input_hash=self._candidate_hash())
+        self.assertEqual(resumed["status"], "first_publish_required")
+        self.assertEqual(self._jobs(operations_service.LISTING_PUBLICATION_JOB), [])
         self.assertEqual(self._update_jobs(), [])
+        self.assertEqual(self._jobs("sync_wix_listing"), [])
 
 
 class RefusingReviewBlocksTest(_Base):
@@ -333,6 +359,16 @@ class RefusingReviewBlocksTest(_Base):
         case = self._blocked_cases()[0]
         self.assertIn("not ours to publish", case["summary"])
 
+    def test_an_unapproved_review_never_publishes_a_new_listing(self):
+        self._decision("needs_evidence", reason="a price list is required")
+        result = operations_service.queue_automatic_listing_update(self.slug)
+        self.assertEqual(result["status"], "review_blocked")
+        self.assertEqual(result["decision"], "needs_evidence")
+        self.assertEqual(
+            self._jobs(operations_service.LISTING_PUBLICATION_JOB), [])
+        self.assertEqual(self._update_jobs(), [])
+        self.assertEqual(self._jobs("sync_wix_listing"), [])
+
     def test_a_needs_evidence_review_job_records_the_block(self):
         self._link()
         queued = operations_service.queue_automatic_listing_update(self.slug)
@@ -364,6 +400,90 @@ class RefusingReviewBlocksTest(_Base):
         self.assertEqual(progress["handoff"]["decision"], "refuse")
         self.assertEqual(self._update_jobs(), [])
         self.assertEqual(db.get_latest_publication_revision(self.slug, "mcp"), None)
+
+
+class AutomaticJobReviewHandoffTest(_Base):
+    def _auto_job(self, *, key_suffix="one"):
+        draft = operations_service._materialize_mcp_draft(
+            self.slug, actor="scanner")
+        progress = {
+            "workflow": operations_service.LISTING_PUBLICATION_WORKFLOW,
+            "confirmation": (
+                f"{operations_service.AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX}"
+                f"{self.slug}"),
+            "automatic_update": True,
+            "reason": "source_change",
+            "stage": "queued",
+            "full_republish": False,
+            "mcp_draft_id": draft["id"],
+            "mcp_revision": draft["revision"],
+            "mcp_content_hash": draft["content_hash"],
+            "checkpoints": {},
+        }
+        return job_service.enqueue(
+            operations_service.AUTOMATIC_LISTING_UPDATE_JOB, self.slug,
+            requested_by="scanner", progress=progress,
+            idempotency_key=(
+                f"auto-job-handoff:{self.slug}:{key_suffix}:"
+                f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"),
+        )
+
+    def test_a_no_review_block_hands_off_to_the_review_job(self):
+        self._link()
+        job = self._auto_job()
+        result = run_catalog_jobs.run_once()
+        self.assertEqual(result["id"], job["id"])
+        self.assertEqual(result["status"], "succeeded")
+        progress = result["progress"]
+        self.assertEqual(progress["stage"], "review_queued")
+        self.assertEqual(progress["handoff"]["status"], "review_queued")
+        self.assertIsNotNone(progress["listing_review"]["input_hash"])
+        review_jobs = self._review_jobs()
+        self.assertEqual(len(review_jobs), 1)
+        self.assertEqual(progress["handoff"]["job_id"], review_jobs[0]["id"])
+        review_progress = db._decode_json(review_jobs[0]["progress_json"])
+        self.assertEqual(review_progress["trigger"], "automatic_update_blocked")
+        self.assertEqual(
+            review_progress["review_input_hash"],
+            progress["listing_review"]["input_hash"])
+        self.assertIsNone(db.get_latest_publication_revision(self.slug, "mcp"))
+
+    def test_a_second_no_review_job_does_not_queue_a_second_review(self):
+        self._link()
+        first = self._auto_job(key_suffix="first")
+        run_catalog_jobs.execute(db.get_job(first["id"]))
+        review_job = self._review_jobs()[0]
+        db.update_job(review_job["id"], status="succeeded")
+        second = self._auto_job(key_suffix="second")
+        progress = run_catalog_jobs.execute(db.get_job(second["id"]))
+        self.assertEqual(progress["stage"], "review_blocked")
+        self.assertEqual(progress["handoff"]["status"], "review_blocked")
+        self.assertEqual(len(self._review_jobs()), 1)
+        self.assertEqual(len(self._blocked_cases()), 1)
+        self.assertIsNone(db.get_latest_publication_revision(self.slug, "mcp"))
+
+    def test_a_needs_evidence_block_still_fails_the_automatic_job(self):
+        self._link()
+        job = self._auto_job()
+        draft = operations_service._materialize_mcp_draft(
+            self.slug, actor="scanner")
+        packet = listing_review.build_packet(
+            self.slug, payload=draft["effective_payload"])
+        db.save_listing_review_decision({
+            "dev_slug": self.slug,
+            "input_hash": packet["input_hash"],
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": "needs_evidence",
+            "payload": {"decision": "needs_evidence", "fields": [],
+                        "reason": "a price list is required"},
+            "model": "test",
+            "created_at": db._now(),
+        })
+        with self.assertRaises(operations_service.PublicationReviewBlocked) as raised:
+            run_catalog_jobs.execute(db.get_job(job["id"]))
+        self.assertEqual(raised.exception.decision, "needs_evidence")
+        self.assertEqual(self._review_jobs(), [])
+        self.assertIsNone(db.get_latest_publication_revision(self.slug, "mcp"))
 
 
 class AtlasObligationTest(_Base):
