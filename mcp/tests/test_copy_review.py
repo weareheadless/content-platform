@@ -1026,3 +1026,164 @@ class UnprovenSpecRowsTest(unittest.TestCase):
                 "amenities_html", text, set(), set()),
             [],
         )
+
+
+class GeneratedFactFindingTest(unittest.TestCase):
+    """A finding against code-generated spec text routes to fact adjudication."""
+
+    def _corazon_review(self):
+        payload = copy.deepcopy(PAYLOAD)
+        payload["structured"].update({
+            "subject_kind": "development", "size_m2_min": 16.9,
+            "size_m2_max": 83.71, "size_m2": None,
+        })
+        evidence = [{
+            "document_id": "d1", "name": "plans.pdf", "type": "brochure",
+            "text": ("Two bedroom residences from 3,150,000 MXN. 68 m2 built area. "
+                     "Delivery December 2027. Rooftop pool and gym. "
+                     "Local 01 13.10 m2 interior + 3.80 m2 terrace = 16.90 m2. "
+                     "Residential units from 25.32 m2 to 83.71 m2."),
+        }]
+        content = bundle()
+        content["meta_description"] = "Condos from 16.9–83.71 m² in Region 15, Tulum."
+        content["amenities_html"] = (
+            "<ul><li>Rooftop pool</li><li>Gym</li></ul>"
+            "<h2>Property Specifications</h2><ul><li><strong>Area:</strong> "
+            "16.9–83.71 m²</li></ul>"
+        )
+        findings = [
+            {
+                "block": "meta_description",
+                "problem": ("The 16.9 m² lower bound is not a condo size: it is the "
+                            "ground-floor commercial space (Local 01, 16.90 m²), so "
+                            "'16.9–83.71 m²' tells a condo buyer a 16.9 m² apartment exists."),
+                "instruction": ("Present the residential range (approx. 25.3–83.71 m²) "
+                                "and apply the same correction to the Area row in "
+                                "amenities_html and es.amenities_html."),
+                "evidence_ref": "plans.pdf: Local 01 16.90 m2",
+            },
+            {
+                "block": "amenities_html",
+                "problem": ("The Area row says 16.9–83.71 m² but 16.9 m² is commercial "
+                            "Local 01; the smallest residential unit is 25.32 m²."),
+                "instruction": ("Correct the Area row to the residential range or label "
+                                "16.9 m² as the commercial space."),
+                "evidence_ref": "plans.pdf: Residential units from 25.32 m2",
+            },
+        ]
+        stub = Stub(editor=lambda prompt: {"findings": findings}, writer=lambda prompt: "")
+        result = review(stub, content=content, evidence=evidence, payload=payload)
+        return result, stub
+
+    def test_spec_row_and_meta_area_findings_become_one_size_dispute(self):
+        result, stub = self._corazon_review()
+        conflicts = [item for item in result["findings"]
+                     if item.get("code") == "fact_conflict"]
+        self.assertGreaterEqual(len(conflicts), 2)
+        self.assertEqual({item["field"] for item in conflicts}, {"size_m2"})
+        self.assertTrue(all(not item["repairable"] for item in conflicts))
+        self.assertEqual(result["budget_used"]["repair_calls"], 0)
+        self.assertEqual(stub.repair_prompts(), [])
+        disputes = copy_review.disputes_from_review(result)
+        self.assertEqual(len(disputes), 1)
+        self.assertEqual(disputes[0]["field"], "size_m2")
+        self.assertEqual(result["bundle"]["meta_description"],
+                         "Condos from 16.9–83.71 m² in Region 15, Tulum.")
+
+    def test_zone_finding_is_a_disputable_structured_field(self):
+        payload = copy.deepcopy(PAYLOAD)
+        payload["development"]["zone"] = "Centro"
+        finding = {
+            "block": "description_html",
+            "problem": ("The copy places the development in Gonzalo Guerrero, but the "
+                        "structured zone for this listing is 'Centro'. The source "
+                        "brochure also says Gonzalo Guerrero."),
+            "instruction": ("Resolve the zone in review: correct the structured field "
+                            "or the copy so the published address matches."),
+            "evidence_ref": "brochure.pdf: Gonzalo Guerrero",
+        }
+        out = copy_review._classify_structured_conflict(dict(finding), payload)
+        self.assertEqual(out.get("code"), "fact_conflict")
+        self.assertEqual(out["dispute"]["field"], "zone")
+        self.assertEqual(out["dispute"]["structured_value"], "Centro")
+        self.assertTrue(listing_review._dispute_field_allowed("zone"))
+
+    def test_city_and_other_identity_fields_remain_protected_prose_findings(self):
+        payload = copy.deepcopy(PAYLOAD)
+        payload["development"]["zone"] = "Centro"
+        for field, phrase in (
+            ("city", "the structured city field is Playa del Carmen"),
+            ("slug", "the structured slug field is studio34"),
+            ("sale_status", "the structured sale_status field is Presale"),
+            ("currency", "the structured currency field is USD"),
+        ):
+            finding = {
+                "block": "description_html",
+                "problem": f"The copy disagrees with {phrase}.",
+                "instruction": "Use the structured value in the copy.",
+                "evidence_ref": "structured",
+            }
+            out = copy_review._classify_structured_conflict(dict(finding), payload)
+            self.assertNotEqual(out.get("code"), "fact_conflict", field)
+            self.assertNotIn("dispute", out, field)
+
+
+class SpanishRegenerationTest(unittest.TestCase):
+    """A rejected or still-failing Spanish repair is regenerated once, then blocked."""
+
+    ES_REPAIRED_2 = (
+        "<h2>Departamento de dos recámaras en Región 15</h2><p>Este departamento de "
+        "68 m² con dos recámaras y dos baños está en Región 15, Tulum, dentro de Demo "
+        "Residences, se entrega en diciembre de 2027 y tiene alberca y gimnasio.</p>"
+    )
+
+    def test_rejected_repair_regenerates_from_english_and_approves(self):
+        answers = iter([{"findings": [ES_FINDING]}, {"findings": []}])
+        stub = SectionStub(
+            editor=lambda prompt: next(answers, {"findings": []}),
+            writer=lambda prompt: ES_DESCRIPTION,  # rejected: unchanged from current
+            spanish=lambda prompt: ES_REPAIRED,
+        )
+        # The bounded repair is mechanically rejected (same text as current);
+        # the Spanish writer regenerates the block and the re-check approves it.
+        result = review(stub, content=bundle())
+        self.assertTrue(result["approved"])
+        self.assertEqual(len(stub.section_prompts()), 1)
+        self.assertIn("REFERENCIA APROBADA EN INGLÉS", stub.section_prompts()[0])
+        self.assertIn("A two-bedroom home in Region 15", stub.section_prompts()[0])
+        self.assertIn(
+            "cuenta con alberca en azotea y gimnasio",
+            copy_review.visible_text(result["bundle"]["es"]["description_html"]),
+        )
+
+    def test_failed_recheck_after_repair_regenerates_and_approves(self):
+        answers = iter([
+            {"findings": [ES_FINDING]},
+            {"findings": [ES_FINDING]},
+            {"findings": []},
+        ])
+        stub = SectionStub(
+            editor=lambda prompt: next(answers, {"findings": []}),
+            writer=lambda prompt: ES_REPAIRED,
+            spanish=lambda prompt: self.ES_REPAIRED_2,
+        )
+        result = review(stub, content=bundle())
+        self.assertTrue(result["approved"])
+        self.assertEqual(len(stub.section_prompts()), 1)
+        self.assertIn(
+            "dentro de Demo Residences",
+            copy_review.visible_text(result["bundle"]["es"]["description_html"]),
+        )
+        self.assertEqual(result["budget_used"]["rounds"], 3)
+
+    def test_regeneration_that_also_fails_the_recheck_still_blocks(self):
+        stub = SectionStub(
+            editor=lambda prompt: {"findings": [ES_FINDING]},
+            writer=lambda prompt: "",
+            spanish=lambda prompt: ES_REPAIRED,
+        )
+        result = review(stub, content=bundle())
+        self.assertFalse(result["approved"])
+        self.assertIn("es.description_html", result["withheld"])
+        self.assertIn("copy_withheld", [item["code"] for item in result["blockers"]])
+        self.assertEqual(len(stub.section_prompts()), 1)

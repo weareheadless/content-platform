@@ -2588,7 +2588,7 @@ def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict],
     if authorized == input_hash:
         # The corrections do not change what a review compares: one identity.
         return _save_listing_review_decision(conn, record)
-    return _save_listing_review_decision(conn, {
+    corrected_record = {
         **record,
         "input_hash": authorized,
         "payload": {
@@ -2596,7 +2596,32 @@ def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict],
             "review_input_hash": input_hash,
             "authorized_input_hash": authorized,
         },
-    })
+    }
+    try:
+        return _save_listing_review_decision(conn, corrected_record)
+    except ReviewConflict:
+        # A different review payload for the same corrected candidate is never
+        # merged or overwritten. If the stored decision is already an approval
+        # of that exact candidate, the candidate this review produced is the
+        # one it authorizes; reuse it (the readings written above stay, since
+        # they are what produced the authorized candidate). Anything else is a
+        # real conflict.
+        existing = conn.execute(
+            """SELECT * FROM listing_review_decisions
+                WHERE dev_slug=? AND input_hash=? AND review_version=?""",
+            (dev_slug, authorized, review_version),
+        ).fetchone()
+        if existing is not None:
+            existing_payload = _decode_json(existing["payload_json"]) or {}
+            existing_authorized = str(
+                existing_payload.get("authorized_input_hash")
+                or existing["input_hash"] or "")
+            if (str(existing["decision"] or "") in {"approve", "approve_with_omissions"}
+                    and existing_authorized == authorized):
+                reused = _review_row(existing)
+                reused["reused"] = True
+                return reused
+        raise
 
 
 def _candidate_resolved_values(conn: sqlite3.Connection, dev_slug: str,
@@ -2763,9 +2788,10 @@ def get_corrected_dispute(dev_slug: str, field: str,
 def open_listing_dispute(dev_slug: str) -> dict | None:
     """A dispute that blocks delivery.
 
-    `needs_evidence` means the evidence cannot establish the fact: the field is
-    withheld from the listing (published as N/A / N/D), never a reason to block
-    the listing. `refused` and `unresolved` still block.
+    `needs_evidence` and `resolved_unknown` mean the evidence cannot establish
+    the fact: the field is withheld from the listing (published as N/A / N/D),
+    never a reason to block the listing. `refused` and `unresolved` still block
+    (identity and hard-gate fields keep reconciliation blocking).
     """
     row = get_conn().execute(
         """SELECT * FROM listing_disputes WHERE dev_slug=?
@@ -2777,9 +2803,10 @@ def open_listing_dispute(dev_slug: str) -> dict | None:
 
 
 def clear_listing_dispute(dev_slug: str, fingerprint: str, status: str,
-                          **fields) -> dict:
+                          *, count_attempt: bool = True, **fields) -> dict:
     if status not in {"confirmed", "corrected", "scope_split", "unresolved",
-                      "needs_evidence", "refused", "superseded"}:
+                      "needs_evidence", "resolved_unknown", "refused",
+                      "superseded"}:
         raise ValueError("dispute status must be a terminal adjudication outcome")
     current = get_listing_dispute(dev_slug, fingerprint) or {}
     current.update(fields)
@@ -2787,7 +2814,7 @@ def clear_listing_dispute(dev_slug: str, fingerprint: str, status: str,
                     "status": status})
     if not current.get("field") or not current.get("claim"):
         raise ValueError("a dispute needs field and claim")
-    return record_listing_dispute(current)
+    return record_listing_dispute(current, count_attempt=count_attempt)
 
 
 def _fact_reading_row(row) -> dict:

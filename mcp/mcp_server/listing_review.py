@@ -111,6 +111,7 @@ _DISPUTE_ALIASES = {
     "lot_area_m2_max": ("m2", "m²", "mts", "terreno", "lot", "land"),
     "unit_types": ("studio", "studios", "estudio", "estudios", "bedroom",
                    "bedrooms", "recámara", "recámaras", "dormitorio"),
+    "zone": ("colonia", "neighbourhood", "neighborhood", "zona", "zone"),
 }
 
 
@@ -1140,7 +1141,8 @@ def _drop_derived(payload: dict, names: list[str]) -> None:
 
 
 def apply_omissions(payload: dict, decision_payload: dict, *,
-                    replay: bool = False) -> tuple[dict, list[str]]:
+                    replay: bool = False,
+                    dev_slug: str | None = None) -> tuple[dict, list[str]]:
     """The payload a review authorises: the candidate minus what it omitted.
 
     Pure, and idempotent on the payload: applying it again to its own output
@@ -1169,7 +1171,7 @@ def apply_omissions(payload: dict, decision_payload: dict, *,
         raise ReviewError("cannot apply omissions to a payload that is not an object")
     names = _expanded_omissions(omitted_field_names(decision_payload))
     names, dispute_names = _apply_withheld_disputes(
-        payload, decision_payload, names)
+        payload, decision_payload, names, dev_slug)
     names = _expanded_omissions(names)
     if not names:
         return payload, []
@@ -1928,7 +1930,10 @@ _PROTECTED_DISPUTE_FIELDS = IDENTITY_FIELDS | {
 # Structured payload fields the copy gate can dispute that are evidence-backed
 # text rather than numeric readings: an adjudicated correction is applied to the
 # candidate payload while the same documents and mapping stand.
-_STRUCTURED_DISPUTE_FIELDS = ("unit_types", "delivery")
+# `zone` is the display neighbourhood, not a pinned consumer identity field (the
+# never-written identity fields are slug, city, sale_status and currency), so a
+# source-quoted neighbourhood correction can be applied without reconciliation.
+_STRUCTURED_DISPUTE_FIELDS = ("unit_types", "delivery", "zone")
 # Structured lists whose individual entries are evidence facts (the source's
 # amenity list), corrected as one list value.
 _STRUCTURED_LIST_DISPUTE_FIELDS = ("amenities",)
@@ -1977,13 +1982,31 @@ _DISPUTE_WITHHOLD_FIELDS = {
 }
 
 
+_DISPUTE_BLOCKING_FIELDS = frozenset(
+    _PROTECTED_DISPUTE_FIELDS
+    | {"price", "price_range", "price_currency", "currency", "location",
+       "pricerange", "pricecurrency", "salestatus", "listingtype"}
+)
+
+
+def dispute_field_blocks(field: str) -> bool:
+    """Whether an unresolved dispute on this field must keep blocking.
+
+    Identity and hard-gate facts (slug, city, sale status, currency, listing
+    type, subject/parent and price) require explicit reconciliation. Every other
+    fact may be withheld and published as N/A / N/D under the transparency
+    policy.
+    """
+    key = _canonical_field_name(field).replace(" ", "_")
+    return not key or key in _DISPUTE_BLOCKING_FIELDS
+
+
 def _withheld_fields_for_dispute(field: str) -> list[str]:
     """Concrete payload fields one dispute outcome withholds."""
     key = _canonical_field_name(field).replace(" ", "_")
     if not key:
         return []
-    if key in _PROTECTED_DISPUTE_FIELDS or key in {"currency", "price_currency",
-                                                   "price", "price_range"}:
+    if key in _DISPUTE_BLOCKING_FIELDS:
         return []
     if key in _DISPUTE_WITHHOLD_FIELDS:
         return list(_DISPUTE_WITHHOLD_FIELDS[key])
@@ -1997,17 +2020,19 @@ def _withheld_fields_for_dispute(field: str) -> list[str]:
 
 
 def withheld_dispute_fields(dev_slug: str) -> set[str]:
-    """Payload fields withheld because a fact dispute ended `needs_evidence`.
+    """Payload fields withheld because a fact dispute ended unknown.
 
-    Such a dispute means "unknown": the evidence cannot establish the fact, so
-    the field is not published (the specs render N/A / N/D) and it is not an
-    open blocker. A missing table (a legacy process) withholds nothing.
+    `needs_evidence` and `resolved_unknown` both mean "the evidence cannot
+    establish the fact": the field is not published (the specs render N/A /
+    N/D) and it is not an open blocker. A missing table (a legacy process)
+    withholds nothing.
     """
     slug = str(dev_slug or "").strip()
     if not slug:
         return set()
     try:
-        rows = db.list_listing_disputes(slug, statuses=["needs_evidence"])
+        rows = db.list_listing_disputes(
+            slug, statuses=["needs_evidence", "resolved_unknown"])
     except Exception:  # noqa: BLE001 - additive table; never block on absence
         return set()
     names: set[str] = set()
@@ -2016,14 +2041,45 @@ def withheld_dispute_fields(dev_slug: str) -> set[str]:
     return names
 
 
+def record_unknown_disputes(dev_slug: str, disputes: list[dict], *,
+                            reason: str = "") -> list[str]:
+    """Record non-blocking disputes as `resolved_unknown` (withheld).
+
+    Used when adjudication ends unresolved/refused or its publication budget is
+    exhausted: transparency policy says the fact is unknown and the listing
+    publishes with the field withheld as N/A / N/D. Identity and hard-gate fields
+    are deliberately skipped so they keep blocking.
+    """
+    recorded: list[str] = []
+    for dispute in disputes or []:
+        if not isinstance(dispute, dict):
+            continue
+        field = dispute.get("field") or ""
+        if dispute_field_blocks(field):
+            continue
+        fingerprint = str(dispute.get("fingerprint") or _dispute_fingerprint(dispute))
+        claim = str(dispute.get("claim") or "unresolved fact dispute")
+        note = reason or "adjudication ended unresolved; field withheld as unknown"
+        db.clear_listing_dispute(
+            dev_slug, fingerprint, "resolved_unknown",
+            field=field, block=dispute.get("block"), claim=claim,
+            outcome="resolved_unknown", prose_action="withhold",
+            reason=note, count_attempt=False,
+        )
+        recorded.append(fingerprint)
+    return recorded
+
+
 def _apply_withheld_disputes(payload: dict, decision_payload: dict,
-                             names: list[str]) -> tuple[list[str], set[str]]:
-    """Add needs_evidence dispute fields to the omission set of a payload."""
+                             names: list[str],
+                             dev_slug: str | None = None) -> tuple[list[str], set[str]]:
+    """Add unknown/needs_evidence dispute fields to the omission set of a payload."""
     packet = (decision_payload or {}).get("packet") \
         if isinstance(decision_payload, dict) else None
     structured = payload.get("structured") if isinstance(payload, dict) else None
     dev_slug = str(
-        payload.get("dev_slug")
+        dev_slug
+        or payload.get("dev_slug")
         or (decision_payload or {}).get("dev_slug")
         or (packet or {}).get("dev_slug")
         or (structured or {}).get("dev_slug")
@@ -2140,7 +2196,7 @@ def _normalize_dispute_resolution(dispute: dict, fp: str, raw) -> tuple[dict | N
     field = str(dispute.get("field") or "")
     if raw.get("dispute_fingerprint") not in (None, fp) or raw.get("field") not in (None, field):
         errors.append(f"{field}: resolution identity mismatch")
-    if field.casefold() in _PROTECTED_DISPUTE_FIELDS or field in {"currency", "price_currency"}:
+    if dispute_field_blocks(field):
         outcome = "refused"
         raw["reason"] = (raw.get("reason")
                          or "protected identity/currency discrepancy requires reconciliation")
@@ -2186,7 +2242,14 @@ def _check_dispute_resolution(resolution: dict, sources: list[dict]) -> tuple[di
     if outcome in {"corrected", "scope_split"} and value is None:
         errors.append(f"{field}: a corrected outcome requires a supported value")
         outcome = "unresolved"
-    if outcome in {"corrected", "scope_split"} and source is not None:
+    numeric_fields = (set(facts.RESOLVED_FIELDS) | set(_DISPUTE_FIELD_MAP)
+                      | set(_STRUCTURED_RANGE_CORRECTION_FIELDS))
+    if (outcome in {"corrected", "scope_split"} and source is not None
+            and field in numeric_fields):
+        # Numeric fidelity is a claim about a number. Text fields (unit_types,
+        # delivery, amenities, zone) carry words, not numeric measurements: a
+        # layout list like "Studio, 1 Bedroom, 2 Bedrooms" is not required to
+        # repeat every digit of its quote.
         numbers = re.findall(r"(?<![\w])[-+]?\d[\d,]*(?:\.\d+)?",
                              json.dumps(value, ensure_ascii=False))
         quote_numbers = re.findall(r"(?<![\w])[-+]?\d[\d,]*(?:\.\d+)?", quote)
@@ -2358,7 +2421,7 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
     input_hash = packet["input_hash"]
     fingerprints = [_dispute_fingerprint(d) for d in disputes]
     stored = [db.get_listing_dispute(dev_slug, fp) for fp in fingerprints]
-    terminal = {"confirmed", "corrected", "scope_split"}
+    terminal = {"confirmed", "corrected", "scope_split", "resolved_unknown"}
     reused_map: dict[str, dict] = {}
     for dispute, fp, row in zip(disputes, fingerprints, stored):
         if (row and row.get("status") in terminal
@@ -2376,8 +2439,16 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
             }
     if reused_map and len(reused_map) == len(disputes):
         resolutions = [reused_map[fp] for fp in fingerprints]
-        return {"status": "corrected" if any(r["outcome"] in {"corrected", "scope_split"}
-                                             for r in resolutions) else "confirmed",
+        reused_outcomes = {r["outcome"] for r in resolutions}
+        if any(r["outcome"] in {"corrected", "scope_split"} for r in resolutions):
+            status = "corrected"
+        elif "resolved_unknown" in reused_outcomes:
+            status = "resolved_unknown"
+        elif "needs_evidence" in reused_outcomes:
+            status = "needs_evidence"
+        else:
+            status = "confirmed"
+        return {"status": status,
                 "resolutions": resolutions, "committed": False,
                 "input_hash": input_hash, "corrected_input_hash": None,
                 "attempts": max((int((row or {}).get("attempts") or 0)
@@ -2412,17 +2483,42 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
     run_attempt = prior_attempts + 1
     if not eligible and exhausted:
         resolutions = []
+        blocking = False
         for dispute, fp in zip(disputes, fingerprints):
             if fp in reused_map:
                 resolutions.append(reused_map[fp])
             elif fp in exhausted:
-                resolutions.append({
-                    "dispute_fingerprint": fp, "field": dispute.get("field"),
-                    "outcome": "unresolved",
+                field = dispute.get("field")
+                blocks = dispute_field_blocks(field)
+                blocking = blocking or blocks
+                outcome = "unresolved" if blocks else "resolved_unknown"
+                item = {
+                    "dispute_fingerprint": fp, "field": field,
+                    "outcome": outcome,
                     "reason": "adjudication attempt budget (2) exhausted",
                     "prose_action": "withhold", "_skip_write": True,
-                })
-        return {"status": "unresolved", "resolutions": resolutions,
+                    "_no_attempt_increment": True,
+                }
+                resolutions.append(item)
+                if apply and not blocks:
+                    db.clear_listing_dispute(
+                        dev_slug, fp, "resolved_unknown",
+                        field=field, block=dispute.get("block"),
+                        claim=dispute.get("claim") or "unresolved fact dispute",
+                        outcome="resolved_unknown", prose_action="withhold",
+                        reason=item["reason"], input_hash=input_hash,
+                        source_manifest_hash=manifest_hash,
+                        count_attempt=False,
+                    )
+        if blocking:
+            status = "unresolved"
+        elif any(item.get("outcome") == "resolved_unknown" for item in resolutions):
+            status = "resolved_unknown"
+        elif resolutions:
+            status = "confirmed"
+        else:
+            status = "unavailable"
+        return {"status": status, "resolutions": resolutions,
                 "committed": False, "input_hash": input_hash,
                 "corrected_input_hash": None, "attempts": 2, "reused": False,
                 "reason": "adjudication attempt budget (2) exhausted"}
@@ -2544,6 +2640,29 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
                 "quote": None, "evidence": {}, "prose_action": "withhold",
             })
 
+    # Transparency policy: when adjudication ends unresolved/refused for a fact
+    # that has a correction path, the fact is unknown, not a blocker. Record it
+    # as `resolved_unknown` so it withholds the field (N/A / N/D) and publishes.
+    # Identity and hard-gate fields keep blocking for reconciliation.
+    for item in normalized:
+        field = item.get("field") or ""
+        outcome = item.get("outcome")
+        if outcome in {"unresolved", "refused", "needs_evidence"}:
+            if dispute_field_blocks(field):
+                if outcome == "needs_evidence":
+                    item["outcome"] = "unresolved"
+                    item["prose_action"] = "withhold"
+                    item["reason"] = (str(item.get("reason") or "")
+                                      + " (protected field; needs reconciliation)").strip()
+            elif outcome in {"unresolved", "refused"}:
+                item["outcome"] = "resolved_unknown"
+                item["prose_action"] = "withhold"
+                item["reason"] = (str(item.get("reason") or "")
+                                  or "adjudication ended unresolved; field withheld as unknown")
+                if item.get("_skip_write"):
+                    item["_skip_write"] = False
+                    item["_no_attempt_increment"] = True
+
     corrected = [item for item in normalized if item["outcome"] in {"corrected", "scope_split"}]
     corrected_input_hash = None
     committed = False
@@ -2601,8 +2720,10 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
             }
             fields = {key: value for key, value in record.items()
                       if key not in ("dev_slug", "fingerprint", "status")}
-            db.clear_listing_dispute(dev_slug, resolution["dispute_fingerprint"],
-                                     resolution["outcome"], **fields)
+            db.clear_listing_dispute(
+                dev_slug, resolution["dispute_fingerprint"],
+                resolution["outcome"], count_attempt=not resolution.get("_no_attempt_increment"),
+                **fields)
         # A corrected fact supersedes older open disputes about the same field
         # and old value: they described the payload that was just replaced.
         corrected_fields = {item["field"] for item in normalized
@@ -2611,21 +2732,24 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
                         if item["outcome"] in {"corrected", "scope_split"}}
         if corrected_fields:
             for stale in db.list_listing_disputes(
-                    dev_slug, statuses=["open", "unresolved", "needs_evidence", "refused"]):
+                    dev_slug, statuses=["open", "unresolved", "needs_evidence",
+                                        "resolved_unknown", "refused"]):
                 if stale["field"] in corrected_fields and stale["fingerprint"] not in accepted_fps:
                     db.clear_listing_dispute(dev_slug, stale["fingerprint"], "superseded",
                                              reason="superseded by a corrected fact")
     outcomes = {item["outcome"] for item in normalized}
     if corrected:
         status = "corrected"
-    elif outcomes == {"confirmed"}:
-        status = "confirmed"
     elif "refused" in outcomes:
         status = "refused"
     elif "unresolved" in outcomes:
         status = "unresolved"
+    elif "resolved_unknown" in outcomes:
+        status = "resolved_unknown"
     elif "needs_evidence" in outcomes:
         status = "needs_evidence"
+    elif outcomes == {"confirmed"}:
+        status = "confirmed"
     elif "confirmed" in outcomes:
         status = "confirmed"
     else:
@@ -2634,6 +2758,32 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
             "input_hash": input_hash, "corrected_input_hash": corrected_input_hash,
             "attempts": run_attempt, "reused": False,
             "reason": "; ".join(errors) or "adjudication complete"}
+
+
+def _stored_review_decision(dev_slug: str, packet_hash: str) -> dict | None:
+    """A stored decision for the packet, by row hash or reviewed snapshot hash.
+
+    A decision whose corrections moved its identity is stored under the
+    corrected candidate's hash, while its payload keeps the packet the model
+    actually reviewed (`payload.packet.input_hash`). Looking up only the row
+    hash would miss it when the current candidate hashes to the reviewed one.
+    """
+    stored = db.get_listing_review_decision(dev_slug, packet_hash, REVIEW_VERSION)
+    if stored:
+        return stored
+    rows = db.get_conn().execute(
+        """SELECT * FROM listing_review_decisions
+            WHERE dev_slug=? AND review_version=?
+            ORDER BY created_at DESC, id DESC""",
+        (dev_slug, REVIEW_VERSION),
+    ).fetchall()
+    for row in rows:
+        item = db._review_row(row)
+        snapshot = (item.get("payload") or {}).get("packet")
+        if (isinstance(snapshot, dict)
+                and str(snapshot.get("input_hash") or "") == str(packet_hash)):
+            return item
+    return None
 
 
 def review_listing(dev_slug: str, *, apply: bool = False,
@@ -2673,9 +2823,7 @@ def review_listing(dev_slug: str, *, apply: bool = False,
     sources = _read_sources(dev_slug)
     packet = build_packet(dev_slug, payload=candidate, as_of=as_of,
                           sources=sources)
-    stored = db.get_listing_review_decision(
-        dev_slug, packet["input_hash"], REVIEW_VERSION,
-    )
+    stored = _stored_review_decision(dev_slug, packet["input_hash"])
     if stored:
         if not apply_readings:
             return {**stored, "reused": True}
@@ -2710,6 +2858,7 @@ def review_listing(dev_slug: str, *, apply: bool = False,
             expected_input_hash=packet["input_hash"],
             authorized_input_hash=_corrected_candidate_hash(dev_slug, as_of=as_of),
         )
+        repaired.pop("reused", None)
         return {**repaired, "reused": True}
 
     if not sources:
@@ -2774,7 +2923,8 @@ def review_listing(dev_slug: str, *, apply: bool = False,
             )
         else:
             stored = db.save_listing_review_decision(record)
-        return {**stored, "reused": False}
+        reused = bool(stored.pop("reused", False))
+        return {**stored, "reused": reused}
     return {**record, "reused": False}
 
 

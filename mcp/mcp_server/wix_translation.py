@@ -496,8 +496,27 @@ def _range(low, high, suffix: str = " m²") -> str | None:
     return f"{low_text}{suffix} - {high_text}{suffix}"
 
 
+def _english_reference(english_block: str | None) -> str:
+    """The approved English block the Spanish writer must keep the same meaning as.
+
+    This is a regeneration aid, not a source of new facts: the English block was
+    itself approved against the same source facts and the copy gate rejected the
+    Spanish block for disagreeing with it.
+    """
+    text = str(english_block or "").strip()
+    if not text:
+        return ""
+    if len(text) > 4000:
+        text = text[:4000]
+    return (
+        "\nREFERENCIA APROBADA EN INGLÉS (mantén exactamente el mismo significado, "
+        "ubicación, cifras y amenidades; escribe en español, no la copies literalmente):\n"
+        + text
+    )
+
+
 def _spanish_intro(name: str, city: str, summary: str, listing_type: str,
-                   *, generate=None) -> str:
+                   *, generate=None, reference: str = "") -> str:
     prompt = f"""{STYLE_GUIDE}
 {_type_context(listing_type)}
 
@@ -508,7 +527,7 @@ REQUISITOS:
 - Cuerpo en etiquetas <p>, máximo 3 oraciones.
 - Usa únicamente datos afirmados en DATOS FUENTE. No inventes amenidades ni
   sugieras retornos de renta, demanda de la zona, plusvalía o aprobación de obras.
-DATOS FUENTE: {summary}"""
+DATOS FUENTE: {summary}{_english_reference(reference)}"""
     value = (generate or _generate)(prompt)
     if value and "<div" not in value:
         return f'<div style="text-align: center;">{value}</div>'
@@ -584,7 +603,7 @@ def _subject_figures(details: str, supported_facts: str) -> str:
 
 def _spanish_description(name: str, city: str, details: str,
                          listing_type: str, *, supported_facts: str = "",
-                         generate=None) -> str:
+                         generate=None, reference: str = "") -> str:
     """The Spanish property overview: what the property is, not its inventory.
 
     The rules are the English overview's (`wix_writer.GeminiRewriter.
@@ -631,7 +650,7 @@ REQUISITOS:
   describas la zona como de alta demanda o alto crecimiento sin evidencia textual.
 - Comienza directamente con HTML.
 CIFRAS APROBADAS (usables tal cual): {supported_facts or 'ninguna suministrada'}
-DATOS FUENTE: {details}"""
+DATOS FUENTE: {details}{_english_reference(reference)}"""
     writer = generate or _generate
     # Imported here: `copy_review` reaches back into this module for its section
     # writer, and only its own floor for a description is needed here.
@@ -655,7 +674,7 @@ DATOS FUENTE: {details}"""
 
 
 def _spanish_amenities(name: str, amenities: list[str], source_facts: str,
-                       *, generate=None) -> str:
+                       *, generate=None, reference: str = "") -> str:
     prompt = f"""{STYLE_GUIDE}
 
 TAREA: Escribe la sección de amenidades de "{name}" en español.
@@ -668,7 +687,7 @@ REQUISITOS:
   suficiente y no amplíes una amenidad genérica a una instalación más específica.
 - No incluyas superficies, precios ni sección de especificaciones: se agregan aparte.
 AMENIDADES: {', '.join(amenities) if amenities else 'ninguna declarada'}
-EVIDENCIA TEXTUAL: {source_facts}"""
+EVIDENCIA TEXTUAL: {source_facts}{_english_reference(reference)}"""
     return (generate or _generate)(prompt)
 
 
@@ -1169,15 +1188,18 @@ def _section_writer(generate):
     return call
 
 
-def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> str:
+def generate_block(block: str, dev: dict, payload: dict, *, generate=None,
+                   english_block: str | None = None) -> str:
     """One Spanish block, written by the section writer that already owns it.
 
     A block the bundle does not carry cannot be *repaired*: there is no rejected
     text to correct. It is written once here by the same section writer the
     bundle generator uses, and the copy gate then judges it with the same
-    acceptance checks as a repair. `generate` is the injectable one-prompt model
-    callable; `None` uses this module's writer, so the gate and production share
-    one prompt per section.
+    acceptance checks as a repair. `english_block` is the approved English block
+    of the same section, passed as a meaning reference when a Spanish repair was
+    rejected or still failed its re-check. `generate` is the injectable one-prompt
+    model callable; `None` uses this module's writer, so the gate and production
+    share one prompt per section.
     """
     key = block[len(LOCALE) + 1:] if block.startswith(LOCALE + ".") else block
     source = wix_content.legacy_source_payload(dev, payload)
@@ -1195,11 +1217,13 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> st
     summary = source["summary"] or source["details"]
     details = source["details"] or summary
     listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
+    reference = str(english_block or "").strip()
     if key == "intro_html":
         value = wix_content.add_paragraph_spacing(
             wix_content.strip_investment_analysis_html(
                 wix_content._clean_html(
-                    _spanish_intro(name, city, summary, listing_type, generate=generate),
+                    _spanish_intro(name, city, summary, listing_type,
+                                   generate=generate, reference=reference),
                     centered=True,
                 )
             )
@@ -1210,7 +1234,7 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> st
                 wix_content._clean_html(
                     _spanish_description(name, city, details, listing_type,
                                          supported_facts=_approved_figures(source),
-                                         generate=generate),
+                                         generate=generate, reference=reference),
                 )
             )
         )
@@ -1219,7 +1243,7 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None) -> st
             wix_content.strip_investment_analysis_html(
                 wix_content._clean_html(
                     _spanish_amenities(name, source.get("amenities_list") or [], details,
-                                       generate=generate),
+                                       generate=generate, reference=reference),
                 )
             ), structured)
         # The specs section is typed facts, appended after the prose exactly as

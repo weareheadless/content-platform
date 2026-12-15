@@ -1544,6 +1544,63 @@ class CorrectionAuthorizationTest(unittest.TestCase):
         self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
         operations_service.assert_publishable("d", self._candidate(), actor="test")
 
+    def test_a_stored_decision_is_reused_by_the_packet_it_reviewed(self):
+        # The decision moved identity when its correction was applied: the row
+        # is keyed by the corrected candidate, the packet inside it by the
+        # candidate the model read. When the candidate is back at the reviewed
+        # hash, that packet still identifies the decision.
+        first = self._review(
+            self._answer(fields=[self._bathrooms_correction()]),
+            apply_readings=True,
+        )
+        reviewed = first["payload"]["review_input_hash"]
+        conn = db.get_conn()
+        conn.execute("DELETE FROM fact_readings WHERE dev_slug='d'")
+        conn.commit()
+        self.assertEqual(self._packet()["input_hash"], reviewed)
+        second = self._review(
+            self._answer(fields=[self._bathrooms_correction()]),
+            complete=mock.Mock(side_effect=AssertionError("no model call")),
+            apply_readings=True,
+        )
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["input_hash"], first["input_hash"])
+        self.assertEqual(
+            db.get_active_fact_readings("d")["bathrooms:development"]["value"], 3)
+        operations_service.assert_publishable("d", self._candidate(), actor="test")
+
+    def test_a_review_reuses_an_approval_that_already_authorizes_its_correction(self):
+        # woha sequence: an approval already exists for the candidate the new
+        # review's correction produces (60c1...), while the current candidate
+        # hashes differently. The model must not overwrite that decision, and
+        # the new review's reading still materializes the authorized candidate.
+        db.save_fact_reading({
+            "dev_slug": "d", "field_name": "bathrooms", "scope": "development",
+            "value": 3, "source_label": "brochure.pdf",
+            "source_quote": "Unit 3 is available", "method": "operator",
+            "reading_version": facts.READING_VERSION,
+        })
+        approved = self._review(self._answer(), apply=True)
+        corrected_hash = approved["input_hash"]
+        self.assertEqual(self._packet()["input_hash"], corrected_hash)
+        conn = db.get_conn()
+        conn.execute("DELETE FROM fact_readings WHERE dev_slug='d'")
+        conn.commit()
+        self.assertNotEqual(self._packet()["input_hash"], corrected_hash)
+
+        second = self._review(
+            self._answer(fields=[self._bathrooms_correction()]),
+            apply_readings=True,
+        )
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["input_hash"], corrected_hash)
+        self.assertEqual(second["payload"]["decision"], "approve")
+        self.assertEqual(self._packet()["input_hash"], corrected_hash)
+        self.assertEqual(
+            db.get_active_fact_readings("d")["bathrooms:development"]["value"], 3)
+        self.assertEqual(len(db.list_listing_review_decisions()), 1)
+        operations_service.assert_publishable("d", self._candidate(), actor="test")
+
     # -- negative cases: anything the review did not authorize still blocks --
 
     def test_a_field_the_review_never_covered_blocks_after_the_correction(self):
@@ -2340,22 +2397,56 @@ class DisputeResolutionTest(unittest.TestCase):
             quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
             evidence={"name": "brochure.pdf"})
         result, calls = self._call([dispute], answer)
-        self.assertEqual(result["status"], "unresolved")
+        # Invalid correction is an unresolved fact: withheld as unknown, not blocking.
+        self.assertEqual(result["status"], "resolved_unknown")
+        self.assertEqual(result["resolutions"][0]["outcome"], "resolved_unknown")
         self.assertFalse(result["committed"])
         self.assertEqual(db.get_active_fact_readings("d"), {})
+        self.assertIsNone(db.open_listing_dispute("d"))
+        self.assertEqual(db.get_listing_dispute("d", "fp-size_m2")["status"],
+                         "resolved_unknown")
         self.assertEqual(len(calls), 2)
 
     def test_the_attempt_budget_survives_repeated_runs(self):
         dispute = self._dispute("bathrooms", structured_value=2)
         dispute["claim"] = "bathrooms conflict"
-        answer = self._resolution("bathrooms", "fp-bathrooms", "unresolved",
-                                  reason="the units disagree")
-        for _ in range(3):
-            self._call([dispute], answer)
-        total = self._call([dispute], answer)[1]
+        manifest = listing_review.source_manifest_hash("d")
+        for _ in range(2):
+            db.record_listing_dispute({
+                "dev_slug": "d", "fingerprint": "fp-bathrooms",
+                "field": "bathrooms", "block": "description_html",
+                "claim": "bathrooms conflict", "status": "unresolved",
+                "outcome": "unresolved", "reason": "the units disagree",
+                "input_hash": "old-hash", "source_manifest_hash": manifest,
+            })
+        result, calls = self._call([dispute], {"resolutions": []})
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(result["status"], "resolved_unknown")
         stored = db.get_listing_dispute("d", "fp-bathrooms")
         self.assertEqual(stored["attempts"], 2)
-        self.assertEqual(stored["status"], "unresolved")
+        self.assertEqual(stored["status"], "resolved_unknown")
+        self.assertIsNone(db.open_listing_dispute("d"))
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+
+    def test_exhausted_identity_dispute_still_blocks(self):
+        dispute = self._dispute("currency", structured_value="USD")
+        dispute["claim"] = "the advertised currency is USD not MXN"
+        manifest = listing_review.source_manifest_hash("d")
+        for _ in range(2):
+            db.record_listing_dispute({
+                "dev_slug": "d", "fingerprint": "fp-currency",
+                "field": "currency", "block": "description_html",
+                "claim": "the advertised currency is USD not MXN",
+                "status": "unresolved", "outcome": "unresolved",
+                "reason": "sources disagree", "input_hash": "old-hash",
+                "source_manifest_hash": manifest,
+            })
+        result, calls = self._call([dispute], {"resolutions": []})
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(result["status"], "unresolved")
+        self.assertEqual(db.get_listing_dispute("d", "fp-currency")["status"],
+                         "unresolved")
+        self.assertIsNotNone(db.open_listing_dispute("d"))
 
     def test_dry_run_writes_nothing(self):
         dispute = self._dispute("size_m2")
@@ -2417,22 +2508,153 @@ class DisputeResolutionTest(unittest.TestCase):
         self.assertIn("Baños:</strong> N/D", es_specs)
         self.assertNotIn("Baños:</strong> 2", es_specs)
 
-    def test_an_unresolved_dispute_still_blocks_dispatch(self):
+    def test_an_unresolved_fact_dispute_is_withheld_and_does_not_block(self):
+        from mcp_server import wix_content, wix_translation
+
         dispute = self._dispute("bathrooms", structured_value=2)
         dispute["claim"] = "bathrooms conflict"
         answer = self._resolution("bathrooms", "fp-bathrooms", "unresolved",
                                   reason="the units disagree")
-        self._call([dispute], answer)
-        blocking = db.open_listing_dispute("d")
-        self.assertIsNotNone(blocking)
-        self.assertEqual(blocking["status"], "unresolved")
-        # The unresolved field is not silently withheld from the payload.
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "resolved_unknown")
+        self.assertIsNone(db.open_listing_dispute("d"))
+        self.assertEqual(db.get_listing_dispute("d", "fp-bathrooms")["status"],
+                         "resolved_unknown")
         effective, removed = listing_review.apply_omissions(
-            {"dev_slug": "d", "structured": {"bathrooms": 2}},
+            {"dev_slug": "d", "structured": {
+                "property_type": "Condo", "subject_kind": "development",
+                "bathrooms": 2, "unit_types": "1 Bedroom",
+            }},
             {"decision": "approve", "fields": []},
         )
-        self.assertEqual(removed, [])
-        self.assertEqual(effective["structured"]["bathrooms"], 2)
+        self.assertIn("bathrooms", removed)
+        self.assertNotIn("bathrooms", effective["structured"])
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Demo</p>", effective["structured"],
+            include_financial=False, property_type="Condo",
+        )
+        self.assertIn("Bathrooms:</strong> N/A", specs)
+        es_specs = wix_translation._spanish_specs_section(
+            {"development_name": "D", "city": "Tulum",
+             "listing_type": "Presale", "property_type": "Condo",
+             "dev_slug": "d"},
+            effective, None,
+        )
+        self.assertIn("Baños:</strong> N/D", es_specs)
+
+    def test_an_unresolved_identity_dispute_still_blocks_dispatch(self):
+        dispute = self._dispute("currency", structured_value="USD",
+                                observed=["MXN"])
+        dispute["claim"] = "the advertised currency is USD not MXN"
+        answer = self._resolution("currency", "fp-currency", "unresolved",
+                                  reason="sources disagree")
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "refused")
+        blocking = db.open_listing_dispute("d")
+        self.assertIsNotNone(blocking)
+        self.assertEqual(blocking["field"], "currency")
+
+    def test_unresolved_unit_types_list_withholds_layout_and_spec_rows(self):
+        from mcp_server import wix_content
+
+        dispute = self._dispute("unit_types", structured_value="1 Bedroom",
+                                observed=["Studio", "2 Bedroom"])
+        dispute["claim"] = "unit type list conflict"
+        answer = self._resolution("unit_types", "fp-unit_types", "unresolved",
+                                  reason="typologies disagree")
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "resolved_unknown")
+        self.assertIn("unit_types", listing_review.withheld_dispute_fields("d"))
+        effective, removed = listing_review.apply_omissions(
+            {"dev_slug": "d", "structured": {
+                "property_type": "Condo", "subject_kind": "development",
+                "unit_types": "1 Bedroom", "bedrooms_min": 1, "bedrooms_max": 2,
+            }},
+            {"decision": "approve", "fields": []},
+        )
+        self.assertIn("unit_types", removed)
+        self.assertNotIn("unit_types", effective["structured"])
+        specs = wix_content.ensure_property_fact_bullets(
+            "<p>Demo</p>", effective["structured"],
+            include_financial=False, property_type="Condo",
+        )
+        self.assertIn("Bedrooms:</strong> N/A", specs)
+        self.assertNotIn("1 Bedroom", specs)
+
+    def test_unresolved_amenities_list_is_withheld_from_the_payload(self):
+        from mcp_server import wix_content
+
+        dispute = self._dispute("amenities", structured_value=["pool", "gym"],
+                                observed=["bowling"])
+        dispute["claim"] = "the amenities list is not established"
+        answer = self._resolution("amenities", "fp-amenities", "unresolved",
+                                  reason="no amenity list in sources")
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "resolved_unknown")
+        effective, removed = listing_review.apply_omissions(
+            {"dev_slug": "d", "structured": {
+                "property_type": "Condo", "subject_kind": "development",
+                "amenities": ["pool", "gym"],
+            }},
+            {"decision": "approve", "fields": []},
+        )
+        self.assertIn("amenities", removed)
+        source = wix_content.legacy_source_payload(
+            {"slug": "d", "name": "D", "location": "Tulum", "zone": "Region 15",
+             "status": "Presale", "property_type": "Condo"},
+            effective,
+        )
+        self.assertEqual(source["amenities_list"], [])
+
+    def test_a_zone_dispute_corrects_the_display_neighbourhood_from_a_quote(self):
+        from mcp_server import copy_review
+
+        self.text_path.write_text(
+            self.DOC_TEXT + " Colonia Gonzalo Guerrero, Playa del Carmen.",
+            encoding="utf-8",
+        )
+        dispute = self._dispute("zone", structured_value="Centro",
+                                observed=["Gonzalo Guerrero"])
+        dispute["claim"] = "the copy names Gonzalo Guerrero, structured zone is Centro"
+        answer = self._resolution(
+            "zone", "fp-zone", "corrected",
+            supported_value="Gonzalo Guerrero",
+            quote="Colonia Gonzalo Guerrero, Playa del Carmen.",
+            evidence={"name": "brochure.pdf"},
+            reason="the source places the development in Gonzalo Guerrero",
+            prose_action="regenerate",
+        )
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        payload = operations_service.build_mcp_generated_payload("d")
+        self.assertEqual(payload["development"]["zone"], "Gonzalo Guerrero")
+        self.assertEqual(payload["structured"]["zone"], "Gonzalo Guerrero")
+        self.assertTrue(copy_review._correction_reached_payload(
+            payload["structured"], "zone", "Gonzalo Guerrero"))
+
+    def test_a_text_correction_does_not_need_its_digits_in_the_quote(self):
+        self.text_path.write_text(
+            self.DOC_TEXT + " Typologies include studios, one and two bedrooms and penthouses.",
+            encoding="utf-8",
+        )
+        dispute = self._dispute("unit_types", structured_value="1 Bedroom",
+                                observed=["Studio", "2 Bedroom", "Penthouses"])
+        dispute["claim"] = "unit types omit penthouses"
+        answer = self._resolution(
+            "unit_types", "fp-unit_types", "corrected",
+            supported_value="Studio, 1 Bedroom, 2 Bedrooms, Suite, Penthouses",
+            quote="Typologies include studios, one and two bedrooms and penthouses.",
+            evidence={"name": "brochure.pdf"},
+            reason="the typologies include penthouses",
+            prose_action="regenerate",
+        )
+        result, _ = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        payload = operations_service.build_mcp_generated_payload("d")
+        self.assertEqual(payload["structured"]["unit_types"],
+                         "Studio, 1 Bedroom, 2 Bedrooms, Suite, Penthouses")
 
 
 class DisputeCountRangeTest(DisputeResolutionTest):

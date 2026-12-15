@@ -285,6 +285,15 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
             structured[field] = value
             if field == "delivery":
                 payload.setdefault("development", {})["delivery"] = value
+            if field == "zone":
+                development = payload.setdefault("development", {})
+                development["zone"] = value
+                try:
+                    from . import places
+                    geo_dev = {**(_dev(dev_slug) or {}), "zone": value}
+                    payload["geography"] = places.geography(geo_dev, structured)
+                except Exception:  # noqa: BLE001 - geography view is derived
+                    pass
         corrections[field] = {
             "value": value, "quote": correction.get("quote"),
             "document": (correction.get("evidence") or {}).get("name"),
@@ -3016,11 +3025,25 @@ def complete_mcp_publication(job: dict) -> dict:
     candidate = draft["effective_payload"]
     adjudications = 0
     settled: list[dict] = []
+    withheld_unknown: set[str] = set()
+
+    def _dispute_fps(items):
+        return {
+            str(item.get("fingerprint") or copy_review.dispute_fingerprint(item))
+            for item in items if isinstance(item, dict)
+        }
+
     while True:
         review = assert_publishable(
             job["dev_slug"], candidate, actor=actor,
             allow_incomplete_review=incomplete, override_reason=override)
         published_payload = review.get("effective_payload") or candidate
+        if review.get("decision") == "operator_override":
+            # An override skips the stored decision but never un-withholds a
+            # fact the dispute path resolved as unknown.
+            published_payload, _ = listing_review.apply_omissions(
+                published_payload, {"decision": "approve", "fields": []},
+                dev_slug=job["dev_slug"])
         try:
             generated_content = ensure_approved_copy(
                 job["dev_slug"], payload=published_payload,
@@ -3031,14 +3054,36 @@ def complete_mcp_publication(job: dict) -> dict:
                 {"findings": exc.findings, "blockers": exc.blockers})
             if not disputes:
                 raise
+            blocking_disputes = [
+                dispute for dispute in disputes
+                if listing_review.dispute_field_blocks(dispute.get("field"))
+            ]
             if adjudications >= 2:
-                raise PublicationFactDispute(
-                    exc.dev_slug, exc.findings, exc.blockers,
-                    resolutions=None,
-                    reason="the dispute budget for this publication was exhausted") from exc
+                if blocking_disputes:
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=None,
+                        reason="the dispute budget for this publication was exhausted") from exc
+                fps = _dispute_fps(disputes)
+                if fps and fps <= withheld_unknown:
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=None,
+                        reason=("the dispute budget for this publication was exhausted; "
+                                "the withheld fact still produced a finding")) from exc
+                # Transparency policy (owner decision 2026-12-15): an unresolved
+                # fact field is withheld (N/A / N/D) and the listing publishes.
+                listing_review.record_unknown_disputes(
+                    job["dev_slug"], disputes,
+                    reason="adjudication budget exhausted; field withheld as unknown")
+                withheld_unknown |= fps
+                candidate = build_mcp_generated_payload(job["dev_slug"])
+                settled = []
+                continue
             outcome = listing_review.resolve_disputes(job["dev_slug"], disputes)
             adjudications += 1
             status = outcome.get("status")
+            resolutions = outcome.get("resolutions") or []
             if status == "unavailable":
                 raise
             if status in ("corrected", "scope_split") and (
@@ -3055,19 +3100,45 @@ def complete_mcp_publication(job: dict) -> dict:
                 settled = []
                 continue
             if status == "confirmed":
-                settled = settled + (outcome.get("resolutions") or [])
+                settled = settled + resolutions
                 continue
-            if status == "needs_evidence":
-                # Transparency policy (owner decision 2026-12-15): a fact the
-                # evidence cannot establish is unknown, not a blocker. The
-                # dispute withholds the field (rendered N/A / N/D) and the copy
-                # is regenerated without the claim.
+            if status in ("needs_evidence", "resolved_unknown"):
+                # A fact the evidence cannot establish is unknown, not a blocker.
+                # The dispute withholds the field (rendered N/A / N/D) and the
+                # copy is regenerated without the claim; confirmed facts from
+                # the same round still guide any prose repair.
+                settled = ([item for item in resolutions
+                            if item.get("outcome") == "confirmed"]
+                           + [item for item in settled if item not in resolutions])
+                candidate = build_mcp_generated_payload(job["dev_slug"])
+                continue
+            if status in ("unresolved", "refused"):
+                blocking = [
+                    item for item in resolutions
+                    if listing_review.dispute_field_blocks(item.get("field"))
+                ]
+                if blocking or blocking_disputes:
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=resolutions,
+                        reason=outcome.get("reason")) from exc
+                fps = _dispute_fps(disputes)
+                if fps and fps <= withheld_unknown:
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=resolutions,
+                        reason=outcome.get("reason")) from exc
+                listing_review.record_unknown_disputes(
+                    job["dev_slug"], disputes,
+                    reason=outcome.get("reason")
+                    or "adjudication ended unresolved; field withheld as unknown")
+                withheld_unknown |= fps
                 candidate = build_mcp_generated_payload(job["dev_slug"])
                 settled = []
                 continue
             raise PublicationFactDispute(
                 exc.dev_slug, exc.findings, exc.blockers,
-                resolutions=outcome.get("resolutions"),
+                resolutions=resolutions,
                 reason=outcome.get("reason")) from exc
     targets = _publication_delivery_targets(
         job["dev_slug"], published_payload,

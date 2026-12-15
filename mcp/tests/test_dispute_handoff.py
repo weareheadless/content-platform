@@ -261,6 +261,95 @@ class PublicationDisputeLoopTest(_Fixture):
                 operations_service.complete_mcp_publication(self._job())
         resolve.assert_not_called()
 
+    def test_an_unresolved_fact_dispute_is_withheld_and_published(self):
+        dispute = self._dispute("bathrooms")
+        resolutions = [{"field": "bathrooms", "outcome": "unresolved",
+                        "prose_action": "withhold", "reason": "sources disagree",
+                        "dispute_fingerprint": "fp-bathrooms"}]
+        outcome = {"status": "unresolved", "committed": False,
+                   "resolutions": resolutions, "input_hash": "h", "attempts": 1,
+                   "reused": False, "reason": "sources disagree"}
+        with mock.patch.object(
+                operations_service, "ensure_approved_copy",
+                side_effect=[_blocked(dispute), BUNDLE]) as gate, \
+             mock.patch.object(listing_review, "resolve_disputes",
+                               return_value=outcome), \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value=CORRECTED_PAYLOAD):
+            result = operations_service.complete_mcp_publication(self._job())
+
+        self.assertEqual(gate.call_count, 2)
+        self.assertEqual(self._revision_count(), 1)
+        self.assertEqual(
+            db.get_listing_dispute(SLUG, "fp-bathrooms")["status"],
+            "resolved_unknown")
+        self.assertIsNone(db.open_listing_dispute(SLUG))
+        payload = result["publication_revision"]["payload"]
+        self.assertNotIn("bathrooms", payload["structured"])
+        self.assertIn("bathrooms", payload["_review_omitted_fields"])
+
+    def test_an_unresolved_identity_dispute_still_blocks(self):
+        dispute = self._dispute("currency")
+        resolutions = [{"field": "currency", "outcome": "refused",
+                        "prose_action": "withhold", "reason": "currency mismatch",
+                        "dispute_fingerprint": "fp-currency"}]
+        outcome = {"status": "refused", "committed": False,
+                   "resolutions": resolutions, "input_hash": "h", "attempts": 1,
+                   "reused": False, "reason": "currency mismatch"}
+        with mock.patch.object(
+                operations_service, "ensure_approved_copy",
+                side_effect=_blocked(dispute)), \
+             mock.patch.object(listing_review, "resolve_disputes",
+                               return_value=outcome):
+            with self.assertRaises(operations_service.PublicationFactDispute):
+                operations_service.complete_mcp_publication(self._job())
+        self.assertEqual(self._revision_count(), 0)
+
+    def test_budget_exhausted_non_identity_dispute_is_withheld_and_published(self):
+        dispute = self._dispute("bathrooms")
+        resolutions = [{"field": "bathrooms", "outcome": "confirmed",
+                        "prose_action": "repair", "reason": "fact confirmed",
+                        "dispute_fingerprint": "fp-bathrooms"}]
+        outcome = {"status": "confirmed", "committed": False,
+                   "resolutions": resolutions, "input_hash": "h", "attempts": 1,
+                   "reused": False, "reason": "confirmed"}
+        with mock.patch.object(
+                operations_service, "ensure_approved_copy",
+                side_effect=[_blocked(dispute), _blocked(dispute),
+                             _blocked(dispute), BUNDLE]) as gate, \
+             mock.patch.object(listing_review, "resolve_disputes",
+                               return_value=outcome), \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value=CORRECTED_PAYLOAD):
+            result = operations_service.complete_mcp_publication(self._job())
+
+        self.assertEqual(gate.call_count, 4)
+        self.assertEqual(self._revision_count(), 1)
+        self.assertEqual(
+            db.get_listing_dispute(SLUG, "fp-bathrooms")["status"],
+            "resolved_unknown")
+        self.assertIsNone(db.open_listing_dispute(SLUG))
+        payload = result["publication_revision"]["payload"]
+        self.assertNotIn("bathrooms", payload["structured"])
+        self.assertIn("bathrooms", payload["_review_omitted_fields"])
+
+    def test_budget_exhausted_identity_dispute_still_blocks(self):
+        dispute = self._dispute("currency")
+        resolutions = [{"field": "currency", "outcome": "confirmed",
+                        "prose_action": "repair", "reason": "still blocked",
+                        "dispute_fingerprint": "fp-currency"}]
+        outcome = {"status": "confirmed", "committed": False,
+                   "resolutions": resolutions, "input_hash": "h", "attempts": 1,
+                   "reused": False, "reason": "confirmed"}
+        with mock.patch.object(
+                operations_service, "ensure_approved_copy",
+                side_effect=_blocked(dispute)), \
+             mock.patch.object(listing_review, "resolve_disputes",
+                               return_value=outcome):
+            with self.assertRaises(operations_service.PublicationFactDispute):
+                operations_service.complete_mcp_publication(self._job())
+        self.assertEqual(self._revision_count(), 0)
+
 
 class DisputedRevisionGuardTest(_Fixture):
     def test_dispatch_refuses_a_revision_while_a_dispute_is_open(self):

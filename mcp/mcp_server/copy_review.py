@@ -50,9 +50,9 @@ from .listing_review import ReviewError, ReviewInvalid, ReviewUnavailable
 
 log = logging.getLogger(__name__)
 
-COPY_REVIEW_VERSION = "copy-review-2"
-EDITOR_PROMPT_VERSION = "copy-editor-2"
-REPAIR_PROMPT_VERSION = "copy-repair-3"
+COPY_REVIEW_VERSION = "copy-review-3"
+EDITOR_PROMPT_VERSION = "copy-editor-3"
+REPAIR_PROMPT_VERSION = "copy-repair-4"
 
 # The blocks a listing publishes. Absent blocks are simply not produced;
 # `developer_profile_html` and `notice` are optional because dedicated generators own them.
@@ -308,8 +308,8 @@ def _price_display_fact(payload: dict) -> dict | None:
     return fact
 
 
-def _omitted_fact_names(payload: dict) -> set[str]:
-    """Fields a review omitted or a `needs_evidence` dispute withheld."""
+def _omitted_fact_names(payload: dict, dev_slug: str | None = None) -> set[str]:
+    """Fields a review omitted or an unknown/needs_evidence dispute withheld."""
     names: set[str] = set()
     structured = payload.get("structured") if isinstance(payload, dict) else None
     containers = [payload, structured]
@@ -323,14 +323,14 @@ def _omitted_fact_names(payload: dict) -> set[str]:
             key = listing_review._canonical_field_name(item)
             if key:
                 names.add(key)
-    dev_slug = None
-    if isinstance(payload, dict):
-        dev_slug = payload.get("dev_slug")
-    if not dev_slug and isinstance(structured, dict):
-        dev_slug = structured.get("dev_slug")
-    if dev_slug:
+    slug = str(dev_slug or "").strip()
+    if not slug and isinstance(payload, dict):
+        slug = str(payload.get("dev_slug") or "").strip()
+    if not slug and isinstance(structured, dict):
+        slug = str(structured.get("dev_slug") or "").strip()
+    if slug:
         try:
-            names |= set(listing_review.withheld_dispute_fields(dev_slug))
+            names |= set(listing_review.withheld_dispute_fields(slug))
         except Exception:  # noqa: BLE001 - additive; never break review
             pass
     try:
@@ -350,7 +350,7 @@ def _drop_unproven_rows(text: str) -> str:
         r"(?i)\b[^:<>\n]{1,30}\s*[:=]\s*(?:N/A|N/D)\b", " ", str(text or ""))
 
 
-def _structured_facts(payload: dict) -> dict:
+def _structured_facts(payload: dict, dev_slug: str | None = None) -> dict:
     """The facts the prose must not contradict, in the editor prompt's vocabulary."""
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
@@ -388,7 +388,7 @@ def _structured_facts(payload: dict) -> dict:
         for key in ("price", "size_m2", "bedrooms", "bathrooms"):
             if not facts.get(key) and typed.get(key) is not None:
                 facts[key] = typed[key]
-    omitted = _omitted_fact_names(payload)
+    omitted = _omitted_fact_names(payload, dev_slug)
     if omitted:
         for field, keys in _RANGES:
             if field in omitted or any(key in omitted for key in keys):
@@ -773,7 +773,8 @@ def _fact_conflict_findings(block: str, text: str, facts: dict, sources: list[di
     return findings
 
 
-def _deterministic_findings(payload: dict, sources: list[dict], bundle: dict) -> list[dict]:
+def _deterministic_findings(payload: dict, sources: list[dict], bundle: dict,
+                            dev_slug: str | None = None) -> list[dict]:
     """The checks that need no judgement, only a measurement."""
     findings: list[dict] = []
     es = _es_dict(bundle)
@@ -804,7 +805,7 @@ def _deterministic_findings(payload: dict, sources: list[dict], bundle: dict) ->
                 "instruction": ("write a complete description from the evidence; a caption, slogan "
                                 "or label is not an overview"),
                 "evidence_ref": "structured", "source": "check"})
-    facts = _structured_facts(payload)
+    facts = _structured_facts(payload, dev_slug)
     allowed = _allowed_numbers(payload, sources, bundle)
     converted = _area_conversions(facts, sources)
     for block in _present_blocks(bundle):
@@ -876,6 +877,9 @@ RULES:
 SUBJECT AND STRUCTURED FACTS
 {facts}
 
+WITHHELD / UNPROVEN FACTS (the evidence cannot establish these; never state a value or claim for them — N/A / N/D rows and omission are correct)
+{withheld}
+
 PUBLIC LISTING BLOCKS (these exact words will be published)
 {blocks}
 
@@ -892,6 +896,8 @@ EDITOR FINDINGS
 {conflicts}
 SETTLED FACTS
 {settled}
+WITHHELD / UNPROVEN FACTS (do not state a value or claim for these; use N/A / N/D or omit them)
+{withheld}
 SUBJECT AND STRUCTURED FACTS
 {facts}
 
@@ -917,6 +923,10 @@ _STRUCTURED_FIELD_PATTERNS = (
     ("size_m2", re.compile(r"size_m2|built area|área construida|area construida", re.I)),
     ("lot_area_m2", re.compile(r"lot_area_m2|lot area|área de terreno|area de terreno", re.I)),
     ("delivery", re.compile(r"delivery|entrega", re.I)),
+    ("zone", re.compile(r"\bzone\b|\bzona\b|colonia|neighbo(?:u)?rhood", re.I)),
+    ("city", re.compile(r"\bcity\b|ciudad", re.I)),
+    ("slug", re.compile(r"\bslug\b", re.I)),
+    ("sale_status", re.compile(r"sale[_ ]?status|estado de venta", re.I)),
     ("listing_type", re.compile(r"listing[_ ]type", re.I)),
     ("currency", re.compile(r"currency", re.I)),
     ("amenities", re.compile(r"amenities|amenidades", re.I)),
@@ -924,6 +934,87 @@ _STRUCTURED_FIELD_PATTERNS = (
     ("garage_spaces", re.compile(r"garage[_ ]spaces?|parking", re.I)),
     ("price", re.compile(r"price[_ ]range|\bprice\b", re.I)),
 )
+
+# Spec rows (and the meta area range) are generated from structured facts, so a
+# finding against those words is a contradiction between the generated public
+# text and the structured fact, not prose a writer can rewrite. Map the finding
+# back to the structured field whose value produced it.
+_GENERATED_SPEC_LABELS = (
+    ("lot_area_m2", re.compile(
+        r"(?i)\b(?:lot\s+area|área\s+de\s+terreno|area\s+de\s+terreno|"
+        r"área\s+del\s+terreno|terreno|lote)\b")),
+    ("size_m2", re.compile(r"(?i)\b(?:area|área|superficie|built\s+area|size)\b")),
+    ("unit_types", re.compile(
+        r"(?i)\b(?:layout|distribuci[oó]n|tipolog[íi]as?|unit\s+types?|unit\s+mix)\b")),
+    ("bedrooms", re.compile(r"(?i)\b(?:bedrooms?|rec[aá]maras?)\b")),
+    ("bathrooms", re.compile(r"(?i)\b(?:bathrooms?|ba[ñn]os?)\b")),
+    ("parking", re.compile(
+        r"(?i)\b(?:garage\s+spaces?|parking\s+spaces?|estacionamientos?|parking)\b")),
+    ("delivery", re.compile(r"(?i)\b(?:delivery|entrega)\b")),
+)
+_GENERATED_BLOCKS = {"amenities_html", "meta_description", "seo_title"}
+_GENERATED_ROW_CONTEXT = re.compile(
+    r"(?i)\b(?:row|rows|fila|filas|spec|specs|specification|specifications|"
+    r"especificaci[oó]n|bullet|field|label|range|rango)\b|[:=]")
+_AREA_UNIT_TEXT = re.compile(r"(?i)\b(?:area|área|superficie|size|m2|m²|sqm|range|rango)\b")
+
+
+def _bounds_numbers(value) -> list[float]:
+    if isinstance(value, (list, tuple)):
+        return [float(item) for item in value if isinstance(item, (int, float))
+                and not isinstance(item, bool)]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return [float(value)]
+    return []
+
+
+def _numbers_overlap(numbers: list[float], bounds) -> bool:
+    wanted = _bounds_numbers(bounds)
+    if not numbers or not wanted:
+        return False
+    return any(abs(number - bound) <= 0.05
+               for number in numbers for bound in wanted)
+
+
+def _generated_finding_field(finding: dict, facts: dict) -> str | None:
+    """The structured field whose code-generated text a finding names.
+
+    Only code-generated blocks are considered: the property-spec rows in
+    amenities_html / es.amenities_html and the area range in the SEO metadata.
+    A prose complaint about those blocks that does not identify a generated
+    structured fact is left to the writer.
+    """
+    block = _block_key(str(finding.get("block") or ""))
+    if block not in _GENERATED_BLOCKS:
+        return None
+    text = (" ".join(str(finding.get("problem") or "").split()) + " "
+            + " ".join(str(finding.get("instruction") or "").split())).strip()
+    numbers = [abs(value) for value in _numbers_in_text(text)]
+    if block in {"meta_description", "seo_title"}:
+        bounds = facts.get("size_m2")
+        if (bounds and _numbers_overlap(numbers, bounds)
+                and _AREA_UNIT_TEXT.search(text)
+                and "size_m2" in facts and listing_review._dispute_field_allowed("size_m2")):
+            return "size_m2"
+        return None
+    for field, pattern in _GENERATED_SPEC_LABELS:
+        if field not in facts or not listing_review._dispute_field_allowed(field):
+            continue
+        match = pattern.search(text)
+        if not match:
+            continue
+        bounds = facts.get(field)
+        window = text[max(0, match.start() - 50):match.end() + 50]
+        row_context = bool(_GENERATED_ROW_CONTEXT.search(window))
+        number_match = _numbers_overlap(numbers, bounds)
+        if row_context and (number_match or field in {"unit_types", "delivery"}
+                            or bool(re.search(r"(?i)\b(?:row|rows|fila|filas|spec|"
+                                              r"specs|especificaci[oó]n|bullet)\b",
+                                              window))):
+            return field
+        if number_match and (field != "size_m2" or _AREA_UNIT_TEXT.search(text)):
+            return field
+    return None
 
 
 def _structured_fact_session_value(facts: dict, field: str):
@@ -980,7 +1071,8 @@ def _correction_reached_payload(structured: dict, field, supported) -> bool:
             == json.dumps(supported, sort_keys=True, default=str))
 
 
-def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
+def _classify_structured_conflict(finding: dict, payload: dict,
+                                  dev_slug: str | None = None) -> dict:
     """Make a structured-fact contradiction a dispute even when the model omitted the code.
 
     The editor is asked to mark a fact conflict itself. When it instead describes
@@ -998,7 +1090,7 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
         # A field with no evidence-backed correction path stays a copy repair.
         for key in ("code", "dispute", "field"):
             finding.pop(key, None)
-    facts = _structured_facts(payload)
+    facts = _structured_facts(payload, dev_slug)
     problem = str(finding.get("problem") or "")
     # The problem statement carries the contradiction; the instruction can
     # mention a field only as context for a plain prose complaint.
@@ -1037,16 +1129,38 @@ def _classify_structured_conflict(finding: dict, payload: dict) -> dict:
             facts.get("amenities"), [], [], "development",
             [finding.get("evidence_ref")] if finding.get("evidence_ref") else [])
         return finding
+    generated = _generated_finding_field(finding, facts)
+    if generated:
+        finding["code"] = "fact_conflict"
+        finding["field"] = generated
+        finding["dispute"] = _make_dispute(
+            generated, problem, finding.get("block") or "",
+            _structured_fact_session_value(facts, generated), [], [],
+            "unit" if facts.get("subject_kind") == "unit" else "development",
+            [finding.get("evidence_ref")] if finding.get("evidence_ref") else [])
+        return finding
     return finding
 
 
-def _editor_prompt(payload: dict, sources: list[dict], bundle: dict) -> str:
+def _withheld_note(payload: dict, dev_slug: str | None = None) -> str:
+    names = sorted(_omitted_fact_names(payload, dev_slug))
+    if not names:
+        return "(none)"
+    return (", ".join(names)
+            + " — the evidence cannot establish these facts; never state a value "
+              "or claim for them; N/A / N/D rows and omission are correct.")
+
+
+def _editor_prompt(payload: dict, sources: list[dict], bundle: dict,
+                   dev_slug: str | None = None) -> str:
     blocks = []
     for block in _present_blocks(bundle):
         text = str(_block_value(bundle, block) or "").strip()
         blocks.append(f"--- BLOCK: {block}\n{text[:MAX_BLOCK_CHARS]}")
     return EDITOR_PROMPT.format(
-        facts=json.dumps(_structured_facts(payload), ensure_ascii=False, indent=1, default=str),
+        facts=json.dumps(_structured_facts(payload, dev_slug),
+                         ensure_ascii=False, indent=1, default=str),
+        withheld=_withheld_note(payload, dev_slug),
         blocks="\n\n".join(blocks) or "(no public blocks)",
         evidence=_render_evidence(sources))
 
@@ -1071,8 +1185,9 @@ def _conflict_note(block: str, current: str, facts: dict, sources: list[dict]) -
 
 
 def _repair_prompt(payload: dict, sources: list[dict], block: str, current: str,
-                   findings: list[dict], settled: list[dict] | None = None) -> str:
-    facts = _structured_facts(payload)
+                   findings: list[dict], settled: list[dict] | None = None,
+                   dev_slug: str | None = None) -> str:
+    facts = _structured_facts(payload, dev_slug)
     return REPAIR_PROMPT.format(
         block=block, current=str(current or "").strip()[:MAX_BLOCK_CHARS],
         findings="\n".join(f"- {item['problem']} FIX: {item['instruction']}"
@@ -1081,6 +1196,7 @@ def _repair_prompt(payload: dict, sources: list[dict], block: str, current: str,
         settled="\n".join(f"- {item['field']} = {json.dumps(item.get('supported_value'), ensure_ascii=False)}; "
                           "the source confirms this; correct the copy to agree"
                           for item in (settled or [])) or "(none)",
+        withheld=_withheld_note(payload, dev_slug),
         facts=json.dumps(facts, ensure_ascii=False, indent=1, default=str),
         evidence=_render_evidence(sources),
         language="Spanish" if block.startswith("es.") else "English",
@@ -1264,17 +1380,26 @@ def _ask_writer(complete, prompt: str) -> tuple[str | None, dict]:
     return _model_text(prompt, json_mode=False)
 
 
-def _write_missing_block(complete, dev: dict, payload: dict, block: str) -> tuple[str | None, dict]:
-    """A Spanish block the bundle does not carry has nothing to repair: write it once.
+def _write_missing_block(complete, dev: dict, payload: dict, block: str,
+                         bundle: dict | None = None) -> tuple[str | None, dict]:
+    """Write (or regenerate) one Spanish block from the source facts.
 
-    The section writer that owns the block (and the evidence it quotes) is the one in
-    `wix_translation`; this only hands it the gate's model callable and converts a writer failure
-    into "no replacement", which withholds the block instead of publishing unverified text.
+    A block the bundle does not carry has nothing to repair; a block whose bounded
+    repair was rejected, or that still fails the re-check, is regenerated once from
+    the approved English block plus the source facts by the section writer that owns
+    it in `wix_translation`. A writer failure becomes "no replacement", which
+    withholds the block instead of publishing unverified text.
     """
     from . import wix_translation
 
+    english = None
+    if isinstance(bundle, dict):
+        value = bundle.get(_block_key(block))
+        if isinstance(value, str) and value.strip():
+            english = value
     try:
-        text = wix_translation.generate_block(block, dev, payload, generate=complete)
+        text = wix_translation.generate_block(
+            block, dev, payload, generate=complete, english_block=english)
     except wix_translation.WixTranslationError as exc:
         log.warning("copy review: the Spanish writer could not produce %s (%s)",
                     block, str(exc)[:300])
@@ -1507,7 +1632,7 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
     bundle = copy.deepcopy(generated)
     budget = {"editor_calls": 0, "repair_calls": 0, "recheck_calls": 0, "rounds": 1,
               "model_calls": 0}
-    findings: list[dict] = _deterministic_findings(payload, sources, bundle)
+    findings: list[dict] = _deterministic_findings(payload, sources, bundle, dev_slug)
     for finding in findings:
         finding.setdefault("repairable", True)
         finding.setdefault("round", 1)
@@ -1516,7 +1641,7 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
     warnings: list[dict] = []
 
     editor_findings, model_meta = _editor_round(
-        complete, _editor_prompt(payload, sources, bundle), budget, dev_slug)
+        complete, _editor_prompt(payload, sources, bundle, dev_slug), budget, dev_slug)
     present = set(_present_blocks(bundle))
     for finding in editor_findings:
         # Only published words can be defective: a finding about a block the bundle does not carry
@@ -1526,7 +1651,7 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
                         dev_slug, finding["block"])
             continue
         finding.update(repairable=True, round=1, resolved=False)
-        _classify_structured_conflict(finding, payload)
+        _classify_structured_conflict(finding, payload, dev_slug)
         if finding.get("code") == "fact_conflict":
             finding["repairable"] = False
         findings.append(finding)
@@ -1557,7 +1682,7 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
             settled_value = resolution.get("supported_value")
             if settled_value is None:
                 settled_value = _structured_fact_session_value(
-                    _structured_facts(payload), dispute.get("field") or "")
+                    _structured_facts(payload, dev_slug), dispute.get("field") or "")
             finding["_settled_fact"] = {"field": dispute.get("field"),
                                          "supported_value": settled_value}
         elif outcome == "confirmed" and action == "keep":
@@ -1583,9 +1708,10 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
     # published. A defect the re-check names for the first time gets its own repair and one final
     # editor pass — the loop below is the whole budget, and `MAX_EDITOR_CALLS` ends it.
     allowed = _allowed_numbers(payload, sources, bundle)
-    facts = _structured_facts(payload)
+    facts = _structured_facts(payload, dev_slug)
     converted = _area_conversions(facts, sources)
     repairs: dict[str, int] = {}
+    regenerated: set[str] = set()
     round_no = 1
     # Every repair is followed by an editor call that judges it: the loop only runs while an editor
     # call is left, so no unjudged text can be published and the review always terminates.
@@ -1597,26 +1723,47 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
                 continue
             if repairs.get(block, 0) >= MAX_BLOCK_REPAIRS:
                 continue
+            if block.startswith("es.") and block in regenerated:
+                continue
             reparable.setdefault(block, []).append(finding)
         if not reparable:
             break
         repaired: list[str] = []
         for block, block_findings in reparable.items():
             current = _block_value(bundle, block)
-            if isinstance(current, str) and current.strip():
-                relevant = [f["_settled_fact"] for f in block_findings if f.get("_settled_fact")]
-                text, meta = _ask_writer(complete, _repair_prompt(
-                    payload, sources, block, current, block_findings, relevant))
-            elif block.startswith("es."):
-                text, meta = _write_missing_block(complete, dev_row, payload, block)
-            else:
+            current_text = current if isinstance(current, str) and current.strip() else ""
+            if not current_text and not block.startswith("es."):
                 # An absent English block cannot be withheld or repaired here; its finding stands.
                 continue
-            budget["repair_calls"] += 1
-            budget["model_calls"] += 1
-            repairs[block] = repairs.get(block, 0) + 1
-            model_meta = meta or model_meta
-            if text is not None and _repair_acceptable(block, text, current or "", allowed,
+            regen = (block.startswith("es.") and block not in regenerated
+                     and (not current_text or repairs.get(block, 0) >= 1))
+            text, meta = None, {}
+            if current_text and not regen:
+                relevant = [f["_settled_fact"] for f in block_findings if f.get("_settled_fact")]
+                text, meta = _ask_writer(complete, _repair_prompt(
+                    payload, sources, block, current_text, block_findings, relevant,
+                    dev_slug))
+                budget["repair_calls"] += 1
+                budget["model_calls"] += 1
+                repairs[block] = repairs.get(block, 0) + 1
+                model_meta = meta or model_meta
+                if not (text is not None and _repair_acceptable(
+                        block, text, current_text, allowed, converted)):
+                    log.warning("copy review: %s repaired copy for %s was rejected",
+                                dev_slug, block)
+                    text = None
+                    if block.startswith("es.") and block not in regenerated:
+                        regen = True
+            if regen:
+                # Bounded Spanish repair was rejected, or the re-check still failed:
+                # regenerate the block once from the approved English block + sources.
+                text, meta = _write_missing_block(
+                    complete, dev_row, payload, block, bundle)
+                regenerated.add(block)
+                budget["repair_calls"] += 1
+                budget["model_calls"] += 1
+                model_meta = meta or model_meta
+            if text is not None and _repair_acceptable(block, text, current_text, allowed,
                                                        converted):
                 _set_block(bundle, block, text.strip())
                 repaired.append(block)
@@ -1629,27 +1776,43 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
         round_no += 1
         budget["rounds"] = round_no
         recheck, meta = _editor_round(
-            complete, _editor_prompt(payload, sources, bundle), budget, dev_slug)
+            complete, _editor_prompt(payload, sources, bundle, dev_slug), budget, dev_slug)
         model_meta = meta or model_meta
         present = set(_present_blocks(bundle))
         known = {(finding["block"], finding["problem"]) for finding in findings}
+        changed_blocks = set(repaired)
         for finding in recheck:
-            if (finding["block"], finding["problem"]) in known:
-                continue
             if finding["block"] not in present:
                 log.warning("copy review: %s editor named absent block %s; ignored",
                             dev_slug, finding["block"])
                 continue
+            key = (finding["block"], finding["problem"])
+            repairable = (repairs.get(finding["block"], 0) < MAX_BLOCK_REPAIRS
+                          and budget["editor_calls"] < MAX_EDITOR_CALLS
+                          and not (finding["block"].startswith("es.")
+                                   and finding["block"] in regenerated))
+            if key in known:
+                if finding["block"] not in changed_blocks:
+                    continue
+                # The editor repeated the same defect after the block changed:
+                # the repair/regeneration did not fix it, so the finding is open
+                # again rather than silently resolved.
+                existing = next((item for item in findings
+                                 if item["block"] == finding["block"]
+                                 and item["problem"] == finding["problem"]), None)
+                if existing is not None:
+                    existing.update(repairable=repairable, round=round_no,
+                                    resolved=False)
+                continue
             # A finding first named now still gets its one repair, as long as the block has not
-            # already used its repairs and an editor call is left to judge the result.
-            finding.update(repairable=(repairs.get(finding["block"], 0) < MAX_BLOCK_REPAIRS
-                                       and budget["editor_calls"] < MAX_EDITOR_CALLS),
-                           round=round_no, resolved=False)
-            _classify_structured_conflict(finding, payload)
+            # already used its repairs and an editor call is left to judge the result. A Spanish
+            # block that was already regenerated and still fails is blocked/withheld, not retried.
+            finding.update(repairable=repairable, round=round_no, resolved=False)
+            _classify_structured_conflict(finding, payload, dev_slug)
             if finding.get("code") == "fact_conflict":
                 finding["repairable"] = False
             findings.append(finding)
-            known.add((finding["block"], finding["problem"]))
+            known.add(key)
     budget["recheck_calls"] = max(budget["editor_calls"] - 1, 0)
 
     # Withhold what is still defective; never fill it in. A figure the evidence states that a

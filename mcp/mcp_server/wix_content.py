@@ -196,17 +196,21 @@ def _source_text(dev: dict, payload: dict) -> str:
               or structured.get("price_range") or development.get("price_range"))
     )
     aliases = _structured_aliases(structured)
-    for label, value in (
-        ("Catalog description", structured.get("description")),
-        ("Development summary", development.get("summary")),
-        ("Unit types", structured.get("unit_types")),
-        ("Monthly rent" if rental else "Price range", price_value),
-        ("Delivery", development.get("delivery") or structured.get("delivery")),
+    unproven = _withheld_spec_names(
+        structured=structured, payload=payload, dev_slug=dev.get("slug"))
+    for label, value, field in (
+        ("Catalog description", structured.get("description"), None),
+        ("Development summary", development.get("summary"), None),
+        ("Unit types", structured.get("unit_types"), "unit_types"),
+        ("Monthly rent" if rental else "Price range", price_value, None),
+        ("Delivery", development.get("delivery") or structured.get("delivery"), "delivery"),
         ("Amenities", ", ".join(str(item) for item in (structured.get("amenities") or []))
          if isinstance(structured.get("amenities") or [], list)
-         else str(structured.get("amenities") or "")),
-        ("Financing", structured.get("financing_plan")),
+         else str(structured.get("amenities") or ""), "amenities"),
+        ("Financing", structured.get("financing_plan"), None),
     ):
+        if field and field in unproven:
+            continue
         if value:
             pieces.append(f"{label}: {value}")
 
@@ -520,7 +524,8 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
     source = {
         "development_name": display_name,
         "city": dev.get("location") or development.get("location") or "",
-        "region": dev.get("zone") or development.get("zone") or structured.get("region") or "",
+        "region": (development.get("zone") or structured.get("zone")
+                   or dev.get("zone") or structured.get("region") or ""),
         "summary": summary,
         "details": details,
         "amenities_list": structured.get("amenities") or [],
@@ -571,6 +576,8 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
         "source_hash": _source_hash(dev, payload),
     }
     if spec_withheld:
+        if "amenities" in spec_withheld:
+            source["amenities_list"] = []
         if _spec_field_withheld(spec_withheld, _SPEC_SIZE_FIELDS):
             source.update({"size_m2_min": None, "size_m2_max": None})
         if _spec_field_withheld(spec_withheld, _SPEC_LOT_FIELDS):
@@ -610,7 +617,10 @@ def _source_hash(dev: dict, payload: dict) -> str:
     material = {
         "writer_version": wix_writer.WRITER_VERSION,
         "name": dev.get("name"), "location": dev.get("location"),
-        "zone": dev.get("zone"), "status": dev.get("status"),
+        "zone": ((payload.get("development") or {}).get("zone")
+                 or (payload.get("structured") or {}).get("zone")
+                 or dev.get("zone")),
+        "status": dev.get("status"),
         "property_type": dev.get("property_type"),
         "gmaps_url": dev.get("gmaps_url"),
         "gmaps_lat": dev.get("gmaps_lat"),
