@@ -172,12 +172,26 @@ class StructuralGateTest(_Base):
         answers = [
             _chat_response("not json"),
             _chat_response(ACCEPT),
+            _chat_response(ACCEPT),
         ]
         with mock.patch.object(llm_chain, "chat", side_effect=answers) as chat:
             _packet, decision = location_review.adjudicate(
                 db.get_development(self.slug), "key", [])
         self.assertEqual(decision["decision"], "accept")
-        self.assertEqual(chat.call_count, 2)
+        # repair retry + the independent confirming adjudication
+        self.assertEqual(chat.call_count, 3)
+
+    def test_an_unconfirmed_acceptance_is_no_location(self):
+        self._patch_inputs()
+        reject = {"decision": "reject", "place_id": None, "confidence": "high",
+                  "reason": "a different project", "quote": ""}
+        answers = [_chat_response(ACCEPT), _chat_response(reject)]
+        with mock.patch.object(llm_chain, "chat", side_effect=answers):
+            _packet, decision = location_review.adjudicate(
+                db.get_development(self.slug), "key", [])
+        self.assertEqual(decision["decision"], "reject")
+        self.assertIsNone(decision["place_id"])
+        self.assertIn("disagreed", decision["reason"])
 
     def test_invalid_after_one_repair_does_not_pin(self):
         self._patch_inputs()

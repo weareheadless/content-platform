@@ -38,7 +38,7 @@ from . import db
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "location-review-prompt-1"
+PROMPT_VERSION = "location-review-prompt-2"
 AGENT_NAME = "location-agent"
 PLACES_URL = "https://maps.googleapis.com/maps/api/place/textsearch/json"
 GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
@@ -671,6 +671,21 @@ def adjudicate(dev: dict, key: str, others: list[dict], *,
         return packet, cached
     try:
         decision, _meta = _run_model(packet)
+        if decision.get("decision") == "accept":
+            # In doubt, no location: an acceptance must be reproduced by a
+            # second independent adjudication choosing the same place.
+            second, _meta2 = _run_model(packet)
+            if not (second.get("decision") == "accept"
+                    and second.get("place_id") == decision.get("place_id")):
+                decision = {
+                    **decision, "decision": "reject", "place_id": None,
+                    "confidence": "low",
+                    "reason": ("two independent adjudications disagreed "
+                               f"(first: accept {decision.get('place_id')}; "
+                               f"second: {second.get('decision')} "
+                               f"{second.get('place_id')}: "
+                               f"{str(second.get('reason') or '')[:200]})"),
+                }
     except ProviderUnavailable as exc:
         return packet, {
             "unavailable": True,

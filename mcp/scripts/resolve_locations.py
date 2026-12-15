@@ -567,11 +567,16 @@ def main() -> int:
 
 
 def already_attempted() -> set[str]:
-    """Developments that already have a location review case, open or resolved."""
+    """Developments with an open location case (adjudicated through that case).
+
+    A development with no pin whose cases are all resolved (for example a pin
+    later withdrawn) is looked up again instead of being skipped forever.
+    """
     return {
         str(row[0]) for row in db.get_conn().execute(
             "SELECT DISTINCT dev_slug FROM catalog_review_cases "
-            "WHERE case_type IN ('location_proposed', 'location_unresolved') AND dev_slug IS NOT NULL"
+            "WHERE case_type IN ('location_proposed', 'location_unresolved') "
+            "AND status = 'open' AND dev_slug IS NOT NULL"
         )
     }
 
