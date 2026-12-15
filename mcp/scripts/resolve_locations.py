@@ -22,11 +22,16 @@ Usage:
     python scripts/resolve_locations.py --pending
     python scripts/resolve_locations.py --dev bellenty-villas
     python scripts/resolve_locations.py --apply --limit 25
+    python scripts/resolve_locations.py --adjudicate-open --dry-run --limit 25
     python scripts/resolve_locations.py --audit [--apply]
 
-Runs weekly from `reaiupdate/bin/launch_basetotal_sync.sh` for developments that
-have never been looked up (no pin, no review case). `--audit` is a one-off
-operator check, not part of the schedule: a saved location does not change.
+Candidate gathering stays code (Google Places and geocoding of source-stated
+addresses); the final accept/reject decision is made by the location AI agent
+(`mcp_server.location_review`). Runs weekly from
+`reaiupdate/bin/launch_basetotal_sync.sh` for developments that have never been
+looked up (no pin, no review case) and for open location cases whose input hash
+changed. `--audit` is a one-off operator check, not part of the schedule: a saved
+location does not change.
 """
 from __future__ import annotations
 
@@ -39,7 +44,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import db, operations_service  # noqa: E402
+from mcp_server import db, location_review, operations_service  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("resolve_locations")
@@ -400,25 +405,56 @@ def _resolve(dev: dict, key: str) -> dict:
                                                 "quote": found["address"] or found["km"]}}
 
 
+def open_location_cases() -> dict[str, list[dict]]:
+    """Open location review cases grouped by development slug."""
+    rows = db.get_conn().execute(
+        """SELECT * FROM catalog_review_cases
+           WHERE status='open'
+             AND case_type IN ('location_proposed', 'location_unresolved')
+             AND dev_slug IS NOT NULL
+           ORDER BY updated_at, id"""
+    ).fetchall()
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        item = dict(row)
+        grouped.setdefault(str(item["dev_slug"]), []).append(item)
+    return grouped
+
+
+def _cases_for(slug: str) -> list[dict]:
+    return [
+        case for case in db.list_review_cases(status="open", dev_slug=slug, limit=200)
+        if case.get("case_type") in location_review.LOCATION_CASE_TYPES
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dev", action="append", metavar="SLUG")
     parser.add_argument("--pending", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the decision per slug and write nothing")
+    parser.add_argument("--adjudicate-open", action="store_true",
+                        help="adjudicate open location_proposed/location_unresolved "
+                             "cases (never developments that already have a pin)")
     parser.add_argument("--audit", action="store_true",
                         help="check saved pins against the same rules; with --apply, "
                              "move a failing automatic pin to review")
     args = parser.parse_args()
 
+    all_devs = db.list_developments(limit=100_000)
     others = [
         {"slug": d["slug"], "name": d.get("name"), "gmaps_lat": d.get("gmaps_lat"),
-         "gmaps_lng": d.get("gmaps_lng")}
-        for d in db.list_developments(limit=100_000)
+         "gmaps_lng": d.get("gmaps_lng"), "parent_slug": d.get("parent_slug"),
+         "lifecycle_state": d.get("lifecycle_state")}
+        for d in all_devs
     ]
     if args.audit:
         return audit(others, apply=args.apply)
 
+    open_cases_map = open_location_cases()
     if args.dev:
         devs = []
         for slug in args.dev:
@@ -426,15 +462,38 @@ def main() -> int:
             if not dev:
                 raise SystemExit(f"unknown development: {slug}")
             devs.append(dev)
+    elif args.adjudicate_open:
+        devs = []
+        for slug in open_cases_map:
+            dev = db.get_development(slug)
+            if not dev or dev.get("lifecycle_state") != "active":
+                continue
+            if dev.get("gmaps_lat") is not None or dev.get("gmaps_lng") is not None:
+                continue
+            devs.append(dev)
+        if args.limit:
+            devs = devs[: args.limit]
     else:
-        # A location does not move. A development is looked up once: one with a
-        # pin is never re-checked, and one already proposed or escalated waits
-        # for a person instead of being searched again every week.
+        # Weekly run: (a) active developments without a pin and without any
+        # location case, plus (b) open location cases (their input hash decides
+        # inside the loop whether the model is called again).
         attempted = already_attempted()
-        devs = [d for d in db.list_developments(limit=100_000)
-                if d.get("lifecycle_state") == "active" and d.get("gmaps_lat") is None
+        devs = [d for d in all_devs
+                if d.get("lifecycle_state") == "active"
+                and d.get("gmaps_lat") is None and d.get("gmaps_lng") is None
                 and d["slug"] not in attempted]
         devs = [d for d in devs if (d.get("location") or "").strip()]
+        seen = {d["slug"] for d in devs}
+        for slug in open_cases_map:
+            if slug in seen:
+                continue
+            dev = db.get_development(slug)
+            if not dev or dev.get("lifecycle_state") != "active":
+                continue
+            if dev.get("gmaps_lat") is not None or dev.get("gmaps_lng") is not None:
+                continue
+            devs.append(dev)
+            seen.add(slug)
         if args.limit:
             devs = devs[: args.limit]
 
@@ -450,64 +509,60 @@ def main() -> int:
         log.error("GOOGLE_GEOCODING_API_KEY is not configured")
         return 2
 
-    resolved = proposed = escalated = 0
+    apply = bool(args.apply and not args.dry_run)
+    accepted = rejected = unavailable = skipped = 0
     for dev in devs:
+        if dev.get("gmaps_lat") is not None or dev.get("gmaps_lng") is not None:
+            skipped += 1
+            print(f"SKIP     {dev['slug']:30s} already has a map pin")
+            continue
+        cases = open_cases_map.get(dev["slug"]) or _cases_for(dev["slug"])
+        stored_candidates, stored_decision = location_review.stored_inputs(cases)
         try:
-            result = resolve(dev, key, others)
+            packet, decision = location_review.adjudicate(
+                dev, key, others, stored_candidates=stored_candidates,
+                stored_decision=stored_decision,
+            )
         except Exception as exc:  # noqa: BLE001 - report and continue
             log.error("failed %s: %s", dev["slug"], exc)
             continue
-        outcome = result["outcome"]
-        if outcome == "resolve":
-            resolved += 1
-            log.info("RESOLVE  %-28s %s", dev["slug"],
-                     (result.get("address") or "")[:60])
-            if args.apply:
-                db.set_development_gmaps(
-                    dev["slug"], result["latitude"], result["longitude"],
-                    result.get("address") or None,
-                )
-                db.record_change_event(
-                    "location_resolved", "info", "resolve_locations",
-                    f"Map point resolved for {dev['slug']}", dev_slug=dev["slug"],
-                    details={"latitude": result["latitude"],
-                             "longitude": result["longitude"],
-                             "place_id": (result.get("candidate") or {}).get("place_id"),
-                             "evidence": result.get("evidence")},
-                    dedupe_key=f"location_resolved:{dev['slug']}:"
-                               f"{result['latitude']}:{result['longitude']}",
-                )
+        if decision.get("unavailable"):
+            unavailable += 1
+            print(f"DEFER    {dev['slug']:30s} provider unavailable; retry later: "
+                  f"{(decision.get('reason') or '')[:120]}")
+            continue
+        outcome = decision.get("decision")
+        cached = " (cached)" if decision.get("cached") else ""
+        if outcome == "accept":
+            accepted += 1
+            print(f"ACCEPT{cached:9s} {dev['slug']:30s} "
+                  f"place_id={decision.get('place_id')} "
+                  f"confidence={decision.get('confidence')} "
+                  f"reason={(decision.get('reason') or '')[:100]}")
+            if apply:
+                try:
+                    location_review.persist(dev, decision, packet, cases)
+                except Exception as exc:  # noqa: BLE001 - report and continue
+                    log.error("failed to save %s: %s", dev["slug"], exc)
+                    continue
+                chosen = next((c for c in packet.get("candidates") or []
+                               if c.get("place_id") == decision.get("place_id")), None)
                 for other in others:
-                    if other["slug"] == dev["slug"]:
-                        other["gmaps_lat"] = result["latitude"]
-                        other["gmaps_lng"] = result["longitude"]
-        elif outcome == "propose":
-            proposed += 1
-            candidate = result.get("candidate") or {}
-            log.info("PROPOSE  %-28s %s", dev["slug"],
-                     (candidate.get("address") or candidate.get("name") or "")[:60])
-            if args.apply:
-                db.open_review_case(
-                    "location_proposed", "medium",
-                    f"Map point proposed for {dev.get('name') or dev['slug']}",
-                    dev_slug=dev["slug"],
-                    evidence={"candidate": candidate, "reason": result.get("reason"),
-                              **(result.get("evidence") or {})},
-                    dedupe_key=f"location_proposed:{dev['slug']}",
-                )
+                    if other["slug"] == dev["slug"] and chosen:
+                        other["gmaps_lat"] = chosen["latitude"]
+                        other["gmaps_lng"] = chosen["longitude"]
         else:
-            escalated += 1
-            log.info("ESCALATE %-28s %s", dev["slug"],
-                     (result.get("evidence") or {}).get("quote") or "no evidence")
-            if args.apply:
-                db.open_review_case(
-                    "location_unresolved", "medium",
-                    f"No source locates {dev.get('name') or dev['slug']}",
-                    dev_slug=dev["slug"], evidence=result.get("evidence"),
-                    dedupe_key=f"location_unresolved:{dev['slug']}",
-                )
+            rejected += 1
+            print(f"REJECT{cached:9s} {dev['slug']:30s} "
+                  f"reason={(decision.get('reason') or '')[:120]}")
+            if apply and not decision.get("cached"):
+                try:
+                    location_review.persist(dev, decision, packet, cases)
+                except Exception as exc:  # noqa: BLE001 - report and continue
+                    log.error("failed to save %s: %s", dev["slug"], exc)
 
-    print(f"\nresolved {resolved}, proposed {proposed}, escalated {escalated}")
+    print(f"\naccepted {accepted}, rejected {rejected}, unavailable {unavailable}, "
+          f"skipped {skipped}" + (" (dry run, nothing written)" if args.dry_run else ""))
     return 0
 
 
