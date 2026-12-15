@@ -197,7 +197,6 @@ def _source_text(dev: dict, payload: dict) -> str:
     )
     aliases = _structured_aliases(structured)
     for label, value in (
-        ("Also known as", ", ".join(aliases)),
         ("Catalog description", structured.get("description")),
         ("Development summary", development.get("summary")),
         ("Unit types", structured.get("unit_types")),
@@ -211,6 +210,14 @@ def _source_text(dev: dict, payload: dict) -> str:
         if value:
             pieces.append(f"{label}: {value}")
 
+    if pieces:
+        header = []
+        name_value = dev.get("name") or development.get("name")
+        if name_value:
+            header.append(f"Development name: {name_value}")
+        if aliases:
+            header.append(f"Also known as: {', '.join(aliases)}")
+        pieces[:0] = header
     manual = structured.get("manual_fact_overrides") or {}
     manual_quotes = list(dict.fromkeys(
         str(item.get("source_quote") or "").strip()
@@ -356,7 +363,7 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
     summary = structured.get("description") or development.get("summary") or ""
     aliases = _structured_aliases(structured)
     if aliases:
-        summary = (f"{summary} The development is also known as "
+        summary = (f"{summary} {display_name} is also known as "
                    f"{', '.join(aliases)}.").strip()
     if not rental:
         original_price = str(structured.get("price_range") or "").strip()
