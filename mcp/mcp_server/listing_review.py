@@ -2654,7 +2654,10 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
                     item["prose_action"] = "withhold"
                     item["reason"] = (str(item.get("reason") or "")
                                       + " (protected field; needs reconciliation)").strip()
-            elif outcome in {"unresolved", "refused"}:
+            elif outcome in {"unresolved", "refused"} and run_attempt >= 2:
+                # Owner decision 2026-12-15: one retry before a fact is
+                # declared unknown; the first unsettled attempt stays
+                # `unresolved` so the next round adjudicates it again.
                 item["outcome"] = "resolved_unknown"
                 item["prose_action"] = "withhold"
                 item["reason"] = (str(item.get("reason") or "")

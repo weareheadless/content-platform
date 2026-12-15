@@ -2396,16 +2396,29 @@ class DisputeResolutionTest(unittest.TestCase):
             supported_value=[150, 400],
             quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
             evidence={"name": "brochure.pdf"})
-        result, calls = self._call([dispute], answer)
-        # Invalid correction is an unresolved fact: withheld as unknown, not blocking.
+        first, calls = self._call([dispute], answer)
+        # An invalid correction is unresolved on the first attempt; only the
+        # retry turns it into an unknown fact that is withheld, not blocking.
+        self.assertEqual(first["status"], "unresolved")
+        self.assertEqual(first["resolutions"][0]["outcome"], "unresolved")
+        self.assertEqual(first["attempts"], 1)
+        self.assertFalse(first["committed"])
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        self.assertEqual(db.get_listing_dispute("d", "fp-size_m2")["status"],
+                         "unresolved")
+        self.assertEqual(db.get_listing_dispute("d", "fp-size_m2")["attempts"], 1)
+        self.assertEqual(len(calls), 2)
+
+        result, _ = self._call([dispute], answer)
         self.assertEqual(result["status"], "resolved_unknown")
         self.assertEqual(result["resolutions"][0]["outcome"], "resolved_unknown")
+        self.assertEqual(result["attempts"], 2)
         self.assertFalse(result["committed"])
         self.assertEqual(db.get_active_fact_readings("d"), {})
         self.assertIsNone(db.open_listing_dispute("d"))
-        self.assertEqual(db.get_listing_dispute("d", "fp-size_m2")["status"],
-                         "resolved_unknown")
-        self.assertEqual(len(calls), 2)
+        stored = db.get_listing_dispute("d", "fp-size_m2")
+        self.assertEqual(stored["status"], "resolved_unknown")
+        self.assertEqual(stored["attempts"], 2)
 
     def test_the_attempt_budget_survives_repeated_runs(self):
         dispute = self._dispute("bathrooms", structured_value=2)
@@ -2508,6 +2521,31 @@ class DisputeResolutionTest(unittest.TestCase):
         self.assertIn("Baños:</strong> N/D", es_specs)
         self.assertNotIn("Baños:</strong> 2", es_specs)
 
+    def test_an_unresolved_attempt_is_recorded_then_becomes_unknown_on_retry(self):
+        dispute = self._dispute("bathrooms", structured_value=2)
+        dispute["claim"] = "bathrooms conflict"
+        answer = self._resolution("bathrooms", "fp-bathrooms", "unresolved",
+                                  reason="the units disagree")
+        first, calls = self._call([dispute], answer)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(first["status"], "unresolved")
+        self.assertEqual(first["attempts"], 1)
+        self.assertEqual(first["resolutions"][0]["outcome"], "unresolved")
+        stored = db.get_listing_dispute("d", "fp-bathrooms")
+        self.assertEqual(stored["status"], "unresolved")
+        self.assertEqual(stored["attempts"], 1)
+        self.assertEqual(db.open_listing_dispute("d")["fingerprint"], "fp-bathrooms")
+
+        second, calls2 = self._call([dispute], answer)
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(second["status"], "resolved_unknown")
+        self.assertEqual(second["attempts"], 2)
+        self.assertEqual(second["resolutions"][0]["outcome"], "resolved_unknown")
+        stored = db.get_listing_dispute("d", "fp-bathrooms")
+        self.assertEqual(stored["status"], "resolved_unknown")
+        self.assertEqual(stored["attempts"], 2)
+        self.assertIsNone(db.open_listing_dispute("d"))
+
     def test_an_unresolved_fact_dispute_is_withheld_and_does_not_block(self):
         from mcp_server import wix_content, wix_translation
 
@@ -2515,11 +2553,24 @@ class DisputeResolutionTest(unittest.TestCase):
         dispute["claim"] = "bathrooms conflict"
         answer = self._resolution("bathrooms", "fp-bathrooms", "unresolved",
                                   reason="the units disagree")
+        first, _ = self._call([dispute], answer)
+        # The first attempt stays unresolved so the next round adjudicates it.
+        self.assertEqual(first["status"], "unresolved")
+        self.assertEqual(first["resolutions"][0]["outcome"], "unresolved")
+        self.assertEqual(first["attempts"], 1)
+        self.assertIsNotNone(db.open_listing_dispute("d"))
+        self.assertEqual(db.get_listing_dispute("d", "fp-bathrooms")["status"],
+                         "unresolved")
+        self.assertEqual(db.get_listing_dispute("d", "fp-bathrooms")["attempts"], 1)
+
         result, _ = self._call([dispute], answer)
         self.assertEqual(result["status"], "resolved_unknown")
+        self.assertEqual(result["resolutions"][0]["outcome"], "resolved_unknown")
+        self.assertEqual(result["attempts"], 2)
         self.assertIsNone(db.open_listing_dispute("d"))
-        self.assertEqual(db.get_listing_dispute("d", "fp-bathrooms")["status"],
-                         "resolved_unknown")
+        stored = db.get_listing_dispute("d", "fp-bathrooms")
+        self.assertEqual(stored["status"], "resolved_unknown")
+        self.assertEqual(stored["attempts"], 2)
         effective, removed = listing_review.apply_omissions(
             {"dev_slug": "d", "structured": {
                 "property_type": "Condo", "subject_kind": "development",
@@ -2562,8 +2613,12 @@ class DisputeResolutionTest(unittest.TestCase):
         dispute["claim"] = "unit type list conflict"
         answer = self._resolution("unit_types", "fp-unit_types", "unresolved",
                                   reason="typologies disagree")
+        first, _ = self._call([dispute], answer)
+        self.assertEqual(first["status"], "unresolved")
+        self.assertEqual(first["attempts"], 1)
         result, _ = self._call([dispute], answer)
         self.assertEqual(result["status"], "resolved_unknown")
+        self.assertEqual(result["attempts"], 2)
         self.assertIn("unit_types", listing_review.withheld_dispute_fields("d"))
         effective, removed = listing_review.apply_omissions(
             {"dev_slug": "d", "structured": {
@@ -2589,8 +2644,12 @@ class DisputeResolutionTest(unittest.TestCase):
         dispute["claim"] = "the amenities list is not established"
         answer = self._resolution("amenities", "fp-amenities", "unresolved",
                                   reason="no amenity list in sources")
+        first, _ = self._call([dispute], answer)
+        self.assertEqual(first["status"], "unresolved")
+        self.assertEqual(first["attempts"], 1)
         result, _ = self._call([dispute], answer)
         self.assertEqual(result["status"], "resolved_unknown")
+        self.assertEqual(result["attempts"], 2)
         effective, removed = listing_review.apply_omissions(
             {"dev_slug": "d", "structured": {
                 "property_type": "Condo", "subject_kind": "development",

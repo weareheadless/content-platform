@@ -3128,6 +3128,11 @@ def complete_mcp_publication(job: dict) -> dict:
                         exc.dev_slug, exc.findings, exc.blockers,
                         resolutions=resolutions,
                         reason=outcome.get("reason")) from exc
+                if int(outcome.get("attempts") or 0) < 2 and adjudications < 2:
+                    # One retry (owner decision 2026-12-15): adjudicate the
+                    # same dispute again before declaring the fact unknown.
+                    settled = []
+                    continue
                 listing_review.record_unknown_disputes(
                     job["dev_slug"], disputes,
                     reason=outcome.get("reason")
