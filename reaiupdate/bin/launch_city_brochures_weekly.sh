@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Cron/PM2-safe weekly dependency chain: REAI market briefs → fresh REAI/MCP
-# city research → Wix City Guide sync → editorial (Wix Blog article).
-# The research step no longer stages bilingual City HTML into the Casamigo
+# city research → Wix City Guide sync.
+# The research step does not stage bilingual City HTML into the Casamigo
 # Webflow CMS: that mirror is retired and Casamigo city pages read the live
-# market desk instead. Staging required a Webflow Spanish locale, so removing it
-# keeps the research, the Wix guides and the Blog alive without Webflow writes.
+# market desk instead.
 
 set -Eeuo pipefail
 
@@ -31,7 +30,7 @@ fi
 set +a
 
 # Monday's 07:00 market benchmark writes current city briefs. Wait for its lock
-# to clear before regenerating the city research packets used by the Blog step.
+# to clear before regenerating the city research packets used by the guide sync.
 if ! /usr/bin/flock -w "${MARKET_DATA_WAIT_SECONDS:-10800}" "${MARKET_DATA_LOCK_FILE}" -c true; then
     printf '%s - city refresh skipped: market-data dependency did not finish in time\n' "$(date --iso-8601=seconds)" >> "${LOG_FILE}"
     exit 1
@@ -91,22 +90,6 @@ status=0
         status="${guide_status}"
     fi
 
-    # Susi Wix Blog: the editorial service writes, verifies and publishes the
-    # week's EN + ES article. A hold is an editorial outcome, not a crash: the
-    # artifact stays on disk, the monitor reports it, and nobody retries a
-    # judgement call until a human has read it.
-    article_status=0
-    if [[ "${research_status}" -ne 0 ]]; then
-        article_status="${research_status}"
-        printf '%s - editorial article skipped because fresh city research failed\n' "$(date --iso-8601=seconds)"
-    else
-        "${PROJECT_ROOT}/bin/run_editorial_weekly.sh" || article_status=$?
-        printf '%s - weekly editorial article finished with status %s\n' \
-            "$(date --iso-8601=seconds)" "${article_status}"
-        if [[ "${article_status}" -ne 0 ]]; then
-            status="${article_status}"
-        fi
-    fi
     printf '%s - all-city refresh finished with status %s\n' "$(date --iso-8601=seconds)" "${status}"
 } >> "${LOG_FILE}" 2>&1
 
