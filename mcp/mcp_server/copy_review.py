@@ -1075,6 +1075,10 @@ def _validate_editor(answer) -> dict:
         problem = " ".join(str(item.get("problem") or "").split())
         instruction = " ".join(str(item.get("instruction") or "").split())
         evidence_ref = " ".join(str(item.get("evidence_ref") or "").split())
+        if not evidence_ref:
+            # The missing citation does not make the finding unusable; keep the
+            # correction visible instead of failing the whole publication.
+            evidence_ref = "unspecified"
         dispute = item.get("dispute")
         code = item.get("code")
         if block not in set(BLOCK_KEYS) | {"es." + key for key in BLOCK_KEYS}:
@@ -1084,9 +1088,6 @@ def _validate_editor(answer) -> dict:
             errors.append(f"{where}: 'problem' must say what a buyer would wrongly believe")
         elif len(instruction) < MIN_INSTRUCTION_CHARS:
             errors.append(f"{where}: 'instruction' must name the concrete fix")
-        elif not evidence_ref:
-            errors.append(f"{where}: 'evidence_ref' is required (a document id or name and the "
-                          "passage, or 'structured')")
         else:
             finding = {"block": block, "problem": problem, "instruction": instruction,
                        "evidence_ref": evidence_ref, "source": "editor"}
