@@ -604,13 +604,31 @@ _AREA_FIELDS = ("size_m2", "lot_area_m2")
 
 def _area_claim_field(text: str, start: int, end: int, facts: dict) -> str:
     """Which area field an area figure in prose refers to, from its own wording."""
-    context = str(text or "")[max(0, start - 100):min(len(text or ""), end + 50)]
-    context = re.sub(r"(?is)<[^>]+>", " ", context)
-    if re.search(r"(?i)\b(?:lots?|lands?|terrenos?|lotes?|parcelas?|terrains?|plots?)\b",
-                 context):
+    before = max(0, start - 100)
+    context = str(text or "")[before:min(len(text or ""), end + 50)]
+    context = re.sub(r"(?is)<[^>]+>", lambda m: " " * len(m.group(0)), context)
+    claim_start, claim_end = start - before, end - before
+
+    def nearest(pattern: str) -> float | None:
+        distances = []
+        for match in re.finditer(pattern, context, re.IGNORECASE):
+            if match.end() <= claim_start:
+                distances.append(claim_start - match.end())
+            elif match.start() >= claim_end:
+                distances.append(match.start() - claim_end)
+            else:
+                distances.append(0)
+        return min(distances) if distances else None
+
+    lot_distance = nearest(
+        r"\b(?:lots?|lands?|terrenos?|lotes?|parcelas?|terrains?|plots?)\b")
+    size_distance = nearest(
+        r"\b(?:built|construction|construc\w*|interior|superficie|metraje|size)\b")
+    generic_area = nearest(r"\b(?:área|area)\b")
+    if lot_distance is not None and (
+            size_distance is None or lot_distance <= size_distance + 10):
         return "lot_area_m2"
-    if re.search(r"(?i)\b(?:built|construction|construc\w*|interior|superficie|"
-                 r"metraje|size|área|area)\b", context):
+    if size_distance is not None or generic_area is not None:
         return "size_m2"
     return "size_m2" if facts.get("size_m2") else "lot_area_m2"
 
@@ -1222,7 +1240,9 @@ _WORD_RE = re.compile(r"[a-záéíóúñü]+")
 # `<h2>` plus body paragraphs, a bulleted list of amenities, plain text for SEO values.
 _ES_SHAPE_TAGS = {
     "intro_html": ("<h2", "<p"),
-    "description_html": ("<h2", "<p"),
+    # The intro already carries the page heading; a description whose heading
+    # repeated it was removed, so paragraphs alone are the valid shape.
+    "description_html": ("<p",),
     "amenities_html": ("<ul", "<li"),
 }
 _HTML_TAG_RE = re.compile(r"<\s*[a-z][^>]*>", re.I)

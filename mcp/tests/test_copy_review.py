@@ -933,6 +933,11 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         sources = [{"text": "CONSTRUCCIÓN 165 M2 TERRENO 212 M2; total constructed area 149.29 m²"}]
         self.assertEqual(copy_review._supported_area_conflicts(
             "The villas have 149.29 m² of built area.", facts, sources), [])
+        self.assertEqual(copy_review._supported_area_conflicts(
+            "Located at Mnz 106 Lote 5, the twin villas have 149.29 m² de superficie construida.",
+            facts, sources), [])
+        self.assertEqual(copy_review._supported_area_conflicts(
+            "Lot Area: 212 m².", facts, sources), [])
         lot_conflict = copy_review._supported_area_conflicts(
             "The lots measure 190 m².", facts,
             [{"text": "TERRENO 212 M2 and 190 M2"}])
