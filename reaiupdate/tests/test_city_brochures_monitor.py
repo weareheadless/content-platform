@@ -130,7 +130,7 @@ class CityBrochureMonitorTest(unittest.TestCase):
         self.assertTrue(any("Cancún" in issue and "shortlist is hidden" in issue
                             for issue in report["issues"]))
 
-    def test_blocked_wix_blog_article_alerts(self):
+    def test_obsolete_blog_article_report_is_not_required_or_checked(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             summary_path = self._summary(root)
@@ -144,26 +144,16 @@ class CityBrochureMonitorTest(unittest.TestCase):
                 lock_path=root / "lock",
                 now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
             )
-        self.assertEqual(report["status"], "alert")
-        self.assertTrue(any("Wix Blog" in issue and "blocked" in issue
-                            for issue in report["issues"]))
-
-    def test_published_wix_blog_article_is_healthy(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            summary_path = self._summary(root)
-            (root / "weekly_market_article_report.json").write_text(json.dumps({
-                "completed_at": "2026-10-15T09:30:00Z",
-                "completion_status": "success",
-                "editorial_outcome": "published",
-            }), encoding="utf-8")
-            report = monitor.inspect_health(
+            (root / "weekly_market_article_report.json").unlink()
+            without_report = monitor.inspect_health(
                 summary_path,
                 lock_path=root / "lock",
                 now=datetime(2026, 10, 15, 10, tzinfo=timezone.utc),
             )
         self.assertEqual(report["status"], "healthy")
         self.assertEqual(report["issues"], [])
+        self.assertNotIn("wix_blog_article", report)
+        self.assertEqual(without_report["status"], "healthy")
 
     def test_homepage_city_missing_from_the_weekly_selection_alerts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -285,8 +275,8 @@ class CityBrochureMonitorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             # The research summary is already complete, but the wrapper still
-            # holds the lock while the guides and Blog run, so the guide report
-            # is legitimately absent. That is progress, not a failure.
+            # holds the lock while the guides run, so the guide report is
+            # legitimately absent. That is progress, not a failure.
             summary_path = self._summary(root, guides=False)
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             summary["started_at"] = "2026-10-15T08:00:00Z"
@@ -547,6 +537,118 @@ class CityBrochureMonitorTest(unittest.TestCase):
                 self.assertEqual(report["status"], "alert")
                 self.assertTrue(any("Akumal: Wix City Guide Spanish" in issue
                                     for issue in report["issues"]))
+
+    def _per_city_recovery(self, root: Path, *, slug="cancun", city="Cancun",
+                           filename="cancun_recovery_20261215.json",
+                           completed_at="2026-12-15T20:14:22Z",
+                           research_status="grounded",
+                           grounding_count=72, status="succeeded",
+                           report_overrides=None):
+        package = root / f"{slug}_city_brochure_package.json"
+        package.write_text(json.dumps({"as_of": "2026-12-15T20:13:42Z"}), encoding="utf-8")
+        result = {
+            "city": city,
+            "slug": slug,
+            "status": status,
+            "started_at": "2026-12-15T20:13:42Z",
+            "completed_at": completed_at,
+            "package_path": str(package),
+            "research_status": research_status,
+            "research_grounding_source_count": grounding_count,
+            "research_source_count": grounding_count,
+            "publication_ready": True,
+            "refresh_exit_code": 0,
+            "freshness": {"listing_gate_passed": True},
+        }
+        report = {
+            "blocked": [],
+            "failed": [],
+            "not_started": [],
+            "completed": True,
+            "completed_at": completed_at,
+            "started_at": "2026-12-15T20:13:42Z",
+            "completion_status": "success",
+            "results": [result],
+        }
+        report.update(report_overrides or {})
+        (root / filename).write_text(json.dumps(report), encoding="utf-8")
+
+    def _recovery_week_summary(self, root: Path, *, only_cancun=False):
+        summary_path = self._summary(
+            root, completed_at="2026-12-14T12:34:39Z", completion_status="partial",
+        )
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        summary["started_at"] = "2026-12-14T12:30:02Z"
+        summary["publication_mode"] = "research_packages"
+        for row in summary["results"]:
+            package = root / f"{row['slug']}_city_brochure_package.json"
+            package.write_text(json.dumps({"as_of": "2026-12-14T12:30:00Z"}), encoding="utf-8")
+            row.update({"status": "succeeded", "error": None})
+        if only_cancun:
+            summary["results"] = [row for row in summary["results"] if row["slug"] == "cancun"]
+        for row in summary["results"]:
+            if row["slug"] == "cancun":
+                row.update({
+                    "city": "Cancun",
+                    "status": "failed",
+                    "completed_at": "2026-12-14T12:34:39Z",
+                    "error": "provider balance",
+                })
+                row.pop("package_path", None)
+                row.pop("city_page_staging", None)
+        summary_path.write_text(json.dumps(summary), encoding="utf-8")
+        self._write_guides(root, self._guide_report(completed_at="2026-12-14T13:00:00Z"))
+        return summary_path
+
+    def test_newer_grounded_same_week_city_recovery_clears_only_that_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = self._recovery_week_summary(root)
+            self._per_city_recovery(root)
+            now = datetime(2026, 12, 15, 21, tzinfo=timezone.utc)
+            report = monitor.inspect_health(summary_path, lock_path=root / "lock", now=now)
+            self.assertEqual(report["status"], "healthy", report["issues"])
+            self.assertEqual(report["summary"]["completion_status"], "success")
+            self.assertFalse(any("Cancun: failed" in issue for issue in report["issues"]))
+
+            # An unrelated failure must still alert even with Cancun recovered.
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            for row in summary["results"]:
+                if row["slug"] == "tulum":
+                    row.update({
+                        "status": "failed",
+                        "error": "still failed",
+                    })
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            report = monitor.inspect_health(summary_path, lock_path=root / "lock", now=now)
+            self.assertEqual(report["status"], "alert")
+            self.assertTrue(any("Tulum: failed" in issue for issue in report["issues"]))
+
+    def test_invalid_per_city_recovery_is_ignored(self):
+        cases = [
+            {"filename": "tulum_recovery_20261215.json"},
+            {"report_overrides": {"completed": False}},
+            {"research_status": "ungrounded"},
+            {"grounding_count": 0},
+            {"status": "failed"},
+            {"filename": "cancun_recovery_20261221.json",
+             "completed_at": "2026-12-21T09:00:00Z"},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    summary_path = self._recovery_week_summary(root, only_cancun=True)
+                    self._per_city_recovery(root, **case)
+                    is_next_week = case.get("filename") == "cancun_recovery_20261221.json"
+                    now = (datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+                           if is_next_week
+                           else datetime(2026, 12, 15, 21, tzinfo=timezone.utc))
+                    report = monitor.inspect_health(
+                        summary_path, lock_path=root / "lock", now=now,
+                    )
+                    self.assertEqual(report["status"], "alert")
+                    self.assertTrue(any("Cancun: failed" in issue for issue in report["issues"]))
 
     def _summary_without_start(self, root: Path):
         summary_path = self._summary(root, guides=False)

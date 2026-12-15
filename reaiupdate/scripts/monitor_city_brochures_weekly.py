@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+import unicodedata
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -27,10 +28,12 @@ DEFAULT_MAX_AGE_HOURS = 180
 # The scheduled wrapper holds this lock across its whole chain. The city-guide
 # lane now allows one bounded regeneration per city, and the measured worst
 # English guide attempt on 2026-12-07 was 816s (13.6 min); two attempts across
-# nine cities can therefore reach ~4h on the guides alone, before research and
-# the Blog. 6h keeps the stuck-run alarm clear of that measured bound while still
+# nine cities can therefore reach ~4h on the guides alone, before research.
+# 6h keeps the stuck-run alarm clear of that measured bound while still
 # catching a genuinely stuck wrapper.
 DEFAULT_MAX_RUN_HOURS = 6
+
+PER_CITY_RECOVERY_RE = re.compile(r"^(?P<slug>.+)_recovery_(?P<date>\d{8})\.json$")
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -62,6 +65,190 @@ def _read_json(path: Path) -> dict | None:
     return value if isinstance(value, dict) else {"_read_error": "summary is not an object"}
 
 
+def _city_token(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = text.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", text.casefold()).strip("-")
+
+
+def _scheduling_week(value: datetime) -> tuple[int, int]:
+    iso = value.isocalendar()
+    return iso.year, iso.week
+
+
+def _positive_count(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _per_city_recovery_row(
+    report: dict,
+    failed_row: dict,
+    *,
+    filename_slug: str,
+    filename_date: datetime,
+    scheduled_week: tuple[int, int],
+    baseline: datetime,
+    recovery_started: datetime | None,
+    recovery_completed: datetime | None,
+) -> dict | None:
+    """Return the grounded result of a valid same-week per-city recovery."""
+    if not report or report.get("_read_error"):
+        return None
+    if report.get("completed") is not True or report.get("completion_status") != "success":
+        return None
+    if report.get("run_error") or any(report.get(key) for key in ("failed", "blocked", "not_started")):
+        return None
+    if recovery_completed is None or recovery_started is not None and recovery_started < baseline:
+        return None
+    if recovery_completed <= baseline:
+        return None
+    if _scheduling_week(recovery_completed) != scheduled_week:
+        return None
+    if _scheduling_week(filename_date) != scheduled_week:
+        return None
+    report_rows = [row for row in report.get("results") or [] if isinstance(row, dict)]
+    if len(report_rows) != 1:
+        return None
+    row = report_rows[0]
+    failed_slug = _city_token(failed_row.get("slug") or failed_row.get("city"))
+    if not failed_slug or _city_token(filename_slug) != failed_slug:
+        return None
+    if _city_token(row.get("slug") or row.get("city")) != failed_slug:
+        return None
+    if _city_token(row.get("city") or row.get("slug")) != failed_slug:
+        return None
+    if row.get("status") not in {"succeeded", "published"}:
+        return None
+    if str(row.get("research_status") or "").strip().casefold() != "grounded":
+        return None
+    if "research_grounding_source_count" in row:
+        if not _positive_count(row.get("research_grounding_source_count")):
+            return None
+    elif not _positive_count(row.get("research_source_count")):
+        return None
+    if row.get("publication_ready") is False:
+        return None
+    if "refresh_exit_code" in row and row.get("refresh_exit_code") != 0:
+        return None
+    freshness = row.get("freshness")
+    if isinstance(freshness, dict) and freshness.get("listing_gate_passed") is False:
+        return None
+    return row
+
+
+def _merge_per_city_recoveries(summary_path: Path, summary: dict) -> dict:
+    """Reconcile failed cities with durable `<slug>_recovery_YYYYMMDD.json` runs.
+
+    A targeted rerun after the weekly summary can leave a newer per-city report
+    under the data directory instead of replacing the weekly summary. Accept it
+    only when it is the same city, reports grounded research, falls in the same
+    scheduling week, and completed after the weekly run. Other failures remain
+    untouched so they still alert.
+    """
+    raw_results = summary.get("results")
+    if not isinstance(raw_results, list):
+        return summary
+    results = [dict(row) if isinstance(row, dict) else row for row in raw_results]
+    failed_indices = [
+        index for index, row in enumerate(results)
+        if isinstance(row, dict) and row.get("status") in {"failed", "blocked"}
+    ]
+    if not failed_indices:
+        return summary
+    summary_started = _timestamp(summary.get("started_at"))
+    summary_completed = _timestamp(summary.get("completed_at"))
+    scheduled_at = summary_started or summary_completed
+    if scheduled_at is None:
+        return summary
+    scheduled_week = _scheduling_week(scheduled_at)
+
+    best: dict[int, tuple[datetime, Path, dict]] = {}
+    for candidate in sorted(summary_path.parent.glob("*_recovery_*.json")):
+        match = PER_CITY_RECOVERY_RE.match(candidate.name)
+        if not match:
+            continue
+        try:
+            filename_date = datetime.strptime(match.group("date"), "%Y%m%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        report = _read_json(candidate)
+        if not report:
+            continue
+        recovery_started = _timestamp(report.get("started_at"))
+        recovery_completed = _timestamp(report.get("completed_at"))
+        for index in failed_indices:
+            failed_row = results[index]
+            baseline = max(
+                value for value in (
+                    summary_started,
+                    summary_completed,
+                    _timestamp(failed_row.get("completed_at")),
+                ) if value is not None
+            )
+            row = _per_city_recovery_row(
+                report,
+                failed_row,
+                filename_slug=match.group("slug"),
+                filename_date=filename_date,
+                scheduled_week=scheduled_week,
+                baseline=baseline,
+                recovery_started=recovery_started,
+                recovery_completed=recovery_completed,
+            )
+            if row is None:
+                continue
+            current = best.get(index)
+            if current is None or recovery_completed > current[0]:
+                best[index] = (recovery_completed, candidate, row)
+
+    if not best:
+        return summary
+    used_recoveries = []
+    for index, (_completed, candidate, row) in sorted(best.items()):
+        results[index] = row
+        used_recoveries.append(str(candidate))
+
+    reconciled = dict(summary)
+    reconciled["results"] = results
+    reconciled["cities_processed"] = sum(
+        1 for row in results if isinstance(row, dict) and row.get("started_at")
+    ) or len([row for row in results if isinstance(row, dict)])
+    reconciled["failed"] = [
+        row for row in results if isinstance(row, dict) and row.get("status") == "failed"
+    ]
+    reconciled["blocked"] = [
+        row for row in results if isinstance(row, dict) and row.get("status") == "blocked"
+    ]
+    reconciled["not_started"] = [
+        row for row in results if isinstance(row, dict) and row.get("status") == "not_started"
+    ]
+    reconciled["wix_city_guide_sync_failed"] = [
+        row for row in results
+        if isinstance(row, dict)
+        and (row.get("wix_city_guide_sync") or {}).get("status") in {"failed", "ambiguous"}
+    ]
+    reconciled["wix_city_guide_sync_skipped"] = [
+        row for row in results
+        if isinstance(row, dict)
+        and (row.get("wix_city_guide_sync") or {}).get("status") == "skipped_not_found"
+    ]
+    reconciled["status_counts"] = {
+        status: sum(
+            1 for row in results if isinstance(row, dict) and row.get("status") == status
+        )
+        for status in ("published", "succeeded", "blocked", "failed", "not_started")
+    }
+    if summary.get("run_error"):
+        reconciled["completion_status"] = "failed"
+    elif (reconciled["failed"] or reconciled["blocked"] or reconciled["not_started"]
+          or reconciled["wix_city_guide_sync_failed"]):
+        reconciled["completion_status"] = "partial"
+    else:
+        reconciled["completion_status"] = "success"
+    reconciled["reconciled_recovery_summaries"] = used_recoveries
+    return reconciled
+
+
 def _merge_completed_recoveries(summary_path: Path, summary: dict) -> dict:
     """Reconcile a failed or interrupted attempt with same-root recovery runs.
 
@@ -72,6 +259,8 @@ def _merge_completed_recoveries(summary_path: Path, summary: dict) -> dict:
     checks combine those completed city outcomes instead of reporting recovered
     cities as failed or never started.
     """
+    summary = _merge_per_city_recoveries(summary_path, summary)
+    prior_recoveries = list(summary.get("reconciled_recovery_summaries") or [])
     expected = [
         str(row.get("city") or row.get("slug") or "").strip()
         for row in summary.get("results") or [] if isinstance(row, dict)
@@ -139,7 +328,9 @@ def _merge_completed_recoveries(summary_path: Path, summary: dict) -> dict:
         "partial" if (reconciled["failed"] or reconciled["blocked"]
                       or reconciled["wix_city_guide_sync_failed"]) else "success"
     )
-    reconciled["reconciled_recovery_summaries"] = used_recoveries
+    reconciled["reconciled_recovery_summaries"] = prior_recoveries + [
+        path for path in used_recoveries if path not in prior_recoveries
+    ]
     reconciled["reconciled_from_interrupted_attempt"] = summary.get("completed") is not True
     return reconciled
 
@@ -217,11 +408,10 @@ def inspect_health(
     run_age_hours = _age_hours(started.timestamp(), now) if started else None
     # The scheduled wrapper holds this lock across its whole chain, not only the
     # research step: it finishes the research summary, then runs the Wix guides
-    # and the Blog article under the same lock. A held lock is therefore an
-    # active wrapper even when the summary already says `completed`, and the
-    # guide report may legitimately be absent or mid-write. Report progress
-    # inside the runtime limit; a lock held past it is a stuck wrapper and still
-    # alerts.
+    # under the same lock. A held lock is therefore an active wrapper even when
+    # the summary already says `completed`, and the guide report may legitimately
+    # be absent or mid-write. Report progress inside the runtime limit; a lock
+    # held past it is a stuck wrapper and still alerts.
     if lock_held:
         # Prefer the lock file's own age: it is stamped when this wrapper starts,
         # before the research summary is rewritten, so it is the reliable run age
@@ -395,30 +585,6 @@ def inspect_health(
                     + (f" ({spanish_detail})" if spanish_detail else "")
                 )
 
-    # The Susi Wix Blog article is the last step of the same weekly wrapper. A
-    # blocked fact-check or a failed source-link review leaves the previous
-    # week's post live and otherwise reports nowhere, so surface it here.
-    article_report = _read_json(summary_path.parent / "weekly_market_article_report.json")
-    if article_report is not None:
-        completed = _timestamp(article_report.get("completed_at"))
-        if completed is None:
-            issues.append("Wix Blog: weekly article report has no valid completion timestamp")
-        else:
-            age_hours = (now - completed).total_seconds() / 3600
-            if age_hours > max_age_hours:
-                issues.append(
-                    f"Wix Blog: weekly article report is {age_hours:.1f} hours old "
-                    f"(limit {max_age_hours})"
-                )
-            elif age_hours < -1:
-                issues.append("Wix Blog: weekly article report timestamp is in the future")
-        completion = article_report.get("completion_status")
-        if completion != "success":
-            detail = str(article_report.get("error") or completion or "no status")
-            issues.append(f"Wix Blog: weekly article {completion or 'did not complete'} ({detail})")
-        elif article_report.get("editorial_outcome") == "needs_review":
-            issues.append("Wix Blog: weekly article needs review and was not published")
-
     # The public homepage renders HOME_CITIES straight from these package files
     # and hides a city's shortlist once its package passes the desk's freshness
     # window. A city that is absent from the weekly selection, or whose run
@@ -468,7 +634,6 @@ def inspect_health(
         "issues": issues,
         "summary": summary,
         "wix_city_guides": guide_report,
-        "wix_blog_article": article_report,
     }
 
 
