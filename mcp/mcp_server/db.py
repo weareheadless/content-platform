@@ -2293,6 +2293,7 @@ def save_development_fact_overrides(dev_slug: str, facts: dict, *,
     allowed = {
         "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
         "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
+        "aliases",
     }
     unknown = set(facts) - allowed
     if unknown:

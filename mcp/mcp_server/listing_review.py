@@ -1975,6 +1975,7 @@ def _dispute_prompt(dev: dict, disputes: list[dict], sources: list[dict],
         "windows": s.get("excerpt"),
     } for s in sources if s.get("excerpt")]
     rules = (
+        "A reviewed alias of the development identifies the same property. "
         "Adjudicate only the same subject, unit, measure and applicable date. A newer "
         "brochure does not beat a unit sheet on date alone; a unit is never the project; "
         "optional is not included; discrete layouts remain discrete (1, 2 and 4 is not "

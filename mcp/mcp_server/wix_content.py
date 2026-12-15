@@ -171,6 +171,18 @@ def add_paragraph_spacing(value: str) -> str:
     return str(soup)
 
 
+def _structured_aliases(structured: dict | None) -> list[str]:
+    """Reviewed alternate names under which the same development appears in sources."""
+    overrides = (structured or {}).get("manual_fact_overrides") or {}
+    raw = (overrides.get("aliases") or {}).get("value") if isinstance(overrides, dict) else None
+    if isinstance(raw, str):
+        raw = [part.strip() for part in raw.split(",")]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return list(dict.fromkeys(
+        str(item).strip() for item in raw if str(item or "").strip()))
+
+
 def _source_text(dev: dict, payload: dict) -> str:
     """Build detailed, public-safe prose input from current MCP document rows."""
     pieces = []
@@ -183,7 +195,9 @@ def _source_text(dev: dict, payload: dict) -> str:
         else (listed_price_display(structured)
               or structured.get("price_range") or development.get("price_range"))
     )
+    aliases = _structured_aliases(structured)
     for label, value in (
+        ("Also known as", ", ".join(aliases)),
         ("Catalog description", structured.get("description")),
         ("Development summary", development.get("summary")),
         ("Unit types", structured.get("unit_types")),
@@ -340,6 +354,10 @@ def legacy_source_payload(dev: dict, payload: dict) -> dict:
             "caption": caption,
         })
     summary = structured.get("description") or development.get("summary") or ""
+    aliases = _structured_aliases(structured)
+    if aliases:
+        summary = (f"{summary} The development is also known as "
+                   f"{', '.join(aliases)}.").strip()
     if not rental:
         original_price = str(structured.get("price_range") or "").strip()
         if original_price and price_display and original_price != price_display:

@@ -333,6 +333,15 @@ def _structured_facts(payload: dict) -> dict:
         "unit_types": structured.get("unit_types"),
         "amenities": structured.get("amenities"),
         "delivery": development.get("delivery") or structured.get("delivery")})
+    overrides = structured.get("manual_fact_overrides") or {}
+    raw_aliases = (overrides.get("aliases") or {}).get("value") \
+        if isinstance(overrides, dict) else None
+    if isinstance(raw_aliases, str):
+        raw_aliases = [part.strip() for part in raw_aliases.split(",")]
+    if isinstance(raw_aliases, (list, tuple)):
+        aliases = [str(item).strip() for item in raw_aliases if str(item or "").strip()]
+        if aliases:
+            facts["aliases"] = aliases
     if isinstance(typed, dict):
         for key in ("price", "size_m2", "bedrooms", "bathrooms"):
             if not facts.get(key) and typed.get(key) is not None:
@@ -803,6 +812,7 @@ RULES:
 - A number inside a quotation is not proof of what it measures. A caption's words are not an overview.
 - An area stated in the other unit is the same measurement, not an extra claim: 228 m² and 2,454 sq ft are one figure.
 - Range facts (bedrooms, bathrooms, parking, size_m2, lot_area_m2) are written as [min, max] and mean the inclusive span from min to max; [0, 2] includes 1 and is not a list of discrete values.
+- When the structured facts list aliases, a source document naming one of them describes this same development, not a different one.
 - When the copy and a structured fact disagree and the evidence supports the copy, report it as a contradiction to be resolved, not as a defect in the wording: say which structured field disagrees and that the fact must be resolved in review.
 - When proposed words contradict a structured fact, set code to "fact_conflict" and add dispute with field, claim, structured_value, observed and evidence_refs when cited. Fact adjudication uses original documents: state which structured field and observation conflict; do not guess which side is right. Unsupported prose alone is an ordinary writer defect with no code or dispute.
 - Keep neighbourhood facts, investment research and market claims in their own sections; they are not evidence for the property's description.

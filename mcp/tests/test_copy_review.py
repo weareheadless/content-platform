@@ -927,6 +927,14 @@ class StructuredConflictClassificationTest(unittest.TestCase):
         self.assertNotIn("code", out)
         self.assertNotIn("dispute", out)
 
+    def test_reviewed_aliases_are_part_of_the_structured_facts(self):
+        payload = copy.deepcopy(PAYLOAD)
+        payload["structured"]["manual_fact_overrides"] = {
+            "aliases": {"value": ["Cuatro Vientos"], "source_label": "listing",
+                        "source_quote": "The Bespoke, Tulum Cuatro Vientos"}}
+        facts = copy_review._structured_facts(payload)
+        self.assertEqual(facts["aliases"], ["Cuatro Vientos"])
+
     def test_a_built_area_claim_is_not_checked_against_the_lot_area_fact(self):
         facts = {"size_m2": [149.29, 149.29], "lot_area_m2": [212.0, 212.0],
                  "subject_kind": "development"}
