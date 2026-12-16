@@ -42,6 +42,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from html import unescape
 
@@ -50,7 +51,7 @@ from .listing_review import ReviewError, ReviewInvalid, ReviewUnavailable
 
 log = logging.getLogger(__name__)
 
-COPY_REVIEW_VERSION = "copy-review-3"
+COPY_REVIEW_VERSION = "copy-review-4"
 EDITOR_PROMPT_VERSION = "copy-editor-3"
 REPAIR_PROMPT_VERSION = "copy-repair-4"
 
@@ -1494,6 +1495,301 @@ def _repair_acceptable(block: str, text: str, previous: str, allowed: set[float]
     return True
 
 
+# ── last fallback: excise the sentence the editor quoted ────────────────────────────────────────
+
+def _fold_text(text) -> str:
+    """Case-, accent-, quote- and whitespace-insensitive form used to locate a quoted sentence."""
+    value = unescape(str(text or ""))
+    value = (value.replace("’", "'").replace("‘", "'")
+             .replace("“", '"').replace("”", '"')
+             .replace("«", '"').replace("»", '"')
+             .replace("–", "-").replace("—", "-"))
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return " ".join(value.casefold().split())
+
+
+_DOUBLE_QUOTE_PATTERNS = (
+    re.compile(r"“([^”]+)”"),
+    re.compile(r"«([^«»]+)»"),
+    re.compile(r'"([^"]+)"'),
+)
+_SINGLE_QUOTE_PATTERNS = (
+    re.compile(r"(?<![\w])‘([^’]+)’(?![\w])"),
+    re.compile(r"(?<![\w])'([^']+)'(?![\w])"),
+)
+
+
+def _quoted_fragments(problem: str) -> list[str]:
+    """The quoted fragments in an editor finding's problem text."""
+    found: list[str] = []
+    for pattern in _DOUBLE_QUOTE_PATTERNS + _SINGLE_QUOTE_PATTERNS:
+        for match in pattern.finditer(str(problem or "")):
+            quote = " ".join(match.group(1).split())
+            if len(quote.strip(" '\".,;:…")) >= 2 and quote not in found:
+                found.append(quote)
+    return found
+
+
+def _quote_matches_folded(quote: str, target: str) -> bool:
+    """Whether a quoted fragment occurs in folded text, exactly or near-exactly."""
+    base = _fold_text(quote).strip(" .,;:…\"'-")
+    if len(base) < 2:
+        return False
+    if base in target:
+        return True
+    parts = [part.strip() for part in re.split(r"\.{2,}|…", base) if part.strip()]
+    if len(parts) > 1:
+        position, ordered = 0, True
+        for part in parts:
+            index = target.find(part, position)
+            if index < 0:
+                ordered = False
+                break
+            position = index + len(part)
+        if ordered:
+            return True
+    # Near-exact: the same words with punctuation differences only.
+    stripped_quote = " ".join(re.sub(r"[^\w\s]", " ", base).split())
+    if len(stripped_quote) >= 6:
+        stripped_target = " ".join(re.sub(r"[^\w\s]", " ", target).split())
+        if stripped_quote in stripped_target:
+            return True
+    return False
+
+
+def _html_text_map(inner: str) -> tuple[str, list[tuple[int, int]]]:
+    """Visible text of an HTML fragment and each character's span in the source."""
+    chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    index, length = 0, len(inner)
+    pending_space = None
+    while index < length:
+        char = inner[index]
+        if char == "<":
+            tag = re.match(r"<[^>]*>", inner[index:])
+            if tag:
+                index += tag.end()
+                continue
+        if char.isspace():
+            if pending_space is None:
+                pending_space = index
+            index += 1
+            continue
+        if char == "&":
+            entity = re.match(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);", inner[index:])
+            if entity:
+                decoded = unescape(entity.group(0))
+                if pending_space is not None and chars:
+                    chars.append(" ")
+                    spans.append((pending_space, index))
+                pending_space = None
+                for piece in decoded:
+                    if piece.isspace():
+                        continue
+                    chars.append(piece)
+                    spans.append((index, index + entity.end()))
+                index += entity.end()
+                continue
+        if pending_space is not None and chars:
+            chars.append(" ")
+            spans.append((pending_space, index))
+        pending_space = None
+        chars.append(char)
+        spans.append((index, index + 1))
+        index += 1
+    return "".join(chars), spans
+
+
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?]+[\"')\u201d\u2019\u00bb]*(?=\s|$)")
+_SENTENCE_CLOSERS = "\"')”’»"
+
+
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    """Sentence ranges in visible text: punctuation inside a paragraph or list item."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(text):
+        end = match.end()
+        while end < len(text) and text[end] in _SENTENCE_CLOSERS:
+            end += 1
+        if text[start:end].strip():
+            spans.append((start, end))
+        start = end
+        while start < len(text) and text[start].isspace():
+            start += 1
+    if start < len(text) and text[start:].strip():
+        spans.append((start, len(text)))
+    return spans
+
+
+def _matching_sentence_indexes(folded_sentences: list[str], quote: str) -> set[int]:
+    """Sentences a quote names: one containing it, or a short run of consecutive ones."""
+    count = len(folded_sentences)
+    for size in (1, 2, 3):
+        matches = [index for index in range(max(count - size + 1, 0))
+                   if _quote_matches_folded(
+                       quote, " ".join(folded_sentences[index:index + size]))]
+        if matches:
+            if size == 1:
+                return set(matches)
+            selected: set[int] = set()
+            next_free = 0
+            for index in matches:
+                if index < next_free:
+                    continue
+                selected.update(range(index, index + size))
+                next_free = index + size
+            return selected
+    return set()
+
+
+_INLINE_TAG_RE = re.compile(r"<\s*(/?)\s*([a-zA-Z][\w:-]*)([^>]*)>")
+_VOID_TAGS = frozenset({"br", "img", "hr", "input", "meta", "link", "source", "wbr"})
+_EMPTY_INLINE_RE = re.compile(
+    r"<\s*([a-zA-Z][\w:-]*)\b[^>]*>\s*</\1\s*>", re.I)
+
+
+def _remove_html_ranges(inner: str, ranges: list[tuple[int, int]]) -> str:
+    """Remove text ranges from HTML, keeping inline formatting tags balanced and clean."""
+    pairs: list[tuple[int, int, int, int]] = []
+    stack: list[tuple[str, int, int]] = []
+    for match in _INLINE_TAG_RE.finditer(inner):
+        closing = bool(match.group(1))
+        name = match.group(2).casefold()
+        tag_text = match.group(3)
+        if name in _VOID_TAGS or tag_text.rstrip().endswith("/"):
+            continue
+        if closing:
+            for position in range(len(stack) - 1, -1, -1):
+                if stack[position][0] == name:
+                    _, open_start, open_end = stack.pop(position)
+                    pairs.append((open_start, open_end, match.start(), match.end()))
+                    break
+        else:
+            stack.append((name, match.start(), match.end()))
+    normalized = sorted((start, end) for start, end in ranges if end > start)
+    merged: list[tuple[int, int]] = []
+    for start, end in normalized:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    changed = True
+    while changed:
+        changed = False
+        for open_start, _, _, close_end in pairs:
+            for index, (start, end) in enumerate(merged):
+                if end <= open_start or start >= close_end:
+                    continue
+                if start <= open_start and end >= close_end:
+                    continue
+                if open_start < start and close_end <= end:
+                    merged[index] = (open_start, end)
+                    changed = True
+                elif close_end > end and open_start >= start:
+                    merged[index] = (start, close_end)
+                    changed = True
+    normalized = sorted((start, end) for start, end in merged if end > start)
+    merged = []
+    for start, end in normalized:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    result = inner
+    for start, end in reversed(merged):
+        result = result[:start] + result[end:]
+    while True:
+        cleaned = _EMPTY_INLINE_RE.sub("", result)
+        if cleaned == result:
+            break
+        result = cleaned
+    result = re.sub(r"[ \t]{2,}", " ", result)
+    return result
+
+
+def _excise_inner(inner: str, quotes: list[str]) -> tuple[str, list[str]]:
+    """Remove the sentences named by quotes from one paragraph/list item/heading."""
+    text, spans = _html_text_map(inner)
+    if not text:
+        return inner, []
+    sentences = _sentence_spans(text)
+    if not sentences:
+        return inner, []
+    folded = [_fold_text(text[start:end]) for start, end in sentences]
+    marked: set[int] = set()
+    for quote in quotes:
+        marked |= _matching_sentence_indexes(folded, quote)
+    if not marked:
+        return inner, []
+    ranges: list[tuple[int, int]] = []
+    removed: list[str] = []
+    for index in sorted(marked):
+        start, end = sentences[index]
+        ranges.append((spans[start][0], spans[end - 1][1]))
+        removed.append(text[start:end].strip())
+    return _remove_html_ranges(inner, ranges), removed
+
+
+_CONTAINER_RE = re.compile(r"<(p|li|h2)(?:\s[^>]*)?>(.*?)</\1\s*>", re.I | re.S)
+
+
+def _excise_sentences(block: str, current_text: str, findings: list[dict]) -> tuple[str, list[str]]:
+    """Excise the sentences unresolved findings quote, or leave the block untouched.
+
+    Only an explicit quoted fragment in the finding's problem text locates a sentence; no quote
+    that matches visible text means no excision (never guess). Sentence boundaries live inside
+    ``<p>``/``<li>`` (and a flagged ``<h2>`` may be removed when a paragraph remains).
+    """
+    if _block_key(block) not in HTML_BLOCKS:
+        return current_text, []
+    if not isinstance(current_text, str) or not current_text.strip():
+        return current_text, []
+    quotes: list[str] = []
+    for finding in findings:
+        for quote in _quoted_fragments(str(finding.get("problem") or "")):
+            if quote not in quotes:
+                quotes.append(quote)
+    if not quotes:
+        return current_text, []
+    containers = list(_CONTAINER_RE.finditer(current_text))
+    if not containers:
+        return current_text, []
+    edits: list[tuple[int, int, str]] = []
+    removed_sentences: list[str] = []
+    paragraph_remaining = 0
+    heading_emptied = False
+    for match in containers:
+        tag = match.group(1).casefold()
+        inner = match.group(2)
+        new_inner, removed = _excise_inner(inner, quotes)
+        removed_sentences.extend(removed)
+        emptied = bool(visible_text(inner)) and not visible_text(new_inner)
+        if emptied and tag in ("p", "li"):
+            edits.append((match.start(), match.end(), ""))
+            continue
+        if emptied and tag == "h2":
+            heading_emptied = True
+            edits.append((match.start(), match.end(), None))
+            continue
+        if tag == "p" and visible_text(new_inner):
+            paragraph_remaining += 1
+        replacement = (match.group(0)[:match.start(2) - match.start()]
+                       + new_inner + match.group(0)[match.end(2) - match.start():])
+        edits.append((match.start(), match.end(), replacement))
+    if not removed_sentences:
+        return current_text, []
+    if heading_emptied and paragraph_remaining == 0:
+        return current_text, []
+    result = current_text
+    for start, end, replacement in sorted(edits, key=lambda item: item[0], reverse=True):
+        result = result[:start] + ("" if replacement is None else replacement) + result[end:]
+    if visible_text(result) == visible_text(current_text):
+        return current_text, []
+    return result, removed_sentences
+
+
 # A withheld block is not always a blocked listing. The overview is what a buyer
 # needs to understand the property, so an unsupported description stops the
 # publication. Amenities, the intro and the SEO strings are supporting content:
@@ -1813,6 +2109,49 @@ def review_copy(dev, payload: dict, *, evidence=None, generated: dict, complete=
                 finding["repairable"] = False
             findings.append(finding)
             known.add(key)
+
+    # Last fallback before a block is withheld or blocked: the writer often keeps reproducing a
+    # claim present in its source, so repair cannot remove it. When an unresolved finding quotes
+    # the offending sentence, excise that sentence and let the editor judge the shorter block once.
+    # Only a block that passes the re-check and the same shape rules is accepted; otherwise the
+    # existing block outcome stands.
+    open_by_block: dict[str, list[dict]] = {}
+    for finding in findings:
+        if not finding.get("resolved", False):
+            open_by_block.setdefault(finding["block"], []).append(finding)
+    excisions: dict[str, tuple[str, str, list[str]]] = {}
+    for block, block_findings in open_by_block.items():
+        if any(f.get("code") == "fact_conflict" for f in block_findings):
+            continue
+        current = _block_value(bundle, block)
+        if not isinstance(current, str) or not current.strip():
+            continue
+        excised, removed = _excise_sentences(block, current, block_findings)
+        if not removed or visible_text(excised) == visible_text(current):
+            continue
+        if not _repair_acceptable(block, excised, current, allowed, converted):
+            log.warning("copy review: %s excised copy for %s was rejected", dev_slug, block)
+            continue
+        excisions[block] = (current, excised, removed)
+    if excisions:
+        for block, (_, excised, _) in excisions.items():
+            _set_block(bundle, block, excised)
+        recheck, meta = _editor_round(
+            complete, _editor_prompt(payload, sources, bundle, dev_slug), budget, dev_slug)
+        model_meta = meta or model_meta
+        recheck_blocks = {item["block"] for item in recheck}
+        for block, (previous, _, removed) in excisions.items():
+            if block in recheck_blocks:
+                _set_block(bundle, block, previous)
+                log.warning("copy review: %s excision for %s did not pass the re-check",
+                            dev_slug, block)
+                continue
+            warnings.append({
+                "code": "copy_excised", "block": block, "removed": removed,
+                "detail": ("the offending sentence(s) were excised after the repair and "
+                           "regeneration could not remove them")})
+            for finding in open_by_block.get(block, []):
+                finding["resolved"] = True
     budget["recheck_calls"] = max(budget["editor_calls"] - 1, 0)
 
     # Withhold what is still defective; never fill it in. A figure the evidence states that a

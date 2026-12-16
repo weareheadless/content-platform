@@ -1187,3 +1187,152 @@ class SpanishRegenerationTest(unittest.TestCase):
         self.assertIn("es.description_html", result["withheld"])
         self.assertIn("copy_withheld", [item["code"] for item in result["blockers"]])
         self.assertEqual(len(stub.section_prompts()), 1)
+
+
+class ExciseSentenceFallbackTest(unittest.TestCase):
+    """An unclosable quoted claim is excised before the block is withheld or blocked."""
+
+    def test_quoted_sentence_is_excised_and_the_recheck_approves_with_a_warning(self):
+        unsupported = ("<p>This 68 m² two-bedroom condo in Region 15, Tulum is part of Demo "
+                       "Residences and is delivered in December 2027 with a rooftop pool.</p>"
+                       "<p>Each unit also includes a private solarium for residents.</p>")
+        finding = {
+            "block": "description_html",
+            "problem": ("the overview says 'EACH UNIT ALSO INCLUDES A PRIVATE SOLARIUM' but the "
+                        "evidence does not support it"),
+            "instruction": "remove the solarium claim and keep only supported amenities",
+            "evidence_ref": "d1: Rooftop pool and gym.",
+        }
+        answers = iter([{"findings": [finding]}, {"findings": []}])
+        stub = Stub(editor=lambda prompt: next(answers, {"findings": []}),
+                    writer=lambda prompt: unsupported)
+        result = review(stub, content=bundle(description=unsupported))
+
+        self.assertTrue(result["approved"])
+        self.assertEqual(result["withheld"], [])
+        self.assertIn("68 m² two-bedroom condo", result["bundle"]["description_html"])
+        self.assertNotIn("solarium", result["bundle"]["description_html"])
+        self.assertIn("demo residences", result["bundle"]["description_html"].casefold())
+        warnings = [item for item in result["warnings"] if item.get("code") == "copy_excised"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["block"], "description_html")
+        self.assertIn("Each unit also includes a private solarium for residents.",
+                      warnings[0]["removed"])
+        # The final editor call judged the excised copy, not the rejected original.
+        self.assertEqual(len(stub.editor_prompts()), 2)
+        self.assertNotIn("solarium", stub.editor_prompts()[-1])
+
+    def test_a_quote_not_found_leaves_the_block_withheld_as_before(self):
+        finding = {
+            "block": "description_html",
+            "problem": "the overview promises 'a private rooftop helipad' the evidence never mentions",
+            "instruction": "remove the helipad claim and describe only supported amenities",
+            "evidence_ref": "d1: Rooftop pool and gym.",
+        }
+        stub = Stub(editor=lambda prompt: {"findings": [finding]},
+                    writer=lambda prompt: EN_DESCRIPTION)
+        result = review(stub, content=bundle(description=EN_DESCRIPTION))
+
+        self.assertFalse(result["approved"])
+        self.assertIn("description_html", result["withheld"])
+        self.assertNotIn("description_html", result["bundle"])
+        self.assertFalse(any(item.get("code") == "copy_excised"
+                             for item in result["warnings"]))
+        # No excision means no extra editor re-check.
+        self.assertEqual(len(stub.editor_prompts()), 1)
+        self.assertIn("description_required", [item["code"] for item in result["blockers"]])
+
+    def test_excision_that_drops_below_the_description_minimum_is_blocked_as_before(self):
+        finding = {
+            "block": "description_html",
+            "problem": ("the overview claims 'delivered in December 2027 with a rooftop pool and "
+                        "gym' which the evidence doubts"),
+            "instruction": "remove that sentence and keep only supported claims",
+            "evidence_ref": "d1: Rooftop pool and gym.",
+        }
+        stub = Stub(editor=lambda prompt: {"findings": [finding]},
+                    writer=lambda prompt: EN_DESCRIPTION)
+        result = review(stub, content=bundle(description=EN_DESCRIPTION))
+
+        self.assertFalse(result["approved"])
+        self.assertIn("description_html", result["withheld"])
+        self.assertNotIn("description_html", result["bundle"])
+        self.assertFalse(any(item.get("code") == "copy_excised"
+                             for item in result["warnings"]))
+        self.assertEqual(len(stub.editor_prompts()), 1)
+
+    def test_spanish_sentence_with_accents_is_excised_by_an_unaccented_quote(self):
+        es_bad = (
+            "<h2>Departamento de dos recámaras en Región 15</h2>"
+            "<p>Este condominio de 68 m² con dos recámaras y dos baños en Región 15, Tulum "
+            "forma parte de Demo Residences y se entrega en diciembre de 2027.</p>"
+            "<p>La entrega está prevista para abril de 2026.</p>"
+        )
+        finding = {
+            "block": "es.description_html",
+            "problem": ("la descripción afirma que 'la entrega esta prevista para abril de 2026' "
+                        "cuando la entrega aún no está confirmada"),
+            "instruction": "elimina esa oración y conserva solo los hechos respaldados",
+            "evidence_ref": "d1: Delivery December 2027.",
+        }
+        answers = iter([{"findings": [finding]}, {"findings": []}])
+        stub = Stub(editor=lambda prompt: next(answers, {"findings": []}),
+                    writer=lambda prompt: es_bad)
+        result = review(stub, content=bundle(description=EN_DESCRIPTION,
+                                             es_description=es_bad))
+
+        self.assertTrue(result["approved"])
+        es_block = result["bundle"]["es"]["description_html"]
+        self.assertIn("Este condominio de 68 m²", es_block)
+        self.assertNotIn("abril de 2026", es_block)
+        warnings = [item for item in result["warnings"] if item.get("code") == "copy_excised"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["block"], "es.description_html")
+        self.assertIn("La entrega está prevista para abril de 2026.", warnings[0]["removed"])
+
+    def test_a_flagged_heading_is_removed_when_a_paragraph_remains(self):
+        intro = ("<h2>Beachfront penthouse</h2>"
+                 "<p>Demo Residences offers two-bedroom homes in Region 15, Tulum.</p>")
+        finding = {
+            "block": "intro_html",
+            "problem": "the heading calls it 'Beachfront penthouse' which the evidence does not support",
+            "instruction": "remove the beachfront heading and keep the supported intro",
+            "evidence_ref": "d1: Two bedroom residences from 3,150,000 MXN.",
+        }
+        answers = iter([{"findings": [finding]}, {"findings": []}])
+        stub = Stub(editor=lambda prompt: next(answers, {"findings": []}),
+                    writer=lambda prompt: intro)
+        content = bundle()
+        content["intro_html"] = intro
+        result = review(stub, content=content)
+
+        self.assertTrue(result["approved"])
+        self.assertEqual(result["bundle"]["intro_html"],
+                         "<p>Demo Residences offers two-bedroom homes in Region 15, Tulum.</p>")
+        warnings = [item for item in result["warnings"] if item.get("code") == "copy_excised"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Beachfront penthouse", warnings[0]["removed"])
+
+    def test_a_heading_is_not_removed_when_no_paragraph_remains(self):
+        intro = "<h2>Beachfront penthouse</h2>"
+        finding = {
+            "block": "intro_html",
+            "problem": "the heading calls it 'Beachfront penthouse' which the evidence does not support",
+            "instruction": "remove the beachfront heading and keep the supported intro",
+            "evidence_ref": "d1: Two bedroom residences from 3,150,000 MXN.",
+        }
+        stub = Stub(editor=lambda prompt: {"findings": [finding]},
+                    writer=lambda prompt: intro)
+        content = bundle(description=EN_DESCRIPTION)
+        content["intro_html"] = intro
+        result = review(stub, content=content)
+
+        # The only block content is the flagged heading, so the excision is refused and the
+        # existing outcome stands: the optional intro is omitted, not half-excised.
+        self.assertNotIn("intro_html", result["bundle"])
+        self.assertIn("intro_html", result["withheld"])
+        self.assertFalse(any(item.get("code") == "copy_excised"
+                             for item in result["warnings"]))
+        self.assertEqual(len(stub.editor_prompts()), 1)
+        self.assertEqual(
+            copy_review._excise_sentences("intro_html", intro, [finding]), (intro, []))
