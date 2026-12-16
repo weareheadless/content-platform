@@ -2312,6 +2312,24 @@ class DisputeResolutionTest(unittest.TestCase):
         self.assertEqual(payload["structured"]["size_m2_min"], 178)
         self.assertEqual(payload["structured"]["size_m2_max"], 333.07)
 
+    def test_a_correction_already_committed_for_the_candidate_confirms_the_fact(self):
+        dispute = self._dispute("size_m2")
+        answer = self._resolution(
+            "size_m2", "fp-size_m2", "corrected",
+            supported_value=[178, 333.07],
+            quote="INTERIOR 178 M2. SUPERFICIE TOTAL 333.07 M2.",
+            evidence={"document_id": "d1", "name": "brochure.pdf"},
+            reason="the plan states interior and total built area",
+            prose_action="regenerate",
+        )
+        with mock.patch.object(listing_review.db, "commit_review",
+                               side_effect=db.ReviewConflict("exists")):
+            result, _calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "confirmed")
+        self.assertFalse(result["committed"])
+        self.assertEqual(result["resolutions"][0]["outcome"], "confirmed")
+        self.assertEqual(result["resolutions"][0]["prose_action"], "repair")
+
     def test_a_confirmed_fact_asks_for_prose_repair_and_is_reused(self):
         dispute = self._dispute("bathrooms", structured_value=2)
         answer = self._resolution(

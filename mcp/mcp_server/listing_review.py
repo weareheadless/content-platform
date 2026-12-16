@@ -2685,16 +2685,31 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
                                 "source_manifest_hash": manifest_hash},
                     "model": model, "resolved_values": values,
                 }
-                stored_commit = db.commit_review(
-                    record, readings, source_documents=_source_documents(packet),
-                    expected_input_hash=input_hash,
-                    authorized_input_hash=_corrected_candidate_hash(dev_slug, as_of=as_of),
-                )
-                corrected_input_hash = (
-                    (stored_commit.get("payload") or {}).get("authorized_input_hash")
-                    or stored_commit.get("input_hash")
-                )
-                committed = True
+                try:
+                    stored_commit = db.commit_review(
+                        record, readings, source_documents=_source_documents(packet),
+                        expected_input_hash=input_hash,
+                        authorized_input_hash=_corrected_candidate_hash(dev_slug, as_of=as_of),
+                    )
+                except db.ReviewConflict:
+                    # A correction for this exact candidate is already committed:
+                    # the structured fact already carries it, so a dispute that
+                    # recurs is the prose disagreeing with a settled fact.
+                    # Confirm the fact and repair the prose instead of failing.
+                    stored_commit = None
+                    for item in normalized:
+                        if item["outcome"] in {"corrected", "scope_split"}:
+                            item["outcome"] = "confirmed"
+                            item["prose_action"] = "repair"
+                            item["reason"] = ((item.get("reason") or "")
+                                              + " (correction already applied)").strip()
+                    corrected = []
+                if stored_commit is not None:
+                    corrected_input_hash = (
+                        (stored_commit.get("payload") or {}).get("authorized_input_hash")
+                        or stored_commit.get("input_hash")
+                    )
+                    committed = True
             else:
                 errors.extend(commit_errors)
                 for item in normalized:
