@@ -1712,6 +1712,9 @@ def init_db() -> None:
         ("heartbeat_at", "TEXT"),
         ("lease_expires_at", "TEXT"),
         ("idempotency_key", "TEXT"),
+        # A delayed retry (provider outage backoff) is claimable only after this
+        # instant. NULL means immediately claimable.
+        ("available_at", "TEXT"),
     ):
         if column not in jobcols:
             conn.execute(f"ALTER TABLE pipeline_jobs ADD COLUMN {column} {sql_type}")
@@ -4413,11 +4416,13 @@ def claim_job() -> dict | None:
                 (cutoff,),
             ).fetchone()[0]
             skip_automatic_wix = started >= cap
-        where = "status='queued'"
+        where = "status='queued' AND (available_at IS NULL OR available_at <= ?)"
+        params: list[object] = [now]
         if skip_automatic_wix:
             where += f" AND NOT ({_AUTOMATIC_WIX_JOB_SQL})"
         row = conn.execute(
-            f"SELECT * FROM pipeline_jobs WHERE {where} ORDER BY id LIMIT 1"
+            f"SELECT * FROM pipeline_jobs WHERE {where} ORDER BY id LIMIT 1",
+            params,
         ).fetchone()
         if not row:
             conn.commit()
@@ -4454,7 +4459,7 @@ def requeue_stale_jobs(stale_after_seconds: int = 1800) -> int:
             """UPDATE pipeline_jobs
                   SET status='queued', stage='stale_requeued',
                       error='worker lease expired', heartbeat_at=NULL,
-                      lease_expires_at=NULL, updated_at=?
+                      lease_expires_at=NULL, available_at=NULL, updated_at=?
                 WHERE status='running' AND updated_at < ?""",
             (_now(), cutoff),
         )
@@ -4526,7 +4531,7 @@ def retry_job(job_id: int) -> bool:
         cur = conn.execute(
             """UPDATE pipeline_jobs SET status='queued', stage='retry_queued',
                       error=NULL, finished_at=NULL, heartbeat_at=NULL,
-                      lease_expires_at=NULL, updated_at=?
+                      lease_expires_at=NULL, available_at=NULL, updated_at=?
                     WHERE id=? AND status='failed'""",
             (_now(), job_id),
         )
@@ -4535,6 +4540,49 @@ def retry_job(job_id: int) -> bool:
                 conn, job_id, "retry_queued", "queued", message="Job retry queued",
             )
     return cur.rowcount > 0
+
+
+def defer_job(job_id: int, *, delay_seconds: int, progress: dict | None = None,
+              error: str | None = None, stage: str = "provider_unavailable",
+              message: str | None = None) -> dict | None:
+    """Return a running job to the queue, not claimable until the delay elapses.
+
+    Used for transient provider outages: the same row keeps its idempotency key
+    and active-job uniqueness, so a deferred retry cannot create a second job
+    or be claimed early. Operators can still retry/resume past the delay through
+    the normal paths, which clear `available_at`.
+    """
+    delay_seconds = int(delay_seconds)
+    if delay_seconds < 0:
+        raise ValueError("delay_seconds must not be negative")
+    now = _now()
+    available_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+    ).isoformat()
+    progress_json = json.dumps(progress, sort_keys=True) if progress is not None else None
+    with transaction() as conn:
+        cur = conn.execute(
+            """UPDATE pipeline_jobs SET status='queued', stage=?,
+                      progress_json=COALESCE(?, progress_json), error=?,
+                      available_at=?, finished_at=NULL, heartbeat_at=NULL,
+                      lease_expires_at=NULL, updated_at=?
+                    WHERE id=? AND status='running'""",
+            (stage, progress_json, (error or "")[:1000] or None, available_at,
+             now, job_id),
+        )
+        if not cur.rowcount:
+            return None
+        row = conn.execute(
+            "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        event_progress = progress if progress is not None else _decode_json(
+            row["progress_json"])
+        _append_pipeline_job_event(
+            conn, job_id, stage, "queued", progress=event_progress,
+            message=message or "Job deferred for provider backoff",
+            error=(error or "")[:1000] or None,
+        )
+    return dict(row)
 
 
 def resume_review_job(job_id: int, *, progress: dict | None = None,
@@ -4547,7 +4595,7 @@ def resume_review_job(job_id: int, *, progress: dict | None = None,
             """UPDATE pipeline_jobs SET status='queued', stage='review_resolved',
                       progress_json=COALESCE(?, progress_json), error=NULL,
                       finished_at=NULL, heartbeat_at=NULL, lease_expires_at=NULL,
-                      updated_at=?
+                      available_at=NULL, updated_at=?
                     WHERE id=? AND status='review_required'""",
             (progress_json, now, job_id),
         )

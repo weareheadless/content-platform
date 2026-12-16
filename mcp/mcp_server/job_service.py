@@ -2,6 +2,8 @@
 """Durable job boundary for long-running catalog work."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from . import db
 
 
@@ -44,6 +46,87 @@ def enqueue(job_type: str, dev_slug: str | None = None, *,
         job_type, dev_slug, requested_by=requested_by, progress=progress,
         idempotency_key=idempotency_key,
     )
+
+
+# A temporary all-provider outage must not fail a job permanently. Requeue the
+# same job (same row, same idempotency key) after a growing delay, then fail
+# visibly once the outage outlasts the budget.
+PROVIDER_RETRY_DELAYS = (600, 1800, 7200, 21600)
+MAX_PROVIDER_RETRIES = len(PROVIDER_RETRY_DELAYS)
+
+
+def is_provider_unavailable(exc: BaseException) -> bool:
+    """True when the error is a model-provider outage, not a job/content error."""
+    from . import extractor, listing_review, llm_chain, location_review
+
+    return isinstance(
+        exc,
+        (
+            listing_review.ReviewUnavailable,
+            llm_chain.LLMUnavailable,
+            location_review.ProviderUnavailable,
+            extractor.ProviderUnavailable,
+        ),
+    )
+
+
+def defer_provider_unavailable(job: dict, exc: BaseException) -> dict:
+    """Record a provider outage on `job`, requeue it with backoff, or fail it.
+
+    The same job row is returned to `queued` with `available_at` in the future,
+    keeping the completion guards (idempotency key and active-job uniqueness)
+    intact. The attempt count and last provider error live in job progress.
+    After `MAX_PROVIDER_RETRIES` retries the job fails with an error that says
+    how many retries were spent.
+    """
+    progress = db._decode_json(job.get("progress_json")) or {}
+    if not isinstance(progress, dict):
+        progress = {}
+    prior = progress.get("provider_retry")
+    prior_attempts = int(prior.get("attempts") or 0) if isinstance(prior, dict) else 0
+    error = str(exc)[:1000]
+    if prior_attempts >= MAX_PROVIDER_RETRIES:
+        progress["provider_retry"] = {
+            "attempts": prior_attempts,
+            "last_error": error[:500],
+            "exhausted": True,
+        }
+        progress["stage"] = "failed"
+        message = f"provider unavailable after {prior_attempts} retries: {error}"[:1000]
+        update(job["id"], stage="failed", progress=progress, error=message,
+               status="failed", message=message)
+        return {
+            "id": job["id"], "status": "failed", "error": message,
+            "progress": progress, "retries": prior_attempts,
+        }
+    attempt = prior_attempts + 1
+    delay = PROVIDER_RETRY_DELAYS[prior_attempts]
+    available_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=delay)
+    ).isoformat()
+    progress["provider_retry"] = {
+        "attempts": attempt,
+        "last_error": error[:500],
+        "delay_seconds": delay,
+        "next_attempt_at": available_at,
+    }
+    progress["stage"] = "provider_unavailable"
+    message = (f"provider unavailable; retry {attempt}/{MAX_PROVIDER_RETRIES} "
+               f"scheduled in {delay}s: {error[:300]}")
+    deferred = db.defer_job(
+        job["id"], delay_seconds=delay, progress=progress, error=error[:500],
+        stage="provider_unavailable", message=message,
+    )
+    if deferred is None:
+        # The row is no longer running (e.g. cancelled while executing); do not
+        # resurrect it or hide the provider error.
+        return {"id": job["id"], "status": "failed", "error": message,
+                "progress": progress, "retries": prior_attempts}
+    return {
+        "id": job["id"], "status": "queued", "error": error,
+        "progress": progress, "retries": attempt, "delay_seconds": delay,
+        "available_at": deferred.get("available_at"),
+    }
 
 
 def claim(*, stale_after_seconds: int = 1800) -> dict | None:

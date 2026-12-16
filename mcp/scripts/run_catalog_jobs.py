@@ -531,7 +531,7 @@ def _run_wix_sync(job: dict) -> dict:
                                  last_error=str(exc)[:500])
             raise JobExecutionError(str(exc)) from exc
         except Exception as exc:
-            if revision_id:
+            if revision_id and not job_service.is_provider_unavailable(exc):
                 db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
                                  last_error=str(exc)[:500])
             raise
@@ -564,7 +564,7 @@ def _run_wix_sync(job: dict) -> dict:
                                   blockers=[str(exc)])
         raise
     except Exception as exc:
-        if revision_id:
+        if revision_id and not job_service.is_provider_unavailable(exc):
             db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
                              last_error=str(exc)[:500])
         raise
@@ -651,18 +651,34 @@ def run_once() -> dict | None:
             "error": exc.summary, "progress": progress,
         }
     except Exception as exc:
-        log.exception("Catalog job %s failed", job["id"])
-        latest = db.get_job(job["id"]) or job
-        job_service.fail(
-            job["id"], str(exc)[:1000],
-            progress=_with_progress(latest, stage="failed"),
-        )
+        if job_service.is_provider_unavailable(exc):
+            outcome = job_service.defer_provider_unavailable(job, exc)
+            if outcome["status"] == "queued":
+                log.warning(
+                    "Catalog job %s deferred after provider outage "
+                    "(retry %s/%s in %ss): %s",
+                    job["id"], outcome["retries"],
+                    job_service.MAX_PROVIDER_RETRIES,
+                    outcome["delay_seconds"], str(exc)[:300],
+                )
+                return outcome
+            log.error("Catalog job %s failed after provider outage: %s",
+                      job["id"], outcome["error"])
+            error = outcome["error"]
+        else:
+            log.exception("Catalog job %s failed", job["id"])
+            latest = db.get_job(job["id"]) or job
+            error = str(exc)
+            job_service.fail(
+                job["id"], error[:1000],
+                progress=_with_progress(latest, stage="failed"),
+            )
         if job.get("dev_slug"):
             try:
                 operations_service.rebuild_pipeline_state(job["dev_slug"])
             except Exception:
                 log.exception("Could not refresh failed operations state for %s", job["dev_slug"])
-        return {"id": job["id"], "status": "failed", "error": str(exc)}
+        return {"id": job["id"], "status": "failed", "error": error}
 
 
 def main() -> None:
