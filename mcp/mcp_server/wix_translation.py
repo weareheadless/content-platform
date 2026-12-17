@@ -603,7 +603,8 @@ def _subject_figures(details: str, supported_facts: str) -> str:
 
 def _spanish_description(name: str, city: str, details: str,
                          listing_type: str, *, supported_facts: str = "",
-                         generate=None, reference: str = "") -> str:
+                         generate=None, reference: str = "",
+                         amenities_withheld: bool = False) -> str:
     """The Spanish property overview: what the property is, not its inventory.
 
     The rules are the English overview's (`wix_writer.GeminiRewriter.
@@ -614,6 +615,15 @@ def _spanish_description(name: str, city: str, details: str,
     The mechanical half of those rules is enforced by the same guard the English
     overview uses, not by a second Spanish one.
     """
+    amenities_rule = (
+        "- Las amenidades están retenidas como no comprobadas para este listado: no "
+        "menciones, enumeres ni describas amenidades, instalaciones, servicios ni áreas "
+        "comunes; describe solo la ubicación, configuración, entrega y demás hechos "
+        "verificados, e ignora cualquier lista de amenidades de los documentos fuente."
+        if amenities_withheld else
+        "- Menciona de paso las amenidades verificadas; no reproduzcas la lista de "
+        "amenidades: se presenta aparte."
+    )
     prompt = f"""{STYLE_GUIDE}
 {_type_context(listing_type)}
 
@@ -644,8 +654,7 @@ REQUISITOS:
 - Sin frases del documento fuente: nunca escribas "la lista de precios", "el
   documento", "la tabla 2", "según el folleto" ni "como se muestra en el archivo", y
   nunca nombres un documento fuente.
-- Menciona de paso las amenidades verificadas; no reproduzcas la lista de amenidades:
-  se presenta aparte.
+- {amenities_rule}
 - No calcules precio por metro cuadrado, no compares con otro inventario y no
   describas la zona como de alta demanda o alto crecimiento sin evidencia textual.
 - Comienza directamente con HTML.
@@ -1218,6 +1227,10 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None,
     details = source["details"] or summary
     listing_type = extract_info.resolve_listing_type(source.get("listing_type"))
     reference = str(english_block or "").strip()
+    amenities_withheld = wix_content._amenities_withheld(
+        structured=structured, payload=payload,
+        dev_slug=(dev.get("slug") or payload.get("dev_slug")
+                  or source.get("dev_slug")))
     if key == "intro_html":
         value = wix_content.add_paragraph_spacing(
             wix_content.strip_investment_analysis_html(
@@ -1234,17 +1247,21 @@ def generate_block(block: str, dev: dict, payload: dict, *, generate=None,
                 wix_content._clean_html(
                     _spanish_description(name, city, details, listing_type,
                                          supported_facts=_approved_figures(source),
-                                         generate=generate, reference=reference),
+                                         generate=generate, reference=reference,
+                                         amenities_withheld=amenities_withheld),
                 )
             )
         )
     elif key == "amenities_html":
+        amenity_source = (
+            wix_content._amenities_na_block(name, spanish=True)
+            if amenities_withheld else
+            _spanish_amenities(name, source.get("amenities_list") or [], details,
+                               generate=generate, reference=reference)
+        )
         value = _currency_mentions(
             wix_content.strip_investment_analysis_html(
-                wix_content._clean_html(
-                    _spanish_amenities(name, source.get("amenities_list") or [], details,
-                                       generate=generate, reference=reference),
-                )
+                wix_content._clean_html(amenity_source)
             ), structured)
         # The specs section is typed facts, appended after the prose exactly as
         # `generate_spanish_content` builds the full block.
@@ -1275,6 +1292,10 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
 
     structured = payload.get("structured") or {}
     price = _listing_price(dev, payload)
+    amenities_withheld = wix_content._amenities_withheld(
+        structured=structured, payload=payload,
+        dev_slug=(dev.get("slug") or payload.get("dev_slug")
+                  or source.get("dev_slug")))
 
     intro = _currency_mentions(wix_content.add_paragraph_spacing(
         wix_content.strip_investment_analysis_html(
@@ -1287,15 +1308,19 @@ def generate_spanish_content(dev: dict, payload: dict) -> dict:
         wix_content.strip_investment_analysis_html(
             wix_content._clean_html(
                 _spanish_description(name, city, details, listing_type,
-                                     supported_facts=_approved_figures(source)),
+                                     supported_facts=_approved_figures(source),
+                                     amenities_withheld=amenities_withheld),
             )
         )
     ), structured)
+    amenity_source = (
+        wix_content._amenities_na_block(name, spanish=True)
+        if amenities_withheld else
+        _spanish_amenities(name, source.get("amenities_list") or [], details)
+    )
     amenities = _currency_mentions(
         wix_content.strip_investment_analysis_html(
-            wix_content._clean_html(
-                _spanish_amenities(name, source.get("amenities_list") or [], details),
-            )
+            wix_content._clean_html(amenity_source)
         ), structured
     )
     if not all(str(value or "").strip() for value in (intro, description, amenities)):

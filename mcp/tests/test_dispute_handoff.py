@@ -275,6 +275,14 @@ class PublicationDisputeLoopTest(_Fixture):
 
         def resolve(_slug, disputes, **_kwargs):
             # The second adjudication persisted the unknown outcome itself.
+            manifest = listing_review.source_manifest_hash(SLUG)
+            db.record_listing_dispute({
+                "dev_slug": SLUG, "fingerprint": "fp-bathrooms",
+                "field": "bathrooms", "block": "description_html",
+                "claim": dispute["claim"], "status": "unresolved",
+                "outcome": "unresolved", "reason": "sources disagree",
+                "input_hash": "h", "source_manifest_hash": manifest,
+            })
             db.clear_listing_dispute(
                 SLUG, "fp-bathrooms", "resolved_unknown",
                 field="bathrooms", claim=dispute["claim"],
@@ -374,6 +382,15 @@ class PublicationDisputeLoopTest(_Fixture):
 
     def test_budget_exhausted_non_identity_dispute_is_withheld_and_published(self):
         dispute = self._dispute("bathrooms")
+        manifest = listing_review.source_manifest_hash(SLUG)
+        for _ in range(2):
+            db.record_listing_dispute({
+                "dev_slug": SLUG, "fingerprint": "fp-bathrooms",
+                "field": "bathrooms", "block": "description_html",
+                "claim": dispute["claim"], "status": "unresolved",
+                "outcome": "unresolved", "reason": "sources disagree",
+                "input_hash": "old-hash", "source_manifest_hash": manifest,
+            })
         resolutions = [{"field": "bathrooms", "outcome": "confirmed",
                         "prose_action": "repair", "reason": "fact confirmed",
                         "dispute_fingerprint": "fp-bathrooms"}]
@@ -383,6 +400,7 @@ class PublicationDisputeLoopTest(_Fixture):
         with mock.patch.object(
                 operations_service, "ensure_approved_copy",
                 side_effect=[_blocked(dispute), _blocked(dispute),
+                             _blocked(dispute), _blocked(dispute),
                              _blocked(dispute), BUNDLE]) as gate, \
              mock.patch.object(listing_review, "resolve_disputes",
                                return_value=outcome), \
@@ -390,15 +408,43 @@ class PublicationDisputeLoopTest(_Fixture):
                                return_value=CORRECTED_PAYLOAD):
             result = operations_service.complete_mcp_publication(self._job())
 
-        self.assertEqual(gate.call_count, 4)
+        self.assertEqual(gate.call_count, 6)
         self.assertEqual(self._revision_count(), 1)
-        self.assertEqual(
-            db.get_listing_dispute(SLUG, "fp-bathrooms")["status"],
-            "resolved_unknown")
+        stored = db.get_listing_dispute(SLUG, "fp-bathrooms")
+        self.assertEqual(stored["status"], "resolved_unknown")
+        self.assertEqual(stored["attempts"], 2)
         self.assertIsNone(db.open_listing_dispute(SLUG))
         payload = result["publication_revision"]["payload"]
         self.assertNotIn("bathrooms", payload["structured"])
         self.assertIn("bathrooms", payload["_review_omitted_fields"])
+
+    def test_budget_exhausted_before_two_adjudications_raises_retryable(self):
+        dispute = self._dispute("bathrooms")
+        resolutions = [{"field": "bathrooms", "outcome": "confirmed",
+                        "prose_action": "repair", "reason": "fact confirmed",
+                        "dispute_fingerprint": "fp-bathrooms"}]
+        outcome = {"status": "confirmed", "committed": False,
+                   "resolutions": resolutions, "input_hash": "h", "attempts": 1,
+                   "reused": False, "reason": "confirmed"}
+        with mock.patch.object(
+                operations_service, "ensure_approved_copy",
+                side_effect=[_blocked(dispute)] * 5) as gate, \
+             mock.patch.object(listing_review, "resolve_disputes",
+                               return_value=outcome) as resolve, \
+             mock.patch.object(operations_service, "build_mcp_generated_payload",
+                               return_value=CORRECTED_PAYLOAD):
+            with self.assertRaises(operations_service.PublicationFactDispute) as raised:
+                operations_service.complete_mcp_publication(self._job())
+
+        self.assertEqual(resolve.call_count, 4)
+        self.assertEqual(gate.call_count, 5)
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(raised.exception.reason,
+                         "dispute budget exhausted before adjudication")
+        self.assertIsNone(db.get_listing_dispute(SLUG, "fp-bathrooms"))
+        self.assertIsNone(db.open_listing_dispute(SLUG))
+        self.assertEqual(self._revision_count(), 0)
+        self.assertEqual(db.list_publication_deliveries(SLUG), [])
 
     def test_budget_exhausted_identity_dispute_still_blocks(self):
         dispute = self._dispute("currency")

@@ -97,31 +97,40 @@ class UpdateOnlyTest(_Base):
 
 
 class RetiredCollectionTest(_Base):
-    """A row from the retired Editor `Recipes` collection is not a live listing.
+    """A row from the retired Editor `Recipes` collection is treated like no link.
 
     `wix_links` still holds rows pointing at `Recipes`, and some are
-    `link_state='linked'`. The item id is not in Headless `Listings`, so a write
-    aimed at it falls through to slug search and can create a second item there.
+    `link_state='linked'`. The item id is not in Headless `Listings`; a first
+    publication creates the Headless item once and replaces the stale row.
     """
 
-    def test_a_recipes_link_is_not_dispatched(self):
+    def test_a_recipes_link_gets_a_first_publication_obligation(self):
         self.db.save_wix_link(self.slug, site_id=config.WIX_SITE_ID,
                               collection_id="Recipes", item_id="recipes-item-1",
                               link_state="linked")
         revision = self._revision()
         obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
             self.slug, revision["id"])}
-        self.assertNotIn("wix", obligations)
-        self.assertEqual(self._wix_jobs(), [])
+        self.assertIn("wix", obligations)
+        self.assertEqual(obligations["wix"]["state"], "pending")
+        with mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service.dispatch_deliveries(self.slug, revision["id"])
+        self.assertEqual(result["status"], "dispatched")
+        jobs = self._wix_jobs()
+        self.assertEqual(len(jobs), 1)
+        progress = self.db._decode_json(jobs[0]["progress_json"])
+        self.assertTrue(progress.get("first_publication"))
+        self.assertIsNone(progress.get("wix_item_id"))
 
-    def test_a_listings_link_on_another_site_is_not_dispatched(self):
+    def test_a_listings_link_on_another_site_gets_a_first_publication_obligation(self):
         self.db.save_wix_link(self.slug, site_id="some-other-site",
                               collection_id=config.WIX_LISTINGS_COLLECTION,
                               item_id="item-1", link_state="linked")
         revision = self._revision()
         obligations = {o["target"]: o for o in self.db.list_publication_deliveries(
             self.slug, revision["id"])}
-        self.assertNotIn("wix", obligations)
+        self.assertIn("wix", obligations)
+        self.assertEqual(self._wix_jobs(), [])
 
 
 class DispatchTest(_Base):

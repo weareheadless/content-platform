@@ -2847,13 +2847,21 @@ class PublicationCopyBlocked(RuntimeError):
 
 
 class PublicationFactDispute(PublicationCopyBlocked):
-    """A source-backed fact conflict requiring a decision."""
+    """A source-backed fact conflict requiring a decision.
+
+    `retryable=True` marks a budget exhaustion that stopped adjudication before
+    the fact had been adjudicated twice (owner policy: one retry, two
+    adjudications, then withdraw as unknown). The dispute is not settled and
+    nothing was withheld, so a job runner may defer and re-run the publication
+    instead of recording it as a content failure.
+    """
 
     def __init__(self, dev_slug, findings=None, blockers=None, *, resolutions=None,
-                 reason=None):
+                 reason=None, retryable=False):
         super().__init__(dev_slug, findings, blockers)
         self.resolutions = list(resolutions or [])
         self.reason = str(reason or "a decision is needed")
+        self.retryable = bool(retryable)
         details = [f"{r.get('field')}: observations "
                    f"{r.get('observations') or r.get('values') or r.get('supported_value') or 'unresolved'}; "
                    f"evidence {r.get('evidence') or r.get('quote') or 'not cited'}"
@@ -3024,14 +3032,30 @@ def complete_mcp_publication(job: dict) -> dict:
     override = progress.get("override_reason")
     candidate = draft["effective_payload"]
     adjudications = 0
+    round_cap = 4
     settled: list[dict] = []
     withheld_unknown: set[str] = set()
 
+    def _dispute_fp(item):
+        return str(item.get("fingerprint")
+                   or copy_review.dispute_fingerprint(item))
+
     def _dispute_fps(items):
-        return {
-            str(item.get("fingerprint") or copy_review.dispute_fingerprint(item))
-            for item in items if isinstance(item, dict)
-        }
+        return {_dispute_fp(item) for item in items if isinstance(item, dict)}
+
+    def _stored_attempts(items):
+        """Per-dispute attempts stored for the current source manifest."""
+        manifest = listing_review.source_manifest_hash(job["dev_slug"])
+        attempts = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fp = _dispute_fp(item)
+            row = db.get_listing_dispute(job["dev_slug"], fp)
+            attempts[fp] = (
+                int(row.get("attempts") or 0)
+                if row and row.get("source_manifest_hash") == manifest else 0)
+        return attempts
 
     while True:
         review = assert_publishable(
@@ -3058,12 +3082,7 @@ def complete_mcp_publication(job: dict) -> dict:
                 dispute for dispute in disputes
                 if listing_review.dispute_field_blocks(dispute.get("field"))
             ]
-            if adjudications >= 2:
-                if blocking_disputes:
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=None,
-                        reason="the dispute budget for this publication was exhausted") from exc
+            if adjudications >= round_cap:
                 fps = _dispute_fps(disputes)
                 if fps and fps <= withheld_unknown:
                     raise PublicationFactDispute(
@@ -3071,8 +3090,25 @@ def complete_mcp_publication(job: dict) -> dict:
                         resolutions=None,
                         reason=("the dispute budget for this publication was exhausted; "
                                 "the withheld fact still produced a finding")) from exc
+                attempts = _stored_attempts(disputes)
+                pending = [dispute for dispute in disputes
+                           if attempts.get(_dispute_fp(dispute), 0) < 2]
+                if pending:
+                    # Budget exhaustion never withholds a fact that has not been
+                    # adjudicated twice; defer the publication instead.
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=None,
+                        reason="dispute budget exhausted before adjudication",
+                        retryable=True) from exc
+                if blocking_disputes:
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=None,
+                        reason="the dispute budget for this publication was exhausted") from exc
                 # Transparency policy (owner decision 2026-12-15): an unresolved
-                # fact field is withheld (N/A / N/D) and the listing publishes.
+                # fact field adjudicated twice is withheld (N/A / N/D) and the
+                # listing publishes.
                 listing_review.record_unknown_disputes(
                     job["dev_slug"], disputes,
                     reason="adjudication budget exhausted; field withheld as unknown")
@@ -3103,6 +3139,22 @@ def complete_mcp_publication(job: dict) -> dict:
                 settled = settled + resolutions
                 continue
             if status in ("needs_evidence", "resolved_unknown"):
+                if status == "resolved_unknown":
+                    attempts = _stored_attempts(disputes)
+                    pending = [dispute for dispute in disputes
+                               if attempts.get(_dispute_fp(dispute), 0) < 2]
+                    if pending:
+                        if adjudications < round_cap:
+                            settled = ([item for item in resolutions
+                                        if item.get("outcome") == "confirmed"]
+                                       + [item for item in settled
+                                          if item not in resolutions])
+                            continue
+                        raise PublicationFactDispute(
+                            exc.dev_slug, exc.findings, exc.blockers,
+                            resolutions=resolutions,
+                            reason="dispute budget exhausted before adjudication",
+                            retryable=True) from exc
                 # A fact the evidence cannot establish is unknown, not a blocker.
                 # The dispute withholds the field (rendered N/A / N/D) and the
                 # copy is regenerated without the claim; confirmed facts from
@@ -3128,11 +3180,20 @@ def complete_mcp_publication(job: dict) -> dict:
                         exc.dev_slug, exc.findings, exc.blockers,
                         resolutions=resolutions,
                         reason=outcome.get("reason")) from exc
-                if int(outcome.get("attempts") or 0) < 2 and adjudications < 2:
-                    # One retry (owner decision 2026-12-15): adjudicate the
-                    # same dispute again before declaring the fact unknown.
-                    settled = []
-                    continue
+                attempts = _stored_attempts(disputes)
+                pending = [dispute for dispute in disputes
+                           if attempts.get(_dispute_fp(dispute), 0) < 2]
+                if pending:
+                    if adjudications < round_cap:
+                        # One retry (owner decision 2026-12-15): adjudicate the
+                        # same dispute again before declaring the fact unknown.
+                        settled = []
+                        continue
+                    raise PublicationFactDispute(
+                        exc.dev_slug, exc.findings, exc.blockers,
+                        resolutions=resolutions,
+                        reason="dispute budget exhausted before adjudication",
+                        retryable=True) from exc
                 listing_review.record_unknown_disputes(
                     job["dev_slug"], disputes,
                     reason=outcome.get("reason")
@@ -3199,8 +3260,11 @@ def _publication_delivery_targets(dev_slug: str, payload: dict, *,
     Headless `Listings` collection, or whose first publication has no Wix link
     yet: that delivery creates the Headless item once and pins its id, so later
     publications use the pinned update path (owner decision 2026-12-15). A
-    development with an existing but non-live or foreign link keeps its old
-    behavior: it is not an automatic create or update target. Rentals are
+    retired link (the old Editor `Recipes` collection) or a link that is not the
+    configured Headless `Listings` target is treated exactly like no link: it is
+    a first publication that creates the Headless item and replaces the stale
+    row. A draft or other non-live Headless link keeps its old behavior: it is
+    not an automatic create or update target. Rentals are
     excluded: they use their own Wix-only workflow and are not synchronised by a
     sale publication. `atlas` is always recorded, but `blocked`: this repository
     has no Atlas consumer adapter, so there is no receipt to write and no green
@@ -3218,11 +3282,18 @@ def _publication_delivery_targets(dev_slug: str, payload: dict, *,
             source_dev, source_payload.get("structured") or {}):
         return targets
     link = db.get_wix_link(dev_slug)
+    retired_or_foreign = bool(
+        link
+        and (
+            str(link.get("link_state") or "") == "retired"
+            or not wix_service.is_listing_target(link)
+        )
+    )
     linked_live = bool(
         link and link.get("link_state") == "linked"
         and wix_service.is_listing_target(link)
     )
-    if linked_live or link is None:
+    if linked_live or link is None or retired_or_foreign:
         targets.append("wix")
     return targets
 
@@ -3383,8 +3454,18 @@ def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
             continue
 
         link = db.get_wix_link(dev_slug)
-        expected_item_id = str((link or {}).get("item_id") or "").strip() or None
-        first_publication = link is None
+        retired_or_foreign = bool(
+            link
+            and (
+                str(link.get("link_state") or "") == "retired"
+                or not wix_service.is_listing_target(link)
+            )
+        )
+        first_publication = link is None or retired_or_foreign
+        expected_item_id = (
+            None if first_publication
+            else str((link or {}).get("item_id") or "").strip() or None
+        )
         # A delivered-but-unverified obligation is a crash between the write and
         # its verification: re-run the pinned sync to record verification, under
         # a distinct key so the already-succeeded write job cannot short-circuit

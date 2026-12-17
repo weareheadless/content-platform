@@ -441,6 +441,13 @@ def _run_wix_sync(job: dict) -> dict:
                     and str(link.get("link_state") or "") == "linked"):
                 expected_item_id = str(link["item_id"]).strip()
                 first_publication = False
+            elif (str(link.get("link_state") or "") == "retired"
+                  or not wix_service.is_listing_target(link)):
+                # A retired Editor row or a link outside the Headless Listings
+                # target is treated as no link for a first publication: the
+                # create path writes a new Headless item (slug lookup guards a
+                # retry) and replaces the stale row with the new pinned link.
+                pass
             else:
                 raise JobExecutionError(
                     "first-publication Wix sync found an existing Wix link that "
@@ -523,6 +530,11 @@ def _run_wix_sync(job: dict) -> dict:
             approved_copy = operations_service.ensure_approved_copy(
                 dev["slug"], revision=reference)
         except operations_service.PublicationCopyBlocked as exc:
+            # A retryable failure (for example an exhausted dispute budget) keeps
+            # its retry marker so the worker defers it with backoff instead of
+            # failing it permanently.
+            if bool(getattr(exc, "retryable", False)):
+                raise
             # A content decision, not a transient failure: record why on the
             # obligation and fail the job. The worker does not retry a failed
             # job by itself, so this cannot become a retry storm.

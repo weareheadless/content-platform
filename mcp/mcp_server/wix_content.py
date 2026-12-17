@@ -307,6 +307,13 @@ def _source_text(dev: dict, payload: dict) -> str:
 # unknown exactly like an absent value.
 _SPEC_NA_EN = "N/A"
 _SPEC_NA_ES = "N/D"
+_AMENITIES_WITHHELD_DESCRIPTION_INSTRUCTION = (
+    "IMPORTANT INSTRUCTION: Amenities are withheld as unproven for this listing. "
+    "Do not mention, list, describe or enumerate any amenities, facilities, services "
+    "or shared areas in the description; describe only the property's location, "
+    "configuration, delivery and other verified facts. Ignore any amenity list in "
+    "the source documents."
+)
 
 _SPEC_SIZE_FIELDS = frozenset({
     "size_m2", "size_m2_min", "size_m2_max", "area", "areas", "built_area",
@@ -415,6 +422,21 @@ def _withheld_spec_names(*, structured=None, payload=None, omitted=None,
 
 def _spec_field_withheld(names: set[str], fields) -> bool:
     return bool(names & set(fields))
+
+
+def _amenities_withheld(*, structured=None, payload=None, dev_slug=None) -> bool:
+    """Whether the amenities fact is withheld (dispute or review omission)."""
+    return "amenities" in _withheld_spec_names(
+        structured=structured, payload=payload, dev_slug=dev_slug)
+
+
+def _amenities_na_block(name: str, *, spanish: bool = False) -> str:
+    """The deterministic amenities heading block for a withheld facts set."""
+    heading = (f"Amenidades en {name}" if spanish
+               else f"Amenities at {name}")
+    value = _SPEC_NA_ES if spanish else _SPEC_NA_EN
+    return (f"<h2>{html.escape(heading)}</h2>"
+            f"<ul><li>{html.escape(value)}</li></ul>")
 
 
 def _structured_is_rental(structured: dict | None) -> bool:
@@ -633,6 +655,9 @@ def _source_hash(dev: dict, payload: dict) -> str:
         "size_m2_min": payload.get("size_m2_min"),
         "size_m2_max": payload.get("size_m2_max"),
         "source_text": details,
+        "withheld_spec_fields": sorted(_withheld_spec_names(
+            structured=payload.get("structured") or {}, payload=payload,
+            dev_slug=dev.get("slug"))),
     }
     if rental:
         material["rental_image_evidence"] = [
@@ -2274,6 +2299,9 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
             f"{listing_type or 'unclassified'}"
         )
     amenities = source["amenities_list"]
+    structured = payload.get("structured") or {}
+    amenities_withheld = _amenities_withheld(
+        structured=structured, payload=payload, dev_slug=dev.get("slug"))
     roi = source["investment_highlights"] or (
         "No market comparisons, rental-demand data, yield figures, or quantified ROI are present in the supplied source. "
         "Do not make return, demand, appreciation, or risk claims. State this limitation and summarize only verified listing facts."
@@ -2327,13 +2355,27 @@ def generate_legacy_content(dev: dict, payload: dict) -> dict:
             source.get("unit_types"),
         ) if value not in (None, "")
     )
+    description_details = details
+    if amenities_withheld:
+        description_details = (
+            f"{details}\n\n{_AMENITIES_WITHHELD_DESCRIPTION_INSTRUCTION}")
     long_desc = rewriter.generate_long_description(
-        name, city, details, listing_type, approved_figures,
+        name, city, description_details, listing_type, approved_figures,
     )
-    specs_html = rewriter.generate_specs_and_roi(
-        name, amenities, specs, size, roi, listing_type,
-        source_facts=details, lot_area_range=lot_size,
-    )
+    if amenities_withheld:
+        # Do not let the model write an amenity inventory for a withheld fact:
+        # render the heading as N/A and keep the deterministic specifications.
+        price_row = (_spec_row("Price", price) if price else "")
+        specs_html = (
+            _amenities_na_block(str(name))
+            + "<h2>Property Specifications</h2>"
+            + f"<ul>{price_row}</ul>"
+        )
+    else:
+        specs_html = rewriter.generate_specs_and_roi(
+            name, amenities, specs, size, roi, listing_type,
+            source_facts=details, lot_area_range=lot_size,
+        )
     if not all(str(value or "").strip() for value in (intro, seo_title, meta, long_desc, specs_html)):
         raise WixContentError("Original Wix writer returned empty copy; refusing a shallow replacement")
 

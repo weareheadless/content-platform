@@ -741,5 +741,62 @@ class TransparencySpecRowsTest(unittest.TestCase):
         self.assertNotIn("500 m²", cleaned)
 
 
+class WithheldAmenitiesEnglishTest(unittest.TestCase):
+    def test_withheld_amenities_render_na_without_a_model_call(self):
+        dev = {"slug": "withheld-amenities-en", "name": "Demo",
+               "location": "Tulum", "zone": "Region 15",
+               "property_type": "Condo", "status": "Presale"}
+        payload = {
+            "structured": {
+                "description": "A residential development in Tulum.",
+                "unit_types": "2 Bedroom",
+                "price_range": "from 300,000 USD",
+                "amenities": ["pool", "gym"],
+                "_review_omitted_fields": ["amenities"],
+            },
+            "development": {"location": "Tulum", "property_type": "Condo"},
+            "size_m2_min": 118, "size_m2_max": 118,
+        }
+        seen = {}
+
+        class FakeRewriter:
+            def __init__(self, **kwargs):
+                pass
+
+            def _get_type_context(self, listing_type):
+                return ""
+
+            def generate_intro_html(self, name, city, summary, listing_type):
+                return "<h2>Demo</h2><p>Intro copy for Demo in Tulum.</p>"
+
+            def generate_long_description(self, name, city, details,
+                                          listing_type, supported_facts=""):
+                seen["description_source"] = details
+                return ("<h2>Demo</h2><p>Demo is a residential development in "
+                        "Tulum with two-bedroom homes and a calm setting.</p>")
+
+            def generate_specs_and_roi(self, *args, **kwargs):
+                raise AssertionError("the model must not write withheld amenities")
+
+        with mock.patch.object(wix_content.db, "get_documents", return_value=[]), \
+             mock.patch.object(wix_content.db, "get_webflow_link", return_value={}), \
+             mock.patch.object(wix_content, "_casamigo_property_url", return_value=None), \
+             mock.patch.object(wix_content, "_legacy_writer_module") as legacy:
+            legacy.return_value.GeminiRewriter = FakeRewriter
+            result = wix_content.generate_legacy_content(dev, payload)
+
+        block = result["amenities_html"]
+        self.assertIn("Amenities at Demo", block)
+        self.assertIn("N/A", block)
+        self.assertIn("Property Specifications", block)
+        self.assertIn("Area:</strong> 118 m²", block)
+        self.assertNotIn("Pool", block)
+        self.assertNotIn("Gym", block)
+        description_source = seen["description_source"]
+        self.assertIn("Amenities are withheld", description_source)
+        self.assertIn("Do not mention, list, describe or enumerate any amenities",
+                      description_source)
+
+
 if __name__ == "__main__":
     unittest.main()

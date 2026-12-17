@@ -1056,5 +1056,95 @@ class TransparencySpanishSpecRowsTest(unittest.TestCase):
         self.assertNotIn("N/D", specs)
 
 
+class WithheldAmenitiesSpanishTest(unittest.TestCase):
+    def test_withheld_amenities_render_nd_without_model_and_forbid_enumeration(self):
+        dev = {"slug": "withheld-amenities-es", "name": "Demo",
+               "location": "Tulum", "property_type": "Condo", "status": "Presale"}
+        payload = {
+            "structured": {
+                "property_type": "Condo", "subject_kind": "development",
+                "unit_types": "2 Bedroom", "price_range": "from 300,000 USD",
+                "amenities": ["pool", "gym"],
+                "_review_omitted_fields": ["amenities"],
+            },
+            "development": {"location": "Tulum", "property_type": "Condo"},
+            "size_m2_min": 118, "size_m2_max": 118,
+        }
+        source = {
+            "development_name": "Demo", "city": "Tulum",
+            "summary": "Demo en Tulum.", "details": "Demo en Tulum.",
+            "listing_type": "Presale", "amenities_list": [],
+            "price_usd_range_display": "from 300,000 USD",
+            "size_m2_min": 118.0, "size_m2_max": 118.0,
+            "bedrooms_min": 2, "bedrooms_max": 2,
+            "unit_types": "2 Bedroom", "property_type": "Condo",
+            "dev_slug": "withheld-amenities-es", "source_hash": "h",
+        }
+        prompts = []
+
+        def fake_generate(prompt):
+            prompts.append(prompt)
+            if "TAREA: Escribe una introducción" in prompt:
+                return ('<div style="text-align: center;"><h2>Demo</h2>'
+                        '<p>Introducción de Demo en Tulum.</p></div>')
+            return ("<h2>Demo</h2><p>Demo es un desarrollo residencial en Tulum "
+                    "con departamentos de dos recámaras, una distribución cómoda y "
+                    "una ubicación práctica para visitar la zona y conocer los "
+                    "espacios interiores, los detalles de entrega y las características "
+                    "generales de cada vivienda antes de decidir la compra.</p>")
+
+        with mock.patch.object(
+                wix_translation.wix_content, "legacy_source_payload",
+                return_value=source,
+        ), mock.patch.object(wix_translation, "_generate", fake_generate):
+            content = wix_translation.generate_spanish_content(dev, payload)
+
+        self.assertFalse(any("sección de amenidades" in prompt for prompt in prompts))
+        self.assertIn("Amenidades en Demo", content["amenities_html"])
+        self.assertIn("N/D", content["amenities_html"])
+        self.assertIn("Especificaciones del inmueble", content["amenities_html"])
+        description_prompts = [
+            prompt for prompt in prompts if "descripción detallada" in prompt
+        ]
+        self.assertTrue(description_prompts)
+        prompt = description_prompts[0]
+        self.assertIn("Las amenidades están retenidas", prompt)
+        self.assertIn("no menciones, enumeres ni describas amenidades", prompt)
+
+    def test_withheld_amenities_block_regeneration_skips_the_model(self):
+        dev = {"slug": "withheld-amenities-es", "name": "Demo",
+               "location": "Tulum", "property_type": "Condo", "status": "Presale"}
+        payload = {
+            "structured": {
+                "property_type": "Condo", "subject_kind": "development",
+                "unit_types": "2 Bedroom", "_review_omitted_fields": ["amenities"],
+                "amenities": ["pool", "gym"],
+            },
+            "development": {"location": "Tulum", "property_type": "Condo"},
+            "size_m2_min": 118, "size_m2_max": 118,
+        }
+        source = {
+            "development_name": "Demo", "city": "Tulum",
+            "summary": "Demo en Tulum.", "details": "Demo en Tulum.",
+            "listing_type": "Presale", "amenities_list": [],
+            "price_usd_range_display": "from 300,000 USD",
+            "size_m2_min": 118.0, "size_m2_max": 118.0,
+            "bedrooms_min": 2, "bedrooms_max": 2,
+            "unit_types": "2 Bedroom", "property_type": "Condo",
+            "dev_slug": "withheld-amenities-es", "source_hash": "h",
+        }
+        with mock.patch.object(
+                wix_translation.wix_content, "legacy_source_payload",
+                return_value=source,
+        ), mock.patch.object(
+            wix_translation, "_generate",
+            side_effect=AssertionError("no model call for withheld amenities"),
+        ):
+            block = wix_translation.generate_block("es.amenities_html", dev, payload)
+        self.assertIn("Amenidades en Demo", block)
+        self.assertIn("N/D", block)
+        self.assertIn("Especificaciones del inmueble", block)
+
+
 if __name__ == "__main__":
     unittest.main()

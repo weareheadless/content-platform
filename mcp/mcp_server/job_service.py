@@ -55,10 +55,24 @@ PROVIDER_RETRY_DELAYS = (600, 1800, 7200, 21600)
 MAX_PROVIDER_RETRIES = len(PROVIDER_RETRY_DELAYS)
 
 
-def is_provider_unavailable(exc: BaseException) -> bool:
-    """True when the error is a model-provider outage, not a job/content error."""
-    from . import extractor, listing_review, llm_chain, location_review
+_EMPTY_WIX_COPY_ERROR = (
+    "Original Wix writer returned empty copy; refusing a shallow replacement"
+)
 
+
+def is_provider_unavailable(exc: BaseException) -> bool:
+    """True when the error is transient and the job should be deferred.
+
+    That covers a model-provider outage, any exception explicitly marked
+    `retryable=True`, and the original Wix writer returning empty copy (the model
+    answered nothing, not a content defect to fail permanently).
+    """
+    from . import extractor, listing_review, llm_chain, location_review, wix_content
+
+    if bool(getattr(exc, "retryable", False)):
+        return True
+    if isinstance(exc, wix_content.WixContentError):
+        return _EMPTY_WIX_COPY_ERROR in str(exc)
     return isinstance(
         exc,
         (

@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import (config, db, extractor, job_service, listing_review,
-                        llm_chain, location_review)
+                        llm_chain, location_review, wix_content)
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_outage", _WORKER_PATH)
@@ -173,6 +173,54 @@ class ProviderOutageRetryTest(unittest.TestCase):
         self.assertEqual(stored["error"], "bad source data")
         self.assertIsNone(stored["available_at"])
         self.assertNotIn("provider_retry", _progress(stored))
+
+    def test_an_exception_marked_retryable_is_deferred_with_the_same_backoff(self):
+        class RetryableFailure(RuntimeError):
+            retryable = True
+
+        job = job_service.enqueue("full_drive_audit", requested_by="test")
+        with mock.patch.object(
+                run_catalog_jobs, "execute",
+                side_effect=RetryableFailure("dispute budget exhausted")):
+            result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["retries"], 1)
+        self.assertEqual(result["delay_seconds"], 600)
+        stored = db.get_job(job["id"])
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["stage"], "provider_unavailable")
+        progress = _progress(stored)
+        self.assertEqual(progress["provider_retry"]["attempts"], 1)
+        self.assertIn("dispute budget exhausted",
+                      progress["provider_retry"]["last_error"])
+        self.assertLess(
+            abs((datetime.fromisoformat(stored["available_at"])
+                 - (datetime.now(timezone.utc) + timedelta(seconds=600)))
+                .total_seconds()),
+            30,
+        )
+
+    def test_empty_wix_writer_copy_is_deferred_with_the_same_backoff(self):
+        job = job_service.enqueue("full_drive_audit", requested_by="test")
+        error = wix_content.WixContentError(
+            "Original Wix writer returned empty copy; refusing a shallow replacement"
+        )
+        with mock.patch.object(
+                run_catalog_jobs, "execute", side_effect=error):
+            result = run_catalog_jobs.run_once()
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["retries"], 1)
+        self.assertEqual(result["delay_seconds"], 600)
+        stored = db.get_job(job["id"])
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["stage"], "provider_unavailable")
+        progress = _progress(stored)
+        self.assertEqual(progress["provider_retry"]["attempts"], 1)
+        self.assertIn("returned empty copy",
+                      progress["provider_retry"]["last_error"])
+        self.assertTrue(job_service.is_provider_unavailable(error))
+        self.assertFalse(job_service.is_provider_unavailable(
+            wix_content.WixContentError("No shareable source text is available")))
 
 
 if __name__ == "__main__":

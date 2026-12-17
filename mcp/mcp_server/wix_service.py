@@ -2366,6 +2366,13 @@ def sync_development(dev_slug: str, *, confirmation: str,
         item = pinned_item
     else:
         stored = db.get_wix_link(dev_slug)
+        if stored and (
+            str(stored.get("link_state") or "") == "retired"
+            or not is_listing_target(stored)
+        ):
+            # A retired Editor row or a foreign link is treated like no link:
+            # neither its item id nor its pins may steer a create or a write.
+            stored = None
         item = None
         if stored and is_listing_target(stored):
             item = _read_linked_item(str(stored["item_id"]), headers)

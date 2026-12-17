@@ -2350,6 +2350,109 @@ class DisputeResolutionTest(unittest.TestCase):
         self.assertEqual(len(calls2), 0)
         self.assertEqual(second["resolutions"][0]["prose_action"], "repair")
 
+    def test_the_dispute_prompt_treats_wording_disputes_as_confirmed_with_repair(self):
+        prompt = listing_review._dispute_prompt(
+            {"name": "D"}, [self._dispute("unit_types")], [],
+            {"name": "D", "typed_facts": {}},
+        )
+        self.assertIn("A dispute about wording", prompt)
+        self.assertIn("translation or language", prompt)
+        self.assertIn("formatting", prompt)
+        self.assertIn("emphasis", prompt)
+        self.assertIn("presentation", prompt)
+        self.assertIn("confirmed with prose_action repair", prompt)
+        self.assertIn("Reserve unresolved for genuinely conflicting or absent evidence",
+                      prompt)
+
+    def test_a_wording_dispute_confirms_the_fact_and_asks_for_prose_repair(self):
+        dispute = self._dispute("unit_types", structured_value="1 Bedroom")
+        dispute["claim"] = ("the Spanish block still says 1, 2 & 3 Bedrooms in English "
+                            "but the structured unit_types fact is correct")
+        before = operations_service.build_mcp_generated_payload("d")["structured"]
+        answer = self._resolution(
+            "unit_types", "fp-unit_types", "confirmed",
+            quote="Unit types: Studio, 1 Bedroom, 2 Bedroom.",
+            evidence={"document_id": "d1", "name": "brochure.pdf"},
+            reason="wording/language defect in the prose; the structured fact stands",
+            prose_action="repair",
+        )
+        result, _calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "confirmed")
+        resolution = result["resolutions"][0]
+        self.assertEqual(resolution["outcome"], "confirmed")
+        self.assertEqual(resolution["prose_action"], "repair")
+        stored = db.get_listing_dispute("d", "fp-unit_types")
+        self.assertEqual(stored["status"], "confirmed")
+        self.assertEqual(stored["prose_action"], "repair")
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        self.assertEqual(
+            operations_service.build_mcp_generated_payload("d")["structured"],
+            before)
+
+    def test_a_batch_does_not_withhold_a_first_attempt_because_another_was_retried(self):
+        manifest = listing_review.source_manifest_hash("d")
+        db.record_listing_dispute({
+            "dev_slug": "d", "fingerprint": "fp-bathrooms",
+            "field": "bathrooms", "block": "description_html",
+            "claim": "bathrooms conflict", "status": "unresolved",
+            "outcome": "unresolved", "reason": "the units disagree",
+            "input_hash": "old-hash", "source_manifest_hash": manifest,
+        })
+        bathrooms = self._dispute("bathrooms", structured_value=2)
+        bedrooms = self._dispute("bedrooms", structured_value=2)
+        answer = {"resolutions": [
+            {"dispute_fingerprint": "fp-bathrooms", "field": "bathrooms",
+             "outcome": "unresolved", "reason": "the units disagree"},
+            {"dispute_fingerprint": "fp-bedrooms", "field": "bedrooms",
+             "outcome": "unresolved", "reason": "sources disagree"},
+        ]}
+        result, _calls = self._call([bathrooms, bedrooms], answer)
+        by_fp = {item["dispute_fingerprint"]: item for item in result["resolutions"]}
+        self.assertEqual(by_fp["fp-bathrooms"]["outcome"], "resolved_unknown")
+        self.assertEqual(by_fp["fp-bedrooms"]["outcome"], "unresolved")
+        self.assertEqual(db.get_listing_dispute("d", "fp-bedrooms")["attempts"], 1)
+        self.assertEqual(result["status"], "unresolved")
+
+    def test_reopen_budget_unknowns_dry_run_and_apply(self):
+        def seed(fp, field, attempts, reason):
+            for _ in range(attempts):
+                db.record_listing_dispute({
+                    "dev_slug": "d", "fingerprint": fp, "field": field,
+                    "block": "description_html", "claim": f"{field} conflict",
+                    "status": "resolved_unknown", "outcome": "resolved_unknown",
+                    "reason": reason, "source_manifest_hash": "manifest-1",
+                })
+        seed("fp-budget-1", "bedrooms", 1,
+             "adjudication budget exhausted; field withheld as unknown")
+        seed("fp-budget-2", "bathrooms", 2,
+             "adjudication budget exhausted; field withheld as unknown")
+        seed("fp-other", "unit_types", 1,
+             "adjudication ended unresolved; field withheld as unknown")
+
+        dry = listing_review.reopen_budget_unknowns("d")
+        self.assertEqual([item["fingerprint"] for item in dry], ["fp-budget-1"])
+        self.assertEqual(dry[0]["status"], "superseded")
+        self.assertEqual(db.get_listing_dispute("d", "fp-budget-1")["status"],
+                         "resolved_unknown")
+
+        applied = listing_review.reopen_budget_unknowns("d", apply=True)
+        self.assertEqual([item["fingerprint"] for item in applied], ["fp-budget-1"])
+        stored = db.get_listing_dispute("d", "fp-budget-1")
+        self.assertEqual(stored["status"], "superseded")
+        self.assertEqual(
+            stored["reason"],
+            "re-adjudicate: withheld by budget exhaustion before two attempts")
+        self.assertEqual(stored["attempts"], 1)
+        self.assertEqual(db.get_listing_dispute("d", "fp-budget-2")["status"],
+                         "resolved_unknown")
+        self.assertEqual(db.get_listing_dispute("d", "fp-other")["status"],
+                         "resolved_unknown")
+        self.assertEqual(listing_review.reopen_budget_unknowns("d"), [])
+        self.assertEqual(
+            [item["fingerprint"]
+             for item in listing_review.reopen_budget_unknowns()],
+            [])
+
     def test_a_claim_in_no_document_asks_for_evidence_without_a_model_call(self):
         dispute = self._dispute("garage_spaces", structured_value=2,
                                 observed=["jacuzzi privado zzz"])

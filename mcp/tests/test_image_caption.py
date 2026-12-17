@@ -199,7 +199,8 @@ class FindBetterImagesTest(unittest.TestCase):
             {"drive_file_id": "bad1", "drive_path": "MARKETING/VIDEOS/guy_speaking.jpg",
              "is_real_estate": 0},
         ]
-        with mock.patch.object(image_caption.db, "get_development",
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "llm.env"), \
+             mock.patch.object(image_caption.db, "get_development",
                                return_value=self._dev(slug)), \
              mock.patch.object(image_caption.db, "get_documents",
                                return_value=existing_docs), \

@@ -297,6 +297,46 @@ class _FirstPublicationTest(unittest.TestCase):
         self.assertIn("fact_dispute", delivery["last_error"])
         self.assertEqual(self.wix_jobs(), [])
 
+    def test_a_retired_link_is_created_once_and_replaced_with_the_pinned_item(self):
+        db.save_wix_link(
+            self.slug, site_id="legacy-site", collection_id="Recipes",
+            item_id="recipes-item-1", link_state="retired",
+        )
+        db.set_delivery_hold("wix", reason=REASON, actor="owner")
+        revision = self.publish_revision()
+        delivery = db.get_publication_delivery(self.slug, revision["id"], "wix")
+        self.assertIsNotNone(delivery)
+        self.assertEqual(delivery["state"], "held")
+        self.assertEqual(self.wix_jobs(), [])
+
+        with self.wix_config(), \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            released = operations_service.release_delivery_hold("wix", actor="owner")
+        self.assertEqual(released["status"], "released")
+        jobs = self.wix_jobs()
+        self.assertEqual(len(jobs), 1)
+        progress = db._decode_json(jobs[0]["progress_json"])
+        self.assertTrue(progress.get("first_publication"))
+        self.assertIsNone(progress.get("wix_item_id"))
+
+        fake = _FakeWix()
+        fake.items["recipes-item-1"] = {
+            "title": "Old Editor item", "slug": "old-editor-item",
+        }
+        result = self.run_job(jobs[0]["id"], fake)
+        self.assertEqual(result["stage"], "wix_sync_complete")
+        self.assertEqual(result["wix_sync"]["action"], "created")
+        self.assertEqual(result["wix_sync"]["item_id"], "new-1")
+        self.assertEqual(len(fake.creates), 1)
+        self.assertEqual(fake.updates, [])
+        self.assertEqual(fake.items["recipes-item-1"],
+                         {"title": "Old Editor item", "slug": "old-editor-item"})
+        link = db.get_wix_link(self.slug)
+        self.assertEqual(link["item_id"], "new-1")
+        self.assertEqual(link["site_id"], SITE_ID)
+        self.assertEqual(link["collection_id"], COLLECTION)
+        self.assertEqual(link["link_state"], "linked")
+
 
 if __name__ == "__main__":
     unittest.main()
