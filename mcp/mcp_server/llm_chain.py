@@ -60,7 +60,11 @@ DEFAULT_GATEWAY_FILE = "/SOCIAL/configs/ai-gateway.env"
 GATEWAY_MODELS: dict[str, str] = {
     "commandcode": "custom-commandcode/deepseek/deepseek-v4.1-flash",
     "openrouter": "openrouter/deepseek/deepseek-v4.1-flash",
-    "opencode": "custom-opencode/deepseek-v4.1-flash",
+    # The Go-plan key is stored as BYOK under the gateway provider
+    # `custom-opencode-go`; it still needs `x-opencode-session` (measured
+    # 2026-12-17: `custom-opencode` returns 502, `custom-opencode-go` without
+    # the header returns 400 MissingSessionID).
+    "opencode": "custom-opencode-go/deepseek-v4.1-flash",
 }
 
 _EXHAUSTED_HINTS = (
