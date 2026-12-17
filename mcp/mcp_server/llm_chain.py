@@ -50,6 +50,19 @@ PROVIDERS: dict[str, tuple[str, str]] = {
 }
 DEFAULT_ORDER = ("commandcode", "openrouter", "opencode")
 
+# Owner decision 2026-12-17: model calls go through the Cloudflare AI Gateway.
+# The gateway holds the provider keys and keeps the same three accounts as
+# routes, so the rotation above is unchanged; only the transport moved. The
+# gateway file carries `AI_GATEWAY_URL` (…/v1/<account>/<gateway>) and
+# `AI_GATEWAY_TOKEN`, sent as `cf-aig-authorization`. When it is present it is
+# used instead of the per-provider keys in `llm.env`.
+DEFAULT_GATEWAY_FILE = "/SOCIAL/configs/ai-gateway.env"
+GATEWAY_MODELS: dict[str, str] = {
+    "commandcode": "custom-commandcode/deepseek/deepseek-v4.1-flash",
+    "openrouter": "openrouter/deepseek/deepseek-v4.1-flash",
+    "opencode": "custom-opencode/deepseek-v4.1-flash",
+}
+
 _EXHAUSTED_HINTS = (
     "insufficient balance",
     "insufficient_quota",
@@ -105,13 +118,43 @@ def _read_env(path: str) -> dict[str, str]:
     return values
 
 
-def chain(*, keys_file: str | None = None, order: Iterable[str] | None = None) -> list[Provider]:
+def gateway_chain(wanted: list[str], *, gateway_file: str | None = None) -> list[Provider]:
+    """The same providers, routed through the AI Gateway, when it is configured."""
+    path = gateway_file or os.getenv("LLM_GATEWAY_FILE", DEFAULT_GATEWAY_FILE)
+    values = _read_env(path)
+    url = values.get("AI_GATEWAY_URL", "").strip().rstrip("/")
+    token = values.get("AI_GATEWAY_TOKEN", "").strip()
+    if not url or not token:
+        return []
+    providers: list[Provider] = []
+    for name in wanted:
+        model = (os.getenv(f"LLM_GATEWAY_{name.upper()}_MODEL", "").strip()
+                 or GATEWAY_MODELS.get(name, ""))
+        if not model:
+            continue
+        headers = {"cf-aig-authorization": f"Bearer {token}"}
+        if name == "opencode":
+            headers["x-opencode-session"] = OPencode_SESSION
+        # No provider key: the gateway supplies it. An empty api_key tells the
+        # transport not to send an Authorization header that would override it.
+        providers.append(Provider(name=name, base_url=f"{url}/compat", api_key="",
+                                  model=model, headers=headers))
+    return providers
+
+
+def chain(*, keys_file: str | None = None, order: Iterable[str] | None = None,
+          gateway_file: str | None = None) -> list[Provider]:
     """The providers this host can actually try, in the order it should try them."""
-    path = keys_file or os.getenv("LLM_KEYS_FILE", DEFAULT_KEYS_FILE)
-    keys = _read_env(path)
     wanted = [item.strip().lower() for item in (order or os.getenv("LLM_CHAIN", "").split(",")) if item.strip()]
     if not wanted:
         wanted = list(DEFAULT_ORDER)
+    # An explicit keys file (argument or LLM_KEYS_FILE) selects direct keys.
+    if not keys_file and not os.getenv("LLM_KEYS_FILE"):
+        routed = gateway_chain(wanted, gateway_file=gateway_file)
+        if routed:
+            return routed
+    path = keys_file or os.getenv("LLM_KEYS_FILE", DEFAULT_KEYS_FILE)
+    keys = _read_env(path)
     providers: list[Provider] = []
     for name in wanted:
         key = keys.get(name.upper(), "").strip()
@@ -130,7 +173,7 @@ def chain(*, keys_file: str | None = None, order: Iterable[str] | None = None) -
 
 
 def available() -> bool:
-    """Whether at least one provider in ``llm.env`` has a key."""
+    """Whether the AI Gateway or at least one provider key in ``llm.env`` is configured."""
     return bool(chain())
 
 
@@ -195,7 +238,8 @@ def chat(
                     json=attempt,
                     timeout=timeout,
                     headers={
-                        "Authorization": f"Bearer {provider.api_key}",
+                        **({"Authorization": f"Bearer {provider.api_key}"}
+                           if provider.api_key else {}),
                         "Content-Type": "application/json",
                         "User-Agent": USER_AGENT,
                         **(provider.headers or {}),

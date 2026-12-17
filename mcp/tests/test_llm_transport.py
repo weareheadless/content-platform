@@ -78,3 +78,56 @@ class OutputCeilingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GatewayChainTest(unittest.TestCase):
+    """Owner decision 2026-12-17: calls go through the Cloudflare AI Gateway."""
+
+    def _files(self, gateway_text: str):
+        import tempfile, os
+        folder = tempfile.mkdtemp()
+        gateway = os.path.join(folder, "ai-gateway.env")
+        with open(gateway, "w", encoding="utf-8") as handle:
+            handle.write(gateway_text)
+        return gateway
+
+    def test_the_gateway_keeps_the_rotation_and_sends_its_own_header(self):
+        gateway = self._files(
+            "AI_GATEWAY_URL=https://gateway.ai.cloudflare.com/v1/acct/gw\n"
+            "AI_GATEWAY_TOKEN=tok\n")
+        with mock.patch.dict("os.environ", {"LLM_KEYS_FILE": "", "LLM_CHAIN": ""}):
+            providers = llm_chain.chain(gateway_file=gateway)
+        self.assertEqual([p.name for p in providers], list(llm_chain.DEFAULT_ORDER))
+        for provider in providers:
+            self.assertEqual(provider.base_url,
+                             "https://gateway.ai.cloudflare.com/v1/acct/gw/compat")
+            self.assertEqual(provider.api_key, "")
+            self.assertEqual(provider.headers["cf-aig-authorization"], "Bearer tok")
+            self.assertIn("deepseek-v4.1-flash", provider.model)
+        opencode = [p for p in providers if p.name == "opencode"][0]
+        self.assertIn("x-opencode-session", opencode.headers)
+
+        seen = {}
+
+        def post(url, json=None, headers=None, **kwargs):
+            seen.update(url=url, headers=headers, model=json["model"])
+            return _response("ok")
+
+        with mock.patch.object(llm_chain.requests, "post", side_effect=post):
+            llm_chain.chat(messages=[{"role": "user", "content": "hi"}],
+                           providers=providers[:1])
+        self.assertTrue(seen["url"].endswith("/compat/chat/completions"))
+        self.assertNotIn("Authorization", seen["headers"])
+        self.assertEqual(seen["headers"]["cf-aig-authorization"], "Bearer tok")
+        self.assertEqual(seen["model"], "custom-commandcode/deepseek/deepseek-v4.1-flash")
+
+    def test_without_a_gateway_the_direct_keys_are_used(self):
+        gateway = self._files("")
+        import tempfile, os
+        keys = os.path.join(tempfile.mkdtemp(), "llm.env")
+        with open(keys, "w", encoding="utf-8") as handle:
+            handle.write("OPENROUTER=k\n")
+        with mock.patch.dict("os.environ", {"LLM_KEYS_FILE": keys, "LLM_CHAIN": ""}):
+            providers = llm_chain.chain(gateway_file=gateway)
+        self.assertEqual([p.name for p in providers], ["openrouter"])
+        self.assertEqual(providers[0].api_key, "k")
