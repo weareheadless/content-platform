@@ -33,6 +33,7 @@ from unittest import mock
 
 from mcp_server import (config, copy_review, db, job_service, operations_service,
                         wix_content, wix_service, wix_translation)
+from publication_flow_stub import flow_result
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_copy_gate", _WORKER_PATH)
@@ -293,36 +294,65 @@ class _GateTest(unittest.TestCase):
 
 
 class PublicationFreezeTest(_GateTest):
-    def test_the_publication_freezes_the_approved_bundle_on_its_revision(self):
+    def test_the_publication_freezes_the_flow_bundle_on_its_revision(self):
         draft = self._draft()
-        with self.gate() as stub:
+        result_flow = flow_result(
+            bundle={**EN_BUNDLE, "es": ES_BUNDLE},
+            verified_facts=None,
+            confidence={"level": "medium", "reasons": ["sources may be outdated"],
+                        "sources_newest": "2024-01-01"},
+            audit=[{"round": "check", "field": "bathrooms",
+                    "problem": "check the bathroom count", "kind": "fact_suspicion"}],
+            removed_sentences=["An unsupported sentence."],
+            sources_newest="2024-01-01",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=result_flow) as flow, \
+             mock.patch.object(copy_review, "review_copy") as review, \
+             mock.patch.object(operations_service, "ensure_approved_copy") as ensure:
             result = operations_service.complete_mcp_publication(self._job(draft))
 
-        self.assertEqual(len(stub.calls), 1)  # one editor call, nothing to repair
+        flow.assert_called_once_with(SLUG)
+        review.assert_not_called()
+        ensure.assert_not_called()
         revision = result["publication_revision"]
-        expected = {**EN_BUNDLE, "es": ES_BUNDLE}
-        self.assertEqual(revision["generated_content"], expected)
+        frozen = revision["generated_content"]
+        self.assertEqual(frozen["seo_title"], EN_BUNDLE["seo_title"])
+        self.assertEqual(frozen["description_html"], EN_DESCRIPTION)
+        self.assertEqual(frozen["es"]["description_html"], ES_DESCRIPTION)
+        self.assertEqual(frozen["flow"], "read_write_check")
+        self.assertEqual(frozen["confidence"]["level"], "medium")
+        self.assertIn("sources may be outdated", frozen["confidence"]["reasons"])
+        self.assertEqual(frozen["audit"][0]["field"], "bathrooms")
+        self.assertEqual(frozen["removed_sentences"], ["An unsupported sentence."])
+        self.assertIn("verified_facts", frozen)
         canonical = hashlib.sha256(json.dumps(
-            expected, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            frozen, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         self.assertEqual(revision["generated_content_hash"], canonical)
+        self.assertEqual(revision["confidence"]["level"], "medium")
+        self.assertEqual(result["confidence"]["level"], "medium")
 
         # Every read helper returns the same frozen content and hash.
         by_id = db.get_publication_revision_by_id(revision["id"])
         latest = db.get_latest_publication_revision(SLUG, "mcp")
         for read in (by_id, latest):
-            self.assertEqual(read["generated_content"], expected)
+            self.assertEqual(read["generated_content"], frozen)
             self.assertEqual(read["generated_content_hash"], canonical)
+            self.assertEqual(read["confidence"]["level"], "medium")
 
-    def test_a_rejected_bundle_writes_no_revision_obligation_or_cached_copy(self):
+    def test_a_failed_flow_writes_no_revision_obligation_or_cached_copy(self):
         draft = self._draft()
-        with self.gate(editor=lambda prompt: {"findings": [FINDING]},
-                       writer=lambda prompt: "") as stub:
-            with self.assertRaises(operations_service.PublicationCopyBlocked) as raised:
+        failure = flow_result(
+            status="failed", bundle=None, errors=[
+                "READ returned invalid JSON after one re-ask: bad output"],
+            failure_kind="failed",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=failure):
+            with self.assertRaises(RuntimeError) as raised:
                 operations_service.complete_mcp_publication(self._job(draft))
 
-        self.assertGreaterEqual(len(stub.calls), 1)
-        self.assertIn(FINDING["problem"], str(raised.exception))
-        self.assertIn("description_html", str(raised.exception))
+        self.assertIn("READ returned invalid JSON", str(raised.exception))
         self.assertEqual(self._revision_count(), 0)
         self.assertEqual(db.list_publication_deliveries(SLUG), [])
         self.assertEqual(self._cache_rows(), 0)
@@ -333,21 +363,25 @@ class PublicationFreezeTest(_GateTest):
             [job for job in db.list_jobs(dev_slug=SLUG)
              if job["job_type"] == "sync_wix_listing"], [])
 
-    def test_the_failed_job_names_the_blocking_findings(self):
+    def test_the_failed_job_names_the_flow_failure(self):
         draft = self._draft()
         job = job_service.enqueue(
             "publish_mcp", SLUG, requested_by="test", progress=json.loads(
                 self._job(draft)["progress_json"]),
         )
-        with self.gate(editor=lambda prompt: {"findings": [FINDING]},
-                       writer=lambda prompt: ""):
+        failure = flow_result(
+            status="failed", bundle=None,
+            errors=["writer returned incomplete EN/ES bundle"],
+            failure_kind="failed",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=failure):
             outcome = run_catalog_jobs.run_once()
 
         self.assertEqual(outcome["status"], "failed")
-        self.assertIn(FINDING["problem"], outcome["error"])
+        self.assertIn("writer returned incomplete EN/ES bundle", outcome["error"])
         self.assertEqual(db.get_job(job["id"])["status"], "failed")
         self.assertEqual(self._revision_count(), 0)
-
 
 class DeliverySubmitTest(_GateTest):
     def test_the_sync_submits_exactly_the_frozen_blocks(self):
@@ -355,10 +389,14 @@ class DeliverySubmitTest(_GateTest):
         revision = self._revision(payload, generated=FROZEN)
         job = self._delivery_job(revision["id"])
         with mock.patch.object(wix_content, "get_or_generate") as generate, \
+                mock.patch.object(copy_review, "review_copy") as review, \
+                mock.patch.object(operations_service, "ensure_approved_copy") as ensure, \
                 self._sync_ok() as sync:
             run_catalog_jobs._run_wix_sync(job)
 
         generate.assert_not_called()
+        review.assert_not_called()
+        ensure.assert_not_called()
         _, kwargs = sync.call_args
         self.assertEqual(kwargs["generated_content_override"], FROZEN)
 
@@ -378,23 +416,26 @@ class DeliverySubmitTest(_GateTest):
         self.assertEqual(spanish["metaDescription"],
                          FROZEN["es"]["meta_description"])
 
-    def test_a_delivery_freezes_a_revision_once_and_a_retry_spends_no_model_call(self):
-        revision = self._revision(generated=None)
-        self.assertIsNone(
-            db.get_publication_revision_by_id(revision["id"])["generated_content"])
+    def test_a_delivery_reuses_the_frozen_bundle_on_a_retry_without_a_model_call(self):
+        revision = self._revision(generated=FROZEN)
         job = self._delivery_job(revision["id"])
-        with self.gate() as stub, self._sync_ok() as sync:
+        with mock.patch.object(copy_review, "review_copy") as review, \
+                mock.patch.object(wix_content, "get_or_generate") as generate, \
+                mock.patch.object(operations_service, "ensure_approved_copy") as ensure, \
+                self._sync_ok() as sync:
             run_catalog_jobs._run_wix_sync(job)
-            self.assertEqual(len(stub.calls), 1)
             first = sync.call_args.kwargs["generated_content_override"]
+            self.assertEqual(first, FROZEN)
             frozen = db.get_publication_revision_by_id(revision["id"])
-            self.assertEqual(frozen["generated_content"], first)
+            self.assertEqual(frozen["generated_content"], FROZEN)
             self.assertIsNotNone(frozen["generated_content_hash"])
 
             # A retry of the same delivery reuses the freeze: no model call.
             run_catalog_jobs._run_wix_sync(db.get_job(job["id"]))
-            self.assertEqual(len(stub.calls), 1)
             self.assertEqual(sync.call_args.kwargs["generated_content_override"], first)
+        review.assert_not_called()
+        generate.assert_not_called()
+        ensure.assert_not_called()
 
     def test_a_delivery_never_reviews_a_newer_revisions_copy(self):
         older = self._revision(content_hash="hash-old", generated=FROZEN)
@@ -408,21 +449,22 @@ class DeliverySubmitTest(_GateTest):
 
 
 class RejectionOnDeliveryTest(_GateTest):
-    def test_a_delivery_fails_visibly_and_records_the_obligation(self):
+    def test_a_delivery_without_frozen_content_fails_visibly(self):
         revision = self._revision(generated=None)
         job = self._delivery_job(revision["id"])
-        with self.gate(editor=lambda prompt: {"findings": [FINDING]},
-                       writer=lambda prompt: ""), \
+        with mock.patch.object(copy_review, "review_copy") as review, \
+                mock.patch.object(wix_content, "get_or_generate") as generate, \
                 self._sync_ok() as sync:
             with self.assertRaises(run_catalog_jobs.JobExecutionError) as raised:
                 run_catalog_jobs._run_wix_sync(job)
         sync.assert_not_called()
-        self.assertIn(FINDING["problem"], str(raised.exception))
+        review.assert_not_called()
+        generate.assert_not_called()
+        self.assertIn("no frozen content bundle", str(raised.exception))
         obligation = db.get_publication_delivery(SLUG, revision["id"], "wix")
         self.assertEqual(obligation["state"], "failed")
-        self.assertIn("architect's company", obligation["last_error"])
+        self.assertIn("no frozen content bundle", obligation["last_error"])
         self.assertIsNone(obligation["verified_at"])
-        # Nothing was frozen on the rejected revision.
         self.assertIsNone(
             db.get_publication_revision_by_id(revision["id"])["generated_content"])
 
@@ -452,15 +494,16 @@ class OperatorSyncTest(_GateTest):
         self.assertEqual(kwargs["generated_content_override"], FROZEN)
         self.assertEqual(progress["stage"], "wix_sync_complete")
 
-    def test_an_operator_sync_refuses_when_the_gate_rejects(self):
+    def test_an_operator_sync_refuses_a_revision_without_frozen_content(self):
         self._revision(generated=None)
         job = self._operator_job()
-        with self.gate(editor=lambda prompt: {"findings": [FINDING]},
-                       writer=lambda prompt: ""), self._sync_ok() as sync:
+        with mock.patch.object(copy_review, "review_copy") as review, \
+                self._sync_ok() as sync:
             with self.assertRaises(run_catalog_jobs.JobExecutionError) as raised:
                 run_catalog_jobs._run_wix_sync(job)
         sync.assert_not_called()
-        self.assertIn(FINDING["problem"], str(raised.exception))
+        review.assert_not_called()
+        self.assertIn("no frozen content bundle", str(raised.exception))
 
 
 class StaleFreezeTest(_GateTest):

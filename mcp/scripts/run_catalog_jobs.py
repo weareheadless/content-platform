@@ -268,7 +268,10 @@ def _run_audit(job: dict) -> dict:
 def _run_publish_mcp(job: dict) -> dict:
     progress = _job_progress(job)
     result = operations_service.complete_mcp_publication(job)
-    return _with_progress(job, stage="mcp_publish_complete", publication=result)
+    return _with_progress(
+        job, stage="mcp_publish_complete", publication=result,
+        confidence=result.get("confidence"),
+    )
 
 
 def _run_publish_listing(job: dict) -> dict:
@@ -293,45 +296,9 @@ def _run_auto_update_listing(job: dict) -> dict:
                            "source_revision": source_revision,
                            "latest_revision": latest["id"]},
             )
-    try:
-        return operations_service.complete_listing_publication(job)
-    except operations_service.PublicationReviewBlocked as exc:
-        # The candidate may have moved after this automatic job was queued, so
-        # the worker can reach the boundary with no decision for its input. A
-        # missing decision is a missing step in the chain, not a human refusal:
-        # hand off to the durable review job (one per candidate) and finish as a
-        # non-failure outcome recording where the chain went. Refusals and
-        # needs_evidence keep their existing blocked/failed behaviour.
-        if exc.decision is not None:
-            raise
-        dev_slug = str(job.get("dev_slug") or "").strip()
-        if not dev_slug:
-            raise
-        handoff = operations_service.queue_automatic_listing_review(
-            dev_slug, input_hash=exc.input_hash, reason=exc.reason,
-            actor=job.get("requested_by") or "scanner",
-        )
-        latest = db.get_job(job["id"]) if job.get("id") else None
-        base = latest or job
-        return _with_progress(
-            base,
-            stage=handoff.get("status") or "review_queued",
-            handoff={
-                "status": handoff.get("status"),
-                "reason": handoff.get("reason") or exc.reason,
-                "input_hash": handoff.get("input_hash") or exc.input_hash,
-                "job_id": (handoff.get("job") or {}).get("id"),
-                "review_case_id": handoff.get("review_case_id"),
-                "already_active": bool(handoff.get("already_active")),
-            },
-            listing_review={
-                "decision": None,
-                "input_hash": exc.input_hash,
-                "review_version": None,
-                "reused": False,
-            },
-        )
-
+    # No review decision or review handoff: the publication worker runs
+    # READ -> WRITE -> CHECK directly (owner decision 2026-12-18).
+    return operations_service.complete_listing_publication(job)
 
 def _run_listing_review(job: dict) -> dict:
     """Run the evidence-backed reviewer, store its adjudication, hand it on.
@@ -505,48 +472,30 @@ def _run_wix_sync(job: dict) -> dict:
                 delivery={"status": "superseded", "revision_id": revision_id},
             )
     if revision_id:
-        dispute = db.open_listing_dispute(dev["slug"])
-        if dispute:
-            error = (f"fact_dispute: {dispute.get('field')}: "
-                     f"{dispute.get('claim')}; status={dispute.get('status')}")
-            db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
-                             last_error=error[:500])
-            raise JobExecutionError(error)
         # One attempt per job run, recorded on the obligation.
         db.mark_delivery(dev["slug"], revision_id, "wix", attempt=True)
 
-    # The copy gate, before any write. A delivery reviews (and freezes) the copy
-    # of the revision its obligation pins — never the latest one — and reuses a
-    # freeze a previous attempt stored, so a retry costs no model call. An
-    # operator or catalogue sync pins no revision, so it gates the latest
-    # approved revision: the same freeze and the same refusal.
+    # A delivery writes exactly the frozen READ -> WRITE -> CHECK bundle stored
+    # on the revision its obligation pins (or the latest approved revision for
+    # an operator/catalog sync). There is no copy review, regeneration or model
+    # call here: missing frozen content is a publication defect, not something
+    # the delivery repairs.
     reference = revision if revision is not None else db.get_latest_publication_revision(
         dev["slug"], "mcp")
     approved_copy = None
     if reference is not None:
-        job_service.update(job["id"], stage="copy_review",
-                           progress=_with_progress(job, stage="copy_review"))
-        try:
-            approved_copy = operations_service.ensure_approved_copy(
-                dev["slug"], revision=reference)
-        except operations_service.PublicationCopyBlocked as exc:
-            # A retryable failure (for example an exhausted dispute budget) keeps
-            # its retry marker so the worker defers it with backoff instead of
-            # failing it permanently.
-            if bool(getattr(exc, "retryable", False)):
-                raise
-            # A content decision, not a transient failure: record why on the
-            # obligation and fail the job. The worker does not retry a failed
-            # job by itself, so this cannot become a retry storm.
+        frozen = reference.get("generated_content")
+        if not isinstance(frozen, dict) or not frozen:
+            message = (
+                f"revision {reference.get('id')} has no frozen content bundle; "
+                "publish the listing through the READ -> WRITE -> CHECK flow "
+                "before delivering it"
+            )
             if revision_id:
                 db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
-                                 last_error=str(exc)[:500])
-            raise JobExecutionError(str(exc)) from exc
-        except Exception as exc:
-            if revision_id and not job_service.is_provider_unavailable(exc):
-                db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
-                                 last_error=str(exc)[:500])
-            raise
+                                 last_error=message[:500])
+            raise JobExecutionError(message)
+        approved_copy = frozen
     stage = "wix_sync"
     job_service.update(job["id"], stage=stage,
                        progress=_with_progress(job, stage=stage))
@@ -559,7 +508,7 @@ def _run_wix_sync(job: dict) -> dict:
                            payload_approved=True,
                            omitted=revision.get("review_omitted_fields") or None)
     if approved_copy is not None:
-        # Write exactly the copy the gate approved, not a fresh generation.
+        # Write exactly the frozen bundle the revision carries.
         sync_kwargs["generated_content_override"] = approved_copy
     try:
         result = wix_service.sync_development(dev["slug"], **sync_kwargs)
@@ -597,7 +546,10 @@ def _run_wix_sync(job: dict) -> dict:
             db.mark_delivery(dev["slug"], revision_id, "wix", state="failed",
                              last_error=confirmation_error)
             raise JobExecutionError(confirmation_error)
-    return _with_progress(job, stage="wix_sync_complete", wix_sync=result)
+    return _with_progress(
+        job, stage="wix_sync_complete", wix_sync=result,
+        confidence=reference.get("confidence") if reference is not None else None,
+    )
 
 
 def execute(job: dict) -> dict:

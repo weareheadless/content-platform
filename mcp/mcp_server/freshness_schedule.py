@@ -251,28 +251,6 @@ def eligible_developments(*, limit: int | None = None) -> list[dict]:
     return result
 
 
-def _review_refused(dev_slug: str) -> bool:
-    """Whether a stored ``refuse`` decision covers this listing's candidate.
-
-    The packet is built from the same S6 candidate the review and
-    `assert_publishable` use (§3d S9), so a refusal is matched against the
-    payload that would be published. A refusal blocks the update; any other
-    decision (including ``needs_evidence``) is left to the publication boundary,
-    which needs an approving decision for an automatic path.
-    """
-    from . import listing_review
-
-    try:
-        packet = listing_review.build_packet(dev_slug, payload=_candidate_payload(dev_slug))
-    except Exception:  # noqa: BLE001 - an unbuildable packet is not a refusal
-        log.exception("could not build a review packet for %s", dev_slug)
-        return False
-    stored = db.get_listing_review_decision(
-        dev_slug, packet.get("input_hash"), listing_review.REVIEW_VERSION,
-    )
-    return bool(stored and str(stored.get("decision")) == "refuse")
-
-
 def run_pass(*, dry_run: bool | None = None, cap: int | None = None,
              actor: str = "freshness-scheduler", now=None,
              slugs: list[str] | None = None) -> dict:
@@ -325,13 +303,14 @@ def run_pass(*, dry_run: bool | None = None, cap: int | None = None,
         if verdict["kind"] == "semantic":
             reason = "pending_review"
         elif verdict["kind"] == "freshness":
-            if _review_refused(slug):
-                reason = "refused"
-            elif dry_run:
+            if dry_run:
                 reason = "freshness"
             elif queued >= cap:
                 reason = "capped"
             else:
+                # Freshness updates need no stored review decision: the
+                # publication worker reuses the revision's frozen
+                # READ -> WRITE -> CHECK result for unchanged sources.
                 outcome = operations_service.queue_freshness_update(
                     slug, source_revision=verdict["source_revision"],
                     freshness_state=verdict["freshness_state"], actor=actor,

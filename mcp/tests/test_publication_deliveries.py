@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import config, db, job_service, operations_service, wix_service
+from publication_flow_stub import flow_result
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_delivery", _WORKER_PATH)
@@ -302,8 +303,8 @@ class CompletePublicationTest(_DbTest):
         }
         with mock.patch.object(wix_service, "sync_blockers", return_value=[]), \
              mock.patch.object(
-                 operations_service, "ensure_approved_copy",
-                 return_value=dict(FROZEN_COPY)):
+                 operations_service.read_write_check, "run",
+                 return_value=flow_result()):
             result = operations_service.complete_mcp_publication(job)
         revision_id = result["publication_revision"]["id"]
         deliveries = {d["target"]: d for d in db.list_publication_deliveries(

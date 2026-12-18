@@ -103,9 +103,11 @@ the parent job reports that child as `wix_sync`.
 
 Automatic updates are gated by `operations_service.live_consumer_items`: a source
 change may update a development that has a live Susi Wix `Listings` link or a
-Casamigo identity in `webflow_development_links`, and is otherwise refused with
-`first_publish_required`. No consumer item is created automatically; the first
-publication of a development stays an operator action.
+Casamigo identity in `webflow_development_links`; a non-rental development with
+no live consumer item uses the operator publication job automatically on a
+source change, while a rental is refused with `first_publish_required` because
+rentals use their separate Wix-only workflow. Publishing no longer requires a
+stored review decision.
 
 ```python
 from mcp_server import db, operations_service
@@ -131,28 +133,36 @@ Do not hand-write or patch listing copy, pick replacement photos, or call
 content or media is wrong, correct its source data or generator, invalidate its
 cache as appropriate, then republish through this pipeline.
 
-The words a buyer reads are approved by `copy_review` before they are stored or
-written: `operations_service.ensure_approved_copy` generates the bundle (English
-plus Spanish), reviews it against the source evidence, freezes it on the revision
-when one exists, and raises `PublicationCopyBlocked` otherwise. A publication
-records no revision and no obligation on a refusal, and a Wix delivery writes that
-frozen bundle instead of generating its own copy. The operator-visible symptom is
-a failed job whose error starts `copy review blocked the publication of <slug>:`
-and names each block and its fix. That is a content decision, not a transient
-failure: correct the source or the copy generator and republish — do not retry
-blindly and do not hand-patch the copy.
+The words a buyer reads and the facts they state are produced together by
+`read_write_check.run(slug)` (owner decision 2026-12-18: read→write→check). READ
+extracts a fact sheet and mechanically verifies every value with verbatim source
+quotes; WRITE drafts English and Spanish from only verified facts, identity and
+the displayed price; CHECK reviews the prose and code number findings, runs at
+most one targeted rewrite and re-check, and removes any sentence still flagged.
+The publication worker runs this flow inside `complete_mcp_publication`, reuses
+the frozen result for the same source fingerprint and flow version with no model
+call, and freezes the bundle plus `verified_facts`, `spec_rows`, `confidence`,
+`audit`, `removed_sentences` and `flow: "read_write_check"` on the revision.
+Fact-owned payload fields are set from verified facts (null when unverified)
+while price, currency, city, slug and listing type stay frozen. Confidence is
+computed by code (low/medium/high with reasons and `sources_newest`), never by a
+model; `operations_service.listing_confidence_report()` and
+`scripts/confidence_report.py --level low` report it read-only.
 
-When the editor finds that a **structured fact** contradicts the source, the
-gate labels it a `fact_conflict` dispute rather than a prose defect. During a
-publication `listing_review.resolve_disputes` reopens every readable document,
-shows the windows around the disputed terms, and adjudicates the fact with a
-mandatory quote: confirmed facts let the writer repair the copy, corrected facts
-are committed as evidence-bound readings (or, for `unit_types`/`delivery`, as
-the corrected payload field) and the corrected candidate is reviewed again,
-while unresolved disputes stop the job as `PublicationFactDispute` with the
-competing citations. Verdicts and attempts live in `listing_disputes`; an open
-dispute blocks dispatch and Wix delivery of any revision for that listing.
-Do not route around this by rewriting prose or deleting the conflicting claim.
+A Wix delivery writes that revision's frozen bundle, including Spanish from its
+frozen `es`, and does not run `copy_review`, `ensure_approved_copy` or copy
+regeneration. A provider outage raises the existing provider-unavailable error
+so `job_service` defers the job with backoff; a failed flow (invalid output twice,
+no readable sources, rental refusal) fails the job clearly with no revision or
+obligation. `listing_review`/`copy_review` decisions and the old
+`resolve_disputes` adjudication loop are no longer called on publication or
+automatic paths (their modules remain in the tree for reference/manual use). Historical
+`listing_disputes` rows no longer affect dispatch or Wix delivery: a revision
+frozen by the read_write_check flow is delivered regardless of old dispute rows,
+and a new publication does not adjudicate facts or route around them. Do not hand-patch copy; fix the source
+or the flow and republish. Bump `operations_service.READ_WRITE_CHECK_FLOW_VERSION`
+when READ/WRITE/CHECK prompts or verification behavior change so a frozen result
+is not reused.
 
 The listing **Overview** describes the specific property's source-backed
 configuration, location, and verified amenities. It may add brief, neutral,
@@ -174,11 +184,13 @@ house convention (`MCP_DEFAULT_LISTING_TYPE`, resolved by
 `extract_info.resolve_listing_type`), so Wix copy and the CMS `type` field are
 never blocked on a missing label; this matches the fallback the historical
 Webflow listing pipeline used for an unclassified sale. If Wix
-copy-generation prompts or mappings change, bump the `writer_version` used in
-`wix_content._source_hash`, then restart `mcp_jobs` before running publication so
-cached copy is regenerated. If the researched investment brief generator or
-its prompt changes, bump `investment_analysis_service.WRITER_VERSION` so the
-source-fingerprinted brief is regenerated.
+copy-generation prompts or mappings used by legacy/manual paths change, bump the
+`writer_version` used in `wix_content._source_hash`, then restart `mcp_jobs`;
+sale/presale publication itself writes the frozen `read_write_check` bundle
+(bump `READ_WRITE_CHECK_FLOW_VERSION` for that flow). If the researched
+investment brief generator or its prompt changes, bump
+`investment_analysis_service.WRITER_VERSION` so the source-fingerprinted brief
+is regenerated.
 
 Wix gallery mapping keeps the final three selected photos in
 `mediaGalleryBottom` and sends all preceding selected photos to `mediagallery`

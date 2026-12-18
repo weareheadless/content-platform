@@ -9,10 +9,10 @@ from unittest import mock
 
 from mcp_server import db, drive, extract_info, job_service, operations_service, scanner_service
 from mcp_server import config, investment_analysis_service, wix_service
+from publication_flow_stub import flow_result
 
-# §3c S8: publishing now requires a stored review decision for the exact payload,
-# or an explicit operator override. These tests exercise other behaviour, so
-# they carry the override a real caller would pass to proceed without one.
+# Kept only for API-compatibility calls below; publication no longer consults a
+# review decision (owner decision 2026-12-18).
 _OVERRIDE = {"allow_incomplete_review": True, "override_reason": "test fixture"}
 
 
@@ -28,11 +28,12 @@ class OperationsDbTest(unittest.TestCase):
         self.patcher.start()
         db.init_db()
         self.storage = Path(tempfile.mkdtemp())
-        # The copy gate (item 4) is exercised by `test_publication_copy_gate`;
-        # these tests pin the publication, draft and analysis behaviour around it.
+        # Publication runs READ -> WRITE -> CHECK; these tests pin the draft,
+        # publication and analysis behaviour around it, so the model flow is a
+        # deterministic stub (no provider calls).
         gate = mock.patch.object(
-            operations_service, "ensure_approved_copy",
-            return_value={"description_html": "<p>Approved copy.</p>"})
+            operations_service.read_write_check, "run",
+            return_value=flow_result())
         gate.start()
         self.addCleanup(gate.stop)
 
@@ -898,7 +899,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertIsNotNone(db.get_latest_publication_revision("alpha", "mcp"))
         self.assertIsNone(db.get_latest_publication_revision("alpha", "webflow"))
 
-    def test_publish_listing_worker_reviews_changed_source_snapshot(self):
+    def test_publish_listing_worker_publishes_after_a_source_change(self):
         dev = self.add_ready_dev()
         queued = operations_service.publish_listing(
             dev["slug"], confirmation="publish-listing:alpha", actor="test",
@@ -913,6 +914,7 @@ class OperationsDbTest(unittest.TestCase):
         })
         with mock.patch.object(
             operations_service.investment_analysis_service, "run_stage",
+            return_value={"status": "reused"},
         ) as analysis:
             import importlib.util
             worker_path = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
@@ -921,11 +923,14 @@ class OperationsDbTest(unittest.TestCase):
             spec.loader.exec_module(worker)
             result = worker.run_once()
 
-        self.assertEqual(result["status"], "review_required")
-        self.assertEqual(db.get_job(queued["job"]["id"])["status"], "review_required")
-        self.assertEqual(db.list_review_cases(status="open", dev_slug="alpha")[0]["case_type"],
-                         "publication_source_changed")
-        analysis.assert_not_called()
+        # The flow re-reads current sources at publication time instead of
+        # stopping for a review decision.
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(db.get_job(queued["job"]["id"])["status"], "succeeded")
+        self.assertEqual(db.list_review_cases(status="open", dev_slug="alpha"), [])
+        analysis.assert_called_once()
+        revision = db.get_latest_publication_revision("alpha", "mcp")
+        self.assertEqual(revision["flow"], "read_write_check")
 
     def test_scanner_run_is_single_flight(self):
         first = db.create_scanner_run("manual", requested_by="test")
@@ -1202,17 +1207,18 @@ class OperationsDbTest(unittest.TestCase):
 
         self.assertEqual(result["status"], "queued")
 
-    def test_no_live_consumer_item_without_a_review_queues_the_review(self):
+    def test_no_live_consumer_item_publishes_automatically_without_review(self):
         dev = self.add_ready_dev()
         result = operations_service.queue_automatic_listing_update(dev["slug"])
 
-        self.assertEqual(result["status"], "review_queued")
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["job"]["job_type"],
+                         operations_service.LISTING_PUBLICATION_JOB)
         review_jobs = [
             job for job in db.list_jobs(dev_slug=dev["slug"])
             if job["job_type"] == operations_service.LISTING_REVIEW_JOB
         ]
-        self.assertEqual([job["id"] for job in review_jobs],
-                         [result["job"]["id"]])
+        self.assertEqual(review_jobs, [])
 
     def test_no_live_consumer_item_queues_the_publication_once_approved(self):
         dev = self.add_ready_dev()
@@ -1256,7 +1262,9 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(consumers, {"wix": False, "casamigo": False})
         result = operations_service.queue_automatic_listing_update(dev["slug"])
 
-        self.assertEqual(result["status"], "review_queued")
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["job"]["job_type"],
+                         operations_service.LISTING_PUBLICATION_JOB)
 
     def test_a_staged_casamigo_link_is_not_a_live_consumer_item(self):
         """A pipeline-created link that was never published is not live."""

@@ -1,27 +1,30 @@
 # -*- coding: utf-8 -*-
-"""S8 (§3c): one approval boundary for every publication path.
+"""Publication boundary after owner decision 2026-12-18: READ -> WRITE -> CHECK.
 
-A publication revision is an approval. `operations_service.assert_publishable`
-reads the listing review's decision for the exact payload being published, and
-every path that creates a revision or queues a consumer passes through it:
-
-* a `refuse` blocks, with no override;
-* `needs_evidence` and "no decision" block every automatic path and need an
-  explicit operator override with a non-empty reason, recorded on the revision;
-* an `approve` / `approve_with_omissions` is allowed, and an omitted field the
-  payload still carries blocks;
-* the worker re-checks immediately before the revision is created.
+There is no review decision and no review handoff on a publication path: the
+publication worker runs `read_write_check.run(slug)` directly, freezes its
+bundle/facts/confidence on the revision and publishes from verified facts. The
+identity/policy hard gates (validation, price, city, listing type, rental
+refusal, mapping) remain in the preflight.
 """
 from __future__ import annotations
 
+import copy
+import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import catalog, config, db, extract_info, job_service
-from mcp_server import facts, listing_review, operations_service, wix_service
+from mcp_server import (config, db, extract_info, job_service, llm_chain,
+                        operations_service, wix_service)
+from publication_flow_stub import flow_result
+
+_WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
+_spec = importlib.util.spec_from_file_location("run_catalog_jobs_boundary", _WORKER_PATH)
+run_catalog_jobs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(run_catalog_jobs)
 
 
 class _Base(unittest.TestCase):
@@ -39,13 +42,6 @@ class _Base(unittest.TestCase):
         db.init_db()
         self.slug = "alpha"
         self._ready_dev()
-        # The copy gate (item 4) is exercised by `test_publication_copy_gate`;
-        # this file pins the fact-review boundary at the same call sites.
-        gate = mock.patch.object(
-            operations_service, "ensure_approved_copy",
-            return_value={"description_html": "<p>Approved copy.</p>"})
-        gate.start()
-        self.addCleanup(gate.stop)
 
     def _cleanup(self):
         for path in self.storage.glob("*"):
@@ -101,8 +97,6 @@ class _Base(unittest.TestCase):
             status="mapped",
         )
 
-    # -- helpers ----------------------------------------------------------
-
     def _link(self):
         db.save_wix_link(
             self.slug, site_id=config.WIX_LISTINGS_SITE_ID,
@@ -113,32 +107,14 @@ class _Base(unittest.TestCase):
     def _draft(self):
         return operations_service.generate_mcp_draft(self.slug, actor="test")
 
-    def _decision(self, payload, decision, *, fields=None, reason="test reason"):
-        packet = listing_review.build_packet(self.slug, payload=payload)
-        db.save_listing_review_decision({
-            "dev_slug": self.slug,
-            "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
-            "decision": decision,
-            "payload": {"decision": decision, "fields": fields or [],
-                        "reason": reason},
-            "model": "test",
-            "created_at": db._now(),
-        })
-        return packet["input_hash"]
-
-    def _job_for(self, draft, *, allow_incomplete_review=False,
-                 override_reason=None):
+    def _job_for(self, draft, **extra_progress):
         progress = {
             "draft_id": draft["id"], "revision": draft["revision"],
             "content_hash": draft["content_hash"],
-            # `complete_listing_publication` reads the mcp_* keys.
             "mcp_draft_id": draft["id"], "mcp_revision": draft["revision"],
             "mcp_content_hash": draft["content_hash"],
+            **extra_progress,
         }
-        if allow_incomplete_review:
-            progress["allow_incomplete_review"] = True
-            progress["override_reason"] = override_reason
         return {
             "id": 9001, "dev_slug": self.slug, "requested_by": "test",
             "progress_json": json.dumps(progress),
@@ -151,457 +127,346 @@ class _Base(unittest.TestCase):
         ).fetchone()[0]
 
 
-class RefusalTest(_Base):
-    def test_a_refusal_blocks_publish_listing_queueing(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(draft["effective_payload"], "refuse",
-                       reason="not ours to publish")
-        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
-            operations_service.publish_listing(
-                self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(caught.exception.decision, "refuse")
+class RetiredReviewGateTest(_Base):
+    def test_a_stored_refusal_does_not_block_queueing_or_publication(self):
+        from mcp_server import listing_review
+
+        self._link()
+        draft = self._draft()
+        packet = listing_review.build_packet(
+            self.slug, payload=draft["effective_payload"])
+        db.save_listing_review_decision({
+            "dev_slug": self.slug, "input_hash": packet["input_hash"],
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": "refuse",
+            "payload": {"decision": "refuse", "reason": "legacy refusal"},
+            "model": "test", "created_at": db._now(),
+        })
+        queued = operations_service.publish_listing(
+            self.slug, confirmation="publish-listing:alpha", actor="test")
+        self.assertEqual(queued["status"], "queued")
+        with mock.patch.object(
+                operations_service.investment_analysis_service, "run_stage",
+                return_value={"status": "reused"}), \
+             mock.patch.object(
+                 operations_service.read_write_check, "run",
+                 return_value=flow_result()) as flow, \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            progress = operations_service.complete_listing_publication(
+                db.get_job(queued["job"]["id"]))
+        flow.assert_called_once_with(self.slug)
+        self.assertEqual(progress["stage"], "complete")
+        self.assertIsNotNone(db.get_latest_publication_revision(self.slug, "mcp"))
+
+    def test_no_review_decision_is_needed_for_the_automatic_path(self):
+        self._link()
+        self.assertIsNone(db.get_listing_review_decision(self.slug, None, None))
+        result = operations_service.queue_automatic_listing_update(
+            self.slug, actor="scanner")
+        self.assertEqual(result["status"], "queued")
         self.assertEqual(
             [j for j in db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == operations_service.LISTING_PUBLICATION_JOB], [])
+             if j["job_type"] == operations_service.LISTING_REVIEW_JOB], [])
 
-    def test_a_refusal_blocks_the_worker_with_no_revision_or_delivery(self):
+
+class HardGateTest(_Base):
+    def test_rental_listing_is_refused_by_the_preflight(self):
+        db.update_development_fields(self.slug, {"status": "Rental"})
+        payload = copy.deepcopy(operations_service.build_mcp_generated_payload(self.slug))
+        payload.setdefault("structured", {})["listing_type"] = "Rental"
+        payload["development"]["status"] = "Rental"
+        preflight = operations_service.listing_publication_preflight(self.slug)
+        self.assertFalse(preflight["ready"])
+        codes = {item["code"] for item in preflight["blockers"]}
+        self.assertIn("rental_listing", codes)
+        with self.assertRaises(operations_service.PublicationBlocked):
+            operations_service.publish_listing(
+                self.slug, confirmation="publish-listing:alpha", actor="test")
+
+    def test_invalid_payload_blocks_publication(self):
+        payload = copy.deepcopy(operations_service.build_mcp_generated_payload(self.slug))
+        payload["gallery"] = []
+        db.save_publication_draft(
+            self.slug, "mcp", generated_payload=payload, overrides={},
+            effective_payload=payload, validation_result={"valid": True},
+            content_hash="invalid-hash",
+        )
+        preflight = operations_service.listing_publication_preflight(self.slug)
+        self.assertFalse(preflight["ready"])
+        codes = {item["code"] for item in preflight["blockers"]}
+        self.assertIn("images_required", codes)
+
+    def test_worker_fails_clearly_when_the_draft_became_invalid(self):
+        payload = copy.deepcopy(operations_service.build_mcp_generated_payload(self.slug))
+        draft = db.save_publication_draft(
+            self.slug, "mcp", generated_payload=payload, overrides={},
+            effective_payload=payload, validation_result={"valid": True},
+            content_hash="changed-hash",
+        )
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE publication_drafts SET effective_payload_json=? WHERE id=?",
+                (json.dumps({**payload, "gallery": []}), draft["id"]),
+            )
+        with self.assertRaises(ValueError) as raised:
+            operations_service.complete_listing_publication(self._job_for(draft))
+        self.assertIn("readiness changed", str(raised.exception))
+        self.assertEqual(self._revisions(), 0)
+
+
+class FlowFreezeAndFactsTest(_Base):
+    def _custom_draft(self):
+        payload = {
+            "development": {
+                "name": "Alpha", "location": "Tulum", "zone": "Old Zone",
+                "property_type": "Condo", "status": "Presale",
+                "listing_type": "Presale", "price_range": "MXN 3,150,000",
+            },
+            "structured": {
+                "slug": "frozen-slug", "city": "frozen-city",
+                "currency": "MXN", "listing_type": "Presale",
+                "price_range": "MXN 3,150,000",
+                "size_m2_min": 99, "size_m2_max": 99,
+                "bedrooms_min": 9, "bedrooms_max": 9,
+                "bathrooms": 9, "bathrooms_min": 9, "bathrooms_max": 9,
+                "garage_spaces": 9, "garage_spaces_min": 9,
+                "garage_spaces_max": 9,
+                "delivery": "Old delivery", "unit_types": "Old layout",
+                "amenities": ["old"], "lot_area_m2_min": 999,
+                "lot_area_m2_max": 999,
+            },
+            "typed_facts": {},
+        }
+        return db.save_publication_draft(
+            self.slug, "mcp", generated_payload=payload, overrides={},
+            effective_payload=payload, validation_result={"valid": True},
+            content_hash="custom-hash",
+        )
+
+    def test_freeze_carries_bundle_facts_confidence_and_payload_fields(self):
+        draft = self._custom_draft()
+        verified = {
+            "size_m2": {"value": [68, 80], "quotes": [{"quote": "68 a 80 m2"}]},
+            "bedrooms": {"value": [2, 3], "quotes": [{"quote": "2 a 3"}]},
+            "bathrooms": None,
+            "delivery": {"value": {"year": 2027, "month": 12},
+                         "quotes": [{"quote": "December 2027"}]},
+            "unit_types": {"value": ["2 Bedroom", "3 Bedroom"], "quotes": []},
+            "amenities": {"value": ["pool", "gym"], "quotes": []},
+            "property_type": {"value": "Condo", "quotes": []},
+            "lot_area_m2": None,
+            "parking": None,
+            "interior_m2": None,
+            "highlights": None,
+            "total_units": None,
+            "floors": None,
+            "zone": {"value": "Region 15", "quotes": []},
+            "developer": {"value": "Builder", "quotes": []},
+        }
+        flow = flow_result(
+            bundle={
+                "seo_title": "Frozen title", "meta_description": "Frozen meta",
+                "intro_html": "<p>Intro</p>", "description_html": "<p>Description</p>",
+                "amenities_html": "<ul><li>Pool</li></ul>",
+                "es": {"seo_title": "Título congelado",
+                       "meta_description": "Meta congelada",
+                       "intro_html": "<p>Introducción</p>",
+                       "description_html": "<p>Descripción</p>",
+                       "amenities_html": "<ul><li>Alberca</li></ul>",
+                       "price_display": "MXN 3,150,000"},
+            },
+            verified_facts=verified,
+            confidence={"level": "low",
+                        "reasons": ["doubtful core fact: bathrooms",
+                                    "sentences removed from 2 blocks"],
+                        "sources_newest": "2026-06-01"},
+            spec_rows={"en": [{"label": "Area", "value": "68–80 m²"},
+                              {"label": "Bathrooms", "value": "N/A"}], "es": []},
+            audit=[{"round": "check", "field": "bathrooms",
+                    "problem": "the source is ambiguous", "kind": "fact_suspicion"}],
+            removals=[{"block": "intro_html", "sentence": "a", "removed": "a"},
+                      {"block": "description_html", "sentence": "b", "removed": "b"}],
+            removed_sentences=["a", "b"],
+            fact_status={"bathrooms": "doubtful", "size_m2": "verified"},
+            sources_newest="2026-06-01",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=flow) as run, \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = operations_service.complete_mcp_publication(
+                self._job_for(draft))
+
+        run.assert_called_once_with(self.slug)
+        revision = result["publication_revision"]
+        frozen = revision["generated_content"]
+        self.assertEqual(frozen["seo_title"], "Frozen title")
+        self.assertEqual(frozen["es"]["description_html"], "<p>Descripción</p>")
+        self.assertEqual(frozen["verified_facts"]["size_m2"]["value"], [68, 80])
+        self.assertEqual(frozen["confidence"]["level"], "low")
+        self.assertEqual(frozen["confidence"]["reasons"],
+                         ["doubtful core fact: bathrooms",
+                          "sentences removed from 2 blocks"])
+        self.assertEqual(frozen["spec_rows"]["en"][1]["value"], "N/A")
+        self.assertEqual(frozen["audit"][0]["field"], "bathrooms")
+        self.assertEqual(frozen["removed_sentences"], ["a", "b"])
+        self.assertEqual(frozen["flow"], "read_write_check")
+        self.assertEqual(revision["confidence"]["level"], "low")
+        self.assertEqual(result["confidence"]["level"], "low")
+
+        payload = revision["payload"]
+        structured = payload["structured"]
+        # Verified facts win.
+        self.assertEqual(structured["size_m2_min"], 68)
+        self.assertEqual(structured["size_m2_max"], 80)
+        self.assertEqual(structured["bedrooms_min"], 2)
+        self.assertEqual(structured["bedrooms_max"], 3)
+        self.assertEqual(structured["delivery"], "December 2027")
+        self.assertEqual(structured["unit_types"], "2 Bedroom, 3 Bedroom")
+        self.assertEqual(structured["amenities"], ["pool", "gym"])
+        self.assertEqual(structured["developer"], "Builder")
+        self.assertEqual(structured["developer_name"], "Builder")
+        # Unverified facts are null, never the stale draft value.
+        self.assertIsNone(structured.get("bathrooms"))
+        self.assertIsNone(structured.get("bathrooms_min"))
+        self.assertIsNone(structured.get("bathrooms_max"))
+        self.assertIsNone(structured.get("garage_spaces"))
+        self.assertIsNone(structured.get("garage_spaces_min"))
+        self.assertIsNone(structured.get("garage_spaces_max"))
+        self.assertIsNone(structured.get("lot_area_m2_min"))
+        self.assertIsNone(structured.get("lot_area_m2_max"))
+        # Identity/policy fields stay frozen.
+        self.assertEqual(structured.get("price_range"), "MXN 3,150,000")
+        self.assertEqual(structured.get("currency"), "MXN")
+        self.assertEqual(structured.get("listing_type"), "Presale")
+        self.assertEqual(payload["development"].get("price_range"), "MXN 3,150,000")
+        self.assertEqual(payload["development"].get("listing_type"), "Presale")
+        self.assertEqual(payload["development"].get("location"), "Tulum")
+        self.assertEqual(structured.get("slug"), "frozen-slug")
+        self.assertEqual(structured.get("city"), "frozen-city")
+
+
+class IdempotencyTest(_Base):
+    def test_same_source_fingerprint_and_flow_version_reuses_the_frozen_result(self):
+        self._link()
+        first_draft = db.save_publication_draft(
+            self.slug, "mcp",
+            generated_payload={"development": {"name": "Alpha", "location": "Tulum"},
+                               "structured": {"currency": "USD", "price_range": "100,000 USD"}},
+            overrides={},
+            effective_payload={"development": {"name": "Alpha", "location": "Tulum"},
+                               "structured": {"currency": "USD", "price_range": "100,000 USD"}},
+            validation_result={"valid": True}, content_hash="idem-hash-1",
+        )
+        flow = flow_result()
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=flow) as run, \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            operations_service.complete_mcp_publication(self._job_for(first_draft))
+            self.assertEqual(run.call_count, 1)
+            second_draft = db.save_publication_draft(
+                self.slug, "mcp",
+                generated_payload={"development": {"name": "Alpha", "location": "Tulum"},
+                                   "structured": {"currency": "USD", "price_range": "100,000 USD"}},
+                overrides={},
+                effective_payload={"development": {"name": "Alpha", "location": "Tulum"},
+                                   "structured": {"currency": "USD", "price_range": "100,000 USD"}},
+                validation_result={"valid": True}, content_hash="idem-hash-2",
+            )
+            operations_service.complete_mcp_publication(self._job_for(second_draft))
+            # Same sources and same flow version: no second model call.
+            self.assertEqual(run.call_count, 1)
+            # Bumping the flow version invalidates the frozen result.
+            with mock.patch.object(
+                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "2"):
+                operations_service._read_write_check_freeze(self.slug)
+            self.assertEqual(run.call_count, 2)
+
+
+class OutageAndFailureTest(_Base):
+    def test_provider_outage_raises_the_existing_unavailable_error(self):
+        self._link()
         draft = self._draft()
-        self._decision(draft["effective_payload"], "refuse")
-        job = self._job_for(draft)
-        with self.assertRaises(operations_service.PublicationReviewBlocked):
-            operations_service.complete_mcp_publication(job)
+        failure = flow_result(
+            status="failed", bundle=None,
+            errors=["read model unavailable: every provider refused"],
+            failure_kind="provider_unavailable",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=failure), \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            with self.assertRaises(llm_chain.LLMUnavailable):
+                operations_service.complete_mcp_publication(self._job_for(draft))
+        self.assertEqual(self._revisions(), 0)
+
+    def test_provider_outage_defers_the_durable_publication_job(self):
+        self._link()
+        queued = operations_service.publish_listing(
+            self.slug, confirmation="publish-listing:alpha", actor="test")
+        failure = flow_result(
+            status="failed", bundle=None,
+            errors=["check model unavailable: rate limit"],
+            failure_kind="provider_unavailable",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=failure), \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            outcome = run_catalog_jobs.run_once()
+        self.assertEqual(outcome["status"], "queued")
+        stored = db.get_job(queued["job"]["id"])
+        self.assertEqual(stored["status"], "queued")
+        self.assertTrue(stored.get("available_at"))
+        self.assertEqual(self._revisions(), 0)
+
+    def test_failed_flow_fails_the_job_clearly_with_no_revision(self):
+        self._link()
+        queued = operations_service.publish_listing(
+            self.slug, confirmation="publish-listing:alpha", actor="test")
+        failure = flow_result(
+            status="failed", bundle=None,
+            errors=["checker returned invalid JSON: two attempts failed"],
+            failure_kind="failed",
+        )
+        with mock.patch.object(operations_service.read_write_check, "run",
+                               return_value=failure), \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            outcome = run_catalog_jobs.run_once()
+        self.assertEqual(outcome["status"], "failed")
+        self.assertIn("checker returned invalid JSON", outcome["error"])
+        self.assertEqual(db.get_job(queued["job"]["id"])["status"], "failed")
         self.assertEqual(self._revisions(), 0)
         self.assertEqual(db.list_publication_deliveries(self.slug), [])
-        self.assertEqual(
-            [j for j in db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == "sync_wix_listing"], [])
-
-    def test_an_override_does_not_clear_a_refusal(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(draft["effective_payload"], "refuse")
-        with self.assertRaises(operations_service.PublicationReviewBlocked):
-            operations_service.publish_listing(
-                self.slug, confirmation="publish-listing:alpha", actor="test",
-                allow_incomplete_review=True, override_reason="please publish",
-            )
 
 
-class NeedsEvidenceTest(_Base):
-    def test_needs_evidence_blocks_the_automatic_path(self):
+class FreshnessFlowTest(_Base):
+    def test_freshness_update_queues_without_review_and_reuses_the_freeze(self):
         self._link()
-        payload = operations_service.build_mcp_generated_payload(self.slug)
-        self._decision(payload, "needs_evidence")
-        result = operations_service.queue_automatic_listing_update(
-            self.slug, actor="scanner")
-        self.assertEqual(result["status"], "review_blocked")
-        self.assertEqual(result["decision"], "needs_evidence")
-
-    def test_an_override_without_a_reason_blocks(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(draft["effective_payload"], "needs_evidence")
-        with self.assertRaises(operations_service.PublicationReviewBlocked):
-            operations_service.publish_listing(
-                self.slug, confirmation="publish-listing:alpha", actor="test",
-                allow_incomplete_review=True, override_reason="   ",
-            )
-
-    def test_an_override_with_a_reason_publishes_and_records_it(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(draft["effective_payload"], "needs_evidence")
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test",
-            allow_incomplete_review=True, override_reason="operator accepts",
-        )
-        self.assertEqual(queued["status"], "queued")
+        first = operations_service.publish_listing(
+            self.slug, confirmation="publish-listing:alpha", actor="test")
         with mock.patch.object(
                 operations_service.investment_analysis_service, "run_stage",
-                return_value={"status": "reused"}):
-            operations_service.complete_listing_publication(
-                db.get_job(queued["job"]["id"]))
-        revision = db.get_latest_publication_revision(self.slug, "mcp")
-        self.assertEqual(revision["review_decision"], "needs_evidence")
-        self.assertEqual(revision["review_override_reason"], "operator accepts")
-        self.assertTrue(revision["review_input_hash"])
-
-
-class NoReviewTest(_Base):
-    def test_no_review_queues_the_review_instead_of_stopping(self):
-        self._link()
-        self.assertEqual(
-            db.get_listing_review_decision(self.slug, None, None), None)
-        result = operations_service.queue_automatic_listing_update(
-            self.slug, actor="scanner")
-        # A missing decision is a missing step, not a human decision: the chain
-        # hands off to the durable review instead of stopping here.
-        self.assertEqual(result["status"], "review_queued")
-        self.assertFalse(result["already_active"])
-        jobs = [j for j in db.list_jobs(dev_slug=self.slug)
-                if j["job_type"] == operations_service.LISTING_REVIEW_JOB]
-        self.assertEqual([j["id"] for j in jobs], [result["job"]["id"]])
-
-    def test_the_operator_override_path_publishes_and_records_it(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test",
-            allow_incomplete_review=True, override_reason="operator accepts",
-        )
-        self.assertEqual(queued["status"], "queued")
-        with mock.patch.object(
-                operations_service.investment_analysis_service, "run_stage",
-                return_value={"status": "reused"}):
-            operations_service.complete_listing_publication(
-                db.get_job(queued["job"]["id"]))
-        revision = db.get_latest_publication_revision(self.slug, "mcp")
-        self.assertEqual(revision["review_decision"], "operator_override")
-        self.assertEqual(revision["review_override_reason"], "operator accepts")
-
-
-class ApprovalTest(_Base):
-    def test_an_approving_review_is_allowed_and_recorded(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        input_hash = self._decision(draft["effective_payload"], "approve")
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(queued["status"], "queued")
-        with mock.patch.object(
-                operations_service.investment_analysis_service, "run_stage",
-                return_value={"status": "reused"}):
-            operations_service.complete_listing_publication(
-                db.get_job(queued["job"]["id"]))
-        revision = db.get_latest_publication_revision(self.slug, "mcp")
-        self.assertEqual(revision["review_input_hash"], input_hash)
-        self.assertEqual(revision["review_decision"], "approve")
-        self.assertIsNone(revision["review_override_reason"])
-
-
-class OmissionAuthorizationTest(_Base):
-    """§3c S8: an omission is part of the authorisation, not a veto.
-
-    The reviewer's `omit` means "do not publish this value". The candidate keeps
-    an approved value for a fact the fresh composition withheld, so a boundary
-    that refused while the omitted field was present could never be satisfied:
-    the review had to approve a payload nobody could produce. The published
-    payload is now the reviewed candidate minus the omitted fields.
-    """
-
-    def _publish(self, fields, *, decision="approve_with_omissions"):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        input_hash = self._decision(draft["effective_payload"], decision, fields=fields)
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(queued["status"], "queued")
-        with mock.patch.object(
-                operations_service.investment_analysis_service, "run_stage",
-                return_value={"status": "reused"}):
-            operations_service.complete_listing_publication(
-                db.get_job(queued["job"]["id"]))
-        job_service.succeed(queued["job"]["id"])
-        return draft, input_hash, db.get_latest_publication_revision(
-            self.slug, "mcp")
-
-    def _size_readings(self):
-        for field, value in (("size_m2_min", 50), ("size_m2_max", 80)):
-            db.save_fact_reading({
-                "dev_slug": self.slug, "field_name": field, "scope": "development",
-                "value": value, "source_label": "operator", "method": "operator",
-                "source_quote": "operator verified the built area",
-                "reading_version": facts.READING_VERSION,
-            })
-
-    def test_an_omitted_field_is_withheld_from_the_published_payload(self):
-        draft, input_hash, revision = self._publish([
-            {"name": "price_range", "action": "omit", "reason_code": "price_review"},
-        ])
-        # The candidate still carries it: that is the whole point.
-        self.assertIsNotNone(
-            draft["effective_payload"]["structured"].get("price_range"))
-        payload = revision["payload"]
-        self.assertNotIn("price_range", payload["structured"])
-        self.assertNotIn("price", payload["structured"])
-        self.assertNotIn("price_range", payload)
-        self.assertNotIn("price_range", payload["development"])
-        # The price fact is withheld from the payload; the typed view says so
-        # without carrying an amount.
-        self.assertNotIn("price", payload["typed_facts"])
-        self.assertEqual(payload["typed_facts"]["price_status"], "on_request")
-        self.assertIsNone(payload["typed_facts"].get("price"))
-        self.assertEqual(revision["review_input_hash"], input_hash)
-        self.assertEqual(revision["review_decision"], "approve_with_omissions")
-        self.assertEqual(
-            revision["review_omitted_fields"], ["price", "price_range"])
-
-    def test_a_named_bound_withholds_both_bounds(self):
-        self._size_readings()
-        draft, _, revision = self._publish([
-            {"name": "size_m2_max", "action": "omit", "reason_code": "conflict"},
-        ])
-        candidate = draft["effective_payload"]
-        self.assertEqual(candidate["structured"]["size_m2_min"], 50)
-        self.assertEqual(candidate["structured"]["size_m2_max"], 80)
-        payload = revision["payload"]
-        for container in (payload["structured"], payload):
-            self.assertNotIn("size_m2_min", container)
-            self.assertNotIn("size_m2_max", container)
-        self.assertEqual(
-            revision["review_omitted_fields"], ["size_m2_max", "size_m2_min"])
-        # The typed view is recomposed, not left holding the pair.
-        self.assertEqual(
-            [area for area in payload["typed_facts"]["areas"]
-             if area.get("kind") == "unspecified"], [])
-
-    def test_the_published_payload_cannot_carry_an_omitted_field(self):
-        _, input_hash, revision = self._publish([
-            {"name": "price_range", "action": "omit", "reason_code": "price_review"},
-        ])
-        published = revision["payload"]
-        # Replaying the decision on the approved payload removes nothing: the
-        # check is structural, not a message.
-        review = operations_service.assert_publishable(
-            self.slug, published, actor="test",
-            decision_input_hash=input_hash,
-        )
-        self.assertEqual(review["effective_payload"], published)
-        self.assertEqual(review["omitted_fields"], [])
-
-        tampered = json.loads(json.dumps(published))
-        tampered["structured"]["price_range"] = "999,000 USD"
-        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
-            operations_service.assert_publishable(
-                self.slug, tampered, actor="test",
-                decision_input_hash=input_hash,
-            )
-        self.assertIn("price_range", caught.exception.reason)
-
-    def test_an_omission_the_payload_cannot_locate_blocks(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(
-            draft["effective_payload"], "approve_with_omissions",
-            fields=[{"name": "bedroom_count", "action": "omit",
-                     "reason_code": "conflict"}],
-        )
-        with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
-            operations_service.publish_listing(
-                self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertIn("bedroom_count", caught.exception.reason)
-        self.assertEqual(self._revisions(), 0)
-
-    def test_an_omitted_field_absent_from_the_payload_is_allowed(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(
-            draft["effective_payload"], "approve_with_omissions",
-            fields=[{"name": "lot_area_m2_min", "action": "omit",
-                     "reason_code": "not_applicable"}],
-        )
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(queued["status"], "queued")
-
-    def test_the_freshness_path_republishes_the_withheld_payload(self):
-        self._link()
-        _, input_hash, revision = self._publish([
-            {"name": "price_range", "action": "omit", "reason_code": "price_review"},
-        ])
-        result = operations_service.queue_freshness_update(
-            self.slug, source_revision=revision["id"], freshness_state="stale")
-        self.assertEqual(result["status"], "queued")
-        # The new draft is the approved payload, unchanged: the freshness pass
-        # adds no fact and resurrects no omission.
-        draft = db.get_publication_draft(self.slug, "mcp")
-        self.assertEqual(draft["effective_payload"], revision["payload"])
-
-
-class FreshnessBoundaryTest(_Base):
-    def _approved_revision(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        db.create_publication_with_deliveries(
-            self.slug, "mcp", payload=draft["effective_payload"],
-            content_hash=draft["content_hash"], delivery_targets=[],
-            draft_id=draft["id"], draft_revision=draft["revision"],
-            status="succeeded",
-        )
-        return draft["effective_payload"]
-
-    def test_freshness_cannot_publish_a_refused_listing(self):
-        self._link()
-        payload = self._approved_revision()
-        self._decision(payload, "refuse")
-        result = operations_service.queue_freshness_update(
-            self.slug, source_revision=1, freshness_state="stale")
-        self.assertEqual(result["status"], "review_blocked")
-        self.assertEqual(
-            [j for j in db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == "auto_update_listing"], [])
-
-    def test_freshness_with_an_approving_review_queues(self):
-        self._link()
-        payload = self._approved_revision()
-        self._decision(payload, "approve")
-        result = operations_service.queue_freshness_update(
-            self.slug, source_revision=1, freshness_state="stale")
-        self.assertEqual(result["status"], "queued")
-
-
-class RecheckTest(_Base):
-    def test_a_review_removed_between_queueing_and_execution_blocks(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        self._decision(draft["effective_payload"], "approve")
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(queued["status"], "queued")
-
-        # The decision no longer exists for this input by the time the worker
-        # runs (e.g. invalidated): the re-check must block.
-        with db.transaction() as conn:
-            conn.execute("DELETE FROM listing_review_decisions WHERE dev_slug=?",
-                         (self.slug,))
-        job = db.get_job(queued["job"]["id"])
-        with self.assertRaises(operations_service.PublicationReviewBlocked):
-            operations_service.complete_listing_publication(job)
-        self.assertEqual(self._revisions(), 0)
-
-
-class CorrectionAuthorizationTest(_Base):
-    """§3f (S11): the review that corrects a listing publishes its own result.
-
-    A review with `apply_readings=True` writes the corrections it asked for, so
-    the candidate publication rebuilds afterwards is the *corrected* one. The
-    approving decision must authorize that candidate, or every corrected listing
-    would need a second review before it could publish.
-    """
-
-    def setUp(self):
-        super().setUp()
-        # The reviewer needs a quotable sentence that states the corrected value.
-        (self.storage / "brochure.txt").write_text(
-            "Two bedroom residences from 100,000 USD. Unit 3 is available.\n",
-            encoding="utf-8",
-        )
-
-    def _review(self):
-        answer = {
-            "decision": "approve",
-            "fields": [{
-                "name": "bathrooms", "action": "correct", "value": 3,
-                "scope": "development",
-                "evidence": {"document": "brochure.pdf",
-                             "quote": "Unit 3 is available"},
-            }],
-            "coverage": {"documents_read": 1},
-        }
-        with mock.patch.object(listing_review, "_complete", return_value=answer):
-            return listing_review.review_listing(self.slug, apply_readings=True)
-
-    def test_a_corrected_listing_publishes_without_a_second_review(self):
-        self._link()
-        reviewed = listing_review.build_packet(
-            self.slug,
-            payload=operations_service.build_mcp_generated_payload(self.slug),
-        )["input_hash"]
-        result = self._review()
-        # The identity moved: the candidate publication asserts is the corrected
-        # one, and the decision is stored under it.
-        self.assertNotEqual(result["input_hash"], reviewed)
-        self.assertEqual(result["payload"]["review_input_hash"], reviewed)
-
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(queued["status"], "queued")
-        with mock.patch.object(
-                operations_service.investment_analysis_service, "run_stage",
-                return_value={"status": "reused"}):
-            operations_service.complete_listing_publication(
-                db.get_job(queued["job"]["id"]))
-        revision = db.get_latest_publication_revision(self.slug, "mcp")
-        self.assertEqual(revision["review_decision"], "approve")
-        self.assertEqual(revision["review_input_hash"], result["input_hash"])
-
-        # The automatic path agrees, on the same identity.
-        self.assertEqual(
-            db.get_listing_review_decision(
-                self.slug, result["input_hash"], listing_review.REVIEW_VERSION,
-            )["decision"], "approve")
-
-    def test_an_unreviewed_change_after_the_correction_blocks_the_publish(self):
-        self._review()
-        operations_service.assert_publishable(
-            self.slug, operations_service.build_mcp_generated_payload(self.slug),
-            actor="test",
-        )
-        extract_info.store_extraction(
-            self.slug, "brochure", "brochure",
-            {"price_range": "130,000 - 150,000 USD", "currency": "USD",
-             "description": "A useful description", "amenities": []}, "test",
-        )
-        with self.assertRaises(operations_service.PublicationReviewBlocked):
-            operations_service.publish_listing(
-                self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertEqual(self._revisions(), 0)
-
-
-class EntrypointSpyTest(_Base):
-    """Each path that can create a revision or queue a consumer calls the boundary."""
-
-    _ALLOWED = {"input_hash": "h", "decision": "approve", "override_reason": None}
-
-    def test_publish_listing_asserts_the_boundary(self):
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        with mock.patch.object(operations_service, "assert_publishable",
-                               return_value=self._ALLOWED) as spy:
-            operations_service.publish_listing(
-                self.slug, confirmation="publish-listing:alpha", actor="test")
-        self.assertGreaterEqual(spy.call_count, 1)
-
-    def test_publish_mcp_asserts_the_boundary(self):
-        draft = self._draft()
-        with mock.patch.object(operations_service, "assert_publishable",
-                               return_value=self._ALLOWED) as spy:
-            operations_service.publish_mcp(
-                self.slug, draft_id=draft["id"], revision=draft["revision"],
-                payload_hash=draft["content_hash"], actor="test")
-        self.assertGreaterEqual(spy.call_count, 1)
-
-    def test_automatic_update_asserts_the_boundary(self):
-        self._link()
-        with mock.patch.object(operations_service, "assert_publishable",
-                               return_value=self._ALLOWED) as spy:
-            operations_service.queue_automatic_listing_update(self.slug)
-        self.assertGreaterEqual(spy.call_count, 1)
-
-    def test_queue_freshness_update_asserts_the_boundary(self):
-        self._link()
-        draft = operations_service._materialize_mcp_draft(self.slug, actor="test")
-        db.create_publication_with_deliveries(
-            self.slug, "mcp", payload=draft["effective_payload"],
-            content_hash=draft["content_hash"], delivery_targets=[],
-            draft_id=draft["id"], draft_revision=draft["revision"],
-            status="succeeded",
-        )
-        with mock.patch.object(operations_service, "assert_publishable",
-                               return_value=self._ALLOWED) as spy:
-            operations_service.queue_freshness_update(
-                self.slug, source_revision=1, freshness_state="stale")
-        self.assertGreaterEqual(spy.call_count, 1)
-
-    def test_complete_mcp_publication_asserts_the_boundary(self):
-        draft = self._draft()
-        with mock.patch.object(operations_service, "assert_publishable",
-                               return_value=self._ALLOWED) as spy:
-            operations_service.complete_mcp_publication(self._job_for(draft))
-        self.assertGreaterEqual(spy.call_count, 1)
-
-    def test_complete_listing_publication_asserts_the_boundary(self):
-        queued = operations_service.publish_listing(
-            self.slug, confirmation="publish-listing:alpha", actor="test",
-            allow_incomplete_review=True, override_reason="test fixture",
-        )
-        with mock.patch.object(operations_service, "assert_publishable",
-                               return_value=self._ALLOWED) as spy, \
+                return_value={"status": "reused"}), \
              mock.patch.object(
-                 operations_service.investment_analysis_service, "run_stage",
-                 return_value={"status": "reused"}):
+                 operations_service.read_write_check, "run",
+                 return_value=flow_result()) as run, \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
             operations_service.complete_listing_publication(
-                db.get_job(queued["job"]["id"]))
-        self.assertGreaterEqual(spy.call_count, 1)
+                db.get_job(first["job"]["id"]))
+            job_service.succeed(first["job"]["id"])
+            self.assertEqual(run.call_count, 1)
+            revision = db.get_latest_publication_revision(self.slug, "mcp")
+            queued = operations_service.queue_freshness_update(
+                self.slug, source_revision=revision["id"],
+                freshness_state="stale")
+            self.assertEqual(queued["status"], "queued")
+            job = db.get_job(queued["job"]["id"])
+            progress = run_catalog_jobs._run_auto_update_listing(job)
+            self.assertEqual(progress["stage"], "complete")
+            # Same source fingerprint and flow version: the frozen result is
+            # reused and no second READ -> WRITE -> CHECK runs.
+            self.assertEqual(run.call_count, 1)
+        latest = db.get_latest_publication_revision(self.slug, "mcp")
+        self.assertEqual(latest["flow"], "read_write_check")
+        self.assertEqual(latest["generated_content"]["flow"], "read_write_check")
 
 
 if __name__ == "__main__":

@@ -326,6 +326,62 @@ and an incorrect remote value fails verification.
 restored source, failed provider and interrupted delivery progressing through
 real job handlers without manual database edits or hand-triggering each step.
 
+## Owner decision 2026-12-18: read→write→check
+
+The sale/presale publication middle is now the single bounded content flow
+`read_write_check.run(slug)`; the earlier `listing_review` decision/readings/
+dispute loop, `copy_review` gate and `ensure_approved_copy` handoff are retired
+from every publication and automatic path (their modules remain in the tree and
+are not deleted). This section governs where it differs from §3/§3A above.
+
+- **One flow, three bounded stages.** READ extracts a fact sheet from the
+  readable source documents and mechanically verifies every value with verbatim
+  quotes from the named document (numbers must occur in a valid quote). WRITE
+  produces the English and Spanish bundle only from the verified facts, identity
+  and displayed price. CHECK reviews the finished prose and code number findings,
+  runs at most one targeted rewrite and one re-check, then deterministically
+  removes any sentence still flagged. A model `fact_suspicion` is recorded in the
+  audit and never edits a fact. All model calls use the module budget:
+  `max_tokens=32000` and `timeout=600` regardless of the global
+  `LLM_OUTPUT_CEILING`. A refusal or failure after one parse re-ask fails the
+  job clearly; a provider outage raises the existing provider-unavailable error
+  so `job_service` defers the job with backoff.
+- **Code-computed confidence, never a model judgement.** Each fact is classified
+  `verified` (present with quotes), `doubtful` (a checker audit item names its
+  field) or `unverified`. The listing confidence is `low` when a core fact
+  (`size_m2`, `bedrooms`, `bathrooms`, `delivery`, `unit_types`) is doubtful,
+  when sentences were removed from two or more blocks, or when the displayed
+  price is missing; `medium` when a non-core fact is doubtful, fewer than two of
+  (`size_m2`, `bedrooms`, `delivery`) are verified, or the newest source
+  `modified_time` is older than 18 months (`sources may be outdated`); otherwise
+  `high`. The result carries `sources_newest` and the confidence object
+  `{level, reasons, sources_newest}`. `operations_service.listing_confidence_report()`
+  and `scripts/confidence_report.py [--level low]` expose the read-only report.
+- **Freeze the whole result on the revision.** Publication runs the flow inside
+  `complete_mcp_publication` (used by `publish_listing`, automatic updates and
+  freshness). It stores on the revision, as `generated_content`: the EN/ES
+  bundle plus `verified_facts`, `spec_rows`, `confidence`, `fact_status`,
+  `sources_newest`, `audit`, `removed_sentences` and `flow:
+  "read_write_check"` (and flow version/source fingerprint). The same source
+  fingerprint and flow version reuse the frozen result with no model call. The
+  revision payload's fact-owned structured fields (`size_m2_min/max`,
+  `bedrooms_min/max`, `bathrooms(_min/_max)`, `garage_spaces`, `delivery`,
+  `unit_types`, `amenities`, lot area, etc.) are set from the verified facts and
+  null when unverified; price, currency, city, slug and listing type stay frozen.
+- **Delivery writes the freeze.** `_run_wix_sync` passes the pinned revision's
+  frozen bundle to `wix_service.sync_development`, including Spanish from its
+  frozen `es`, and never calls `ensure_approved_copy`, `copy_review` or copy
+  regeneration. Missing frozen content fails the delivery visibly. Hold,
+  supersession, first-publication and Atlas-blocked rules are unchanged.
+- **Automatic path without review handoff.** Scanner → `queue_automatic_listing_update`
+  → `auto_update_listing`/`publish_listing` → `complete_listing_publication`
+  publishes without a review decision or `review_queued`; the `listing_review`
+  job type remains manual only. The old `assert_publishable`/`resume_automatic_after_review`
+  helpers are no longer called on publication or automatic paths. Hard gates
+  (identity/policy: slug, city, currency, listing type, price present, rental
+  refusal, mapping) remain in preflight and draft validation. Rentals keep their
+  separate Wix-only workflow and first-publication refusal.
+
 ## Policy to preserve everywhere
 
 | Case | Required behavior |

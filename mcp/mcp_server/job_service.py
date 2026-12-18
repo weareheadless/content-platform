@@ -67,7 +67,8 @@ def is_provider_unavailable(exc: BaseException) -> bool:
     `retryable=True`, and the original Wix writer returning empty copy (the model
     answered nothing, not a content defect to fail permanently).
     """
-    from . import extractor, listing_review, llm_chain, location_review, wix_content
+    from . import (extractor, listing_review, llm_chain, location_review,
+                   read_write_check, wix_content)
 
     if bool(getattr(exc, "retryable", False)):
         return True
@@ -78,6 +79,7 @@ def is_provider_unavailable(exc: BaseException) -> bool:
         (
             listing_review.ReviewUnavailable,
             llm_chain.LLMUnavailable,
+            read_write_check.ReadWriteCheckUnavailable,
             location_review.ProviderUnavailable,
             extractor.ProviderUnavailable,
         ),

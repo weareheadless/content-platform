@@ -11,7 +11,7 @@ The delivery keeps every existing boundary:
 - a crash after the remote create and before the local pin retries by slug and
   updates the same item instead of creating a duplicate;
 - rentals stay out of the sale publication target;
-- an open fact dispute still blocks dispatch.
+- a historical open fact dispute row no longer blocks dispatch or delivery.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from unittest import mock
 from urllib.parse import unquote
 
 from mcp_server import config, db, job_service, operations_service, wix_service
+from publication_flow_stub import flow_result
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_first_pub", _WORKER_PATH)
@@ -176,8 +177,9 @@ class _FirstPublicationTest(unittest.TestCase):
         }
         with self.wix_config(), \
              mock.patch.object(wix_service, "sync_blockers", return_value=[]), \
-             mock.patch.object(operations_service, "ensure_approved_copy",
-                               return_value=dict(GENERATED)):
+             mock.patch.object(
+                 operations_service.read_write_check, "run",
+                 return_value=flow_result(bundle={**GENERATED, "es": {}})):
             result = operations_service.complete_mcp_publication(job)
         return result["publication_revision"]
 
@@ -284,7 +286,7 @@ class _FirstPublicationTest(unittest.TestCase):
             self.slug, rental_payload)
         self.assertEqual(targets, ["atlas"])
 
-    def test_an_open_fact_dispute_blocks_the_first_publication_delivery(self):
+    def test_a_historical_open_fact_dispute_does_not_block_delivery(self):
         db.record_listing_dispute({
             "dev_slug": self.slug, "fingerprint": "fp-bathrooms",
             "field": "bathrooms", "claim": "bathrooms conflict",
@@ -292,10 +294,22 @@ class _FirstPublicationTest(unittest.TestCase):
             "reason": "sources disagree",
         })
         revision = self.publish_revision()
+        self.assertEqual(
+            db.get_publication_revision_by_id(revision["id"])["flow"],
+            "read_write_check",
+        )
         delivery = db.get_publication_delivery(self.slug, revision["id"], "wix")
-        self.assertEqual(delivery["state"], "failed")
-        self.assertIn("fact_dispute", delivery["last_error"])
-        self.assertEqual(self.wix_jobs(), [])
+        self.assertNotIn("fact_dispute", str(delivery.get("last_error") or ""))
+        jobs = self.wix_jobs()
+        self.assertEqual(len(jobs), 1)
+
+        result = self.run_job(jobs[0]["id"], _FakeWix())
+        self.assertEqual(result["stage"], "wix_sync_complete")
+        self.assertEqual(result["wix_sync"]["action"], "created")
+        self.assertEqual(
+            db.get_publication_delivery(self.slug, revision["id"], "wix")["state"],
+            "verified",
+        )
 
     def test_a_retired_link_is_created_once_and_replaced_with_the_pinned_item(self):
         db.save_wix_link(

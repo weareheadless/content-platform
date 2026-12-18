@@ -21,6 +21,7 @@ from urllib.parse import quote, urlparse
 from . import catalog, config, db, development_service, extract_info, facts, job_service, links, normalize
 from . import investment_analysis_service
 from . import publication_snapshot
+from . import read_write_check
 from . import wix_service
 from .html_utils import escape_html_text
 
@@ -46,6 +47,8 @@ AUTOMATIC_LISTING_REVIEW_IDEMPOTENCY_PREFIX = "automatic-listing-review:"
 LISTING_REVIEW_APPROVALS = {"approve", "approve_with_omissions"}
 LISTING_REVIEW_BLOCKED_CASE = "listing_review_blocked"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
+READ_WRITE_CHECK_FLOW = "read_write_check"
+READ_WRITE_CHECK_FLOW_VERSION = "1"
 # Local link-table identity. ``webflow_development_links`` keeps its historical
 # name: it records each development's migrated Webflow collection item, and
 # Casamigo's public slugs are those migrated slugs. It is local identity only;
@@ -401,29 +404,95 @@ def listing_publication_preflight(dev_slug: str, *, materialize: bool = False,
         "mcp_effective": mcp_effective,
         "mcp_validation": mcp_validation,
     }
-    preflight["blockers"] = _publication_blockers(dev_slug, preflight)
-    preflight["ready"] = not preflight["blockers"]
-    # Facts readiness is not copy readiness. The copy gate needs a model, so it
-    # is not run on a dashboard read; instead the preflight reports what is
-    # already frozen and says so when the publication will have to run the gate.
-    # "Ready" therefore never claims the words have been approved.
-    latest = db.get_latest_publication_revision(dev_slug, "mcp")
-    frozen = (latest or {}).get("generated_content")
-    preflight["copy_review"] = {
-        "state": "frozen" if frozen else "pending",
-        "revision_id": (latest or {}).get("id"),
-        "bundle_hash": (latest or {}).get("generated_content_hash"),
-        "detail": ("the words this listing would publish are approved and frozen"
-                   if frozen else
-                   "no approved copy yet: publishing runs the copy review before "
-                   "any revision or delivery is written"),
-    }
-    if not frozen and preflight["ready"]:
-        preflight.setdefault("warnings", []).append({
-            "code": "copy_review_pending", "field": "copy",
-            "message": preflight["copy_review"]["detail"],
+    blockers = _publication_blockers(dev_slug, preflight)
+    from . import wix_content
+    source_dev = {**dev, **(
+        mcp_effective.get("development")
+        if isinstance(mcp_effective.get("development"), dict) else {}
+    )}
+    if wix_content.is_rental_listing(
+            source_dev, mcp_effective.get("structured") or {}):
+        blockers.append({
+            "code": "rental_listing", "field": "structured.listing_type",
+            "message": ("Rental listings use the separate Wix-only rental "
+                        "workflow and are not published through the sale flow"),
         })
+    preflight["blockers"] = _unique_blockers(blockers)
+    preflight["ready"] = not preflight["blockers"]
+    latest = db.get_latest_publication_revision(dev_slug, "mcp")
+    preflight["flow"] = {
+        "name": READ_WRITE_CHECK_FLOW,
+        "version": READ_WRITE_CHECK_FLOW_VERSION,
+    }
+    preflight["confidence"] = (latest or {}).get("confidence")
     return preflight
+
+
+def _spec_na_fields(content: dict) -> list[str]:
+    """English specification rows whose verified fact is absent (value N/A)."""
+    spec_rows = content.get("spec_rows") if isinstance(content, dict) else None
+    if not isinstance(spec_rows, dict):
+        return []
+    rows = spec_rows.get("en")
+    if not isinstance(rows, list):
+        return []
+    fields: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("value") or "").strip().upper() != "N/A":
+            continue
+        label = str(row.get("label") or "").strip()
+        if label and label not in fields:
+            fields.append(label)
+    return fields
+
+
+def listing_confidence_report(*, level: str | None = None) -> list[dict]:
+    """Read-only confidence report for every development's latest revision.
+
+    Only revisions published by the READ -> WRITE -> CHECK flow carry a frozen
+    ``confidence`` object; legacy revisions are skipped rather than reported as
+    a confidence the flow never computed. Each row names the level, its
+    code-computed reasons, the fields shown as N/A in the specs and the
+    checker's audit items (fact suspicions). No model call, no write.
+    """
+    wanted = str(level).strip().lower() if level is not None else None
+    report: list[dict] = []
+    for dev in db.list_developments(limit=1_000_000, include_inactive=True):
+        slug = dev.get("slug")
+        if not slug:
+            continue
+        revision = db.get_latest_publication_revision(slug, "mcp")
+        if not revision:
+            continue
+        content = revision.get("generated_content")
+        if not isinstance(content, dict):
+            continue
+        if content.get("flow") != READ_WRITE_CHECK_FLOW:
+            continue
+        confidence = content.get("confidence")
+        if not isinstance(confidence, dict):
+            confidence = revision.get("confidence")
+        if not isinstance(confidence, dict):
+            confidence = {}
+        level_value = str(confidence.get("level") or "unknown").lower()
+        if wanted and level_value != wanted:
+            continue
+        row = {
+            "slug": slug,
+            "revision_id": revision.get("id"),
+            "level": level_value,
+            "reasons": list(confidence.get("reasons") or []),
+            "sources_newest": confidence.get("sources_newest"),
+            "na_fields": _spec_na_fields(content),
+            "audit": list(content.get("audit") or []),
+            "fact_status": dict(content.get("fact_status") or {}),
+            "flow": READ_WRITE_CHECK_FLOW,
+        }
+        report.append(row)
+    report.sort(key=lambda item: (item.get("level") or "", item.get("slug") or ""))
+    return report
 
 
 def _published_snapshot_is_current(dev_slug: str, preflight: dict) -> bool:
@@ -1913,13 +1982,10 @@ def retry_job(job_id: int) -> dict:
 
 # ── The one approval boundary (§3c S8) ─────────────────────────────────────
 #
-# A publication revision is an approval. Every path that creates one, or queues a
-# consumer from one, passes through this single check: the listing review's
-# decision for the exact payload being published. `refuse` always blocks;
-# `needs_evidence` and "no decision" block every automatic path and need an
-# explicit, audited operator override with a reason. The check is deterministic
-# (no model call): it rebuilds the review input fingerprint and reads the stored
-# decision.
+# Legacy listing-review authorization boundary. Since owner decision 2026-12-18
+# no publication or automatic path calls this: the publication worker runs
+# READ -> WRITE -> CHECK directly and keeps identity/policy hard gates in
+# preflight. Retained so older callers and module tests keep working.
 
 def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None,
                        allow_incomplete_review: bool = False,
@@ -2224,21 +2290,19 @@ def resume_automatic_after_review(dev_slug: str, *, decision: str | None,
 
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
                                    resume_after_review: bool = False) -> dict:
-    """Queue the source-driven publication for a reviewed development.
+    """Queue the source-driven publication for a development.
 
     A source change refreshes MCP and the consumer items the approved revision
     is owed. A development with a live consumer item runs the automatic update
-    job; a non-rental development with no live consumer item proceeds through
-    the operator's publication job automatically once its review approves
-    (owner decision 2026-12-15) — the job still passes the copy gate, refuses an
-    open dispute, and honours a consumer delivery hold. Rentals keep the
+    job; a non-rental development with no live consumer item runs the
+    publication job automatically (owner decision 2026-12-18). Neither path asks
+    for a review decision or hands off to a review job: the publication worker
+    runs READ -> WRITE -> CHECK directly, honouring the preflight hard gates,
+    the delivery hold and a consumer's existing item state. Rentals keep the
     first-publication gate because they use their separate workflow.
 
-    A block caused only by a missing review decision hands off to
-    `queue_automatic_listing_review` (status ``review_queued``); any other block
-    records the review's own reason and stops. `resume_after_review` is set by
-    `resume_automatic_after_review`: the draft a blocked attempt already
-    materialized must not read as "unchanged" once its review approved it.
+    `resume_after_review` is retained for callers of the retired review
+    handoff; it only skips the unchanged-draft check it used to relax.
     """
     dev = _dev(dev_slug)
     consumers = live_consumer_items(dev_slug)
@@ -2292,31 +2356,14 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
     draft = preflight.get("mcp_draft")
     if not draft or not draft.get("id"):
         return {"status": "blocked", "dev_slug": dev_slug, "reason": "MCP draft could not be materialized"}
-    # §3c S8: an automatic update never carries an operator override, so it needs
-    # an approving decision for exactly this payload.
-    try:
-        assert_publishable(
-            dev_slug, preflight.get("mcp_effective") or draft.get("effective_payload") or {},
-            actor=actor,
-        )
-    except PublicationReviewBlocked as exc:
-        if exc.decision is None:
-            # Nothing has reviewed this candidate yet. That is a missing step in
-            # the chain, not a human decision: queue the review, once per
-            # candidate, and let its approving decision re-drive this update.
-            return queue_automatic_listing_review(
-                dev_slug, input_hash=exc.input_hash, reason=exc.reason, actor=actor,
-            )
-        return _record_listing_review_block(
-            dev_slug, decision=exc.decision, input_hash=exc.input_hash,
-            reason=exc.reason, actor=actor,
-        )
-
+    # Owner decision 2026-12-18: the automatic path has no review decision or
+    # review handoff. Publishing runs READ -> WRITE -> CHECK directly; identity
+    # and policy hard gates remain in the preflight above.
     if no_live_consumer:
-        # Owner decision 2026-12-15: an approving review lets a new non-rental
-        # identity use the operator's publication workflow without an operator.
-        # The confirmation token is supplied here (no prompt); the same copy
-        # gate, dispute and delivery-hold rules still run in the worker.
+        # Owner decision 2026-12-18: a new non-rental identity uses the
+        # operator's publication workflow automatically on a source change
+        # without a review decision. The confirmation token is supplied here
+        # (no prompt); hard gates and the delivery-hold rule still run.
         confirmation = f"{LISTING_PUBLICATION_CONFIRMATION_PREFIX}{dev_slug}"
         progress = {
             "workflow": LISTING_PUBLICATION_WORKFLOW,
@@ -2331,8 +2378,7 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
             "refresh_neighborhood": False,
             "refresh_brochure": False,
             "sync_wix": True,
-            "allow_incomplete_review": False,
-            "override_reason": None,
+            "flow": READ_WRITE_CHECK_FLOW,
             "mcp_draft_id": draft["id"],
             "mcp_revision": draft["revision"],
             "mcp_content_hash": draft["content_hash"],
@@ -2355,6 +2401,7 @@ def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
             "reason": "source_change",
             "stage": "queued",
             "full_republish": False,
+            "flow": READ_WRITE_CHECK_FLOW,
             "mcp_draft_id": draft["id"],
             "mcp_revision": draft["revision"],
             "mcp_content_hash": draft["content_hash"],
@@ -2426,21 +2473,9 @@ def queue_freshness_update(dev_slug: str, *, source_revision: int,
         return {"status": "blocked", "dev_slug": dev_slug,
                 "reason": "the approved MCP payload is unavailable"}
 
-    # §3c S8: a freshness pass adds no fact, but it still creates an approved
-    # revision, so it needs an approving decision for the payload it republishes.
-    # The pass never carries an operator override. The payload is the approved
-    # revision's own (already minus the review's omissions), so the identity is
-    # the one that revision recorded, not a fresh fingerprint of the reduced
-    # payload; the boundary then requires the payload to carry nothing further
-    # that decision omits.
-    try:
-        assert_publishable(
-            dev_slug, payload, actor=actor,
-            decision_input_hash=latest.get("review_input_hash"),
-        )
-    except PublicationReviewBlocked as exc:
-        return {"status": "review_blocked", "dev_slug": dev_slug,
-                "reason": exc.reason, "decision": exc.decision}
+    # A freshness pass adds no fact and creates no new review step: the
+    # publication worker reuses the revision's frozen READ -> WRITE -> CHECK
+    # result for unchanged sources (same source fingerprint and flow version).
 
     key = freshness_schedule.freshness_idempotency_key(
         dev_slug, source_revision, freshness_state)
@@ -2472,6 +2507,7 @@ def queue_freshness_update(dev_slug: str, *, source_revision: int,
         "freshness_state": freshness_state,
         "stage": "queued",
         "full_republish": False,
+        "flow": READ_WRITE_CHECK_FLOW,
         "mcp_draft_id": draft["id"],
         "mcp_revision": draft["revision"],
         "mcp_content_hash": draft["content_hash"],
@@ -2536,7 +2572,12 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
                     sync_wix: bool = True,
                     allow_incomplete_review: bool = False,
                     override_reason: str | None = None) -> dict:
-    """Queue the explicit MCP-to-consumer publication workflow."""
+    """Queue the explicit MCP-to-consumer publication workflow.
+
+    `allow_incomplete_review` and `override_reason` remain accepted for API
+    compatibility with older dashboard callers; publication no longer consults a
+    review decision (owner decision 2026-12-18).
+    """
     _dev(dev_slug)
     if full_republish and refresh_overview:
         raise ValueError("overview-only refresh cannot be combined with full republish")
@@ -2572,13 +2613,6 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
     draft = preflight["mcp_draft"]
     if not draft or not draft.get("id"):
         raise ValueError("an MCP draft could not be materialized")
-    # §3c S8: the operator action may carry an explicit, audited override for a
-    # `needs_evidence`/missing review; a refusal still blocks.
-    review = assert_publishable(
-        dev_slug, draft.get("effective_payload") or preflight.get("mcp_effective") or {},
-        actor=actor, allow_incomplete_review=allow_incomplete_review,
-        override_reason=override_reason,
-    )
     progress = {
         "workflow": LISTING_PUBLICATION_WORKFLOW,
         "confirmation": confirmation,
@@ -2588,8 +2622,7 @@ def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
         "refresh_neighborhood": bool(refresh_neighborhood),
         "refresh_brochure": bool(refresh_brochure),
         "sync_wix": bool(sync_wix),
-        "allow_incomplete_review": bool(allow_incomplete_review),
-        "override_reason": review.get("override_reason"),
+        "flow": READ_WRITE_CHECK_FLOW,
         "mcp_draft_id": draft["id"],
         "mcp_revision": draft["revision"],
         "mcp_content_hash": draft["content_hash"],
@@ -2688,22 +2721,15 @@ def complete_listing_publication(job: dict) -> dict:
         dev_slug, mcp_draft.get("effective_payload") or {},
     )
     if not mcp_validation["valid"]:
-        _publication_review(
-            dev_slug, job, progress,
-            "MCP readiness changed before publication; review the current blockers.",
-            section="readiness", case_type="publication_readiness",
-            evidence=mcp_validation, blockers=mcp_validation.get("blockers"),
-        )
-    source_mismatch = publication_snapshot.source_manifest_mismatch(
-        mcp_draft.get("effective_payload") or {}, db.get_documents(dev_slug),
-    )
-    if source_mismatch:
-        _publication_review(
-            dev_slug, job, progress,
-            f"The approved MCP source snapshot is no longer current: {source_mismatch}",
-            section="readiness", case_type="publication_source_changed",
-            evidence={"reason": source_mismatch},
-        )
+        blockers = "; ".join(
+            str(item.get("message") or item.get("code") or "blocker")
+            for item in (mcp_validation.get("blockers") or [])
+        ) or "MCP payload is invalid"
+        raise ValueError(
+            f"MCP readiness changed before publication for {dev_slug}: {blockers}")
+    # READ -> WRITE -> CHECK re-reads the current sources when the publication
+    # runs, so a source snapshot that moved after queueing is not a review stop:
+    # the flow verifies the fresh sources and publishes from verified facts.
     _publication_checkpoint(
         job, progress, "mcp_preflight", "MCP snapshot verified for publication",
     )
@@ -2725,18 +2751,9 @@ def complete_listing_publication(job: dict) -> dict:
                 "deliveries": delivery["deliveries"],
                 "wix_sync": delivery,
                 "already_published": True,
+                "confidence": existing.get("confidence"),
             }
         else:
-            # §3c S8: assert the approval boundary immediately before the
-            # revision is created. The override flags, if any, came from the
-            # operator action that queued this job; the worker re-checks so a
-            # review changed after queueing cannot slip through.
-            assert_publishable(
-                dev_slug, mcp_draft.get("effective_payload") or {},
-                actor=job.get("requested_by"),
-                allow_incomplete_review=bool(progress.get("allow_incomplete_review")),
-                override_reason=progress.get("override_reason"),
-            )
             mcp_publication = complete_mcp_publication(
                 _publication_job_with_progress(
                     job, {
@@ -2748,6 +2765,7 @@ def complete_listing_publication(job: dict) -> dict:
                 )
             )
         progress["mcp_publication"] = mcp_publication
+        progress["confidence"] = mcp_publication.get("confidence")
     _publication_checkpoint(job, progress, "mcp_publish", "MCP publication verified")
 
     # The MCP facts are already recorded above; what remains is refreshing
@@ -2795,32 +2813,24 @@ def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
         raise ValueError("MCP draft is blocked: " + "; ".join(
             item["message"] for item in validation_result["blockers"]
         ))
-    # §3c S8: the approval boundary. An operator may override an incomplete
-    # review with a reason; a refusal still blocks.
-    review = assert_publishable(
-        dev_slug, draft["effective_payload"], actor=actor,
-        allow_incomplete_review=allow_incomplete_review,
-        override_reason=override_reason,
-    )
     job = job_service.enqueue(
         "publish_mcp", dev_slug, requested_by=actor,
         progress={
             "draft_id": draft_id, "revision": revision,
             "content_hash": payload_hash,
-            "allow_incomplete_review": bool(allow_incomplete_review),
-            "override_reason": review.get("override_reason"),
+            "workflow": LISTING_PUBLICATION_WORKFLOW,
+            "flow": READ_WRITE_CHECK_FLOW,
         },
     )
     return {"job": job, "draft": draft}
 
 
-# ── the one copy gate before a write ─────────────────────────────────────────
+# ── legacy copy gate (retired from publication/automatic paths) ──────────────
 #
-# The listing review approves facts; `copy_review` approves the words a buyer
-# reads. One helper owns that decision, so the dashboard publication, an
-# automatic update, a delivery of a pinned revision and an operator or catalog
-# sync all ask the same question of the same bundle and none of them can write
-# copy the gate never approved.
+# Owner decision 2026-12-18 replaced this gate with READ -> WRITE -> CHECK; the
+# publication worker and Wix delivery write the frozen `read_write_check`
+# bundle instead. This helper remains for reference and direct legacy tests; no
+# publication, automatic or delivery path calls `ensure_approved_copy`.
 
 _COPY_BLOCK_MAX_ITEMS = 6
 _COPY_BLOCK_MAX_CHARS = 900
@@ -2997,13 +3007,284 @@ def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
     return approved
 
 
+def listing_source_fingerprint(dev_slug: str) -> str:
+    """Identity of the source documents and mapping a content flow ran on."""
+    docs = db.get_documents(dev_slug)
+    manifest = []
+    for doc in docs:
+        manifest.append({
+            "document_id": doc.get("drive_file_id") or doc.get("id"),
+            "md5": doc.get("md5"),
+            "modified_time": doc.get("modified_time"),
+            "shareable": doc.get("publicly_shareable", 1),
+            "doc_type": catalog.effective_document_type(dev_slug, doc),
+        })
+    manifest.sort(key=lambda item: str(item.get("document_id") or ""))
+    mapping = db.get_current_drive_mapping(dev_slug) or {}
+    body = {
+        "documents": manifest,
+        "mapping": {
+            "folder_id": mapping.get("folder_id"),
+            "revision": mapping.get("revision"),
+            "mapping_state": mapping.get("mapping_state"),
+            "folder_kind": mapping.get("folder_kind"),
+        },
+    }
+    return hashlib.sha256(json.dumps(
+        body, sort_keys=True, ensure_ascii=False, default=str,
+    ).encode("utf-8")).hexdigest()
+
+
+def _reuse_read_write_check_freeze(dev_slug: str,
+                                   fingerprint: str) -> dict | None:
+    """A frozen read_write_check result for this source fingerprint/version."""
+    conn = db.get_conn()
+    row = conn.execute(
+        """SELECT generated_content_json FROM publication_revisions
+           WHERE dev_slug=? AND target='mcp' AND status='succeeded'
+             AND generated_content_json IS NOT NULL
+             AND json_extract(generated_content_json, '$.flow')=?
+             AND json_extract(generated_content_json, '$.flow_version')=?
+             AND json_extract(generated_content_json, '$.source_fingerprint')=?
+           ORDER BY id DESC LIMIT 1""",
+        (dev_slug, READ_WRITE_CHECK_FLOW, READ_WRITE_CHECK_FLOW_VERSION,
+         fingerprint),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        frozen = json.loads(row["generated_content_json"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(frozen, dict):
+        return None
+    return frozen
+
+
+def _freeze_read_write_check_result(result: dict, fingerprint: str) -> dict:
+    bundle = result.get("bundle")
+    if not isinstance(bundle, dict) or not bundle:
+        raise RuntimeError("read_write_check returned no content bundle")
+    frozen = copy.deepcopy(bundle)
+    frozen.update({
+        "verified_facts": result.get("verified_facts"),
+        "spec_rows": result.get("spec_rows"),
+        "confidence": result.get("confidence"),
+        "fact_status": result.get("fact_status") or {},
+        "sources_newest": result.get("sources_newest"),
+        "audit": list(result.get("audit") or []),
+        "removed_sentences": list(result.get("removed_sentences") or []),
+        "flow": READ_WRITE_CHECK_FLOW,
+        "flow_version": READ_WRITE_CHECK_FLOW_VERSION,
+        "source_fingerprint": fingerprint,
+    })
+    return frozen
+
+
+def _read_write_check_freeze(dev_slug: str) -> dict:
+    """Run READ -> WRITE -> CHECK, or reuse an unchanged frozen result.
+
+    A provider outage is raised as the existing provider-unavailable error so
+    the durable job worker defers the job with backoff.  A run that fails for a
+    content reason (invalid output twice, no readable sources, rental refusal)
+    raises a clear message and fails the job.
+    """
+    from . import llm_chain
+
+    fingerprint = listing_source_fingerprint(dev_slug)
+    reused = _reuse_read_write_check_freeze(dev_slug, fingerprint)
+    if reused is not None:
+        return copy.deepcopy(reused)
+    try:
+        result = read_write_check.run(dev_slug)
+    except Exception as exc:  # noqa: BLE001 - provider outages defer, rest fail visibly
+        lowered = str(exc).casefold()
+        if (isinstance(exc, (llm_chain.LLMUnavailable,
+                             read_write_check.ReadWriteCheckUnavailable))
+                or bool(getattr(exc, "retryable", False))):
+            raise
+        if ("model unavailable" in lowered
+                or "provider in the chain refused" in lowered
+                or "no provider answered" in lowered):
+            raise llm_chain.LLMUnavailable(str(exc)) from exc
+        raise RuntimeError(
+            f"listing content flow failed for {dev_slug}: {exc}") from exc
+    status = str(result.get("status") or "failed")
+    if status != "ok":
+        errors = "; ".join(
+            str(item) for item in (result.get("errors") or []) if str(item).strip()
+        ) or "unknown error"
+        lowered = errors.casefold()
+        outage = (
+            result.get("failure_kind") == "provider_unavailable"
+            or "model unavailable" in lowered
+            or "provider in the chain refused" in lowered
+            or "no provider answered" in lowered
+        )
+        if outage:
+            raise llm_chain.LLMUnavailable(errors)
+        if status == "refused":
+            raise RuntimeError(
+                f"listing content flow refused {dev_slug}: {errors}")
+        raise RuntimeError(
+            f"listing content flow failed for {dev_slug}: {errors}")
+    frozen = _freeze_read_write_check_result(result, fingerprint)
+    return frozen
+
+
+def _fact_value(facts: dict, field: str):
+    entry = (facts or {}).get(field)
+    if isinstance(entry, dict):
+        return entry.get("value")
+    return entry
+
+
+def _fact_range(facts: dict, field: str):
+    value = _fact_value(facts, field)
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None, None
+        if len(value) == 1:
+            return value[0], value[0]
+        return value[0], value[1]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value, value
+    return None, None
+
+
+def _fact_text(facts: dict, field: str) -> str | None:
+    value = _fact_value(facts, field)
+    if value is None or isinstance(value, (dict, list, tuple)):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _fact_number(facts: dict, field: str):
+    value = _fact_value(facts, field)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _fact_list(facts: dict, field: str) -> list[str] | None:
+    value = _fact_value(facts, field)
+    if isinstance(value, list):
+        items = [str(item).strip() for item in value if str(item or "").strip()]
+        return items or None
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return None
+
+
+def _scalar_from_bounds(low, high):
+    if low is None and high is None:
+        return None
+    if low is None:
+        return high
+    if high is None:
+        return low
+    return low if low == high else high
+
+
+def _apply_verified_facts_to_payload(payload: dict, verified_facts: dict) -> dict:
+    """Set every fact-owned structured field from verified facts, or null.
+
+    Price, currency, city, slug and listing type are identity/policy and stay
+    exactly as the draft had them.  A fact without a verified quote is cleared
+    to null so the consumer fields and the written prose cannot disagree.
+    """
+    data = copy.deepcopy(payload if isinstance(payload, dict) else {})
+    if not isinstance(verified_facts, dict):
+        # A legacy or stubbed frozen bundle that carries no fact sheet leaves
+        # the draft's structured fields alone.
+        return data
+    structured = data.get("structured")
+    if not isinstance(structured, dict):
+        structured = {}
+        data["structured"] = structured
+    development = data.get("development")
+    if not isinstance(development, dict):
+        development = {}
+        data["development"] = development
+    facts = verified_facts
+
+    def place(container: dict, key: str, value) -> None:
+        # A verified fact is written everywhere the consumer reads it; a fact
+        # the flow could not verify is explicitly null so no stale draft value
+        # and no prose can disagree with the consumer field.
+        container[key] = value
+
+    size_low, size_high = _fact_range(facts, "size_m2")
+    place(structured, "size_m2_min", size_low)
+    place(structured, "size_m2_max", size_high)
+    place(data, "size_m2_min", size_low)
+    place(data, "size_m2_max", size_high)
+
+    interior_low, interior_high = _fact_range(facts, "interior_m2")
+    place(structured, "interior_m2_min", interior_low)
+    place(structured, "interior_m2_max", interior_high)
+
+    lot_low, lot_high = _fact_range(facts, "lot_area_m2")
+    place(structured, "lot_area_m2_min", lot_low)
+    place(structured, "lot_area_m2_max", lot_high)
+    place(data, "lot_area_m2_min", lot_low)
+    place(data, "lot_area_m2_max", lot_high)
+
+    bed_low, bed_high = _fact_range(facts, "bedrooms")
+    place(structured, "bedrooms_min", bed_low)
+    place(structured, "bedrooms_max", bed_high)
+    place(structured, "bedrooms", _scalar_from_bounds(bed_low, bed_high))
+
+    bath_low, bath_high = _fact_range(facts, "bathrooms")
+    place(structured, "bathrooms_min", bath_low)
+    place(structured, "bathrooms_max", bath_high)
+    place(structured, "bathrooms", _scalar_from_bounds(bath_low, bath_high))
+
+    park_low, park_high = _fact_range(facts, "parking")
+    place(structured, "garage_spaces_min", park_low)
+    place(structured, "garage_spaces_max", park_high)
+    place(structured, "garage_spaces", _scalar_from_bounds(park_low, park_high))
+
+    unit_types = _fact_list(facts, "unit_types")
+    place(structured, "unit_types", ", ".join(unit_types) if unit_types else None)
+    place(structured, "amenities", _fact_list(facts, "amenities"))
+    place(structured, "highlights", _fact_list(facts, "highlights"))
+    property_type = _fact_text(facts, "property_type")
+    place(structured, "property_type", property_type)
+    place(development, "property_type", property_type)
+    zone = _fact_text(facts, "zone")
+    place(structured, "zone", zone)
+    place(structured, "region", zone)
+    place(development, "zone", zone)
+    developer = _fact_text(facts, "developer")
+    place(structured, "developer", developer)
+    place(structured, "developer_name", developer)
+    place(structured, "total_units", _fact_number(facts, "total_units"))
+    place(structured, "floors", _fact_number(facts, "floors"))
+    delivery_entry = facts.get("delivery")
+    delivery_value = (delivery_entry.get("value")
+                      if isinstance(delivery_entry, dict) else delivery_entry)
+    delivery_text = (
+        read_write_check._render_delivery(delivery_value, "en")
+        if delivery_value else None
+    )
+    place(structured, "delivery", delivery_text)
+    place(development, "delivery", delivery_text)
+    place(development, "developer", developer)
+    return data
+
+
 def complete_mcp_publication(job: dict) -> dict:
     progress = db._decode_json(job.get("progress_json")) or {}
-    draft = db.get_publication_draft(job["dev_slug"], "mcp", draft_id=progress.get("draft_id"))
-    if not draft or draft.get("revision") != progress.get("revision") or draft.get("content_hash") != progress.get("content_hash"):
+    dev_slug = job["dev_slug"]
+    draft = db.get_publication_draft(
+        dev_slug, "mcp", draft_id=progress.get("draft_id"))
+    if (not draft or draft.get("revision") != progress.get("revision")
+            or draft.get("content_hash") != progress.get("content_hash")):
         raise ValueError("approved MCP draft changed before publication")
     existing = db.get_publication_revision(
-        job["dev_slug"], "mcp", draft_id=draft["id"],
+        dev_slug, "mcp", draft_id=draft["id"],
         draft_revision=draft["revision"], content_hash=draft["content_hash"],
     )
     if existing:
@@ -3012,7 +3293,7 @@ def complete_mcp_publication(job: dict) -> dict:
         # left them missing. Repair them instead of returning early.
         db.update_publication_draft_status(draft["id"], "published")
         delivery = _ensure_publication_deliveries(
-            job["dev_slug"], existing,
+            dev_slug, existing,
             sync_wix=bool(progress.get("sync_wix", True)))
         return {
             "publication_revision": existing,
@@ -3020,217 +3301,37 @@ def complete_mcp_publication(job: dict) -> dict:
             "deliveries": delivery["deliveries"],
             "wix_sync": delivery,
             "already_published": True,
+            "confidence": existing.get("confidence"),
         }
-    # The revision and its delivery obligations are one transaction: a recorded
-    # publication always says what is still owed to each consumer.
-    # §3c S8: re-assert the boundary immediately before the revision is created,
-    # so a review that changed after queueing cannot slip through. The override
-    # flags (if any) came from the operator action that queued this job.
-    from . import copy_review, listing_review
-    actor = job.get("requested_by")
-    incomplete = bool(progress.get("allow_incomplete_review"))
-    override = progress.get("override_reason")
-    candidate = draft["effective_payload"]
-    adjudications = 0
-    round_cap = 4
-    settled: list[dict] = []
-    withheld_unknown: set[str] = set()
-
-    def _dispute_fp(item):
-        return str(item.get("fingerprint")
-                   or copy_review.dispute_fingerprint(item))
-
-    def _dispute_fps(items):
-        return {_dispute_fp(item) for item in items if isinstance(item, dict)}
-
-    def _stored_attempts(items):
-        """Per-dispute attempts stored for the current source manifest."""
-        manifest = listing_review.source_manifest_hash(job["dev_slug"])
-        attempts = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            fp = _dispute_fp(item)
-            row = db.get_listing_dispute(job["dev_slug"], fp)
-            attempts[fp] = (
-                int(row.get("attempts") or 0)
-                if row and row.get("source_manifest_hash") == manifest else 0)
-        return attempts
-
-    while True:
-        review = assert_publishable(
-            job["dev_slug"], candidate, actor=actor,
-            allow_incomplete_review=incomplete, override_reason=override)
-        published_payload = review.get("effective_payload") or candidate
-        if review.get("decision") == "operator_override":
-            # An override skips the stored decision but never un-withholds a
-            # fact the dispute path resolved as unknown.
-            published_payload, _ = listing_review.apply_omissions(
-                published_payload, {"decision": "approve", "fields": []},
-                dev_slug=job["dev_slug"])
-        try:
-            generated_content = ensure_approved_copy(
-                job["dev_slug"], payload=published_payload,
-                settled=settled or None)
-            break
-        except PublicationCopyBlocked as exc:
-            disputes = copy_review.disputes_from_review(
-                {"findings": exc.findings, "blockers": exc.blockers})
-            if not disputes:
-                raise
-            blocking_disputes = [
-                dispute for dispute in disputes
-                if listing_review.dispute_field_blocks(dispute.get("field"))
-            ]
-            if adjudications >= round_cap:
-                fps = _dispute_fps(disputes)
-                if fps and fps <= withheld_unknown:
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=None,
-                        reason=("the dispute budget for this publication was exhausted; "
-                                "the withheld fact still produced a finding")) from exc
-                attempts = _stored_attempts(disputes)
-                pending = [dispute for dispute in disputes
-                           if attempts.get(_dispute_fp(dispute), 0) < 2]
-                if pending:
-                    # Budget exhaustion never withholds a fact that has not been
-                    # adjudicated twice; defer the publication instead.
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=None,
-                        reason="dispute budget exhausted before adjudication",
-                        retryable=True) from exc
-                if blocking_disputes:
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=None,
-                        reason="the dispute budget for this publication was exhausted") from exc
-                # Transparency policy (owner decision 2026-12-15): an unresolved
-                # fact field adjudicated twice is withheld (N/A / N/D) and the
-                # listing publishes.
-                listing_review.record_unknown_disputes(
-                    job["dev_slug"], disputes,
-                    reason="adjudication budget exhausted; field withheld as unknown")
-                withheld_unknown |= fps
-                candidate = build_mcp_generated_payload(job["dev_slug"])
-                settled = []
-                continue
-            outcome = listing_review.resolve_disputes(job["dev_slug"], disputes)
-            adjudications += 1
-            status = outcome.get("status")
-            resolutions = outcome.get("resolutions") or []
-            if status == "unavailable":
-                raise
-            if status in ("corrected", "scope_split") and (
-                    outcome.get("committed") or outcome.get("reused")):
-                candidate = build_mcp_generated_payload(job["dev_slug"])
-                try:
-                    assert_publishable(
-                        job["dev_slug"], candidate, actor=actor,
-                        allow_incomplete_review=incomplete, override_reason=override)
-                except PublicationReviewBlocked:
-                    listing_review.review_listing(
-                        job["dev_slug"], apply=True, apply_readings=True)
-                    candidate = build_mcp_generated_payload(job["dev_slug"])
-                settled = []
-                continue
-            if status == "confirmed":
-                settled = settled + resolutions
-                continue
-            if status in ("needs_evidence", "resolved_unknown"):
-                if status == "resolved_unknown":
-                    attempts = _stored_attempts(disputes)
-                    pending = [dispute for dispute in disputes
-                               if attempts.get(_dispute_fp(dispute), 0) < 2]
-                    if pending:
-                        if adjudications < round_cap:
-                            settled = ([item for item in resolutions
-                                        if item.get("outcome") == "confirmed"]
-                                       + [item for item in settled
-                                          if item not in resolutions])
-                            continue
-                        raise PublicationFactDispute(
-                            exc.dev_slug, exc.findings, exc.blockers,
-                            resolutions=resolutions,
-                            reason="dispute budget exhausted before adjudication",
-                            retryable=True) from exc
-                # A fact the evidence cannot establish is unknown, not a blocker.
-                # The dispute withholds the field (rendered N/A / N/D) and the
-                # copy is regenerated without the claim; confirmed facts from
-                # the same round still guide any prose repair.
-                settled = ([item for item in resolutions
-                            if item.get("outcome") == "confirmed"]
-                           + [item for item in settled if item not in resolutions])
-                candidate = build_mcp_generated_payload(job["dev_slug"])
-                continue
-            if status in ("unresolved", "refused"):
-                blocking = [
-                    item for item in resolutions
-                    if listing_review.dispute_field_blocks(item.get("field"))
-                ]
-                if blocking or blocking_disputes:
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=resolutions,
-                        reason=outcome.get("reason")) from exc
-                fps = _dispute_fps(disputes)
-                if fps and fps <= withheld_unknown:
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=resolutions,
-                        reason=outcome.get("reason")) from exc
-                attempts = _stored_attempts(disputes)
-                pending = [dispute for dispute in disputes
-                           if attempts.get(_dispute_fp(dispute), 0) < 2]
-                if pending:
-                    if adjudications < round_cap:
-                        # One retry (owner decision 2026-12-15): adjudicate the
-                        # same dispute again before declaring the fact unknown.
-                        settled = []
-                        continue
-                    raise PublicationFactDispute(
-                        exc.dev_slug, exc.findings, exc.blockers,
-                        resolutions=resolutions,
-                        reason="dispute budget exhausted before adjudication",
-                        retryable=True) from exc
-                listing_review.record_unknown_disputes(
-                    job["dev_slug"], disputes,
-                    reason=outcome.get("reason")
-                    or "adjudication ended unresolved; field withheld as unknown")
-                withheld_unknown |= fps
-                candidate = build_mcp_generated_payload(job["dev_slug"])
-                settled = []
-                continue
-            raise PublicationFactDispute(
-                exc.dev_slug, exc.findings, exc.blockers,
-                resolutions=resolutions,
-                reason=outcome.get("reason")) from exc
+    frozen_content = _read_write_check_freeze(dev_slug)
+    published_payload = _apply_verified_facts_to_payload(
+        draft.get("effective_payload")
+        if isinstance(draft.get("effective_payload"), dict) else {},
+        frozen_content.get("verified_facts"),
+    )
     targets = _publication_delivery_targets(
-        job["dev_slug"], published_payload,
+        dev_slug, published_payload,
         sync_wix=bool(progress.get("sync_wix", True)),
     )
     created = db.create_publication_with_deliveries(
-        job["dev_slug"], "mcp", payload=published_payload,
+        dev_slug, "mcp", payload=published_payload,
         content_hash=draft["content_hash"], delivery_targets=targets,
         delivery_states=_publication_delivery_states(targets),
         delivery_errors=_publication_delivery_errors(targets),
         draft_id=draft["id"],
         draft_revision=draft["revision"], status="succeeded",
         requested_by=job.get("requested_by"), job_id=job["id"],
-        review_input_hash=review.get("input_hash"),
-        review_decision=review.get("decision"),
-        review_override_reason=review.get("override_reason"),
-        review_omitted_fields=review.get("omitted_fields") or [],
-        generated_content=generated_content,
+        generated_content=frozen_content,
     )
     revision = created["revision"]
     db.update_publication_draft_status(draft["id"], "published")
     db.record_change_event(
-        "mcp_published", "info", "operations", f"MCP draft published for {job['dev_slug']}",
-        dev_slug=job["dev_slug"], job_id=job["id"],
-        details={"revision": draft["revision"]},
-        dedupe_key=f"mcp_published:{job['dev_slug']}:{draft['revision']}",
+        "mcp_published", "info", "operations", f"MCP draft published for {dev_slug}",
+        dev_slug=dev_slug, job_id=job["id"],
+        details={"revision": draft["revision"],
+                 "flow": READ_WRITE_CHECK_FLOW,
+                 "confidence": (frozen_content.get("confidence") or {}).get("level")},
+        dedupe_key=f"mcp_published:{dev_slug}:{draft['revision']}",
     )
     # The price this approval publishes becomes a point in the development's
     # history, so a listing can show how its asking price moved (§5.6). Written
@@ -3238,18 +3339,19 @@ def complete_mcp_publication(job: dict) -> dict:
     # what was published.
     try:
         from . import price_history
-        price_history.record(job["dev_slug"], published_payload,
+        price_history.record(dev_slug, published_payload,
                              approved_at=revision.get("created_at") or db._now(),
                              revision_id=revision.get("id"))
     except Exception:  # noqa: BLE001 - history must not fail a publication
-        log.exception("price history not recorded for %s", job["dev_slug"])
+        log.exception("price history not recorded for %s", dev_slug)
     # Consumers follow the approved facts. This is the one dispatch mechanism:
     # it reads the durable obligations the revision created and queues a job for
     # each one that is still owed.
-    wix_sync = dispatch_deliveries(job["dev_slug"], revision["id"])
-    rebuild_pipeline_state(job["dev_slug"])
+    wix_sync = dispatch_deliveries(dev_slug, revision["id"])
+    rebuild_pipeline_state(dev_slug)
     return {"publication_revision": revision, "draft_revision": draft["revision"],
-            "deliveries": created["deliveries"], "wix_sync": wix_sync}
+            "deliveries": created["deliveries"], "wix_sync": wix_sync,
+            "confidence": frozen_content.get("confidence")}
 
 
 def _publication_delivery_targets(dev_slug: str, payload: dict, *,
@@ -3422,15 +3524,6 @@ def dispatch_deliveries(dev_slug: str, revision_id: int) -> dict:
             continue
         if delivery.get("state") not in {"pending", "failed", "delivered"}:
             entry["status"] = f"already_{delivery.get('state')}"
-            results.append(entry)
-            continue
-        dispute = db.open_listing_dispute(dev_slug)
-        if dispute:
-            error = (f"fact_dispute: {dispute.get('field')}: "
-                     f"{dispute.get('claim')}; status={dispute.get('status')}")
-            db.mark_delivery(dev_slug, revision_id, "wix", state="failed",
-                             last_error=error[:500])
-            entry.update(status="blocked_by_dispute", reason=error[:500])
             results.append(entry)
             continue
         # A hold set after this obligation was created must reach it too: a

@@ -1,22 +1,9 @@
 # -*- coding: utf-8 -*-
-"""S12 (§3f): the automation chain runs from a source change to delivery.
+"""Automatic source-change chain: source change -> publication -> delivery.
 
-Measured defect: a source change stopped at "no review decision" with nothing
-queueing the review, and an approving review stopped at "decision stored" with
-nothing re-driving the publication. Both seams now hand off:
-
-* blocked only by a missing decision → the durable `listing_review` job is
-  queued (status ``review_queued``), once per review input hash;
-* an approving review re-drives the automatic update for a development that has
-  a live consumer item, and delivery is reached;
-* `needs_evidence` / `refuse` never publish: a durable, operator-visible blocked
-  state carries the reviewer's reason and the exact fields at issue;
-* a second block on the same candidate records and stops — no review loop;
-* a non-rental listing with no live consumer item publishes automatically once
-  its review approves (owner decision 2026-12-15), while rentals keep the
-  first-publication gate and Atlas stays `blocked`;
-* an automatic update job that reaches the boundary with no review decision for
-  its moved candidate hands off to the review job instead of failing.
+Owner decision 2026-12-18: the automatic path has no review decision or review
+handoff. A source change runs READ -> WRITE -> CHECK directly and freezes the
+result on the revision; the frozen bundle is what the Wix delivery writes.
 """
 from __future__ import annotations
 
@@ -27,7 +14,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, extract_info, job_service, listing_review, operations_service
+from mcp_server import (config, db, extract_info, job_service, llm_chain,
+                        operations_service, wix_service)
+from publication_flow_stub import flow_result
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_chain", _WORKER_PATH)
@@ -50,13 +39,6 @@ class _Base(unittest.TestCase):
         db.init_db()
         self.slug = "alpha"
         self._ready_dev()
-        # The copy gate (item 4) is exercised by `test_publication_copy_gate`;
-        # this file follows the chain across publication and delivery.
-        gate = mock.patch.object(
-            operations_service, "ensure_approved_copy",
-            return_value={"description_html": "<p>Approved copy.</p>"})
-        gate.start()
-        self.addCleanup(gate.stop)
 
     def _cleanup(self):
         for path in self.storage.glob("*"):
@@ -112,35 +94,12 @@ class _Base(unittest.TestCase):
             status="mapped",
         )
 
-    # -- helpers ----------------------------------------------------------
-
     def _link(self):
         db.save_wix_link(
             self.slug, site_id=config.WIX_LISTINGS_SITE_ID,
             collection_id=config.WIX_LISTINGS_COLLECTION,
             item_id="item-1", link_state="linked",
         )
-
-    def _candidate(self):
-        return operations_service.build_mcp_generated_payload(self.slug)
-
-    def _candidate_hash(self):
-        return listing_review.build_packet(
-            self.slug, payload=self._candidate())["input_hash"]
-
-    def _decision(self, decision, *, fields=None, reason="test reason",
-                  evidence_requests=None):
-        payload = {
-            "decision": decision, "fields": fields or [], "reason": reason,
-            "evidence_requests": evidence_requests or [],
-        }
-        db.save_listing_review_decision({
-            "dev_slug": self.slug,
-            "input_hash": self._candidate_hash(),
-            "review_version": listing_review.REVIEW_VERSION,
-            "decision": decision, "payload": payload, "model": "test",
-            "created_at": db._now(),
-        })
 
     def _jobs(self, job_type):
         return [job for job in db.list_jobs(dev_slug=self.slug, limit=200)
@@ -152,257 +111,107 @@ class _Base(unittest.TestCase):
     def _update_jobs(self):
         return self._jobs(operations_service.AUTOMATIC_LISTING_UPDATE_JOB)
 
-    def _blocked_cases(self):
-        return [case for case in db.list_review_cases(status="open", dev_slug=self.slug)
-                if case["case_type"] == operations_service.LISTING_REVIEW_BLOCKED_CASE]
-
-    def _run(self, job_id):
+    def _run(self, job_id, flow=None):
         """Execute one queued job the way the worker does."""
         with mock.patch.object(
                 operations_service.investment_analysis_service, "run_stage",
-                return_value={"status": "reused"}):
-            return run_catalog_jobs.execute(db.get_job(job_id))
+                return_value={"status": "reused"}), \
+             mock.patch.object(
+                 operations_service.read_write_check, "run",
+                 return_value=flow or flow_result()) as flow_mock, \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            progress = run_catalog_jobs.execute(db.get_job(job_id))
+        return progress, flow_mock
 
 
-class MissingDecisionHandsOffTest(_Base):
-    def test_no_decision_queues_the_review_instead_of_stopping(self):
+class AutomaticDeliveryTest(_Base):
+    def test_source_change_publishes_without_a_review_decision_and_queues_delivery(self):
         self._link()
+        self.assertIsNone(db.get_listing_review_decision(self.slug, None, None))
         result = operations_service.queue_automatic_listing_update(
             self.slug, actor="scanner")
-        self.assertEqual(result["status"], "review_queued")
-        self.assertEqual(result["input_hash"], self._candidate_hash())
-        self.assertEqual([job["id"] for job in self._review_jobs()],
-                         [result["job"]["id"]])
-        self.assertEqual(result["job"]["requested_by"], "scanner")
-        progress = db._decode_json(result["job"]["progress_json"])
-        self.assertEqual(progress["trigger"], "automatic_update_blocked")
-        self.assertEqual(self._update_jobs(), [])
 
-    def test_the_review_is_queued_exactly_once_per_candidate(self):
-        self._link()
-        first = operations_service.queue_automatic_listing_update(self.slug)
-        second = operations_service.queue_automatic_listing_review(
-            self.slug, input_hash=first["input_hash"], reason="again")
-        self.assertEqual(second["status"], "review_queued")
-        self.assertTrue(second["already_active"])
-        self.assertEqual(second["job"]["id"], first["job"]["id"])
-        self.assertEqual(len(self._review_jobs()), 1)
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["job"]["job_type"],
+                         operations_service.AUTOMATIC_LISTING_UPDATE_JOB)
+        self.assertEqual(self._review_jobs(), [])
 
-    def test_an_active_review_wins_instead_of_a_second_job(self):
-        self._link()
-        queued = operations_service.queue_listing_review(self.slug, actor="operator")
-        self.assertEqual(queued["status"], "queued")
-        result = operations_service.queue_automatic_listing_update(
-            self.slug, actor="scanner")
-        self.assertEqual(result["status"], "review_queued")
-        self.assertTrue(result["already_active"])
-        self.assertEqual(result["job"]["id"], queued["job"]["id"])
-        self.assertEqual(len(self._review_jobs()), 1)
-
-    def test_a_repeat_block_on_the_same_candidate_does_not_queue_a_review(self):
-        self._link()
-        first = operations_service.queue_automatic_listing_update(self.slug)
-        # The review ran (whatever it decided) and the candidate is still
-        # blocked: the automation must record that and stop, not ask again.
-        db.update_job(first["job"]["id"], status="succeeded")
-        again = operations_service.queue_automatic_listing_review(
-            self.slug, input_hash=first["input_hash"],
-            reason="no listing review decision exists for the current input")
-        self.assertEqual(again["status"], "review_blocked")
-        self.assertTrue(again["repeated"])
-        self.assertIn("already ran for this candidate", again["reason"])
-        self.assertEqual(len(self._review_jobs()), 1)
-        self.assertEqual(len(self._blocked_cases()), 1)
-
-
-class ApprovingReviewDeliversTest(_Base):
-    def _approve(self, **extra):
-        answer = {"decision": "approve", "fields": [],
-                  "coverage": {"documents_read": 1}}
-        answer.update(extra)
-        return answer
-
-    def test_an_approving_review_re_drives_the_update_and_delivery(self):
-        self._link()
-        blocked = operations_service.queue_automatic_listing_update(self.slug)
-        self.assertEqual(blocked["status"], "review_queued")
-
-        with mock.patch.object(listing_review, "_complete",
-                               return_value=self._approve()):
-            progress = self._run(blocked["job"]["id"])
-
-        handoff = progress["handoff"]
-        self.assertEqual(handoff["status"], "queued")
-        self.assertEqual(progress["listing_review"]["decision"], "approve")
-        update_job = handoff["job_id"]
-        self.assertIsNotNone(update_job)
-        self.assertEqual([job["id"] for job in self._update_jobs()], [update_job])
-
-        self._run(update_job)
-
+        progress, flow = self._run(result["job"]["id"])
+        flow.assert_called_once_with(self.slug)
+        self.assertEqual(progress["stage"], "complete")
+        self.assertIn("confidence", progress)
         revision = db.get_latest_publication_revision(self.slug, "mcp")
         self.assertIsNotNone(revision)
-        self.assertEqual(revision["review_decision"], "approve")
+        self.assertEqual(revision["flow"], "read_write_check")
+        self.assertEqual(revision["generated_content"]["flow"], "read_write_check")
+        self.assertEqual(revision["generated_content"]["es"]["seo_title"], "Alpha | Tulum")
+        self.assertEqual(revision["confidence"]["level"], "high")
         # Delivery was reached: the Wix obligation was dispatched as a job.
-        wix_job = self._jobs("sync_wix_listing")
-        self.assertEqual(len(wix_job), 1)
-        self.assertEqual(wix_job[0]["status"], "queued")
+        wix_jobs = self._jobs("sync_wix_listing")
+        self.assertEqual(len(wix_jobs), 1)
+        self.assertEqual(wix_jobs[0]["status"], "queued")
         deliveries = {row["target"]: row
                       for row in db.list_publication_deliveries(
                           self.slug, revision["id"])}
         self.assertIn("wix", deliveries)
         self.assertIn(deliveries["wix"]["state"], {"pending", "queued"})
-
-    def test_an_approval_with_no_live_consumer_item_queues_publication(self):
-        self._decision("approve")
-        result = operations_service.resume_automatic_after_review(
-            self.slug, decision="approve", input_hash=self._candidate_hash())
-        self.assertEqual(result["status"], "queued")
-        publication_jobs = self._jobs(operations_service.LISTING_PUBLICATION_JOB)
-        self.assertEqual([job["id"] for job in publication_jobs],
-                         [result["job"]["id"]])
-        self.assertEqual(result["job"]["requested_by"], "listing-review")
-        self.assertEqual(self._update_jobs(), [])
-        self.assertEqual(self._jobs("sync_wix_listing"), [])
         self.assertEqual(self._review_jobs(), [])
+
+    def test_a_stored_legacy_refusal_does_not_block_the_automatic_update(self):
+        from mcp_server import listing_review
+
+        self._link()
+        payload = operations_service.build_mcp_generated_payload(self.slug)
+        packet = listing_review.build_packet(self.slug, payload=payload)
+        db.save_listing_review_decision({
+            "dev_slug": self.slug,
+            "input_hash": packet["input_hash"],
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": "refuse",
+            "payload": {"decision": "refuse", "reason": "legacy refusal"},
+            "model": "test",
+            "created_at": db._now(),
+        })
+        result = operations_service.queue_automatic_listing_update(self.slug)
+        self.assertEqual(result["status"], "queued")
+        self._run(result["job"]["id"])
+        self.assertIsNotNone(db.get_latest_publication_revision(self.slug, "mcp"))
+        self.assertEqual(self._review_jobs(), [])
+
+
+class NewListingAutomaticTest(_Base):
+    def test_a_new_listing_publishes_automatically_without_review(self):
+        result = operations_service.queue_automatic_listing_update(
+            self.slug, actor="scanner")
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["job"]["job_type"],
+                         operations_service.LISTING_PUBLICATION_JOB)
+        self.assertEqual(result["job"]["requested_by"], "scanner")
+        self.assertEqual(self._review_jobs(), [])
+        progress = db._decode_json(result["job"]["progress_json"])
+        self.assertTrue(progress.get("first_publication"))
+        self.assertTrue(progress.get("automatic"))
+        self.assertEqual(self._update_jobs(), [])
 
         self._run(result["job"]["id"])
         revision = db.get_latest_publication_revision(self.slug, "mcp")
         self.assertIsNotNone(revision)
-        self.assertEqual(revision["review_decision"], "approve")
-
-    def test_a_review_that_corrects_the_listing_delivers_its_own_result(self):
-        self._link()
-        (self.storage / "brochure.txt").write_text(
-            "Two bedroom residences from 100,000 USD. Unit 3 is available.\n",
-            encoding="utf-8",
-        )
-        queued = operations_service.queue_automatic_listing_update(self.slug)
-        self.assertEqual(queued["status"], "review_queued")
-        answer = {
-            "decision": "approve",
-            "fields": [{
-                "name": "bathrooms", "action": "correct", "value": 3,
-                "scope": "development",
-                "evidence": {"document": "brochure.pdf",
-                             "quote": "Unit 3 is available"},
-            }],
-            "coverage": {"documents_read": 1},
-        }
-        with mock.patch.object(listing_review, "_complete", return_value=answer):
-            progress = self._run(queued["job"]["id"])
-
-        # The decision authorizes the corrected candidate, so the update the
-        # approval re-drove delivers without a second review.
-        self.assertEqual(progress["handoff"]["status"], "queued")
-        self._run(progress["handoff"]["job_id"])
-        revision = db.get_latest_publication_revision(self.slug, "mcp")
-        self.assertIsNotNone(revision)
-        self.assertEqual(revision["review_decision"], "approve")
+        self.assertEqual(revision["flow"], "read_write_check")
         self.assertEqual(len(self._jobs("sync_wix_listing")), 1)
-        self.assertEqual(self._review_jobs()[0]["id"], queued["job"]["id"])
-
-    def test_a_new_listing_without_a_decision_queues_the_review(self):
-        result = operations_service.queue_automatic_listing_update(self.slug)
-        self.assertEqual(result["status"], "review_queued")
-        self.assertEqual(len(self._review_jobs()), 1)
-        self.assertEqual(self._jobs(operations_service.LISTING_PUBLICATION_JOB), [])
-        self.assertEqual(self._update_jobs(), [])
+        self.assertEqual(self._review_jobs(), [])
 
     def test_a_rental_with_no_live_consumer_keeps_the_first_publication_gate(self):
         db.update_development_fields(self.slug, {"status": "Rental"})
         result = operations_service.queue_automatic_listing_update(self.slug)
         self.assertEqual(result["status"], "first_publish_required")
         self.assertEqual(result["reason"], "no live Susi or Casamigo item")
-        resumed = operations_service.resume_automatic_after_review(
-            self.slug, decision="approve", input_hash=self._candidate_hash())
-        self.assertEqual(resumed["status"], "first_publish_required")
         self.assertEqual(self._jobs(operations_service.LISTING_PUBLICATION_JOB), [])
         self.assertEqual(self._update_jobs(), [])
         self.assertEqual(self._jobs("sync_wix_listing"), [])
-
-
-class RefusingReviewBlocksTest(_Base):
-    def test_needs_evidence_records_the_reason_and_fields_without_delivery(self):
-        self._link()
-        fields = [{"name": "price_range", "action": "unresolved",
-                   "reason_code": "price_conflict"}]
-        self._decision("needs_evidence", fields=fields,
-                       reason="the brochure and the price list disagree",
-                       evidence_requests=["a current price list"])
-        result = operations_service.queue_automatic_listing_update(self.slug)
-        self.assertEqual(result["status"], "review_blocked")
-        self.assertEqual(result["decision"], "needs_evidence")
-        self.assertEqual(result["fields"], ["price_range"])
-        self.assertEqual(self._update_jobs(), [])
-        self.assertEqual(self._jobs("sync_wix_listing"), [])
-        case = self._blocked_cases()[0]
-        evidence = json.loads(case["evidence_json"])
-        self.assertEqual(evidence["decision"], "needs_evidence")
-        self.assertEqual(evidence["reason"],
-                         "the brochure and the price list disagree")
-        self.assertEqual(
-            [(field["name"], field["action"]) for field in evidence["fields"]],
-            [("price_range", "unresolved")],
-        )
-        self.assertEqual(evidence["evidence_requests"], ["a current price list"])
-        self.assertIn("price_range", case["summary"])
-
-    def test_a_refusal_is_recorded_and_not_overridden(self):
-        self._link()
-        self._decision("refuse", reason="this listing is not ours to publish")
-        result = operations_service.queue_automatic_listing_update(self.slug)
-        self.assertEqual(result["status"], "review_blocked")
-        self.assertEqual(result["decision"], "refuse")
-        self.assertEqual(self._update_jobs(), [])
         self.assertEqual(self._review_jobs(), [])
-        case = self._blocked_cases()[0]
-        self.assertIn("not ours to publish", case["summary"])
-
-    def test_an_unapproved_review_never_publishes_a_new_listing(self):
-        self._decision("needs_evidence", reason="a price list is required")
-        result = operations_service.queue_automatic_listing_update(self.slug)
-        self.assertEqual(result["status"], "review_blocked")
-        self.assertEqual(result["decision"], "needs_evidence")
-        self.assertEqual(
-            self._jobs(operations_service.LISTING_PUBLICATION_JOB), [])
-        self.assertEqual(self._update_jobs(), [])
-        self.assertEqual(self._jobs("sync_wix_listing"), [])
-
-    def test_a_needs_evidence_review_job_records_the_block(self):
-        self._link()
-        queued = operations_service.queue_automatic_listing_update(self.slug)
-        answer = {
-            "decision": "needs_evidence",
-            "reason": "no price is quoted in a readable source",
-            "evidence_requests": ["a price list"],
-            "coverage": {"documents_read": 1},
-        }
-        with mock.patch.object(listing_review, "_complete", return_value=answer):
-            progress = self._run(queued["job"]["id"])
-        self.assertEqual(progress["handoff"]["status"], "review_blocked")
-        self.assertEqual(progress["handoff"]["decision"], "needs_evidence")
-        self.assertIsNotNone(progress["handoff"]["review_case_id"])
-        self.assertEqual(self._update_jobs(), [])
-        self.assertEqual(self._jobs("sync_wix_listing"), [])
-        case = self._blocked_cases()[0]
-        self.assertIn("no price is quoted", case["summary"])
-
-    def test_a_refuse_review_job_is_never_overridden(self):
-        self._link()
-        queued = operations_service.queue_automatic_listing_update(self.slug)
-        answer = {"decision": "refuse", "fields": [],
-                  "reason": "outside our mandate",
-                  "coverage": {"documents_read": 1}}
-        with mock.patch.object(listing_review, "_complete", return_value=answer):
-            progress = self._run(queued["job"]["id"])
-        self.assertEqual(progress["handoff"]["status"], "review_blocked")
-        self.assertEqual(progress["handoff"]["decision"], "refuse")
-        self.assertEqual(self._update_jobs(), [])
-        self.assertEqual(db.get_latest_publication_revision(self.slug, "mcp"), None)
 
 
-class AutomaticJobReviewHandoffTest(_Base):
+class AutomaticJobNoReviewTest(_Base):
     def _auto_job(self, *, key_suffix="one"):
         draft = operations_service._materialize_mcp_draft(
             self.slug, actor="scanner")
@@ -415,6 +224,7 @@ class AutomaticJobReviewHandoffTest(_Base):
             "reason": "source_change",
             "stage": "queued",
             "full_republish": False,
+            "flow": "read_write_check",
             "mcp_draft_id": draft["id"],
             "mcp_revision": draft["revision"],
             "mcp_content_hash": draft["content_hash"],
@@ -424,77 +234,137 @@ class AutomaticJobReviewHandoffTest(_Base):
             operations_service.AUTOMATIC_LISTING_UPDATE_JOB, self.slug,
             requested_by="scanner", progress=progress,
             idempotency_key=(
-                f"auto-job-handoff:{self.slug}:{key_suffix}:"
+                f"auto-job:{self.slug}:{key_suffix}:"
                 f"{draft['id']}:{draft['revision']}:{draft['content_hash']}"),
         )
 
-    def test_a_no_review_block_hands_off_to_the_review_job(self):
+    def test_an_automatic_job_succeeds_without_any_review_decision(self):
         self._link()
         job = self._auto_job()
-        result = run_catalog_jobs.run_once()
+        with mock.patch.object(
+                operations_service.investment_analysis_service, "run_stage",
+                return_value={"status": "reused"}), \
+             mock.patch.object(
+                 operations_service.read_write_check, "run",
+                 return_value=flow_result()) as flow, \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]):
+            result = run_catalog_jobs.run_once()
         self.assertEqual(result["id"], job["id"])
         self.assertEqual(result["status"], "succeeded")
-        progress = result["progress"]
-        self.assertEqual(progress["stage"], "review_queued")
-        self.assertEqual(progress["handoff"]["status"], "review_queued")
-        self.assertIsNotNone(progress["listing_review"]["input_hash"])
-        review_jobs = self._review_jobs()
-        self.assertEqual(len(review_jobs), 1)
-        self.assertEqual(progress["handoff"]["job_id"], review_jobs[0]["id"])
-        review_progress = db._decode_json(review_jobs[0]["progress_json"])
-        self.assertEqual(review_progress["trigger"], "automatic_update_blocked")
-        self.assertEqual(
-            review_progress["review_input_hash"],
-            progress["listing_review"]["input_hash"])
-        self.assertIsNone(db.get_latest_publication_revision(self.slug, "mcp"))
+        flow.assert_called_once_with(self.slug)
+        self.assertEqual(result["progress"]["stage"], "complete")
+        self.assertEqual(self._review_jobs(), [])
+        self.assertIsNotNone(db.get_latest_publication_revision(self.slug, "mcp"))
 
-    def test_a_second_no_review_job_does_not_queue_a_second_review(self):
-        self._link()
-        first = self._auto_job(key_suffix="first")
-        run_catalog_jobs.execute(db.get_job(first["id"]))
-        review_job = self._review_jobs()[0]
-        db.update_job(review_job["id"], status="succeeded")
-        second = self._auto_job(key_suffix="second")
-        progress = run_catalog_jobs.execute(db.get_job(second["id"]))
-        self.assertEqual(progress["stage"], "review_blocked")
-        self.assertEqual(progress["handoff"]["status"], "review_blocked")
-        self.assertEqual(len(self._review_jobs()), 1)
-        self.assertEqual(len(self._blocked_cases()), 1)
-        self.assertIsNone(db.get_latest_publication_revision(self.slug, "mcp"))
-
-    def test_a_needs_evidence_block_still_fails_the_automatic_job(self):
+    def test_a_provider_outage_defers_the_automatic_job(self):
         self._link()
         job = self._auto_job()
-        draft = operations_service._materialize_mcp_draft(
-            self.slug, actor="scanner")
-        packet = listing_review.build_packet(
-            self.slug, payload=draft["effective_payload"])
-        db.save_listing_review_decision({
-            "dev_slug": self.slug,
-            "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
-            "decision": "needs_evidence",
-            "payload": {"decision": "needs_evidence", "fields": [],
-                        "reason": "a price list is required"},
-            "model": "test",
-            "created_at": db._now(),
-        })
-        with self.assertRaises(operations_service.PublicationReviewBlocked) as raised:
-            run_catalog_jobs.execute(db.get_job(job["id"]))
-        self.assertEqual(raised.exception.decision, "needs_evidence")
-        self.assertEqual(self._review_jobs(), [])
+        failure = flow_result(
+            status="failed", bundle=None,
+            errors=["read model unavailable: every provider refused"],
+            failure_kind="provider_unavailable",
+        )
+        with mock.patch.object(
+                operations_service.read_write_check, "run",
+                return_value=failure):
+            outcome = run_catalog_jobs.run_once()
+        self.assertEqual(outcome["id"], job["id"])
+        self.assertEqual(outcome["status"], "queued")
+        stored = db.get_job(job["id"])
+        self.assertEqual(stored["status"], "queued")
+        self.assertTrue(stored.get("available_at"))
+        self.assertIn("provider_unavailable", stored["progress_json"])
+        self.assertIn("every provider refused", stored["progress_json"])
         self.assertIsNone(db.get_latest_publication_revision(self.slug, "mcp"))
+
+    def test_a_model_exception_provider_outage_is_recognised(self):
+        self._link()
+        job = self._auto_job()
+        with mock.patch.object(
+                operations_service.read_write_check, "run",
+                side_effect=llm_chain.LLMUnavailable("every provider refused")):
+            outcome = run_catalog_jobs.run_once()
+        self.assertEqual(outcome["id"], job["id"])
+        self.assertEqual(outcome["status"], "queued")
+        self.assertTrue(job_service.is_provider_unavailable(
+            llm_chain.LLMUnavailable("every provider refused")))
+
+
+class FreezeAutomaticTest(_Base):
+    def test_the_automatic_revision_freezes_bundle_facts_and_confidence(self):
+        self._link()
+        verified = {
+            "size_m2": {"value": [68, 68], "quotes": [{"quote": "68 m2"}]},
+            "bedrooms": {"value": [2, 2], "quotes": [{"quote": "two bedroom"}]},
+            "delivery": {"value": {"year": 2027, "month": 12},
+                         "quotes": [{"quote": "December 2027"}]},
+            "bathrooms": None,
+            "unit_types": {"value": ["2 Bedroom"], "quotes": []},
+            "property_type": {"value": "Condo", "quotes": []},
+            "amenities": None,
+            "highlights": None,
+            "interior_m2": None,
+            "lot_area_m2": None,
+            "parking": None,
+            "total_units": None,
+            "floors": None,
+            "zone": None,
+            "developer": None,
+        }
+        flow = flow_result(
+            bundle={
+                "seo_title": "Frozen alpha", "meta_description": "Frozen meta",
+                "intro_html": "<p>Alpha intro</p>",
+                "description_html": "<p>Alpha description</p>",
+                "amenities_html": "",
+                "es": {"seo_title": "Alpha congelado",
+                       "description_html": "<p>Descripción congelada</p>"},
+            },
+            verified_facts=verified,
+            confidence={"level": "medium",
+                        "reasons": ["sources may be outdated"],
+                        "sources_newest": "2024-01-01"},
+            spec_rows={"en": [{"label": "Area", "value": "68 m²"}], "es": []},
+            audit=[{"round": "check", "field": "bathrooms",
+                    "problem": "bathroom count unclear", "kind": "fact_suspicion"}],
+            removed_sentences=["Removed claim."],
+            fact_status={"size_m2": "verified", "bathrooms": "doubtful"},
+            sources_newest="2024-01-01",
+        )
+        result = operations_service.queue_automatic_listing_update(self.slug)
+        self.assertEqual(result["status"], "queued")
+        progress, _ = self._run(result["job"]["id"], flow=flow)
+
+        revision = db.get_latest_publication_revision(self.slug, "mcp")
+        frozen = revision["generated_content"]
+        self.assertEqual(frozen["seo_title"], "Frozen alpha")
+        self.assertEqual(frozen["description_html"], "<p>Alpha description</p>")
+        self.assertEqual(frozen["es"]["seo_title"], "Alpha congelado")
+        self.assertEqual(frozen["verified_facts"]["size_m2"]["value"], [68, 68])
+        self.assertEqual(frozen["confidence"]["level"], "medium")
+        self.assertTrue(frozen["audit"][0]["field"])
+        self.assertEqual(frozen["removed_sentences"], ["Removed claim."])
+        self.assertEqual(frozen["flow"], "read_write_check")
+        self.assertEqual(revision["confidence"]["level"], "medium")
+        self.assertEqual(progress["confidence"]["level"], "medium")
+
+        structured = revision["payload"]["structured"]
+        self.assertEqual(structured["size_m2_min"], 68)
+        self.assertEqual(structured["size_m2_max"], 68)
+        self.assertEqual(structured["bedrooms_min"], 2)
+        self.assertEqual(structured["bedrooms_max"], 2)
+        self.assertEqual(structured["delivery"], "December 2027")
+        self.assertEqual(structured["unit_types"], "2 Bedroom")
+        # Verified or absent, an unverified fact is null in the payload.
+        self.assertIsNone(structured.get("bathrooms"))
+        self.assertIsNone(structured.get("garage_spaces"))
 
 
 class AtlasObligationTest(_Base):
     def test_atlas_stays_blocked_and_is_never_delivered(self):
         self._link()
         queued = operations_service.queue_automatic_listing_update(self.slug)
-        self._decision("approve")
-        handoff = operations_service.resume_automatic_after_review(
-            self.slug, decision="approve", input_hash=self._candidate_hash())
-        self.assertEqual(handoff["status"], "queued")
-        self._run(handoff["job"]["id"])
+        self._run(queued["job"]["id"])
 
         revision = db.get_latest_publication_revision(self.slug, "mcp")
         atlas = db.get_publication_delivery(self.slug, revision["id"], "atlas")

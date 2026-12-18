@@ -6721,9 +6721,20 @@ def _freeze_generated_content(
 
 
 def _revision_generated_content(result: dict) -> dict:
-    """Decode the frozen-content column on a revision dict, in place."""
-    result["generated_content"] = _decode_json(
-        result.pop("generated_content_json", None))
+    """Decode the frozen-content column on a revision dict, in place.
+
+    The frozen bundle also carries the content flow's code-computed confidence
+    and flow name; surfacing them as revision fields lets dashboards and the
+    confidence report read a revision without re-parsing the bundle.
+    """
+    content = _decode_json(result.pop("generated_content_json", None))
+    result["generated_content"] = content
+    if isinstance(content, dict):
+        result["confidence"] = content.get("confidence")
+        result["flow"] = content.get("flow")
+    else:
+        result.setdefault("confidence", None)
+        result.setdefault("flow", None)
     return result
 
 

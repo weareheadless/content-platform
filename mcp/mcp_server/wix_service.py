@@ -2326,7 +2326,11 @@ def sync_development(dev_slug: str, *, confirmation: str,
             generated_content.get("es")
             if isinstance(generated_content_override, dict) else None
         )
-        if isinstance(frozen_spanish, dict) and frozen_spanish.get("description_html"):
+        if isinstance(frozen_spanish, dict) and any(
+            str(frozen_spanish.get(key) or "").strip()
+            for key in ("seo_title", "meta_description", "intro_html",
+                        "description_html", "amenities_html", "price_display")
+        ):
             spanish_content = frozen_spanish
         else:
             spanish_content = wix_translation.get_or_generate(

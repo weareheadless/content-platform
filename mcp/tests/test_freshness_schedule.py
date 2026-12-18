@@ -26,6 +26,7 @@ from unittest import mock
 
 from mcp_server import (catalog, config, db, extract_info, freshness,
                         freshness_schedule, operations_service, wix_service)
+from publication_flow_stub import flow_result
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
 _spec = importlib.util.spec_from_file_location("run_catalog_jobs_freshness", _WORKER_PATH)
@@ -143,9 +144,8 @@ class _Base(unittest.TestCase):
         dev = db.get_development(self.slug)
         payload = catalog.build_payload(dev, include_published=False)
         self._approve(payload)
-        # §3c S8: the approved revision is publishable because a review approved
-        # exactly this payload. The freshness pass re-checks this.
-        self._approving_decision(payload)
+        # No stored review decision is needed: freshness updates publish through
+        # READ -> WRITE -> CHECK (owner decision 2026-12-18).
         return payload
 
     def _receipt_fields(self, payload, *, notice="", price_from=500000,
@@ -376,18 +376,15 @@ class ReviewBoundaryTest(_Base):
         super().setUp()
         self._insert_document(modified_time="2026-06-01T00:00:00Z")
         self._extract({"price_range": "500,000 USD", "currency": "USD"})
-        # Approve the revision without storing an approving decision: each test
-        # stores the decision it is about (§3c S8 blocks otherwise).
         dev = db.get_development(self.slug)
         self.approved = catalog.build_payload(dev, include_published=False)
         self._approve(self.approved)
         self._link()
         self._receipt(self._receipt_fields(self.approved, notice=""))
 
-    def test_a_stored_refusal_skips_the_update(self):
+    def _store_decision(self, decision):
         from mcp_server import listing_review
 
-        # §3d S9: the pass reads decisions for the publishable candidate.
         packet = listing_review.build_packet(
             self.slug,
             payload=operations_service.build_mcp_generated_payload(self.slug),
@@ -396,43 +393,29 @@ class ReviewBoundaryTest(_Base):
             "dev_slug": self.slug,
             "input_hash": packet["input_hash"],
             "review_version": listing_review.REVIEW_VERSION,
-            "decision": "refuse",
-            "payload": {"decision": "refuse", "reason": "not ours to publish"},
+            "decision": decision,
+            "payload": {"decision": decision, "reason": "legacy decision"},
             "model": "test",
             "created_at": db._now(),
         })
+
+    def test_a_stored_refusal_no_longer_blocks_the_freshness_update(self):
+        # The retired review decision is not consulted on the automatic path.
+        self._store_decision("refuse")
         with mock.patch.object(config, "FRESHNESS_SCHEDULE_ENABLED", True):
             report = freshness_schedule.run_pass(slugs=[self.slug], now=NOW)
-        self.assertEqual(report["counts"].get("refused"), 1)
-        self.assertEqual(report["counts"].get("queued", 0), 0)
+        self.assertEqual(report["counts"].get("queued"), 1)
+        self.assertEqual(report["counts"].get("refused", 0), 0)
 
-    def test_a_needs_evidence_decision_blocks_the_update(self):
-        """§3c S8: an incomplete review is not an approval for an automatic path."""
-        from mcp_server import listing_review
-
-        # §3d S9: the pass reads decisions for the publishable candidate.
-        packet = listing_review.build_packet(
-            self.slug,
-            payload=operations_service.build_mcp_generated_payload(self.slug),
-        )
-        db.save_listing_review_decision({
-            "dev_slug": self.slug,
-            "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
-            "decision": "needs_evidence",
-            "payload": {"decision": "needs_evidence",
-                        "reason": "a readable price list is needed"},
-            "model": "test",
-            "created_at": db._now(),
-        })
+    def test_a_needs_evidence_decision_no_longer_blocks_the_update(self):
+        self._store_decision("needs_evidence")
         with mock.patch.object(config, "FRESHNESS_SCHEDULE_ENABLED", True):
             report = freshness_schedule.run_pass(slugs=[self.slug], now=NOW)
-        self.assertEqual(report["counts"].get("queued", 0), 0)
-        self.assertEqual(report["counts"].get("review_blocked"), 1)
+        self.assertEqual(report["counts"].get("queued"), 1)
+        self.assertEqual(report["counts"].get("review_blocked", 0), 0)
         self.assertEqual(
-            [j for j in db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == "auto_update_listing"], [])
-
+            len([j for j in db.list_jobs(dev_slug=self.slug)
+                 if j["job_type"] == "auto_update_listing"]), 1)
 
 class SupersessionTest(_Base):
     def setUp(self):
@@ -488,8 +471,8 @@ class DeliveryTest(_Base):
                 operations_service.investment_analysis_service, "run_stage",
                 return_value={"status": "reused"}), \
              mock.patch.object(
-                 operations_service, "ensure_approved_copy",
-                 return_value={"description_html": "<p>Approved copy.</p>"}), \
+                 operations_service.read_write_check, "run",
+                 return_value=flow_result()), \
              mock.patch.object(wix_service, "sync_blockers", return_value=[]):
             progress = run_catalog_jobs._run_auto_update_listing(job)
         revision_id = progress["mcp_publication"]["publication_revision"]["id"]

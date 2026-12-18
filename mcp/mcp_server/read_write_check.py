@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """A bounded, three-step listing content flow: READ, WRITE, CHECK.
 
-This module is deliberately independent of the existing publication pipeline:
-it does not enqueue jobs, write to the catalog, call Wix or mutate any existing
-module.  It runs next to ``listing_review`` / ``copy_review`` so a dry run can
-compare what the current flow published with what this flow would produce.
+This module is the bounded READ -> WRITE -> CHECK content flow for sale/presale
+publication (owner decision 2026-12-18).  It stays pure: it does not enqueue
+jobs, write to the catalog, call Wix or mutate any existing module.  The
+publication worker runs it and freezes its bundle, verified facts, audit and
+code-computed confidence on the revision.
 
 The contract is simple and strictly bounded:
 
@@ -30,12 +31,14 @@ The module performs no database or file writes.  Models are reached through
 """
 from __future__ import annotations
 
+import calendar
 import html
 import json
 import re
 import sqlite3
 import time
 import unicodedata
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import config, llm_chain, wix_content
@@ -43,12 +46,49 @@ from . import config, llm_chain, wix_content
 MAX_SOURCE_CHARS = 400_000
 MAX_MODEL_CALLS = 5
 MODEL_TIMEOUT_S = 600.0
+# Module-local output budget (owner decision 2026-12-18).  Measured through the
+# AI Gateway: 4,000 max_tokens returns an empty body, 32,000 works, and the
+# global LLM_OUTPUT_CEILING is not this module's contract.
+MAX_OUTPUT_TOKENS = 32_000
 PARKING_PER_UNIT_MAX = 10
 SPLIT_WRITE_EXTRA_CALLS = 1
 # EN + ES prose comfortably needs about this much output budget.  Below it the
 # writer is called once per language instead of risking a truncated bundle.
 WRITE_SINGLE_LOCALE_TOKENS = 1500
 WRITE_SINGLE_MIN_CEILING = WRITE_SINGLE_LOCALE_TOKENS * 2
+
+# Confidence policy (owner decision 2026-12-18): Python computes the level; it
+# never asks a model whether the listing is confident.  A core fact the checker
+# doubts, copy removed from two blocks or a missing displayed price is low; a
+# doubtful non-core fact, thin core coverage or sources older than 18 months is
+# medium; otherwise high.
+CORE_FACT_FIELDS = ("size_m2", "bedrooms", "bathrooms", "delivery", "unit_types")
+CORE_READY_FIELDS = ("size_m2", "bedrooms", "delivery")
+SOURCE_STALE_MONTHS = 18
+_FACT_FIELD_ALIASES = {
+    "property_type": ("property_type", "property type", "property_types"),
+    "unit_types": ("unit_types", "unit type", "unit types"),
+    "bedrooms": ("bedrooms", "bedroom", "bedrooms_min", "bedrooms_max",
+                 "bedroom_count", "recamaras", "recámaras"),
+    "bathrooms": ("bathrooms", "bathroom", "bathrooms_min", "bathrooms_max",
+                  "banos", "baños"),
+    "size_m2": ("size_m2", "size m2", "size_m2_min", "size_m2_max",
+                "built area", "built_area", "size"),
+    "interior_m2": ("interior_m2", "interior_m2_min", "interior_m2_max",
+                    "interior area", "interior m2"),
+    "lot_area_m2": ("lot_area_m2", "lot_area_m2_min", "lot_area_m2_max",
+                    "lot area", "lot_area", "land area"),
+    "parking": ("parking", "garage spaces", "garage_spaces",
+                "garage_spaces_min", "garage_spaces_max", "garage"),
+    "delivery": ("delivery", "delivery date", "delivery_date", "handover",
+                 "entrega"),
+    "total_units": ("total_units", "total units", "unit count"),
+    "floors": ("floors", "floor_count"),
+    "zone": ("zone", "region"),
+    "developer": ("developer", "developer_name", "developer name"),
+    "amenities": ("amenities", "amenity", "amenities_html"),
+    "highlights": ("highlights", "highlight"),
+}
 
 FACT_FIELDS = (
     "property_type", "unit_types", "bedrooms", "bathrooms", "size_m2",
@@ -86,6 +126,10 @@ _NA = {"en": "N/A", "es": "N/D"}
 
 class ReadWriteCheckError(RuntimeError):
     """A stage could not produce a publishable result."""
+
+
+class ReadWriteCheckUnavailable(ReadWriteCheckError):
+    """The model provider was unavailable during a stage."""
 
 
 # ── text and number normalisation ───────────────────────────────────────────
@@ -815,10 +859,11 @@ class _CallLog:
         }
 
 
-def _chat(prompt: str, *, purpose: str, max_tokens: int, json_mode: bool,
-          log: _CallLog, allow_over: bool = False) -> str:
+def _chat(prompt: str, *, purpose: str, max_tokens: int | None = None,
+          json_mode: bool, log: _CallLog, allow_over: bool = False) -> str:
+    budget = int(MAX_OUTPUT_TOKENS if max_tokens is None else max_tokens)
     payload = {
-        "max_tokens": int(max_tokens),
+        "max_tokens": budget,
         "temperature": 0.0,
     }
     if json_mode:
@@ -831,14 +876,15 @@ def _chat(prompt: str, *, purpose: str, max_tokens: int, json_mode: bool,
             timeout=MODEL_TIMEOUT_S,
         )
     except llm_chain.LLMUnavailable as exc:
-        raise ReadWriteCheckError(f"{purpose} model unavailable: {exc}") from exc
+        raise ReadWriteCheckUnavailable(
+            f"{purpose} model unavailable: {exc}") from exc
     duration = round(time.perf_counter() - started, 6)
     log.add({
         "purpose": purpose,
         "provider": getattr(provider, "name", None) or "unknown",
         "model": getattr(provider, "model", None),
         "duration_s": duration,
-        "max_tokens": int(max_tokens),
+        "max_tokens": budget,
     }, allow_over=allow_over)
     return llm_chain.content_of(response) or ""
 
@@ -1462,7 +1508,8 @@ def _checker_prompt(identity: dict | None, price_display: str | None,
         "Return one JSON object only:\n"
         '{"findings": [{"block": "<block name>", "sentence": "<verbatim '
         'sentence from that block>", "problem": "<short reason>", '
-        '"kind": "prose" | "fact_suspicion"}]}\n'
+        '"kind": "prose" | "fact_suspicion", '
+        '"field": "<fact field name, for fact_suspicion only>"}]}\n'
         "Return an empty findings list when nothing is wrong.\n\n"
         "BLOCK NAMES: seo_title, meta_description, intro_html, description_html, "
         "and es.<same> for Spanish. The amenities_html blocks are code-rendered "
@@ -1832,15 +1879,18 @@ def _parse_findings(raw_text: str | None) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        block = str(item.get("block") or item.get("field") or "").strip()
-        if block.startswith("en."):
-            block = block[3:]
-        sentence = str(item.get("sentence") or "").strip()
-        problem = str(item.get("problem") or item.get("reason") or "").strip()
         kind = str(item.get("kind") or "prose").strip().lower()
         if kind not in {"prose", "fact_suspicion"}:
             kind = "prose"
-        if not block and not problem:
+        field_name = str(item.get("field") or item.get("name") or "").strip()
+        block = str(item.get("block") or "").strip()
+        if block.startswith("en."):
+            block = block[3:]
+        if not block and kind != "fact_suspicion":
+            block = field_name
+        sentence = str(item.get("sentence") or "").strip()
+        problem = str(item.get("problem") or item.get("reason") or "").strip()
+        if not block and not problem and not field_name:
             continue
         entry = {
             "block": block,
@@ -1848,6 +1898,8 @@ def _parse_findings(raw_text: str | None) -> list[dict]:
             "problem": problem,
             "kind": kind,
         }
+        if field_name:
+            entry["field"] = field_name
         findings.append(entry)
     return findings
 
@@ -1983,9 +2035,9 @@ def _remove_sentence(bundle: dict, block: str, sentence: str) -> list[dict]:
 
 # ── STEP 2/3 model calls ────────────────────────────────────────────────────
 
-def _write_bundle(identity, price_display, facts, *, log, languages_override=None
-                  ) -> dict:
-    ceiling = llm_chain.output_ceiling()
+def _write_bundle(identity, price_display, facts, *, log, languages_override=None,
+                  output_budget=None) -> dict:
+    ceiling = int(MAX_OUTPUT_TOKENS if output_budget is None else output_budget)
     languages = languages_override or (
         ["en", "es"] if ceiling >= WRITE_SINGLE_MIN_CEILING else ["en"])
     split = ceiling < WRITE_SINGLE_MIN_CEILING
@@ -2046,6 +2098,143 @@ def _parse_rewrite_answer(text: str) -> dict[str, str]:
     return replacements
 
 
+# ── confidence (code-computed, never a model judgement) ─────────────────────
+
+def _parse_modified_time(value) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.strptime(text[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _subtract_months(day: date, months: int) -> date:
+    total = day.year * 12 + (day.month - 1) - int(months)
+    year, month_index = divmod(total, 12)
+    month = month_index + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last_day))
+
+
+def sources_newest_date(sources: list[dict] | None) -> str | None:
+    """The newest readable source document's modified_time date, or None."""
+    newest = None
+    for source in sources or []:
+        parsed = _parse_modified_time((source or {}).get("modified_time"))
+        if parsed is not None and (newest is None or parsed > newest):
+            newest = parsed
+    return newest.date().isoformat() if newest is not None else None
+
+
+def _audit_field_names(item: dict) -> set[str]:
+    if not isinstance(item, dict):
+        return set()
+    if str(item.get("kind") or "fact_suspicion") not in {"fact_suspicion", ""}:
+        return set()
+    text = " ".join(
+        str(item.get(key) or "")
+        for key in ("field", "name", "block", "sentence", "problem",
+                    "statement", "reason")
+    ).casefold()
+    found: set[str] = set()
+    for field, aliases in _FACT_FIELD_ALIASES.items():
+        for alias in aliases:
+            alias_text = alias.casefold()
+            if re.search(r"(?<![a-z0-9_])" + re.escape(alias_text)
+                         + r"(?![a-z0-9_])", text):
+                found.add(field)
+                break
+    return found
+
+
+def compute_confidence(verified_facts: dict | None, audit: list[dict] | None,
+                       *, price_display: str | None = None,
+                       removals: list[dict] | None = None,
+                       removed_sentences: list | None = None,
+                       sources: list[dict] | None = None,
+                       sources_newest: str | None = None,
+                       now: datetime | date | None = None) -> tuple[dict, dict]:
+    """Return ``(fact_status, confidence)`` computed only from code facts.
+
+    ``fact_status`` marks each fact ``verified``, ``doubtful`` (a checker audit
+    item names the field) or ``unverified``.  ``confidence`` is
+    ``{"level": "high|medium|low", "reasons": [...], "sources_newest": date}``.
+    """
+    verified_facts = verified_facts if isinstance(verified_facts, dict) else {}
+    doubtful: set[str] = set()
+    for item in audit or []:
+        doubtful |= _audit_field_names(item)
+    statuses: dict[str, str] = {}
+    for field in FACT_FIELDS:
+        if field in doubtful:
+            statuses[field] = "doubtful"
+        elif verified_facts.get(field):
+            statuses[field] = "verified"
+        else:
+            statuses[field] = "unverified"
+
+    low_reasons: list[str] = []
+    medium_reasons: list[str] = []
+    for field in CORE_FACT_FIELDS:
+        if statuses.get(field) == "doubtful":
+            low_reasons.append(f"doubtful core fact: {field}")
+    for field in FACT_FIELDS:
+        if field not in CORE_FACT_FIELDS and statuses.get(field) == "doubtful":
+            medium_reasons.append(f"doubtful fact: {field}")
+
+    blocks = {
+        str(item.get("block"))
+        for item in (removals or [])
+        if isinstance(item, dict) and item.get("block")
+    }
+    if len(blocks) >= 2:
+        low_reasons.append(f"sentences removed from {len(blocks)} blocks")
+    if not str(price_display or "").strip():
+        low_reasons.append("price display missing")
+
+    verified_core = sum(
+        1 for field in CORE_READY_FIELDS if statuses.get(field) == "verified"
+    )
+    if verified_core < 2:
+        medium_reasons.append(
+            "fewer than 2 of size_m2, bedrooms, delivery verified")
+
+    if sources_newest is None:
+        sources_newest = sources_newest_date(sources)
+    newest_dt = _parse_modified_time(sources_newest)
+    if newest_dt is not None:
+        if now is None:
+            today = datetime.now(timezone.utc).date()
+        elif isinstance(now, datetime):
+            today = (now.date() if now.tzinfo else
+                     now.replace(tzinfo=timezone.utc).date())
+        else:
+            today = now
+        if newest_dt.date() < _subtract_months(today, SOURCE_STALE_MONTHS):
+            medium_reasons.append("sources may be outdated")
+
+    reasons = low_reasons + medium_reasons
+    if low_reasons:
+        level = "low"
+    elif medium_reasons:
+        level = "medium"
+    else:
+        level = "high"
+    return statuses, {
+        "level": level,
+        "reasons": reasons,
+        "sources_newest": sources_newest,
+    }
+
+
 # ── public entry point ──────────────────────────────────────────────────────
 
 def _base_result(slug: str) -> dict:
@@ -2065,6 +2254,10 @@ def _base_result(slug: str) -> dict:
         "removed_sentences": [],
         "removals": [],
         "audit": [],
+        "fact_status": {},
+        "confidence": None,
+        "sources_newest": None,
+        "failure_kind": None,
         "model_calls": {"count": 0, "provider": None, "providers": [],
                         "durations": [], "calls": []},
         "errors": [],
@@ -2080,6 +2273,7 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
         inputs = _inputs if _inputs is not None else load_inputs(slug)
     except Exception as exc:  # noqa: BLE001 - report a clean failed result
         result["errors"].append(str(exc))
+        result["failure_kind"] = "failed"
         result["model_calls"] = log.as_result()
         return result
 
@@ -2109,15 +2303,17 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
         return result
 
     sources = inputs.get("sources") or []
+    result["sources_newest"] = sources_newest_date(sources)
     if not sources:
         result["errors"].append(f"no readable source documents for {slug}")
+        result["failure_kind"] = "failed"
         result["model_calls"] = log.as_result()
         return result
 
     try:
         # STEP 1 — READ (one call, one parse re-ask)
         read_prompt = _read_prompt(identity.get("name") or slug, sources)
-        read_ceiling = llm_chain.output_ceiling()
+        read_ceiling = MAX_OUTPUT_TOKENS
         read_text = _chat(read_prompt, purpose="read", max_tokens=read_ceiling,
                           json_mode=True, log=log)
         result["raw_read"] = read_text
@@ -2145,7 +2341,7 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
         result["rejected"] = rejected
 
         # STEP 2 — WRITE (EN+ES or split) + code number check
-        ceiling = llm_chain.output_ceiling()
+        ceiling = MAX_OUTPUT_TOKENS
         split_planned = ceiling < WRITE_SINGLE_MIN_CEILING
         if split_planned:
             log.limit = MAX_MODEL_CALLS + SPLIT_WRITE_EXTRA_CALLS
@@ -2253,9 +2449,19 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
                         result["removed_sentences"].append(
                             entry.get("sentence") or entry.get("removed") or "")
         result["bundle"] = bundle
+        result["fact_status"], result["confidence"] = compute_confidence(
+            verified, result.get("audit"), price_display=inputs.get("price_display"),
+            removals=result.get("removals"),
+            removed_sentences=result.get("removed_sentences"),
+            sources=sources, sources_newest=result.get("sources_newest"),
+        )
+        result["sources_newest"] = result["confidence"].get("sources_newest")
         result["status"] = "ok"
     except ReadWriteCheckError as exc:
         result["errors"].append(str(exc))
+        result["failure_kind"] = (
+            "provider_unavailable"
+            if isinstance(exc, ReadWriteCheckUnavailable) else "failed")
         result["status"] = "failed"
     result["model_calls"] = log.as_result()
     return result

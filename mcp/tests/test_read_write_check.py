@@ -14,6 +14,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -420,7 +421,8 @@ class ReadWriteCheckTests(unittest.TestCase):
             rewrite={"description_html": description},
             recheck={"findings": []},
         )
-        result = self._run(mock, ceiling=1000)
+        with patch.object(rwc, "MAX_OUTPUT_TOKENS", 1000):
+            result = self._run(mock)
         self.assertEqual(result["status"], "ok", result["errors"])
         self.assertEqual(result["model_calls"]["count"], 6)
         self.assertEqual(mock.purposes,
@@ -939,6 +941,106 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertGreaterEqual(rwc.MODEL_TIMEOUT_S, 600.0)
         self.assertEqual(mock.timeouts,
                          [rwc.MODEL_TIMEOUT_S] * result["model_calls"]["count"])
+
+    def test_module_budget_uses_32000_tokens_and_600s_regardless_of_global_ceiling(self):
+        mock = _ChatMock()
+        seen_payloads = []
+        original = mock.__call__
+
+        def capture(*, messages, payload=None, timeout=240.0, **kwargs):
+            seen_payloads.append((dict(payload or {}), timeout))
+            return original(messages=messages, payload=payload, timeout=timeout, **kwargs)
+
+        with patch.object(rwc.llm_chain, "chat", side_effect=capture), \
+                patch.object(rwc.llm_chain, "output_ceiling", return_value=1000):
+            result = rwc.run("via-55", _inputs=make_inputs())
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertGreaterEqual(len(seen_payloads), 3)
+        for payload, timeout in seen_payloads:
+            self.assertEqual(payload["max_tokens"], 32000)
+            self.assertEqual(timeout, 600.0)
+
+    def test_confidence_high_medium_and_low_rules(self):
+        verified = {
+            "size_m2": {"value": [40, 80], "quotes": []},
+            "bedrooms": {"value": [1, 2], "quotes": []},
+            "delivery": {"value": {"year": 2027}, "quotes": []},
+            "unit_types": {"value": ["1 Bedroom"], "quotes": []},
+            "bathrooms": {"value": [1, 1], "quotes": []},
+            "amenities": {"value": ["pool"], "quotes": []},
+        }
+        fresh = [{"modified_time": "2026-06-01T00:00:00Z"}]
+        now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        statuses, high = rwc.compute_confidence(
+            verified, [], price_display="USD 100,000", sources=fresh, now=now)
+        self.assertEqual(high["level"], "high")
+        self.assertEqual(high["reasons"], [])
+        self.assertEqual(high["sources_newest"], "2026-06-01")
+        self.assertEqual(statuses["size_m2"], "verified")
+
+        # Doubtful core fact -> low; doubtful non-core -> medium.
+        _, low = rwc.compute_confidence(
+            verified,
+            [{"kind": "fact_suspicion", "field": "bathrooms", "problem": "unclear"}],
+            price_display="USD 100,000", sources=fresh, now=now)
+        self.assertEqual(low["level"], "low")
+        self.assertIn("bathrooms", " ".join(low["reasons"]))
+        _, medium = rwc.compute_confidence(
+            verified,
+            [{"kind": "fact_suspicion", "field": "amenities", "problem": "unclear"}],
+            price_display="USD 100,000", sources=fresh, now=now)
+        self.assertEqual(medium["level"], "medium")
+
+        # Removed sentences in two blocks, or missing price -> low.
+        _, low = rwc.compute_confidence(
+            verified, [], price_display="USD 100,000", sources=fresh, now=now,
+            removals=[{"block": "description_html", "sentence": "a"},
+                      {"block": "es.description_html", "sentence": "b"}])
+        self.assertEqual(low["level"], "low")
+        self.assertIn("removed", " ".join(low["reasons"]))
+        _, low = rwc.compute_confidence(
+            verified, [], price_display="", sources=fresh, now=now)
+        self.assertEqual(low["level"], "low")
+        self.assertIn("price display missing", low["reasons"])
+
+        # Thin core coverage -> medium; stale newest source -> medium with reason.
+        thin = {key: (value if key == "size_m2" else None)
+                for key, value in verified.items()}
+        _, medium = rwc.compute_confidence(
+            thin, [], price_display="USD 100,000", sources=fresh, now=now)
+        self.assertEqual(medium["level"], "medium")
+        self.assertIn("fewer than 2", " ".join(medium["reasons"]))
+        old_sources = [{"modified_time": "2024-01-01T00:00:00Z"}]
+        _, medium = rwc.compute_confidence(
+            verified, [], price_display="USD 100,000", sources=old_sources, now=now)
+        self.assertEqual(medium["level"], "medium")
+        self.assertIn("sources may be outdated", medium["reasons"])
+        self.assertEqual(medium["sources_newest"], "2024-01-01")
+
+    def test_run_result_carries_confidence_and_sources_newest(self):
+        inputs = make_inputs()
+        inputs["sources"][0]["modified_time"] = "2026-06-01T00:00:00Z"
+        mock = _ChatMock()
+        result = self._run(mock, inputs=inputs)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["sources_newest"], "2026-06-01")
+        self.assertEqual(result["confidence"]["sources_newest"], "2026-06-01")
+        self.assertEqual(result["confidence"]["level"], "high")
+        self.assertEqual(result["fact_status"]["size_m2"], "verified")
+        self.assertEqual(result["fact_status"]["amenities"], "verified")
+
+    def test_fact_suspicion_naming_a_core_field_marks_it_doubtful(self):
+        suspicion = {"findings": [{
+            "kind": "fact_suspicion", "field": "size_m2",
+            "problem": "the area may not be the built area",
+        }]}
+        mock = _ChatMock(check=suspicion)
+        result = self._run(mock)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["fact_status"]["size_m2"], "doubtful")
+        self.assertEqual(result["confidence"]["level"], "low")
+        self.assertIn("size_m2", " ".join(result["confidence"]["reasons"]))
+        self.assertEqual(result["audit"][0]["field"], "size_m2")
 
     def test_dry_run_prints_last_provider_error_and_overwrites_result(self):
         script_path = (Path(__file__).resolve().parent.parent
