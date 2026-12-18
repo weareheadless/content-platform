@@ -1,5 +1,26 @@
 # Listing pipeline — implementation and acceptance contract
 
+## The goal (owner, 2026-12-18) — read this before anything else
+
+An accurate representation of real-estate listings on a website. The pipeline
+extracts the data from the documents in the developers' Google Drive folders
+and updates it when those documents are renewed. That is the whole job.
+
+Done means, checked against live data, not tests:
+
+1. Every published fact comes from a document currently in that listing's
+   Drive folder. Nothing is served from a document that was removed or
+   replaced.
+2. When a document is renewed or added, the listing is updated from it
+   automatically. Re-uploading identical content does nothing.
+3. Prices come from the newest price list. A list older than 90 days is shown
+   with a dated notice. No current list means no price (price on request).
+4. What cannot be read from the current documents shows N/A / N/D. Nothing is
+   invented or carried over from older documents.
+
+Everything below serves these four checks. Work that does not move one of them
+is not a priority.
+
 **Start here. Revised 2026-12-14.** This is the execution order for the coding AI
 responsible for the sale and presale pipeline. Finish the entire path. The goal
 is a listing a buyer can trust, updated without an operator coordinating jobs.

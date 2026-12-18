@@ -144,7 +144,15 @@ the frozen result for the same source fingerprint and flow version with no model
 call, and freezes the bundle plus `verified_facts`, `spec_rows`, `confidence`,
 `audit`, `removed_sentences` and `flow: "read_write_check"` on the revision.
 Fact-owned payload fields are set from verified facts (null when unverified)
-while price, currency, city, slug and listing type stay frozen. Confidence is
+while currency, city, slug and listing type stay frozen. The listing price
+comes only from the newest verified availability snapshot, never from the
+catalog or a frozen revision: a verified listed range sets the amount; no
+verified range clears the structured price fields and publishes "Price on
+request" / "Precio a consultar" (`price_source: "none"`, confidence reason "no
+current price list"), and a missing price never blocks publication; a price
+list older than 90 days keeps the amount with a dated `notice`/`noticeEs`
+("Prices as of <date>; may have changed" / "Precios a <fecha>; pueden
+haber cambiado") and caps confidence at medium. Confidence is
 computed by code (low/medium/high with reasons and `sources_newest`), never by a
 model; `operations_service.listing_confidence_report()` and
 `scripts/confidence_report.py --level low` report it read-only.
@@ -257,10 +265,13 @@ categories, 28 blanked cities and 128 moved prices across the 214 live items
 (`docs/listing-content-architecture.md` §5.6). They are written once on create and
 read from the remote item on update. The newest dated price list wins: a
 verified availability snapshot's residential `listed_price_min`/`listed_price_max`
-with its printed `as_of` date is the listing price, and the catalog value is only
-a fallback when no verified listed range exists. If Wix's pinned currency differs
-from the price list's currency, the price is written converted into the pinned
-currency with the existing conversion helper.
+with its printed `as_of` date is the listing price. The catalog value is never a
+fallback: with no verified listed range the structured price fields are null and
+the listing publishes as price on request (never blocked for the missing price);
+a dated price older than 90 days keeps its amount with a dated `notice`/`noticeEs`
+in both languages. If Wix's pinned currency differs from the price list's
+currency, the price is written converted into the pinned currency with the
+existing conversion helper.
 
 Do not run a batch over the catalogue until the read-only validation report exists
 and its defects are zero. `wix_service.sync_development()` writes; nothing

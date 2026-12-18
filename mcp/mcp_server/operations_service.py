@@ -48,7 +48,7 @@ LISTING_REVIEW_APPROVALS = {"approve", "approve_with_omissions"}
 LISTING_REVIEW_BLOCKED_CASE = "listing_review_blocked"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
 READ_WRITE_CHECK_FLOW = "read_write_check"
-READ_WRITE_CHECK_FLOW_VERSION = "2"
+READ_WRITE_CHECK_FLOW_VERSION = "3"
 # Local link-table identity. ``webflow_development_links`` keeps its historical
 # name: it records each development's migrated Webflow collection item, and
 # Casamigo's public slugs are those migrated slugs. It is local identity only;
@@ -1215,9 +1215,18 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
         })
     if not str(development.get("zone") or dev.get("zone") or "").strip():
         blocker("region_required", "development.zone", "Region is required")
-    price = structured.get("price_range") or development.get("price_range") or dev.get("price_range")
+    # Price policy: no amount is a designed empty state (price on request), not
+    # a blocker.  A payload whose own price fields are null/absent never falls
+    # back to the older catalog/development price in the database.
+    if "price_range" in structured:
+        price = structured.get("price_range")
+    elif "price_range" in development:
+        price = development.get("price_range")
+    else:
+        price = dev.get("price_range")
     price_text = str(price or "").strip()
-    if not price_text:
+    if not price_text or price_text.casefold() in {
+            "price on request", "precio a consultar"}:
         # No stated price is a designed empty state, not a defect: the listing
         # publishes as price on request (owner decision, 2026-12-08). A stated
         # but unreadable or implausible amount still needs review.
@@ -3112,15 +3121,28 @@ def _freeze_read_write_check_result(result: dict, fingerprint: str) -> dict:
     availability_confidence = result.get("availability_confidence")
     if not availability_confidence and isinstance(confidence, dict):
         availability_confidence = confidence.get("availability_confidence")
+    listing_price = result.get("listing_price")
     price_source = result.get("price_source")
     if not price_source:
-        price_source = "price_list" if availability else "catalog_fallback"
+        price_source = ("price_list" if (
+            listing_price or read_write_check.availability_listing_price(availability)
+        ) else "none")
     price_source_document_id = result.get("price_source_document_id")
     price_source_as_of = result.get("price_source_as_of")
     if isinstance(availability, dict):
         price_source_document_id = (price_source_document_id
                                     or availability.get("source_document_id"))
         price_source_as_of = (price_source_as_of or availability.get("as_of"))
+    notice_en = result.get("notice")
+    notice_es = result.get("noticeEs")
+    if not notice_en:
+        notice_en = frozen.get("notice")
+    if not notice_es:
+        notice_es = frozen.get("noticeEs")
+    if not (notice_en and notice_es) and price_source == "price_list":
+        stale = read_write_check.availability_price_notice(availability) or {}
+        notice_en = notice_en or stale.get("en")
+        notice_es = notice_es or stale.get("es")
     frozen.update({
         "verified_facts": result.get("verified_facts"),
         "spec_rows": result.get("spec_rows"),
@@ -3131,7 +3153,9 @@ def _freeze_read_write_check_result(result: dict, fingerprint: str) -> dict:
         "price_source": price_source,
         "price_source_document_id": price_source_document_id,
         "price_source_as_of": price_source_as_of,
-        "listing_price": result.get("listing_price"),
+        "notice": str(notice_en or "").strip(),
+        "noticeEs": str(notice_es or "").strip(),
+        "listing_price": listing_price,
         "price_display": result.get("price_display"),
         "sources_newest": result.get("sources_newest"),
         "audit": list(result.get("audit") or []),
@@ -3337,8 +3361,9 @@ def _apply_verified_facts_to_payload(payload: dict, verified_facts: dict) -> dic
 
     # The newest verified price-list / availability snapshot is THE listing
     # price. Keep the document's currency as the source currency; the USD
-    # display comes from the existing wix_content FX path. Only without a
-    # verified listed range does the catalog/frozen price stay in place.
+    # display comes from the existing wix_content FX path. Without a verified
+    # listed range there is no amount at all: the listing is price on request,
+    # never the superseded catalog/frozen price.
     availability_entry = facts.get("availability")
     availability_value = (
         availability_entry.get("value")
@@ -3394,7 +3419,16 @@ def _apply_verified_facts_to_payload(payload: dict, verified_facts: dict) -> dic
         if displayed:
             structured["price_usd_range_display"] = displayed
     else:
-        place(structured, "price_source", "catalog_fallback")
+        # No verified listed range: clear every structured price field so no
+        # consumer can render the old catalog/frozen amount.
+        place(structured, "price", None)
+        place(structured, "price_range", None)
+        place(structured, "price_usd_range_display", None)
+        place(structured, "currency_source", None)
+        place(structured, "price_as_of", None)
+        place(structured, "price_source_document_id", None)
+        place(structured, "price_source", "none")
+        place(development, "price_range", None)
     return data
 
 

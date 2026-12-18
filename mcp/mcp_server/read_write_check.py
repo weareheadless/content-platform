@@ -127,6 +127,11 @@ _NA = {"en": "N/A", "es": "N/D"}
 # decides the status basis; code only verifies quotes like every other fact.
 AVAILABILITY_STALE_DAYS = 90
 AVAILABILITY_BASES = ("stated", "colour_only", "not_stated")
+# Price policy (owner decision 2026-12-18): the listing price comes only from the
+# newest verified availability snapshot.  No verified range is price on request;
+# no superseded catalog/frozen price is ever displayed.
+PRICE_ON_REQUEST = "Price on request"
+PRICE_ON_REQUEST_ES = "Precio a consultar"
 
 
 class ReadWriteCheckError(RuntimeError):
@@ -682,6 +687,39 @@ def _source_range_display(low, high, currency: str | None) -> str:
     return f"{low_text} - {high_text}"
 
 
+def _availability_value(availability) -> dict | None:
+    if isinstance(availability, dict) and isinstance(availability.get("value"), dict):
+        return availability["value"]
+    return availability if isinstance(availability, dict) else None
+
+
+def availability_price_notice(availability, *, now: date | datetime | None = None
+                              ) -> dict | None:
+    """The dated stale-price notice for a verified availability snapshot, or None.
+
+    A dated price older than 90 days is retained with its date and a notice in
+    both languages (policy row Age).  Undated or fresh snapshots carry none.
+    """
+    value = _availability_value(availability)
+    as_of = str((value or {}).get("as_of") or "").strip()
+    as_of_day = _as_of_date(as_of)
+    if as_of_day is None:
+        return None
+    if now is None:
+        today = datetime.now(timezone.utc).date()
+    elif isinstance(now, datetime):
+        today = (now.date() if now.tzinfo else
+                 now.replace(tzinfo=timezone.utc).date())
+    else:
+        today = now
+    if (today - as_of_day).days <= AVAILABILITY_STALE_DAYS:
+        return None
+    return {
+        "en": f"Prices as of {as_of}; may have changed",
+        "es": f"Precios a {as_of}; pueden haber cambiado",
+    }
+
+
 def availability_listing_price(availability, structured: dict | None = None,
                                identity: dict | None = None) -> dict | None:
     """The listing price from a verified availability snapshot, or None.
@@ -691,8 +729,7 @@ def availability_listing_price(availability, structured: dict | None = None,
     path.  With status_basis "stated" the range is over available units;
     otherwise it is over listed units (list prices).
     """
-    if isinstance(availability, dict) and isinstance(availability.get("value"), dict):
-        availability = availability["value"]
+    availability = _availability_value(availability)
     if not isinstance(availability, dict):
         return None
     low = _clean_number(availability.get("listed_price_min"))
@@ -784,45 +821,18 @@ def _resolve_listing_type(raw: str, structured: dict, dev: dict,
     return resolved or "Presale"
 
 
-def _frozen_price_display(raw_generated) -> str | None:
-    """The price display frozen in a publication revision's generated bundle."""
-    if not raw_generated:
-        return None
-    if isinstance(raw_generated, str):
-        try:
-            generated = json.loads(raw_generated)
-        except (TypeError, ValueError):
-            return None
-    elif isinstance(raw_generated, dict):
-        generated = raw_generated
-    else:
-        return None
-    if not isinstance(generated, dict):
-        return None
-    candidates = [generated.get("price_display")]
-    es = generated.get("es")
-    if isinstance(es, dict):
-        candidates.append(es.get("price_display"))
-    for candidate in candidates:
-        text = str(candidate or "").strip()
-        if text:
-            return text
-    return None
-
-
 def _latest_payload_readonly(
-        conn: sqlite3.Connection, slug: str) -> tuple[dict | None, str | None]:
-    """Latest succeeded mcp revision's payload and frozen price display."""
+        conn: sqlite3.Connection, slug: str) -> dict | None:
+    """Latest succeeded mcp revision's payload (no price display is read here)."""
     row = conn.execute(
-        """SELECT payload_json, generated_content_json
+        """SELECT payload_json
            FROM publication_revisions
            WHERE dev_slug=? AND target='mcp' AND status='succeeded'
            ORDER BY draft_revision DESC, id DESC LIMIT 1""",
         (slug,),
     ).fetchone()
     if not row:
-        return None, None
-    frozen_price = _frozen_price_display(row["generated_content_json"])
+        return None
     payload = None
     if row["payload_json"]:
         try:
@@ -830,16 +840,20 @@ def _latest_payload_readonly(
         except (TypeError, ValueError):
             parsed = None
         payload = parsed if isinstance(parsed, dict) else None
-    return payload, frozen_price
+    return payload
 
 
 def load_inputs(slug: str) -> dict:
-    """STEP 0: load identity, price display and all readable source documents.
+    """STEP 0: load identity and all readable source documents.
 
     Read-only: the catalog is opened with ``mode=ro``.  The current structured
     payload is the latest approved ``mcp`` revision when one exists; the
     existing ``catalog.build_payload(include_published=False)`` helper is only
     the fallback for a development with no approved revision.
+
+    No price display is derived from the catalog or a frozen revision here: the
+    writer gets the verified availability snapshot's display, or "Price on
+    request" when the sources carry no verified listed range.
     """
     slug = str(slug or "").strip()
     if not slug:
@@ -856,7 +870,7 @@ def load_inputs(slug: str) -> dict:
             "SELECT * FROM documents WHERE dev_slug=? ORDER BY doc_type, drive_name",
             (slug,),
         ).fetchall()]
-        payload, frozen_price = _latest_payload_readonly(conn, slug)
+        payload = _latest_payload_readonly(conn, slug)
     finally:
         conn.close()
 
@@ -867,22 +881,9 @@ def load_inputs(slug: str) -> dict:
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
 
+    # The display is decided after READ from the verified availability
+    # snapshot; never from the catalog or a frozen revision here.
     price_display = None
-    try:
-        price_display = wix_content.listed_price_display(structured)
-        if not price_display:
-            price_display = wix_content.usd_price_display(structured)
-    except Exception:  # noqa: BLE001 - fall back to the raw catalog display
-        price_display = None
-    if not price_display:
-        price_display = (structured.get("price_range")
-                         or development.get("price_range")
-                         or dev.get("price_range"))
-    if not price_display:
-        # Last-resort fallback only: never let an earlier frozen display
-        # override the current catalog/list price.
-        price_display = frozen_price
-    price_display = str(price_display).strip() if price_display else None
 
     raw_type = (structured.get("listing_type") or dev.get("listing_type")
                 or development.get("status") or dev.get("status"))
@@ -1817,14 +1818,25 @@ def _unverified_rejected_defaults(facts: dict) -> dict:
 
 def _writer_context(identity: dict | None, price_display: str | None,
                     facts: dict) -> str:
-    return (
+    display = str(price_display or "").strip()
+    display_es = PRICE_ON_REQUEST_ES if display == PRICE_ON_REQUEST else display
+    notice = availability_price_notice((facts or {}).get("availability")) or {}
+    lines = [
         "IDENTITY_JSON: " + json.dumps(identity or {}, ensure_ascii=False,
-                                        sort_keys=True) + "\n"
-        "PRICE_DISPLAY: " + str(price_display or "") + "\n"
+                                        sort_keys=True) + "\n",
+        "PRICE_DISPLAY: " + display + "\n",
+    ]
+    if display_es and display_es != display:
+        lines.append("PRICE_DISPLAY_ES: " + display_es + "\n")
+    if notice:
+        lines.append("PRICE_NOTICE: " + notice["en"] + "\n")
+        lines.append("PRICE_NOTICE_ES: " + notice["es"] + "\n")
+    lines.append(
         "VERIFIED_FACTS_JSON: " + json.dumps(
             _unverified_rejected_defaults(facts), ensure_ascii=False,
             sort_keys=True, indent=1) + "\n"
     )
+    return "".join(lines)
 
 
 _WRITER_RULES = """HOUSE RULES
@@ -1846,6 +1858,9 @@ _WRITER_RULES = """HOUSE RULES
   "colour_only", "not_stated" or a null availability, never imply that units
   are available, sold, reserved or in inventory; describe the range only as
   list prices over listed units. Never invent availability or unit counts.
+- When PRICE_NOTICE is present, include that dated notice in the English copy
+  and PRICE_NOTICE_ES in the Spanish copy. When PRICE_DISPLAY is "Price on
+  request", the Spanish price is PRICE_DISPLAY_ES; never invent an amount.
 - HTML only in intro/description blocks: no markdown, no tables.
 - intro_html: centered wrapper <div style="text-align: center;"> with a factual
   <h2> and <p> body, maximum 80 words, maximum 3 sentences.
@@ -2235,7 +2250,10 @@ def _extract_locale_blocks(answer: dict, locale: str) -> dict:
 
 
 def _compose_bundle(en_blocks: dict, es_blocks: dict, facts: dict,
-                    spec_rows: dict, price_display: str | None) -> dict:
+                    spec_rows: dict, price_display: str | None, *,
+                    price_display_es: str | None = None,
+                    notice: str | None = None,
+                    notice_es: str | None = None) -> dict:
     bundle = {
         "seo_title": en_blocks.get("seo_title", ""),
         "meta_description": en_blocks.get("meta_description", ""),
@@ -2251,7 +2269,12 @@ def _compose_bundle(en_blocks: dict, es_blocks: dict, facts: dict,
         },
     }
     if price_display:
-        bundle["es"]["price_display"] = price_display
+        bundle["price_display"] = price_display
+        bundle["es"]["price_display"] = price_display_es or price_display
+    if notice:
+        bundle["notice"] = notice
+    if notice_es:
+        bundle["noticeEs"] = notice_es
     return bundle
 
 
@@ -2665,8 +2688,8 @@ def compute_confidence(verified_facts: dict | None, audit: list[dict] | None,
     as_of_day = _as_of_date((availability or {}).get("as_of"))
     if as_of_day is not None and (today - as_of_day).days > AVAILABILITY_STALE_DAYS:
         medium_reasons.append("price list older than 90 days")
-    if str(price_source or "").strip().casefold() == "catalog_fallback":
-        availability_reasons.append("price not read from a current price list")
+    if str(price_source or "").strip().casefold() in {"none", "catalog_fallback"}:
+        availability_reasons.append("no current price list")
 
     reasons = low_reasons + medium_reasons + availability_reasons
     if low_reasons:
@@ -2711,6 +2734,8 @@ def _base_result(slug: str) -> dict:
         "price_source": None,
         "price_source_document_id": None,
         "price_source_as_of": None,
+        "notice": None,
+        "noticeEs": None,
         "listing_price": None,
         "listing_price_min": None,
         "listing_price_max": None,
@@ -2806,22 +2831,29 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
         )
         price_info = availability_listing_price(
             availability_value, inputs.get("structured") or {}, identity)
+        price_notice = (
+            availability_price_notice(availability_value) if price_info else None
+        )
         if price_info:
             price_source = "price_list"
             price_source_document_id = price_info.get("source_document_id")
             price_source_as_of = price_info.get("as_of")
+            final_price_display = price_info["price_display"]
+            final_price_display_es = final_price_display
         else:
-            price_source = "catalog_fallback"
+            price_source = "none"
             price_source_document_id = None
             price_source_as_of = None
-        final_price_display = (
-            price_info["price_display"] if price_info
-            else (str(inputs.get("price_display") or "").strip() or None)
-        )
+            final_price_display = PRICE_ON_REQUEST
+            final_price_display_es = PRICE_ON_REQUEST_ES
+        notice_en = (price_notice or {}).get("en") or None
+        notice_es = (price_notice or {}).get("es") or None
         result["price_display"] = final_price_display
         result["price_source"] = price_source
         result["price_source_document_id"] = price_source_document_id
         result["price_source_as_of"] = price_source_as_of
+        result["notice"] = notice_en
+        result["noticeEs"] = notice_es
         result["listing_price"] = price_info
         result["listing_price_min"] = (
             price_info.get("price_min") if price_info else None)
@@ -2843,6 +2875,8 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
         bundle = _compose_bundle(
             writes["en"], writes["es"], verified, spec_rows,
             final_price_display,
+            price_display_es=final_price_display_es,
+            notice=notice_en, notice_es=notice_es,
         )
         result["bundle"] = bundle
 

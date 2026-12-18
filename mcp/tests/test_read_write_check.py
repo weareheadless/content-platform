@@ -551,15 +551,15 @@ class ReadWriteCheckTests(unittest.TestCase):
 
             with patch.object(rwc.config, "CATALOG_DB", db_path), \
                     patch.object(rwc.wix_content, "listed_price_display",
-                                 return_value="$100,000 USD"), \
+                                 side_effect=AssertionError("catalog price read")), \
                     patch.object(rwc.wix_content, "usd_price_display",
-                                 return_value="$100,000 USD"), \
+                                 side_effect=AssertionError("catalog price read")), \
                     patch.object(sqlite3, "connect", side_effect=guarded_connect):
                 inputs = rwc.load_inputs("fixture")
             self.assertTrue(any("mode=ro" in uri for uri in seen_uris))
-            # The catalog/current structured display wins over the older frozen
-            # display; a frozen value is only a last-resort fallback.
-            self.assertEqual(inputs["price_display"], "$100,000 USD")
+            # load_inputs never derives a display from the catalog or a frozen
+            # revision; the verified availability snapshot decides it later.
+            self.assertIsNone(inputs["price_display"])
             self.assertEqual(inputs["identity"]["city"], "Tulum")
             names = [source["drive_name"] for source in inputs["sources"]]
             self.assertEqual(names, ["price.pdf", "brochure.pdf"])
@@ -571,13 +571,9 @@ class ReadWriteCheckTests(unittest.TestCase):
                 "UPDATE publication_revisions SET generated_content_json=NULL")
             conn.commit()
             conn.close()
-            with patch.object(rwc.config, "CATALOG_DB", db_path), \
-                    patch.object(rwc.wix_content, "listed_price_display",
-                                 return_value="$194,000 USD"), \
-                    patch.object(rwc.wix_content, "usd_price_display",
-                                 return_value="$194,000 USD"):
+            with patch.object(rwc.config, "CATALOG_DB", db_path):
                 fallback = rwc.load_inputs("fixture")
-            self.assertEqual(fallback["price_display"], "$194,000 USD")
+            self.assertIsNone(fallback["price_display"])
 
     def test_readable_document_rule_and_priority_order(self):
         rows = [
@@ -1271,11 +1267,9 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(not_stated["availability_confidence"], "low")
         self.assertIn("availability not stated", not_stated["reasons"])
 
-        fallback = conf("2026-11-15", "stated",
-                        price_source="catalog_fallback")
-        self.assertEqual(fallback["level"], "high")
-        self.assertIn("price not read from a current price list",
-                      fallback["reasons"])
+        no_price = conf("2026-11-15", "stated", price_source="none")
+        self.assertEqual(no_price["level"], "high")
+        self.assertIn("no current price list", no_price["reasons"])
 
         stale = conf("2026-08-01", "stated")
         self.assertEqual(stale["level"], "medium")
@@ -1357,18 +1351,92 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(result["confidence"]["availability_confidence"],
                          "high")
         self.assertEqual(result["confidence"]["reasons"], [])
+        self.assertIsNone(result["notice"])
+        self.assertIsNone(result["noticeEs"])
+        self.assertEqual(result["bundle"]["price_display"], result["price_display"])
+        self.assertEqual(result["bundle"]["es"]["price_display"],
+                         result["price_display"])
 
-    def test_no_verified_list_uses_catalog_fallback_and_confidence_reason(self):
+    def test_no_verified_list_publishes_price_on_request_without_catalog_fallback(self):
         mock = _ChatMock()  # base_fact_sheet has no availability
         result = self._run(mock)
         self.assertEqual(result["status"], "ok", result["errors"])
-        self.assertEqual(result["price_source"], "catalog_fallback")
+        self.assertEqual(result["price_source"], "none")
         self.assertIsNone(result["price_source_document_id"])
         self.assertIsNone(result["price_source_as_of"])
-        self.assertEqual(result["price_display"], "$90,500 - $200,000 USD")
-        self.assertIn("price not read from a current price list",
-                      result["confidence"]["reasons"])
+        self.assertIsNone(result["listing_price"])
+        self.assertIsNone(result["listing_price_min"])
+        self.assertIsNone(result["listing_price_max"])
+        self.assertEqual(result["price_display"], "Price on request")
+        self.assertEqual(result["bundle"]["price_display"], "Price on request")
+        self.assertEqual(result["bundle"]["es"]["price_display"],
+                         "Precio a consultar")
+        self.assertIsNone(result["notice"])
+        self.assertIsNone(result["noticeEs"])
+        self.assertIn("no current price list", result["confidence"]["reasons"])
         self.assertEqual(result["confidence"]["availability_confidence"], "low")
+        writer_prompt = next(
+            prompt for prompt, tag in zip(mock.prompts, mock.purposes)
+            if tag.startswith("WRITE"))
+        self.assertIn("PRICE_DISPLAY: Price on request", writer_prompt)
+        self.assertIn("PRICE_DISPLAY_ES: Precio a consultar", writer_prompt)
+        self.assertNotIn("$90,500 - $200,000 USD", writer_prompt)
+
+        from mcp_server import operations_service
+
+        applied = operations_service._apply_verified_facts_to_payload(
+            {"development": {"price_range": "$90,500 - $200,000 USD"},
+             "structured": {"currency": "USD",
+                            "price_range": "$90,500 - $200,000 USD",
+                            "price": {"shape": "range"},
+                            "price_usd_range_display": "$90,500 - $200,000 USD"}},
+            result["verified_facts"],
+        )
+        structured = applied["structured"]
+        self.assertEqual(structured["price_source"], "none")
+        self.assertIsNone(structured["price"])
+        self.assertIsNone(structured["price_range"])
+        self.assertIsNone(structured["price_usd_range_display"])
+        self.assertIsNone(structured["price_source_document_id"])
+        self.assertIsNone(structured["price_as_of"])
+        self.assertIsNone(applied["development"]["price_range"])
+
+    def test_stale_price_list_keeps_amount_with_dated_notice_en_es(self):
+        fact = self._availability_fact(None, as_of_quote="1 de agosto de 2026",
+                                       as_of="2026-08-01",
+                                       min_quote="10,649,509",
+                                       max_quote="24,190,387")
+        text = (
+            "\nLISTA DE PRECIOS 1 DE AGOSTO DE 2026\n"
+            "A-101 2 Bedroom VENDIDO 10,649,509 MXN\n"
+            "A-102 2 Bedroom DISPONIBLE 24,190,387 MXN\n"
+        )
+        inputs = make_inputs()
+        inputs["sources"][0]["text"] = SOURCE_TEXT + text
+        inputs["sources"][0]["prompt_text"] = SOURCE_TEXT + text
+        inputs["sources"][0]["normalized_text"] = rwc._norm_fold(SOURCE_TEXT + text)
+        mock = _ChatMock(fact_sheet=fact)
+        result = self._run(mock, inputs=inputs)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["price_source"], "price_list")
+        self.assertEqual(result["listing_price_min"], 10649509)
+        self.assertEqual(result["notice"],
+                         "Prices as of 2026-08-01; may have changed")
+        self.assertEqual(result["noticeEs"],
+                         "Precios a 2026-08-01; pueden haber cambiado")
+        self.assertEqual(result["bundle"]["notice"], result["notice"])
+        self.assertEqual(result["bundle"]["noticeEs"], result["noticeEs"])
+        self.assertEqual(result["confidence"]["level"], "medium")
+        self.assertIn("price list older than 90 days",
+                      result["confidence"]["reasons"])
+
+        from mcp_server import operations_service
+
+        frozen = operations_service._freeze_read_write_check_result(
+            result, "stale-fingerprint")
+        self.assertEqual(frozen["notice"], result["notice"])
+        self.assertEqual(frozen["noticeEs"], result["noticeEs"])
+        self.assertEqual(frozen["price_source"], "price_list")
 
     def test_published_payload_price_and_history_use_verified_snapshot_price(self):
         from mcp_server import operations_service, price_history, wix_service
@@ -1441,22 +1509,29 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(delivered["amount_max"], round(24190387 / 20))
         self.assertIn("USD", delivered["note_en"])
 
-    def test_apply_facts_preserves_price_when_no_verified_list(self):
+    def test_apply_facts_clears_price_when_no_verified_list(self):
         from mcp_server import operations_service
 
         payload = {
             "development": {"price_range": "MXN 3,150,000"},
             "structured": {"currency": "MXN",
-                           "price_range": "MXN 3,150,000"},
+                           "price_range": "MXN 3,150,000",
+                           "price": {"shape": "exact", "amount_min": 3150000},
+                           "price_usd_range_display": "$180,000 USD",
+                           "price_as_of": "2026-01-01",
+                           "price_source_document_id": "old-doc"},
         }
         applied = operations_service._apply_verified_facts_to_payload(
             payload, {"availability": None})
-        self.assertEqual(applied["structured"]["price_source"],
-                         "catalog_fallback")
-        self.assertEqual(applied["structured"]["price_range"],
-                         "MXN 3,150,000")
-        self.assertEqual(applied["development"]["price_range"],
-                         "MXN 3,150,000")
+        structured = applied["structured"]
+        self.assertEqual(structured["price_source"], "none")
+        self.assertIsNone(structured["price"])
+        self.assertIsNone(structured["price_range"])
+        self.assertIsNone(structured["price_usd_range_display"])
+        self.assertIsNone(structured["price_as_of"])
+        self.assertIsNone(structured["price_source_document_id"])
+        self.assertIsNone(structured["currency_source"])
+        self.assertIsNone(applied["development"]["price_range"])
 
     def test_dry_run_prints_last_provider_error_and_overwrites_result(self):
         script_path = (Path(__file__).resolve().parent.parent

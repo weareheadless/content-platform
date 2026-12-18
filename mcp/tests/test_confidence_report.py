@@ -119,8 +119,8 @@ class ConfidenceReportTest(unittest.TestCase):
         low = operations_service.listing_confidence_report(level="low")
         self.assertEqual([row["slug"] for row in low], ["alpha"])
 
-    def test_freeze_includes_availability_and_flow_version_is_2(self):
-        self.assertEqual(operations_service.READ_WRITE_CHECK_FLOW_VERSION, "2")
+    def test_freeze_includes_availability_and_flow_version_is_3(self):
+        self.assertEqual(operations_service.READ_WRITE_CHECK_FLOW_VERSION, "3")
         frozen = operations_service._freeze_read_write_check_result({
             "bundle": {"seo_title": "Alpha"},
             "verified_facts": {},
@@ -145,7 +145,7 @@ class ConfidenceReportTest(unittest.TestCase):
         self.assertEqual(frozen["price_source_document_id"], "doc-1")
         self.assertEqual(frozen["price_source_as_of"], "2026-11-15")
         self.assertEqual(frozen["listing_price"]["as_of"], "2026-11-15")
-        self.assertEqual(frozen["flow_version"], "2")
+        self.assertEqual(frozen["flow_version"], "3")
 
     def test_report_is_read_only_and_model_free(self):
         self._seed()

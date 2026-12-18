@@ -130,6 +130,30 @@ class OperationsDbTest(unittest.TestCase):
         result = operations_service.validate_mcp_payload(dev["slug"], payload)
         self.assertIn("price_required", {item["code"] for item in result["blockers"]})
 
+    def test_cleared_verified_price_publishes_as_price_on_request(self):
+        """A null price in the payload never falls back to an old DB price."""
+        dev = self.add_ready_dev()
+        extract_info.store_extraction(
+            dev["slug"], "brochure", "brochure",
+            {"price_range": "Contact for price", "currency": "USD",
+             "description": "A useful description", "amenities": []}, "test",
+        )
+        payload = operations_service.build_mcp_generated_payload(dev["slug"])
+        payload.setdefault("structured", {})["price_range"] = None
+        payload.setdefault("development", {})["price_range"] = None
+        self.conn.execute(
+            "UPDATE developments SET price_range=? WHERE slug=?",
+            ("Contact for price", dev["slug"]),
+        )
+        self.conn.commit()
+        result = operations_service.validate_mcp_payload(dev["slug"], payload)
+        codes = {item["code"] for item in result["blockers"]}
+        warnings = {item["code"] for item in result["warnings"]}
+        self.assertNotIn("price_required", codes)
+        self.assertIn("price_on_request", warnings)
+        self.assertTrue(result["valid"], result["blockers"])
+        self.assertTrue(result["checks"]["price"])
+
     def test_a_parser_default_currency_blocks_instead_of_blessing_the_amount(self):
         """The price gate reads the typed fact's provenance, not a second parse."""
         dev = self.add_ready_dev()

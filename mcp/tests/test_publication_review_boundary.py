@@ -334,11 +334,13 @@ class FlowFreezeAndFactsTest(_Base):
         self.assertIsNone(structured.get("garage_spaces_max"))
         self.assertIsNone(structured.get("lot_area_m2_min"))
         self.assertIsNone(structured.get("lot_area_m2_max"))
+        # No verified listed range: the price is cleared, never the catalog value.
+        self.assertIsNone(structured.get("price_range"))
+        self.assertEqual(structured.get("price_source"), "none")
+        self.assertIsNone(payload["development"].get("price_range"))
         # Identity/policy fields stay frozen.
-        self.assertEqual(structured.get("price_range"), "MXN 3,150,000")
         self.assertEqual(structured.get("currency"), "MXN")
         self.assertEqual(structured.get("listing_type"), "Presale")
-        self.assertEqual(payload["development"].get("price_range"), "MXN 3,150,000")
         self.assertEqual(payload["development"].get("listing_type"), "Presale")
         self.assertEqual(payload["development"].get("location"), "Tulum")
         self.assertEqual(structured.get("slug"), "frozen-slug")
@@ -377,7 +379,7 @@ class IdempotencyTest(_Base):
             self.assertEqual(run.call_count, 1)
             # Bumping the flow version invalidates the frozen result.
             with mock.patch.object(
-                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "3"):
+                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "4"):
                 operations_service._read_write_check_freeze(self.slug)
             self.assertEqual(run.call_count, 2)
 
