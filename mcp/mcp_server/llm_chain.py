@@ -20,6 +20,7 @@ moves to the next one.
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from pathlib import Path
 from typing import Iterable
 
 import requests
+
+log = logging.getLogger(__name__)
 
 DEFAULT_KEYS_FILE = "/SOCIAL/configs/llm.env"
 
@@ -203,12 +206,56 @@ def is_exhausted(status: int, body: str) -> bool:
     return status in _EXHAUSTED_STATUS or 500 <= status <= 599
 
 
+def _usage_fields(response: dict | None) -> tuple[int | None, int | None, float | None]:
+    """Pull token counts and list cost from an OpenAI-shaped response."""
+    if not isinstance(response, dict):
+        return None, None, None
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return None, None, None
+    prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+    completion = usage.get("completion_tokens", usage.get("output_tokens"))
+    cost = None
+    opencode = usage.get("opencode")
+    if isinstance(opencode, dict) and opencode.get("list_cost") is not None:
+        cost = opencode.get("list_cost")
+    elif usage.get("cost") is not None:
+        cost = usage.get("cost")
+    return prompt, completion, cost
+
+
+def _log_model_call(*, provider: Provider, purpose: str | None,
+                    dev_slug: str | None, ref: str | None, ok: bool,
+                    response: dict | None = None, error: str | None = None) -> None:
+    """Record one provider attempt; logging must never break the caller."""
+    try:
+        from . import db
+        prompt_tokens, completion_tokens, list_cost = _usage_fields(response)
+        db.record_model_call(
+            provider=provider.name,
+            model=provider.model,
+            purpose=purpose,
+            dev_slug=dev_slug,
+            ref=ref,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            list_cost=list_cost,
+            ok=1 if ok else 0,
+            error=error,
+        )
+    except Exception as exc:  # pragma: no cover - defensive logging boundary
+        log.warning("model call log write failed: %s", exc)
+
+
 def chat(
     *,
     messages: list[dict],
     payload: dict | None = None,
     timeout: float = 240.0,
     providers: list[Provider] | None = None,
+    purpose: str | None = None,
+    dev_slug: str | None = None,
+    ref: str | None = None,
 ) -> tuple[dict, Provider]:
     """One chat completion, from the first provider that can answer.
 
@@ -251,9 +298,16 @@ def chat(
                 )
             except requests.RequestException as exc:
                 reasons.append(f"{provider.name}: {type(exc).__name__}: {exc}")
+                _log_model_call(
+                    provider=provider, purpose=purpose, dev_slug=dev_slug,
+                    ref=ref, ok=False, error=f"{type(exc).__name__}: {exc}")
                 break
             if response.status_code != 200:
                 text = response.text[:300]
+                _log_model_call(
+                    provider=provider, purpose=purpose, dev_slug=dev_slug,
+                    ref=ref, ok=False,
+                    error=f"HTTP {response.status_code}: {text}")
                 if not is_exhausted(response.status_code, text):
                     raise LLMUnavailable(
                         f"{provider.name} rejected the request ({response.status_code}): {text}"
@@ -264,13 +318,23 @@ def chat(
                 data = response.json()
             except ValueError as exc:
                 reasons.append(f"{provider.name}: unreadable JSON: {exc}")
+                _log_model_call(
+                    provider=provider, purpose=purpose, dev_slug=dev_slug,
+                    ref=ref, ok=False, error=f"unreadable JSON: {exc}")
                 break
             if content_of(data).strip():
+                _log_model_call(
+                    provider=provider, purpose=purpose, dev_slug=dev_slug,
+                    ref=ref, ok=True, response=data)
                 return data, provider
             # A 200 with nothing in it: the budget may be the reason, so try the
             # ceiling once before treating the provider as unusable.
             reasons.append(
                 f"{provider.name}: empty answer at {attempt.get('max_tokens')} tokens")
+            _log_model_call(
+                provider=provider, purpose=purpose, dev_slug=dev_slug,
+                ref=ref, ok=False, response=data,
+                error=f"empty answer at {attempt.get('max_tokens')} tokens")
     raise LLMUnavailable("every provider in the chain refused:\n  " + "\n  ".join(reasons))
 
 

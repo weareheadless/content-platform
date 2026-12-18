@@ -1322,6 +1322,22 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_market_signals_entity
             ON market_signals(entity_type, entity_key, metric_key, captured_at DESC);
+        CREATE TABLE IF NOT EXISTS model_calls (
+            id                INTEGER PRIMARY KEY,
+            called_at         TEXT NOT NULL,
+            provider          TEXT,
+            model             TEXT,
+            purpose           TEXT,
+            dev_slug          TEXT,
+            ref               TEXT,
+            prompt_tokens     INTEGER,
+            completion_tokens INTEGER,
+            list_cost         REAL,
+            ok                INTEGER NOT NULL DEFAULT 1,
+            error             TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_calls_called_at
+            ON model_calls(called_at);
         """
     )
     conn.commit()
@@ -5010,6 +5026,82 @@ def record_extraction_version(conn: sqlite3.Connection, *, dev_slug: str,
          json.dumps(data, ensure_ascii=False, sort_keys=True), model,
          extractor_version, now),
     )
+
+
+# ── Model call log ─────────────────────────────────────────────────────────
+
+def record_model_call(*, called_at: str | None = None, provider: str | None = None,
+                      model: str | None = None, purpose: str | None = None,
+                      dev_slug: str | None = None, ref: str | None = None,
+                      prompt_tokens: int | None = None,
+                      completion_tokens: int | None = None,
+                      list_cost: float | None = None, ok: int = 1,
+                      error: str | None = None) -> int:
+    """Append one model-call row (success or failure) to ``model_calls``."""
+    conn = get_conn()
+    cur = conn.execute(
+        """INSERT INTO model_calls
+           (called_at, provider, model, purpose, dev_slug, ref,
+            prompt_tokens, completion_tokens, list_cost, ok, error)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (called_at or _now(), provider, model, purpose, dev_slug, ref,
+         prompt_tokens, completion_tokens, list_cost, 1 if ok else 0, error),
+    )
+    conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+def model_spend(since_iso: str) -> dict:
+    """Summarize `model_calls` at or after ``since_iso`` (UTC ISO timestamp)."""
+    conn = get_conn()
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_calls'"
+    ).fetchone()
+    empty = {
+        "since": since_iso, "available": bool(exists),
+        "list_cost": 0.0, "total_list_cost": 0.0,
+        "calls": 0, "call_count": 0,
+        "by_purpose": {}, "by_model": {}, "rows": [],
+    }
+    if not exists:
+        return empty
+    rows = conn.execute(
+        """SELECT purpose, model, COUNT(*) AS calls,
+                  COALESCE(SUM(list_cost), 0.0) AS list_cost
+             FROM model_calls
+            WHERE called_at >= ?
+            GROUP BY purpose, model
+            ORDER BY list_cost DESC, calls DESC, purpose, model""",
+        (since_iso,),
+    ).fetchall()
+    by_purpose: dict[str, dict] = {}
+    by_model: dict[str, dict] = {}
+    flat: list[dict] = []
+    total_cost = 0.0
+    total_calls = 0
+    for row in rows:
+        purpose = row["purpose"] if isinstance(row, sqlite3.Row) else row[0]
+        model = row["model"] if isinstance(row, sqlite3.Row) else row[1]
+        calls = row["calls"] if isinstance(row, sqlite3.Row) else row[2]
+        cost = row["list_cost"] if isinstance(row, sqlite3.Row) else row[3]
+        calls = int(calls or 0)
+        cost = float(cost or 0.0)
+        flat.append({"purpose": purpose, "model": model,
+                     "calls": calls, "list_cost": cost})
+        total_cost += cost
+        total_calls += calls
+        for bucket, key in ((by_purpose, purpose), (by_model, model)):
+            label = key if key is not None else "(none)"
+            item = bucket.setdefault(label, {"calls": 0, "list_cost": 0.0})
+            item["calls"] += calls
+            item["list_cost"] += cost
+    total_cost = round(total_cost, 8)
+    return {
+        "since": since_iso, "available": True,
+        "list_cost": total_cost, "total_list_cost": total_cost,
+        "calls": total_calls, "call_count": total_calls,
+        "by_purpose": by_purpose, "by_model": by_model, "rows": flat,
+    }
 
 
 # ── Leads ──────────────────────────────────────────────────────────────────

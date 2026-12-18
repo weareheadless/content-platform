@@ -15,8 +15,10 @@ document is added, renewed or removed. Websites (Susi on Wix, Costa Atlas,
 Casamigo) are fed from this database later. They are out of scope until the
 database is right.
 
-Done means these five checks hold on live data, every day, as measured by
-`scripts/catalog_checks.py`. Passing test suites doesn't count.
+Done means these five checks hold on live data, every day. Passing test suites
+doesn't count. Whether each document was read correctly is measured on a
+reference set with hand-checked answers and by hand checks of random samples
+(§6). The bookkeeping parts of the checks run in `scripts/catalog_checks.py`.
 
 1. **Coverage.** Every development on BrokerCenter is in the database with its
    verified Drive folder, or is on a review list with the reason.
@@ -145,13 +147,23 @@ For scale, from the unit benchmark (list price per price-list page):
 
 ## 6. Work, in order
 
-Each step ends with a check on live data. A step isn't done until its check
-passes. Don't start the next step before then. One exception: while a check
-waits for its time window (step 0's 24 hours), the next step's read-only work
-may be prepared. Nothing that changes behaviour or spends money starts before
-the check passes.
+Reading the documents correctly is the core of this plan. Reading needs a model.
+Whether a reading is right can only be judged against answers that someone has
+checked by reading the document. So accuracy is measured on a reference set of
+documents with hand-checked answers (step 1). Every reader, and every later
+change to a reader, is scored on that set before it touches the catalogue.
 
-### Step 0 — Stop the spend
+`catalog_checks.py` (see "Bookkeeping checks" below) runs alongside. It only
+checks what needs no reading, and it does not measure accuracy:
+
+- the document behind a figure is still in Drive;
+- the current version of the document has been read;
+- a number the reader returned appears in the document's text;
+- the age notice is there.
+
+Each step ends with a check. A step isn't done until its check passes.
+
+### Step 0 — Stop the spend (in place 2026-12-18, `429278f`)
 
 - Stop the scanner from queuing automatic listing updates.
 - Remove the publication step from the weekly BrokerCenter cron.
@@ -162,32 +174,31 @@ the check passes.
 **Check:** 24 hours with no new job of those four types, and the scanner runs
 succeed.
 
-### Step 1 — Measure
+### Step 1 — Reference set (no model spend)
 
-- Write `scripts/catalog_checks.py`. It is read-only and makes no model calls.
-  - It runs the five goal checks per development.
-  - It reports the numbers in §5: coverage, readings, price sources, figures
-    served from removed sources, stale notices and image-only lists.
-  - It writes a dated report under `data/reports/` and prints one summary line.
-- Add the model-call log from cost rule 5, written by `llm_chain`, and put its
-  daily total in the report. Until step 5 the report only flags a day over the
-  cap. From step 5, when reads are deferrable jobs, the cap also stops them.
+- Pick 30 price documents from the catalogue that cover the hard cases:
+  - text and image-only;
+  - multi-page;
+  - colour-coded availability;
+  - towers in separate lists;
+  - USD and MXN;
+  - commercial units mixed in;
+  - a list with no printed date.
 
-**Check:** the report reproduces the numbers in §5.
+  woha and aurora-towers are among them.
+- For each document, write the correct answer by reading it:
+  - per unit type, the min and max price with their unit sizes;
+  - the size range;
+  - the currency;
+  - the printed date;
+  - the availability basis.
+- Store the answers with each document's id and content hash under
+  `tests/reference/price_lists/`. The documents stay in Drive.
 
-### Step 2 — Choose the image reader
+**Check:** every answer has been read from its document, not from a stored
+reading. The owner may spot-check any of them.
 
-- Finish the five-page unit benchmark for qwen3.8-flash, glm-5.3-flash and
-  minimax-m3.1-flash against the hand truth.
-- Run the step-3 price-list prompt with the cheapest candidate on 15 whole
-  documents, including multi-page, image-only and colour-coded ones.
-- Pick the cheapest model that meets both conditions:
-  - its per-type min/max is within 1% of the truth on at least 95% of types;
-  - it never claims availability that the list doesn't state.
-
-**Check:** a results table with accuracy, cost and time. The budget is under $2.
-
-### Step 3 — One price-list reader
+### Step 2 — The price reader, scored on the reference set
 
 - One reader handles `price_list` and `availability_map` documents.
   - **Input:** the document text, or page images when the document has no usable
@@ -201,22 +212,53 @@ succeed.
   - sizes and prices are positive;
   - the date's digits appear in its quote.
 
-  A failed check drops that figure, not the whole document. Reads from images are
-  marked "read from image, page N".
+  A failed check drops that figure, not the whole document.
+- Code has no text to check an image against, so image documents are read by
+  two different cheap vision models. A figure the two reads don't agree on is
+  withheld and flagged. That roughly doubles the cost of an image read, which is
+  still about a cent a page. Reads from images are marked "read from image,
+  page N".
+- Score DeepSeek (text) and the vision candidates (qwen3.8-flash, glm-5.3-flash,
+  minimax-m3.1-flash) on the reference set. Pick the cheapest combination that
+  meets all three conditions:
+  - per-type min/max within 1% of the answer on at least 95% of types;
+  - no wrong figure that passes the code checks;
+  - no availability claim the list doesn't state.
 - Readings are stored per document content hash and reader version. `price_sqm`
   and the development range become outputs of this reader.
 - Switch off the `price_sqm` 3-question/vision path, and `extract_info`'s price
   range for these document types.
-- Backfill once, and only the newest current list per development: 442
-  documents, about 128 of them needing images. The expected cost is about $5 at
-  list price. The exact estimate is shown before it runs, and it runs only after
-  approval.
+
+**Check:** a score table per model on the reference set, with accuracy, cost
+and time. The budget is under $2.
+
+### Step 3 — Read the newest list of every development
+
+- Read once, and only the newest current list per development: 442 documents,
+  about 128 of them needing images.
+- The expected cost is about $5–8 at list price. That is above the daily cap, so
+  the exact estimate is shown before it runs, and it runs only after approval.
 
 **Check:**
 
+- 20 random lists outside the reference set are checked by hand, with at least
+  95% of figures right.
 - woha and aurora-towers match their current lists exactly.
-- 20 random lists are checked by hand, with at least 95% of figures right.
-- The price numbers from the checks are recorded.
+- The price numbers from `catalog_checks.py` are recorded.
+
+### Bookkeeping checks (alongside, from now on)
+
+- `scripts/catalog_checks.py` is read-only and makes no model calls.
+  - It runs the goal checks that need no reading: coverage, current sources, the
+    current version read, figures found in the text, and stale notices.
+  - It reports the numbers in §5.
+  - It writes a dated report under `data/reports/` and prints one summary line.
+- The model-call log from cost rule 5 is written by `llm_chain`, and its daily
+  total goes in the report.
+  - Until step 5, the report only flags a day over the cap.
+  - From step 5, when reads are deferrable jobs, the cap also stops them.
+
+**Check:** the report reproduces the numbers in §5.
 
 ### Step 4 — One resolver
 
@@ -270,6 +312,8 @@ succeed.
 
 - New and changed brochures, specs, finishes, financing and developer documents
   go through the same per-document reader, producing facts with quotes (§3).
+- First, build a reference set for these document types the same way as in
+  step 1, and score the reader on it.
 - Existing unversioned readings stay until their document changes.
 - Audit 20 of them by hand. If they are wrong too often, propose a re-read of the
   affected types, with its count and cost estimate, for approval.
