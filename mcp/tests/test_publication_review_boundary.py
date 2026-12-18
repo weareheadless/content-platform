@@ -377,7 +377,7 @@ class IdempotencyTest(_Base):
             self.assertEqual(run.call_count, 1)
             # Bumping the flow version invalidates the frozen result.
             with mock.patch.object(
-                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "2"):
+                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "3"):
                 operations_service._read_write_check_freeze(self.slug)
             self.assertEqual(run.call_count, 2)
 

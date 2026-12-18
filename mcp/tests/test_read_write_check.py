@@ -557,8 +557,9 @@ class ReadWriteCheckTests(unittest.TestCase):
                     patch.object(sqlite3, "connect", side_effect=guarded_connect):
                 inputs = rwc.load_inputs("fixture")
             self.assertTrue(any("mode=ro" in uri for uri in seen_uris))
-            # The frozen display on the latest revision wins over today's FX.
-            self.assertEqual(inputs["price_display"], "$195,000 USD")
+            # The catalog/current structured display wins over the older frozen
+            # display; a frozen value is only a last-resort fallback.
+            self.assertEqual(inputs["price_display"], "$100,000 USD")
             self.assertEqual(inputs["identity"]["city"], "Tulum")
             names = [source["drive_name"] for source in inputs["sources"]]
             self.assertEqual(names, ["price.pdf", "brochure.pdf"])
@@ -968,6 +969,12 @@ class ReadWriteCheckTests(unittest.TestCase):
             "unit_types": {"value": ["1 Bedroom"], "quotes": []},
             "bathrooms": {"value": [1, 1], "quotes": []},
             "amenities": {"value": ["pool"], "quotes": []},
+            "availability": {"value": {
+                "as_of": "2026-11-15", "offered_unit_types": ["1 Bedroom"],
+                "listed_price_min": 100000, "listed_price_max": 200000,
+                "currency": "USD", "source_document_id": SOURCE_ID,
+                "status_basis": "stated",
+            }},
         }
         fresh = [{"modified_time": "2026-06-01T00:00:00Z"}]
         now = datetime(2026, 12, 18, tzinfo=timezone.utc)
@@ -976,6 +983,8 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(high["level"], "high")
         self.assertEqual(high["reasons"], [])
         self.assertEqual(high["sources_newest"], "2026-06-01")
+        self.assertEqual(high["availability_confidence"], "high")
+        self.assertEqual(high["availability"]["status_basis"], "stated")
         self.assertEqual(statuses["size_m2"], "verified")
 
         # Doubtful core fact -> low; doubtful non-core -> medium.
@@ -1041,6 +1050,413 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(result["confidence"]["level"], "low")
         self.assertIn("size_m2", " ".join(result["confidence"]["reasons"]))
         self.assertEqual(result["audit"][0]["field"], "size_m2")
+
+    def _availability_source(self, text, doc_type="price_list"):
+        return [{
+            "document_id": SOURCE_ID,
+            "drive_file_id": SOURCE_ID,
+            "name": "price.pdf",
+            "text": text,
+            "doc_type": doc_type,
+            "type": doc_type,
+        }]
+
+    def _stated_availability_text(self):
+        return (
+            "LISTA DE PRECIOS TORRE A - FECHA 15 DE NOVIEMBRE DE 2026\n"
+            "A-101 2 RECAMARAS VENDIDO $2,500,000 MXN\n"
+            "A-102 2 RECAMARAS DISPONIBLE $2,550,000 MXN\n"
+            "A-103 2 RECAMARAS DISPONIBLE $2,600,000 MXN\n"
+            "A-104 3 RECAMARAS VENDIDO $4,700,000 MXN\n"
+            "A-105 3 RECAMARAS DISPONIBLE $4,800,000 MXN\n"
+            "Notas: precios sujetos a cambio sin previo aviso. Contacta a tu "
+            "asesor comercial para conocer los esquemas de pago autorizados y "
+            "las condiciones de entrega vigentes del desarrollo. Los importes "
+            "incluyen acabados estándar y no incluyen gastos de escrituración "
+            "ni mobiliario. La información de esta lista es informativa y " 
+            "puede actualizarse en cualquier momento por parte del promotor.\n"
+        )
+
+    def test_read_prompt_requires_residential_newest_list_and_reader_basis(self):
+        prompt = rwc._read_prompt("Example", [{
+            "document_id": SOURCE_ID, "drive_name": "price.pdf",
+            "doc_type": "price_list", "prompt_text": "source text",
+        }])
+        self.assertIn("most recent dated price list or availability document",
+                      prompt)
+        self.assertIn("RESIDENTIAL units only", prompt)
+        self.assertIn("exclude commercial locales, parking spaces, "
+                      "storage/bodegas", prompt)
+        self.assertIn("lots or land", prompt)
+        self.assertIn('"status_basis": "stated" | "colour_only" | "not_stated"',
+                      prompt)
+        self.assertIn("status_quotes", prompt)
+        self.assertIn("downgraded to \"not_stated\"", prompt)
+
+    def test_availability_as_of_year_must_be_quoted_and_values_verify(self):
+        text = self._stated_availability_text()
+        sources = self._availability_source(text)
+        raw = {"availability": {
+            "as_of": {"value": "15 de noviembre de 2026",
+                      "quotes": [_quote("15 de noviembre de 2026")]},
+            "offered_unit_types": {"value": [
+                {"value": "2 Recamaras", "quotes": [_quote("2 RECAMARAS")]},
+                {"value": "3 Recamaras", "quotes": [_quote("3 RECAMARAS")]},
+            ]},
+            "listed_price_min": {"value": 2500000,
+                                 "quotes": [_quote("$2,500,000")]},
+            "listed_price_max": {"value": 4800000,
+                                 "quotes": [_quote("$4,800,000")]},
+            "currency": "MXN",
+            "source_document_id": SOURCE_ID,
+            "status_basis": "stated",
+            "basis_note": "status words beside each unit",
+            "status_quotes": [_quote("A-102 2 RECAMARAS DISPONIBLE")],
+        }}
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertEqual(rejected, [])
+        availability = verified["availability"]
+        value = availability["value"]
+        self.assertEqual(value["as_of"], "2026-11-15")
+        self.assertEqual(value["offered_unit_types"],
+                         ["2 Recamaras", "3 Recamaras"])
+        self.assertEqual(value["listed_price_min"], 2500000)
+        self.assertEqual(value["listed_price_max"], 4800000)
+        self.assertEqual(value["currency"], "MXN")
+        self.assertEqual(value["status_basis"], "stated")
+        self.assertEqual(value["basis_note"], "status words beside each unit")
+        self.assertNotIn("status_basis_counts", value)
+        self.assertEqual(availability["source_document_id"], SOURCE_ID)
+        self.assertEqual(availability["field_quotes"]["status_basis"][0]["quote"],
+                         "A-102 2 RECAMARAS DISPONIBLE")
+
+        bad_year = {"availability": {
+            "as_of": {"value": "15 de noviembre de 2025",
+                      "quotes": [_quote("15 de noviembre de 2026")]},
+            "status_basis": "not_stated",
+            "source_document_id": SOURCE_ID,
+        }}
+        verified, rejected = rwc.verify_fact_sheet(bad_year, sources)
+        self.assertIsNone(verified["availability"])
+        self.assertTrue(any("year 2025 not in any valid quote" in item["reason"]
+                            for item in rejected), rejected)
+
+        bad_price = {"availability": {
+            "as_of": {"value": "15 de noviembre de 2026",
+                      "quotes": [_quote("15 de noviembre de 2026")]},
+            "listed_price_min": {"value": 9999999,
+                                 "quotes": [_quote("$2,500,000")]},
+            "status_basis": "not_stated",
+            "source_document_id": SOURCE_ID,
+        }}
+        verified, rejected = rwc.verify_fact_sheet(bad_price, sources)
+        self.assertIsNone(verified["availability"])
+        self.assertTrue(any("9999999" in item["reason"] for item in rejected),
+                        rejected)
+
+    def test_reader_status_basis_is_taken_as_given(self):
+        text = self._stated_availability_text()
+        sources = self._availability_source(text)
+        raw = {"availability": {
+            "as_of": {"value": "15 de noviembre de 2026",
+                      "quotes": [_quote("15 de noviembre de 2026")]},
+            "listed_price_min": {"value": 2500000,
+                                 "quotes": [_quote("$2,500,000")]},
+            "listed_price_max": {"value": 4800000,
+                                 "quotes": [_quote("$4,800,000")]},
+            "currency": "MXN", "source_document_id": SOURCE_ID,
+            "status_basis": "colour_only",
+            "basis_note": "colour-filled cells only",
+        }}
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertEqual(rejected, [])
+        # The READER decides; code does not override it from text keywords.
+        self.assertEqual(verified["availability"]["value"]["status_basis"],
+                         "colour_only")
+        self.assertEqual(verified["availability"]["value"]["basis_note"],
+                         "colour-filled cells only")
+
+    def test_stated_basis_without_verifiable_quote_downgrades(self):
+        text = self._stated_availability_text()
+        sources = self._availability_source(text)
+        base = {
+            "as_of": {"value": "15 de noviembre de 2026",
+                      "quotes": [_quote("15 de noviembre de 2026")]},
+            "listed_price_min": {"value": 2500000,
+                                 "quotes": [_quote("$2,500,000")]},
+            "listed_price_max": {"value": 4800000,
+                                 "quotes": [_quote("$4,800,000")]},
+            "currency": "MXN", "source_document_id": SOURCE_ID,
+            "status_basis": "stated",
+            "basis_note": "claims per-unit status",
+        }
+        verified, rejected = rwc.verify_fact_sheet(
+            {"availability": base}, sources)
+        self.assertEqual(verified["availability"]["value"]["status_basis"],
+                         "not_stated")
+        self.assertTrue(any(item.get("field") == "availability.status_basis"
+                            and "verifiable per-unit status quote"
+                            in item.get("reason", "")
+                            for item in rejected), rejected)
+
+        unverifiable = dict(base)
+        unverifiable["status_quotes"] = [_quote("VENDIDO A-999")]
+        verified, rejected = rwc.verify_fact_sheet(
+            {"availability": unverifiable}, sources)
+        self.assertEqual(verified["availability"]["value"]["status_basis"],
+                         "not_stated")
+        self.assertTrue(any("quote not found" in item.get("reason", "")
+                            for item in rejected), rejected)
+
+    def test_writer_prompt_only_allows_availability_when_stated(self):
+        identity = make_inputs()["identity"]
+        for basis in ("stated", "colour_only", "not_stated"):
+            facts = {"availability": {"value": {
+                "as_of": "2026-11-15", "offered_unit_types": ["2 Bedroom"],
+                "listed_price_min": 2500000, "listed_price_max": 4800000,
+                "currency": "MXN", "source_document_id": SOURCE_ID,
+                "status_basis": basis,
+                "basis_note": "reader note",
+            }}}
+            prompt = rwc._write_prompt(identity, "MXN 2,500,000", facts,
+                                       ["en", "es"])
+            self.assertIn('"status_basis": "' + basis + '"', prompt)
+            self.assertIn("ONLY when its", " ".join(prompt.split()))
+            self.assertIn("never imply that units are available",
+                          " ".join(prompt.split()))
+            self.assertIn("list prices as of 2026-11-15", prompt)
+            self.assertNotIn("basis_note", prompt)
+            view = rwc._unverified_rejected_defaults(facts)
+            self.assertEqual(view["availability"]["status_basis"], basis)
+            self.assertNotIn("status_basis_counts", view["availability"])
+
+    def test_availability_confidence_reasons_and_90_day_staleness(self):
+        base = {
+            "size_m2": {"value": [40, 80], "quotes": []},
+            "bedrooms": {"value": [1, 2], "quotes": []},
+            "delivery": {"value": {"year": 2027}, "quotes": []},
+            "unit_types": {"value": ["1 Bedroom"], "quotes": []},
+            "bathrooms": {"value": [1, 1], "quotes": []},
+            "amenities": {"value": ["pool"], "quotes": []},
+        }
+        now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        fresh_sources = [{"modified_time": "2026-06-01T00:00:00Z"}]
+
+        def conf(as_of, basis, price_source=None):
+            facts = dict(base)
+            facts["availability"] = {"value": {
+                "as_of": as_of, "status_basis": basis,
+                "offered_unit_types": [], "listed_price_min": None,
+                "listed_price_max": None, "currency": None,
+                "source_document_id": SOURCE_ID,
+            }}
+            return rwc.compute_confidence(
+                facts, [], price_display="USD 100,000",
+                sources=fresh_sources, price_source=price_source,
+                now=now)[1]
+
+        fresh_stated = conf("2026-11-15", "stated")
+        self.assertEqual(fresh_stated["level"], "high")
+        self.assertEqual(fresh_stated["availability_confidence"], "high")
+        self.assertEqual(fresh_stated["reasons"], [])
+
+        colour = conf("2026-11-15", "colour_only")
+        self.assertEqual(colour["level"], "high")
+        self.assertEqual(colour["availability_confidence"], "low")
+        self.assertIn("availability shown by colour only; not stated",
+                      colour["reasons"])
+
+        not_stated = conf("2026-11-15", "not_stated")
+        self.assertEqual(not_stated["level"], "high")
+        self.assertEqual(not_stated["availability_confidence"], "low")
+        self.assertIn("availability not stated", not_stated["reasons"])
+
+        fallback = conf("2026-11-15", "stated",
+                        price_source="catalog_fallback")
+        self.assertEqual(fallback["level"], "high")
+        self.assertIn("price not read from a current price list",
+                      fallback["reasons"])
+
+        stale = conf("2026-08-01", "stated")
+        self.assertEqual(stale["level"], "medium")
+        self.assertIn("price list older than 90 days", stale["reasons"])
+        self.assertEqual(stale["availability_confidence"], "high")
+
+        stale_colour = conf("2026-08-01", "colour_only")
+        self.assertEqual(stale_colour["level"], "medium")
+        self.assertIn("availability shown by colour only; not stated",
+                      stale_colour["reasons"])
+        self.assertIn("price list older than 90 days", stale_colour["reasons"])
+
+    def _availability_fact(self, sources_text, *, status_basis="stated",
+                           as_of_quote="14 de diciembre de 2026",
+                           as_of="2026-12-14",
+                           min_value=10649509, max_value=24190387,
+                           min_quote="10,649,509", max_quote="24,190,387"):
+        fact = base_fact_sheet()
+        fact["availability"] = {
+            "as_of": {"value": as_of_quote,
+                      "quotes": [_quote(as_of_quote)]},
+            "offered_unit_types": {"value": [
+                {"value": "2 Bedroom", "quotes": [_quote("2 Bedroom")]},
+            ]},
+            "listed_price_min": {"value": min_value,
+                                 "quotes": [_quote(min_quote)]},
+            "listed_price_max": {"value": max_value,
+                                 "quotes": [_quote(max_quote)]},
+            "currency": "MXN",
+            "source_document_id": SOURCE_ID,
+            "status_basis": status_basis,
+            "basis_note": "reader decided",
+        }
+        if status_basis == "stated":
+            fact["availability"]["status_quotes"] = [
+                _quote("A-102 2 Bedroom DISPONIBLE")
+            ]
+        return fact
+
+    def _woha_inputs(self):
+        list_text = (
+            "\nLISTA DE PRECIOS 14 DE DICIEMBRE DE 2026\n"
+            "A-101 2 Bedroom VENDIDO 10,649,509 MXN\n"
+            "A-102 2 Bedroom DISPONIBLE 24,190,387 MXN\n"
+        )
+        inputs = make_inputs()
+        inputs["sources"][0]["text"] = SOURCE_TEXT + list_text
+        inputs["sources"][0]["prompt_text"] = SOURCE_TEXT + list_text
+        inputs["sources"][0]["normalized_text"] = rwc._norm_fold(
+            SOURCE_TEXT + list_text)
+        inputs["sources"][0]["modified_time"] = "2026-12-14T00:00:00Z"
+        inputs["price_display"] = "$90,500 - $200,000 USD"
+        return inputs
+
+    def test_newer_price_list_overrides_catalog_price_and_display(self):
+        facts = self._availability_fact(None)
+        mock = _ChatMock(fact_sheet=facts)
+        with patch.object(rwc.wix_content, "usd_price_display",
+                          side_effect=lambda structured: (
+                              f"${structured['price_range']} USD converted"
+                          )):
+            result = self._run(mock, inputs=self._woha_inputs())
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["price_source"], "price_list")
+        self.assertEqual(result["price_source_document_id"], SOURCE_ID)
+        self.assertEqual(result["price_source_as_of"], "2026-12-14")
+        self.assertEqual(result["listing_currency"], "MXN")
+        self.assertEqual(result["listing_price_min"], 10649509)
+        self.assertEqual(result["listing_price_max"], 24190387)
+        self.assertEqual(result["listing_price"]["price_range"],
+                         "10,649,509 - 24,190,387 MXN")
+        self.assertIn("converted", result["price_display"])
+        self.assertNotEqual(result["price_display"], "$90,500 - $200,000 USD")
+        writer_prompts = [prompt for prompt, tag in zip(mock.prompts,
+                                                        mock.purposes)
+                          if tag.startswith("WRITE")]
+        self.assertIn(result["price_display"], writer_prompts[0])
+        self.assertNotIn("$90,500 - $200,000 USD", writer_prompts[0])
+        self.assertEqual(result["confidence"]["availability_confidence"],
+                         "high")
+        self.assertEqual(result["confidence"]["reasons"], [])
+
+    def test_no_verified_list_uses_catalog_fallback_and_confidence_reason(self):
+        mock = _ChatMock()  # base_fact_sheet has no availability
+        result = self._run(mock)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["price_source"], "catalog_fallback")
+        self.assertIsNone(result["price_source_document_id"])
+        self.assertIsNone(result["price_source_as_of"])
+        self.assertEqual(result["price_display"], "$90,500 - $200,000 USD")
+        self.assertIn("price not read from a current price list",
+                      result["confidence"]["reasons"])
+        self.assertEqual(result["confidence"]["availability_confidence"], "low")
+
+    def test_published_payload_price_and_history_use_verified_snapshot_price(self):
+        from mcp_server import operations_service, price_history, wix_service
+
+        payload = {
+            "development": {
+                "name": "Woha", "location": "Tulum", "zone": "Region 15",
+                "property_type": "Condo", "status": "Presale",
+                "listing_type": "Presale",
+                "price_range": "5,910,000 - 10,500,000 MXN",
+            },
+            "structured": {
+                "subject_kind": "development",
+                "currency": "MXN", "currency_source": "model",
+                "listing_type": "Presale",
+                "price_range": "5,910,000 - 10,500,000 MXN",
+            },
+        }
+        verified = {
+            "availability": {"value": {
+                "as_of": "2026-12-14",
+                "offered_unit_types": ["2 Bedroom"],
+                "listed_price_min": 10649509,
+                "listed_price_max": 24190387,
+                "currency": "MXN",
+                "source_document_id": SOURCE_ID,
+                "status_basis": "stated",
+                "basis_note": "per-unit status",
+            }},
+        }
+        applied = operations_service._apply_verified_facts_to_payload(
+            payload, verified)
+        structured = applied["structured"]
+        self.assertEqual(structured["price_source"], "price_list")
+        self.assertEqual(structured["price_source_document_id"], SOURCE_ID)
+        self.assertEqual(structured["price_as_of"], "2026-12-14")
+        self.assertEqual(structured["currency"], "MXN")
+        self.assertEqual(structured["price_range"],
+                         "10,649,509 - 24,190,387 MXN")
+        self.assertEqual(applied["development"]["price_range"],
+                         "10,649,509 - 24,190,387 MXN")
+        self.assertEqual(structured["price"]["amount_min"], 10649509)
+        self.assertEqual(structured["price"]["amount_max"], 24190387)
+        self.assertEqual(structured["price"]["currency"], "MXN")
+        self.assertEqual(structured["price"]["shape"], "range")
+        snapshot = price_history.snapshot(
+            {"slug": "woha", "price_range": "5,910,000 - 10,500,000 MXN"},
+            applied,
+        )
+        self.assertEqual(snapshot["price_range"],
+                         "10,649,509 - 24,190,387 MXN")
+        self.assertEqual(snapshot["currency"], "MXN")
+        self.assertEqual(snapshot["price_min"], 10649509)
+        self.assertEqual(snapshot["price_max"], 24190387)
+
+        dev = {
+            "slug": "woha", "name": "Woha", "location": "Tulum",
+            "status": "Presale", "property_type": "Condo",
+        }
+        price_fact = wix_service.facts.structured_price(
+            applied["structured"], subject_kind="development")
+        with patch.object(wix_service.currency_module, "convert",
+                          side_effect=lambda amount, frm, to: (
+                              amount / 20 if (frm, to) == ("MXN", "USD")
+                              else amount)):
+            delivered = wix_service._delivered_price(price_fact)
+        # Wix pins USD; the MXN list price is converted with the FX helper.
+        self.assertEqual(delivered["currency"], "USD")
+        self.assertEqual(delivered["amount_min"], round(10649509 / 20))
+        self.assertEqual(delivered["amount_max"], round(24190387 / 20))
+        self.assertIn("USD", delivered["note_en"])
+
+    def test_apply_facts_preserves_price_when_no_verified_list(self):
+        from mcp_server import operations_service
+
+        payload = {
+            "development": {"price_range": "MXN 3,150,000"},
+            "structured": {"currency": "MXN",
+                           "price_range": "MXN 3,150,000"},
+        }
+        applied = operations_service._apply_verified_facts_to_payload(
+            payload, {"availability": None})
+        self.assertEqual(applied["structured"]["price_source"],
+                         "catalog_fallback")
+        self.assertEqual(applied["structured"]["price_range"],
+                         "MXN 3,150,000")
+        self.assertEqual(applied["development"]["price_range"],
+                         "MXN 3,150,000")
 
     def test_dry_run_prints_last_provider_error_and_overwrites_result(self):
         script_path = (Path(__file__).resolve().parent.parent

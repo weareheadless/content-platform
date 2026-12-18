@@ -48,7 +48,7 @@ LISTING_REVIEW_APPROVALS = {"approve", "approve_with_omissions"}
 LISTING_REVIEW_BLOCKED_CASE = "listing_review_blocked"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
 READ_WRITE_CHECK_FLOW = "read_write_check"
-READ_WRITE_CHECK_FLOW_VERSION = "1"
+READ_WRITE_CHECK_FLOW_VERSION = "2"
 # Local link-table identity. ``webflow_development_links`` keeps its historical
 # name: it records each development's migrated Webflow collection item, and
 # Casamigo's public slugs are those migrated slugs. It is local identity only;
@@ -485,6 +485,21 @@ def listing_confidence_report(*, level: str | None = None) -> list[dict]:
             "level": level_value,
             "reasons": list(confidence.get("reasons") or []),
             "sources_newest": confidence.get("sources_newest"),
+            "availability": (
+                content.get("availability")
+                if content.get("availability") is not None
+                else confidence.get("availability")
+            ),
+            "availability_confidence": (
+                content.get("availability_confidence")
+                or confidence.get("availability_confidence")
+            ),
+            "price_source": (
+                content.get("price_source")
+                or confidence.get("price_source")
+            ),
+            "price_source_document_id": content.get("price_source_document_id"),
+            "price_source_as_of": content.get("price_source_as_of"),
             "na_fields": _spec_na_fields(content),
             "audit": list(content.get("audit") or []),
             "fact_status": dict(content.get("fact_status") or {}),
@@ -3066,11 +3081,34 @@ def _freeze_read_write_check_result(result: dict, fingerprint: str) -> dict:
     if not isinstance(bundle, dict) or not bundle:
         raise RuntimeError("read_write_check returned no content bundle")
     frozen = copy.deepcopy(bundle)
+    confidence = result.get("confidence")
+    availability = result.get("availability")
+    if availability is None and isinstance(confidence, dict):
+        availability = confidence.get("availability")
+    availability_confidence = result.get("availability_confidence")
+    if not availability_confidence and isinstance(confidence, dict):
+        availability_confidence = confidence.get("availability_confidence")
+    price_source = result.get("price_source")
+    if not price_source:
+        price_source = "price_list" if availability else "catalog_fallback"
+    price_source_document_id = result.get("price_source_document_id")
+    price_source_as_of = result.get("price_source_as_of")
+    if isinstance(availability, dict):
+        price_source_document_id = (price_source_document_id
+                                    or availability.get("source_document_id"))
+        price_source_as_of = (price_source_as_of or availability.get("as_of"))
     frozen.update({
         "verified_facts": result.get("verified_facts"),
         "spec_rows": result.get("spec_rows"),
-        "confidence": result.get("confidence"),
+        "confidence": confidence,
         "fact_status": result.get("fact_status") or {},
+        "availability": availability,
+        "availability_confidence": availability_confidence,
+        "price_source": price_source,
+        "price_source_document_id": price_source_document_id,
+        "price_source_as_of": price_source_as_of,
+        "listing_price": result.get("listing_price"),
+        "price_display": result.get("price_display"),
         "sources_newest": result.get("sources_newest"),
         "audit": list(result.get("audit") or []),
         "removed_sentences": list(result.get("removed_sentences") or []),
@@ -3272,6 +3310,67 @@ def _apply_verified_facts_to_payload(payload: dict, verified_facts: dict) -> dic
     place(structured, "delivery", delivery_text)
     place(development, "delivery", delivery_text)
     place(development, "developer", developer)
+
+    # The newest verified price-list / availability snapshot is THE listing
+    # price. Keep the document's currency as the source currency; the USD
+    # display comes from the existing wix_content FX path. Only without a
+    # verified listed range does the catalog/frozen price stay in place.
+    availability_entry = facts.get("availability")
+    availability_value = (
+        availability_entry.get("value")
+        if isinstance(availability_entry, dict) else None
+    )
+    price_info = read_write_check.availability_listing_price(
+        availability_value, structured,
+        {"currency": structured.get("currency") or development.get("currency")},
+    )
+    if price_info:
+        source_currency = price_info.get("currency")
+        source_range = price_info.get("price_range") or ""
+        subject_kind = str(
+            structured.get("subject_kind")
+            or (structured.get("price") or {}).get("subject_kind")
+            or "development"
+        ).strip().casefold()
+        if subject_kind not in {"development", "unit"}:
+            subject_kind = "development"
+        listing_type = (
+            structured.get("listing_type") or development.get("listing_type")
+            or development.get("status")
+        )
+        price_fact = None
+        try:
+            from . import facts as facts_module
+
+            price_fact = facts_module.build_price_fact(
+                source_range,
+                currency=source_currency,
+                currency_evidence="model",
+                listing_type=listing_type,
+                source="price_list",
+                issued_at=price_info.get("as_of"),
+                observed_at=price_info.get("as_of"),
+                subject=price_info.get("source_document_id"),
+                scope="development",
+                subject_kind=subject_kind,
+                source_kind="price_list",
+            ).as_dict()
+        except Exception:  # noqa: BLE001 - keep the verified range without typed fact
+            price_fact = None
+        if price_fact is not None:
+            structured["price"] = price_fact
+            structured["currency_source"] = price_fact.get("currency_source")
+        structured["price_range"] = source_range
+        development["price_range"] = source_range
+        structured["currency"] = source_currency
+        structured["price_source"] = "price_list"
+        structured["price_source_document_id"] = price_info.get("source_document_id")
+        structured["price_as_of"] = price_info.get("as_of")
+        displayed = price_info.get("price_display")
+        if displayed:
+            structured["price_usd_range_display"] = displayed
+    else:
+        place(structured, "price_source", "catalog_fallback")
     return data
 
 

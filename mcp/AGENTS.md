@@ -255,8 +255,12 @@ Wix is addressed; `docs/listing-content-architecture.md` §5.6 is the authority.
 `currency`. Deriving them from the catalog produced 9 duplicate pages, 13 flipped
 categories, 28 blanked cities and 128 moved prices across the 214 live items
 (`docs/listing-content-architecture.md` §5.6). They are written once on create and
-read from the remote item on update. `priceFrom` is frozen until the source price
-range moves; a re-converted USD figure tracks the exchange rate, not the sheet.
+read from the remote item on update. The newest dated price list wins: a
+verified availability snapshot's residential `listed_price_min`/`listed_price_max`
+with its printed `as_of` date is the listing price, and the catalog value is only
+a fallback when no verified listed range exists. If Wix's pinned currency differs
+from the price list's currency, the price is written converted into the pinned
+currency with the existing conversion helper.
 
 Do not run a batch over the catalogue until the read-only validation report exists
 and its defects are zero. `wix_service.sync_development()` writes; nothing

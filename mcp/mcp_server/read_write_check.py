@@ -123,6 +123,11 @@ _LOT_PROPERTY_TOKENS = frozenset({
 })
 _NA = {"en": "N/A", "es": "N/D"}
 
+# Availability snapshot policy (owner decision 2026-12-18).  The READER (model)
+# decides the status basis; code only verifies quotes like every other fact.
+AVAILABILITY_STALE_DAYS = 90
+AVAILABILITY_BASES = ("stated", "colour_only", "not_stated")
+
 
 class ReadWriteCheckError(RuntimeError):
     """A stage could not produce a publishable result."""
@@ -646,6 +651,92 @@ def _read_sources_from_rows(slug: str, rows: list[dict]) -> tuple[list[dict], di
     return sources, stats
 
 
+def _format_price_amount(number) -> str:
+    value = _clean_number(number)
+    if value is None:
+        return ""
+    if isinstance(value, int):
+        return f"{value:,}"
+    if float(value).is_integer():
+        return f"{int(value):,}"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _source_range_display(low, high, currency: str | None) -> str:
+    code = str(currency or "").strip().upper()
+    low_value = _clean_number(low)
+    high_value = _clean_number(high if high is not None else low)
+    if low_value is None:
+        return ""
+    if high_value is None:
+        high_value = low_value
+    low_text = _format_price_amount(low_value)
+    high_text = _format_price_amount(high_value)
+    same = _values_equal(low_value, high_value)
+    if code:
+        if same:
+            return f"{code} {low_text}"
+        return f"{low_text} - {high_text} {code}"
+    if same:
+        return low_text
+    return f"{low_text} - {high_text}"
+
+
+def availability_listing_price(availability, structured: dict | None = None,
+                               identity: dict | None = None) -> dict | None:
+    """The listing price from a verified availability snapshot, or None.
+
+    The source document's currency stays the source currency; the display uses
+    the existing `wix_content.listed_price_display` / `usd_price_display` FX
+    path.  With status_basis "stated" the range is over available units;
+    otherwise it is over listed units (list prices).
+    """
+    if isinstance(availability, dict) and isinstance(availability.get("value"), dict):
+        availability = availability["value"]
+    if not isinstance(availability, dict):
+        return None
+    low = _clean_number(availability.get("listed_price_min"))
+    high = _clean_number(availability.get("listed_price_max"))
+    if low is None and high is None:
+        return None
+    if low is None:
+        low = high
+    if high is None:
+        high = low
+    if low > high:
+        low, high = high, low
+    structured = structured if isinstance(structured, dict) else {}
+    identity = identity if isinstance(identity, dict) else {}
+    currency = (
+        str(availability.get("currency")
+            or structured.get("currency") or identity.get("currency") or "")
+        .strip().upper() or None
+    )
+    source_range = _source_range_display(low, high, currency)
+    temp = {"price_range": source_range, "currency": currency}
+    subject_kind = str(structured.get("subject_kind") or "").strip().casefold()
+    if subject_kind == "unit":
+        temp["subject_kind"] = "unit"
+    display = None
+    try:
+        display = wix_content.listed_price_display(temp)
+        if not display:
+            display = wix_content.usd_price_display(temp)
+    except Exception:  # noqa: BLE001 - keep the source-currency display
+        display = None
+    display = str(display or source_range).strip()
+    return {
+        "price_range": source_range,
+        "currency": currency,
+        "price_min": low,
+        "price_max": high,
+        "as_of": availability.get("as_of"),
+        "status_basis": availability.get("status_basis"),
+        "source_document_id": availability.get("source_document_id"),
+        "price_display": display,
+    }
+
+
 def _detect_currency(structured: dict, price_display: str | None) -> str | None:
     explicit = str(structured.get("currency") or "").strip().upper()
     if explicit:
@@ -776,23 +867,22 @@ def load_inputs(slug: str) -> dict:
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
 
-    if frozen_price:
-        # A revision's displayed price is a delivered decision; never recompute
-        # it at today's exchange rate on a dry run.
-        price_display = frozen_price
-    else:
-        price_display = None
-        try:
-            price_display = wix_content.listed_price_display(structured)
-            if not price_display:
-                price_display = wix_content.usd_price_display(structured)
-        except Exception:  # noqa: BLE001 - fall back to the raw catalog display
-            price_display = None
+    price_display = None
+    try:
+        price_display = wix_content.listed_price_display(structured)
         if not price_display:
-            price_display = (structured.get("price_range")
-                             or development.get("price_range")
-                             or dev.get("price_range"))
-        price_display = str(price_display).strip() if price_display else None
+            price_display = wix_content.usd_price_display(structured)
+    except Exception:  # noqa: BLE001 - fall back to the raw catalog display
+        price_display = None
+    if not price_display:
+        price_display = (structured.get("price_range")
+                         or development.get("price_range")
+                         or dev.get("price_range"))
+    if not price_display:
+        # Last-resort fallback only: never let an earlier frozen display
+        # override the current catalog/list price.
+        price_display = frozen_price
+    price_display = str(price_display).strip() if price_display else None
 
     raw_type = (structured.get("listing_type") or dev.get("listing_type")
                 or development.get("status") or dev.get("status"))
@@ -812,6 +902,7 @@ def load_inputs(slug: str) -> dict:
     return {
         "slug": slug,
         "development": development,
+        "structured": structured,
         "identity": identity,
         "price_display": price_display,
         "listing_type": listing_type,
@@ -1097,6 +1188,263 @@ def _normalise_range(raw) -> tuple[list[int | float] | None, str | None]:
     return [low, high], None
 
 
+def _normalise_as_of(raw) -> tuple[str | None, str | None]:
+    """Normalise an availability as_of date to YYYY-MM-DD / YYYY-MM / YYYY."""
+    if raw is None:
+        return None, "empty as_of"
+    text = str(raw).strip()
+    if not text:
+        return None, "empty as_of"
+    folded = _fold_words(text)
+    try:
+        match = re.fullmatch(
+            r"(\d{4})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})", folded)
+        if match:
+            year, month, day = (int(match.group(1)), int(match.group(2)),
+                                int(match.group(3)))
+            if not 1900 <= year <= 2200:
+                return None, f"year {year} out of range"
+            return date(year, month, day).isoformat(), None
+        match = re.fullmatch(r"(\d{4})\s*[-/.]\s*(\d{1,2})", folded)
+        if match:
+            year, month = int(match.group(1)), int(match.group(2))
+            if not 1900 <= year <= 2200:
+                return None, f"year {year} out of range"
+            if not 1 <= month <= 12:
+                return None, f"month {month} out of range"
+            return f"{year:04d}-{month:02d}", None
+        match = re.fullmatch(
+            r"(\d{1,2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{4})", folded)
+        if match:
+            day, month, year = (int(match.group(1)), int(match.group(2)),
+                                int(match.group(3)))
+            if not 1900 <= year <= 2200:
+                return None, f"year {year} out of range"
+            return date(year, month, day).isoformat(), None
+    except ValueError as exc:
+        return None, f"invalid date: {exc}"
+    # Free-form dates such as "15 de noviembre de 2026" or "Nov 2026".
+    tokens = re.findall(r"[a-z]+|\d+", folded)
+    year = month = day = None
+    for token in tokens:
+        if token in _MONTH_TOKEN_MAP:
+            value = _MONTH_TOKEN_MAP[token]
+            if month is not None and month != value:
+                return None, f"ambiguous month in {text!r}"
+            month = value
+        elif re.fullmatch(r"\d{4}", token):
+            value = int(token)
+            if year is not None and year != value:
+                return None, f"ambiguous year in {text!r}"
+            year = value
+        elif re.fullmatch(r"\d{1,2}", token) and day is None:
+            day = int(token)
+    if year is not None and month is not None:
+        if not 1900 <= year <= 2200:
+            return None, f"year {year} out of range"
+        try:
+            parsed = date(year, month, day or 1)
+        except ValueError as exc:
+            return None, f"invalid date: {exc}"
+        return (parsed.isoformat() if day is not None
+                else f"{year:04d}-{month:02d}"), None
+    match = re.fullmatch(r"(\d{4})", folded)
+    if match:
+        year = int(match.group(1))
+        if not 1900 <= year <= 2200:
+            return None, f"year {year} out of range"
+        return f"{year:04d}", None
+    return None, f"unsupported as_of date {text!r}"
+
+
+def _as_of_date(value) -> date | None:
+    """Parse a normalised as_of string (YYYY-MM-DD / YYYY-MM / YYYY) to a date."""
+    if not value:
+        return None
+    parts = str(value).strip().split("-")
+    try:
+        year = int(parts[0])
+        month = int(parts[1]) if len(parts) > 1 else 1
+        day = int(parts[2]) if len(parts) > 2 else 1
+        return date(year, month, day)
+    except (TypeError, ValueError):
+        return None
+
+
+def _verify_availability(raw, lookup: dict[str, dict]
+                         ) -> tuple[dict | None, list[dict]]:
+    """Verify the availability snapshot fact sheet entry against its source."""
+    if raw is None:
+        return None, []
+    if not isinstance(raw, dict):
+        return None, [{"field": "availability", "value": raw,
+                       "reason": "availability is not an object"}]
+    source_id = str(raw.get("source_document_id") or "").strip()
+    if not source_id or source_id not in lookup:
+        return None, [{
+            "field": "availability", "source_document_id": source_id,
+            "reason": f"unknown source_document_id {source_id!r}",
+        }]
+    source = lookup[source_id]
+    as_of_entry = raw.get("as_of")
+    if not isinstance(as_of_entry, dict):
+        return None, [{
+            "field": "availability.as_of", "value": as_of_entry,
+            "reason": "as_of must be {value, quotes}",
+        }]
+    as_of_quotes, quote_error = _valid_quotes(as_of_entry.get("quotes"), lookup)
+    if quote_error:
+        return None, [{"field": "availability.as_of",
+                       "value": as_of_entry.get("value"),
+                       "reason": quote_error}]
+    as_of_value, as_of_error = _normalise_as_of(as_of_entry.get("value"))
+    if as_of_error:
+        return None, [{"field": "availability.as_of",
+                       "value": as_of_entry.get("value"),
+                       "reason": as_of_error}]
+    quote_numbers = _collect_quote_numbers(as_of_quotes, {})
+    for year_text in re.findall(r"(?<!\d)(\d{4})(?!\d)", as_of_value):
+        year = int(year_text)
+        if not _has_number(quote_numbers, year):
+            return None, [{
+                "field": "availability.as_of", "value": as_of_entry.get("value"),
+                "reason": f"year {year} not in any valid quote",
+            }]
+    all_quotes = list(as_of_quotes)
+
+    types = []
+    types_entry = raw.get("offered_unit_types")
+    if types_entry not in (None, "", []):
+        types_values, types_items, types_rejected = _verify_list_field(
+            "offered_unit_types", types_entry, lookup)
+        if types_rejected:
+            return None, types_rejected
+        types = types_values
+        all_quotes.extend(
+            quote for item in types_items for quote in item["quotes"])
+
+    def _price(name: str):
+        entry = raw.get(name)
+        if entry is None:
+            return None, None
+        if not isinstance(entry, dict):
+            return None, {
+                "field": f"availability.{name}", "value": entry,
+                "reason": f"{name} must be {{value, quotes}}",
+            }
+        if entry.get("value") in (None, ""):
+            return None, None
+        quotes, error = _valid_quotes(entry.get("quotes"), lookup)
+        if error:
+            return None, {"field": f"availability.{name}",
+                          "value": entry.get("value"), "reason": error}
+        number = _clean_number(entry.get("value"))
+        if number is None:
+            return None, {"field": f"availability.{name}",
+                          "value": entry.get("value"),
+                          "reason": f"{name} is not numeric"}
+        number_error = _check_numbers_in_quotes(number, quotes, name)
+        if number_error:
+            return None, {"field": f"availability.{name}",
+                          "value": entry.get("value"), "reason": number_error}
+        return (number, quotes), None
+
+    min_result, min_error = _price("listed_price_min")
+    if min_error:
+        return None, [min_error]
+    max_result, max_error = _price("listed_price_max")
+    if max_error:
+        return None, [max_error]
+    min_value, min_quotes = min_result if min_result else (None, [])
+    max_value, max_quotes = max_result if max_result else (None, [])
+    all_quotes.extend(min_quotes)
+    all_quotes.extend(max_quotes)
+    if (min_value is not None and max_value is not None
+            and min_value > max_value):
+        return None, [{
+            "field": "availability",
+            "reason": "listed_price_min exceeds listed_price_max",
+        }]
+
+    currency_raw = raw.get("currency")
+    currency = None
+    if isinstance(currency_raw, dict):
+        quotes, error = _valid_quotes(currency_raw.get("quotes"), lookup)
+        if error:
+            return None, [{"field": "availability.currency",
+                           "value": currency_raw.get("value"), "reason": error}]
+        currency = str(currency_raw.get("value") or "").strip() or None
+        all_quotes.extend(quotes)
+    else:
+        currency = str(currency_raw or "").strip() or None
+
+    basis_raw = str(raw.get("status_basis") or "").strip().casefold()
+    if basis_raw == "none":
+        basis_raw = "not_stated"
+    rejected_notes: list[dict] = []
+    if basis_raw in AVAILABILITY_BASES:
+        basis = basis_raw
+    else:
+        basis = "not_stated"
+        rejected_notes.append({
+            "field": "availability.status_basis",
+            "value": raw.get("status_basis"),
+            "reason": (f"status_basis must be one of "
+                       f"{', '.join(AVAILABILITY_BASES)}"),
+        })
+    basis_note = str(raw.get("basis_note") or "").strip() or None
+    status_quotes: list[dict] = []
+    if basis == "stated":
+        status_input = raw.get("status_quotes")
+        if status_input is None:
+            status_input = raw.get("status_quote")
+        if status_input is None:
+            status_input = raw.get("status_basis_quotes")
+        if isinstance(status_input, dict):
+            status_input = [status_input]
+        elif isinstance(status_input, str) and status_input.strip():
+            status_input = [{"quote": status_input,
+                             "document_id": source_id}]
+        elif isinstance(status_input, list):
+            status_input = [
+                {"quote": item, "document_id": source_id}
+                if isinstance(item, str) else item
+                for item in status_input
+            ]
+        status_quotes, status_error = _valid_quotes(status_input, lookup)
+        if status_error:
+            basis = "not_stated"
+            rejected_notes.append({
+                "field": "availability.status_basis",
+                "value": raw.get("status_basis"),
+                "reason": ("stated status_basis requires a verifiable per-unit "
+                           f"status quote: {status_error}"),
+            })
+        else:
+            all_quotes.extend(status_quotes)
+    value = {
+        "as_of": as_of_value,
+        "offered_unit_types": types,
+        "listed_price_min": min_value,
+        "listed_price_max": max_value,
+        "currency": currency,
+        "source_document_id": source_id,
+        "status_basis": basis,
+        "basis_note": basis_note,
+    }
+    return {
+        "value": value,
+        "quotes": all_quotes,
+        "source_document_id": source_id,
+        "field_quotes": {
+            "as_of": as_of_quotes,
+            "listed_price_min": min_quotes,
+            "listed_price_max": max_quotes,
+            "status_basis": status_quotes,
+        },
+    }, rejected_notes
+
+
 def verify_fact_sheet(raw: dict, sources: list[dict]) -> tuple[dict, list[dict]]:
     """Mechanically verify a model fact sheet against the source documents."""
     if not isinstance(raw, dict):
@@ -1219,6 +1567,10 @@ def verify_fact_sheet(raw: dict, sources: list[dict]) -> tuple[dict, list[dict]]
                 result["basis"] = str(basis).strip().casefold()
         verified[field] = result
 
+    availability, availability_rejected = _verify_availability(
+        raw.get("availability"), lookup)
+    rejected.extend(availability_rejected)
+    verified["availability"] = availability
     return verified, rejected
 
 
@@ -1316,7 +1668,7 @@ def _read_prompt(development_name: str, sources: list[dict]) -> str:
         "Return ONE JSON object and nothing else. Its keys are exactly: "
         "property_type, unit_types, bedrooms, bathrooms, size_m2, interior_m2, "
         "lot_area_m2, parking, delivery, total_units, floors, zone, developer, "
-        "amenities, highlights.\n\n"
+        "amenities, highlights, availability.\n\n"
         "SHAPE\n"
         "- Every scalar/range field is null or "
         '{"value": <value>, "quotes": [{"quote": "<short verbatim passage>", '
@@ -1345,6 +1697,45 @@ def _read_prompt(development_name: str, sources: list[dict]) -> str:
         'quarter ("Q4 2027" -> quarter 4), a season ("Verano 2025" -> season '
         '"summer"), or a year alone ("2026"). Leave the other precision '
         "fields null; never derive a month from a quarter or season.\n"
+        "- availability is null or an object taken ONLY from the most recent "
+        "dated price list or availability document (the newest readable "
+        "document of type price_list or availability_map, by the date printed "
+        "on the document or its latest modified date). Listed prices are the "
+        "prices printed on that document, never the project-wide price range, "
+        "and are for RESIDENTIAL units only: exclude commercial locales, "
+        "parking spaces, storage/bodegas, and (in a condo project) lots or "
+        "land. Shape:\n"
+        '  {"as_of": {"value": "2026-11-15", "quotes": [{"quote": '
+        '"Noviembre 15, 2026", "document_id": "<id>"}]}, '
+        '"offered_unit_types": {"value": [{"value": "2 Bedroom", "quotes": '
+        '[{"quote": "2 Bedroom", "document_id": "<id>"}]}]}, '
+        '"listed_price_min": {"value": 2500000, "quotes": [{"quote": "$2,500,000", '
+        '"document_id": "<id>"}]}, '
+        '"listed_price_max": {"value": 4800000, "quotes": [{"quote": "$4,800,000", '
+        '"document_id": "<id>"}]}, "currency": "MXN", '
+        '"source_document_id": "<id>", '
+        '"status_basis": "stated" | "colour_only" | "not_stated", '
+        '"basis_note": "<short reason for the status_basis>", '
+        '"status_quotes": [{"quote": "A-102 2 REC DISPONIBLE", '
+        '"document_id": "<id>"}]}\n'
+        "  as_of is the date printed on that document; quote the year digits "
+        "exactly as printed. offered_unit_types are the unit types offered on "
+        "that document, each quoted. listed_price_min and listed_price_max are "
+        "the listed prices printed on that document, as plain numbers whose "
+        "digits appear in their quotes; never estimate them. currency is the "
+        "currency as stated on the document. source_document_id is the DOCUMENT "
+        "id of that same document.\n"
+        "  status_basis is YOUR reading of how the document states unit "
+        "availability: \"stated\" when the document explicitly states per-unit "
+        "status in text (for example vendido/disponible/reservado beside each "
+        "unit row); \"colour_only\" when availability is shown only by colour, "
+        "a colour map or an unexplained legend; \"not_stated\" when the "
+        "document does not state availability. For \"stated\" you MUST supply "
+        "status_quotes with at least one verbatim quote showing a per-unit "
+        "status; a \"stated\" basis without a verifiable quote is downgraded to "
+        "\"not_stated\". basis_note is a short explanation of your choice.\n"
+        "  If there is no price list or availability document, or it prints no "
+        "date, return availability null.\n"
         "- total_units and floors are numbers.\n\n"
         "RULES\n"
         "- A quote must be a short verbatim passage copied from the named document, "
@@ -1409,6 +1800,18 @@ def _unverified_rejected_defaults(facts: dict) -> dict:
                     "en": _render_delivery(entry.get("value"), "en") or "",
                     "es": _render_delivery(entry.get("value"), "es") or "",
                 }
+    availability = facts.get("availability")
+    if isinstance(availability, dict) and isinstance(availability.get("value"), dict):
+        av = availability["value"]
+        # The writer sees only the code-decided basis and verified values, never
+        # the status-word / row counts.
+        view["availability"] = {
+            key: av.get(key) for key in (
+                "as_of", "offered_unit_types", "listed_price_min",
+                "listed_price_max", "currency", "status_basis")
+        }
+    else:
+        view["availability"] = None
     return view
 
 
@@ -1435,6 +1838,14 @@ _WRITER_RULES = """HOUSE RULES
   payment plans, deposits or inventory.
 - Never reproduce the spec rows or the amenities inventory in the prose: the
   amenities list and specifications are rendered separately by code.
+- AVAILABILITY AND PRICE: use the verified availability object only. When it
+  supplies listed prices, every price statement in the copy must include the
+  as_of date (for example "list prices as of 2026-11-15"). ONLY when its
+  status_basis is "stated" may the copy say that units are available or
+  "available from" the listed price (the range is over available units). For
+  "colour_only", "not_stated" or a null availability, never imply that units
+  are available, sold, reserved or in inventory; describe the range only as
+  list prices over listed units. Never invent availability or unit counts.
 - HTML only in intro/description blocks: no markdown, no tables.
 - intro_html: centered wrapper <div style="text-align: center;"> with a factual
   <h2> and <p> body, maximum 80 words, maximum 3 sentences.
@@ -1521,6 +1932,10 @@ def _checker_prompt(identity: dict | None, price_display: str | None,
         "pricing-trend, rental-demand, yield, appreciation or investment claims).\n"
         "- fact_suspicion: you believe a fact in the verified fact sheet itself is "
         "wrong. This is audited only; it never changes facts or triggers a read.\n"
+        "Also flag as prose: claims that units are available when the verified "
+        "availability status_basis is not \"stated\"; or a price statement that "
+        "omits the availability as_of date when the verified availability "
+        "supplies listed prices.\n"
         "Copy each flagged sentence verbatim from its block. Do not flag code "
         "rendered specification/amenity rows as prose.\n\n"
         f"IDENTITY_JSON: {json.dumps(identity or {}, ensure_ascii=False, sort_keys=True)}\n"
@@ -2161,6 +2576,8 @@ def compute_confidence(verified_facts: dict | None, audit: list[dict] | None,
                        removed_sentences: list | None = None,
                        sources: list[dict] | None = None,
                        sources_newest: str | None = None,
+                       availability: dict | None = None,
+                       price_source: str | None = None,
                        now: datetime | date | None = None) -> tuple[dict, dict]:
     """Return ``(fact_status, confidence)`` computed only from code facts.
 
@@ -2209,19 +2626,49 @@ def compute_confidence(verified_facts: dict | None, audit: list[dict] | None,
 
     if sources_newest is None:
         sources_newest = sources_newest_date(sources)
+    if now is None:
+        today = datetime.now(timezone.utc).date()
+    elif isinstance(now, datetime):
+        today = (now.date() if now.tzinfo else
+                 now.replace(tzinfo=timezone.utc).date())
+    else:
+        today = now
     newest_dt = _parse_modified_time(sources_newest)
     if newest_dt is not None:
-        if now is None:
-            today = datetime.now(timezone.utc).date()
-        elif isinstance(now, datetime):
-            today = (now.date() if now.tzinfo else
-                     now.replace(tzinfo=timezone.utc).date())
-        else:
-            today = now
         if newest_dt.date() < _subtract_months(today, SOURCE_STALE_MONTHS):
             medium_reasons.append("sources may be outdated")
 
-    reasons = low_reasons + medium_reasons
+    if availability is None:
+        raw_availability = verified_facts.get("availability")
+        if isinstance(raw_availability, dict):
+            availability = (raw_availability.get("value")
+                            if isinstance(raw_availability.get("value"), dict)
+                            else raw_availability)
+        else:
+            availability = None
+    if not isinstance(availability, dict):
+        availability = None
+    basis = str((availability or {}).get("status_basis") or "not_stated").strip().casefold()
+    availability_reasons: list[str] = []
+    if availability is None:
+        availability_confidence = "low"
+        availability_reasons.append("availability not stated")
+    elif basis == "stated":
+        availability_confidence = "high"
+    elif basis == "colour_only":
+        availability_confidence = "low"
+        availability_reasons.append(
+            "availability shown by colour only; not stated")
+    else:
+        availability_confidence = "low"
+        availability_reasons.append("availability not stated")
+    as_of_day = _as_of_date((availability or {}).get("as_of"))
+    if as_of_day is not None and (today - as_of_day).days > AVAILABILITY_STALE_DAYS:
+        medium_reasons.append("price list older than 90 days")
+    if str(price_source or "").strip().casefold() == "catalog_fallback":
+        availability_reasons.append("price not read from a current price list")
+
+    reasons = low_reasons + medium_reasons + availability_reasons
     if low_reasons:
         level = "low"
     elif medium_reasons:
@@ -2232,6 +2679,9 @@ def compute_confidence(verified_facts: dict | None, audit: list[dict] | None,
         "level": level,
         "reasons": reasons,
         "sources_newest": sources_newest,
+        "availability": availability,
+        "availability_confidence": availability_confidence,
+        "price_source": price_source,
     }
 
 
@@ -2256,6 +2706,15 @@ def _base_result(slug: str) -> dict:
         "audit": [],
         "fact_status": {},
         "confidence": None,
+        "availability": None,
+        "availability_confidence": None,
+        "price_source": None,
+        "price_source_document_id": None,
+        "price_source_as_of": None,
+        "listing_price": None,
+        "listing_price_min": None,
+        "listing_price_max": None,
+        "listing_currency": None,
         "sources_newest": None,
         "failure_kind": None,
         "model_calls": {"count": 0, "provider": None, "providers": [],
@@ -2340,28 +2799,59 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
         result["verified_facts"] = verified
         result["rejected"] = rejected
 
+        availability_entry = verified.get("availability")
+        availability_value = (
+            availability_entry.get("value")
+            if isinstance(availability_entry, dict) else None
+        )
+        price_info = availability_listing_price(
+            availability_value, inputs.get("structured") or {}, identity)
+        if price_info:
+            price_source = "price_list"
+            price_source_document_id = price_info.get("source_document_id")
+            price_source_as_of = price_info.get("as_of")
+        else:
+            price_source = "catalog_fallback"
+            price_source_document_id = None
+            price_source_as_of = None
+        final_price_display = (
+            price_info["price_display"] if price_info
+            else (str(inputs.get("price_display") or "").strip() or None)
+        )
+        result["price_display"] = final_price_display
+        result["price_source"] = price_source
+        result["price_source_document_id"] = price_source_document_id
+        result["price_source_as_of"] = price_source_as_of
+        result["listing_price"] = price_info
+        result["listing_price_min"] = (
+            price_info.get("price_min") if price_info else None)
+        result["listing_price_max"] = (
+            price_info.get("price_max") if price_info else None)
+        result["listing_currency"] = (
+            price_info.get("currency") if price_info else None)
+
         # STEP 2 — WRITE (EN+ES or split) + code number check
         ceiling = MAX_OUTPUT_TOKENS
         split_planned = ceiling < WRITE_SINGLE_MIN_CEILING
         if split_planned:
             log.limit = MAX_MODEL_CALLS + SPLIT_WRITE_EXTRA_CALLS
-        writes = _write_bundle(identity, inputs.get("price_display"), verified, log=log)
+        writes = _write_bundle(identity, final_price_display, verified, log=log)
         if writes["split"]:
             log.limit = max(log.limit, MAX_MODEL_CALLS + SPLIT_WRITE_EXTRA_CALLS)
         spec_rows = render_spec_rows(verified)
         result["spec_rows"] = spec_rows
         bundle = _compose_bundle(
             writes["en"], writes["es"], verified, spec_rows,
-            inputs.get("price_display"),
+            final_price_display,
         )
         result["bundle"] = bundle
 
         initial_code_findings = code_number_findings(
-            bundle, verified, identity, inputs.get("price_display"))
+            bundle, verified, identity, final_price_display)
 
         # STEP 3 — CHECK (one call)
         check_prompt = _checker_prompt(
-            identity, inputs.get("price_display"), verified, bundle, sources,
+            identity, final_price_display, verified, bundle, sources,
             phase="CHECK")
         check_text = _chat(check_prompt, purpose="check", max_tokens=ceiling,
                            json_mode=True, log=log)
@@ -2393,7 +2883,7 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
                 current_blocks = {block: _get_block(bundle, block)
                                   for block in affected_blocks}
                 rewrite_prompt = _rewrite_prompt(
-                    identity, inputs.get("price_display"), verified,
+                    identity, final_price_display, verified,
                     actionable, current_blocks)
                 rewrite_text = _chat(rewrite_prompt, purpose="rewrite",
                                      max_tokens=ceiling, json_mode=True, log=log)
@@ -2408,14 +2898,14 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
                 # one re-check call over the rewritten blocks
                 recheck_bundle = _bundle_slice(bundle, applied)
                 recheck_prompt = _checker_prompt(
-                    identity, inputs.get("price_display"), verified,
+                    identity, final_price_display, verified,
                     recheck_bundle, sources, phase="RECHECK")
                 recheck_text = _chat(recheck_prompt, purpose="recheck",
                                      max_tokens=ceiling, json_mode=True, log=log)
                 recheck_findings = _parse_findings(recheck_text)
                 recheck_code = code_number_findings(
                     recheck_bundle, verified, identity,
-                    inputs.get("price_display")) if applied else []
+                    final_price_display) if applied else []
                 # Keep only findings on blocks actually rewritten (or any prose
                 # block if the checker found something new there).
                 recheck_prose = [
@@ -2450,11 +2940,15 @@ def run(slug: str, *, _inputs: dict | None = None) -> dict:
                             entry.get("sentence") or entry.get("removed") or "")
         result["bundle"] = bundle
         result["fact_status"], result["confidence"] = compute_confidence(
-            verified, result.get("audit"), price_display=inputs.get("price_display"),
+            verified, result.get("audit"), price_display=final_price_display,
             removals=result.get("removals"),
             removed_sentences=result.get("removed_sentences"),
             sources=sources, sources_newest=result.get("sources_newest"),
+            price_source=price_source,
         )
+        result["availability"] = result["confidence"].get("availability")
+        result["availability_confidence"] = result["confidence"].get(
+            "availability_confidence")
         result["sources_newest"] = result["confidence"].get("sources_newest")
         result["status"] = "ok"
     except ReadWriteCheckError as exc:

@@ -22,8 +22,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import operations_service  # noqa: E402
 
 
+def _availability_text(row: dict) -> str:
+    availability = row.get("availability")
+    if isinstance(availability, dict):
+        parts = []
+        basis = str(availability.get("status_basis") or "").strip()
+        if basis:
+            parts.append(f"basis={basis}")
+        as_of = str(availability.get("as_of") or "").strip()
+        if as_of:
+            parts.append(f"as_of={as_of}")
+        if parts:
+            return " ".join(parts)
+        return json.dumps(availability, ensure_ascii=False, sort_keys=True)
+    return str(availability or "")
+
+
 def _table(rows: list[dict]) -> str:
-    headers = ["Slug", "Level", "Sources newest", "N/A fields", "Reasons", "Audit"]
+    headers = ["Slug", "Level", "Availability", "Availability confidence",
+               "Sources newest", "N/A fields", "Reasons", "Audit"]
     body = []
     for row in rows:
         audit = row.get("audit") or []
@@ -38,6 +55,8 @@ def _table(rows: list[dict]) -> str:
         body.append([
             str(row.get("slug") or ""),
             str(row.get("level") or ""),
+            _availability_text(row),
+            str(row.get("availability_confidence") or ""),
             str(row.get("sources_newest") or ""),
             ", ".join(row.get("na_fields") or []),
             "; ".join(row.get("reasons") or []),

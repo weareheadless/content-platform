@@ -41,13 +41,26 @@ class ConfidenceReportTest(unittest.TestCase):
     def _seed(self):
         self._revision("alpha", {
             "seo_title": "Alpha", "description_html": "<p>Alpha</p>",
-            "flow": "read_write_check", "flow_version": "1",
+            "flow": "read_write_check", "flow_version": "2",
             "confidence": {
                 "level": "low",
                 "reasons": ["doubtful core fact: bathrooms",
-                            "sentences removed from 2 blocks"],
+                            "sentences removed from 2 blocks",
+                            "availability shown by colour only; not stated"],
                 "sources_newest": "2024-01-01",
+                "availability_confidence": "low",
             },
+            "availability": {
+                "as_of": "2026-11-15", "status_basis": "colour_only",
+                "offered_unit_types": ["2 Bedroom"],
+                "listed_price_min": 2500000, "listed_price_max": 4800000,
+                "currency": "MXN", "source_document_id": "doc-1",
+                "basis_note": "colour-filled map",
+            },
+            "availability_confidence": "low",
+            "price_source": "price_list",
+            "price_source_document_id": "doc-1",
+            "price_source_as_of": "2026-11-15",
             "fact_status": {"bathrooms": "doubtful", "size_m2": "verified"},
             "spec_rows": {
                 "en": [{"label": "Area", "value": "68 m²"},
@@ -61,9 +74,13 @@ class ConfidenceReportTest(unittest.TestCase):
         }, hash_value="alpha-hash")
         self._revision("beta", {
             "seo_title": "Beta", "description_html": "<p>Beta</p>",
-            "flow": "read_write_check", "flow_version": "1",
+            "flow": "read_write_check", "flow_version": "2",
             "confidence": {"level": "high", "reasons": [],
-                           "sources_newest": "2026-06-01"},
+                           "sources_newest": "2026-06-01",
+                           "availability": {
+                               "as_of": "2026-11-15",
+                               "status_basis": "stated"},
+                           "availability_confidence": "high"},
             "fact_status": {"size_m2": "verified"},
             "spec_rows": {"en": [{"label": "Area", "value": "50 m²"}], "es": []},
             "audit": [],
@@ -82,16 +99,53 @@ class ConfidenceReportTest(unittest.TestCase):
         self.assertEqual(alpha["reasons"], [
             "doubtful core fact: bathrooms",
             "sentences removed from 2 blocks",
+            "availability shown by colour only; not stated",
         ])
         self.assertEqual(alpha["sources_newest"], "2024-01-01")
+        self.assertEqual(alpha["availability"]["status_basis"], "colour_only")
+        self.assertEqual(alpha["availability"]["as_of"], "2026-11-15")
+        self.assertEqual(alpha["availability_confidence"], "low")
+        self.assertEqual(alpha["price_source"], "price_list")
+        self.assertEqual(alpha["price_source_as_of"], "2026-11-15")
         self.assertEqual(alpha["na_fields"], ["Bathrooms", "Garage Spaces"])
         self.assertEqual(alpha["audit"][0]["field"], "bathrooms")
         self.assertEqual(alpha["fact_status"]["bathrooms"], "doubtful")
         self.assertEqual(by_slug["beta"]["level"], "high")
+        self.assertEqual(by_slug["beta"]["availability"]["status_basis"],
+                         "stated")
+        self.assertEqual(by_slug["beta"]["availability_confidence"], "high")
         self.assertEqual(by_slug["beta"]["na_fields"], [])
 
         low = operations_service.listing_confidence_report(level="low")
         self.assertEqual([row["slug"] for row in low], ["alpha"])
+
+    def test_freeze_includes_availability_and_flow_version_is_2(self):
+        self.assertEqual(operations_service.READ_WRITE_CHECK_FLOW_VERSION, "2")
+        frozen = operations_service._freeze_read_write_check_result({
+            "bundle": {"seo_title": "Alpha"},
+            "verified_facts": {},
+            "spec_rows": {"en": [], "es": []},
+            "confidence": {"level": "high", "reasons": [],
+                           "availability": {"status_basis": "stated"},
+                           "availability_confidence": "high"},
+            "fact_status": {},
+            "availability": {"status_basis": "stated",
+                             "as_of": "2026-11-15"},
+            "availability_confidence": "high",
+            "price_source": "price_list",
+            "price_source_document_id": "doc-1",
+            "price_source_as_of": "2026-11-15",
+            "listing_price": {"price_min": 100, "price_max": 200,
+                              "as_of": "2026-11-15"},
+            "sources_newest": "2026-06-01",
+        }, "fingerprint")
+        self.assertEqual(frozen["availability"]["status_basis"], "stated")
+        self.assertEqual(frozen["availability_confidence"], "high")
+        self.assertEqual(frozen["price_source"], "price_list")
+        self.assertEqual(frozen["price_source_document_id"], "doc-1")
+        self.assertEqual(frozen["price_source_as_of"], "2026-11-15")
+        self.assertEqual(frozen["listing_price"]["as_of"], "2026-11-15")
+        self.assertEqual(frozen["flow_version"], "2")
 
     def test_report_is_read_only_and_model_free(self):
         self._seed()
@@ -116,7 +170,11 @@ class ConfidenceReportTest(unittest.TestCase):
         self.assertEqual(status, 0)
         text = output.getvalue()
         self.assertIn("Slug", text)
+        self.assertIn("Availability", text)
+        self.assertIn("Availability confidence", text)
         self.assertIn("alpha", text)
+        self.assertIn("basis=colour_only", text)
+        self.assertIn("as_of=2026-11-15", text)
         self.assertIn("low", text)
         self.assertIn("Bathrooms, Garage Spaces", text)
         self.assertNotIn("beta", text)
