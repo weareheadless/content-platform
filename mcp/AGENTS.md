@@ -1,8 +1,10 @@
 # MCP pipeline runbook
 
-For sale/presale pipeline implementation, start with the
-[implementation and acceptance contract](../docs/listing-pipeline-implementation.md).
-It gives the execution order; this runbook governs live operations.
+Start with the [catalog pipeline plan](../docs/listing-pipeline-implementation.md)
+(rewritten 2026-12-18). It states the goal, the rules for the record, the cost
+limits and the execution order, and it wins wherever this runbook differs. The
+publication sections below describe website delivery, which that plan parks
+until the catalog checks pass.
 
 This is the canonical operator/agent runbook for the MCP development catalog.
 Choose the workflow by listing type. Sale/presale listings use the durable

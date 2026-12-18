@@ -1077,12 +1077,13 @@ class OperationsDbTest(unittest.TestCase):
              mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
              mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
              mock.patch("mcp_server.sync.sync_development", return_value={}), \
-             mock.patch.object(operations_service, "queue_automatic_listing_update",
-                               return_value={"status": "unchanged"}):
+             mock.patch.object(operations_service, "queue_automatic_listing_update") as queue_auto:
             result = scanner_service.run_cycle(run["id"])
 
         target = db.list_scanner_targets(run["id"])[0]
         self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["auto_updates_queued"], 0)
+        queue_auto.assert_not_called()
         self.assertEqual(result["files_added"], 1)
         self.assertEqual(result["files_changed"], 1)
         self.assertEqual(target["files_added"], 1)
@@ -1158,12 +1159,12 @@ class OperationsDbTest(unittest.TestCase):
              mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
              mock.patch.object(scanner_service, "_legacy_scanner", return_value=legacy), \
              mock.patch("mcp_server.sync.sync_development", return_value={}), \
-             mock.patch.object(operations_service, "queue_automatic_listing_update",
-                               return_value={"status": "queued"}):
+             mock.patch.object(operations_service, "queue_automatic_listing_update") as queue_auto:
             result = scanner_service.run_cycle(run["id"])
 
         self.assertEqual(result["status"], "succeeded")
-        self.assertEqual(result["auto_updates_queued"], 1)
+        self.assertEqual(result["auto_updates_queued"], 0)
+        queue_auto.assert_not_called()
         self.assertFalse(hasattr(scanner_service, "webflow_service"))
 
     def test_missing_field_filter_uses_validation_codes(self):

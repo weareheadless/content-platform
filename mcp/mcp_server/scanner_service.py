@@ -370,41 +370,8 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                         stage=f"sync_development:{dev['slug']}",
                     ):
                         sync.sync_development(dev)
-                    # Mark the local catalog current before preflighting the
-                    # automatic Property Listing update. The publication
-                    # worker should consume the completed source snapshot.
                     scan_service.mark_ingestion_complete(dev["slug"])
-                    # Queue the durable automatic publication: an update for a
-                    # live listing, or the first publication of a non-rental
-                    # listing (owner decision 2026-12-18, no review decision).
-                    # Delivery holds still apply.
-                    try:
-                        from . import operations_service
-                        auto_result = operations_service.queue_automatic_listing_update(
-                            dev["slug"], actor="scanner",
-                        )
-                        if auto_result.get("status") in {"queued", "already_active"}:
-                            auto_updates_queued += 1
-                        elif auto_result.get("status") != "unchanged":
-                            reason = auto_result.get("reason") or auto_result.get("status") or "unknown"
-                            log.warning(
-                                "automatic Property Listing update not queued for %s: %s",
-                                dev["slug"], reason,
-                            )
-                            db.record_change_event(
-                                "listing_auto_update_not_queued", "warning", "scanner",
-                                f"Automatic Property Listing update not queued for {dev['slug']}: {reason}",
-                                dev_slug=dev["slug"], run_id=run_id,
-                                details={"status": auto_result.get("status"), "reason": reason},
-                                dedupe_key=(
-                                    f"listing_auto_update_not_queued:{dev['slug']}:"
-                                    f"{run_id}:{auto_result.get('status')}"
-                                ),
-                            )
-                    except Exception:
-                        # Automatic publication is durable and retryable; it
-                        # must not mark the source ingestion itself as failed.
-                        log.exception("automatic listing update queue failed for %s", dev["slug"])
+                    # Website publication is not triggered by the scanner (catalog plan, step 0).
                 scan_service.mark_ingestion_complete(dev["slug"])
             totals = {key: totals[key] + counts.get(key, 0) for key in totals}
             totals["files_failed"] += file_failures

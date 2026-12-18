@@ -43,11 +43,13 @@ PYTHONPATH=/MCP:/REAIupdate/reai-venv/lib/python3.10/site-packages \
 # Publication: what the scan just produced, through the same gates an operator
 # runs, with Wix updates queued for items that are already live. Its own exit
 # status is recorded, and a publish failure does not stop the map-point step.
-/REAIupdate/bin/publish_listings.sh
-publish_status=$?
-if [ $publish_status -ne 0 ]; then
-    echo "publish_listings.sh failed ($publish_status)" >> /REAIupdate/data/logs/basetotal_sync.log
-fi
+# Paused 2026-12-18 (catalog plan, step 0): website publication waits until the
+# catalog checks pass. Restore by uncommenting when the owner releases it.
+# /REAIupdate/bin/publish_listings.sh
+# publish_status=$?
+# if [ $publish_status -ne 0 ]; then
+#     echo "publish_listings.sh failed ($publish_status)" >> /REAIupdate/data/logs/basetotal_sync.log
+# fi
 
 # Map points for new developments only. Independent of the reconcile result: a failed reconcile must not
 # stop pins, and a failed lookup must not undo the reconcile.
