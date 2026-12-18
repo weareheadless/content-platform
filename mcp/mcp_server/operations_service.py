@@ -3022,19 +3022,43 @@ def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
     return approved
 
 
+def _document_content_hash(doc: dict) -> str:
+    """Content identity of a source document.
+
+    A re-uploaded file keeps its identity when its extracted text is the same,
+    so the hash is taken over whitespace-normalized text. Only image-only
+    documents (no readable extracted text) fall back to the file md5.
+    """
+    text_path = doc.get("text_path")
+    if text_path:
+        try:
+            path = Path(text_path)
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                normalized = " ".join(text.split())
+                if normalized:
+                    return "text:" + hashlib.sha256(
+                        normalized.encode("utf-8")).hexdigest()
+        except OSError:
+            pass
+    return "md5:" + str(doc.get("md5") or "")
+
+
 def listing_source_fingerprint(dev_slug: str) -> str:
     """Identity of the source documents and mapping a content flow ran on."""
     docs = db.get_documents(dev_slug)
-    manifest = []
+    by_content = {}
     for doc in docs:
-        manifest.append({
-            "document_id": doc.get("drive_file_id") or doc.get("id"),
-            "md5": doc.get("md5"),
-            "modified_time": doc.get("modified_time"),
+        content_hash = _document_content_hash(doc)
+        if content_hash in by_content:
+            continue
+        by_content[content_hash] = {
+            "content_hash": content_hash,
             "shareable": doc.get("publicly_shareable", 1),
             "doc_type": catalog.effective_document_type(dev_slug, doc),
-        })
-    manifest.sort(key=lambda item: str(item.get("document_id") or ""))
+        }
+    manifest = sorted(by_content.values(),
+                      key=lambda item: item["content_hash"])
     mapping = db.get_current_drive_mapping(dev_slug) or {}
     body = {
         "documents": manifest,

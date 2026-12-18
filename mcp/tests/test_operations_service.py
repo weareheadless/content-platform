@@ -1303,5 +1303,93 @@ class OperationsDbTest(unittest.TestCase):
         self.assertFalse(hasattr(operations_service, "webflow_service"))
 
 
+class ListingSourceFingerprintTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def text_doc(self, name, text, **overrides):
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        doc = {
+            "drive_file_id": f"drive-{name}",
+            "md5": f"md5-{name}",
+            "modified_time": "2026-12-01T00:00:00Z",
+            "publicly_shareable": 1,
+            "doc_type": "brochure",
+            "text_path": str(path),
+        }
+        doc.update(overrides)
+        return doc
+
+    def image_doc(self, md5_value, **overrides):
+        doc = {
+            "drive_file_id": f"drive-{md5_value}",
+            "md5": md5_value,
+            "modified_time": "2026-12-01T00:00:00Z",
+            "publicly_shareable": 1,
+            "doc_type": "photo",
+            "text_path": None,
+        }
+        doc.update(overrides)
+        return doc
+
+    def fingerprint(self, docs):
+        with mock.patch.object(db, "get_documents", return_value=docs), \
+                mock.patch.object(db, "get_current_drive_mapping",
+                                  return_value={"folder_id": "folder",
+                                                "revision": 1}):
+            return operations_service.listing_source_fingerprint("alpha")
+
+    def test_reuploaded_same_content_keeps_fingerprint(self):
+        first = self.fingerprint([
+            self.text_doc("a.txt", "Price list  2026\n", drive_file_id="old",
+                          md5="old-md5", modified_time="2026-01-01"),
+        ])
+        second = self.fingerprint([
+            self.text_doc("b.txt", "Price list 2026", drive_file_id="new",
+                          md5="new-md5", modified_time="2026-12-18"),
+        ])
+        self.assertEqual(first, second)
+
+    def test_changed_text_changes_fingerprint(self):
+        first = self.fingerprint([self.text_doc("a.txt", "Price 100")])
+        second = self.fingerprint([self.text_doc("a.txt", "Price 200")])
+        self.assertNotEqual(first, second)
+
+    def test_image_only_falls_back_to_md5(self):
+        first = self.fingerprint([self.image_doc("same-md5")])
+        same = self.fingerprint([
+            self.image_doc("same-md5", drive_file_id="other-id",
+                           modified_time="2026-12-18"),
+        ])
+        changed = self.fingerprint([
+            self.image_doc("same-md5", drive_file_id="other-id",
+                           md5="other-md5"),
+        ])
+        self.assertEqual(first, same)
+        self.assertNotEqual(first, changed)
+
+    def test_duplicate_content_counted_once(self):
+        single = self.fingerprint([self.text_doc("a.txt", "Same content")])
+        duplicate = self.fingerprint([
+            self.text_doc("a.txt", "Same content"),
+            self.text_doc("b.txt", "Same   content",
+                          drive_file_id="other", md5="other-md5"),
+        ])
+        self.assertEqual(single, duplicate)
+
+    def test_added_and_removed_document_changes_fingerprint(self):
+        doc_a = self.text_doc("a.txt", "Doc A")
+        doc_b = self.text_doc("b.txt", "Doc B")
+        only_a = self.fingerprint([doc_a])
+        both = self.fingerprint([doc_a, doc_b])
+        self.assertNotEqual(only_a, both)
+        self.assertEqual(only_a, self.fingerprint([doc_a]))
+
+
 if __name__ == "__main__":
     unittest.main()
