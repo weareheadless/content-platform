@@ -1,0 +1,22 @@
+{
+  "dev_slug": "woha",
+  "drive_file_id": "1uUzwQUTUzL2rs9i4SS5pQcQncEQxT1N1",
+  "name": "DISPONIBILIDAD WOHA PRECIOS  14 DIC 26.pdf",
+  "input": "text",
+  "printed_date": {"value": "2026-11", "quote": "Vigencia noviembre 2026"},
+  "currency": "MXN",
+  "currency_printed": "$ only; no currency code on the page",
+  "availability_basis": "stated",
+  "availability_quote": "VENDIDO / APARTADO printed in each unit cell",
+  "types": [
+    {"type": "2_bed", "min_price": 10649509, "min_price_unit": "409", "min_price_size_m2": 117,
+     "max_price": 14508368, "max_price_unit": "1908", "max_price_size_m2": 120,
+     "size_min_m2": 112, "size_max_m2": 120, "units_priced": 23},
+    {"type": "3_bed", "min_price": 18330000, "min_price_unit": "202", "min_price_size_m2": 224,
+     "max_price": 24190387.29, "max_price_unit": "1903", "max_price_size_m2": 226,
+     "size_min_m2": 224, "size_max_m2": 226, "units_priced": 6}
+  ],
+  "excluded": "PH row all VENDIDO; unit 309 APARTADO",
+  "notes": "The page's own summary table agrees: 2 rec 112 m2 10,649,509-14,508,368; 3 rec 224 m2 18,330,000-24,190,387. Colour marks bedroom type (blue 2, green 3). Immediate delivery stated. The stored catalog range 5,910,000-10,500,000 appears nowhere in this document.",
+  "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18"
+}

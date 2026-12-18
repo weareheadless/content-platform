@@ -34,6 +34,19 @@ reference set with hand-checked answers and by hand checks of random samples
    (shown as N/A / N/D). It is never guessed or carried over from an older
    document.
 
+**Repair, don't replace.** The pipeline mostly works. BrokerCenter crawl, Drive
+scanner, per-document reading and the per-unit price transcription all exist.
+What failed is specific:
+
+- price-list text is thrown away;
+- the units that are read are not kept;
+- figures from removed lists are still served;
+- the projection picks the wrong list.
+
+On top of that, a week went into review and copy layers instead of these
+defects. This plan fixes the defects in the existing code. It does not add a new
+reader, resolver or service.
+
 ## 2. The pipeline
 
 The pipeline has four steps that run in one direction. Nothing else runs
@@ -43,8 +56,8 @@ automatically.
 | --- | --- | --- | --- |
 | **Discover** | Crawl BrokerCenter's basetotal page. A new row becomes a development with a Drive folder to verify. A row that disappears marks the development stale; it is kept, never deleted. | No | `sync_basetotal.py`, `reconcile_brokercenter.py`, `brokercenter_root`, `development_service.create_candidate`, `verify_mapping` |
 | **Watch** | List every verified folder (metadata only) and compare it with `documents`: added, changed, removed. Download added and changed files and extract their text. A removed file's readings leave the record. | No | `scanner_service.run_cycle`, `drive.list_folder_snapshot`, `scan_mcp_updates.process_new_files`, `remove_stale_documents` |
-| **Read** | One model call per new document *content*. It returns typed facts, each with a verbatim quote (or a page number for images), plus the date printed on the document. Code checks every quote and number against the document. Readings are stored by content hash and reader version. | Once per content | `extracted` / `extraction_versions` (re-keyed), `extract_info`, the READ prompt of `read_write_check` |
-| **Resolve** | Build each development's record from the readings of its current documents, using the rules in §3. This is plain code: free, deterministic, and it can be re-run any time. | No | `catalog._build_structured`, `facts`, `freshness` (fixed in step 4) |
+| **Read** | One model call per new or changed document. Price lists: every priced unit with type, price, size and status, checked against the text by code. Other documents: their facts. Stored per document and content. | Once per content | `price_sqm.extract_price_data`, `extract_info.extract_document_info`, `extracted`, `price_sqm` (repaired in step 2) |
+| **Resolve** | Build each development's record from the readings of its current documents, using the rules in §3. This is plain code: free, deterministic, and it can be re-run any time. | No | `catalog._build_structured`, `price_sqm` merge, `facts`, `freshness` (repaired in step 4) |
 
 These stay out of the automatic path until the checks pass:
 
@@ -202,91 +215,71 @@ succeed.
 **Check:** every answer has been read from its document, not from a stored
 reading. The owner may spot-check any of them.
 
-### Step 2 — The price reader, scored on the reference set
+### Step 2 — Repair the price reader and score it on the reference set
 
-- Keep every PDF's own text layer, extracted with its layout and at no cost. Never
-  discard it in favour of OCR. Re-extract the text of the 82 price PDFs that lost
-  it. No model is involved.
-- One reader handles `price_list` and `availability_map` documents.
-  - **Input:** the PDF's text layer. Page images are used only for image files
-    and scanned PDFs that have no text layer.
-  - **Output:** the per-type figures in §3, the printed date with its quote, and
-    the availability basis. Every figure carries a quote (text) or a page number
-    (image).
-- Code checks each reading:
-  - every number appears in the text (for text documents);
-  - min ≤ max;
-  - sizes and prices are positive;
-  - the date's digits appear in its quote.
+The existing reader, `price_sqm.extract_price_data`, already transcribes every
+priced unit with its type, price, size and status, and code already checks each
+row against the text (`_units_substantiated_by_text`). Repair it; don't replace
+it.
 
-  A failed check drops that figure, not the whole document.
-- Code has no text to check an image against, so image documents are read by
-  two different cheap vision models. A figure the two reads don't agree on is
-  withheld and flagged. That roughly doubles the cost of an image read, which is
-  still about a cent a page. Reads from images are marked "read from image,
-  page N".
-- Score DeepSeek (text) and the vision candidates (qwen3.8-flash, glm-5.3-flash,
-  minimax-m3.1-flash) on the reference set. Pick the cheapest combination that
-  meets all three conditions:
-  - per-type min/max within 1% of the answer on at least 95% of types;
-  - no wrong figure that passes the code checks;
-  - no availability claim the list doesn't state.
-- Readings are stored per document content hash and reader version. `price_sqm`
-  and the development range become outputs of this reader.
-- Switch off the `price_sqm` 3-question/vision path, and `extract_info`'s price
-  range for these document types.
+- **Give it the text.** `extractor.extract_text` keeps the PDF text layer for
+  price lists, extracted with its layout, and uses OCR or vision only when there
+  is no layer. Re-extract the text of the 82 price PDFs that lost it. This is
+  free and uses no model.
+- **Keep what it reads.** Store per unit type the min and max price with that
+  unit's size, the size range and the unit count, computed by code from the
+  transcribed units. Today only the median price/m² is kept and the units are
+  discarded. Sold and reserved units are excluded, as now.
+- **Add the printed date.** Add one field to the existing prompt: the date
+  printed on the list, with its quote.
+- **Score it on the reference set:** DeepSeek on text documents, and the cheap
+  vision models (qwen3.8-flash, glm-5.3-flash, minimax-m3.1-flash) on image
+  documents. Change the prompt only where the set shows an error, then re-score.
+- **Image documents are read by two of those models.** A figure they disagree on
+  is withheld and flagged, because code has no text to check an image against.
 
-**Check:** a score table per model on the reference set, with accuracy, cost
-and time. The budget is under $2.
+**Check:** a score table on the reference set (accuracy, cost, time), with
+per-type min/max within 1% on at least 95% of types and no wrong figure that
+passes the code checks. The budget is under $2.
 
-### Step 3 — Read the newest list of every development
+### Step 3 — Re-read the newest list of every development
 
-- Read once, and only the newest current list per development: 442 documents.
-  369 of them have text (55 of those only after the text layer is recovered), and
-  73 need images (39 image files and 34 scanned PDFs).
+- Units were never stored, so every newest list needs one read with the repaired
+  reader: 442 documents. 369 have text (55 of them only after recovery) and 73
+  need images (39 image files, 34 scanned PDFs).
 - The expected cost is about $5–8 at list price. That is above the daily cap, so
-  the exact estimate is shown before it runs, and it runs only after approval.
+  the exact estimate is shown first, and it runs only after approval.
 
 **Check:**
 
 - 20 random lists outside the reference set are checked by hand, with at least
   95% of figures right.
 - woha and aurora-towers match their current lists exactly.
-- The price numbers from `catalog_checks.py` are recorded.
+- The `catalog_checks.py` price numbers are recorded.
 
 ### Bookkeeping checks (alongside, from now on)
 
-- `scripts/catalog_checks.py` is read-only and makes no model calls.
-  - It runs the goal checks that need no reading: coverage, current sources, the
-    current version read, figures found in the text, and stale notices.
-  - It reports the numbers in §5.
-  - It writes a dated report under `data/reports/` and prints one summary line.
-- The model-call log from cost rule 5 is written by `llm_chain`, and its daily
-  total goes in the report.
-  - Until step 5, the report only flags a day over the cap.
-  - From step 5, when reads are deferrable jobs, the cap also stops them.
+`scripts/catalog_checks.py` and the model-call log are in place (`8866976`).
+They check only what needs no reading: coverage, figures from removed documents,
+unread current versions, price figures absent from their document's text, and
+list age. The log covers calls made through `llm_chain`. Readers that call a model
+directly are moved onto it in step 2.
 
-**Check:** the report reproduces the numbers in §5.
+### Step 4 — Repair what the record shows
 
-### Step 4 — One resolver
+The projection exists: `catalog._build_structured`, `db.get_price_sqm_for_dev`
+and `price_sqm._ordered_rows` / `merge_rows`. Fix it to apply §3:
 
-- One function builds the development record by the §3 rules. Every reader of
-  prices goes through it:
-  - `catalog._build_structured`;
-  - `db.get_price_sqm_for_dev`;
-  - `price_history`;
-  - the MCP server tools;
-  - `pulse`, `price_trends` and `market_data`;
-  - the direct SQL in `reaiupdate/webflow/city_intelligence_mcp.py` and
-    `reaiupdate/lib/sql_source.py`.
-- Remove:
-  - the preference for USD lists;
-  - the ranking that lets the oldest observation win;
-  - the column-by-column mix of several lists;
-  - the price fallback to brochures and availability maps;
-  - serving rows of removed documents.
-- Removing a document deletes its current derived rows. History keeps them,
-  marked expired.
+- Use the newest current list, by printed date, then first appearance.
+- Remove the preference for USD lists, the ranking that lets the oldest
+  observation win, and the column-by-column mix of several lists.
+- Remove the price fallback to brochures and availability maps.
+- When a document is removed, delete its current `price_sqm` row; history keeps
+  it, marked expired.
+- Add the 90-day notice. With no current list there is no price.
+- Point the direct SQL readers at the same function:
+  `reaiupdate/webflow/city_intelligence_mcp.py`, `reaiupdate/lib/sql_source.py`,
+  `pulse`, `price_trends` and `market_data`.
 
 **Check:**
 
@@ -295,46 +288,47 @@ and time. The budget is under $2.
 - Every list older than 90 days carries the notice.
 - Developments without a list have no price.
 
-### Step 5 — Keep it current by itself
+### Step 5 — Keep it current
 
-- **Scanner:** it only watches.
-  - For each added or changed file whose content hash is new, it queues one
-    `read_document` job in the existing job worker.
-  - The worker reads the document, then re-resolves that development.
-  - A removed file only triggers a re-resolve.
-  - Provider outages back off and retry, through the existing job service.
+The scanner already reads each added or changed document once (its per-document
+extraction), skips unchanged content, and removes the readings of removed
+documents. Keep it.
+
+- Make the scanner's own price step use the repaired reader and text.
+- Skip identical content re-uploaded under a new file id (content hash).
 - **BrokerCenter:**
   - A new row creates a candidate and queues `verify_mapping`.
-  - The mapping is promoted automatically when verification finds exactly one
-    matching folder; otherwise it goes on the review list.
-  - Run this once for the 30 new rows and the 320 proposed mappings.
+  - The mapping is promoted automatically when exactly one folder matches;
+    otherwise it goes on the review list.
+  - Run this once for the 30 new rows and the 320 proposed mappings. Some new
+    rows, such as Musa del Puerto and The Village, already exist under another
+    name, so matching needs a look.
 
 **Check:**
 
-- The next real renewals the scanner sees (about 100 documents a week) each change
-  the record within one cycle.
+- The next real renewals the scanner sees (about 100 documents a week) each
+  change the record within one cycle.
 - Identical re-uploads make no model call.
 - The coverage check accounts for every BrokerCenter row.
 
-### Step 6 — Other documents, on change only
+### Step 6 — Other documents: measure, then repair
 
-- New and changed brochures, specs, finishes, financing and developer documents
-  go through the same per-document reader, producing facts with quotes (§3).
-- First, build a reference set for these document types the same way as in
-  step 1, and score the reader on it.
-- Existing unversioned readings stay until their document changes.
-- Audit 20 of them by hand. If they are wrong too often, propose a re-read of the
-  affected types, with its count and cost estimate, for approval.
+- Brochures, specs, finishes, financing and developer documents are read by the
+  existing per-document extractor (`extract_info.extract_document_info`).
+- Build a small reference set for them, the same way as in step 1.
+- Score the extractor on it and repair what it gets wrong.
+- Re-read a document type only if the score shows it is needed, with the count
+  and cost estimate, for approval.
 
-**Check:** the audit result is recorded, and checks 2 and 5 hold for the new
-readings.
+**Check:** the score is recorded, and checks 2 and 5 hold.
 
-### Step 7 — Remove what this replaced
+### Step 7 — Remove what was added on top
 
-- Delete the code paths no check depends on:
+- Remove the layers built on top of the working pipeline that this plan doesn't
+  use:
   - the review/dispute/copy-repair loop;
   - the untracked editorial review;
-  - the old price readers;
+  - the separate availability/price reading inside `read_write_check`;
   - the price fallbacks.
 - Keep `read_write_check`'s writer for the website work.
 - Merge the branch into `main` when the owner asks.
@@ -353,6 +347,17 @@ readings.
    with its own approval (§4, rule 3).
 
 ## 8. After this, not now
+
+Next on the same documents, once prices are proven:
+
+- discounts and promotions;
+- per-unit prices;
+- amenities;
+- payment plans.
+
+The reader already sees the units and the text these come from.
+
+Websites:
 
 - Websites read the record and never compute their own facts or prices.
 - Listing copy is written from the record, not by re-reading documents.
