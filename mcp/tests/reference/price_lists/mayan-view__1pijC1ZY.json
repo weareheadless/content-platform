@@ -1,0 +1,40 @@
+{
+ "dev_slug": "mayan-view",
+ "drive_file_id": "1pijC1ZY-0_MgcrfoVH2H5YioZqCt11Nk",
+ "name": "MV_TULUM_Price List.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "All prices in US dollars (USD)",
+ "availability_basis": "stated",
+ "availability_quote": "Availability column: Available / Sold / Reserved",
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 345406,
+   "min_price_unit": "A-3001",
+   "min_price_size_m2": 101.59,
+   "max_price": 399035,
+   "max_price_unit": "A-1001",
+   "max_price_size_m2": 122.78,
+   "size_min_m2": 101.59,
+   "size_max_m2": 122.78,
+   "units_priced": 9
+  },
+  {
+   "type": "3_bed",
+   "min_price": 424645,
+   "min_price_unit": "B-1001",
+   "min_price_size_m2": 130.66,
+   "max_price": 424645,
+   "max_price_unit": "B-1001",
+   "max_price_size_m2": 130.66,
+   "size_min_m2": 130.66,
+   "size_max_m2": 130.66,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "Sold: A-2001, A-3002, B-2002, B-3001; Reserved: B-1002 (prices shown for reference)",
+ "notes": "Sold units print a price; they must be excluded. 2 Bed Lock-Off counted as 2_bed. Immediate delivery. No date printed.",
+ "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18"
+}

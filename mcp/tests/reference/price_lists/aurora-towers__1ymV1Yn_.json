@@ -1,0 +1,70 @@
+{
+ "dev_slug": "aurora-towers",
+ "drive_file_id": "1ymV1Yn_0xR7r2ByWUnHK2EAjOTTNW_sX",
+ "name": "T SOL TOWERS 031126.pdf",
+ "input": "text",
+ "currency": "MXN",
+ "currency_printed": "(Pesos Mexicanos)",
+ "availability_basis": "stated",
+ "availability_quote": "Estatus column: Libre / Vendido / Apartado",
+ "checked_by": "orchestrator, from the PDF text layer (every unit row tallied) and page images, 2026-12-18",
+ "scope": "Torre Sol",
+ "scope_quote": "Torre SOL",
+ "printed_date": {
+  "value": "2026-11-03",
+  "quote": "03/11/2026"
+ },
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 3865222,
+   "min_price_unit": "1201",
+   "min_price_size_m2": 58.5,
+   "max_price": 4587800,
+   "max_price_unit": "2008",
+   "max_price_size_m2": 58.5,
+   "size_min_m2": 58.5,
+   "size_max_m2": 58.5,
+   "units_priced": 14
+  },
+  {
+   "type": "2_bed",
+   "min_price": 4989233,
+   "min_price_unit": "002",
+   "min_price_size_m2": 111.3,
+   "max_price": 6594963,
+   "max_price_unit": "2007",
+   "max_price_size_m2": 113.1,
+   "size_min_m2": 111.3,
+   "size_max_m2": 113.1,
+   "units_priced": 44
+  },
+  {
+   "type": "3_bed",
+   "min_price": 6715505,
+   "min_price_unit": "606",
+   "min_price_size_m2": 136.7,
+   "max_price": 9999081,
+   "max_price_unit": "2004",
+   "max_price_size_m2": 162.2,
+   "size_min_m2": 136.7,
+   "size_max_m2": 174.8,
+   "units_priced": 44
+  },
+  {
+   "type": "penthouse",
+   "type_as_printed": "PH-B / PH-C, 3 Recámaras",
+   "min_price": 14102613,
+   "min_price_unit": "2102",
+   "min_price_size_m2": 224.1,
+   "max_price": 14102613,
+   "max_price_unit": "2103",
+   "max_price_size_m2": 224.1,
+   "size_min_m2": 224.1,
+   "size_max_m2": 224.1,
+   "units_priced": 2
+  }
+ ],
+ "excluded": "176 units: 48 Vendido and 18 Apartado, none priced",
+ "notes": "Torre Sol is a separate list from Torre Luna and is still current: the newer Torre Luna list must not replace it. Penthouses 2102/2103 (224.10 m2 incl. roof garden) at 14,102,613 are the development's top price. A reader may class them as 3_bed; then 3_bed max = 14,102,613."
+}

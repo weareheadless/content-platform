@@ -89,6 +89,13 @@ document's own names to these types.
   unit, and the record says so.
 - Code computes the price per m² at both ends from those price/size pairs.
 - The development's min/max is taken across its unit types.
+- Some developments keep one list per tower, phase or building (aurora-towers'
+  Torre Luna and Torre Sol, the-leaf's Towers A–D). The reader records what part
+  of the development a list covers. "Newest list wins" applies within that part,
+  so a newer Torre Luna list never erases Torre Sol's prices.
+- A struck-through price is not the price. When a list shows an original price
+  struck through and a discounted price, the discounted price is the price, and
+  the discount is recorded (xacte).
 - The list's date is the date printed on it (quoted). If none is printed, it is
   the time that content first appeared in the folder. A re-upload of the same
   content does not make it newer.
@@ -235,6 +242,12 @@ it.
 - **Score it on the reference set:** DeepSeek on text documents, and the cheap
   vision models (qwen3.8-flash, glm-5.3-flash, minimax-m3.1-flash) on image
   documents. Change the prompt only where the set shows an error, then re-score.
+- **The page image is used when the text isn't enough.**
+  - When the text reader finds no prices, the page images go to the vision
+    reader. Some PDFs have text but their price table is a picture (manik).
+  - Strike-through and colour are visible only in the image. The reference set
+    shows how often that matters, and whether price lists should always include
+    the page image.
 - **Image documents are read by two of those models.** A figure they disagree on
   is withheld and flagged, because code has no text to check an image against.
 

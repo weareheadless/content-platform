@@ -1,0 +1,13 @@
+{
+ "dev_slug": "the-leaf",
+ "drive_file_id": "1YuZzXOg8LCXEmELbPxBcQHwA87dO3bBV",
+ "name": "Tower D",
+ "input": "image",
+ "printed_date": null,
+ "currency": null,
+ "availability_basis": "colour_only",
+ "availability_quote": "legend: Available (white) / Reserved (orange) / Sold (red) on floor plans",
+ "types": [],
+ "notes": "NEGATIVE CASE for prices: Tower D floor-plan availability map, no prices anywhere. Colour-only availability. One of four separate tower lists for the-leaf (scope = Tower D).",
+ "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18"
+}

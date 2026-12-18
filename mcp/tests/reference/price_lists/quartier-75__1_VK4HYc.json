@@ -1,0 +1,35 @@
+{
+ "dev_slug": "quartier-75",
+ "drive_file_id": "1_VK4HYc__86dOtL8F1sVpFw6otOHywb0",
+ "name": "1 Lista de precios QUARTIER 75.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2026-12-12",
+  "quote": "Vigente al 12/12/2026"
+ },
+ "currency": "MXN",
+ "currency_printed": "Precio MXN",
+ "availability_basis": "stated",
+ "availability_quote": "Departamentos · 6 disponibles · 1 reservada; VENDIDO / RESERVADA",
+ "types": [
+  {
+   "type": "studio",
+   "type_as_printed": "Loft",
+   "min_price": 1750000,
+   "min_price_unit": "Nivel 1 - 11",
+   "min_price_size_m2": 55.26,
+   "max_price": 2100000,
+   "max_price_unit": "Nivel 5 - 06",
+   "max_price_size_m2": 58.12,
+   "size_min_m2": 48.8,
+   "size_max_m2": 58.12,
+   "units_priced": 6
+  }
+ ],
+ "excluded": "Nivel 1 - 03, 2 recámaras, 132.27 m2, $2,950,000 RESERVADA; Nivel 6 PH and Niveles 2-3 VENDIDO",
+ "discount": {
+  "further": "Contado 95 %, 5 % contra escritura"
+ },
+ "notes": "Loft = studio. The only 2-bed is reserved, so no 2_bed type. Text layer is complete; the catalog stored no text for it. Immediate delivery.",
+ "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18"
+}

@@ -1,0 +1,38 @@
+{
+ "dev_slug": "mocca-by-pura-selva",
+ "drive_file_id": "1E0S6KWKP9EJwTE1bPv7xEeIlTo_Jxwwm",
+ "name": "PRICE LIST MOCCA SEPT.26.png",
+ "input": "image",
+ "printed_date": {
+  "value": "2026-09",
+  "quote": "SEPTEMBER 2026"
+ },
+ "currency": "USD",
+ "currency_printed": "PRESALE PRICES USD; * Prices in american dollars (USD)",
+ "availability_basis": "stated",
+ "availability_quote": "SOLD printed across sold rows (also red)",
+ "types": [
+  {
+   "type": "3_bed",
+   "type_as_printed": "HOME, 3 BEDROOMS + 3 1/2 BATHROOMS (house on 110 m2 lot)",
+   "min_price": 379000,
+   "min_price_unit": "7",
+   "min_price_size_m2": 201.75,
+   "max_price": 379000,
+   "max_price_unit": "7",
+   "max_price_size_m2": 201.75,
+   "size_min_m2": 201.75,
+   "size_max_m2": 201.75,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "homes 1-6 and 8 SOLD",
+ "discount": {
+  "price_list": 379000,
+  "presale_30_40_30": 359000,
+  "presale_50_30_20": 349000,
+  "launching_promotion_80_20_with_furniture": 339000
+ },
+ "notes": "Image file. The price is the PRICE LIST column (379,000); the other columns are payment-plan/promotion prices, recorded as discounts. A reader that answers 339,000 took the promotion. Delivery November 2026. Houses: villa is an acceptable type.",
+ "checked_by": "orchestrator, from the image, 2026-12-18"
+}

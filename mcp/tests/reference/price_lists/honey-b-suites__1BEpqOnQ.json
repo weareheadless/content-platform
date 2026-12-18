@@ -1,0 +1,29 @@
+{
+ "dev_slug": "honey-b-suites",
+ "drive_file_id": "1BEpqOnQVDx4N-ipOvolfvvdRiouqfbzc",
+ "name": "HONEY B - ENTREGA INMEDIATA",
+ "input": "image",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "$219,900 USD",
+ "availability_basis": "stated",
+ "availability_quote": "VENDIDO in the price cell",
+ "types": [
+  {
+   "type": "studio",
+   "type_as_printed": "ESTUDIO",
+   "min_price": 151900,
+   "min_price_unit": "8",
+   "min_price_size_m2": 45.2,
+   "max_price": 241900,
+   "max_price_unit": "6",
+   "max_price_size_m2": 74.5,
+   "size_min_m2": 45.2,
+   "size_max_m2": 74.5,
+   "units_priced": 4
+  }
+ ],
+ "excluded": "units 1 and 4 VENDIDO",
+ "notes": "Image file (no text). Name says immediate delivery. No date printed.",
+ "checked_by": "orchestrator, from the image, 2026-12-18"
+}

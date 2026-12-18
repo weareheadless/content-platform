@@ -1,0 +1,55 @@
+{
+ "dev_slug": "sonni",
+ "drive_file_id": "1D4H77Lgq5ulGqpFhTETBp-zIQEnoMTAY",
+ "name": "LISTA DE PRECIOS Y DISPONIBILIDAD - 16.12.26.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "none; '$' only. USD by magnitude (a 34 m2 studio at 226,210); a reader that answers 'unknown' is acceptable under 'never guess currency'",
+ "availability_basis": "colour_only",
+ "availability_quote": "floor plans colour units green / red without a legend in text; the tables list only the green units",
+ "types": [
+  {
+   "type": "studio",
+   "type_as_printed": "Estudio A / Estudio B (0 habitaciones)",
+   "min_price": 226210,
+   "min_price_unit": "109",
+   "min_price_size_m2": 34.4,
+   "max_price": 243260,
+   "max_price_unit": "618",
+   "max_price_size_m2": 34.4,
+   "size_min_m2": 29.63,
+   "size_max_m2": 34.4,
+   "units_priced": 43
+  },
+  {
+   "type": "1_bed",
+   "type_as_printed": "Depto A.1",
+   "min_price": 321950,
+   "min_price_unit": "102",
+   "min_price_size_m2": 48.66,
+   "max_price": 338840,
+   "max_price_unit": "203",
+   "max_price_size_m2": 50.83,
+   "size_min_m2": 48.53,
+   "size_max_m2": 50.83,
+   "units_priced": 8
+  },
+  {
+   "type": "2_bed",
+   "type_as_printed": "Depto C",
+   "min_price": 495820,
+   "min_price_unit": "113",
+   "min_price_size_m2": 70.91,
+   "max_price": 539900,
+   "max_price_unit": "321",
+   "max_price_size_m2": 76.94,
+   "size_min_m2": 70.91,
+   "size_max_m2": 76.94,
+   "units_priced": 9
+  }
+ ],
+ "excluded": "units not in the tables (red on the plans)",
+ "notes": "60 priced rows over 6 floor pages. Floor 1 column says PRECIO, floors 2-6 say 'Precios F&F' (friends & family). No date printed (file name says 16.12.26).",
+ "checked_by": "orchestrator, from the PDF text layer (60 rows tallied) and page image, 2026-12-18"
+}

@@ -1,0 +1,45 @@
+{
+ "dev_slug": "aurora-towers",
+ "drive_file_id": "1dXsE8woiaMLovXahMHew6q2AuzeLYf3u",
+ "name": "T LUNA TOWERS 141226.pdf",
+ "input": "text",
+ "currency": "MXN",
+ "currency_printed": "(Pesos Mexicanos)",
+ "availability_basis": "stated",
+ "availability_quote": "Estatus column: Libre / Vendido / Apartado",
+ "checked_by": "orchestrator, from the PDF text layer (every unit row tallied) and page images, 2026-12-18",
+ "scope": "Torre Luna",
+ "scope_quote": "Torre LUNA",
+ "printed_date": {
+  "value": "2026-12-14",
+  "quote": "14/12/26"
+ },
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 5862654,
+   "min_price_unit": "1610",
+   "min_price_size_m2": 100.01,
+   "max_price": 7628028,
+   "max_price_unit": "1904",
+   "max_price_size_m2": 131.35,
+   "size_min_m2": 100.01,
+   "size_max_m2": 131.35,
+   "units_priced": 6
+  },
+  {
+   "type": "3_bed",
+   "min_price": 9430000,
+   "min_price_unit": "1401",
+   "min_price_size_m2": 158.28,
+   "max_price": 9430000,
+   "max_price_unit": "1401",
+   "max_price_size_m2": 158.28,
+   "size_min_m2": 158.28,
+   "size_max_m2": 158.28,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "197 units: 169 Vendido and 21 Apartado, none of them priced; all Nivel 21 penthouses sold or reserved",
+ "notes": "Only 7 units are Libre. Total area includes terrace and roof garden (penthouse totals up to 408.59 m2, all unavailable). Date printed in the footer '14/12/26 10:11 am'."
+}

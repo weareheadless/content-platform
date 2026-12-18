@@ -1,0 +1,58 @@
+{
+ "dev_slug": "costa-celeste",
+ "drive_file_id": "1CdXNLd-9mzol0s_cQ0vbfjCsY6NGa4vq",
+ "name": "0. Price List   Lista de Precios Costa Celeste.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2026-12-17",
+  "quote": "jueves, 17 de diciembre de 2026"
+ },
+ "currency": "MXN",
+ "currency_printed": "SALE PRICE (MXN)",
+ "availability_basis": "stated",
+ "availability_quote": "ESTATUS / STATUS: DISPONIBLE / AVAILABLE, VENDIDO / SOLD, APARTADO / RESERVED",
+ "types": [
+  {
+   "type": "studio",
+   "type_as_printed": "ESTUDIO",
+   "min_price": 3294000,
+   "min_price_unit": "N1-108",
+   "min_price_size_m2": 41.57,
+   "max_price": 3489000,
+   "max_price_unit": "N5-525",
+   "max_price_size_m2": 41.57,
+   "size_min_m2": 41.57,
+   "size_max_m2": 41.57,
+   "units_priced": 62
+  },
+  {
+   "type": "1_bed",
+   "type_as_printed": "1R",
+   "min_price": 4029000,
+   "min_price_unit": "PB-12",
+   "min_price_size_m2": 51.99,
+   "max_price": 4548000,
+   "max_price_unit": "N1-111",
+   "max_price_size_m2": 61.32,
+   "size_min_m2": 51.99,
+   "size_max_m2": 61.32,
+   "units_priced": 7
+  },
+  {
+   "type": "2_bed",
+   "type_as_printed": "2R",
+   "min_price": 6600000,
+   "min_price_unit": "N1-121",
+   "min_price_size_m2": 77.52,
+   "max_price": 6600000,
+   "max_price_unit": "N1-121",
+   "max_price_size_m2": 77.52,
+   "size_min_m2": 77.52,
+   "size_max_m2": 77.52,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "144 units: 70 VENDIDO, 4 APARTADO (no price shown)",
+ "notes": "Two pages, one row per unit. The catalog stored no text for this PDF although its text layer is complete.",
+ "checked_by": "orchestrator, from the PDF text layer (all 144 rows tallied), 2026-12-18"
+}

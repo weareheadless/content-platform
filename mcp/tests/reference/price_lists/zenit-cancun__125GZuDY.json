@@ -1,0 +1,57 @@
+{
+ "dev_slug": "zenit-cancun",
+ "drive_file_id": "125GZuDYYebaCh1Lz37A071NzHACWYpEf",
+ "name": "Disponibilidad_16diciembre.pdf",
+ "input": "text",
+ "scope": "Torre Sur",
+ "scope_quote": "TORRE SUR",
+ "printed_date": {
+  "value": "2026-12-16",
+  "quote": "Última actualización: 16 diciembre 2026"
+ },
+ "currency": "MXN",
+ "currency_printed": "Precio / Price (MXP)",
+ "availability_basis": "stated",
+ "availability_quote": "Disponibilidad / Availability column: Disponible / Vendido / Apartado",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 3350000,
+   "min_price_unit": "S-301",
+   "min_price_size_m2": 47.08,
+   "max_price": 4850000,
+   "max_price_unit": "S-703",
+   "max_price_size_m2": 81.5,
+   "size_min_m2": 47.08,
+   "size_max_m2": 81.5,
+   "units_priced": 7
+  },
+  {
+   "type": "2_bed",
+   "min_price": 6400000,
+   "min_price_unit": "S-101",
+   "min_price_size_m2": 139.91,
+   "max_price": 8000000,
+   "max_price_unit": "S-905",
+   "max_price_size_m2": 110.48,
+   "size_min_m2": 110.48,
+   "size_max_m2": 139.91,
+   "units_priced": 16
+  },
+  {
+   "type": "3_bed",
+   "min_price": 8450000,
+   "min_price_unit": "S-203",
+   "min_price_size_m2": 171.24,
+   "max_price": 9200000,
+   "max_price_unit": "S-103",
+   "max_price_size_m2": 205.49,
+   "size_min_m2": 162.54,
+   "size_max_m2": 205.49,
+   "units_priced": 10
+  }
+ ],
+ "excluded": "24 Vendido, 3 Apartado (incl. PH 01), PH 02 Vendido: no penthouse available",
+ "notes": "15 pages: floor plans plus one table row per unit with $ x m2 and price. Two rows (S-603 9,100,000; S-604 7,000,000) split their status and price onto separate lines in the text layer. The earlier benchmark used a page of an older version that showed status by colour only; this version states it.",
+ "checked_by": "orchestrator, from the PDF text layer (every unit row tallied, split rows read by hand), 2026-12-18"
+}

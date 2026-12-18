@@ -1,0 +1,68 @@
+{
+ "dev_slug": "manik",
+ "drive_file_id": "1bu3JuPT9VbqwNqSquZqr6Ue9Ci_bo6eP",
+ "name": "Manik Pricing Remax mt2.pdf",
+ "input": "image",
+ "input_note": "text layer has the page text but the price table is an embedded image; a text-only reader finds no prices and must fall back to the page image",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "MX PRICES",
+ "availability_basis": "stated",
+ "availability_quote": "DISPONIBLE column AVAILABLE / SOLD; legend colours red = Reserved Apartments, yellow = Under Negotiation",
+ "types": [
+  {
+   "type": "studio",
+   "min_price": 1657600,
+   "min_price_unit": "Water Studio 01",
+   "min_price_size_m2": 45.5,
+   "max_price": 1776000,
+   "max_price_unit": "Water Studio 02",
+   "max_price_size_m2": 48.75,
+   "size_min_m2": 45.5,
+   "size_max_m2": 48.75,
+   "units_priced": 5
+  },
+  {
+   "type": "2_bed",
+   "min_price": 4157662,
+   "min_price_unit": "Water 01",
+   "min_price_size_m2": 91.3,
+   "max_price": 4581626,
+   "max_price_unit": "Water 03",
+   "max_price_size_m2": 100.6,
+   "size_min_m2": 91.3,
+   "size_max_m2": 100.6,
+   "units_priced": 3
+  },
+  {
+   "type": "3_bed",
+   "min_price": 4512862,
+   "min_price_unit": "Water 02",
+   "min_price_size_m2": 99.1,
+   "max_price": 7384655,
+   "max_price_unit": "Earth House 01",
+   "max_price_size_m2": 190.78,
+   "size_min_m2": 99.1,
+   "size_max_m2": 190.78,
+   "units_priced": 5
+  },
+  {
+   "type": "penthouse",
+   "min_price": 6170645,
+   "min_price_unit": "Sun Penthouse",
+   "min_price_size_m2": 150.5,
+   "max_price": 6170645,
+   "max_price_unit": "Sun Penthouse",
+   "max_price_size_m2": 150.5,
+   "size_min_m2": 150.5,
+   "size_max_m2": 150.5,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "Air 01, Sun 01 SOLD; Earth Studio red = reserved by legend although its cell says AVAILABLE (same price as other studios, so min/max unaffected)",
+ "discount": {
+  "further": "Up to 12 monthly payments: 30% in advance, 70% in 12 months"
+ },
+ "notes": "SQ2 column is m2. Sun Penthouse has 3 rooms; a reader that puts it in 3_bed leaves 3_bed min/max unchanged. Delivery 1st quarter 2027 (not a list date).",
+ "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18"
+}

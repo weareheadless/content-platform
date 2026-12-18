@@ -1,0 +1,69 @@
+{
+ "dev_slug": "via-55",
+ "drive_file_id": "1HF-KqTrCylcZT6zZ0TpBgRfyJvHf4TMo",
+ "name": "PRECIOS VIA 55 AL 16 DICIEMBRE 2026.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "$ only; no currency code",
+ "availability_basis": "stated",
+ "availability_quote": "Disponibilidad column: DISPONIBLE / VENDIDO / APARTADO / BLOQUEADO",
+ "types": [
+  {
+   "type": "studio",
+   "type_as_printed": "SUITE A / SUITE B",
+   "min_price": 1774332,
+   "min_price_unit": "206",
+   "min_price_size_m2": 46.94,
+   "max_price": 2035152,
+   "max_price_unit": "302",
+   "max_price_size_m2": 53.84,
+   "size_min_m2": 46.94,
+   "size_max_m2": 53.84,
+   "units_priced": 26
+  },
+  {
+   "type": "1_bed",
+   "min_price": 3337740,
+   "min_price_unit": "101",
+   "min_price_size_m2": 88.3,
+   "max_price": 3337740,
+   "max_price_unit": "101",
+   "max_price_size_m2": 88.3,
+   "size_min_m2": 88.3,
+   "size_max_m2": 88.3,
+   "units_priced": 1
+  },
+  {
+   "type": "2_bed",
+   "min_price": 3989034,
+   "min_price_unit": "102",
+   "min_price_size_m2": 105.53,
+   "max_price": 4126248,
+   "max_price_unit": "115",
+   "max_price_size_m2": 109.16,
+   "size_min_m2": 105.53,
+   "size_max_m2": 109.16,
+   "units_priced": 6
+  },
+  {
+   "type": "penthouse",
+   "type_as_printed": "PH SOL (with private solarium)",
+   "min_price": 2870154,
+   "min_price_unit": "517",
+   "min_price_size_m2": 99.23,
+   "max_price": 2950101,
+   "max_price_unit": "519",
+   "max_price_size_m2": 101.64,
+   "size_min_m2": 99.23,
+   "size_max_m2": 101.65,
+   "units_priced": 5
+  }
+ ],
+ "excluded": "VENDIDO rows print $0.00; APARTADO 208, 301; BLOQUEADO 504",
+ "discount": {
+  "further": "Enganche 30%; financing 3 years 0%, 5 years 7%, 7 years 9%, 10 years 10.5% (monthly payment columns)"
+ },
+ "notes": "87 units over 3 pages. Sold units print $0.00, which must not become a minimum. PH SOL are smaller-interior penthouses with solarium (about 100 m2 total), cheaper than the 2-beds. No date printed on the page (the file name says 16 December 2026).",
+ "checked_by": "orchestrator, from the PDF text layer (all 87 rows tallied) and page image, 2026-12-18"
+}

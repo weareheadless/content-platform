@@ -1,0 +1,15 @@
+{
+ "dev_slug": "xatum",
+ "drive_file_id": "12qH-4oA_ekWDsTNKm7VNO3EXeCb7InhQ",
+ "name": "XATUM - PAYMENT SCHEMES.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": null,
+ "availability_basis": "not_stated",
+ "types": [],
+ "notes": "NEGATIVE CASE: payment schemes only (Type A-E, 0-10% discount), no unit prices. Correct output: no prices. Classified as price_list in the catalog.",
+ "discount": {
+  "further": "Type A 0% (30/20/50), B 2% (35/35/30), C 4% (40/50/10), D 7% (60/30/10), E 10% (90/0/10)"
+ },
+ "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18"
+}
