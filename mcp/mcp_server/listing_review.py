@@ -2183,11 +2183,24 @@ def _dispute_prompt(dev: dict, disputes: list[dict], sources: list[dict],
         "English even when the quote is Spanish: unit_types is one plain string of the "
         "discrete layouts the source names (e.g. 'Studio, 1 Bedroom, 2 Bedroom'), "
         "delivery is the source's own statement, amenities is the list of amenity "
-        "names the source states. Range fields (size_m2, lot_area_m2, "
-        "bedrooms) take exactly two ordered bounds [min, max]. Count fields (bathrooms, "
-        "garage_spaces) take ONE number when every layout agrees, or two ordered bounds "
-        "[min, max] when layouts differ (never a per-layout map); use the evidence's own "
-        "counts for the bounds."
+        "names the source states. Range fields describe the WHOLE development, not one "
+        "unit; the supported range/count fields are size_m2, lot_area_m2, bedrooms, "
+        "bathrooms and garage_spaces/parking. When sources state different values for "
+        "different unit types or layouts (for example a one-bedroom suite with 1 "
+        "bathroom and a two-bedroom layout with 2 bathrooms, or units of 40 m2 and 98 "
+        "m2), that is NOT a conflict: answer corrected with the min-max range across the "
+        "cited unit types (e.g. [1, 2]) and a quote for each bound. Use quotes: "
+        "[{\"quote\": \"...\", \"evidence\": {\"document_id\": \"...\", "
+        "\"name\": \"...\"}}, ...] when the two bounds come from separate passages, "
+        "and quote for a single passage stating both. Ranges take exactly two ordered "
+        "bounds [min, max]; a count takes ONE number only when every layout agrees, or "
+        "two ordered bounds [min, max] when layouts differ (never a per-layout map); "
+        "use the evidence's own counts for the bounds. Price ranges (price and "
+        "price_range) also describe the whole development rather than one unit, but "
+        "price fields are protected and require reconciliation: never answer corrected "
+        "for price or price_range. Reserve unresolved only for the same unit or "
+        "typology given contradictory values, or for absent evidence; never answer "
+        "unresolved merely because layouts differ."
     )
     subject = {
         "name": packet.get("name"), "city": (packet.get("identity") or {}).get("city"),
@@ -2198,9 +2211,11 @@ def _dispute_prompt(dev: dict, disputes: list[dict], sources: list[dict],
     return (
         "Return strict JSON only: {\"resolutions\":[one object per dispute]}. Each "
         "resolution has dispute_fingerprint, field, outcome, supported_value or values, "
-        "quote, evidence {document_id,name,section,page,row}, reason, prose_action "
+        "quote or quotes [{quote, evidence {document_id,name,section,page,row}}], "
+        "evidence {document_id,name,section,page,row}, reason, prose_action "
         "(repair|keep|withhold|regenerate). For corrected/scope_split provide a value "
-        "and quote; confirmed also needs a quote.\nRULES:\n" + rules +
+        "and a quote for each bound (use quotes when the bounds are quoted separately); "
+        "confirmed also needs a quote.\nRULES:\n" + rules +
         "\nSUBJECT:\n" + json.dumps(subject, ensure_ascii=False) +
         "\nDISPUTES:\n" + json.dumps(disputes, ensure_ascii=False, default=str) +
         "\nSTRUCTURED FACTS:\n" + json.dumps(packet.get("typed_facts"), ensure_ascii=False) +
@@ -2235,6 +2250,120 @@ _DISPUTE_PROSE_ACTIONS = {
 }
 
 
+def _normalize_dispute_evidence(raw) -> dict:
+    evidence = raw if isinstance(raw, dict) else {}
+    document_id = evidence.get("document_id") or evidence.get("document")
+    name = evidence.get("name") or evidence.get("document")
+    return {
+        "document_id": document_id,
+        "name": name,
+        "section": evidence.get("section"),
+        "page": evidence.get("page"),
+        "row": evidence.get("row"),
+        "locator": {key: evidence.get(key) for key in ("section", "page", "row")
+                    if evidence.get(key) is not None},
+    }
+
+
+def _dispute_quote_entries(raw) -> list[dict]:
+    """Every quote the answer attaches, normalized as {quote, evidence}.
+
+    A single quote uses the old top-level `quote` + `evidence` shape. A range
+    whose two bounds come from separate passages may carry `quotes` as strings
+    or as {quote, evidence} objects; a list `quote` or list `evidence` is
+    accepted the same way so a model is never rejected on shape alone.
+    """
+    if not isinstance(raw, dict):
+        return []
+    base = _normalize_dispute_evidence(raw.get("evidence"))
+    raw_evidence = raw.get("evidence")
+    if isinstance(raw_evidence, list):
+        base_evidence = _normalize_dispute_evidence(
+            next((item for item in raw_evidence if isinstance(item, dict)), {}))
+    else:
+        base_evidence = base
+
+    def _entry(item):
+        if isinstance(item, str):
+            quote = " ".join(item.split())
+            return {"quote": quote, "evidence": dict(base_evidence)} if quote else None
+        if not isinstance(item, dict):
+            return None
+        quote = " ".join(str(item.get("quote") or item.get("text")
+                             or item.get("excerpt") or "").split())
+        if not quote:
+            return None
+        merged = dict(base_evidence)
+        for key in ("document_id", "document", "name", "section", "page", "row"):
+            if item.get(key) is not None:
+                merged[key] = item[key]
+        nested = item.get("evidence")
+        if isinstance(nested, dict):
+            for key, value in nested.items():
+                if value is not None:
+                    merged[key] = value
+        if merged.get("document_id") is None and merged.get("document") is not None:
+            merged["document_id"] = merged.get("document")
+        if merged.get("name") is None and merged.get("document") is not None:
+            merged["name"] = merged.get("document")
+        return {"quote": quote, "evidence": _normalize_dispute_evidence(merged)}
+
+    candidates = []
+    quotes_raw = raw.get("quotes")
+    quote_raw = raw.get("quote")
+    has_quotes = isinstance(quotes_raw, list) and bool(quotes_raw)
+    if has_quotes:
+        candidates.extend(quotes_raw)
+    elif isinstance(quotes_raw, (str, dict)):
+        candidates.append(quotes_raw)
+    if not has_quotes:
+        if isinstance(quote_raw, list):
+            candidates.extend(quote_raw)
+        elif isinstance(quote_raw, (str, dict)):
+            candidates.append(quote_raw)
+    if isinstance(raw_evidence, list):
+        candidates.extend(raw_evidence)
+    entries: list[dict] = []
+    seen: set[tuple] = set()
+    for item in candidates:
+        entry = _entry(item)
+        if not entry:
+            continue
+        evidence = entry["evidence"]
+        key = (entry["quote"], evidence.get("document_id"), evidence.get("name"))
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
+    return entries
+
+
+def _resolution_quote_entries(resolution: dict) -> list[dict]:
+    """Quote entries from a normalized or stored resolution."""
+    entries: list[dict] = []
+    raw = resolution.get("quotes")
+    if not isinstance(raw, list):
+        raw = (resolution.get("evidence") or {}).get("quotes")
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            quote = " ".join(str(item.get("quote") or "").split())
+            if not quote:
+                continue
+            evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else item
+            entries.append({
+                "quote": quote,
+                "evidence": _normalize_dispute_evidence(evidence),
+            })
+    if not entries and resolution.get("quote"):
+        entries.append({
+            "quote": " ".join(str(resolution.get("quote") or "").split()),
+            "evidence": _normalize_dispute_evidence(resolution.get("evidence")),
+        })
+    return entries
+
+
 def _normalize_dispute_resolution(dispute: dict, fp: str, raw) -> tuple[dict | None, list[str]]:
     """Validate one model resolution against the documents and the resolver's fields."""
     errors: list[str] = []
@@ -2255,19 +2384,16 @@ def _normalize_dispute_resolution(dispute: dict, fp: str, raw) -> tuple[dict | N
     if outcome not in _DISPUTE_OUTCOMES:
         errors.append(f"{field}: invalid outcome {outcome!r}")
         outcome = "unresolved"
-    evidence = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
-    quote = " ".join(str(raw.get("quote") or "").split())
+    entries = _dispute_quote_entries(raw)
+    quote = (" | ".join(entry["quote"] for entry in entries)
+             if len(entries) > 1 else (entries[0]["quote"] if entries else ""))
+    evidence = entries[0]["evidence"] if entries else _normalize_dispute_evidence(raw.get("evidence"))
     return {
         "dispute_fingerprint": fp, "field": field, "outcome": outcome,
         "supported_value": raw.get("supported_value", raw.get("values")),
         "quote": quote or None,
-        "evidence": {
-            "document_id": evidence.get("document_id"), "name": evidence.get("name"),
-            "section": evidence.get("section"), "page": evidence.get("page"),
-            "row": evidence.get("row"),
-            "locator": {key: evidence.get(key) for key in ("section", "page", "row")
-                        if evidence.get(key) is not None},
-        },
+        "quotes": entries,
+        "evidence": evidence,
         "reason": str(raw.get("reason") or ""),
         "prose_action": raw.get("prose_action"),
         "_source_ref": evidence.get("document_id") or evidence.get("name"),
@@ -2279,28 +2405,57 @@ def _check_dispute_resolution(resolution: dict, sources: list[dict]) -> tuple[di
     errors: list[str] = []
     field = resolution["field"]
     outcome = resolution["outcome"]
-    source = _resolve_document(resolution.get("_source_ref"), sources)
-    quote = resolution.get("quote") or ""
-    if outcome in {"confirmed", "corrected", "scope_split"}:
-        if source is None or not quote or \
-                _normalize_quote(quote) not in _normalize_quote(source.get("text")):
-            errors.append(f"{field}: the required quote is not in the named original document")
-            outcome = "unresolved"
+    required = outcome in {"confirmed", "corrected", "scope_split"}
+    entries = _resolution_quote_entries(resolution)
+    if required and not entries:
+        errors.append(f"{field}: the required quote is not in the named original document")
+        outcome = "unresolved"
+    resolved_quotes: list[dict] = []
+    for entry in entries:
+        quote = entry["quote"]
+        entry_evidence = entry.get("evidence") or {}
+        reference = (entry_evidence.get("document_id") or entry_evidence.get("name")
+                     or resolution.get("_source_ref"))
+        source = _resolve_document(reference, sources)
+        if source is None:
+            if required:
+                errors.append(f"{field}: the required quote is not in the named original document")
+                outcome = "unresolved"
+            continue
+        valid = bool(quote) and \
+            _normalize_quote(quote) in _normalize_quote(source.get("text"))
+        if not valid:
+            if required:
+                errors.append(f"{field}: the required quote is not in the named original document")
+                outcome = "unresolved"
+            continue
+        source_evidence = {
+            **entry_evidence,
+            "document_id": source.get("document_id"),
+            "name": source.get("name"),
+        }
+        source_evidence["locator"] = {
+            key: source_evidence.get(key) for key in ("section", "page", "row")
+            if source_evidence.get(key) is not None
+        }
+        resolved_quotes.append({"quote": quote, "evidence": source_evidence})
     value = resolution.get("supported_value")
     if outcome in {"corrected", "scope_split"} and value is None:
         errors.append(f"{field}: a corrected outcome requires a supported value")
         outcome = "unresolved"
     numeric_fields = (set(facts.RESOLVED_FIELDS) | set(_DISPUTE_FIELD_MAP)
                       | set(_STRUCTURED_RANGE_CORRECTION_FIELDS))
-    if (outcome in {"corrected", "scope_split"} and source is not None
+    if (outcome in {"corrected", "scope_split"} and resolved_quotes
             and field in numeric_fields):
         # Numeric fidelity is a claim about a number. Text fields (unit_types,
         # delivery, amenities, zone) carry words, not numeric measurements: a
         # layout list like "Studio, 1 Bedroom, 2 Bedrooms" is not required to
-        # repeat every digit of its quote.
+        # repeat every digit of its quote. Each bound of a range must be stated
+        # in at least one verified quote.
+        combined_quote = " ".join(item["quote"] for item in resolved_quotes)
         numbers = re.findall(r"(?<![\w])[-+]?\d[\d,]*(?:\.\d+)?",
                              json.dumps(value, ensure_ascii=False))
-        quote_numbers = re.findall(r"(?<![\w])[-+]?\d[\d,]*(?:\.\d+)?", quote)
+        quote_numbers = re.findall(r"(?<![\w])[-+]?\d[\d,]*(?:\.\d+)?", combined_quote)
         flat_quote = [item.replace(",", "") for item in quote_numbers]
         if any(number not in quote_numbers and number.replace(",", "") not in flat_quote
                for number in numbers):
@@ -2311,13 +2466,25 @@ def _check_dispute_resolution(resolution: dict, sources: list[dict]) -> tuple[di
     if action not in allowed:
         action = allowed[0]
     evidence = resolution.get("evidence") or {}
-    if source is not None:
-        evidence = {**evidence, "document_id": source.get("document_id"),
-                    "name": source.get("name")}
-        evidence["locator"] = {key: evidence.get(key) for key in ("section", "page", "row")
-                               if evidence.get(key) is not None}
-    return {**{k: v for k, v in resolution.items() if k != "_source_ref"},
-            "outcome": outcome, "evidence": evidence, "prose_action": action}, errors
+    if resolved_quotes:
+        evidence = {**evidence, **resolved_quotes[0]["evidence"]}
+    else:
+        source = _resolve_document(resolution.get("_source_ref"), sources)
+        if source is not None:
+            evidence = {**evidence, "document_id": source.get("document_id"),
+                        "name": source.get("name")}
+            evidence["locator"] = {
+                key: evidence.get(key) for key in ("section", "page", "row")
+                if evidence.get(key) is not None
+            }
+    if len(resolved_quotes) > 1:
+        evidence = {**evidence, "quotes": resolved_quotes}
+    result = {k: v for k, v in resolution.items() if k != "_source_ref"}
+    if resolved_quotes:
+        result["quotes"] = resolved_quotes
+        result["quote"] = (" | ".join(item["quote"] for item in resolved_quotes)
+                           if len(resolved_quotes) > 1 else resolved_quotes[0]["quote"])
+    return {**result, "outcome": outcome, "evidence": evidence, "prose_action": action}, errors
 
 
 def _dispute_correction_values(field: str, value) -> tuple[list[tuple[str, object]], list[str]]:
@@ -2347,7 +2514,9 @@ def _dispute_correction_values(field: str, value) -> tuple[list[tuple[str, objec
             if set(value) == {low_field, high_field}:
                 return [(low_field, value[low_field]), (high_field, value[high_field])], []
             return [], [f"{field}: return both bounds [min, max]"]
-        return [(field, value)], []
+        # A scalar count is committed as the readable scalar reading.
+        scalar_field = "garage_spaces" if field == "parking" else field
+        return [(scalar_field, value)], []
     mapped = _DISPUTE_FIELD_MAP.get(field, (field,))
     if len(mapped) == 2:
         low_field, high_field = mapped
@@ -2369,6 +2538,30 @@ def _dispute_correction_values(field: str, value) -> tuple[list[tuple[str, objec
     return items, []
 
 
+def _dispute_quote_for_value(entries: list[dict], value) -> dict | None:
+    """The verified quote that states this bound (or the first quote)."""
+    if not entries:
+        return None
+    if len(entries) == 1:
+        return entries[0]
+    leaves = _numeric_leaves(value)
+    def _numbers(text):
+        return [float(raw.replace(",", ""))
+                for raw in re.findall(r"(?<![\w])[-+]?\d[\d,]*(?:\.\d+)?", text)]
+    if leaves:
+        for entry in entries:
+            numbers = _numbers(entry.get("quote") or "")
+            if all(any(facts.values_equal(leaf, number) for number in numbers)
+                   for leaf in leaves):
+                return entry
+        for leaf in leaves:
+            for entry in entries:
+                numbers = _numbers(entry.get("quote") or "")
+                if any(facts.values_equal(leaf, number) for number in numbers):
+                    return entry
+    return entries[0]
+
+
 def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict],
                       sources_by_id: dict, packet: dict, input_hash: str,
                       subject_kind: str | None = None):
@@ -2388,7 +2581,13 @@ def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict
             continue
         field = resolution["field"]
         value = resolution.get("supported_value")
-        source = sources_by_id.get(str((resolution.get("evidence") or {}).get("document_id")))
+        quote_entries = _resolution_quote_entries(resolution)
+        primary_evidence = (quote_entries[0]["evidence"] if quote_entries
+                            else resolution.get("evidence") or {})
+        source = sources_by_id.get(str(primary_evidence.get("document_id")))
+        if source is None:
+            source = sources_by_id.get(
+                str((resolution.get("evidence") or {}).get("document_id")))
         if source is None:
             item_errors.setdefault(field, []).append(
                 f"{field}: the correcting document is not in the reviewed snapshot")
@@ -2414,15 +2613,24 @@ def _dispute_readings(dev_slug: str, disputes: list[dict], normalized: list[dict
             if field_value is None:
                 item_errors.setdefault(field, []).append(f"{field}: a correction needs a value")
                 continue
+            chosen_quote = _dispute_quote_for_value(quote_entries, field_value)
+            chosen_evidence = ((chosen_quote or {}).get("evidence")
+                               or resolution.get("evidence") or {})
+            chosen_source = (
+                sources_by_id.get(str(chosen_evidence.get("document_id"))) or source
+            )
             readings.append({
                 "dev_slug": dev_slug, "field_name": field_name, "scope": scope,
                 "value": field_value,
-                "source_label": source.get("name"), "source_id": source.get("document_id"),
-                "source_quote": resolution.get("quote"),
-                "locator": (resolution.get("evidence") or {}).get("locator") or {},
+                "source_label": chosen_source.get("name"),
+                "source_id": chosen_source.get("document_id"),
+                "source_quote": ((chosen_quote or {}).get("quote")
+                                 or resolution.get("quote")),
+                "locator": chosen_evidence.get("locator") or {},
                 "method": "review", "actor": None,
                 "reading_version": facts.READING_VERSION,
-                "source_hash": source.get("md5"), "review_input_hash": input_hash,
+                "source_hash": chosen_source.get("md5"),
+                "review_input_hash": input_hash,
                 "mapping_revision": packet.get("mapping_revision"),
                 "evidence_as_of": packet.get("as_of"),
             })
@@ -2475,12 +2683,16 @@ def resolve_disputes(dev_slug: str, disputes: list[dict], *, as_of: str | None =
         if (row and row.get("status") in terminal
                 and row.get("input_hash") == input_hash
                 and row.get("source_manifest_hash") == manifest_hash):
+            reused_evidence = row.get("evidence") or {}
+            reused_quotes = reused_evidence.get("quotes")
             reused_map[fp] = {
                 "dispute_fingerprint": row["fingerprint"], "field": row["field"],
                 "outcome": row["outcome"] or row["status"],
                 **({"supported_value": row["supported_value"]}
                    if row.get("supported_value") is not None else {}),
-                "quote": row.get("quote"), "evidence": row.get("evidence") or {},
+                "quote": row.get("quote"), "evidence": reused_evidence,
+                **({"quotes": reused_quotes} if isinstance(reused_quotes, list)
+                   and reused_quotes else {}),
                 "reason": row.get("reason"),
                 "prose_action": row.get("prose_action") or "keep",
                 "_reused": True,

@@ -2865,3 +2865,99 @@ class DisputeCountRangeTest(DisputeResolutionTest):
             "<p>Demo</p>", structured, include_financial=False)
         self.assertIn("Bathrooms", specs)
         self.assertIn("1 - 2", specs)
+
+    def test_the_dispute_prompt_states_the_range_rule(self):
+        prompt = listing_review._dispute_prompt(
+            {"name": "D"},
+            [self._dispute("bathrooms", structured_value=[1, 1])],
+            [], {"name": "D", "typed_facts": {}},
+        )
+        self.assertIn("describe the WHOLE development", prompt)
+        self.assertIn("different values for different unit types", prompt)
+        self.assertIn("is NOT a conflict", prompt)
+        self.assertIn("answer corrected with the min-max range", prompt)
+        self.assertIn("a quote for each bound", prompt)
+        self.assertIn("same unit or typology given contradictory values", prompt)
+        self.assertIn("never answer unresolved merely because layouts differ", prompt)
+
+    def test_bathrooms_range_with_two_quotes_is_corrected_and_not_withheld(self):
+        extra = (" One-bedroom suite: 1 full bathroom."
+                 " Two-bedroom suite: 2 full bathrooms.")
+        self.text_path.write_text(self.DOC_TEXT + extra, encoding="utf-8")
+        dispute = self._dispute("bathrooms", structured_value=[1, 1],
+                                observed=["1 bath", "2 baths"])
+        answer = self._resolution(
+            "bathrooms", "fp-bathrooms", "corrected",
+            supported_value=[1, 2],
+            quotes=[
+                {"quote": "One-bedroom suite: 1 full bathroom.",
+                 "evidence": {"document_id": "d1", "name": "brochure.pdf"}},
+                {"quote": "Two-bedroom suite: 2 full bathrooms.",
+                 "evidence": {"document_id": "d1", "name": "brochure.pdf"}},
+            ],
+            evidence={"document_id": "d1", "name": "brochure.pdf"},
+            reason="one-bedroom suites have 1 bath and the two-bedroom has 2",
+            prose_action="regenerate",
+        )
+        result, calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        self.assertEqual(len(calls), 1)
+        resolution = result["resolutions"][0]
+        self.assertEqual(resolution["outcome"], "corrected")
+        self.assertEqual(len(resolution["quotes"]), 2)
+        self.assertNotIn("bathrooms", listing_review.withheld_dispute_fields("d"))
+        payload = operations_service.build_mcp_generated_payload("d")
+        structured = payload["structured"]
+        self.assertEqual(structured["bathrooms_min"], 1.0)
+        self.assertEqual(structured["bathrooms_max"], 2.0)
+        stored = db.get_listing_dispute("d", "fp-bathrooms")
+        self.assertEqual(stored["status"], "corrected")
+        self.assertEqual(stored["supported_value"], [1, 2])
+        self.assertEqual(len(stored["evidence"]["quotes"]), 2)
+
+    def test_a_range_with_two_quotes_commits_each_bound_with_its_own_quote(self):
+        extra = " Unit A interior 40 m2. Unit B interior 98 m2."
+        self.text_path.write_text(self.DOC_TEXT + extra, encoding="utf-8")
+        dispute = self._dispute("size_m2", structured_value=[40, 40],
+                                observed=["40 m2", "98 m2"])
+        answer = self._resolution(
+            "size_m2", "fp-size_m2", "corrected",
+            supported_value=[40, 98],
+            quotes=[
+                {"quote": "Unit A interior 40 m2.",
+                 "evidence": {"document_id": "d1", "name": "brochure.pdf"}},
+                {"quote": "Unit B interior 98 m2.",
+                 "evidence": {"document_id": "d1", "name": "brochure.pdf"}},
+            ],
+            evidence={"document_id": "d1", "name": "brochure.pdf"},
+            reason="the smaller unit is 40 m2 and the larger unit is 98 m2",
+            prose_action="regenerate",
+        )
+        result, _calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "corrected")
+        self.assertTrue(result["committed"])
+        readings = db.get_active_fact_readings("d")
+        self.assertEqual(readings["size_m2_min:development"]["value"], 40)
+        self.assertEqual(readings["size_m2_min:development"]["source_quote"],
+                         "Unit A interior 40 m2.")
+        self.assertEqual(readings["size_m2_max:development"]["value"], 98)
+        self.assertEqual(readings["size_m2_max:development"]["source_quote"],
+                         "Unit B interior 98 m2.")
+
+    def test_same_typology_contradiction_may_stay_unresolved(self):
+        dispute = self._dispute("bathrooms", structured_value=[1, 1],
+                                observed=["1 bath", "2 baths"])
+        answer = self._resolution(
+            "bathrooms", "fp-bathrooms", "unresolved",
+            reason=("the same one-bedroom suite is stated with one bathroom in one "
+                    "document and two bathrooms in another"),
+            prose_action="withhold",
+        )
+        result, _calls = self._call([dispute], answer)
+        self.assertEqual(result["status"], "unresolved")
+        self.assertEqual(result["resolutions"][0]["outcome"], "unresolved")
+        self.assertFalse(result["committed"])
+        stored = db.get_listing_dispute("d", "fp-bathrooms")
+        self.assertEqual(stored["status"], "unresolved")
+        self.assertEqual(stored["attempts"], 1)
