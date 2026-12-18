@@ -1,0 +1,986 @@
+# -*- coding: utf-8 -*-
+"""Tests for the bounded READ -> WRITE -> CHECK flow.
+
+No live model, network or catalog writes: every model call goes through a
+patched ``llm_chain.chat`` and the full-run tests inject STEP 0 inputs.
+"""
+from __future__ import annotations
+
+import builtins
+import importlib.util
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from mcp_server import read_write_check as rwc
+
+SOURCE_ID = "doc-1"
+SOURCE_TEXT = (
+    "Proyecto Via 55. Torre residencial de 87 unidades en Ejido, Playa del Carmen. "
+    "Desarrollado por Grupo Provisa. Tipologias: Suite Tipo A (Alba) - 1 Bedroom, "
+    "Suite Tipo B (Mirlo) - 1 Bedroom, 2 Bedroom. Recamaras: 1 a 2. Banos: 1. "
+    "Area: 35.4\n5 a 98.49 m2. Amenidades: alberca, gimnasio. "
+    "Entrega: diciembre 2028. Pisos: 5. RAWDOC_ONLY_PASSAGE_XQZ."
+)
+
+
+def _quote(text, doc_id=SOURCE_ID):
+    return {"quote": text, "document_id": doc_id}
+
+
+def base_fact_sheet():
+    return {
+        "property_type": {"value": "Condo", "quotes": [_quote("Torre residencial")]},
+        "unit_types": {
+            "value": [
+                {"value": "1 Bedroom", "quotes": [_quote("1 Bedroom")]},
+                {"value": "2 Bedroom", "quotes": [_quote("2 Bedroom")]},
+            ],
+        },
+        "bedrooms": {"value": [1, 2], "quotes": [_quote("Recamaras: 1 a 2")]},
+        "bathrooms": {"value": [1, 1], "quotes": [_quote("Banos: 1")]},
+        "size_m2": {
+            "value": [35.45, 98.49],
+            "basis": "interior",
+            "quotes": [_quote("35.4\n5 a 98.49")],
+        },
+        "lot_area_m2": None,
+        "parking": None,
+        "delivery": {"value": "2028-12", "quotes": [_quote("diciembre 2028")]},
+        "total_units": {"value": 87, "quotes": [_quote("87 unidades")]},
+        "floors": {"value": 5, "quotes": [_quote("Pisos: 5")]},
+        "zone": {"value": "Ejido", "quotes": [_quote("Ejido")]},
+        "developer": {"value": "Grupo Provisa", "quotes": [_quote("Grupo Provisa")]},
+        "amenities": {
+            "value": [
+                {"value": "alberca", "quotes": [_quote("alberca")]},
+                {"value": "gimnasio", "quotes": [_quote("gimnasio")]},
+            ],
+        },
+        "highlights": {
+            "value": [
+                {"value": "Torre residencial", "quotes": [_quote("Torre residencial")]},
+            ],
+        },
+    }
+
+
+def make_inputs(**overrides):
+    stats = {
+        "document_count": 1,
+        "chars_total": len(SOURCE_TEXT),
+        "chars_used": len(SOURCE_TEXT),
+        "limit": rwc.MAX_SOURCE_CHARS,
+        "truncated": False,
+        "truncated_documents": [],
+        "omitted_documents": [],
+    }
+    inputs = {
+        "slug": "via-55",
+        "identity": {
+            "slug": "via-55", "name": "Via 55", "city": "Playa del Carmen",
+            "zone": "Ejido", "listing_type": "Presale", "currency": "MXN",
+        },
+        "price_display": "$90,500 - $200,000 USD",
+        "listing_type": "Presale",
+        "rental": False,
+        "sources": [{
+            "document_id": SOURCE_ID,
+            "drive_file_id": SOURCE_ID,
+            "drive_name": "price.pdf",
+            "doc_type": "price_list",
+            "text": SOURCE_TEXT,
+            "prompt_text": SOURCE_TEXT,
+            "chars_total": len(SOURCE_TEXT),
+            "chars_used": len(SOURCE_TEXT),
+            "truncated": False,
+            "normalized_text": rwc._norm_fold(SOURCE_TEXT),
+        }],
+        "source_stats": stats,
+        "source_truncation": {
+            "limit": rwc.MAX_SOURCE_CHARS,
+            "document_count": 1,
+            "chars_total": len(SOURCE_TEXT),
+            "chars_used": len(SOURCE_TEXT),
+            "truncated": False,
+            "truncated_documents": [],
+            "omitted_documents": [],
+        },
+    }
+    inputs.update(overrides)
+    return inputs
+
+
+def en_blocks(description=None):
+    return {
+        "seo_title": "Via 55 | Condo in Playa del Carmen",
+        "meta_description": "Via 55 is a 87-unit condo in Playa del Carmen.",
+        "intro_html": (
+            '<div style="text-align: center;"><h2>Via 55</h2>'
+            "<p>Via 55 is a condo in Playa del Carmen.</p></div>"
+        ),
+        "description_html": description or (
+            "<h2>Via 55</h2><p>Via 55 is an 87-unit residential development "
+            "in Playa del Carmen.</p>"
+        ),
+    }
+
+
+def es_blocks(description=None):
+    return {
+        "seo_title": "Via 55 | Departamento en Playa del Carmen",
+        "meta_description": "Via 55 es un desarrollo de 87 unidades en Playa del Carmen.",
+        "intro_html": (
+            '<div style="text-align: center;"><h2>Via 55</h2>'
+            "<p>Via 55 es un desarrollo en Playa del Carmen.</p></div>"
+        ),
+        "description_html": description or (
+            "<h2>Via 55</h2><p>Via 55 es un desarrollo residencial de 87 "
+            "unidades en Playa del Carmen.</p>"
+        ),
+    }
+
+
+class _ChatMock:
+    def __init__(self, fact_sheet=None, en=None, es=None, *, check=None,
+                 recheck=None, rewrite=None):
+        self.fact_sheet = fact_sheet if fact_sheet is not None else base_fact_sheet()
+        self.en = en if en is not None else en_blocks()
+        self.es = es if es is not None else es_blocks()
+        self.check = check if check is not None else {"findings": []}
+        self.recheck = recheck if recheck is not None else {"findings": []}
+        self.rewrite = rewrite if rewrite is not None else {}
+        self.prompts = []
+        self.purposes = []
+        self.timeouts = []
+
+    def __call__(self, *, messages, payload=None, timeout=240.0, **kwargs):
+        prompt = messages[0]["content"]
+        self.prompts.append(prompt)
+        self.timeouts.append(timeout)
+        tag = prompt.split("]", 1)[0][1:]
+        self.purposes.append(tag)
+        if tag == "READ":
+            answer = self.fact_sheet
+        elif tag == "WRITE-EN+ES":
+            answer = {"en": self.en, "es": self.es}
+        elif tag == "WRITE-EN":
+            answer = {"en": self.en}
+        elif tag == "WRITE-ES":
+            answer = {"es": self.es}
+        elif tag == "CHECK":
+            answer = self.check
+        elif tag == "REWRITE":
+            answer = self.rewrite if callable(self.rewrite) is False else self.rewrite(prompt)
+        elif tag == "RECHECK":
+            answer = self.recheck
+        else:
+            raise AssertionError(f"unexpected prompt tag {tag!r}")
+        content = answer if isinstance(answer, str) else json.dumps(answer)
+        response = {"choices": [{"message": {"content": content}}]}
+        provider = SimpleNamespace(name="mock", model="mock-v4.1-flash")
+        return response, provider
+
+
+class ReadWriteCheckTests(unittest.TestCase):
+    def _run(self, mock_chat, inputs=None, ceiling=4000):
+        with patch.object(rwc.llm_chain, "chat", side_effect=mock_chat), \
+                patch.object(rwc.llm_chain, "output_ceiling", return_value=ceiling):
+            return rwc.run("via-55", _inputs=inputs or make_inputs())
+
+    def test_wrapped_decimal_quote_verifies_and_bad_quotes_drop(self):
+        raw = {
+            "size_m2": {
+                "value": [35.45, 98.49],
+                "basis": "interior",
+                "quotes": [_quote("35.4\n5 a 98.49")],
+            },
+            "property_type": {
+                "value": "Penthouse",
+                "quotes": [_quote("Penthouse inexistente")],
+            },
+            "total_units": {"value": 999, "quotes": [_quote("87 unidades")]},
+            "bathrooms": {"value": [1, 1], "quotes": [_quote("Banos: 1")]},
+        }
+        sources = [{
+            "document_id": SOURCE_ID, "name": "price.pdf", "type": "price_list",
+            "text": SOURCE_TEXT,
+        }]
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertEqual(verified["size_m2"]["value"], [35.45, 98.49])
+        self.assertEqual(verified["size_m2"]["basis"], "interior")
+        self.assertEqual(verified["bathrooms"]["value"], [1, 1])
+        self.assertIsNone(verified["property_type"])
+        self.assertIsNone(verified["total_units"])
+        reasons = {(item["field"], item["reason"]) for item in rejected}
+        self.assertTrue(any(field == "property_type" and "not found" in reason
+                            for field, reason in reasons))
+        self.assertTrue(any(field == "total_units" and "number 999" in reason
+                            for field, reason in reasons))
+
+    def test_quote_relocated_to_source_document_that_contains_it(self):
+        sources = [
+            {"document_id": "doc-a", "name": "spec.pdf", "type": "technical_specs",
+             "text": "Especificaciones tecnicas. Recamaras: 2."},
+            {"document_id": "doc-b", "name": "inventory.pdf", "type": "brochure",
+             "text": "MAIA Inventario: Departamento de 20 m2."},
+        ]
+        raw = {"size_m2": {"value": 20, "quotes": [_quote("20 m2", "doc-a")]}}
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertEqual(rejected, [])
+        quotes = verified["size_m2"]["quotes"]
+        self.assertEqual(quotes[0]["document_id"], "doc-b")
+        self.assertEqual(quotes[0]["relocated_from"], "doc-a")
+        self.assertEqual(quotes[0]["quote"], "20 m2")
+
+    def test_quote_absent_from_all_sources_still_rejected(self):
+        sources = [
+            {"document_id": "doc-a", "name": "spec.pdf", "type": "technical_specs",
+             "text": "Especificaciones tecnicas. Recamaras: 2."},
+            {"document_id": "doc-b", "name": "inventory.pdf", "type": "brochure",
+             "text": "MAIA Inventario: Departamento de 20 m2."},
+        ]
+        raw = {"size_m2": {
+            "value": 20, "quotes": [_quote("Departamento de 99 m2", "doc-a")]}}
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertIsNone(verified["size_m2"])
+        self.assertTrue(any("not found in document doc-a" in item["reason"]
+                            for item in rejected))
+
+    def test_quote_found_in_named_document_is_unchanged(self):
+        sources = [
+            {"document_id": "doc-a", "name": "spec.pdf", "type": "technical_specs",
+             "text": "Especificaciones tecnicas. Departamento de 20 m2."},
+            {"document_id": "doc-b", "name": "inventory.pdf", "type": "brochure",
+             "text": "MAIA Inventario: Departamento de 20 m2."},
+        ]
+        raw = {"size_m2": {"value": 20, "quotes": [_quote("20 m2", "doc-b")]}}
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertEqual(rejected, [])
+        quotes = verified["size_m2"]["quotes"]
+        self.assertEqual(quotes[0]["document_id"], "doc-b")
+        self.assertNotIn("relocated_from", quotes[0])
+
+    def test_amenity_attributed_to_another_development_is_dropped(self):
+        raw = {
+            "amenities": {
+                "value": [
+                    {"value": "alberca", "quotes": [_quote("alberca")]},
+                    {"value": "helipuerto",
+                     "quotes": [_quote("helipuerto en Proyecto Otro")]},
+                ],
+            },
+        }
+        sources = [{"document_id": SOURCE_ID, "text": SOURCE_TEXT}]
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertEqual(verified["amenities"]["value"], ["alberca"])
+        self.assertTrue(any(item.get("item") == "helipuerto"
+                            for item in rejected))
+
+    def test_null_fact_na_nd_and_bathrooms_single_value(self):
+        raw = {
+            "bathrooms": {"value": [1, 1], "quotes": [_quote("Banos: 1")]},
+            "bedrooms": {"value": [2, 3], "quotes": [_quote("87 unidades")]},
+        }
+        sources = [{"document_id": SOURCE_ID, "text": SOURCE_TEXT}]
+        verified, rejected = rwc.verify_fact_sheet(raw, sources)
+        self.assertIsNone(verified["size_m2"])
+        self.assertIsNone(verified["parking"])
+        self.assertIsNone(verified["bedrooms"])
+        self.assertTrue(rejected)
+        rows = rwc.render_spec_rows(verified)
+        en = {row["label"]: row["value"] for row in rows["en"]}
+        es = {row["label"]: row["value"] for row in rows["es"]}
+        self.assertEqual(en["Area"], "N/A")
+        self.assertEqual(es["Área"], "N/D")
+        self.assertEqual(en["Bathrooms"], "1")
+        self.assertEqual(es["Baños"], "1")
+        self.assertEqual(en["Garage Spaces"], "N/A")
+        self.assertEqual(es["Estacionamientos"], "N/D")
+        self.assertEqual(en["Delivery"], "N/A")
+        self.assertEqual(es["Entrega"], "N/D")
+        amenities_en = rwc._amenities_html(verified, rows, "en")
+        amenities_es = rwc._amenities_html(verified, rows, "es")
+        self.assertIn("N/A", amenities_en)
+        self.assertIn("N/D", amenities_es)
+
+    def test_code_number_check_flags_invented_number(self):
+        raw = {"size_m2": {"value": [35.45, 98.49], "quotes": [_quote("35.4\n5 a 98.49")]}}
+        verified, _ = rwc.verify_fact_sheet(
+            raw, [{"document_id": SOURCE_ID, "text": SOURCE_TEXT}])
+        bundle = {
+            "seo_title": "Via 55 | Condo",
+            "meta_description": "Via 55 is a condo.",
+            "intro_html": "<p>Via 55 is a condo.</p>",
+            "description_html": "<p>This home has 9876 m² of marble floors.</p>",
+            "es": {
+                "seo_title": "Via 55", "meta_description": "",
+                "intro_html": "<p>Via 55 es un departamento.</p>",
+                "description_html": "<p>Via 55 es un departamento.</p>",
+            },
+        }
+        identity = make_inputs()["identity"]
+        findings = rwc.code_number_findings(
+            bundle, verified, identity, make_inputs()["price_display"])
+        self.assertTrue(any(
+            item["block"] == "description_html" and "9876" in item["problem"]
+            for item in findings))
+
+    def test_run_clean_writer_prompt_has_no_documents_or_rejected_values(self):
+        raw = base_fact_sheet()
+        raw["amenities"] = {
+            "value": [
+                {"value": "alberca", "quotes": [_quote("alberca")]},
+                {"value": "REJECTED_AMENITY_XYZ",
+                 "quotes": [_quote("REJECTED_AMENITY_XYZ")]},
+            ],
+        }
+        mock = _ChatMock(fact_sheet=raw)
+        result = self._run(mock)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["model_calls"]["count"], 3)
+        self.assertTrue(any(item.get("item") == "REJECTED_AMENITY_XYZ"
+                            for item in result["rejected"]))
+        writer_prompts = [prompt for prompt, tag in zip(mock.prompts, mock.purposes)
+                          if tag.startswith("WRITE")]
+        self.assertEqual(len(writer_prompts), 1)
+        writer_prompt = writer_prompts[0]
+        self.assertNotIn("RAWDOC_ONLY_PASSAGE_XQZ", writer_prompt)
+        self.assertNotIn("REJECTED_AMENITY_XYZ", writer_prompt)
+        self.assertIn("alberca", writer_prompt)
+        # Verification used the wrapped decimal and the single bathroom.
+        self.assertEqual(result["verified_facts"]["size_m2"]["value"], [35.45, 98.49])
+        en_rows = {row["label"]: row["value"] for row in result["spec_rows"]["en"]}
+        self.assertEqual(en_rows["Bathrooms"], "1")
+        self.assertIn("Via 55", result["bundle"]["seo_title"])
+        self.assertIn("Alberca" if False else "alberca",
+                      result["bundle"]["amenities_html"])
+
+    def test_fact_suspicion_is_audited_only_and_causes_no_extra_call(self):
+        fact = {"findings": [{
+            "block": "description_html",
+            "sentence": "Via 55 is an 87-unit residential development in Playa del Carmen.",
+            "problem": "the factual area may be wrong",
+            "kind": "fact_suspicion",
+        }]}
+        mock = _ChatMock(check=fact)
+        result = self._run(mock)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["model_calls"]["count"], 3)
+        self.assertEqual(mock.purposes, ["READ", "WRITE-EN+ES", "CHECK"])
+        self.assertEqual(len(result["audit"]), 1)
+        self.assertEqual(result["audit"][0]["kind"], "fact_suspicion")
+        self.assertNotIn("REWRITE", mock.purposes)
+        self.assertEqual(result["removed_sentences"], [])
+
+    def test_sentence_still_flagged_after_rewrite_is_removed(self):
+        bad_sentence = "An invented sentence about marble floors."
+        description = ("<h2>Via 55</h2><p>Via 55 is an 87-unit development in "
+                       f"Playa del Carmen. {bad_sentence}</p>")
+        finding = {
+            "block": "description_html", "sentence": bad_sentence,
+            "problem": "unsupported sentence", "kind": "prose",
+        }
+        mock = _ChatMock(
+            en=en_blocks(description=description),
+            es=es_blocks(),
+            check={"findings": [finding]},
+            rewrite={"description_html": description},  # rewrite kept the sentence
+            recheck={"findings": [finding]},
+        )
+        result = self._run(mock)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["model_calls"]["count"], 5)
+        self.assertEqual(mock.purposes,
+                         ["READ", "WRITE-EN+ES", "CHECK", "REWRITE", "RECHECK"])
+        self.assertNotIn(bad_sentence, result["bundle"]["description_html"])
+        self.assertTrue(any(bad_sentence in item
+                            for item in result["removed_sentences"]))
+        self.assertTrue(any(item["block"] == "description_html"
+                            for item in result["removals"]))
+
+    def test_split_write_uses_six_calls_at_most(self):
+        bad_sentence = "An invented sentence about marble floors."
+        description = ("<h2>Via 55</h2><p>Via 55 is an 87-unit development in "
+                       f"Playa del Carmen. {bad_sentence}</p>")
+        finding = {
+            "block": "description_html", "sentence": bad_sentence,
+            "problem": "unsupported sentence", "kind": "prose",
+        }
+        mock = _ChatMock(
+            en=en_blocks(description=description),
+            es=es_blocks(),
+            check={"findings": [finding]},
+            rewrite={"description_html": description},
+            recheck={"findings": []},
+        )
+        result = self._run(mock, ceiling=1000)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["model_calls"]["count"], 6)
+        self.assertEqual(mock.purposes,
+                         ["READ", "WRITE-EN", "WRITE-ES", "CHECK",
+                          "REWRITE", "RECHECK"])
+
+    def test_rental_listing_refused_without_model_call(self):
+        mock = _ChatMock()
+        inputs = make_inputs(
+            listing_type="Rental",
+            rental=True,
+            identity={**make_inputs()["identity"], "listing_type": "Rental"},
+        )
+        result = self._run(mock, inputs=inputs)
+        self.assertEqual(result["status"], "refused")
+        self.assertTrue(any("rental" in error.casefold()
+                            for error in result["errors"]))
+        self.assertEqual(result["model_calls"]["count"], 0)
+        self.assertEqual(mock.prompts, [])
+
+    def test_module_performs_no_writes(self):
+        real_open = builtins.open
+        real_io_open = io.open
+
+        def guarded_open(file, mode="r", *args, **kwargs):
+            if any(flag in str(mode) for flag in ("w", "a", "x", "+")):
+                raise AssertionError(f"write-mode open attempted: {file} {mode}")
+            return real_open(file, mode, *args, **kwargs)
+
+        def guarded_io_open(file, mode="r", *args, **kwargs):
+            if any(flag in str(mode) for flag in ("w", "a", "x", "+")):
+                raise AssertionError(f"write-mode io.open attempted: {file} {mode}")
+            return real_io_open(file, mode, *args, **kwargs)
+
+        def forbidden_connect(*args, **kwargs):
+            raise AssertionError("run() opened sqlite inside the module")
+
+        mock = _ChatMock()
+        with patch.object(rwc.llm_chain, "chat", side_effect=mock), \
+                patch.object(rwc.llm_chain, "output_ceiling", return_value=4000), \
+                patch.object(builtins, "open", side_effect=guarded_open), \
+                patch.object(io, "open", side_effect=guarded_io_open), \
+                patch.object(sqlite3, "connect", side_effect=forbidden_connect):
+            result = rwc.run("via-55", _inputs=make_inputs())
+        self.assertEqual(result["status"], "ok", result["errors"])
+
+    def test_invalid_read_json_is_reasked_once_then_fails(self):
+        mock = _ChatMock(fact_sheet="not valid json")
+        result = self._run(mock)
+        self.assertEqual(result["status"], "failed")
+        self.assertIsNone(result["bundle"])
+        self.assertEqual(result["model_calls"]["count"], 2)
+        self.assertEqual(mock.purposes, ["READ", "READ"])  # mock tag ignores retry text
+        self.assertTrue(any("invalid JSON" in error for error in result["errors"]))
+
+    def test_load_inputs_readonly_orders_documents_and_filters(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "catalog.db"
+            price_txt = root / "price.txt"
+            brochure_txt = root / "brochure.txt"
+            price_txt.write_text("PRICE LIST 100 USD " + "x" * 40, encoding="utf-8")
+            brochure_txt.write_text("BROCHURE TEXT", encoding="utf-8")
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """CREATE TABLE developments (
+                   slug TEXT PRIMARY KEY, name TEXT, location TEXT, zone TEXT,
+                   status TEXT, property_type TEXT, price_range TEXT,
+                   listing_type TEXT)""")
+            conn.execute(
+                """CREATE TABLE documents (
+                   id INTEGER PRIMARY KEY, dev_slug TEXT, drive_file_id TEXT,
+                   drive_name TEXT, doc_type TEXT, doc_type_override TEXT,
+                   text_path TEXT, publicly_shareable INTEGER,
+                   relevance TEXT, is_real_estate INTEGER, md5 TEXT,
+                   modified_time TEXT)""")
+            conn.execute(
+                """CREATE TABLE publication_revisions (
+                   id INTEGER PRIMARY KEY, dev_slug TEXT, target TEXT,
+                   status TEXT, draft_revision INTEGER, payload_json TEXT,
+                   generated_content_json TEXT)""")
+            conn.execute(
+                "INSERT INTO developments VALUES (?,?,?,?,?,?,?,?)",
+                ("fixture", "Fixture", "Tulum", "Region 15", "Presale",
+                 "Condo", "$100,000 USD", "Presale"))
+            docs = [
+                ("b1", "brochure.pdf", "brochure", None, str(brochure_txt), 1, None, 1),
+                ("p1", "price.pdf", "price_list", None, str(price_txt), 1, None, 1),
+                ("bad1", "unshared.pdf", "price_list", None, str(price_txt), 0, None, 1),
+                ("bad2", "mismatch.pdf", "price_list", None, str(price_txt), 1, "mismatch", 1),
+                ("bad3", "notre.pdf", "brochure", None, str(price_txt), 1, None, 0),
+            ]
+            for idx, row in enumerate(docs, 1):
+                conn.execute(
+                    """INSERT INTO documents (id, dev_slug, drive_file_id,
+                       drive_name, doc_type, doc_type_override, text_path,
+                       publicly_shareable, relevance, is_real_estate, md5,
+                       modified_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (idx, "fixture", *row, None, None))
+            payload = {
+                "development": {"name": "Fixture", "location": "Tulum",
+                                "zone": "Region 15", "status": "Presale"},
+                "structured": {"currency": "USD", "price_range": "$100,000 USD",
+                               "listing_type": "Presale"},
+            }
+            generated = {"es": {"price_display": "$195,000 USD"}}
+            conn.execute(
+                """INSERT INTO publication_revisions
+                   (id, dev_slug, target, status, draft_revision, payload_json,
+                    generated_content_json)
+                   VALUES (1, ?, 'mcp', 'succeeded', 1, ?, ?)""",
+                ("fixture", json.dumps(payload), json.dumps(generated)))
+            conn.commit()
+            conn.close()
+
+            real_connect = sqlite3.connect
+            seen_uris = []
+
+            def guarded_connect(database, *args, **kwargs):
+                seen_uris.append(str(database))
+                if "mode=ro" not in str(database):
+                    raise AssertionError(f"non read-only sqlite connect: {database}")
+                return real_connect(database, *args, **kwargs)
+
+            with patch.object(rwc.config, "CATALOG_DB", db_path), \
+                    patch.object(rwc.wix_content, "listed_price_display",
+                                 return_value="$100,000 USD"), \
+                    patch.object(rwc.wix_content, "usd_price_display",
+                                 return_value="$100,000 USD"), \
+                    patch.object(sqlite3, "connect", side_effect=guarded_connect):
+                inputs = rwc.load_inputs("fixture")
+            self.assertTrue(any("mode=ro" in uri for uri in seen_uris))
+            # The frozen display on the latest revision wins over today's FX.
+            self.assertEqual(inputs["price_display"], "$195,000 USD")
+            self.assertEqual(inputs["identity"]["city"], "Tulum")
+            names = [source["drive_name"] for source in inputs["sources"]]
+            self.assertEqual(names, ["price.pdf", "brochure.pdf"])
+            self.assertEqual(inputs["source_stats"]["document_count"], 2)
+            self.assertFalse(inputs["source_stats"]["truncated"])
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "UPDATE publication_revisions SET generated_content_json=NULL")
+            conn.commit()
+            conn.close()
+            with patch.object(rwc.config, "CATALOG_DB", db_path), \
+                    patch.object(rwc.wix_content, "listed_price_display",
+                                 return_value="$194,000 USD"), \
+                    patch.object(rwc.wix_content, "usd_price_display",
+                                 return_value="$194,000 USD"):
+                fallback = rwc.load_inputs("fixture")
+            self.assertEqual(fallback["price_display"], "$194,000 USD")
+
+    def test_readable_document_rule_and_priority_order(self):
+        rows = [
+            {"drive_file_id": "a", "drive_name": "unshared.pdf", "doc_type": "price_list",
+             "publicly_shareable": 0, "text_path": "/nonexistent"},
+            {"drive_file_id": "b", "drive_name": "mismatch.pdf", "doc_type": "price_list",
+             "publicly_shareable": 1, "relevance": "mismatch"},
+            {"drive_file_id": "c", "drive_name": "notreal.pdf", "doc_type": "brochure",
+             "publicly_shareable": 1, "is_real_estate": 0},
+        ]
+        sources, stats = rwc._read_sources_from_rows("x", rows)
+        self.assertEqual(sources, [])
+        self.assertEqual(stats["document_count"], 0)
+
+
+    def test_delivery_shape_verifies_renders_en_es_and_accepts_old_string(self):
+        source_text = (
+            "Entrega Verano 2025. Entrega DIC 2027. Entrega Q4 2027. "
+            "Delivery 2026. Entrega inmediata. MAYO 2027.")
+        sources = [{"document_id": SOURCE_ID, "text": source_text}]
+        cases = [
+            (
+                {"immediate": False, "year": 2027, "month": 12,
+                 "quarter": None, "season": None},
+                "DIC 2027",
+                {"immediate": False, "year": 2027, "month": 12,
+                 "quarter": None, "season": None},
+                "December 2027", "diciembre 2027",
+            ),
+            (
+                {"immediate": False, "year": 2027, "month": None,
+                 "quarter": 4, "season": None},
+                "Q4 2027",
+                {"immediate": False, "year": 2027, "month": None,
+                 "quarter": 4, "season": None},
+                "Q4 2027", "4T 2027",
+            ),
+            (
+                {"immediate": False, "year": 2025, "month": None,
+                 "quarter": None, "season": "summer"},
+                "Verano 2025",
+                {"immediate": False, "year": 2025, "month": None,
+                 "quarter": None, "season": "summer"},
+                "Summer 2025", "verano 2025",
+            ),
+            (
+                {"immediate": False, "year": 2026, "month": None,
+                 "quarter": None, "season": None},
+                "Delivery 2026",
+                {"immediate": False, "year": 2026, "month": None,
+                 "quarter": None, "season": None},
+                "2026", "2026",
+            ),
+            (
+                {"immediate": True, "year": None, "month": None,
+                 "quarter": None, "season": None},
+                "Entrega inmediata",
+                {"immediate": True, "year": None, "month": None,
+                 "quarter": None, "season": None},
+                "Immediate", "Inmediata",
+            ),
+            (
+                "2027-05",
+                "MAYO 2027",
+                {"immediate": False, "year": 2027, "month": 5,
+                 "quarter": None, "season": None},
+                "May 2027", "mayo 2027",
+            ),
+        ]
+        for raw_value, quote_text, expected_shape, en_text, es_text in cases:
+            verified, rejected = rwc.verify_fact_sheet(
+                {"delivery": {"value": raw_value,
+                              "quotes": [_quote(quote_text)]}},
+                sources,
+            )
+            self.assertEqual(rejected, [], (raw_value, rejected))
+            self.assertEqual(verified["delivery"]["value"], expected_shape)
+            facts = {"delivery": verified["delivery"]}
+            rows = rwc.render_spec_rows(facts)
+            en = {row["label"]: row["value"] for row in rows["en"]}
+            es = {row["label"]: row["value"] for row in rows["es"]}
+            self.assertEqual(en["Delivery"], en_text)
+            self.assertEqual(es["Entrega"], es_text)
+            view = rwc._unverified_rejected_defaults(facts)
+            self.assertEqual(view["delivery"], {"en": en_text, "es": es_text})
+            writer_prompt = rwc._write_prompt({}, None, facts, ["en", "es"])
+            self.assertIn(en_text, writer_prompt)
+            self.assertIn(es_text, writer_prompt)
+
+    def test_delivery_rejects_missing_year_immediacy_or_invalid_shape(self):
+        sources = [{"document_id": SOURCE_ID,
+                    "text": "Delivery 2026. Entrega inmediata. DIC 2027."}]
+        base = {"immediate": False, "year": 2027, "month": None,
+                "quarter": None, "season": None}
+        verified, rejected = rwc.verify_fact_sheet(
+            {"delivery": {"value": base,
+                          "quotes": [_quote("Delivery 2026")]}}, sources)
+        self.assertIsNone(verified["delivery"])
+        self.assertIn("number 2027 not in any valid quote",
+                      rejected[0]["reason"])
+        verified, rejected = rwc.verify_fact_sheet(
+            {"delivery": {"value": {"immediate": True, "year": None,
+                                    "month": None, "quarter": None,
+                                    "season": None},
+                          "quotes": [_quote("Delivery 2026")]}}, sources)
+        self.assertIsNone(verified["delivery"])
+        self.assertIn("immediate", rejected[0]["reason"].casefold())
+        verified, rejected = rwc.verify_fact_sheet(
+            {"delivery": {"value": {"immediate": False, "year": 2027,
+                                    "month": 13, "quarter": None,
+                                    "season": None},
+                          "quotes": [_quote("DIC 2027")]}}, sources)
+        self.assertIsNone(verified["delivery"])
+        self.assertIn("month 13 out of range", rejected[0]["reason"])
+
+    def test_parking_is_per_unit_guard_and_basis_note(self):
+        source_text = ("2 cajones por unidad. 44 cajones en total. "
+                       "14 a 42 cajones. 12 cajones.")
+        sources = [{"document_id": SOURCE_ID, "text": source_text}]
+        verified, rejected = rwc.verify_fact_sheet({
+            "parking": {
+                "value": [2, 2], "basis": "per_unit",
+                "quotes": [_quote("2 cajones por unidad")],
+            },
+        }, sources)
+        self.assertEqual(rejected, [])
+        self.assertEqual(verified["parking"]["value"], [2, 2])
+        self.assertEqual(verified["parking"]["basis"], "per_unit")
+        view = rwc._unverified_rejected_defaults(verified)
+        self.assertEqual(view["parking_basis"], "per_unit")
+        rows = rwc.render_spec_rows(verified)
+        en = {row["label"]: row["value"] for row in rows["en"]}
+        self.assertEqual(en["Garage Spaces"], "2")
+
+        for value, quote_text in (
+            ([44, 44], "44 cajones en total"),
+            ([14, 42], "14 a 42 cajones"),
+            ([12, 12], "12 cajones"),
+        ):
+            verified, rejected = rwc.verify_fact_sheet({
+                "parking": {"value": value, "basis": "total",
+                            "quotes": [_quote(quote_text)]},
+            }, sources)
+            self.assertIsNone(verified["parking"])
+            self.assertTrue(any(
+                item["field"] == "parking"
+                and "not a per-unit count" in item["reason"]
+                for item in rejected), rejected)
+            rows = rwc.render_spec_rows(verified)
+            en = {row["label"]: row["value"] for row in rows["en"]}
+            self.assertEqual(en["Garage Spaces"], "N/A")
+
+    def test_read_prompt_states_delivery_parking_and_lot_area_rules(self):
+        prompt = rwc._read_prompt("Example", [{
+            "document_id": SOURCE_ID, "drive_name": "doc.pdf",
+            "doc_type": "brochure", "prompt_text": "source text",
+        }])
+        self.assertIn('"quarter": 1-4', prompt)
+        self.assertIn('"season": "spring"|"summer"|"autumn"|"winter"', prompt)
+        self.assertIn("most precise the source gives, never more", prompt)
+        self.assertIn("assigned per unit", prompt)
+        self.assertIn("Building-wide or total project parking counts", prompt)
+        self.assertIn("not this field", prompt)
+        self.assertIn("parking also has a \"basis\" note", prompt)
+        self.assertIn("lot_area_m2 is the land/lot area of an individual "
+                      "house, villa or lot unit", prompt)
+        self.assertIn("whole condominium project", prompt)
+
+    def test_delivery_plain_strings_parse_to_shape(self):
+        source_text = (
+            "Entrega: dic-2027. Fin de obra 15/11/2027. Q4 2027. "
+            "Verano 2025. Delivery 2026. Entrega inmediata. 2027-12. "
+            "Dec-2027. 4T 2027. Otoño 2026. 15 de noviembre de 2027.")
+        sources = [{"document_id": SOURCE_ID, "text": source_text}]
+        cases = [
+            ("2027-12", "2027-12", 2027, 12, None, None, False),
+            ("dic-2027", "dic-2027", 2027, 12, None, None, False),
+            ("Dec-2027", "Dec-2027", 2027, 12, None, None, False),
+            ("Q4 2027", "Q4 2027", 2027, None, 4, None, False),
+            ("4T 2027", "4T 2027", 2027, None, 4, None, False),
+            ("Verano 2025", "Verano 2025", 2025, None, None, "summer", False),
+            ("Otoño 2026", "Otoño 2026", 2026, None, None, "autumn", False),
+            ("2026", "Delivery 2026", 2026, None, None, None, False),
+            ("Inmediata", "Entrega inmediata", None, None, None, None, True),
+            ("15/11/2027", "15/11/2027", 2027, 11, None, None, False),
+            ("15 de noviembre de 2027", "15 de noviembre de 2027",
+             2027, 11, None, None, False),
+        ]
+        for (raw_value, quote_text, year, month, quarter, season,
+             immediate) in cases:
+            verified, rejected = rwc.verify_fact_sheet(
+                {"delivery": {"value": raw_value,
+                              "quotes": [_quote(quote_text)]}},
+                sources,
+            )
+            self.assertEqual(rejected, [], (raw_value, rejected))
+            self.assertEqual(verified["delivery"]["value"], {
+                "immediate": immediate, "year": year, "month": month,
+                "quarter": quarter, "season": season,
+            }, raw_value)
+
+    def test_read_prompt_has_delivery_example_area_and_bathroom_rules(self):
+        prompt = rwc._read_prompt("Example", [{
+            "document_id": SOURCE_ID, "drive_name": "doc.pdf",
+            "doc_type": "brochure", "prompt_text": "source text",
+        }])
+        self.assertIn(
+            '{"delivery": {"value": {"immediate": false, "year": 2027, '
+            '"month": 12, "quarter": null, "season": null}, "quotes":',
+            prompt)
+        self.assertIn("handover/completion date", prompt)
+        self.assertIn("not a sales start or construction start date", prompt)
+        self.assertIn("interior_m2", prompt)
+        self.assertIn("TOTAL area per unit including terraces/balconies", prompt)
+        self.assertIn("Exclude commercial locales, common areas, lots", prompt)
+        self.assertIn("never be used for the Area row", prompt)
+        self.assertIn("baño, baños, ½ baño, medio baño", prompt)
+        self.assertIn("Half baths count as 0.5", prompt)
+        self.assertIn("shortest exact passage", prompt)
+        self.assertIn("character-for-character", prompt)
+
+    def test_interior_m2_is_separate_from_total_area_row(self):
+        source_text = (
+            "Total: 88.39 a 191.51 m2. Interior: 49.04 a 97.42 m2.")
+        sources = [{"document_id": SOURCE_ID, "text": source_text}]
+        verified, rejected = rwc.verify_fact_sheet({
+            "size_m2": {
+                "value": [88.39, 191.51], "basis": "total",
+                "quotes": [_quote("Total: 88.39 a 191.51 m2")],
+            },
+            "interior_m2": {
+                "value": [49.04, 97.42],
+                "quotes": [_quote("Interior: 49.04 a 97.42 m2")],
+            },
+        }, sources)
+        self.assertEqual(rejected, [])
+        self.assertEqual(verified["size_m2"]["value"], [88.39, 191.51])
+        self.assertEqual(verified["size_m2"]["basis"], "total")
+        self.assertEqual(verified["interior_m2"]["value"], [49.04, 97.42])
+        rows = rwc.render_spec_rows(verified)
+        en = {row["label"]: row["value"] for row in rows["en"]}
+        self.assertEqual(en["Area"], "88.39–191.51 m²")
+        self.assertNotIn("49.04", en["Area"])
+        view = rwc._unverified_rejected_defaults(verified)
+        self.assertEqual(view["interior_m2"], [49.04, 97.42])
+        writer_prompt = rwc._write_prompt({}, None, verified, ["en", "es"])
+        self.assertIn("interior_m2", writer_prompt)
+        self.assertIn("49.04", writer_prompt)
+
+    def test_bathrooms_half_bath_verification_and_raw_read_saved(self):
+        source_text = (
+            "Tipologia B: 2 recámaras, 2 baños y medio. "
+            "Estudio: ½ baño. Otro: 1 ½ baño.")
+        sources = [{"document_id": SOURCE_ID, "text": source_text}]
+        for value, quote_text in (
+            ([2.5, 2.5], "2 baños y medio"),
+            ([0.5, 0.5], "½ baño"),
+            ([1.5, 1.5], "1 ½ baño"),
+        ):
+            verified, rejected = rwc.verify_fact_sheet({
+                "bathrooms": {"value": value, "quotes": [_quote(quote_text)]},
+            }, sources)
+            self.assertEqual(rejected, [], (value, rejected))
+            self.assertEqual(verified["bathrooms"]["value"], value)
+
+        raw = base_fact_sheet()
+        raw["bathrooms"] = {
+            "value": [1, 2],
+            "quotes": [_quote("Banos: 1 o 2 (paraphrased)")],
+        }
+        result = self._run(_ChatMock(fact_sheet=raw))
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertTrue(any(item.get("field") == "bathrooms"
+                            for item in result["rejected"]))
+        self.assertIn("bathrooms", result["raw_read"])
+        self.assertIn("Banos: 1 o 2 (paraphrased)", result["raw_read"])
+
+    def test_dry_run_repeat_writes_run_files_and_stability(self):
+        script_path = (Path(__file__).resolve().parent.parent
+                       / "scripts" / "dry_run_read_write_check.py")
+        spec = importlib.util.spec_from_file_location(
+            "dry_run_read_write_check_repeat_test", script_path)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+
+        def result(area, bathrooms):
+            return {
+                "slug": "repeat-slug", "status": "ok",
+                "spec_rows": {
+                    "en": [
+                        {"label": "Area", "value": area},
+                        {"label": "Bathrooms", "value": bathrooms},
+                    ],
+                    "es": [],
+                },
+                "errors": [],
+                "model_calls": {"count": 3, "provider": None,
+                                "providers": [], "durations": [],
+                                "calls": []},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            stdout = io.StringIO()
+            with patch.object(script.rwc, "run",
+                              side_effect=[
+                                  result("50–100 m²", "1"),
+                                  result("60–100 m²", "1"),
+                              ]), \
+                    patch.object(script, "load_current",
+                                 return_value={"available": False,
+                                               "note": "none"}), \
+                    redirect_stdout(stdout):
+                status = script.main([
+                    "--slugs", "repeat-slug", "--out", str(out_dir),
+                    "--repeat", "2", "--parallel", "1"])
+            self.assertEqual(status, 0)
+            self.assertTrue((out_dir / "repeat-slug.run1.json").exists())
+            self.assertTrue((out_dir / "repeat-slug.run2.json").exists())
+            self.assertFalse((out_dir / "repeat-slug.json").exists())
+            stability = json.loads(
+                (out_dir / "stability.json").read_text(encoding="utf-8"))
+            entry = stability["repeat-slug"]
+            self.assertEqual(entry["runs"], 2)
+            self.assertTrue(entry["status"]["agree"])
+            self.assertEqual(entry["spec_fields"]["Area"]["values"],
+                             ["50–100 m²", "60–100 m²"])
+            self.assertFalse(entry["spec_fields"]["Area"]["agree"])
+            self.assertEqual(entry["spec_fields"]["Bathrooms"]["values"],
+                             ["1", "1"])
+            self.assertTrue(entry["spec_fields"]["Bathrooms"]["agree"])
+            self.assertFalse(entry["all_spec_fields_agree"])
+
+    def test_decimal_comma_and_dot_number_readings_match_quotes(self):
+        self.assertEqual(rwc._to_float("53,81"), 53.81)
+        self.assertEqual(rwc._to_float("1,250"), 1250)
+        self.assertEqual(rwc._to_float("1.250,50"), 1250.5)
+        self.assertEqual(rwc._to_float("120.27"), 120.27)
+        self.assertEqual(rwc._numbers_in("1.250,50"), [1250.5])
+        source_text = ("Área 53,81 m2. Otra 1,250 m2. "
+                       "Otra 1.250,50 m2. Otra 120.27 m2.")
+        sources = [{"document_id": SOURCE_ID, "text": source_text}]
+        cases = [
+            ([53.81, 53.81], "53,81 m2"),
+            ([1250, 1250], "1,250 m2"),
+            ([1.25, 1.25], "1,250 m2"),
+            ([1250.5, 1250.5], "1.250,50 m2"),
+            ([120.27, 120.27], "120.27 m2"),
+        ]
+        for value, quote_text in cases:
+            verified, rejected = rwc.verify_fact_sheet({
+                "size_m2": {"value": value, "basis": "total",
+                            "quotes": [_quote(quote_text)]},
+            }, sources)
+            self.assertEqual(rejected, [], (value, quote_text, rejected))
+            self.assertEqual(verified["size_m2"]["value"], value)
+
+    def test_model_calls_request_extended_timeout(self):
+        mock = _ChatMock()
+        result = self._run(mock)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertGreaterEqual(rwc.MODEL_TIMEOUT_S, 600.0)
+        self.assertEqual(mock.timeouts,
+                         [rwc.MODEL_TIMEOUT_S] * result["model_calls"]["count"])
+
+    def test_dry_run_prints_last_provider_error_and_overwrites_result(self):
+        script_path = (Path(__file__).resolve().parent.parent
+                       / "scripts" / "dry_run_read_write_check.py")
+        spec = importlib.util.spec_from_file_location(
+            "dry_run_read_write_check_test", script_path)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        message = (
+            "read model unavailable: every provider in the chain refused:\n"
+            "  commandcode: 429 insufficient_quota\n"
+            "  opencode: ReadTimeout: read timeout=240.0"
+        )
+        result = {
+            "slug": "slow-slug", "status": "failed", "identity": None,
+            "price_display": None, "sources": None, "source_truncation": None,
+            "verified_facts": None, "rejected": [], "bundle": None,
+            "spec_rows": None, "findings": [], "removed_sentences": [],
+            "removals": [], "audit": [], "errors": [message],
+            "model_calls": {"count": 1, "provider": None, "providers": [],
+                            "durations": [], "calls": []},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            target = out_dir / "slow-slug.json"
+            target.write_text(json.dumps({"status": "old"}), encoding="utf-8")
+            stdout = io.StringIO()
+            with patch.object(script.rwc, "run", return_value=result), \
+                    patch.object(script, "load_current",
+                                 return_value={"available": False,
+                                               "note": "none"}), \
+                    redirect_stdout(stdout):
+                status = script.main(["--slugs", "slow-slug",
+                                      "--out", str(out_dir)])
+            self.assertEqual(status, 0)
+            saved = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "failed")
+            self.assertEqual(saved["errors"], [message])
+            output = stdout.getvalue()
+            self.assertIn("last_error=opencode: ReadTimeout: read timeout=240.0",
+                          output)
+
+
+if __name__ == "__main__":
+    unittest.main()
