@@ -71,6 +71,9 @@ document's own names to these types.
   - the size range;
   - the number of priced units;
   - the currency as printed.
+- The per-type figures cover the units the list prices and does not mark as sold
+  or reserved. When the list shows status only by colour, they cover every priced
+  unit, and the record says so.
 - Code computes the price per m² at both ends from those price/size pairs.
 - The development's min/max is taken across its unit types.
 - The list's date is the date printed on it (quoted). If none is printed, it is
@@ -141,6 +144,7 @@ For scale, from the unit benchmark (list price per price-list page):
 | Watch | The scanner runs about every 3 hours and detects added, changed and removed files: 100 documents were added in the last 7 days, across 31 developments. It reads changed documents inline, and one of today's runs died on a long read. On every change it also queues a republish of the whole listing, which re-reads all of the development's documents and refreshes the investment brief. In 14 days that came to 88 automatic updates, 42 publications, 152 listing reviews and 98 Wix syncs. This is where the money went. |
 | Read | There are 3,626 relevant documents (images and videos excluded); 2,852 have text and 2,664 have a reading. The readings come from the old, unversioned extractor and carry no quotes. Readings of removed documents are deleted correctly. |
 | Prices | 442 developments have a price list. The per-type min/max price this plan needs is stored nowhere: there is one median price/m² per type and one range string per development. 501 price rows come from lists no longer in Drive and are still served. The development price prefers USD lists, and ties go to the oldest. woha's range (5.91–10.5M MXN) is a misread of its current image-only list, which actually says 10.65–24.19M. Of the newest list per development, 118 are image-only. By Drive date, 327 are older than 90 days and 166 older than a year. |
+| Document text | `extractor.extract_text` deliberately discards the PDF text layer of every price list and sends the list to OCR instead. When OCR returns nothing, the list has no text and falls to the vision path. That is how woha's list, which has its prices as plain text, was misread. 82 price PDFs have a text layer the pipeline never stored. The genuinely image-only price documents are 88 image files and 30 scanned PDFs. |
 | Price readers | Three readers read the same lists: `extract_info` (range), `price_sqm` (a 3-question call with a vision fallback) and `read_write_check` (availability snapshot). |
 | Listings | The old review loop is out of the live path but still in the code. The new `read_write_check` flow is live. 311 of the 319 published listings came from the old flow. This is website work, parked by this plan. |
 | Code | 190 commits on `p4-city-guides-editorial`, not merged or pushed. |
@@ -200,9 +204,12 @@ reading. The owner may spot-check any of them.
 
 ### Step 2 — The price reader, scored on the reference set
 
+- Keep every PDF's own text layer, extracted with its layout and at no cost. Never
+  discard it in favour of OCR. Re-extract the text of the 82 price PDFs that lost
+  it. No model is involved.
 - One reader handles `price_list` and `availability_map` documents.
-  - **Input:** the document text, or page images when the document has no usable
-    text.
+  - **Input:** the PDF's text layer. Page images are used only for image files
+    and scanned PDFs that have no text layer.
   - **Output:** the per-type figures in §3, the printed date with its quote, and
     the availability basis. Every figure carries a quote (text) or a page number
     (image).
@@ -234,8 +241,9 @@ and time. The budget is under $2.
 
 ### Step 3 — Read the newest list of every development
 
-- Read once, and only the newest current list per development: 442 documents,
-  about 128 of them needing images.
+- Read once, and only the newest current list per development: 442 documents.
+  369 of them have text (55 of those only after the text layer is recovered), and
+  73 need images (39 image files and 34 scanned PDFs).
 - The expected cost is about $5–8 at list price. That is above the daily cap, so
   the exact estimate is shown before it runs, and it runs only after approval.
 
