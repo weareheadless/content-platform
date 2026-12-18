@@ -673,6 +673,8 @@ def init_db() -> None:
             size_m2_max     REAL,
             notes           TEXT,
             source_md5      TEXT,
+            type_ranges_json TEXT,
+            units_json      TEXT,
             created_at      TEXT NOT NULL,
             updated_at      TEXT NOT NULL,
             PRIMARY KEY (dev_slug, drive_file_id)
@@ -704,6 +706,8 @@ def init_db() -> None:
             size_m2_max     REAL,
             notes           TEXT,
             source_md5      TEXT,
+            type_ranges_json TEXT,
+            units_json      TEXT,
             captured_at     TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_psqmhist_dev ON price_sqm_history(dev_slug, captured_at);
@@ -1637,6 +1641,16 @@ def init_db() -> None:
         conn.execute("ALTER TABLE price_sqm_history ADD COLUMN size_m2_min REAL")
     if "size_m2_max" not in pshcols:
         conn.execute("ALTER TABLE price_sqm_history ADD COLUMN size_m2_max REAL")
+    if "type_ranges_json" not in pscols:
+        conn.execute("ALTER TABLE price_sqm ADD COLUMN type_ranges_json TEXT")
+    if "units_json" not in pscols:
+        conn.execute("ALTER TABLE price_sqm ADD COLUMN units_json TEXT")
+    if "type_ranges_json" not in pshcols:
+        conn.execute(
+            "ALTER TABLE price_sqm_history ADD COLUMN type_ranges_json TEXT")
+    if "units_json" not in pshcols:
+        conn.execute(
+            "ALTER TABLE price_sqm_history ADD COLUMN units_json TEXT")
 
     # Listing price history: whether a point was computed from transcribed
     # unit rows or estimated by the model. Rows written before this column
@@ -5235,13 +5249,16 @@ def upsert_price_sqm(dev_slug: str, drive_file_id: str, currency: str | None,
                      values: dict, notes: str | None = None,
                      source_md5: str | None = None,
                      size_m2_min: float | None = None,
-                     size_m2_max: float | None = None) -> None:
+                     size_m2_max: float | None = None,
+                     type_ranges_json: str | None = None,
+                     units_json: str | None = None) -> None:
     """Upsert the CURRENT price/sqm state for a price list.
 
     `values` maps unit-type keys (studio, 1_bed, 2_bed, 3_bed, 4_bed,
     penthouse, villa) to a price/sqm number or None. Surface values are
-    optional and stored as a normalized min/max unit range. This is the
-    "latest" row the MCP serves.
+    optional and stored as a normalized min/max unit range. `type_ranges_json`
+    and `units_json` hold the per-type min/max price/size envelope and the
+    transcribed unit rows. This is the "latest" row the MCP serves.
     """
     conn = get_conn()
     now = _now()
@@ -5251,11 +5268,12 @@ def upsert_price_sqm(dev_slug: str, drive_file_id: str, currency: str | None,
         size_m2_max = size_m2_min
     cols = ["dev_slug", "drive_file_id", "currency", "notes", "source_md5",
             "created_at", "updated_at"] + PRICE_SQM_COLUMNS + [
-                "size_m2_min", "size_m2_max"]
+                "size_m2_min", "size_m2_max",
+                "type_ranges_json", "units_json"]
     # Build values from the canonical unit-type keys.
     row = [dev_slug, drive_file_id, currency, notes, source_md5, now, now]
     row += _psqm_row(values)
-    row += [size_m2_min, size_m2_max]
+    row += [size_m2_min, size_m2_max, type_ranges_json, units_json]
     placeholders = ",".join("?" for _ in cols)
     updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in
                         ("dev_slug", "drive_file_id", "created_at",
@@ -5300,7 +5318,9 @@ def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
                               source_md5: str | None = None,
                               captured_at: str | None = None,
                               size_m2_min: float | None = None,
-                              size_m2_max: float | None = None) -> None:
+                              size_m2_max: float | None = None,
+                              type_ranges_json: str | None = None,
+                              units_json: str | None = None) -> None:
     """Append a price/sqm snapshot to history (for charts / quant analysis).
 
     Callers decide whether a snapshot is warranted (e.g. only when the value
@@ -5315,11 +5335,12 @@ def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
         size_m2_max = size_m2_min
     cols = ["dev_slug", "dev_name", "drive_file_id", "zone", "location",
             "currency", "notes", "source_md5", "captured_at"] + PRICE_SQM_COLUMNS + [
-                "size_m2_min", "size_m2_max"]
+                "size_m2_min", "size_m2_max",
+                "type_ranges_json", "units_json"]
     row = [dev_slug, dev_name, drive_file_id, zone, location, currency, notes,
            source_md5, now]
     row += _psqm_row(values)
-    row += [size_m2_min, size_m2_max]
+    row += [size_m2_min, size_m2_max, type_ranges_json, units_json]
     placeholders = ",".join("?" for _ in cols)
     conn.execute(
         f"INSERT INTO price_sqm_history ({','.join(cols)}) VALUES ({placeholders})",

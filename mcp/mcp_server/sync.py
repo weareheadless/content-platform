@@ -345,6 +345,8 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
             pps=effective_pps,
             notes=normalized.get("notes"), source_md5=doc.get("md5"),
             size_m2_min=effective_size_min, size_m2_max=effective_size_max,
+            type_ranges_json=price_sqm.encode_type_ranges(normalized),
+            units_json=price_sqm.encode_units(normalized),
         )
 
     if prev is None:
@@ -498,12 +500,14 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
         if override_vision:
             log.info(f"[{slug}] marker + PDF present — one-time vision price attempt: {doc.get('drive_name')}")
             result = price_sqm._extract_price_data_via_vision(
-                dev.get("name") or slug, local_path)
+                dev.get("name") or slug, local_path,
+                dev_slug=slug, drive_file_id=doc.get("drive_file_id"))
             used_vision = True
         else:
             result = price_sqm._extract_price_sqm_with_fallback(
                 dev.get("name") or slug, slug, text_path or "", extra_docs,
                 pdf_path=local_path,
+                drive_file_id=doc.get("drive_file_id"),
             )
             # The fallback goes to vision when the text file is missing OR when
             # the text path yielded no price data but a PDF exists (image-only

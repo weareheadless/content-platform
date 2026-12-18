@@ -882,7 +882,7 @@ class PriceDataBudgetTest(unittest.TestCase):
         provider.name = "commandcode"
         provider.model = "deepseek"
 
-        def fake_chat(*, messages, payload, timeout):
+        def fake_chat(*, messages, payload, timeout, **_metadata):
             budgets.append(payload["max_tokens"])
             return ({"choices": [{"message": {"content": ""},
                                   "finish_reason": "length"}]}, provider)
@@ -975,7 +975,11 @@ class VisionPriceDataFallbackTest(unittest.TestCase):
             with mock.patch.object(
                 price_sqm, "extract_price_data",
                 return_value={"price_range": "x", "currency": "MXN",
-                              "price_per_sqm": {}, "notes": ""}), \
+                              "units": [
+                                  ["A", "1_bed", 2_000_000, 80, "available"]
+                              ],
+                              "price_per_sqm": {"1_bed": 25000},
+                              "notes": ""}), \
                  mock.patch.object(price_sqm, "_extract_price_data_via_vision") as m:
                 result = price_sqm._extract_price_sqm_with_fallback(
                     "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))

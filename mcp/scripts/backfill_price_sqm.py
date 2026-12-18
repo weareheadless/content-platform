@@ -67,6 +67,7 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
         result = price_sqm._extract_price_sqm_with_fallback(
             dev.get("name") or slug, slug, text_path, extra_docs,
             pdf_path=doc.get("local_path"),
+            drive_file_id=doc.get("drive_file_id"),
         )
         if result:
             # Reuse the currency already detected by the main extraction for
@@ -91,6 +92,8 @@ def backfill_dev(dev: dict, force: bool = False) -> int:
                 notes=result.get("notes"), source_md5=doc.get("md5"),
                 size_m2_min=result.get("size_m2_min"),
                 size_m2_max=result.get("size_m2_max"),
+                type_ranges_json=price_sqm.encode_type_ranges(result),
+                units_json=price_sqm.encode_units(result),
             )
             done += 1
             log.info(f"[{slug}] price/sqm: {result.get('price_per_sqm')}")
@@ -177,6 +180,8 @@ def backfill_sizes_dev(dev: dict, force: bool = False) -> int:
             currency=data.get("currency"), pps=values, notes=notes,
             source_md5=doc.get("md5"),
             size_m2_min=data["size_m2_min"], size_m2_max=data["size_m2_max"],
+            type_ranges_json=price_sqm.encode_type_ranges(data),
+            units_json=price_sqm.encode_units(data),
         )
         done += 1
         log.info(

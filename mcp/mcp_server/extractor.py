@@ -3,21 +3,22 @@
 MCP Catalog — text extraction.
 
 Strategy (cheap-first):
-  1. PyMuPDF text-layer extraction (free) — most brochures have a text layer.
-  2. If extracted text is too sparse (< TEXT_MIN_CHARS), OCR the first
-      OCR_MAX_PAGES pages through the configured vision provider (Entrim/Qwen
-      by default).
+  1. Layout-preserved text-layer extraction (free) for every PDF, price lists
+     included: `pdftotext -layout`, falling back to PyMuPDF `sort=True`.
+  2. Only if that layer is too sparse (< TEXT_MIN_CHARS), OCR the first
+      OCR_MAX_PAGES pages through the configured vision provider.
 
 OCR is implemented as a provider-neutral OpenAI-compatible call: render pages
 to images with poppler (pdftoppm), send them to the configured vision model,
-and parse the markdown output. OpenRouter is used only when explicitly
-selected as the MCP vision provider.
+and parse the markdown output. Every model call goes through the host
+`llm_chain`.
 """
 import io
 import logging
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -58,6 +59,41 @@ def extract_text_fitz(pdf_path: Path, max_pages: int | None = None) -> str:
     return "\n".join(chunks)
 
 
+def extract_text_layout(pdf_path: Path, max_pages: int | None = None) -> str:
+    """Extract a PDF's text layer with its table layout preserved.
+
+    Uses ``pdftotext -layout`` when the binary is available (keeps columns and
+    rows on their lines, which is what price-list tables need) and PyMuPDF
+    with ``sort=True`` otherwise. Returns '' when no text layer can be read.
+    """
+    max_pages = max_pages or config.TEXT_MAX_PAGES
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        cmd = [pdftotext, "-layout", "-f", "1", "-l", str(max_pages),
+               str(pdf_path), "-"]
+        try:
+            completed = subprocess.run(
+                cmd, check=True, capture_output=True, timeout=120,
+            )
+            return completed.stdout.decode("utf-8", errors="ignore")
+        except Exception as e:
+            log.warning(f"pdftotext extraction failed for {pdf_path.name}: {e}")
+            return ""
+    try:
+        import fitz  # PyMuPDF
+        doc = fitz.open(str(pdf_path))
+        chunks: list[str] = []
+        for i, page in enumerate(doc):
+            if i >= max_pages:
+                break
+            chunks.append(page.get_text(sort=True))
+        doc.close()
+        return "\n".join(chunks)
+    except Exception as e:
+        log.warning(f"fitz layout extraction failed for {pdf_path.name}: {e}")
+    return ""
+
+
 # ── Streaming chat helper ──────────────────────────────────────────────────
 
 def chat_completion(messages: list, model: str | None = None, max_tokens: int = 2000,
@@ -67,6 +103,9 @@ def chat_completion(messages: list, model: str | None = None, max_tokens: int = 
                     api_key: str | None = None,
                     base_url: str | None = None,
                     extra_body: dict | None = None,
+                    purpose: str | None = None,
+                    dev_slug: str | None = None,
+                    ref: str | None = None,
                     ) -> tuple[str | None, str | None]:
     """Every model call in the catalogue, text and image: (content, finish_reason).
 
@@ -88,9 +127,16 @@ def chat_completion(messages: list, model: str | None = None, max_tokens: int = 
     payload: dict = {"max_tokens": max_tokens, "temperature": temperature}
     if response_format:
         payload["response_format"] = response_format
+    metadata: dict = {}
+    if purpose is not None:
+        metadata["purpose"] = purpose
+    if dev_slug is not None:
+        metadata["dev_slug"] = dev_slug
+    if ref is not None:
+        metadata["ref"] = ref
     try:
         response, provider = llm_chain.chat(messages=messages, payload=payload,
-                                            timeout=float(timeout))
+                                            timeout=float(timeout), **metadata)
     except llm_chain.LLMUnavailable as exc:
         log.warning("no provider in llm.env answered: %s", str(exc)[:300])
         return None, PROVIDER_ERROR
@@ -451,23 +497,22 @@ def extract_text(pdf_path: Path, doc_type: str | None = None) -> tuple[str, str 
 
     engine_used is None when no extraction happened (e.g. not a PDF).
 
-    For price_list documents, fitz text is discarded in favour of OCR because
-    price lists are table-heavy (columns on separate lines after fitz
-    extraction). The vision model preserves the table structure as markdown
-    tables, which the price/sqm pipeline can then parse deterministically.
+    Every PDF — price lists included — first takes its text layer with the
+    layout preserved (``pdftotext -layout``, else PyMuPDF sorted). A layer of
+    at least ``config.TEXT_MIN_CHARS`` characters is returned with engine
+    ``"layout"``. Only when there is no usable layer does OCR run through the
+    configured OCR engine.
     """
     if pdf_path.suffix.lower() != ".pdf":
         return "", None
 
-    # 1. Free text layer (skipped for price lists — table column information
-    #    is lost in fitz extraction; OCR preserves it).
-    text = ""
-    if doc_type != "price_list":
-        text = extract_text_fitz(pdf_path)
-        if len(text.strip()) >= config.TEXT_MIN_CHARS:
-            return text, "fitz"
+    # 1. Free text layer with layout preserved (price lists included — tables
+    #    keep their columns and rows).
+    text = extract_text_layout(pdf_path)
+    if len(text.strip()) >= config.TEXT_MIN_CHARS:
+        return text, "layout"
 
-    # 2. OCR fallback (always used for price_list PDFs).
+    # 2. OCR fallback only when the layer is absent/too sparse.
     if config.OCR_ENGINE == "zerox":
         ocr_text = extract_text_zerox(pdf_path, doc_type=doc_type)
         if len(ocr_text.strip()) >= config.TEXT_MIN_CHARS:
@@ -476,7 +521,7 @@ def extract_text(pdf_path: Path, doc_type: str | None = None) -> tuple[str, str 
         combined = (text + "\n" + ocr_text).strip()
         return combined, "zerox" if combined else None
 
-    return text, "fitz" if text.strip() else None
+    return text, "layout" if text.strip() else None
 
 
 def save_text(text: str, text_path: Path) -> None:

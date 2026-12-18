@@ -229,6 +229,47 @@ def price_sqm_from_units(units) -> tuple[dict[str, float], dict[str, int]]:
     return values, counts
 
 
+def type_ranges_from_units(units) -> dict[str, dict]:
+    """Per-type min/max price with size, size range and priced unit count.
+
+    Population is the transcribed rows with a canonical type, a positive list
+    price and a positive area, excluding units marked sold or reserved (the
+    same exclusion as ``price_sqm_from_units``). Returns
+    ``{type: {min_price, min_price_unit, min_price_size_m2, max_price,
+    max_price_unit, max_price_size_m2, size_min_m2, size_max_m2,
+    units_priced}}``. Rows may be compact arrays or legacy objects.
+    """
+    groups: dict[str, list[tuple[dict, float, float]]] = {}
+    for unit in normalize_unit_rows(units):
+        unit_type = _canonical_unit_type(unit.get("type"))
+        if unit_type is None or _status_is_unavailable(unit.get("status")):
+            continue
+        price = _unit_price(unit.get("price"))
+        area = _unit_area(unit.get("area_m2"))
+        if price is None or area is None:
+            continue
+        groups.setdefault(unit_type, []).append((unit, price, area))
+    order = {name: index for index, name in enumerate(UNIT_TYPES)}
+    ranges: dict[str, dict] = {}
+    for unit_type in sorted(groups, key=lambda name: order.get(name, len(order))):
+        rows = groups[unit_type]
+        min_row = min(rows, key=lambda row: row[1])
+        max_row = max(rows, key=lambda row: row[1])
+        sizes = [row[2] for row in rows]
+        ranges[unit_type] = {
+            "min_price": min_row[1],
+            "min_price_unit": min_row[0].get("unit"),
+            "min_price_size_m2": min_row[2],
+            "max_price": max_row[1],
+            "max_price_unit": max_row[0].get("unit"),
+            "max_price_size_m2": max_row[2],
+            "size_min_m2": min(sizes),
+            "size_max_m2": max(sizes),
+            "units_priced": len(rows),
+        }
+    return ranges
+
+
 def normalize_size_range(data: dict) -> dict:
     """Normalize the optional unit surface range in an extraction result."""
     if not isinstance(data, dict):
@@ -382,7 +423,7 @@ def _reject_invented_psqm(result: dict, text: str,
 
 PRICE_DATA_PROMPT = """You are a real-estate analyst. Below is a price list for "{dev_name}".
 
-Answer exactly THREE questions from this document:
+Answer exactly these questions from this document:
 
 1) PRICE RANGE — the minimum and maximum unit price.
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
@@ -395,13 +436,18 @@ Answer exactly THREE questions from this document:
    from the computation.
    Each row is a 5-item array: [unit, type, price, area_m2, status]
    - unit: the unit label exactly as printed;
-   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
-     or null when the document does not state a bedroom count or unit type;
+   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa".
+     Map the document's own names: a unit with no separate bedroom (studio,
+     estudio, loft, suite, 0 recámaras) is "studio"; a bedroom count gives the
+     n_bed type; PH or penthouse is "penthouse". Use null only when nothing on the
+     document indicates the type;
    - price: the FULL LIST PRICE for that unit as a number in the document's currency;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the document gives a total; never a lot/land area. If the document
      uses square feet/sq ft, convert using 1 sq ft = 0.092903 m²;
-   - status: "available", "sold", "reserved", or null when the document does not say.
+   - status: "available" (disponible, libre, available), "sold" (vendido, sold),
+     "reserved" (apartado, reservado, bloqueado, blocked, reserved), or null when the
+     document does not say.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
    price per square meter. If no unit prints both a price and an area, return an empty
    list.
@@ -415,6 +461,17 @@ Answer exactly THREE questions from this document:
     If only one unit surface is visible, use that value for both min and max. If
    no unit surfaces are visible, use null for both.
 
+4) PRINTED DATE — the date printed on the price list itself, as ISO
+   "YYYY-MM-DD" or "YYYY-MM" when only the month and year are printed. Never
+   use the file name, the Drive date, or the delivery date. If no date is
+   printed on the document, use null. Also give `as_of_quote`: the exact text
+   printed on the page that the date came from.
+
+5) SCOPE — the part of the development this list covers, as printed (for
+   example "Torre Luna", "Tower D", "Fase 2", "Edificio A"), or null when the
+   list covers the whole development. Also give `scope_quote`: the exact text
+   printed on the page that names that part.
+
 Return ONLY JSON:
 {{
   "price_range": "..." or null,
@@ -425,6 +482,11 @@ Return ONLY JSON:
   ],
   "size_m2_min": number or null,
   "size_m2_max": number or null,
+  "as_of": "YYYY-MM-DD or YYYY-MM" or null,
+  "as_of_quote": "exact printed text" or null,
+  "scope": "printed part/phase/tower" or null,
+  "scope_quote": "exact printed text" or null,
+  "discounts": [{{"description": "...", "condition": "..." or null, "quote": "exact printed text"}}],
   "notes": "one short sentence on data quality"
 }}
 
@@ -436,6 +498,13 @@ Rules:
   as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
   the FULL LIST PRICE: the highest price for that unit, the one paid without a
   large upfront payment. Never use a cash or upfront-discount column.
+- Exception: when the document states that a promotional discount is already
+  applied to its prices (for example "descuento del 20% ya aplicado", "precios de
+  promoción ... ya incluido") and also shows the pre-promotion price beside them
+  (often struck through), the pre-promotion figure is not the price: use the
+  promoted price for the scheme with the smallest upfront payment.
+- Record every discount, promotion or payment-plan discount the document states
+  in "discounts", each with the exact text it came from.
 
 DOCUMENT TEXT:
 {text}"""
@@ -463,19 +532,25 @@ DOCUMENT TEXT:
 
 
 def extract_price_data(dev_name: str, price_list_path: str,
-                       extra_doc_paths: list[tuple[str, str]] | None = None) -> dict | None:
-    """Send a price list to the LLM and ask it to transcribe THREE things:
-    (1) the price range, (2) the unit rows, and (3) the minimum/maximum unit
-    surface range.
+                       extra_doc_paths: list[tuple[str, str]] | None = None,
+                       dev_slug: str | None = None,
+                       drive_file_id: str | None = None) -> dict | None:
+    """Send a price list to the LLM and ask it to transcribe:
+    (1) the price range, (2) the unit rows, (3) the minimum/maximum unit
+    surface range, (4) the printed date with its quote, and (5) the scope
+    (tower/phase/part) with its quote.
 
     The model does not compute price/m². Every stored figure is the median of
     list price / total area over the transcribed available units of that type,
     after dropping any unit whose price or area is absent from the source text.
     Markdown tables receive a deterministic pass whose exact medians win over
-    the model's transcription.
+    the model's transcription. Per-type min/max price/size ranges are computed
+    from the substantiated units, and as_of/scope are kept only when their
+    quote appears in the source text.
 
     Returns {"price_range", "currency", "price_per_sqm", "units",
-    "size_m2_min", "size_m2_max", "notes"} or None.
+    "type_ranges", "size_m2_min", "size_m2_max", "as_of", "as_of_quote",
+    "scope", "scope_quote", "input", "notes"} or None.
 
     An answer that never finished inside the top output budget returns a result
     whose notes carry ``UNITS_TRUNCATED_MARKER`` and no price/m² figure: the
@@ -507,6 +582,9 @@ def extract_price_data(dev_name: str, price_list_path: str,
         prompt,
         max_tokens=PRICE_DATA_MAX_TOKENS,
         truncated=truncation,
+        purpose="price_list",
+        dev_slug=dev_slug,
+        ref=drive_file_id,
     )
     if isinstance(result, dict):
         # The model transcribes; the arithmetic is ours. Its own price_per_sqm
@@ -595,6 +673,7 @@ def extract_price_data(dev_name: str, price_list_path: str,
             result.pop("size_m2_min", None)
             result.pop("size_m2_max", None)
         normalize_size_range(result)
+        result.setdefault("input", "text")
     return result
 
 
@@ -603,20 +682,24 @@ def _extract_price_sqm_with_fallback(
     price_list_path: str,
     extra_doc_paths: list[tuple[str, str]],
     pdf_path: str | None = None,
+    drive_file_id: str | None = None,
 ) -> dict | None:
-    """Extract price data from a price list with ONE LLM call (3 questions).
+    """Extract price data from a price list with ONE LLM call.
 
     The model answers the price range, transcribes the unit rows, and reports
-    the unit surface range. Price/m² is computed here from those rows.
+    the unit surface range, printed date and scope. Price/m² and per-type
+    ranges are computed here from those rows.
 
-    Returns {"price_range", "currency", "price_per_sqm", "units",
-    "size_m2_min", "size_m2_max", "notes"} or None.
-
-    pdf_path enables the vision fallback: when the price list has NO usable
-    text (image-only scan, OCR failed), the vision model reads the rendered
-    PDF pages directly and answers the same three questions.
+    pdf_path enables the vision fallback: when the text read returns no priced
+    unit rows at all and page images can be produced for the document, the
+    vision model reads the rendered pages and answers the same questions. The
+    result records which input was actually used: ``text``, ``image`` or
+    ``text_then_image``.
     """
-    result = extract_price_data(dev_name, price_list_path, extra_doc_paths)
+    result = extract_price_data(
+        dev_name, price_list_path, extra_doc_paths,
+        dev_slug=dev_slug, drive_file_id=drive_file_id,
+    )
     if result:
         if UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):
             # A truncated answer is a budget problem, not an unreadable sheet:
@@ -624,27 +707,29 @@ def _extract_price_sqm_with_fallback(
             # limit, so it is not the fallback for this. Keep the truncated
             # result so the caller can leave the document for the next run.
             return result
-        # The text path returned a result. If it found NO price data at all
-        # (empty range AND empty price/sqm) but a PDF exists, the doc may be
-        # an image-only floormap/scan whose prices are drawn as graphics — the
-        # text layer (and even OCR) captured nothing, but the vision model can
-        # read the rendered pages directly. Fall through to vision so these
-        # docs get a real shot on the FIRST run instead of being marked
-        # NO_PRICE_SIZE_DATA and skipped forever.
-        has_any = bool(
-            (result.get("price_range") or "").strip()
-            and str(result.get("price_range")) not in ("null", "None")
-        ) or _has_any_value(result.get("price_per_sqm"))
-        if not has_any and pdf_path and Path(pdf_path).exists():
+        # The vision read is decided by the reader's own answer: when the
+        # text read transcribed no priced unit rows at all and page images can
+        # be produced, read the pages with the vision path too.
+        if not _has_priced_unit_rows(result) and pdf_path and Path(pdf_path).exists():
             log.info(
-                f"[{dev_slug}] price-list text yielded no price data — "
+                f"[{dev_slug}] price-list text yielded no priced unit rows — "
                 f"vision fallback on PDF"
             )
-            return _tag_vision(_extract_price_data_via_vision(dev_name, pdf_path))
+            vision_result = _tag_vision(_extract_price_data_via_vision(
+                dev_name, pdf_path, dev_slug=dev_slug,
+                drive_file_id=drive_file_id))
+            if vision_result is not None:
+                vision_result["input"] = "text_then_image"
+            return vision_result
         return result
     if pdf_path and Path(pdf_path).exists():
         log.info(f"[{dev_slug}] no usable price-list text — vision fallback on PDF")
-        return _tag_vision(_extract_price_data_via_vision(dev_name, pdf_path))
+        vision_result = _tag_vision(_extract_price_data_via_vision(
+            dev_name, pdf_path, dev_slug=dev_slug,
+            drive_file_id=drive_file_id))
+        if vision_result is not None:
+            vision_result["input"] = "text_then_image"
+        return vision_result
     return None
 
 
@@ -664,7 +749,7 @@ def _tag_vision(result: dict | None) -> dict | None:
 
 _VISION_PRICE_DATA_PROMPT = """You are a real-estate analyst. Below are rendered pages of a PRICE LIST for "{dev_name}".
 
-Answer exactly THREE questions from the pages:
+Answer exactly these questions from the pages:
 
 1) PRICE RANGE — the minimum and maximum unit price.
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
@@ -677,13 +762,18 @@ Answer exactly THREE questions from the pages:
    from the computation.
    Each row is a 5-item array: [unit, type, price, area_m2, status]
    - unit: the unit label exactly as printed;
-   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
-     or null when the pages do not state a bedroom count or unit type;
+   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa".
+     Map the document's own names: a unit with no separate bedroom (studio,
+     estudio, loft, suite, 0 recámaras) is "studio"; a bedroom count gives the
+     n_bed type; PH or penthouse is "penthouse". Use null only when nothing on the
+     pages indicates the type;
    - price: the FULL LIST PRICE for that unit as a number in the document's currency;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the pages give a total; never a lot/land area. If the pages use
      square feet/sq ft, convert using 1 sq ft = 0.092903 m²;
-   - status: "available", "sold", "reserved", or null when the pages do not say.
+   - status: "available" (disponible, libre, available), "sold" (vendido, sold),
+     "reserved" (apartado, reservado, bloqueado, blocked, reserved), or null when the
+     pages do not say.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
    price per square meter. If no unit prints both a price and an area, return an empty
    list.
@@ -693,6 +783,17 @@ Answer exactly THREE questions from the pages:
     area and shared amenities. If the pages use square feet/sq ft, convert using
     1 sq ft = 0.092903 m² before returning the values. If only one unit surface
     is visible, use it for both min and max. If none is visible, use null for both.
+
+4) PRINTED DATE — the date printed on the price list itself, as ISO
+   "YYYY-MM-DD" or "YYYY-MM" when only the month and year are printed. Never
+   use the file name, the Drive date, or the delivery date. If no date is
+   printed on the pages, use null. Also give `as_of_quote`: the exact text
+   printed on the page that the date came from.
+
+5) SCOPE — the part of the development this list covers, as printed (for
+   example "Torre Luna", "Tower D", "Fase 2", "Edificio A"), or null when the
+   list covers the whole development. Also give `scope_quote`: the exact text
+   printed on the page that names that part.
 
 Return ONLY JSON:
 {{
@@ -704,6 +805,11 @@ Return ONLY JSON:
   ],
   "size_m2_min": number or null,
   "size_m2_max": number or null,
+  "as_of": "YYYY-MM-DD or YYYY-MM" or null,
+  "as_of_quote": "exact printed text" or null,
+  "scope": "printed part/phase/tower" or null,
+  "scope_quote": "exact printed text" or null,
+  "discounts": [{{"description": "...", "condition": "..." or null, "quote": "exact printed text"}}],
   "notes": "one short sentence on data quality"
 }}
 
@@ -715,17 +821,27 @@ Rules:
   as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
   the FULL LIST PRICE: the highest price for that unit, the one paid without a
   large upfront payment. Never use a cash or upfront-discount column.
+- Exception: when the document states that a promotional discount is already
+  applied to its prices (for example "descuento del 20% ya aplicado", "precios de
+  promoción ... ya incluido") and also shows the pre-promotion price beside them
+  (often struck through), the pre-promotion figure is not the price: use the
+  promoted price for the scheme with the smallest upfront payment.
+- Record every discount, promotion or payment-plan discount the document states
+  in "discounts", each with the exact text it came from.
 """
 
 
-def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
+def _extract_price_data_via_vision(dev_name: str, pdf_path: str,
+                                   dev_slug: str | None = None,
+                                   drive_file_id: str | None = None) -> dict | None:
     """Price extraction via the vision model directly on rendered pages.
 
     Fallback for image-only price lists (no usable text layer): render up to
-    a few pages and ask the vision model the same three questions
-    (price_range + unit rows + unit surface range). Price/m² is computed here
-    from the transcribed rows, with no text to check them against. Returns the
-    same schema as extract_price_data, or None.
+    a few pages and ask the vision model the same questions (price_range +
+    unit rows + unit surface range + printed date + scope). Price/m² is
+    computed here from the transcribed rows, with no text to check them
+    against. Returns the same schema as extract_price_data with input
+    ``"image"``, or None.
 
     If the "PDF" is actually an image (a price list shared as .png/.jpg/.webp),
     there's nothing to render — send the image directly to the vision model.
@@ -739,7 +855,8 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
 
     # A price list shared as a single image: send it directly (no pdftoppm).
     if pdf.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
-        return _extract_price_data_from_image(dev_name, pdf)
+        return _extract_price_data_from_image(
+            dev_name, pdf, dev_slug=dev_slug, drive_file_id=drive_file_id)
 
     # 3 pages max: dense table input makes the reasoning model burn its
     # budget; fewer pages keep it inside the token floor.
@@ -771,6 +888,9 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
             timeout=240,
             api_key=config.VISION_API_KEY,
             base_url=config.VISION_BASE_URL,
+            purpose="price_list",
+            dev_slug=dev_slug,
+            ref=drive_file_id,
         )
         if not content:
             if finish == "length":
@@ -792,13 +912,16 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str) -> dict | None:
     raise extractor.ProviderUnavailable("no usable vision answer")
 
 
-def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | None:
+def _extract_price_data_from_image(dev_name: str, image_path: Path,
+                                   dev_slug: str | None = None,
+                                   drive_file_id: str | None = None) -> dict | None:
     """Price extraction from a SINGLE image (price list as .png/.jpg/.webp).
 
     Some developments share their price list as a single image rather than a
     PDF. There's nothing to render with pdftoppm — send the image directly to
-    the vision model and ask the same three questions (price_range + unit rows +
-    unit surface range). Price/m² is computed here from the transcribed rows.
+    the vision model and ask the same questions (price_range + unit rows +
+    unit surface range + printed date + scope). Price/m² is computed here from
+    the transcribed rows.
     """
     if not image_path.exists():
         return None
@@ -824,6 +947,9 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
             timeout=240,
             api_key=config.VISION_API_KEY,
             base_url=config.VISION_BASE_URL,
+            purpose="price_list",
+            dev_slug=dev_slug,
+            ref=drive_file_id,
         )
         if not content:
             if finish == "length":
@@ -843,19 +969,34 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path) -> dict | No
     raise extractor.ProviderUnavailable("no usable vision answer")
 
 
-def _bounded_text(text: str, max_chars: int = 6000) -> str:
-    """Return a stratified sample of the price-list text.
+PRICE_TEXT_MAX_CHARS = 120000
 
-    The LLM is a reasoning model that burns output tokens on chain-of-thought,
-    so sending a huge document causes it to hit max_tokens (finish=length)
-    before producing the JSON. Instead of truncating to the prefix (which
-    misses units later in the list), we take representative chunks spread
-    evenly across the whole document. This gives the LLM a good sample of
-    units from the beginning, middle, and end without overwhelming it.
 
-    The prompt tells the LLM to sample a few representative units anyway, so
-    a stratified sample is exactly what it needs.
+def _compact_layout(text: str) -> str:
+    """Shrink layout text without losing its columns.
+
+    `pdftotext -layout` pads columns with long runs of spaces. Two spaces still
+    separate the columns, so longer runs are cut to two, line ends trimmed and
+    blank lines dropped. A 70,000-character list typically halves.
     """
+    lines = []
+    for line in (text or "").splitlines():
+        line = re.sub(r" {3,}", "  ", line.rstrip())
+        if line.strip():
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _bounded_text(text: str, max_chars: int = PRICE_TEXT_MAX_CHARS) -> str:
+    """Return the whole price list, compacted, for the reader.
+
+    The reader transcribes every priced unit and per-type min/max is computed
+    from those rows, so it must see the whole list. The old 6,000-character
+    stratified sample (from when the prompt asked for a few representative
+    units) hid most units of any long list. Only a list still longer than
+    ``max_chars`` after compaction falls back to the stratified sample.
+    """
+    text = _compact_layout(text)
     if len(text) <= max_chars:
         return text
 
@@ -875,7 +1016,10 @@ def _bounded_text(text: str, max_chars: int = 6000) -> str:
 
 
 def _call_llm_json(prompt: str, max_tokens: int = 4000,
-                   *, truncated: dict | None = None) -> dict | None:
+                   *, truncated: dict | None = None,
+                   purpose: str | None = None,
+                   dev_slug: str | None = None,
+                   ref: str | None = None) -> dict | None:
     """Call the cheap text model with JSON mode via the configured provider.
 
     deepseek-v4-flash is a reasoning model that spends a large chunk of its
@@ -903,10 +1047,13 @@ def _call_llm_json(prompt: str, max_tokens: int = 4000,
                 model=config.TEXT_MODEL_ACTUAL,
                 max_tokens=budget,
                 response_format={"type": "json_object"},
-                timeout=180,
+                timeout=600,
                 api_key=config.TEXT_API_KEY,
                 base_url=config.TEXT_BASE_URL,
                 extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
+                purpose=purpose,
+                dev_slug=dev_slug,
+                ref=ref,
             )
             if not content:
                 # deepseek-v4-flash sometimes hits its token budget mid-reasoning
@@ -1325,23 +1472,141 @@ def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
     return kept
 
 
+def _has_priced_unit_rows(result: dict) -> bool:
+    """True when a result contains at least one transcribed priced/area row."""
+    if not isinstance(result, dict):
+        return False
+    for unit in normalize_unit_rows(result.get("units")):
+        if (_unit_price(unit.get("price")) is not None
+                and _unit_area(unit.get("area_m2")) is not None):
+            return True
+    return False
+
+
+def _normalize_whitespace(value: str) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def _substantiate_as_of(result: dict, source_text: str | None) -> dict:
+    """Keep as_of only when its quote is in the text and contains the year.
+
+    When source text exists, ``as_of_quote`` must appear verbatim after
+    whitespace normalisation and the year digits (4- or 2-digit) must appear in
+    that quote; otherwise as_of becomes null. With no source text (vision),
+    the model's answer is kept.
+    """
+    as_of = result.get("as_of")
+    quote = result.get("as_of_quote")
+    if source_text is None:
+        if as_of is not None and isinstance(as_of, str):
+            result["as_of"] = as_of.strip() or None
+        return result
+    text_norm = _normalize_whitespace(source_text)
+    quote_norm = _normalize_whitespace(quote) if isinstance(quote, str) else ""
+    valid = bool(quote_norm and quote_norm in text_norm and as_of)
+    if valid:
+        as_of_str = str(as_of).strip()
+        if not re.match(r"^\d{4}-\d{2}(?:-\d{2})?$", as_of_str):
+            valid = False
+        else:
+            year = as_of_str[:4]
+            if not re.search(rf"(?<!\d)(?:{year}|{year[2:]})(?!\d)", quote_norm):
+                valid = False
+    if valid:
+        result["as_of"] = str(as_of).strip()
+        result["as_of_quote"] = quote
+    else:
+        result["as_of"] = None
+        result["as_of_quote"] = None
+    return result
+
+
+def _substantiate_scope(result: dict, source_text: str | None) -> dict:
+    """Keep scope only when scope_quote appears verbatim in the source text."""
+    scope = result.get("scope")
+    quote = result.get("scope_quote")
+    if source_text is None:
+        if isinstance(scope, str):
+            result["scope"] = scope.strip() or None
+        return result
+    text_norm = _normalize_whitespace(source_text)
+    quote_norm = _normalize_whitespace(quote) if isinstance(quote, str) else ""
+    valid = bool(
+        isinstance(scope, str) and scope.strip()
+        and quote_norm and quote_norm in text_norm
+    )
+    if valid:
+        result["scope"] = scope.strip()
+        result["scope_quote"] = quote
+    else:
+        result["scope"] = None
+        result["scope_quote"] = None
+    return result
+
+
+def encode_type_ranges(data: dict | None) -> str | None:
+    """Serialize the per-type range envelope stored in ``type_ranges_json``.
+
+    Envelope: ``{"as_of", "as_of_quote", "scope", "scope_quote", "currency",
+    "input", "types"}``. Returns None when the payload carries none of these
+    fields.
+    """
+    if not isinstance(data, dict):
+        return None
+    fields = ("type_ranges", "as_of", "as_of_quote", "scope", "scope_quote",
+              "input")
+    if not any(data.get(field) is not None for field in fields):
+        if not isinstance(data.get("units"), list):
+            return None
+    types = data.get("type_ranges")
+    if types is None and isinstance(data.get("units"), list):
+        types = type_ranges_from_units(data["units"])
+    envelope = {
+        "as_of": data.get("as_of"),
+        "as_of_quote": data.get("as_of_quote"),
+        "scope": data.get("scope"),
+        "scope_quote": data.get("scope_quote"),
+        "currency": data.get("currency"),
+        "input": data.get("input"),
+        "discounts": data.get("discounts") if isinstance(data.get("discounts"), list) else [],
+        "types": types or {},
+    }
+    return json.dumps(envelope, ensure_ascii=False)
+
+
+def encode_units(data: dict | None) -> str | None:
+    """Serialize the transcribed unit rows stored in ``units_json``."""
+    if isinstance(data, dict) and isinstance(data.get("units"), list):
+        return json.dumps(data["units"], ensure_ascii=False)
+    return None
+
+
 def _apply_transcribed_units(result: dict, *, source_text: str | None,
                              vision: bool) -> dict:
     """Replace any model per-m² arithmetic with the median of its unit rows.
 
     ``source_text`` is the document the model read (None on the vision path,
     where there is no text to check against). A model answer that carries no
-    ``units`` and no legacy ``price_per_sqm`` is left untouched.
+    ``units`` and no legacy ``price_per_sqm`` is left untouched. Keeps the
+    substantiated unit rows, computes per-type ranges, and verifies the printed
+    date and scope quotes against the source text.
     """
     if not isinstance(result, dict):
         return result
-    if not isinstance(result.get("units"), list) and "price_per_sqm" not in result:
+    if (not isinstance(result.get("units"), list)
+            and "price_per_sqm" not in result
+            and "as_of" not in result
+            and "scope" not in result):
         return result
     units = normalize_unit_rows(result.get("units"))
     if source_text is not None:
         units = _units_substantiated_by_text(units, source_text)
     values, counts = price_sqm_from_units(units)
     result["units"] = units
+    result["type_ranges"] = type_ranges_from_units(units)
+    result["input"] = "image" if vision else "text"
+    result = _substantiate_as_of(result, source_text)
+    result = _substantiate_scope(result, source_text)
     # Any legacy model figure is discarded: only transcribed rows are stored.
     result["price_per_sqm"] = values
     marker = "computed from units (vision)" if vision else "computed from units"
@@ -1878,6 +2143,8 @@ def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,
         source_md5=source_md5,
         size_m2_min=data.get("size_m2_min"),
         size_m2_max=data.get("size_m2_max"),
+        type_ranges_json=encode_type_ranges(data),
+        units_json=encode_units(data),
     )
 
 
@@ -1938,7 +2205,9 @@ def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
                     source_md5: str | None = None,
                     captured_at: str | None = None,
                     size_m2_min: float | None = None,
-                    size_m2_max: float | None = None) -> None:
+                    size_m2_max: float | None = None,
+                    type_ranges_json: str | None = None,
+                    units_json: str | None = None) -> None:
     """Append a price/sqm snapshot to history (for charts / quant analysis).
 
     Callers decide whether a snapshot is warranted (e.g. only when the value
@@ -1950,4 +2219,5 @@ def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
         dev_slug, dev_name, drive_file_id, zone, location, currency,
         pps, notes=notes, source_md5=source_md5, captured_at=captured_at,
         size_m2_min=size_m2_min, size_m2_max=size_m2_max,
+        type_ranges_json=type_ranges_json, units_json=units_json,
     )
