@@ -97,8 +97,15 @@ document's own names to these types.
   struck through and a discounted price, the discounted price is the price, and
   the discount is recorded (xacte).
 - The list's date is the date printed on it (quoted). If none is printed, it is
-  the time that content first appeared in the folder. A re-upload of the same
-  content does not make it newer.
+  the Drive file's modified time, when the developer last updated it (owner
+  decision 2026-12-19). A re-upload of the same content does not make it newer.
+- A document's label does not decide. An availability map with priced units is a
+  price source; a price list can carry availability. Statuses from a newer
+  document override an older price source's unit statuses (owner decision
+  2026-12-19).
+- A list's own currency (USD or MXN) is kept as printed, with the other currency
+  added at the daily rate (`fx-rates` Cloudflare Worker). A currency the list does
+  not print is stored as inferred. When a list prints both, either is right.
 - A list older than 90 days keeps its amounts, with the notice "Prices as of
   <date>; may have changed" / "Precios a <fecha>; pueden haber cambiado".
 - With no current list there is no price: "Price on request" / "Precio a
@@ -141,9 +148,10 @@ These are hard limits, not preferences.
 3. A reader change never re-reads the catalogue by itself. It comes with the
    number of affected documents and a cost estimate. It runs only after owner
    approval, and only on the document types it affects.
-4. Text goes to DeepSeek V4.1 Flash through OpenCode Go (AI Gateway). Images go
-   to the cheap vision model chosen in step 2. Gemini Argon, Astra and OpenAI are
-   never used in the pipeline.
+4. Text and images go to DeepSeek V4.1 Flash through the Cloudflare AI Gateway
+   chain (commandcode, open-design, openrouter, opencode). DeepSeek on open-design
+   scored as well as Qwen on the image documents (2026-12-19). Gemini Argon, Astra
+   and OpenAI are never used in the pipeline.
 5. Every model call is logged: time, document, purpose, model, tokens and list
    cost. The checks report the daily total. A daily cap stops further reads and
    raises an alert instead of overspending.
@@ -168,6 +176,19 @@ For scale, from the unit benchmark (list price per price-list page):
 | Price readers | Three readers read the same lists: `extract_info` (range), `price_sqm` (a 3-question call with a vision fallback) and `read_write_check` (availability snapshot). |
 | Listings | The old review loop is out of the live path but still in the code. The new `read_write_check` flow is live. 311 of the 319 published listings came from the old flow. This is website work, parked by this plan. |
 | Code | 190 commits on `p4-city-guides-editorial`, not merged or pushed. |
+
+## 5b. Progress (2026-12-19)
+
+| Step | State |
+| --- | --- |
+| 0 Stop the spend | Done. Check passed: no automatic listing, publication, review or Wix job since 2026-12-18 20:00 UTC. |
+| 1 Reference set | Done: 36 hand-checked documents (16 orchestrator, 20 Sonnet). |
+| 2 Price reader | Repaired: whole layout text, units and per-type figures kept, printed date, scope, currency quote, discounts, status-only rows, unknown type. Score: 34/34 on the first 16; ~59/60 on the 27-document minimal set (only 4 re-run after the last fixes). Not done: two-model agreement on image documents; `recover_price_text.py --apply` (stored text for the scanner path). |
+| 3 Re-read | Partial and stopped: 242 of 791 price/availability documents read before every provider ran out of credit. Hand check of 20 (before the fixes): 91.9%, below 95%. 91 read documents are affected by the fixes. woha, xacte, zenit-cancun and aurora-towers not yet read. |
+| 4 Projection | Core done (`current_prices`); 150 developments served from repaired reads. Not done: direct SQL readers in `reaiupdate/`; history rows of removed documents not marked expired; `catalog_checks.py` C4 still measures the old storage (reports 0/442). |
+| 5 Keep current | Not started. `mcp_scanner` and `mcp_jobs` still run code from before the reader repair. |
+| 6 Other documents | Not started. Descriptions, amenities, delivery, financing and developer exist in the record from the old extractor, unscored. |
+| 7 Remove layers | Not started. |
 
 ## 6. Work, in order
 
@@ -351,13 +372,20 @@ documents. Keep it.
 ## 7. Owner decisions (2026-12-18)
 
 1. **List date.** A list's date is the date printed on it. If none is printed, it
-   is when that content first appeared in the folder.
+   is the Drive file's modified time (changed 2026-12-19; was first appearance).
 2. **Stale age.** 90 days.
 3. **Folder promotion.** A Drive folder is promoted automatically when
    verification finds exactly one matching folder. Anything else goes on the
    review list.
 4. **Spend cap.** $2 a day at list price. A one-time backfill above that runs only
-   with its own approval (§4, rule 3).
+   with its own approval (§4, rule 3). The price re-read was approved at $3, then
+   $4.90 with the availability maps (2026-12-18/19).
+5. **Labels don't decide** (2026-12-19): availability maps are read like price
+   lists; the newest document wins on conflicting data.
+6. **Exchange rates** (2026-12-19): exchangerate-api, fetched daily by the
+   `fx-rates` Cloudflare Worker; secrets in the Cloudflare Secrets Store.
+7. **Live model use** (2026-12-19): only minimal tests until the owner approves
+   the next re-read.
 
 ## 8. After this, not now
 
@@ -379,7 +407,8 @@ Websites:
 
 ## 9. Working rules for the implementing AI
 
-- Every subagent runs on `opencode-go/deepseek-v4.1-flash`, passed explicitly.
+- Every subagent runs on `open-design/deepseek-v4.1-flash` (2026-12-19; Sonnet when
+  the owner asks), passed explicitly.
 - Change the existing function named in the step; don't build a parallel one.
 - No code interprets documents; the reader does. Code only checks quotes, numbers
   and dates, and applies §3.
