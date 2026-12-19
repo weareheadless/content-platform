@@ -11,4 +11,13 @@ crons = ["0 7 * * *"]
 binding = "FX"
 id = "c7b5224509fd41d7b86a89031115a570"
 
-# Secrets (wrangler secret put): EXCHANGE_RATE_API_KEY, REFRESH_TOKEN
+# Secrets come from the account Secrets Store (store "weareheadless").
+[[secrets_store_secrets]]
+binding = "EXCHANGE_RATE_API_KEY"
+store_id = "ba88b39e3bf346f0b2c4ebd4155a195d"
+secret_name = "exchange_rate_api_key"
+
+[[secrets_store_secrets]]
+binding = "REFRESH_TOKEN"
+store_id = "ba88b39e3bf346f0b2c4ebd4155a195d"
+secret_name = "fx_rates_refresh_token"

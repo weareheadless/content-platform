@@ -6,12 +6,13 @@
 //    "source": "exchangerate-api", "source_updated": "<provider timestamp>"}
 // GET /latest            -> latest rates
 // GET /YYYY-MM-DD        -> the rates stored that day (404 when none)
-// GET /refresh (POST)    -> fetch now (needs Authorization: Bearer REFRESH_TOKEN)
+// GET /refresh (POST)    -> fetch now (needs Authorization: Bearer <Secrets Store fx_rates_refresh_token>)
 
 const WANTED = ["MXN", "CAD", "EUR"];
 
 async function fetchRates(env) {
-  const res = await fetch(`https://v6.exchangerate-api.com/v6/${env.EXCHANGE_RATE_API_KEY}/latest/USD`);
+  const key = await env.EXCHANGE_RATE_API_KEY.get();
+  const res = await fetch(`https://v6.exchangerate-api.com/v6/${key}/latest/USD`);
   if (!res.ok) throw new Error(`exchangerate-api HTTP ${res.status}`);
   const body = await res.json();
   if (body.result !== "success") throw new Error(`exchangerate-api: ${body["error-type"] || "error"}`);
@@ -53,8 +54,9 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/latest";
     if (path === "/refresh") {
-      if (request.method !== "POST" || !env.REFRESH_TOKEN ||
-          request.headers.get("authorization") !== `Bearer ${env.REFRESH_TOKEN}`) {
+      const token = env.REFRESH_TOKEN ? await env.REFRESH_TOKEN.get() : "";
+      if (request.method !== "POST" || !token ||
+          request.headers.get("authorization") !== `Bearer ${token}`) {
         return jsonResponse({ error: "forbidden" }, 403);
       }
       try {
