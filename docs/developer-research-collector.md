@@ -1,7 +1,7 @@
 # Developer research collector — draft for the owner
 
-Status: draft, 2026-12-19. Nothing is built or run. It needs a place in the plan
-and the owner's approval of sources and cost before any code or spend.
+Status: draft, 2026-12-19. Nothing is built or run. Owner decisions of
+2026-12-19 are recorded at the end; the cost needs approval before any spend.
 
 ## Why
 
@@ -64,9 +64,47 @@ Per developer, with its established legal or trade name and city:
 Run first on 5 developers with known histories (a hand-checked reference, as for
 prices) and score it before any wider run.
 
-## Questions for the owner
+## Owner decisions (2026-12-19)
 
-1. Where in the plan: after step 6 (other documents), as proposed here?
-2. Which search provider, and is a paid one acceptable?
-3. Who releases forum/social findings?
-4. Has the lawyer review in `docs/developer-reputation-evidence.md` happened?
+1. **Placement:** after plan step 6.
+2. **Search:** DeepSeek search, reusing the research system that already feeds
+   CrawlSEO (see below) rather than a new collector.
+3. **Forums:** the research browses forums and owner groups and records what they
+   say, like any other source.
+4. **No lawyer review.** We gather data and state the source of each item,
+   objectively. The rules that stay: every finding has a URL, a date and a quote
+   from the page; it describes what the source says, never a verdict about the
+   company. The human-release gate for forum findings in
+   `developer_reputation.PUBLISHABLE_WITHOUT_REVIEW` is lifted accordingly; a
+   finding shows its source kind (court, news, forum, ...).
+
+## Reusing the existing research system
+
+`evidence-provider` (Worker `wh-evidence`, `/home/admin/evidence-provider`)
+already runs DeepSeek research for Editorial and CrawlSEO:
+
+- `POST /v1/research-runs` starts a run; a Cloudflare Workflow does queries →
+  search → news → synthesis → finalize (13–15 calls, about 27 minutes);
+- every source is snapshotted to R2 (content-addressed) with a D1 ledger of
+  steps, sources and cost; a per-run cost ceiling is enforced before each paid
+  call (`research/budget.ts`);
+- it is one app for every tenant; purposes select the query set and the
+  synthesis prompt (`market` is the standalone one today).
+
+What reuse needs, all inside that app and for every tenant alike:
+
+- a `developer` research purpose: the query set per category (delivery, defects,
+  litigation, insolvency, regulatory/PROFECO, complaints, completed projects; ES
+  and EN) and a synthesis prompt whose findings are `{category, summary, quote,
+  source_url, source_date, source_kind}`, each quote taken from the snapshotted
+  page;
+- forums allowed for this purpose (today `UNTRUSTED_HOSTS` blocks reddit.com and
+  similar for every purpose), recorded with `source_kind: forum`;
+- the catalog calls it per developer and stores the result through
+  `developer_reputation.validate` (URL, date, category, quote in the snapshot, no
+  verdict wording).
+
+Open: the DeepSeek API account (`DEEPSEEK_API_KEY`) needs credit, the per-run
+cost at the current price list (`research/pricing.ts`) is to be measured on the 5
+reference developers, and the catalog needs an app-to-app credential to the
+Worker.

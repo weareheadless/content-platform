@@ -372,6 +372,15 @@ documents. Keep it.
 
 **Check:** the score is recorded, and checks 2 and 5 hold.
 
+### Step 6b — Developers (owner, 2026-12-19)
+
+- Link every development to its developer from what its documents, the
+  BrokerCenter row and the folder structure state (mostly free).
+- Research each developer with the existing DeepSeek research system
+  (`evidence-provider`), forums included; every finding states its source, date
+  and a quote, never a verdict. Draft: `docs/developer-research-collector.md`.
+- Score on 5 developers first; the full run needs its cost approved.
+
 ### Step 7 — Remove what was added on top
 
 - Remove the layers built on top of the working pipeline that this plan doesn't
