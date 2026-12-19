@@ -4953,12 +4953,18 @@ def update_document_relevance(dev_slug: str, drive_file_id: str,
 
 
 def remove_document(dev_slug: str, drive_file_id: str) -> None:
-    """Remove a document (and its current extraction) from the catalog.
+    """Remove a document and everything it still says about the development.
 
     Used when a Drive file is deleted, so stale documents (e.g. old price
-    lists) don't linger and get picked as the primary price. The append-only
-    `extraction_versions` history is deliberately kept (§3a 6.1): a deleted
-    document's evidence must not disappear from the audit trail.
+    lists) don't linger and get picked as the primary price. That includes the
+    document's *current* `price_sqm` row: a removed price list must never be
+    served as the development's price (plan §3), and deleting the row here is
+    what makes the guarantee hold for consumers that read the table directly.
+
+    `price_sqm_history` is deliberately kept (like the append-only
+    `extraction_versions`, §3a 6.1): what the sheet said while it existed is
+    history, not a current price. That table has no expiry/status column, so
+    its rows are left as recorded rather than marked.
     """
     conn = get_conn()
     conn.execute(
@@ -4967,6 +4973,10 @@ def remove_document(dev_slug: str, drive_file_id: str) -> None:
     )
     conn.execute(
         "DELETE FROM extracted WHERE dev_slug = ? AND drive_file_id = ?",
+        (dev_slug, drive_file_id),
+    )
+    conn.execute(
+        "DELETE FROM price_sqm WHERE dev_slug = ? AND drive_file_id = ?",
         (dev_slug, drive_file_id),
     )
     conn.commit()
@@ -5298,11 +5308,50 @@ def get_price_sqm(dev_slug: str, drive_file_id: str) -> dict | None:
 
 
 def get_price_sqm_for_dev(dev_slug: str) -> list[dict]:
+    """Raw current rows for a development, including rows of removed documents.
+
+    This is the storage accessor, not the record: a row survives the removal of
+    its document (`remove_document` deletes it, but older databases still carry
+    such rows). Anything that *serves* a price must go through
+    `price_sqm.current_prices`, which requires the document to still exist.
+    """
     rows = get_conn().execute(
         """SELECT p.*, d.modified_time AS source_modified_time,
                   d.relevance AS source_relevance
              FROM price_sqm p
              LEFT JOIN documents d
+               ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
+            WHERE p.dev_slug = ?
+            ORDER BY p.updated_at""",
+        (dev_slug,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def price_sqm_candidates(dev_slug: str) -> list[dict]:
+    """Price/sqm rows whose document is still in the folder.
+
+    The projection (`price_sqm.current_prices`) turns these into the served
+    price: it applies the effective document type (a manual override wins, so
+    it cannot be filtered in SQL without repeating that rule) and drops audited
+    mismatches. The inner join is the rule from the plan's §3 "current documents
+    only": a row whose `documents` row is gone is not evidence, so it can never
+    be served.
+
+    The document supplies the first-appearance date (`documents.created_at`,
+    which does not move on a re-upload), the source timestamps and the audit
+    `relevance` flag.
+    """
+    rows = get_conn().execute(
+        """SELECT p.*,
+                  d.drive_name      AS source_drive_name,
+                  d.doc_type        AS source_doc_type,
+                  d.doc_type_override AS source_doc_type_override,
+                  d.created_at      AS source_created_at,
+                  d.modified_time   AS source_modified_time,
+                  d.relevance       AS source_relevance
+             FROM price_sqm p
+             JOIN documents d
                ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
             WHERE p.dev_slug = ?
             ORDER BY p.updated_at""",

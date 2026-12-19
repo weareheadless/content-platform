@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv
 
-from mcp_server import catalog, config, db, publication_snapshot  # noqa: E402
+from mcp_server import catalog, config, db, price_sqm, publication_snapshot  # noqa: E402
 from mcp_server import investment_analysis_service  # noqa: E402
 from mcp_server.investment_analysis_inputs import (  # noqa: E402
     analysis_age_days,
@@ -101,8 +101,10 @@ def main() -> None:
     structured = structured_with_source_facts(
         slug, dev.get("name"), docs, structured,
     )
+    # Only the served lists' rows: a removed or superseded sheet must not feed
+    # the brief's per-m² figures (plan §3).
     psqm_rows = publication_snapshot.price_sqm_rows(
-        snapshot, db.get_price_sqm_for_dev(slug),
+        snapshot, price_sqm.current_rows(slug),
     )
 
     # Hallucination guard: verify amenities against the dev's own docs before

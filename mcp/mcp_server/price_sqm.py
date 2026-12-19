@@ -20,10 +20,12 @@ same extraction retains the observed unit surface range in square meters.
 import json
 import logging
 import re
+from datetime import date, datetime, timezone
 from pathlib import Path
 from statistics import median
 
-from . import config, db, extract_info, extractor, image_data_url, price_history
+from . import (config, currency as currency_mod, db, extract_info, extractor,
+               image_data_url, price_history)
 
 log = logging.getLogger(__name__)
 
@@ -295,73 +297,496 @@ def normalize_size_range(data: dict) -> dict:
     return data
 
 
-def _ordered_rows(rows: list[dict] | None) -> list[dict]:
-    """Return usable price/sqm rows from oldest source to newest source.
+# ── The served price: the newest current price list ─────────────────────────
+#
+# Plan §3: prices come from the newest *current* price list, grouped by the part
+# of the development the list covers. Every figure in a group comes from one
+# list; nothing is mixed across lists, nothing falls back to an older or removed
+# list, a brochure, an availability map or a stored figure, and no list is
+# preferred for its currency. This module is the single place that decision is
+# made; every consumer reads `current_prices`.
+#
+# The dated notice is duplicated from `read_write_check.availability_price_notice`
+# on purpose: price_sqm cannot import read_write_check (that module imports
+# wix_content, which imports catalog, which imports this one). Keep the wording
+# identical to `AVAILABILITY_STALE_DAYS`'s notice.
+PRICE_NOTICE_TEMPLATES = {
+    "en": "Prices as of {as_of}; may have changed",
+    "es": "Precios a {as_of}; pueden haber cambiado",
+}
 
-    ``price_sqm.updated_at`` records when extraction ran, not when the source
-    price list was published or modified. Prefer the document timestamp that
-    ``db.get_price_sqm_for_dev`` attaches, and keep the extraction timestamp as
-    a tie-breaker for legacy rows without source metadata.
+
+def decode_type_ranges(raw) -> dict | None:
+    """Decode the ``type_ranges_json`` envelope. None when absent/invalid."""
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _as_date(value) -> date | None:
+    """Parse a printed list date or a timestamp into a date.
+
+    Handles the shapes the reader prints (``YYYY``, ``YYYY-MM``,
+    ``YYYY-MM-DD``) and the ISO timestamps stored on `documents.created_at`.
+    Anything else — a month name, a partial date — is not a date: the list's
+    date then falls back to first appearance.
     """
-    usable = [
-        row for row in (rows or [])
-        if isinstance(row, dict)
-        and str(row.get("source_relevance") or "").lower() != "mismatch"
-    ]
+    text = str(value or "").strip()
+    if not text:
+        return None
+    head = text.replace("/", "-").split("T")[0].split(" ")[0]
+    parts = head.split("-")
+    try:
+        year = int(parts[0])
+        month = int(parts[1]) if len(parts) > 1 else 1
+        day = int(parts[2]) if len(parts) > 2 else 1
+        return date(year, month, day)
+    except (TypeError, ValueError, IndexError):
+        return None
 
-    def recency(row: dict, index: int) -> tuple[int, str, str, int]:
-        source_time = str(
-            row.get("source_modified_time") or row.get("modified_time") or ""
+
+def _scope_key(scope) -> str:
+    """Grouping key for a list's coverage; "" is the whole development."""
+    return re.sub(r"\s+", " ", str(scope or "").strip()).casefold()
+
+
+def _other_currency(currency: str | None) -> str | None:
+    """The currency a figure is *also* shown in.
+
+    MXN and USD are the two currencies this catalogue publishes in, so each is
+    shown in the other. Any other supported currency is shown in USD. An
+    unknown currency has no counterpart (and no rate).
+    """
+    code = str(currency or "").strip().upper()
+    if code == "MXN":
+        return "USD"
+    if code in currency_mod.SUPPORTED:
+        return "USD" if code != "USD" else "MXN"
+    return None
+
+
+def _price_sqm(min_price, min_size, max_price, max_size) -> tuple:
+    """Price per m² at both ends of a type's range, from its own price/size pair."""
+    def ratio(price, size):
+        try:
+            price = float(price)
+            size = float(size)
+        except (TypeError, ValueError):
+            return None
+        if price <= 0 or size <= 0:
+            return None
+        return round(price / size, 2)
+
+    return ratio(min_price, min_size), ratio(max_price, max_size)
+
+
+def _converted_amounts(amounts: dict, source: str | None,
+                       target: str | None) -> dict | None:
+    """Convert the named amounts into the counterpart currency, never failing."""
+    if not target:
+        return None
+    converted = {"currency": target}
+    for name, amount in amounts.items():
+        value = None
+        if amount is not None and source:
+            value = currency_mod.convert(float(amount), source, target)
+        converted[name] = value
+    return converted
+
+
+def _candidate_from_row(row: dict, today: date) -> dict | None:
+    """One servable price list from a `price_sqm` row, or None if it is not one.
+
+    A row is a candidate only when its document is still in the folder (the
+    join in `db.price_sqm_candidates`), it has not been audited as a mismatch,
+    it is a price list, and the stored envelope came from the current reader.
+    A legacy row with values but no envelope cannot say what it read, when the
+    list was printed, or what it covers, so it cannot be served as current.
+    """
+    if str(row.get("source_relevance") or "").strip().lower() == "mismatch":
+        return None
+    doc_type = str(
+        row.get("source_doc_type_override") or row.get("source_doc_type") or ""
+    ).strip()
+    if doc_type != "price_list":
+        return None
+    envelope = decode_type_ranges(row.get("type_ranges_json"))
+    if not envelope or not envelope.get("reader"):
+        return None
+    types = {}
+    for unit_type, entry in (envelope.get("types") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("min_price") is None and entry.get("max_price") is None:
+            continue
+        types[str(unit_type)] = entry
+    if not types:
+        return None
+
+    printed = _as_date(envelope.get("as_of"))
+    first_seen = _as_date(row.get("source_created_at"))
+    if printed is not None:
+        list_date, date_basis = printed, "printed"
+    elif first_seen is not None:
+        list_date, date_basis = first_seen, "first_seen"
+    else:
+        list_date = _as_date(row.get("updated_at"))
+        date_basis = "first_seen"
+    if list_date is None:
+        return None
+
+    currency_code = str(
+        envelope.get("currency") or row.get("currency") or ""
+    ).strip().upper() or None
+    return {
+        # The stored row, kept so a consumer that needs what only the row holds
+        # (the extraction `notes` with a type's unit count) can read it without
+        # deciding the price a second time. `_served_group` never copies it out.
+        "row": row,
+        "drive_file_id": row.get("drive_file_id"),
+        "drive_name": row.get("source_drive_name"),
+        "scope": str(envelope.get("scope") or "").strip() or None,
+        "scope_key": _scope_key(envelope.get("scope")),
+        "currency": currency_code,
+        "currency_basis": envelope.get("currency_basis"),
+        "list_date": list_date,
+        "date_basis": date_basis,
+        "as_of": (str(envelope.get("as_of")).strip() if printed else
+                  list_date.isoformat()),
+        "discounts": envelope.get("discounts") or [],
+        "types": types,
+        "stale": (today - list_date).days > config.PRICE_SQM_STALE_DAYS,
+        "sort_key": (
+            list_date,
+            _as_date(row.get("source_created_at")) or date.min,
+            str(row.get("source_modified_time") or ""),
+            str(row.get("updated_at") or ""),
+        ),
+    }
+
+
+def _served_group(candidate: dict) -> dict:
+    """Render one servable list: per-type figures, price/m² and the FX figures."""
+    currency_code = candidate["currency"]
+    other = _other_currency(currency_code)
+    group = {
+        "scope": candidate["scope"],
+        "currency": currency_code,
+        "currency_basis": candidate["currency_basis"],
+        "as_of": candidate["as_of"],
+        "date_basis": candidate["date_basis"],
+        "list_date": candidate["list_date"].isoformat(),
+        "stale": candidate["stale"],
+        "source": {
+            "drive_file_id": candidate["drive_file_id"],
+            "drive_name": candidate["drive_name"],
+        },
+        "discounts": candidate["discounts"],
+        "notice": None,
+        "fx_rate": None,
+        "fx_as_of": None,
+        "types": {},
+    }
+    if candidate["stale"]:
+        group["notice"] = {
+            "en": PRICE_NOTICE_TEMPLATES["en"].format(as_of=candidate["as_of"]),
+            "es": PRICE_NOTICE_TEMPLATES["es"].format(as_of=candidate["as_of"]),
+        }
+        group["fx_as_of"] = currency_mod.rate_as_of()
+    for unit_type, entry in candidate["types"].items():
+        min_price, max_price = entry.get("min_price"), entry.get("max_price")
+        psqm_min, psqm_max = _price_sqm(
+            min_price, entry.get("min_price_size_m2"),
+            max_price, entry.get("max_price_size_m2"),
         )
-        updated_time = str(row.get("updated_at") or "")
-        # Known source dates are safer than legacy rows whose only timestamp is
-        # the extraction run time.
-        return (1 if source_time else 0, source_time or updated_time,
-                updated_time, index)
+        converted = None
+        if other:
+            if group["fx_rate"] is None:
+                group["fx_rate"] = currency_mod.convert(1.0, currency_code, other)
+                group["fx_as_of"] = group["fx_as_of"] or currency_mod.rate_as_of()
+            converted = _converted_amounts(
+                {"min_price": min_price, "max_price": max_price,
+                 "price_sqm_min": psqm_min, "price_sqm_max": psqm_max},
+                currency_code, other,
+            )
+        group["types"][unit_type] = {
+            "currency": currency_code,
+            "min_price": min_price,
+            "min_price_unit": entry.get("min_price_unit"),
+            "min_price_size_m2": entry.get("min_price_size_m2"),
+            "max_price": max_price,
+            "max_price_unit": entry.get("max_price_unit"),
+            "max_price_size_m2": entry.get("max_price_size_m2"),
+            "size_m2_min": entry.get("size_min_m2"),
+            "size_m2_max": entry.get("size_max_m2"),
+            "units_priced": entry.get("units_priced"),
+            "price_sqm_min": psqm_min,
+            "price_sqm_max": psqm_max,
+            "converted": converted,
+        }
+    return group
 
+
+def _size_span(groups: list[dict]) -> tuple:
+    """The unit surface range the served lists' priced units state.
+
+    A size is not a price, so taking it from every served group (rather than
+    only the newest) cannot mix columns across lists: it describes the units the
+    shown figures were read from.
+    """
+    low = high = None
+    for group in groups:
+        for entry in group["types"].values():
+            for value in (entry.get("size_m2_min"), entry.get("size_m2_max")):
+                value = _coerce_size(value)
+                if value is None:
+                    continue
+                low = value if low is None or value < low else low
+                high = value if high is None or value > high else high
+    return low, high
+
+
+def _development_price(groups: list[dict]) -> dict:
+    """The development's own range: min/max across the served types.
+
+    With more than one scope (two towers, two phases) the range spans every
+    served type. Figures from a scope in another currency are converted into
+    the newest list's currency; a scope whose rate is unavailable is named in
+    ``omitted_scopes`` rather than mixed in at a guessed rate.
+    """
+    currency_code = groups[0]["currency"]
+    other = _other_currency(currency_code)
+    low = high = None
+    low_size = high_size = None
+    unit_types: list[str] = []
+    omitted: list[str] = []
+    for group in groups:
+        needs_conversion = group["currency"] != currency_code
+        for unit_type, entry in group["types"].items():
+            amounts = [entry["min_price"], entry["max_price"]]
+            if needs_conversion:
+                amounts = [currency_mod.convert(a, group["currency"], currency_code)
+                           if a is not None else None for a in amounts]
+                if all(a is None for a in amounts):
+                    scope = group["scope"] or "development"
+                    if scope not in omitted:
+                        omitted.append(scope)
+                    continue
+            for amount, size in ((amounts[0], entry["min_price_size_m2"]),
+                                 (amounts[1], entry["max_price_size_m2"])):
+                if amount is None:
+                    continue
+                if low is None or amount < low:
+                    low, low_size = amount, size
+                if high is None or amount > high:
+                    high, high_size = amount, size
+            if unit_type not in unit_types:
+                unit_types.append(unit_type)
+    return {
+        "min_price": low,
+        "max_price": high,
+        "currency": currency_code,
+        "size_m2_min": low_size,
+        "size_m2_max": high_size,
+        "types": sorted(unit_types),
+        "converted": _converted_amounts(
+            {"min_price": low, "max_price": high}, currency_code, other),
+        "omitted_scopes": omitted,
+    }
+
+
+def _served_candidates(dev_slug: str,
+                       today: date) -> tuple[list[dict], list[dict]]:
+    """The servable lists of one development, newest coverage group first.
+
+    ``(ordered, superseded)``: `ordered` holds one candidate per coverage group
+    — the newest list that covers it — newest group first; `superseded` names
+    the per-part lists a strictly newer whole-development list replaced.
+    """
+    rows = db.price_sqm_candidates(dev_slug)
+    candidates = [c for c in (_candidate_from_row(row, today) for row in rows) if c]
+
+    # Newest list wins inside each coverage group. The sort is total so a tie on
+    # the printed date is broken by first appearance, then by the source and
+    # extraction timestamps — never by currency.
+    winners: dict[str, dict] = {}
+    for candidate in candidates:
+        key = candidate["scope_key"]
+        if key not in winners or candidate["sort_key"] > winners[key]["sort_key"]:
+            winners[key] = candidate
+
+    whole = winners.get("")
+    superseded: list[dict] = []
+    if whole:
+        superseded = [
+            c for key, c in winners.items()
+            if key and c["sort_key"][0] < whole["sort_key"][0]
+        ]
+        for candidate in superseded:
+            winners.pop(candidate["scope_key"], None)
+
+    ordered = sorted(winners.values(), key=lambda c: c["sort_key"], reverse=True)
+    return ordered, superseded
+
+
+def _empty_prices(dev_slug: str) -> dict:
+    """The answer for a development with no current price list."""
+    return {
+        "dev_slug": dev_slug,
+        "price": None,
+        "reason": "no current price list",
+        "stale": False,
+        "as_of": None,
+        "currency": None,
+        "fx_rate": None,
+        "fx_as_of": None,
+        "size_m2_min": None,
+        "size_m2_max": None,
+        "groups": [],
+        "superseded": [],
+    }
+
+
+def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
+    """The price a development is served from, by plan §3.
+
+    Candidates are the development's `price_sqm` rows whose document is still in
+    the folder, is a price list, has not been audited as a mismatch, and whose
+    envelope came from the current reader (the repaired read). Grouped by the
+    part of the development the list covers, the newest list wins in each group
+    — by the printed date, else by first appearance in the folder — and a
+    whole-development list supersedes the per-part lists only when it is newer
+    than every one of them.
+
+    A figure is never taken from an older or removed list, a brochure, an
+    availability map, a stored range string or an earlier run, and a list is
+    never preferred for its currency. With no current list there is no price.
+
+    Every amount stays in the currency the list printed. The same figures are
+    also converted once into the counterpart currency (`converted` per type,
+    `fx_rate`/`fx_as_of` per group) so a consumer never does its own FX; a
+    missing rate leaves those fields null and never fails the read.
+    """
+    today = today or datetime.now(timezone.utc).date()
+    ordered, superseded = _served_candidates(dev_slug, today)
+    if not ordered:
+        return _empty_prices(dev_slug)
+
+    groups = [_served_group(candidate) for candidate in ordered]
+    price = _development_price(groups)
+    size_min, size_max = _size_span(groups)
+    return {
+        "dev_slug": dev_slug,
+        "price": price,
+        "reason": None,
+        "stale": any(group["stale"] for group in groups),
+        "as_of": groups[0]["as_of"],
+        "currency": price["currency"],
+        "fx_rate": groups[0]["fx_rate"],
+        "fx_as_of": groups[0]["fx_as_of"],
+        "size_m2_min": size_min,
+        "size_m2_max": size_max,
+        "groups": groups,
+        "superseded": [
+            {"scope": c["scope"], "list_date": c["list_date"].isoformat(),
+             "drive_file_id": c["drive_file_id"]}
+            for c in superseded
+        ],
+    }
+
+
+def current_rows(dev_slug: str, *, today: date | None = None) -> list[dict]:
+    """The stored `price_sqm` row behind each served group, newest group first.
+
+    For consumers that need what only the row holds — the extraction `notes`,
+    which carry a type's unit count (`price_history.method_for`). The served
+    figures are `current_prices`' own decision; these rows are the same
+    candidates, not a second one. A row also carries `group_scope` and
+    `group_list_date` so a caller can name the part of the development it
+    read.
+    """
+    today = today or datetime.now(timezone.utc).date()
+    ordered, _superseded = _served_candidates(dev_slug, today)
     return [
-        row for _index, row in sorted(
-            enumerate(usable), key=lambda pair: recency(pair[1], pair[0]),
-        )
+        {**candidate["row"], "group_scope": candidate["scope"],
+         "group_list_date": candidate["list_date"].isoformat()}
+        for candidate in ordered
     ]
 
 
-def merge_rows(rows: list[dict] | None) -> dict:
-    """Merge one development's rows using the newest source value per type."""
-    merged: dict = {}
-    ordered = _ordered_rows(rows)
-    for row in ordered:
-        for column in db.PRICE_SQM_COLUMNS:
-            if row.get(column) is not None:
-                merged[column] = row[column]
-        if row.get("currency"):
-            merged["currency"] = row["currency"]
-    size_range = latest_size_range(ordered)
-    if size_range["min"] is not None:
-        merged["size_m2_min"] = size_range["min"]
-        merged["size_m2_max"] = size_range["max"]
-    return merged
+def current_columns(dev_slug: str, *, today: date | None = None) -> dict:
+    """The served price in the flat per-unit-type shape older consumers read.
 
+    `price_per_sqm` has always been a flat map of unit-type column -> one
+    price/m² figure, which cannot carry two coverage groups (two towers, two
+    phases) or a per-type price range. This is therefore a lossy projection of
+    `current_prices`: `values` holds the newest served group's own price/m² per
+    type, exactly as that list was read — never pooled with another list — and
+    the full projection (every group, ranges, the converted figures and the
+    dated notice) rides beside it under the same keys `current_prices` returns.
 
-def latest_size_range(rows: list[dict] | None) -> dict:
-    """Return the newest non-empty unit surface range from price/sqm rows."""
-    minimum = maximum = None
-    for row in _ordered_rows(rows):
-        row_min = _coerce_size(row.get("size_m2_min"))
-        row_max = _coerce_size(row.get("size_m2_max"))
-        if row_min is not None:
-            minimum = row_min
-        if row_max is not None:
-            maximum = row_max
-    if minimum is None and maximum is None:
-        return {"min": None, "max": None}
-    if minimum is None:
-        minimum = maximum
-    if maximum is None:
-        maximum = minimum
-    if minimum > maximum:
-        minimum, maximum = maximum, minimum
-    return {"min": minimum, "max": maximum}
+    The size range spans the served lists; it describes the units the prices
+    came from and is not a price, so taking it from another served part of the
+    same development is not mixing columns across lists.
+    """
+    today = today or datetime.now(timezone.utc).date()
+    ordered, superseded = _served_candidates(dev_slug, today)
+    if not ordered:
+        return {**_empty_prices(dev_slug), "values": {}, "notice": None,
+                "scope": None, "source": None, "date_basis": None}
+    groups = [_served_group(candidate) for candidate in ordered]
+    price = _development_price(groups)
+    newest = groups[0]
+    # The flat column has always held a price per m², while a type's stored
+    # `min_price` is a whole-unit price: the column is therefore the type's one
+    # per-m² figure — the midpoint of the range ends this list printed — and
+    # only for the types *this* list prices. A column the newest list no longer
+    # states is absent, not carried over from an earlier sheet.
+    values: dict = {}
+    for unit_type, entry in newest["types"].items():
+        column = db.UNIT_TYPE_TO_COL.get(unit_type)
+        if not column:
+            continue
+        low, high = entry.get("price_sqm_min"), entry.get("price_sqm_max")
+        if low is None and high is None:
+            continue
+        if low is None:
+            low = high
+        if high is None:
+            high = low
+        values[column] = round((float(low) + float(high)) / 2, 2)
+    size_min, size_max = _size_span(groups)
+    return {
+        "values": values,
+        "currency": newest["currency"],
+        "price": price,
+        "reason": None,
+        "stale": any(group["stale"] for group in groups),
+        "as_of": newest["as_of"],
+        "date_basis": newest["date_basis"],
+        "scope": newest["scope"],
+        "groups": groups,
+        "superseded": [
+            {"scope": c["scope"], "list_date": c["list_date"].isoformat(),
+             "drive_file_id": c["drive_file_id"]}
+            for c in superseded
+        ],
+        # The state of the list(s) this column set came from: only the newest
+        # group's dated notice can describe the figures in `values`. A second
+        # scope's notice is on its own group.
+        "notice": newest["notice"],
+        "fx_rate": newest["fx_rate"],
+        "fx_as_of": newest["fx_as_of"],
+        "source": newest["source"],
+        "size_m2_min": size_min,
+        "size_m2_max": size_max,
+    }
 
 
 # Marker appended to notes when values are rejected (no price+size data).

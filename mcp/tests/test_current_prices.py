@@ -1,0 +1,450 @@
+# -*- coding: utf-8 -*-
+"""Tests for `price_sqm.current_prices` — the one served price of a development.
+
+Plan §3: a development's price comes from its newest current price list, and
+from nothing else. These tests pin the rules the projection must hold:
+
+  * newest list wins by the printed date, else by first appearance;
+  * a per-part list and a whole-development list stand side by side, and a
+    strictly newer whole-development list supersedes the parts;
+  * a removed document's row is never served, a legacy row without the reader
+    envelope never is, and a brochure or availability map never states a price;
+  * the 90-day stale flag and the dated notice;
+  * no current list means no price at all (never an older list's figure);
+  * a list is never preferred for its currency;
+  * the converted counterpart figures, and a missing rate file that leaves them
+    null without failing the read.
+"""
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import config, currency, db, price_sqm
+
+TODAY = date(2026, 12, 18)
+
+
+def _make_temp_db() -> Path:
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    path = Path(tmp.name)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.close()
+    return path
+
+
+class _WithDb(unittest.TestCase):
+    def setUp(self):
+        self._path = _make_temp_db()
+        self._conn = sqlite3.connect(str(self._path))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._patcher = mock.patch.object(db, "get_conn", return_value=self._conn)
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+        db.init_db()
+
+        # A deterministic rate cache: one file for every test, so a converted
+        # figure never depends on the host's live rates.
+        self.rates = Path(self._path).with_name("rates.json")
+        self.rates.write_text(json.dumps({
+            "base": "USD", "last_updated": "2026-12-01T00:00:00",
+            "rates": {"MXN": 20.0, "USD": 1.0},
+        }), encoding="utf-8")
+        self._rates_patcher = mock.patch.object(
+            config, "EXCHANGE_RATES_FILE", self.rates)
+        self._rates_patcher.start()
+        self.addCleanup(self._rates_patcher.stop)
+
+    def tearDown(self):
+        self._conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self._path) + suffix).unlink(missing_ok=True)
+        self.rates.unlink(missing_ok=True)
+
+    # -- fixtures -----------------------------------------------------------
+
+    def _doc(self, fid: str, *, doc_type: str = "price_list",
+             created_at: str = "2026-11-01 00:00:00",
+             modified_time: str = "2026-11-01T00:00:00Z",
+             relevance: str | None = None,
+             override: str | None = None, slug: str = "dev") -> None:
+        db.upsert_document({
+            "dev_slug": slug, "drive_file_id": fid,
+            "drive_name": f"{fid}.pdf", "doc_type": doc_type,
+            "md5": f"md5-{fid}", "modified_time": modified_time,
+            "local_path": f"docs/{fid}.pdf",
+            "text_path": f"docs/{fid}.txt", "text_chars": 100,
+        })
+        # `upsert_document` stamps `created_at` with the wall clock; the
+        # first-appearance fallback needs a date this test controls.
+        self._conn.execute(
+            "UPDATE documents SET created_at = ? WHERE dev_slug = ? AND drive_file_id = ?",
+            (created_at, slug, fid),
+        )
+        if relevance is not None:
+            db.update_document_relevance(slug, fid, relevance)
+        if override is not None:
+            self._conn.execute(
+                """UPDATE documents SET doc_type_override = ?
+                    WHERE dev_slug = ? AND drive_file_id = ?""",
+                (override, slug, fid),
+            )
+        self._conn.commit()
+
+    @staticmethod
+    def _type(low, high, size_low, size_high, *, units=1,
+              label="2 Bedroom") -> dict:
+        return {
+            "min_price": low, "min_price_unit": label,
+            "min_price_size_m2": size_low,
+            "max_price": high, "max_price_unit": label,
+            "max_price_size_m2": size_high,
+            "size_min_m2": size_low, "size_max_m2": size_high,
+            "units_priced": units,
+        }
+
+    def _envelope(self, *, as_of="2026-11-01", scope=None, currency_code="USD",
+                  types=None, reader=True, discounts=None) -> dict:
+        return {
+            "as_of": as_of, "as_of_quote": as_of,
+            "scope": scope, "scope_quote": scope,
+            "currency": currency_code, "currency_basis": "printed",
+            "input": "text", "discounts": discounts or [],
+            "reader": (f"text@{price_sqm.PRICE_READER_VERSION}" if reader else None),
+            "types": types if types is not None else {
+                "2_bed": self._type(500_000, 600_000, 100, 120),
+            },
+        }
+
+    def _row(self, fid: str, envelope: dict, *, currency_code="USD",
+             slug: str = "dev", **doc) -> None:
+        self._doc(fid, slug=slug, **doc)
+        db.upsert_price_sqm(
+            slug, fid, envelope.get("currency") or currency_code,
+            {}, type_ranges_json=json.dumps(envelope),
+        )
+
+    def _served(self, slug="dev", today=TODAY) -> dict:
+        return price_sqm.current_prices(slug, today=today)
+
+
+class NewestListWinsTest(_WithDb):
+    def test_the_newest_printed_date_wins(self):
+        self._row("old", self._envelope(as_of="2026-01-10"),
+                  created_at="2026-11-01 00:00:00", modified_time="2026-11-01T00:00:00Z")
+        self._row("new", self._envelope(
+            as_of="2026-11-10",
+            types={"2_bed": self._type(700_000, 800_000, 100, 120)}),
+            created_at="2026-12-01 00:00:00", modified_time="2026-12-01T00:00:00Z")
+
+        served = self._served()
+        self.assertEqual(served["price"]["min_price"], 700_000)
+        self.assertEqual(served["as_of"], "2026-11-10")
+        self.assertEqual(len(served["groups"]), 1)
+        self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "new")
+
+    def test_first_appearance_dates_a_list_that_prints_no_date(self):
+        self._row("undated", self._envelope(as_of=None),
+                  created_at="2026-11-01 00:00:00")
+        self._row("printed", self._envelope(
+            as_of="2026-10-01",
+            types={"2_bed": self._type(700_000, 800_000, 100, 120)}),
+            created_at="2026-10-05 00:00:00")
+
+        served = self._served()
+        # The undated list appeared in the folder later than the printed one,
+        # so it is the newest: first appearance is the fallback date.
+        self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "undated")
+        self.assertEqual(served["groups"][0]["date_basis"], "first_seen")
+        self.assertEqual(served["as_of"], "2026-11-01")
+
+    def test_a_list_is_never_preferred_for_its_currency(self):
+        self._row("usd", self._envelope(as_of="2026-10-01", currency_code="USD"),
+                  created_at="2026-10-01 00:00:00")
+        self._row("mxn", self._envelope(
+            as_of="2026-11-15", currency_code="MXN",
+            types={"2_bed": self._type(9_000_000, 10_000_000, 100, 120)}),
+            created_at="2026-11-15 00:00:00")
+
+        served = self._served()
+        # The newer MXN sheet wins; the USD sheet is not preferred for being
+        # USD (the old `_ordered_rows`/`merge_rows` behaviour).
+        self.assertEqual(served["currency"], "MXN")
+        self.assertEqual(served["price"]["min_price"], 9_000_000)
+
+
+class ScopesTest(_WithDb):
+    """aurora-towers publishes one sheet per tower, then a whole-project one."""
+
+    def _towers(self):
+        self._row("luna", self._envelope(
+            as_of="2026-11-01", scope="Torre Luna",
+            types={"2_bed": self._type(4_000_000, 5_000_000, 90, 110)}),
+            created_at="2026-11-01 00:00:00", currency_code="MXN")
+        self._row("sol", self._envelope(
+            as_of="2026-11-05", scope="Torre Sol",
+            types={"2_bed": self._type(5_000_000, 6_000_000, 95, 115)}),
+            created_at="2026-11-05 00:00:00", currency_code="MXN")
+
+    def test_two_scopes_stand_side_by_side(self):
+        self._towers()
+        served = self._served()
+        self.assertEqual([g["scope"] for g in served["groups"]],
+                         ["Torre Sol", "Torre Luna"])
+        self.assertEqual(len(served["groups"]), 2)
+        self.assertEqual(served["price"]["min_price"], 4_000_000)
+        self.assertEqual(served["price"]["max_price"], 6_000_000)
+        self.assertEqual(served["superseded"], [])
+
+    def test_a_strictly_newer_whole_development_list_supersedes_the_parts(self):
+        self._towers()
+        self._row("all", self._envelope(
+            as_of="2026-11-20",
+            types={"2_bed": self._type(7_000_000, 8_000_000, 100, 130)}),
+            created_at="2026-11-20 00:00:00", currency_code="MXN")
+
+        served = self._served()
+        self.assertEqual(len(served["groups"]), 1)
+        self.assertIsNone(served["groups"][0]["scope"])
+        self.assertEqual(served["price"]["min_price"], 7_000_000)
+        self.assertEqual(
+            sorted(s["scope"] for s in served["superseded"]),
+            ["Torre Luna", "Torre Sol"],
+        )
+
+    def test_an_older_whole_development_list_does_not_override_a_newer_part(self):
+        self._towers()
+        self._row("all", self._envelope(
+            as_of="2026-11-03",
+            types={"2_bed": self._type(1, 2, 100, 130)}),
+            created_at="2026-11-03 00:00:00", currency_code="MXN")
+
+        served = self._served()
+        scopes = sorted(str(g["scope"]) for g in served["groups"])
+        self.assertEqual(scopes, ["None", "Torre Sol"])
+        # The older whole-project sheet is not newer than every part, so it
+        # stands beside the part it indeed supersedes (Torre Luna, 11-01).
+        self.assertEqual([s["scope"] for s in served["superseded"]], ["Torre Luna"])
+
+
+class NeverServedTest(_WithDb):
+    def test_a_removed_documents_row_is_never_served(self):
+        self._row("gone", self._envelope(as_of="2026-11-10"))
+        self._doc("kept", created_at="2026-11-01 00:00:00")
+        # The document is deleted from Drive; `remove_document` drops the row.
+        db.remove_document("dev", "gone")
+
+        self.assertEqual(db.get_price_sqm_for_dev("dev"), [])
+        served = self._served()
+        self.assertIsNone(served["price"])
+        self.assertEqual(served["reason"], "no current price list")
+
+    def test_an_orphan_row_from_an_older_database_is_never_served(self):
+        # A row written before `remove_document` deleted current rows: its
+        # document is gone, so it is not evidence and cannot be served.
+        self._conn.execute(
+            """INSERT INTO price_sqm (dev_slug, drive_file_id, currency,
+                                      type_ranges_json, created_at, updated_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("dev", "orphan", "USD",
+             json.dumps(self._envelope(as_of="2026-12-01")),
+             "2026-12-01 00:00:00", "2026-12-01 00:00:00"),
+        )
+        self._conn.commit()
+        self.assertEqual(len(db.get_price_sqm_for_dev("dev")), 1)
+        self.assertIsNone(self._served()["price"])
+
+    def test_a_legacy_row_without_the_reader_envelope_is_never_served(self):
+        db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "legacy",
+            "drive_name": "legacy.pdf", "doc_type": "price_list",
+            "md5": "md5-legacy", "modified_time": "2026-11-01T00:00:00Z",
+        })
+        db.upsert_price_sqm("dev", "legacy", "USD",
+                            {"2_bed": 50_000}, type_ranges_json=None)
+        self.assertIsNone(self._served()["price"])
+
+        # An envelope written by the old flat reader says nothing about what it
+        # covered or when the sheet was printed, so it is not current evidence.
+        self._conn.execute(
+            "UPDATE price_sqm SET type_ranges_json = ? WHERE dev_slug='dev' AND drive_file_id='legacy'",
+            (json.dumps({"types": {"2_bed": {"min_price": 1}}}),),
+        )
+        self._conn.commit()
+        self.assertIsNone(self._served()["price"])
+
+    def test_a_brochure_is_not_a_price_list(self):
+        self._row("brochure", self._envelope(as_of="2026-11-10"),
+                  doc_type="brochure", created_at="2026-11-10 00:00:00")
+        self.assertIsNone(self._served()["price"])
+
+    def test_a_manual_type_override_is_what_counts(self):
+        self._row("map", self._envelope(as_of="2026-11-10"),
+                  doc_type="availability_map", created_at="2026-11-10 00:00:00")
+        self.assertIsNone(self._served()["price"])
+        self._conn.execute(
+            """UPDATE documents SET doc_type_override = 'price_list'
+                WHERE dev_slug = 'dev' AND drive_file_id = 'map'""")
+        self._conn.commit()
+        self.assertEqual(self._served()["price"]["min_price"], 500_000)
+
+    def test_a_mismatch_document_is_not_served(self):
+        self._row("wrong", self._envelope(as_of="2026-11-10"),
+                  created_at="2026-11-10 00:00:00", relevance="mismatch")
+        self.assertIsNone(self._served()["price"])
+
+    def test_with_no_current_list_there_is_no_price_at_all(self):
+        served = self._served()
+        self.assertIsNone(served["price"])
+        self.assertEqual(served["reason"], "no current price list")
+        self.assertEqual(served["groups"], [])
+        self.assertIsNone(served["as_of"])
+
+
+class StaleTest(_WithDb):
+    def test_a_list_91_days_old_is_stale_and_carries_the_dated_notice(self):
+        as_of = (TODAY - timedelta(days=91)).isoformat()
+        self._row("old", self._envelope(as_of=as_of),
+                  created_at="2026-01-01 00:00:00")
+        served = self._served()
+        self.assertTrue(served["stale"])
+        self.assertTrue(served["groups"][0]["stale"])
+        self.assertEqual(served["groups"][0]["notice"], {
+            "en": f"Prices as of {as_of}; may have changed",
+            "es": f"Precios a {as_of}; pueden haber cambiado",
+        })
+        self.assertEqual(served["groups"][0]["fx_as_of"], "2026-12-01T00:00:00")
+
+    def test_a_list_89_days_old_is_current(self):
+        as_of = (TODAY - timedelta(days=89)).isoformat()
+        self._row("new", self._envelope(as_of=as_of),
+                  created_at="2026-10-01 00:00:00")
+        served = self._served()
+        self.assertFalse(served["stale"])
+        self.assertIsNone(served["groups"][0]["notice"])
+
+
+class ConversionTest(_WithDb):
+    def test_each_figure_is_also_shown_in_the_other_currency(self):
+        self._row("mxn", self._envelope(
+            as_of="2026-11-10", currency_code="MXN",
+            types={"2_bed": self._type(2_000_000, 4_000_000, 100, 200)}),
+            created_at="2026-11-10 00:00:00")
+
+        served = self._served()
+        entry = served["groups"][0]["types"]["2_bed"]
+        # The printed figures stay as printed, in the list's own currency.
+        self.assertEqual(entry["min_price"], 2_000_000)
+        self.assertEqual(entry["price_sqm_min"], 20_000.0)
+        # The same figures are converted once, at the cached rate (20.0).
+        self.assertEqual(served["groups"][0]["fx_rate"], 0.05)
+        self.assertEqual(served["groups"][0]["fx_as_of"], "2026-12-01T00:00:00")
+        self.assertEqual(entry["converted"]["currency"], "USD")
+        self.assertAlmostEqual(entry["converted"]["min_price"], 100_000.0)
+        self.assertAlmostEqual(entry["converted"]["max_price"], 200_000.0)
+        self.assertAlmostEqual(served["price"]["converted"]["min_price"], 100_000.0)
+
+    def test_a_missing_rate_file_leaves_the_converted_fields_null(self):
+        self.rates.unlink()
+        self._row("mxn", self._envelope(
+            as_of="2026-11-10", currency_code="MXN",
+            types={"2_bed": self._type(2_000_000, 4_000_000, 100, 200)}),
+            created_at="2026-11-10 00:00:00")
+
+        served = self._served()
+        entry = served["groups"][0]["types"]["2_bed"]
+        self.assertEqual(entry["min_price"], 2_000_000)
+        self.assertIsNone(served["groups"][0]["fx_rate"])
+        self.assertEqual(entry["converted"]["currency"], "USD")
+        self.assertIsNone(entry["converted"]["min_price"])
+        self.assertIsNone(served["price"]["converted"]["min_price"])
+        self.assertFalse(served["stale"])
+
+
+class NoMixingTest(_WithDb):
+    def test_a_type_the_newest_list_no_longer_states_is_absent(self):
+        self._row("old", self._envelope(
+            as_of="2026-01-10", types={
+                "2_bed": self._type(500_000, 600_000, 100, 120),
+                "3_bed": self._type(900_000, 1_000_000, 150, 180),
+            }), created_at="2026-01-10 00:00:00")
+        self._row("new", self._envelope(
+            as_of="2026-11-10",
+            types={"2_bed": self._type(700_000, 800_000, 100, 120)}),
+            created_at="2026-11-10 00:00:00")
+
+        served = self._served()
+        self.assertEqual(sorted(served["groups"][0]["types"]), ["2_bed"])
+        # The older list's 3-bedroom price is not carried over.
+        self.assertEqual(served["price"]["max_price"], 800_000)
+
+    def test_columns_carry_the_price_per_sqm_not_the_unit_price(self):
+        self._row("list", self._envelope(
+            as_of="2026-11-10", currency_code="MXN",
+            types={"2_bed": self._type(2_000_000, 5_000_000, 100, 200)}),
+            created_at="2026-11-10 00:00:00")
+
+        columns = price_sqm.current_columns("dev", today=TODAY)
+        # The flat column has always held price/m²: 20,000 read against 100 m²
+        # and 25,000 against 200 m², midpoint 22,500 — never the 2,000,000
+        # unit price.
+        self.assertEqual(columns["values"], {"price_2_bed": 22_500.0})
+        self.assertEqual(columns["currency"], "MXN")
+        self.assertEqual(columns["price"]["min_price"], 2_000_000)
+
+    def test_a_converted_scope_figure_is_not_mixed_in_at_a_missing_rate(self):
+        self._row("mxn", self._envelope(
+            as_of="2026-11-10", scope="Torre Luna", currency_code="MXN",
+            types={"2_bed": self._type(2_000_000, 4_000_000, 100, 200)}),
+            created_at="2026-11-10 00:00:00")
+        self._row("usd", self._envelope(
+            as_of="2026-11-12", scope="Torre Sol", currency_code="USD",
+            types={"2_bed": self._type(150_000, 200_000, 100, 200)}),
+            created_at="2026-11-12 00:00:00")
+
+        self.rates.unlink()
+        served = self._served()
+        # The newest group (USD) names the range; the MXN scope cannot be
+        # converted, so it is named as omitted rather than guessed.
+        self.assertEqual(served["currency"], "USD")
+        self.assertEqual(served["price"]["omitted_scopes"], ["Torre Luna"])
+        self.assertEqual(served["price"]["min_price"], 150_000)
+
+    def test_the_served_rows_are_the_same_decision_as_the_price(self):
+        self._row("old", self._envelope(as_of="2026-01-10"),
+                  created_at="2026-01-10 00:00:00")
+        self._row("new", self._envelope(
+            as_of="2026-11-10",
+            types={"2_bed": self._type(700_000, 800_000, 100, 120)}),
+            created_at="2026-11-10 00:00:00")
+
+        rows = price_sqm.current_rows("dev", today=TODAY)
+        self.assertEqual([r["drive_file_id"] for r in rows], ["new"])
+        self.assertEqual(rows[0]["group_list_date"], "2026-11-10")
+
+
+class SizeSpanTest(_WithDb):
+    def test_the_size_range_spans_the_served_lists(self):
+        self._row("luna", self._envelope(
+            as_of="2026-11-01", scope="Torre Luna", currency_code="MXN",
+            types={"2_bed": self._type(4_000_000, 5_000_000, 90, 110)}),
+            created_at="2026-11-01 00:00:00")
+        self._row("sol", self._envelope(
+            as_of="2026-11-05", scope="Torre Sol", currency_code="MXN",
+            types={"3_bed": self._type(6_000_000, 7_000_000, 150, 180)}),
+            created_at="2026-11-05 00:00:00")
+
+        served = self._served()
+        self.assertEqual((served["size_m2_min"], served["size_m2_max"]),
+                         (90.0, 180.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -519,12 +519,18 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(json.loads(computed[0]["source_documents"]),
                          ["Sheet Nov | 2026-11-13"])
 
-    def test_a_tie_on_the_newest_date_reads_the_dollar_sheet(self):
-        """Two sheets dated the same day: the catalogue's own choice decides."""
+    def test_a_tie_on_the_newest_date_does_not_prefer_a_currency(self):
+        """Two sheets dated the same day: the choice is stable, not currency-led.
+
+        The old rule read the dollar sheet whenever a tie happened. Swapping
+        which file is labelled USD must not change which sheet is read.
+        """
         self._document("Sheet MX", "2026-11-13", self._text("mx.txt"))
         self._document("Sheet USD", "2026-11-13", self._text("usd.txt"))
-        db.upsert_price_sqm("d", "d-Sheet MX", "MXN", {"2_bed": 80_000})
-        db.upsert_price_sqm("d", "d-Sheet USD", "USD", {"2_bed": 4_000})
+        # Deliberately invert the labels: the sheet named USD is priced in
+        # pesos and the one named MX in dollars.
+        db.upsert_price_sqm("d", "d-Sheet MX", "USD", {"2_bed": 4_000})
+        db.upsert_price_sqm("d", "d-Sheet USD", "MXN", {"2_bed": 80_000})
         self._estimate(revision_id=1, sources=("Sheet MX | 2026-11-13",
                                                "Sheet USD | 2026-11-13"))
         read = []

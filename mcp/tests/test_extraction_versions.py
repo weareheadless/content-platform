@@ -23,7 +23,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import catalog, config, db, extract_info, operations_service
+from mcp_server import (catalog, config, db, extract_info, operations_service,
+                        price_sqm)
 
 
 class _Base(unittest.TestCase):
@@ -78,6 +79,35 @@ class _Base(unittest.TestCase):
         extract_info.store_extraction(
             self.slug, drive_file_id, doc_type, data, "test-model",
         )
+
+    def _price_list(self, *, drive_file_id="d1", currency="MXN",
+                    as_of="2026-11-19", low=3_150_000, high=None,
+                    size_min=90, size_max=120, scope=None, unit="2 Bedroom"):
+        """Publish the stored price list the listing's price is read from.
+
+        Plan §3: the price is the newest *current* `price_sqm` row whose
+        document still exists, not an `extract_info` string. A test that cares
+        about the price therefore states what the folder holds and lets
+        `price_sqm.current_prices` decide.
+        """
+        high = low if high is None else high
+        envelope = {
+            "as_of": as_of, "as_of_quote": as_of,
+            "scope": scope, "scope_quote": scope,
+            "currency": currency, "currency_basis": "printed", "input": "text",
+            "discounts": [],
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {"2_bed": {
+                "min_price": low, "min_price_unit": unit,
+                "min_price_size_m2": size_min,
+                "max_price": high, "max_price_unit": unit,
+                "max_price_size_m2": size_max,
+                "size_min_m2": size_min, "size_max_m2": size_max,
+                "units_priced": 1,
+            }},
+        }
+        db.upsert_price_sqm(self.slug, drive_file_id, currency, {},
+                            type_ranges_json=json.dumps(envelope))
 
     def _approve(self, payload):
         self._revision += 1
@@ -184,11 +214,18 @@ class EvidenceGapTest(_Base):
 
 
 class StaleExtractionTest(_Base):
+    """A stale extraction is not composed, so the approved value is kept.
+
+    The price is no longer read from an extraction (plan §3: it comes from the
+    current price list), so these tests use a fact the extraction still owns —
+    the bathroom count a brochure states.
+    """
+
     def test_a_hash_change_makes_the_extraction_stale_and_keeps_approved(self):
         self._insert_document(md5="hash-1")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._extract({"bathrooms": 2, "unit_types": "2 Bedroom"})
         approved = self._fresh_payload()
-        self.assertEqual(approved["structured"]["price_range"], "3,150,000 MXN")
+        self.assertEqual(approved["structured"]["bathrooms"], 2)
         self._approve(approved)
 
         # The source document changed; the recorded extraction no longer matches.
@@ -198,20 +235,20 @@ class StaleExtractionTest(_Base):
         gaps = {g["gap"] for g in candidate["structured"]["evidence_gaps"]}
         self.assertIn("stale_extraction", gaps)
         # The stale extraction is not composed, so the approved value is kept.
-        self.assertEqual(candidate["structured"]["price_range"], "3,150,000 MXN")
-        self.assertIn("price_range", self._kept(candidate))
+        self.assertEqual(candidate["structured"]["bathrooms"], 2)
+        self.assertIn("bathrooms", self._kept(candidate))
 
     def test_a_null_hash_is_not_treated_as_stale(self):
         """A pre-S6 row has no recorded hash; it stays usable (backwards compat)."""
         self._insert_document(md5="hash-1")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._extract({"bathrooms": 2, "unit_types": "2 Bedroom"})
         with db.transaction() as conn:
             conn.execute(
                 "UPDATE extracted SET document_hash=NULL WHERE dev_slug=?",
                 (self.slug,),
             )
         payload = self._fresh_payload()
-        self.assertEqual(payload["structured"]["price_range"], "3,150,000 MXN")
+        self.assertEqual(payload["structured"]["bathrooms"], 2)
         self.assertNotIn("stale_extraction",
                          {g["gap"] for g in payload["structured"]["evidence_gaps"]})
 
@@ -228,37 +265,44 @@ class CandidateBuilderTest(_Base):
 
     def test_a_fewer_field_reextraction_keeps_the_approved_value_pending(self):
         self._insert_document(text="A residential development in Tulum.\n")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._extract({"bathrooms": 2, "unit_types": "2 Bedroom"})
         approved = self._fresh_payload()
         self._approve(approved)
 
-        # A later, weaker extraction of the same document loses the price.
-        self._extract({"description": "weaker re-extraction with no price"})
+        # A later, weaker extraction of the same document loses the fact.
+        self._extract({"description": "weaker re-extraction with no bathrooms"})
         candidate = catalog.build_candidate_payload(self.slug)
 
-        self.assertEqual(candidate["structured"]["price_range"], "3,150,000 MXN")
+        self.assertEqual(candidate["structured"]["bathrooms"], 2)
         kept = self._kept(candidate)
-        self.assertIn("price_range", kept)
-        self.assertIn("currency", kept)
+        self.assertIn("bathrooms", kept)
         # Kept, but explicitly not presented as current.
         self.assertEqual(
-            candidate["structured"]["resolution"]["price_range"]["kind"],
+            candidate["structured"]["resolution"]["bathrooms"]["kind"],
             "approved_pending_review",
         )
         self.assertEqual(candidate["structured"]["candidate_basis"]["changed"], [])
-        self.assertIn("price_range",
+        self.assertIn("bathrooms",
                       candidate["structured"]["candidate_basis"]["withheld"])
 
     def test_a_current_value_replaces_the_approved_value_and_reports_changed(self):
-        self._insert_document(text="A residential development in Tulum.\n")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
-        self._approve(self._fresh_payload())
+        """A newer price list replaces the approved price.
 
-        # Fresh evidence moved the price: the candidate must follow it.
-        self._extract({"price_range": "3,500,000 MXN", "currency": "MXN"})
+        Plan §3: the price moves when the current list moves, never because an
+        extraction was re-read, so this test republishes the stored sheet.
+        """
+        self._insert_document(text="A residential development in Tulum.\n")
+        self._price_list(low=3_150_000)
+        self._approve(self._fresh_payload())
+        approved_range = self._fresh_payload()["structured"]["price_range"]
+        self.assertIn("3,150,000", approved_range)
+
+        # The next list prices the same units higher.
+        self._price_list(low=3_500_000, as_of="2026-12-01")
         candidate = catalog.build_candidate_payload(self.slug)
 
-        self.assertEqual(candidate["structured"]["price_range"], "3,500,000 MXN")
+        self.assertEqual(candidate["structured"]["price_range"],
+                         "3,500,000 - 3,500,000 MXN")
         self.assertIn("price_range",
                       candidate["structured"]["candidate_basis"]["changed"])
         self.assertNotIn("price_range", self._kept(candidate))
@@ -285,7 +329,7 @@ class CandidateBuilderTest(_Base):
         """A legacy approved revision has no typed price; the kept string is
         re-typed once, dated by the evidence, so the candidate is reproducible."""
         self._insert_document(text="Two bedroom residences.\n")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._price_list(low=3_150_000)
         # The evidence date is the document's, older than the row's creation.
         db.get_conn().execute(
             "UPDATE developments SET created_at='2026-01-01T00:00:00+00:00' "
@@ -293,19 +337,21 @@ class CandidateBuilderTest(_Base):
         )
         db.get_conn().commit()
         approved = self._fresh_payload()
+        approved_range = approved["structured"]["price_range"]
         # A pre-S11 approved revision: a display string, no typed fact.
         approved["structured"].pop("price", None)
         approved.pop("typed_facts", None)
         self._approve(approved)
 
-        self._extract({"price_range": "200,000 USD", "currency": "USD"})
+        # The next sheet prices the same units in dollars.
+        self._price_list(currency="USD", low=200_000, as_of="2026-12-01")
         first = catalog.build_candidate_payload(self.slug)
         second = catalog.build_candidate_payload(self.slug)
 
         kept = self._kept(first)
         self.assertEqual(kept.get("price_range"), "currency_change_pending_review")
         price = first["structured"]["price"]
-        self.assertEqual(price["raw"], "3,150,000 MXN")
+        self.assertEqual(price["raw"], approved_range)
         self.assertEqual(price["observed_at"], "2026-11-19")
         self.assertEqual(price["observed_at"], second["structured"]["price"]["observed_at"])
         self.assertEqual(first["structured"]["price"],
@@ -314,15 +360,16 @@ class CandidateBuilderTest(_Base):
     def test_a_currency_change_is_held_and_holds_the_price(self):
         """A pinned currency never moves, nor does the amount pinned with it."""
         self._insert_document(text="Two bedroom residences.\n")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._price_list(low=3_150_000)
         self._approve(self._fresh_payload())
 
-        # A later extraction resolves USD: the candidate must not follow it.
-        self._extract({"price_range": "200,000 USD", "currency": "USD"})
+        # A later list prices in USD: the candidate must not follow it.
+        self._price_list(currency="USD", low=200_000, as_of="2026-12-01")
         candidate = catalog.build_candidate_payload(self.slug)
 
         self.assertEqual(candidate["structured"]["currency"], "MXN")
-        self.assertEqual(candidate["structured"]["price_range"], "3,150,000 MXN")
+        self.assertEqual(candidate["structured"]["price_range"],
+                         "3,150,000 - 3,150,000 MXN")
         kept = self._kept(candidate)
         self.assertEqual(kept.get("currency"), "identity_change_requires_review")
         self.assertEqual(kept.get("price_range"), "currency_change_pending_review")
@@ -370,12 +417,13 @@ class CandidateBuilderTest(_Base):
 
     def test_a_new_price_with_unchanged_currency_still_reports_changed(self):
         self._insert_document(text="Two bedroom residences.\n")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._price_list(low=3_150_000)
         self._approve(self._fresh_payload())
-        self._extract({"price_range": "3,500,000 MXN", "currency": "MXN"})
+        self._price_list(low=3_500_000, as_of="2026-12-01")
         candidate = catalog.build_candidate_payload(self.slug)
 
-        self.assertEqual(candidate["structured"]["price_range"], "3,500,000 MXN")
+        self.assertEqual(candidate["structured"]["price_range"],
+                         "3,500,000 - 3,500,000 MXN")
         self.assertIn("price_range",
                       candidate["structured"]["candidate_basis"]["changed"])
         self.assertNotIn("currency", self._kept(candidate))

@@ -120,13 +120,16 @@ class OperationsDbTest(unittest.TestCase):
         self.assertTrue(result["valid"])
 
     def test_a_stated_but_unreadable_price_still_blocks(self):
+        """The gate still blocks a stated price it cannot read.
+
+        Plan §3 makes the served price list the only price source, so an
+        extraction's `price_range` can no longer state one; the gate is
+        exercised on a payload that carries the unreadable text directly.
+        """
         dev = self.add_ready_dev()
-        extract_info.store_extraction(
-            dev["slug"], "brochure", "brochure",
-            {"price_range": "Contact for price", "currency": "USD",
-             "description": "A useful description", "amenities": []}, "test",
-        )
         payload = operations_service.build_mcp_generated_payload(dev["slug"])
+        payload.setdefault("structured", {})["price_range"] = "Contact for price"
+        payload["structured"]["currency"] = "USD"
         result = operations_service.validate_mcp_payload(dev["slug"], payload)
         self.assertIn("price_required", {item["code"] for item in result["blockers"]})
 

@@ -2,10 +2,10 @@
 """Which price list a listing is quoted from.
 
 A development often publishes the same sheet twice, once in pesos and once in
-dollars. The listing is quoted in USD, so the dollar sheet has to win even when
-the peso file is newer — mixing the two produced a peso minimum converted to
-dollars next to a dollar maximum (galia: 253,256-451,224 USD against a
-275,000-489,964 USD sheet).
+dollars. Plan §3 forbids preferring a list for its currency, so the newest
+readable sheet wins even when it is the peso one; what matters is that one
+sheet's figures are quoted together, never a peso minimum next to a dollar
+maximum (galia: 253,256-451,224 USD against a 275,000-489,964 USD sheet).
 """
 from __future__ import annotations
 
@@ -25,11 +25,23 @@ def _modified(ext):
 
 
 class PreferredPriceListTest(unittest.TestCase):
-    def test_the_dollar_sheet_wins_over_a_newer_peso_sheet(self):
-        peso = _ext("5,005,000 - 8,917,350 MXN", "MXN")
+    def test_a_newer_peso_sheet_beats_an_older_dollar_sheet(self):
         dollar = _ext("275,000 - 489,964 USD", "USD")
-        chosen = catalog._preferred_price_list([peso, dollar], _modified)
-        self.assertEqual(chosen, dollar)
+        peso = _ext("5,005,000 - 8,917,350 MXN", "MXN")
+        chosen = catalog._preferred_price_list([dollar, peso], _modified)
+        self.assertEqual(chosen, peso)
+
+    def test_a_tie_is_broken_by_the_file_not_the_currency(self):
+        peso = _ext("5,005,000 MXN", "MXN")
+        dollar = _ext("275,000 USD", "USD")
+        same_time = lambda _ext: "2026-11-13"
+        first = catalog._preferred_price_list([peso, dollar], same_time)
+        # The input order and the labels do not decide it; the file id does.
+        self.assertEqual(first, catalog._preferred_price_list([dollar, peso], same_time))
+        swapped = catalog._preferred_price_list(
+            [dict(peso, data={"currency": "USD"}), dict(dollar, data={"currency": "MXN"})],
+            same_time)
+        self.assertEqual(swapped["drive_file_id"], first["drive_file_id"])
 
     def test_currency_is_read_from_the_range_when_the_field_is_empty(self):
         peso = _ext("2,800,000 - 6,790,000 MXN")

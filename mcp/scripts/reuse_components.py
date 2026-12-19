@@ -307,18 +307,30 @@ def _pps_to_unit(r: dict, col: str) -> dict | None:
             "_pricing_source": "price_per_sqm"}
 
 
-def build_typology_units(psqm_rows: list[dict]) -> list[dict]:
-    """All representative units across every price/sqm column with a value."""
-    from mcp_server import price_sqm
+def _served_psqm_row(psqm_rows: list[dict] | None) -> dict | None:
+    """The one price list's per-m² figures, from the served rows.
 
+    Callers pass the development's *served* rows, newest group first
+    (`price_sqm.current_rows`), or the projection's own values from a pinned
+    payload. A figure may therefore only come from that first list: the old
+    per-column merge pooled types from different sheets into one typology set,
+    which plan §3 forbids.
+    """
+    for row in psqm_rows or []:
+        if any(row.get(col) for col in _PSQM_ORDER):
+            return row
+    return None
+
+
+def build_typology_units(psqm_rows: list[dict] | None) -> list[dict]:
+    """All representative units across every price/sqm column with a value."""
     units = []
-    merged = price_sqm.merge_rows(psqm_rows)
-    for r in ([merged] if merged else []):
-        for col in _PSQM_ORDER:
-            if r.get(col):
-                u = _pps_to_unit(r, col)
-                if u:
-                    units.append(u)
+    row = _served_psqm_row(psqm_rows)
+    for col in _PSQM_ORDER:
+        if row and row.get(col):
+            u = _pps_to_unit(row, col)
+            if u:
+                units.append(u)
     return units
 
 

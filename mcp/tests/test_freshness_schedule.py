@@ -25,7 +25,8 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import (catalog, config, db, extract_info, freshness,
-                        freshness_schedule, operations_service, wix_service)
+                        freshness_schedule, operations_service, price_sqm,
+                        wix_service)
 from publication_flow_stub import flow_result
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
@@ -81,11 +82,40 @@ class _Base(unittest.TestCase):
             "local_path": f"docs/{drive_file_id}.pdf",
             "text_path": str(text_path), "text_chars": len(text),
         })
+        self._price_list(drive_file_id=drive_file_id)
 
     def _extract(self, data, *, drive_file_id="d1"):
         extract_info.store_extraction(
             self.slug, drive_file_id, "price_list", data, "test-model",
         )
+
+    def _price_list(self, *, drive_file_id="d1", currency="USD",
+                    as_of="2026-11-19", low=500_000, high=None,
+                    size_min=90, size_max=120):
+        """Publish the stored price list the listing's price is read from.
+
+        Plan §3: the price is the newest *current* `price_sqm` row whose
+        document still exists, so a fixture states what the folder holds instead
+        of writing a `price_range` string on an extraction.
+        """
+        high = low if high is None else high
+        envelope = {
+            "as_of": as_of, "as_of_quote": as_of,
+            "scope": None, "scope_quote": None,
+            "currency": currency, "currency_basis": "printed", "input": "text",
+            "discounts": [],
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {"2_bed": {
+                "min_price": low, "min_price_unit": "2 Bedroom",
+                "min_price_size_m2": size_min,
+                "max_price": high, "max_price_unit": "2 Bedroom",
+                "max_price_size_m2": size_max,
+                "size_min_m2": size_min, "size_max_m2": size_max,
+                "units_priced": 1,
+            }},
+        }
+        db.upsert_price_sqm(self.slug, drive_file_id, currency, {},
+                            type_ranges_json=json.dumps(envelope))
 
     def _approve(self, payload):
         self._revision += 1
@@ -221,9 +251,9 @@ class ClassifierTest(_Base):
         approved = self._fresh_approved()
         self._receipt(self._receipt_fields(approved, notice=""))
 
-        # New evidence moves the price: the candidate follows it, and that is a
-        # semantic change that must never be auto-published.
-        self._extract({"price_range": "650,000 USD", "currency": "USD"})
+        # The next list prices the same units higher: the candidate follows it,
+        # and that is a semantic change that must never be auto-published.
+        self._price_list(low=650_000, as_of="2026-11-28")
         verdict = freshness_schedule.classify(self.slug, now=NOW)
         self.assertEqual(verdict["kind"], "semantic")
         self.assertIn("price_range", verdict["semantic"])

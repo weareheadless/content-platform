@@ -124,28 +124,11 @@ class PriceSqmStoreTest(_WithTempDb):
         self.assertEqual(row["size_m2_min"], 68)
         self.assertEqual(row["size_m2_max"], 92)
 
-    def test_merge_rows_prefers_newer_source_over_later_backfill(self):
-        rows = [
-            {"drive_file_id": "old", "source_modified_time": "2024-04-17T00:00:00Z",
-             "updated_at": "2026-08-31T12:14:49.728Z", "currency": "MXN",
-             "price_1_bed": 4810, "price_2_bed": 5000},
-            {"drive_file_id": "new", "source_modified_time": "2025-12-07T00:00:00Z",
-             "updated_at": "2026-08-31T12:14:49.720Z", "currency": "MXN",
-             "price_1_bed": 51400, "price_2_bed": 48000},
-        ]
-
-        merged = price_sqm.merge_rows(rows)
-
-        self.assertEqual(merged["price_1_bed"], 51400)
-        self.assertEqual(merged["price_2_bed"], 48000)
-
-    def test_merge_rows_ignores_mismatched_source_documents(self):
-        merged = price_sqm.merge_rows([
-            {"source_relevance": "mismatch", "price_1_bed": 1000},
-            {"source_relevance": "listing", "price_1_bed": 50000},
-        ])
-
-        self.assertEqual(merged["price_1_bed"], 50000)
+    # `merge_rows` merged columns from several lists, so an older sheet could
+    # set one typology's figure and a newer one another. Plan §3 forbids that
+    # mix: `price_sqm.current_prices` takes each figure from one served list.
+    # The two behaviours it encoded (the newest source wins; a mismatched
+    # document is ignored) are pinned in `tests/test_current_prices.py`.
 
 
 class PriceSqmHistoryTest(_WithTempDb):

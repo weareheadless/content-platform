@@ -148,46 +148,79 @@ class CompareDevelopmentsHandlerTest(unittest.TestCase):
 
 
 class BuildStructuredCurrencyTest(unittest.TestCase):
-    """Currency resolution in _build_structured: the LLM is AUTHORITATIVE
-    (it reads document context — unit types, whether MXN appears for other
-    reasons). The price string is only a fallback when the LLM provides no
-    currency."""
+    """The listing's currency is the current price list's own printed currency.
 
-    def _structured(self, price_range, llm_currency):
-        with mock.patch.object(catalog, "extract_info") as ei:
+    Currency used to be resolved from the extraction's `price_range` string with
+    the model as the authoritative reader. Plan §3 removed the string as a price
+    source: the amount and the currency now come together from the newest
+    current price list, so no other reader can flip the currency under a figure
+    taken from a different sheet.
+    """
+
+    def _structured(self, price_range, llm_currency, *, list_currency="MXN",
+                    price_lists=None):
+        rows = price_lists
+        if rows is None:
+            rows = [_row(currency=list_currency)]
+        with mock.patch.object(catalog, "extract_info") as ei, \
+             mock.patch.object(catalog.price_sqm.db, "price_sqm_candidates",
+                               return_value=rows):
             ei.get_extractions_for_dev.return_value = [
-                {"doc_type": "price_list", "data": {
+                {"doc_type": "price_list", "drive_file_id": "e1", "data": {
                     "price_range": price_range, "currency": llm_currency,
                     "amenities": [], "description": "x", "confidence": 0.8}},
             ]
+            ei.get_extraction.return_value = None
             return catalog._build_structured("test", [])
 
-    def test_llm_wins_over_explicit_string(self):
-        # LLM says USD even though the string says MXN. The LLM has context
-        # (e.g. MXN mentioned for HOA fees, but unit prices are USD) — it wins.
-        s = self._structured("2,000,000 - 2,500,000 MXN", "USD")
+    def test_the_lists_currency_wins_over_the_extractions_reading(self):
+        # The extraction reads USD; the list prints MXN. The list is the price,
+        # so it brings its own currency with it.
+        s = self._structured("2,000,000 - 2,500,000 MXN", "USD",
+                             list_currency="MXN")
+        self.assertEqual(s["currency"], "MXN")
+        self.assertEqual(s["price_range"], "2,000,000 - 2,500,000 MXN")
+
+    def test_a_dollar_list_is_served_in_dollars(self):
+        s = self._structured("from 429,000 USD", "MXN", list_currency="USD")
         self.assertEqual(s["currency"], "USD")
+        self.assertEqual(s["price_range"], "429,000 - 429,000 USD")
 
-    def test_llm_wins_over_explicit_usd_string(self):
-        # LLM says MXN even though the string says USD (e.g. studios priced
-        # in MXN, "$" used loosely). LLM context wins.
-        s = self._structured("from 429,000 USD", "MXN")
-        self.assertEqual(s["currency"], "MXN")
+    def test_no_current_list_leaves_no_extracted_price(self):
+        # Neither the string nor a default currency invents a price.
+        s = self._structured("450,000 - 1,200,000", None, price_lists=[])
+        self.assertIsNone(s["price_range"])
+        self.assertIsNone(s["price"].get("amount_min"))
 
-    def test_ambiguous_string_defers_to_llm(self):
-        # Ambiguous price string (no currency token) + LLM says USD -> USD.
-        s = self._structured("450,000 - 1,200,000", "USD")
-        self.assertEqual(s["currency"], "USD")
 
-    def test_no_llm_currency_falls_back_to_explicit_string(self):
-        # No LLM currency + explicit MXN in string -> MXN (string fallback).
-        s = self._structured("2,000,000 - 2,500,000 MXN", None)
-        self.assertEqual(s["currency"], "MXN")
-
-    def test_no_llm_currency_ambiguous_uses_default(self):
-        # No LLM currency + ambiguous string -> MXN heuristic default.
-        s = self._structured("450,000 - 1,200,000", None)
-        self.assertEqual(s["currency"], "MXN")
+def _row(*, currency="MXN", as_of="2026-11-01", drive_file_id="lista",
+         dev_slug="test"):
+    """One stored `price_sqm` row as `db.price_sqm_candidates` returns it."""
+    import json as _json
+    from mcp_server import price_sqm as _psqm
+    envelope = {
+        "as_of": as_of, "as_of_quote": as_of, "scope": None, "scope_quote": None,
+        "currency": currency, "currency_basis": "printed", "input": "text",
+        "discounts": [], "reader": f"text@{_psqm.PRICE_READER_VERSION}",
+        "types": {"1_bed": {
+            "min_price": 429_000 if currency == "USD" else 2_000_000,
+            "min_price_unit": "1 Bedroom", "min_price_size_m2": 90,
+            "max_price": 429_000 if currency == "USD" else 2_500_000,
+            "max_price_unit": "1 Bedroom", "max_price_size_m2": 120,
+            "size_min_m2": 90, "size_max_m2": 120, "units_priced": 2,
+        }},
+    }
+    return {
+        "dev_slug": dev_slug, "drive_file_id": drive_file_id,
+        "currency": currency, "notes": None,
+        "type_ranges_json": _json.dumps(envelope),
+        "updated_at": "2026-11-02T00:00:00+00:00",
+        "source_drive_name": "Lista de precios.pdf",
+        "source_doc_type": "price_list", "source_doc_type_override": None,
+        "source_created_at": "2026-01-05T00:00:00+00:00",
+        "source_modified_time": "2026-11-02T00:00:00+00:00",
+        "source_relevance": None,
+    }
 
 
 if __name__ == "__main__":

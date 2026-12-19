@@ -161,8 +161,9 @@ def point_sheet(dev_slug: str, sources: list[str],
     ``source_documents`` lists every price list the development had at that
     approval, so it does not say which sheet the figures came from: the newest
     stated date does. When several sources share it, the choice is the
-    catalogue's own for a listing's price sheet (USD first, then the newest
-    sheet whose currency can be read), so a point and a listing agree.
+    catalogue's own for a listing's price sheet (the newest sheet whose currency
+    can be read — never one preferred for its currency), so a point and a
+    listing agree.
 
     Returns the chosen ``"name | date"`` entry, its document when it can be
     resolved, and the resolution reason. The entry is the point's identity even
@@ -193,8 +194,11 @@ def point_sheet(dev_slug: str, sources: list[str],
 
     from . import catalog
 
+    # Only a row whose document still exists may speak for it; the storage
+    # accessor also returns rows of removed files, whose currency is not
+    # evidence about this sheet.
     currency = {row.get("drive_file_id"): row.get("currency")
-                for row in db.get_price_sqm_for_dev(dev_slug)}
+                for row in db.price_sqm_candidates(dev_slug)}
     candidates = [{
         "drive_file_id": doc.get("drive_file_id"),
         "data": {"currency": currency.get(doc.get("drive_file_id"))},
@@ -260,20 +264,51 @@ def unit_counts_from_notes(notes: Any) -> dict[str, int] | None:
     return counts or None
 
 
-def _point_source_rows(dev_slug: str) -> dict[str, dict]:
-    """The price_sqm row each published per-m² column came from.
+def _stored_rows_newest_first(dev_slug: str) -> list[dict]:
+    """A development's stored price/sqm rows, newest source first.
 
-    Mirrors ``price_sqm.merge_rows``: the newest usable source row wins per
-    type, so a figure is only attributed to the row it was actually read from.
+    Attribution only: this is what a recorded point's figure may be traced back
+    to, never a figure that is served. The document timestamp is preferred over
+    the extraction timestamp, which records when a reading ran, not when its
+    sheet was published.
+    """
+    usable = [
+        row for row in db.get_price_sqm_for_dev(dev_slug)
+        if str(row.get("source_relevance") or "").lower() != "mismatch"
+    ]
+
+    def recency(row: dict) -> tuple[int, str, str]:
+        source_time = str(row.get("source_modified_time") or "")
+        updated_time = str(row.get("updated_at") or "")
+        return (1 if source_time else 0, source_time or updated_time, updated_time)
+
+    return sorted(usable, key=recency, reverse=True)
+
+
+def _point_source_sets(dev_slug: str) -> list[dict[str, dict]]:
+    """Candidate row for each price/sqm column, most trustworthy set first.
+
+    A point is a historical record, not the served price: the figures were read
+    from the list that was current when it was published. The served list is
+    therefore tried first — its columns are one list's own figures — and the
+    stored rows are the fallback that attributes a point recorded before a newer
+    sheet replaced its own (backfill and `recompute`). Neither set serves a
+    price; `price_sqm.current_prices` alone does that.
     """
     from . import price_sqm as price_sqm_module
 
-    sources: dict[str, dict] = {}
-    for row in price_sqm_module._ordered_rows(db.get_price_sqm_for_dev(dev_slug)):
+    sets: list[dict[str, dict]] = []
+    rows = price_sqm_module.current_rows(dev_slug)
+    if rows:
+        sets.append({column: rows[0] for column in db.PRICE_SQM_COLUMNS})
+    by_column: dict[str, dict] = {}
+    for row in _stored_rows_newest_first(dev_slug):
         for column in db.PRICE_SQM_COLUMNS:
             if row.get(column) is not None:
-                sources[column] = row
-    return sources
+                by_column.setdefault(column, row)
+    if by_column:
+        sets.append(by_column)
+    return sets
 
 
 def method_for(dev_slug: str, points: dict) -> tuple[str, dict | None]:
@@ -283,20 +318,26 @@ def method_for(dev_slug: str, points: dict) -> tuple[str, dict | None]:
     longer holds the recorded value cannot be attributed: the whole point is
     then a legacy estimate.
     """
-    sources = _point_source_rows(dev_slug)
-    counts: dict[str, int] = {}
-    for key, point in points.items():
-        row = sources.get(key)
-        if row is None or not is_computed_notes(row.get("notes")):
-            return "estimate", None
-        try:
-            if round(float(row.get(key)), 2) != round(float(point.get("value")), 2):
-                return "estimate", None
-        except (TypeError, ValueError):
-            return "estimate", None
-        for unit_type, number in (unit_counts_from_notes(row.get("notes")) or {}).items():
-            counts[unit_type] = number
-    return "computed", (counts or None)
+    for sources in _point_source_sets(dev_slug):
+        counts: dict[str, int] = {}
+        attributed = True
+        for key, point in points.items():
+            row = sources.get(key)
+            if row is None or not is_computed_notes(row.get("notes")):
+                attributed = False
+                break
+            try:
+                if round(float(row.get(key)), 2) != round(float(point.get("value")), 2):
+                    attributed = False
+                    break
+            except (TypeError, ValueError):
+                attributed = False
+                break
+            for unit_type, number in (unit_counts_from_notes(row.get("notes")) or {}).items():
+                counts[unit_type] = number
+        if attributed:
+            return "computed", (counts or None)
+    return "estimate", None
 
 
 def _median(values: list[float]) -> float | None:

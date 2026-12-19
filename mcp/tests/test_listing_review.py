@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import (catalog, config, db, extract_info, facts, listing_review,
-                        operations_service, source_context)
+                        operations_service, price_sqm, source_context)
 
 SOURCES = [{
     "document_id": "d1",
@@ -797,7 +797,7 @@ class HeldPriceIdentityTest(unittest.TestCase):
             "local_path": "docs/pricelist.pdf", "text_path": str(self.text_path),
             "text_chars": 46,
         })
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
+        self._price_list()
         # A pre-S11 approved revision: the display string, no typed price.
         approved = catalog.build_payload(
             db.get_development(self.SLUG), include_published=False)
@@ -806,7 +806,31 @@ class HeldPriceIdentityTest(unittest.TestCase):
         self._approve(approved)
         # A currency move holds the price from the approved revision; the fresh
         # composition therefore carries no typed price of its own.
-        self._extract({"price_range": "200,000 USD", "currency": "USD"})
+        self._price_list(currency="USD", low=200_000, as_of="2026-11-28")
+
+    def _price_list(self, *, currency="MXN", low=3_150_000,
+                    as_of="2026-11-19"):
+        """Publish the price list the listing's price is read from (plan §3).
+
+        The price is the newest *current* `price_sqm` row whose document still
+        exists; a price that only ever existed on an extraction is not a price.
+        """
+        envelope = {
+            "as_of": as_of, "as_of_quote": as_of,
+            "scope": None, "scope_quote": None,
+            "currency": currency, "currency_basis": "printed", "input": "text",
+            "discounts": [],
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {"2_bed": {
+                "min_price": low, "min_price_unit": "2 Bedroom",
+                "min_price_size_m2": 90,
+                "max_price": low, "max_price_unit": "2 Bedroom",
+                "max_price_size_m2": 90,
+                "size_min_m2": 90, "size_max_m2": 90, "units_priced": 1,
+            }},
+        }
+        db.upsert_price_sqm(self.SLUG, "d1", currency, {},
+                            type_ranges_json=json.dumps(envelope))
 
     def _extract(self, data):
         extract_info.store_extraction(
@@ -1271,9 +1295,9 @@ class CandidateReviewTest(unittest.TestCase):
 
         extract_info.store_extraction(
             "d", "d1", "brochure",
-            {"price_range": "500,000 USD", "currency": "USD",
-             "description": "A useful description"}, "test",
+            {"description": "A useful description"}, "test",
         )
+        self._price_list()
         # The readiness gate has its own tests; the review fixture only needs the
         # packet to carry no hard blocker so `approve` is a valid answer.
         self.validate = mock.patch.object(
@@ -1282,21 +1306,54 @@ class CandidateReviewTest(unittest.TestCase):
         )
         self.validate.start()
         self.addCleanup(self.validate.stop)
-        # Approve the fresh payload, then re-extract without the price so the
-        # candidate keeps the approved value (a `kept_pending_review` field).
+        # Approve the fresh payload, then let the price list leave the folder so
+        # the candidate keeps the approved price (a `kept_pending_review` field).
         approved = operations_service.build_mcp_generated_payload("d")
-        self.assertEqual(approved["structured"]["price_range"], "500,000 USD")
+        self.assertEqual(approved["structured"]["price_range"],
+                         "500,000 - 500,000 USD")
         db.create_publication_with_deliveries(
             "d", "mcp", payload=approved, content_hash="hash-1",
             delivery_targets=[], status="succeeded",
         )
-        extract_info.store_extraction(
-            "d", "d1", "brochure",
-            {"currency": "USD", "description": "A useful description"}, "test",
-        )
+        db.remove_document("d", "d2")
 
     def _candidate(self):
         return operations_service.build_mcp_generated_payload("d")
+
+    def _price_list(self, *, low=500_000, as_of="2026-11-19"):
+        """Publish the price list document the listing's price is read from.
+
+        Plan §3: the price is the newest *current* `price_sqm` row whose document
+        still exists, so a fixture states what the folder holds instead of
+        writing a `price_range` string on an extraction.
+        """
+        if "d2" not in {d["drive_file_id"] for d in db.get_documents("d")}:
+            text_path = Path(self.dir.name) / "pricelist.txt"
+            text_path.write_text(
+                "Two bedroom residences from 500,000 USD.\n", encoding="utf-8")
+            db.upsert_document({
+                "dev_slug": "d", "drive_file_id": "d2",
+                "drive_name": "pricelist.pdf", "doc_type": "price_list",
+                "md5": "hash-2", "modified_time": "2026-11-19T10:00:00Z",
+                "local_path": "docs/pricelist.pdf", "text_path": str(text_path),
+                "text_chars": 41,
+            })
+        envelope = {
+            "as_of": as_of, "as_of_quote": as_of,
+            "scope": None, "scope_quote": None,
+            "currency": "USD", "currency_basis": "printed", "input": "text",
+            "discounts": [],
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {"2_bed": {
+                "min_price": low, "min_price_unit": "2 Bedroom",
+                "min_price_size_m2": 90,
+                "max_price": low, "max_price_unit": "2 Bedroom",
+                "max_price_size_m2": 90,
+                "size_min_m2": 90, "size_max_m2": 90, "units_priced": 1,
+            }},
+        }
+        db.upsert_price_sqm("d", "d2", "USD", {},
+                            type_ranges_json=json.dumps(envelope))
 
     def _answer(self, decision="approve", **extra):
         answer = {"decision": decision, "fields": [], "coverage": {"documents_read": 1}}
@@ -1334,13 +1391,8 @@ class CandidateReviewTest(unittest.TestCase):
         operations_service.assert_publishable(
             "d", self._candidate(), actor="test")
 
-        from mcp_server import extract_info
-
-        extract_info.store_extraction(
-            "d", "d1", "brochure",
-            {"price_range": "600,000 USD", "currency": "USD",
-             "description": "A useful description"}, "test",
-        )
+        # The price list returns, pricing the units higher: the candidate moves.
+        self._price_list(low=600_000, as_of="2026-11-28")
         with self.assertRaises(
                 operations_service.PublicationReviewBlocked):
             operations_service.assert_publishable(
@@ -1446,9 +1498,9 @@ class CorrectionAuthorizationTest(unittest.TestCase):
 
         extract_info.store_extraction(
             "d", "d1", "brochure",
-            {"price_range": "500,000 USD", "currency": "USD",
-             "description": "A useful description"}, "test",
+            {"description": "A useful description"}, "test",
         )
+        self._price_list()
         self.validate = mock.patch.object(
             operations_service, "validate_mcp_payload",
             return_value={"valid": True, "blockers": [], "warnings": [], "checks": {}},
@@ -1457,6 +1509,41 @@ class CorrectionAuthorizationTest(unittest.TestCase):
         self.addCleanup(self.validate.stop)
 
     # -- helpers ----------------------------------------------------------
+
+    def _price_list(self, *, low=500_000, as_of="2026-11-19") -> None:
+        """State the folder's price list, the listing's only price source.
+
+        Plan §3: a `price_range` on an extraction is not a price any more; the
+        newest current `price_sqm` row whose document still exists is.
+        """
+        text_path = Path(self.dir.name) / "pricelist.txt"
+        if not text_path.exists():
+            text_path.write_text(
+                "Two bedroom residences from 500,000 USD.\n", encoding="utf-8")
+        if "d2" not in {doc["drive_file_id"] for doc in db.get_documents("d")}:
+            db.upsert_document({
+                "dev_slug": "d", "drive_file_id": "d2",
+                "drive_name": "pricelist.pdf", "doc_type": "price_list",
+                "md5": "hash-2", "modified_time": "2026-11-19T10:00:00Z",
+                "local_path": "docs/pricelist.pdf", "text_path": str(text_path),
+                "text_chars": 41,
+            })
+        envelope = {
+            "as_of": as_of, "as_of_quote": as_of,
+            "scope": None, "scope_quote": None,
+            "currency": "USD", "currency_basis": "printed", "input": "text",
+            "discounts": [],
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {"2_bed": {
+                "min_price": low, "min_price_unit": "2 Bedroom",
+                "min_price_size_m2": 90,
+                "max_price": low, "max_price_unit": "2 Bedroom",
+                "max_price_size_m2": 90,
+                "size_min_m2": 90, "size_max_m2": 90, "units_priced": 1,
+            }},
+        }
+        db.upsert_price_sqm("d", "d2", "USD", {},
+                            type_ranges_json=json.dumps(envelope))
 
     def _candidate(self) -> dict:
         return operations_service.build_mcp_generated_payload("d")
@@ -1606,13 +1693,9 @@ class CorrectionAuthorizationTest(unittest.TestCase):
     def test_a_field_the_review_never_covered_blocks_after_the_correction(self):
         self._review(self._answer(fields=[self._bathrooms_correction()]),
                      apply_readings=True)
-        from mcp_server import extract_info
-
-        extract_info.store_extraction(
-            "d", "d1", "brochure",
-            {"price_range": "600,000 USD", "currency": "USD",
-             "description": "A useful description"}, "test",
-        )
+        # The price the review never covered moves: a republished list states a
+        # higher price, which the decision did not authorize.
+        self._price_list(low=600_000, as_of="2026-11-28")
         with self.assertRaises(operations_service.PublicationReviewBlocked) as caught:
             operations_service.assert_publishable("d", self._candidate(), actor="test")
         self.assertIsNone(caught.exception.decision)
@@ -1681,22 +1764,37 @@ class CorrectionAuthorizationTest(unittest.TestCase):
     def test_a_candidate_that_moves_during_the_review_is_not_authorized(self):
         original = operations_service.build_mcp_generated_payload
         calls = {"count": 0}
+        real = price_sqm.current_prices
+
+        def repriced(dev_slug, **kwargs):
+            result = real(dev_slug, **kwargs)
+            price = result.get("price")
+            if price:
+                result = {**result, "price": {
+                    **price, "min_price": 700_000, "max_price": 700_000,
+                }}
+            return result
 
         def shifted(slug):
             calls["count"] += 1
-            payload = original(slug)
-            if calls["count"] > 1:
-                payload["structured"]["price_range"] = "700,000 USD"
-            return payload
+            if calls["count"] <= 1:
+                return original(slug)
+            # The folder is repriced between the review and its commit.
+            with mock.patch.object(price_sqm, "current_prices",
+                                   side_effect=repriced):
+                return original(slug)
 
         with mock.patch.object(operations_service, "build_mcp_generated_payload",
                                side_effect=shifted):
             with self.assertRaises(db.ReviewConflict):
                 self._review(self._answer(fields=[self._bathrooms_correction()]),
                              apply_readings=True)
-        # Nothing is stored: not the decision, not the reading.
+        # Nothing is stored: the decision and its reading roll back together and
+        # the price list still states what it stated before the review.
         self.assertEqual(db.list_listing_review_decisions(), [])
         self.assertEqual(db.list_fact_readings(active_only=False), [])
+        self.assertEqual(price_sqm.current_prices("d")["price"]["min_price"],
+                         500_000)
 
 
 class OmissionTest(unittest.TestCase):

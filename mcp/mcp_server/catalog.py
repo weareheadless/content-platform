@@ -684,9 +684,10 @@ def _apply_price_history(slug: str, payload: dict) -> dict:
 def _preferred_price_list(priced: list[dict], modified) -> dict:
     """The price sheet a listing should be quoted from.
 
-    USD first (the currency every consumer publishes), then the newest of the
-    rest. A sheet whose currency could not be read is not preferred over a
-    readable one, but is still considered when nothing else exists.
+    The newest readable sheet wins — plan §3 forbids preferring a list for its
+    currency, so a newer peso price list beats an older dollar one. A sheet whose
+    currency could not be read is not preferred over a readable one, but is
+    still considered when nothing else exists.
     """
     def currency(extraction: dict) -> str:
         data = extraction.get("data") or {}
@@ -702,14 +703,16 @@ def _preferred_price_list(priced: list[dict], modified) -> dict:
     # An unlabelled figure that cannot be a unit price is not a candidate at all.
     plausible = [e for e in priced if currency(e) or _looks_like_a_sale_price(e)]
     priced = plausible or priced
-    dollars = [e for e in priced if currency(e) == "USD"]
-    if dollars:
-        return max(dollars, key=modified)
     readable = [e for e in priced if currency(e)]
     # A sheet whose currency could not be read is the last resort even when it
     # is the newest: quoting an unknown currency as the listing's price is worse
     # than quoting an older readable one.
-    return max(readable or priced, key=modified)
+    #
+    # A tie on the modification time is broken by the file id, never by the
+    # currency: the same set of sheets must always choose the same one, whatever
+    # order they arrive in.
+    return max(readable or priced,
+               key=lambda e: (modified(e), str(e.get("drive_file_id") or "")))
 
 
 def _looks_like_a_sale_price(extension: dict) -> bool:
@@ -934,18 +937,18 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     # Basic info from extracted text (if present).
     basic_info = _extract_basic_info(documents)
 
-    # Representative price/sqm per unit type (from the dedicated price_sqm
-    # table — merged by source-document recency, newest source wins). This is a
-    # projection of the per-unit rows and never supplies the top-level size.
+    # Representative price/sqm per unit type, as published: the newest *current*
+    # price list's own figures (plan §3). One flat column map cannot carry two
+    # covered parts or a per-type price range, so that projection is lossy by
+    # shape alone; the full reading rides beside it under `groups` and `price`
+    # and a consumer that needs scope, dates or the notice reads that.
     price_per_sqm: dict = {}
     psqm_currency = None
+    psqm_view: dict = {}
     try:
-        psqm_rows = db.get_price_sqm_for_dev(slug)
-        merged_psqm = price_sqm.merge_rows(psqm_rows)
-        psqm_currency = merged_psqm.get("currency")
-        for col in db.PRICE_SQM_COLUMNS:
-            if merged_psqm.get(col) is not None:
-                price_per_sqm[col] = merged_psqm[col]
+        psqm_view = price_sqm.current_columns(slug)
+        price_per_sqm = psqm_view.get("values") or {}
+        psqm_currency = psqm_view.get("currency")
     except Exception:
         pass
 
@@ -1017,7 +1020,23 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             # evolution only when there is more than one point to show.
             "price_history": _price_history(dev["slug"]),
         },
-        "price_per_sqm": {"values": price_per_sqm, "currency": psqm_currency},
+        "price_per_sqm": {
+            "values": price_per_sqm,
+            "currency": psqm_currency,
+            # Everything the column map cannot carry: the scope the figures
+            # came from, the list's date, staleness and its dated notice, the
+            # per-type range (price/m² and converted figures) and the source
+            # document. Empty when the development has no current price list.
+            "price": psqm_view.get("price"),
+            "scope": psqm_view.get("scope"),
+            "as_of": psqm_view.get("as_of"),
+            "date_basis": psqm_view.get("date_basis"),
+            "stale": psqm_view.get("stale"),
+            "notice": psqm_view.get("notice"),
+            "groups": psqm_view.get("groups") or [],
+            "superseded": psqm_view.get("superseded") or [],
+            "reason": psqm_view.get("reason"),
+        },
         "size_m2_min": size_range["min"],
         "size_m2_max": size_range["max"],
         "lot_area_m2_min": structured.get("lot_area_m2_min"),
@@ -1493,22 +1512,14 @@ def _build_structured(slug: str, documents: list[dict],
     priced_exts = [e for e in price_list_exts if e["data"].get("price_range")]
     best_price_ext = None
     if priced_exts:
-        # A development that publishes both a peso and a dollar sheet must use
-        # the dollar one: the listing is quoted in USD, so taking the newer peso
-        # sheet mixes a converted peso minimum with a dollar maximum (galia
-        # showed 253,256-451,224 USD against a 275,000-489,964 USD sheet; torre-10
-        # showed one converted unit instead of the peso range). Only when there is
-        # no dollar sheet does the newest priced sheet decide.
+        # The sheet chosen here supplies only *descriptive* fields (unit types,
+        # description, region, financing plan). The listing's price is not taken
+        # from an extraction at all any more (plan §3): `price_sqm.current_prices`
+        # decides which stored sheet is current, by date, never by currency.
         best_price_ext = _preferred_price_list(priced_exts, _modified)
         price_list = best_price_ext["data"]
     else:
         price_list = price_list_exts[0]["data"] if price_list_exts else None
-    avail_map_exts = [e for e in extractions
-                      if _extraction_type(e) == "availability_map"]
-    avail_map_ext = next((e for e in avail_map_exts
-                          if e["data"].get("price_range")), None) \
-        or (avail_map_exts[0] if avail_map_exts else None)
-    avail_map = avail_map_ext["data"] if avail_map_ext else None
     brochure_exts = [e for e in extractions if _extraction_type(e) == "brochure"]
     # Prefer the brochure that actually has amenities (a dev may have several
     # brochures — e.g. an Issuu link page with no content plus the real
@@ -1896,21 +1907,36 @@ def _build_structured(slug: str, documents: list[dict],
         price_observations.append(observation)
         return observation
 
-    for source_kind, extraction in (
-        ("price_list", best_price_ext),
-        ("availability_map", avail_map_ext),
-        ("brochure", brochure_ext),
-    ):
-        if not extraction or not (extraction.get("data") or {}).get("price_range"):
-            continue
-        file_id = str(extraction.get("drive_file_id") or "") or None
+    # The listing's price is the newest *current* price list's own figures
+    # (plan §3). `price_sqm.current_prices` is the one place that decides which
+    # stored sheet is current, so no observation is built here from an
+    # `extract_info` range string, a brochure or an availability map: those say
+    # what the folder held, not what the development is priced at now, and a
+    # removed or superseded sheet must never come back as a price. A development
+    # with no current list simply has no extracted price (its operator entry can
+    # still stand).
+    current = price_sqm.current_prices(slug)
+    current_price = current.get("price") or {}
+    low = current_price.get("min_price")
+    high = current_price.get("max_price")
+    if low is not None or high is not None:
+        low = low if low is not None else high
+        high = high if high is not None else low
+        newest_group = (current.get("groups") or [{}])[0]
+        list_currency = current_price.get("currency") or current.get("currency")
+        # The string is a rendering of the stored figures, not the source of
+        # them: the resolver reads its amounts and typed shape, and the currency
+        # is the list's own field (evidence `model`, the reader of the sheet).
+        raw = f"{float(low):,.0f} - {float(high):,.0f} {list_currency or ''}".strip()
         _price_observation(
-            extraction["data"]["price_range"],
-            source_kind=source_kind,
-            data=extraction["data"],
-            document_name=document_names.get(file_id) if file_id else None,
-            file_id=file_id,
-            observed_at=_modified(extraction) or None,
+            raw,
+            source_kind="price_list",
+            data={"currency": list_currency,
+                  "listing_type": development_row.get("status")},
+            document_name=(newest_group.get("source") or {}).get("drive_name"),
+            file_id=(newest_group.get("source") or {}).get("drive_file_id"),
+            observed_at=current.get("as_of") or None,
+            scope="development",
         )
 
     # A manual row is an operator-authored asking price. On a unit subject that
@@ -1978,11 +2004,11 @@ def _build_structured(slug: str, documents: list[dict],
     # range and operator overrides. There is no overlap/tolerance union, no
     # "publish the sampled range" branch and no filename typology; the resolver
     # applies the one precedence rule and every field below reads its output.
-    try:
-        sampled_size = price_sqm.latest_size_range(db.get_price_sqm_for_dev(slug))
-    except Exception:
-        sampled_size = {"min": None, "max": None}
-    sampled_min, sampled_max = sampled_size.get("min"), sampled_size.get("max")
+    # The surface range of the units the current price lists price. It is a
+    # size, not a price, so it is read from the served groups themselves rather
+    # than from an older sheet or a stored legacy column.
+    sampled_min = current.get("size_m2_min")
+    sampled_max = current.get("size_m2_max")
     for field, value in (("size_m2_min", sampled_min), ("size_m2_max", sampled_max)):
         if value is not None:
             dimension_evidence.append({

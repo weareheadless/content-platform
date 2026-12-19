@@ -5,12 +5,13 @@ A price list / brochure shared as an image (.png/.jpg/.webp) must appear in
 the official documents list (not the gallery). Only "other" images are gallery
 photos; "other" PDFs are documents.
 """
+import json
 import unittest
 import tempfile
 from unittest import mock
 from pathlib import Path
 
-from mcp_server import catalog, facts
+from mcp_server import catalog, facts, price_sqm
 
 
 def _doc(doc_type, name, local_path):
@@ -18,14 +19,70 @@ def _doc(doc_type, name, local_path):
             "drive_file_id": name, "size_bytes": 100, "modified_time": "t"}
 
 
+def _range_type(min_price=None, max_price=None, *, size_min=None, size_max=None,
+                min_size=None, max_size=None, unit="1 Bedroom",
+                units_priced=1):
+    """One unit type's printed range inside a price list's stored envelope."""
+    return {
+        "min_price": min_price, "min_price_unit": unit,
+        "min_price_size_m2": min_size, "max_price": max_price,
+        "max_price_unit": unit, "max_price_size_m2": max_size,
+        "size_min_m2": size_min, "size_max_m2": size_max,
+        "units_priced": units_priced,
+    }
+
+
+def _price_sqm_row(*, drive_file_id="lista", drive_name="Lista de precios.pdf",
+                   doc_type="price_list", doc_type_override=None,
+                   relevance=None, currency="MXN", as_of="2026-12-01",
+                   scope=None, types=None, discounts=None, reader=None,
+                   created_at="2026-01-05T00:00:00+00:00",
+                   modified_time="2026-01-06T00:00:00+00:00",
+                   dev_slug="test-dev"):
+    """One stored `price_sqm` row, shaped as `db.price_sqm_candidates` returns it.
+
+    The projection (`price_sqm.current_prices`) is the one place that decides
+    which stored sheet is current, and it reads candidates through that query.
+    A test therefore states what the folder holds by patching that read with
+    these rows, and every decision below it stays the real code.
+    """
+    envelope = {
+        "as_of": as_of, "as_of_quote": as_of, "scope": scope,
+        "scope_quote": scope, "currency": currency,
+        "currency_basis": "printed", "input": "text",
+        "discounts": list(discounts or []),
+        "types": dict(types or {}),
+        "reader": reader or f"text@{price_sqm.PRICE_READER_VERSION}",
+    }
+    return {
+        "dev_slug": dev_slug, "drive_file_id": drive_file_id,
+        "currency": currency, "notes": None,
+        "type_ranges_json": json.dumps(envelope),
+        "size_m2_min": None, "size_m2_max": None,
+        "updated_at": modified_time,
+        "source_drive_name": drive_name,
+        "source_doc_type": doc_type,
+        "source_doc_type_override": doc_type_override,
+        "source_created_at": created_at,
+        "source_modified_time": modified_time,
+        "source_relevance": relevance,
+    }
+
+
+def _stored_price_lists(*rows):
+    """Patch the storage read underneath `price_sqm.current_prices`."""
+    return mock.patch.object(catalog.price_sqm.db, "price_sqm_candidates",
+                             return_value=list(rows))
+
+
 class BuildPayloadDocSplitTest(unittest.TestCase):
-    def _payload(self, docs, **dev_fields):
+    def _payload(self, docs, price_lists=(), **dev_fields):
         dev = {"slug": "test-dev", "name": "Test Dev", **dev_fields}
         with mock.patch.object(catalog.db, "get_documents", return_value=docs), \
-             mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=[]), \
+             _stored_price_lists(*price_lists), \
              mock.patch.object(catalog, "links") as mlinks:
             mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
-            return catalog.build_payload(dev)
+            return catalog.build_payload(dev, include_published=False)
 
     def test_image_price_list_is_document_not_gallery(self):
         """A price list shared as a PNG must appear in primary docs, not the
@@ -80,7 +137,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
             for index in range(30)
         ]
         with mock.patch.object(catalog.db, "get_documents", return_value=docs), \
-             mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=[]), \
+             _stored_price_lists(), \
              mock.patch.object(catalog, "_build_structured", return_value={"listing_type": "Resale"}), \
              mock.patch.object(catalog.classifier, "select_gallery_images",
                                side_effect=lambda images, limit, **_kwargs: images[:limit]) as select, \
@@ -130,7 +187,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                 },
             }
             with mock.patch.object(catalog.db, "get_documents", return_value=[doc]), \
-                 mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=[]), \
+                 _stored_price_lists(), \
                  mock.patch.object(catalog.extract_info, "get_extractions_for_dev", return_value=[extraction]), \
                  mock.patch.object(catalog, "links") as mlinks:
                 mlinks.make_document_url.return_value = "https://static.example/brochure.pdf"
@@ -150,7 +207,13 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertEqual(costs["hoa_fee"]["amount"], 380)
         self.assertEqual(costs["hoa_fee"]["period"], "year")
 
-    def test_hidden_document_extraction_does_not_leak_into_public_structured_facts(self):
+    def test_a_brochures_price_never_becomes_the_listings_price(self):
+        """A brochure states what the folder held, not the current asking price.
+
+        Plan §3: only the newest current price list may state a price, so a
+        brochure range is not a price at all — neither the public document's own
+        figure nor a hidden internal study's may reach the public facts.
+        """
         public = {**_doc("brochure", "Public.pdf", "/tmp/public.pdf"),
                   "drive_file_id": "public", "publicly_shareable": 1}
         hidden = {**_doc("brochure", "Internal investor.pdf", "/tmp/internal.pdf"),
@@ -164,12 +227,36 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                       "size_m2_max": 80, "lot_area_m2_min": 500,
                       "lot_area_m2_max": 500, "price_range": "from 900,000 USD"}},
         ]
-        with mock.patch.object(catalog.extract_info, "get_extractions_for_dev", return_value=extractions):
+        with mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=extractions), \
+             _stored_price_lists():
             structured = catalog._build_structured("villa", [public, hidden])
-        self.assertEqual(structured["price_range"], "from 1,250,000 USD")
+        self.assertIsNone(structured["price_range"])
+        self.assertIsNone(structured["price"]["amount_min"])
         self.assertEqual(structured["unit_types"], "5-Bedroom Villa")
         self.assertEqual(structured["size_m2_min"], 360)
         self.assertIsNone(structured["lot_area_m2_min"])
+
+    def test_the_current_price_list_states_the_price_brochures_do_not(self):
+        """The brochure's range stays descriptive; the stored list is the price."""
+        public = {**_doc("brochure", "Public.pdf", "/tmp/public.pdf"),
+                  "drive_file_id": "public", "publicly_shareable": 1}
+        extractions = [
+            {"doc_type": "brochure", "drive_file_id": "public",
+             "data": {"unit_types": "5-Bedroom Villa", "size_m2_min": 360,
+                      "size_m2_max": 360, "price_range": "from 1,250,000 USD"}},
+        ]
+        price_list = _price_sqm_row(
+            dev_slug="villa", currency="USD", as_of="2026-11-15",
+            types={"villa": _range_type(1_300_000, 1_600_000, size_min=360,
+                                        size_max=360, unit="Villa")},
+        )
+        with mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=extractions), \
+             _stored_price_lists(price_list):
+            structured = catalog._build_structured("villa", [public])
+        self.assertEqual(structured["price_range"], "1,300,000 - 1,600,000 USD")
+        self.assertEqual(structured["price"]["source_kind"], "price_list")
 
     def test_manual_owner_facts_override_but_preserve_document_conflicts(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -336,6 +423,12 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
         self.assertEqual(result["drive_file_id"], "actual")
 
     def test_structured_data_separates_price_and_financing_sources(self):
+        """A payment sheet states terms; only the price list states a price.
+
+        Plan §3: the price comes from the current price list, and a payment-only
+        sheet contributes its financing terms and nothing else. The old test fed
+        both through one `extract_info` range string.
+        """
         payment = {
             "doc_type": "price_list", "drive_name": "Descuentos autorizados.pdf",
             "drive_file_id": "payment", "local_path": "/docs/payment.pdf",
@@ -353,6 +446,14 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
              "data": {"price_range": "3,711,602 - 8,751,329 MXN",
                       "currency": "MXN"}},
         ]
+        price_list = _price_sqm_row(
+            drive_file_id="actual", dev_slug="bojo-luxury", currency="MXN",
+            as_of="2026-07-16",
+            types={"1_bed": _range_type(3_711_602, 3_711_602, size_min=90,
+                                        size_max=90),
+                   "3_bed": _range_type(8_751_329, 8_751_329, size_min=210,
+                                        size_max=210)},
+        )
         by_id = {item["drive_file_id"]: item for item in extractions}
         with mock.patch.object(
                  catalog.extract_info,
@@ -362,7 +463,7 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
                  catalog.extract_info,
                  "get_extractions_for_dev",
                  return_value=extractions,
-             ):
+             ), _stored_price_lists(price_list):
             structured = catalog._build_structured("bojo-luxury", [payment, actual])
 
         self.assertEqual(structured["price_range"], "3,711,602 - 8,751,329 MXN")
@@ -465,9 +566,9 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
 
 class ResolvedSizeProjectionTest(unittest.TestCase):
     def test_top_level_size_is_the_resolved_view_never_the_sampled_range(self):
-        """INV-3: a document range and a sampled range are one resolved view.
+        """INV-3: a document range and a priced list's range are one resolved view.
 
-        The old code published the sampled 31–59 under an unread document
+        The old code published a sampled 31–59 under an unread document
         70–130. Now both are development-scope observations in one resolver and
         the top-level size is its output, not the sampler's.
         """
@@ -481,10 +582,15 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
                      "description": "A useful description", "amenities": [],
                      "confidence": 0.9},
         }
-        sampled = [{"size_m2_min": 31, "size_m2_max": 59,
-                    "source_relevance": "relevant"}]
+        # The units the current list actually prices: 31–59 m², which disagrees
+        # with the brochure's unread 70–130 range.
+        priced = _price_sqm_row(
+            dev_slug="unit",
+            types={"2_bed": _range_type(5_000_000, 5_000_000, size_min=31,
+                                        size_max=59)},
+        )
         with mock.patch.object(catalog.db, "get_documents", return_value=[doc]), \
-             mock.patch.object(catalog.db, "get_price_sqm_for_dev", return_value=sampled), \
+             _stored_price_lists(priced), \
              mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
                                return_value=[extraction]), \
              mock.patch.object(catalog, "links") as mlinks:
@@ -509,13 +615,14 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
 class TypedPriceSubjectTest(unittest.TestCase):
     """S11: the price is one typed fact about a named subject.
 
-    Measured live defects: `acacia` resolved `from 3,626,405 MXN` and published
-    it as an exact asking price; `aak-g01` (one resale unit) published a USD
-    figure while its Spanish copy quoted `MXN 2,600,000`.
+    Measured live defects: `acacia` served a "from" figure as an exact asking
+    price; `aak-g01` (one resale unit) published a USD figure while its Spanish
+    copy quoted `MXN 2,600,000`. Plan §3 now decides the price from the newest
+    current price list, so these tests state what the folder holds.
     """
 
     def _payload(self, *, slug="typed-price", docs=(), extractions=(),
-                 **dev_fields):
+                 price_lists=(), **dev_fields):
         dev = {"slug": slug, "name": dev_fields.pop("name", "Typed Price"),
                "location": "Tulum", "zone": "Region 15",
                "property_type": "Condo", **dev_fields}
@@ -523,31 +630,47 @@ class TypedPriceSubjectTest(unittest.TestCase):
                                return_value=list(docs)), \
              mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
                                return_value=list(extractions)), \
-             mock.patch.object(catalog.db, "get_price_sqm_for_dev",
-                               return_value=[]), \
+             _stored_price_lists(*price_lists), \
              mock.patch.object(catalog.db, "get_development_sale_class",
                                return_value=None), \
              mock.patch.object(catalog, "links") as mlinks:
             mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
-            return catalog.build_payload(dev)
+            return catalog.build_payload(dev, include_published=False)
 
-    def test_acacia_keeps_its_from_shape(self):
+    def test_acacia_serves_the_current_lists_own_range(self):
+        """The measured defect: a "from" reading published as an asking price.
+
+        The list prints a range, so both ends are the list's own figures; the
+        extraction's "from 3,626,405 MXN" is descriptive only and never becomes
+        the price.
+        """
         extras = _doc("price_list", "Lista Acacia.pdf", "/s/acacia/lista.pdf")
         extractions = [{
             "drive_file_id": "Lista Acacia.pdf", "doc_type": "price_list",
             "data": {"price_range": "from 3,626,405 MXN", "currency": "MXN",
                      "unit_types": "1, 2 & 3 Bedroom, Local Mediano"},
         }]
+        price_list = _price_sqm_row(
+            drive_file_id="Lista Acacia.pdf", dev_slug="acacia",
+            as_of="2026-08-12",
+            types={"1_bed": _range_type(2_460_052, 2_460_052, size_min=70,
+                                        size_max=70),
+                   "3_bed": _range_type(10_436_205, 10_436_205, size_min=260,
+                                        size_max=260)},
+        )
         payload = self._payload(slug="acacia", name="Acacia", docs=[extras],
-                                extractions=extractions)
+                                extractions=extractions,
+                                price_lists=[price_list])
         structured = payload["structured"]
-        self.assertEqual(structured["price"]["shape"], "from")
-        self.assertEqual(structured["price"]["amount_min"], 3_626_405)
-        self.assertEqual(structured["price"]["amount_max"], 3_626_405)
+        self.assertEqual(structured["price"]["shape"], "range")
+        self.assertEqual(structured["price"]["amount_min"], 2_460_052)
+        self.assertEqual(structured["price"]["amount_max"], 10_436_205)
         self.assertEqual(structured["price"]["currency"], "MXN")
         self.assertEqual(structured["price"]["subject_kind"], "development")
+        self.assertEqual(structured["price"]["source_kind"], "price_list")
         # Backward compatible display string, derived from the fact.
-        self.assertEqual(structured["price_range"], "from 3,626,405 MXN")
+        self.assertEqual(structured["price_range"],
+                         "2,460,052 - 10,436,205 MXN")
         self.assertEqual(structured["currency"], "MXN")
 
     def test_aak_g01_publishes_its_own_units_exact_price(self):
@@ -629,8 +752,15 @@ class TypedPriceSubjectTest(unittest.TestCase):
             "data": {"price_range": "2,460,092 - 10,436,205 MXN",
                      "currency": "MXN"},
         }]
-        structured = self._payload(docs=[doc],
-                                   extractions=extractions)["structured"]
+        price_list = _price_sqm_row(
+            drive_file_id="Lista.pdf",
+            types={"1_bed": _range_type(2_460_092, 2_460_092, size_min=70,
+                                        size_max=70),
+                   "3_bed": _range_type(10_436_205, 10_436_205, size_min=260,
+                                        size_max=260)},
+        )
+        structured = self._payload(docs=[doc], extractions=extractions,
+                                   price_lists=[price_list])["structured"]
         self.assertEqual(structured["price"]["shape"], "range")
         self.assertEqual(structured["price_range"], "2,460,092 - 10,436,205 MXN")
         # The string is the fact's own rendering: withdrawing the fact
@@ -656,18 +786,17 @@ class OperatorPriceTest(unittest.TestCase):
     adjudicate (docs/listing-pipeline-contract-repair.md §3e).
     """
 
-    def _payload(self, docs=(), extractions=(), **dev_fields):
+    def _payload(self, docs=(), extractions=(), price_lists=(), **dev_fields):
         dev = {"slug": "op-dev", "name": "Op Dev", "location": "Tulum",
                "zone": "Region 15", "property_type": "Condo", **dev_fields}
         with mock.patch.object(catalog.db, "get_documents",
                                return_value=list(docs)), \
              mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
                                return_value=list(extractions)), \
-             mock.patch.object(catalog.db, "get_price_sqm_for_dev",
-                               return_value=[]), \
+             _stored_price_lists(*price_lists), \
              mock.patch.object(catalog, "links") as mlinks:
             mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
-            return catalog.build_payload(dev)
+            return catalog.build_payload(dev, include_published=False)
 
     def test_a_manual_rows_price_is_the_operators_asking_price(self):
         payload = self._payload(source="manual", price_range="MXN 2,600,000",
@@ -706,17 +835,31 @@ class OperatorPriceTest(unittest.TestCase):
                     if e.get("field") == "price_range"]
         self.assertEqual(evidence[0]["observed_at"], "2026-10-19T14:51:42+00:00")
 
-    def test_an_extracted_price_wins_over_the_row(self):
+    def test_a_current_price_list_wins_over_the_row(self):
+        """The stored list is the price; the row stays the operator's entry.
+
+        The old test fed the price through an `extract_info` range string. Plan
+        §3 makes the newest current price list the only price source, so the
+        list's own currency is what the listing states — never a preference for
+        USD, and never the row's amount when a list is current.
+        """
         docs = [{"doc_type": "price_list", "drive_name": "lista.pdf",
                  "drive_file_id": "p1", "local_path": "/s/lista.pdf",
-                 "size_bytes": 1, "modified_time": "t"}]
-        extractions = [{"drive_file_id": "p1", "doc_type": "price_list",
-                        "data": {"price_range": "1,000,000 - 2,000,000 USD",
-                                 "currency": "USD"}}]
-        payload = self._payload(docs=docs, extractions=extractions,
+                 "size_bytes": 1, "modified_time": "t",
+                 "publicly_shareable": 1}]
+        price_list = _price_sqm_row(
+            drive_file_id="p1", dev_slug="op-dev", currency="USD",
+            as_of="2026-11-01",
+            types={"1_bed": _range_type(1_000_000, 1_000_000, size_min=90,
+                                        size_max=90),
+                   "2_bed": _range_type(2_000_000, 2_000_000, size_min=140,
+                                        size_max=140)},
+        )
+        payload = self._payload(docs=docs, price_lists=[price_list],
                                 source="manual", price_range="MXN 2,600,000")
         structured = payload["structured"]
-        self.assertIn("USD", structured["price_range"])
+        self.assertEqual(structured["price_range"], "1,000,000 - 2,000,000 USD")
+        self.assertEqual(structured["price"]["source_kind"], "price_list")
         self.assertNotEqual(structured["currency_source"], "operator")
 
     def test_a_non_manual_row_price_is_ignored(self):

@@ -49,6 +49,13 @@ DEV_DATA_DIR = Path(os.getenv("DEV_DATA_DIR", REAI_ROOT / "dev_data"))
 # Shared exchange rate cache (USD base: MXN, CAD, EUR).
 EXCHANGE_RATES_FILE = Path(os.getenv("EXCHANGE_RATES_FILE", REAI_ROOT / "data" / "exchange_rates.json"))
 
+# A price list older than this keeps its amounts but carries the dated notice
+# ("Prices as of <date>; may have changed" / "Precios a <fecha>; pueden haber
+# cambiado"). It is the same 90-day threshold the availability snapshot path
+# uses (`read_write_check.AVAILABILITY_STALE_DAYS`); it is policy, not shell
+# configuration, so it is not read from the environment.
+PRICE_SQM_STALE_DAYS = 90
+
 # ── Google Drive ───────────────────────────────────────────────────────────
 # OAuth token.json (user delegation) can access public "Anyone with the link"
 # folders — the service account alone cannot. Prefer token.json, fall back to
