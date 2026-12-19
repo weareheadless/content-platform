@@ -51,7 +51,7 @@ PROVIDERS: dict[str, tuple[str, str]] = {
     # runs on the Go plan, so this is the endpoint it must speak to.
     "opencode": ("https://opencode.ai/inference/go/v1", "deepseek-v4.1-flash"),
 }
-DEFAULT_ORDER = ("commandcode", "openrouter", "opencode")
+DEFAULT_ORDER = ("commandcode", "open-design", "openrouter", "opencode")
 
 # Owner decision 2026-12-17: model calls go through the Cloudflare AI Gateway.
 # The gateway holds the provider keys and keeps the same three accounts as
@@ -62,6 +62,10 @@ DEFAULT_ORDER = ("commandcode", "openrouter", "opencode")
 DEFAULT_GATEWAY_FILE = "/SOCIAL/configs/ai-gateway.env"
 GATEWAY_MODELS: dict[str, str] = {
     "commandcode": "custom-commandcode/deepseek/deepseek-v4.1-flash",
+    # open-design (OpenAI-compatible, amr-link.open-design.ai/v1) is a gateway
+    # custom provider with its key in the Secrets Store (added 2026-12-19),
+    # tried before openrouter.
+    "open-design": "custom-open-design/deepseek-v4.1-flash",
     "openrouter": "openrouter/deepseek/deepseek-v4.1-flash",
     # The Go-plan key is stored as BYOK under the gateway provider
     # `custom-opencode-go`; it still needs `x-opencode-session` (measured

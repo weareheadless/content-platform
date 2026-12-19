@@ -750,3 +750,12 @@ class VisionChainModelTest(unittest.TestCase):
             self.assertIsNone(extractor._vision_providers(txt))
         with mock.patch.object(config, "VISION_CHAIN_MODEL", None):
             self.assertIsNone(extractor._vision_providers(img))
+
+
+class AnswerObjectTest(unittest.TestCase):
+    def test_list_wrapping_one_answer_is_unwrapped_else_rejected(self):
+        a = {"units": []}
+        self.assertIs(price_sqm._answer_object(a), a)
+        self.assertIs(price_sqm._answer_object([a]), a)
+        self.assertIsNone(price_sqm._answer_object([a, {"units": [1]}]))
+        self.assertIsNone(price_sqm._answer_object([["A", "1_bed", 1, 2, None]]))

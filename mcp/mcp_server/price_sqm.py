@@ -747,6 +747,17 @@ def _extract_price_sqm_with_fallback(
     return None
 
 
+def _answer_object(parsed):
+    """The answer object of a vision reply: a dict, or a list holding one."""
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        objects = [item for item in parsed if isinstance(item, dict)]
+        if len(objects) == 1:
+            return objects[0]
+    return None
+
+
 def _tag_vision(result: dict | None) -> dict | None:
     """Tag a vision-fallback result so callers can bound it to one shot."""
     if result:
@@ -901,6 +912,10 @@ def _vision_price_pages_parsed(dev_name: str, pages: list[Path], *,
             if parsed is None:
                 log.warning("vision price-data returned malformed JSON — retrying")
                 continue
+        parsed = _answer_object(parsed)
+        if parsed is None:
+            log.warning("vision price-data returned no answer object — retrying")
+            continue
         return parsed
     # Every attempt was truncated or unreadable: the sheet was not read, which is
     # not the same as a sheet with no price.
@@ -1170,6 +1185,10 @@ def _vision_price_image_parsed(dev_name: str, image_path: Path, *,
             if parsed is None:
                 log.warning("vision price-data image returned malformed JSON — retrying")
                 continue
+        parsed = _answer_object(parsed)
+        if parsed is None:
+            log.warning("vision price-data image returned no answer object — retrying")
+            continue
         return parsed
     raise extractor.ProviderUnavailable("no usable vision answer")
 
