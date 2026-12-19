@@ -1,0 +1,14 @@
+name = "fx-rates"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Daily at 07:00 UTC (02:00 EST), when the box's old cron ran.
+[triggers]
+crons = ["0 7 * * *"]
+
+[[kv_namespaces]]
+binding = "FX"
+id = "c7b5224509fd41d7b86a89031115a570"
+
+# Secrets (wrangler secret put): EXCHANGE_RATE_API_KEY, REFRESH_TOKEN
