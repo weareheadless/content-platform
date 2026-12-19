@@ -2,6 +2,7 @@
 """Isolated tests for the read-only catalog checks and model-call log."""
 from __future__ import annotations
 
+import datetime
 import json
 import sqlite3
 import tempfile
@@ -219,47 +220,146 @@ class FollowsDocumentsCheckTest(IsolatedDBCase):
 
 
 class PricesCheckTest(IsolatedDBCase):
-    def test_newest_list_image_only_age_and_missing_min_max(self):
-        self.add_dev("old-dev")
-        self.add_doc("old-dev", "old-list", doc_type="price_list",
-                     modified_time="2026-06-01T00:00:00+00:00")
-        self.add_doc("old-dev", "newest-list", doc_type="price_list",
-                     modified_time="2026-09-01T00:00:00+00:00",
-                     text_path=str(self.tmp / "missing-but-named.txt"),
-                     text_chars=1000)
-        self.add_psqm("old-dev", "newest-list")
-        self.add_psqm("old-dev", "another-old-file")
+    NOW = "2026-12-18T12:00:00+00:00"
 
-        self.add_dev("image-dev")
-        self.add_doc("image-dev", "image-list", doc_type="availability_map",
-                     modified_time="2026-12-17T00:00:00+00:00",
-                     text_path=None, text_chars=0)
-        self.add_extracted("image-dev", "image-list",
-                           data={"price_range": "1,000,000 - 2,000,000 MXN"},
-                           doc_type="availability_map")
+    def add_read(self, slug, file_id, *, as_of=None, scope=None, input_="text",
+                 basis="printed", reader=True, low=500_000, high=600_000,
+                 types=None, **doc):
+        """A price list plus a stored reading in the current reader's envelope."""
+        doc.setdefault("doc_type", "price_list")
+        self.add_doc(slug, file_id, **doc)
+        envelope = {
+            "as_of": as_of, "scope": scope, "currency": "MXN",
+            "currency_basis": basis, "input": input_, "discounts": [],
+            "types": types if types is not None else {"2_bed": {
+                "min_price": low, "min_price_size_m2": 100,
+                "max_price": high, "max_price_size_m2": 120,
+                "size_min_m2": 100, "size_max_m2": 120, "units_priced": 2}},
+        }
+        if reader:
+            envelope["reader"] = "text@test"
+        self.conn.execute(
+            """INSERT INTO price_sqm
+               (dev_slug, drive_file_id, currency, type_ranges_json,
+                created_at, updated_at) VALUES (?,?,?,?,?,?)""",
+            (slug, file_id, "MXN", json.dumps(envelope),
+             "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
 
-        result = catalog_checks.check_prices(
-            self.conn, now="2026-12-18T12:00:00+00:00")
-        self.assertEqual(result["developments_with_price_documents"], 2)
+    def by_slug(self, result):
+        return {r["dev_slug"]: r for r in result["developments"]}
+
+    def test_served_from_newest_list_with_notice_when_stale(self):
+        self.add_dev("fresh")
+        self.add_read("fresh", "old", as_of="2026-01-10", low=1, high=2,
+                      modified_time="2026-01-10T00:00:00+00:00")
+        self.add_read("fresh", "new", as_of="2026-12-01",
+                      modified_time="2026-12-01T00:00:00+00:00")
+        self.add_dev("stale")
+        self.add_read("stale", "s1", as_of=None,
+                      modified_time="2026-06-01T00:00:00+00:00")
+        result = catalog_checks.check_prices(self.conn, now=self.NOW)
+        rows = self.by_slug(result)
+        self.assertEqual(rows["fresh"]["served_from"], ["new"])
+        self.assertTrue(rows["fresh"]["passed"])
+        self.assertFalse(rows["fresh"]["stale"])
+        # an undated list is dated by its Drive modified time (2026-06-01)
+        self.assertTrue(rows["stale"]["stale"])
+        self.assertTrue(rows["stale"]["notice"])
+        self.assertTrue(rows["stale"]["passed"])
+        self.assertEqual(rows["stale"]["as_of"], "2026-06-01")
+        self.assertEqual((result["passed"], result["failed"],
+                          result["not_yet_read"], result["total"]),
+                         (2, 0, 0, 2))
+        self.assertEqual((result["served"], result["stale"]), (2, 1))
+
+    def test_two_lists_with_the_same_date_tie_and_either_may_be_served(self):
+        self.add_dev("tie")
+        self.add_read("tie", "a", as_of="2026-12-01")
+        self.add_read("tie", "b", as_of="2026-12-01", low=700_000, high=800_000)
+        result = catalog_checks.check_prices(self.conn, now=self.NOW)
+        self.assertEqual((result["passed"], result["failed"]), (1, 0))
+
+    def test_not_yet_read_is_neither_pass_nor_hidden(self):
+        self.add_dev("unread")
+        self.add_doc("unread", "u1", doc_type="price_list")
+        self.add_dev("legacy")
+        self.add_doc("legacy", "l1", doc_type="availability_map")
+        self.add_read("legacy", "l2", reader=False)  # no reader envelope
+        self.add_dev("noprice")
+        self.add_read("noprice", "n1", types={})
+        result = catalog_checks.check_prices(self.conn, now=self.NOW)
+        self.assertEqual(result["not_yet_read"], 3)
         self.assertEqual(result["passed"], 0)
-        self.assertEqual(result["failed"], 2)
-        self.assertEqual(result["newest_lists_no_text_path"], 1)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["total"], 3)
+        rows = self.by_slug(result)
+        self.assertEqual(rows["unread"]["status"], "not_yet_read")
+        self.assertIn("not yet read", rows["unread"]["fail_reason"])
+        self.assertIn("no priced unit", rows["noprice"]["fail_reason"])
+        self.assertIn("(not yet read 3)", catalog_checks.summary_line(
+            {"checks": {**{k: {"passed": 0, "total": 0} for k in (
+                "coverage", "current_sources", "follows_documents",
+                "nothing_invented")}, "prices": result,
+                "spend": {"today": {"list_cost": 0}}}}))
+
+    def test_inferred_currency_and_image_reads_are_counted(self):
+        self.add_dev("img")
+        self.add_read("img", "i1", as_of="2026-12-01", input_="image",
+                      basis="inferred", text_path=None, text_chars=0,
+                      doc_type="availability_map")
+        result = catalog_checks.check_prices(self.conn, now=self.NOW)
+        self.assertEqual(result["served"], 1)
+        self.assertEqual(result["inferred_currency"], 1)
+        self.assertEqual(result["served_from_image"], 1)
         self.assertEqual(result["newest_lists_image_only"], 1)
-        self.assertEqual(result["newest_lists_older_than_90_days"], 1)
-        self.assertEqual(result["newest_lists_with_price_sqm_reading"], 1)
-        self.assertEqual(result["newest_lists_with_extracted_price_range"], 1)
-        self.assertEqual(result["newest_lists_with_per_type_min_max"], 0)
-        self.assertTrue(result["per_type_min_max_reason"])
-        self.assertEqual(
-            result["developments_with_multiple_price_sqm_documents"], 1)
-        by_slug = {r["dev_slug"]: r for r in result["developments"]}
-        self.assertEqual(by_slug["old-dev"]["newest_list_id"], "newest-list")
-        self.assertFalse(by_slug["old-dev"]["image_only"])
-        self.assertFalse(by_slug["old-dev"]["has_per_type_min_max"])
-        self.assertTrue(by_slug["old-dev"]["older_than_90_days"])
-        self.assertTrue(by_slug["image-dev"]["no_text_path"])
-        self.assertTrue(by_slug["image-dev"]["image_only"])
-        self.assertTrue(by_slug["image-dev"]["has_price_reading"])
+
+    def test_a_removed_list_and_a_mismatch_are_never_a_price(self):
+        self.add_dev("gone")
+        self.add_read("gone", "g1", as_of="2026-12-01")
+        self.conn.execute(
+            "DELETE FROM documents WHERE drive_file_id = 'g1'")
+        self.add_doc("gone", "g2", doc_type="price_list")
+        result = catalog_checks.check_prices(self.conn, now=self.NOW)
+        self.assertEqual(result["served"], 0)
+        self.assertEqual(result["not_yet_read"], 1)
+
+    def test_failure_when_the_served_list_is_not_the_newest(self):
+        self.add_dev("wrong")
+        self.add_read("wrong", "a", as_of="2026-10-01")
+        self.add_read("wrong", "b", as_of="2026-12-01")
+        from mcp_server import price_sqm
+        real = price_sqm.current_prices(
+            "wrong", today=datetime.date(2026, 12, 18), conn=self.conn)
+        real["groups"][0]["source"]["drive_file_id"] = "a"
+        real["groups"][0]["list_date"] = "2026-10-01"
+        with mock.patch.object(price_sqm, "current_prices", return_value=real):
+            result = catalog_checks.check_prices(self.conn, now=self.NOW)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["passed"], 0)
+        self.assertIn("newest priced document",
+                      self.by_slug(result)["wrong"]["fail_reason"])
+
+    def test_runs_on_a_read_only_connection_not_the_thread_connection(self):
+        self.add_dev("ro")
+        self.add_read("ro", "r1", as_of="2026-12-01")
+        self.conn.commit()
+        path = self.tmp / "catalog.db"
+        disk = sqlite3.connect(str(path))
+        self.conn.backup(disk)
+        disk.close()
+        ro = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        ro.row_factory = sqlite3.Row
+        ro.execute("PRAGMA query_only=ON")
+        try:
+            empty = sqlite3.connect(":memory:")
+            empty.row_factory = sqlite3.Row
+            db._local.conn = empty  # a read through get_conn() would see nothing
+            db.init_db()
+            result = catalog_checks.check_prices(ro, now=self.NOW)
+            db._local.conn = self.conn
+        finally:
+            ro.close()
+        self.assertEqual(result["passed"], 1)
 
 
 class NothingInventedCheckTest(IsolatedDBCase):

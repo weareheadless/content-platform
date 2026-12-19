@@ -24,10 +24,6 @@ NUM_TOKEN_RE = re.compile(
     r"(?<![\d])(\d{1,3}(?:[.,\u00a0 ]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?![\d])"
 )
 DEFAULT_DAILY_CAP = 2.0
-PER_TYPE_MINMAX_REASON = (
-    "No table stores per-type min/max prices: price_sqm holds one median/price "
-    "column per type and extracted holds one price_range string per document."
-)
 
 
 def _now(value=None) -> datetime:
@@ -418,147 +414,225 @@ def check_follows_documents(conn: sqlite3.Connection, *, now=None) -> dict:
 
 # ── C4: prices ─────────────────────────────────────────────────────────────
 
+def _priced_readings(conn: sqlite3.Connection) -> dict[str, list[dict]]:
+    """Per development, the current documents the repaired reader read as priced.
+
+    Independent of the resolver: raw `price_sqm` rows joined to their document
+    (still in the folder, a price list or availability map, not an audited
+    mismatch) whose stored envelope came from the current reader and priced at
+    least one unit type. The list date follows plan §3: the printed date, else
+    the Drive file's modified time (then first appearance).
+    """
+    from . import price_sqm
+
+    rows = _rows(
+        conn,
+        f"""SELECT p.dev_slug, p.drive_file_id, p.type_ranges_json,
+                   d.drive_name, d.modified_time, d.created_at, d.relevance,
+                   d.text_path, d.text_chars
+              FROM price_sqm p
+              JOIN documents d
+                ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
+             WHERE {EFFECTIVE_TYPE} IN ('price_list', 'availability_map')""",
+    )
+    out: dict[str, list[dict]] = {}
+    for row in rows:
+        if str(row.get("relevance") or "").strip().lower() == "mismatch":
+            continue
+        envelope = price_sqm.decode_type_ranges(row.get("type_ranges_json"))
+        if not envelope or not envelope.get("reader"):
+            continue
+        priced = any(
+            isinstance(e, dict)
+            and (e.get("min_price") is not None or e.get("max_price") is not None)
+            for e in (envelope.get("types") or {}).values()
+        )
+        list_date = (price_sqm._as_date(envelope.get("as_of"))
+                     or price_sqm._as_date(row.get("modified_time"))
+                     or price_sqm._as_date(row.get("created_at")))
+        out.setdefault(str(row["dev_slug"]), []).append({
+            "drive_file_id": str(row["drive_file_id"]),
+            "drive_name": row.get("drive_name"),
+            "scope_key": price_sqm._scope_key(envelope.get("scope")),
+            "list_date": list_date,
+            "priced": priced,
+            "input": str(envelope.get("input") or ""),
+            "currency_basis": envelope.get("currency_basis"),
+            "text_chars": row.get("text_chars"),
+        })
+    return out
+
+
 def check_prices(conn: sqlite3.Connection, *, now=None) -> dict:
+    """Plan §1 check 4 against the served price (`price_sqm.current_prices`).
+
+    A development with a current price document passes when the price is
+    served from its newest priced document (per coverage scope; the
+    development's overall newest priced document must be served unless a newer
+    whole-development list replaced it) and a served list older than 90 days
+    carries the dated notice in both languages. A development with no current
+    priced reading is "not yet read by the repaired reader": it is neither a
+    pass nor a failure, and is reported on its own.
+    """
+    from . import config, price_sqm
+
     current = _now(now)
+    today = current.date()
     docs = _rows(
         conn,
-        f"""SELECT d.dev_slug, d.drive_file_id, d.drive_name, d.doc_type,
-                   d.doc_type_override, d.modified_time, d.text_path, d.text_chars
+        f"""SELECT d.dev_slug, d.drive_file_id, d.drive_name, d.modified_time,
+                   d.text_path, d.text_chars
               FROM documents d
              WHERE {EFFECTIVE_TYPE} IN ('price_list', 'availability_map')
              ORDER BY d.dev_slug, d.drive_file_id""",
     )
-    psqm_rows = _rows(
-        conn, "SELECT dev_slug, drive_file_id FROM price_sqm"
-    )
-    psqm_by_dev: dict[str, set] = {}
-    psqm_pairs: set[tuple[str, str]] = set()
-    for row in psqm_rows:
-        slug = str(row.get("dev_slug") or "")
-        file_id = str(row.get("drive_file_id") or "")
-        psqm_by_dev.setdefault(slug, set()).add(file_id)
-        psqm_pairs.add((slug, file_id))
-
-    ext_rows = _rows(
-        conn,
-        f"""SELECT e.dev_slug, e.drive_file_id, e.data
-              FROM extracted e
-              JOIN documents d
-                ON d.dev_slug = e.dev_slug
-               AND d.drive_file_id = e.drive_file_id
-             WHERE {EFFECTIVE_TYPE} IN ('price_list', 'availability_map')""",
-    )
-    ext_pairs: set[tuple[str, str]] = set()
-    for row in ext_rows:
-        try:
-            data = json.loads(row.get("data") or "{}")
-        except (TypeError, ValueError):
-            continue
-        price_range = data.get("price_range") if isinstance(data, dict) else None
-        if isinstance(price_range, str) and price_range.strip():
-            ext_pairs.add((str(row.get("dev_slug") or ""),
-                           str(row.get("drive_file_id") or "")))
-
     by_dev: dict[str, list[dict]] = {}
     for row in docs:
         by_dev.setdefault(str(row.get("dev_slug") or ""), []).append(row)
+    readings = _priced_readings(conn)
 
-    min_dt = datetime.min.replace(tzinfo=timezone.utc)
     details: list[dict] = []
-    no_text_path = 0
-    image_only = 0
-    older90 = 0
-    has_psqm = 0
-    has_ext = 0
-    has_any = 0
+    passed = failed = not_read = 0
+    served_count = stale_count = inferred_count = image_count = 0
+    no_text_path = image_only = 0
+    min_date = datetime.min.replace(tzinfo=timezone.utc).date()
 
     for slug in sorted(by_dev):
         rows = by_dev[slug]
-        newest = max(
+        newest_doc = max(
             rows,
-            key=lambda r: (
-                _parse_dt(r.get("modified_time")) or min_dt,
-                str(r.get("drive_file_id") or ""),
-            ),
+            key=lambda r: (_parse_dt(r.get("modified_time"))
+                           or datetime.min.replace(tzinfo=timezone.utc),
+                           str(r.get("drive_file_id") or "")),
         )
-        modified_dt = _parse_dt(newest.get("modified_time"))
-        age_days = None
-        if modified_dt is not None:
-            age_days = round((current - modified_dt).total_seconds() / 86400.0, 2)
-        is_no_text_path = not bool(newest.get("text_path"))
-        try:
-            text_chars = int(newest.get("text_chars") or 0)
-        except (TypeError, ValueError):
-            text_chars = 0
-        is_image_only = is_no_text_path or text_chars < 300
-        is_older90 = age_days is not None and age_days > 90
-        file_id = str(newest.get("drive_file_id") or "")
-        pair = (slug, file_id)
-        newest_psqm = pair in psqm_pairs
-        newest_ext = pair in ext_pairs
-        newest_any = newest_psqm or newest_ext
-        if is_no_text_path:
+        if not newest_doc.get("text_path"):
             no_text_path += 1
-        if is_image_only:
+        try:
+            chars = int(newest_doc.get("text_chars") or 0)
+        except (TypeError, ValueError):
+            chars = 0
+        if not newest_doc.get("text_path") or chars < 300:
             image_only += 1
-        if is_older90:
-            older90 += 1
-        if newest_psqm:
-            has_psqm += 1
-        if newest_ext:
-            has_ext += 1
-        if newest_any:
-            has_any += 1
 
-        # No table stores per-type min/max prices yet (see reason above).
-        has_per_type_minmax = False
-        details.append({
+        reads = readings.get(slug, [])
+        priced = [r for r in reads if r["priced"]]
+        item = {
             "dev_slug": slug,
             "price_document_count": len(rows),
-            "newest_list_id": file_id,
-            "newest_list_name": newest.get("drive_name"),
-            "modified_time": newest.get("modified_time"),
-            "age_days": age_days,
-            "no_text_path": is_no_text_path,
-            "image_only": is_image_only,
-            "text_chars": text_chars,
-            "has_price_sqm_reading": newest_psqm,
-            "has_extracted_price_range": newest_ext,
-            "has_price_reading": newest_any,
-            "has_per_type_min_max": has_per_type_minmax,
-            "older_than_90_days": is_older90,
-            "passed": has_per_type_minmax,
-            "fail_reason": (
-                None if has_per_type_minmax else "no per-type min/max price"
-            ),
-        })
+            "newest_list_id": newest_doc.get("drive_file_id"),
+            "newest_list_name": newest_doc.get("drive_name"),
+            "modified_time": newest_doc.get("modified_time"),
+            "repaired_readings": len(reads),
+            "priced_readings": len(priced),
+            "served": False,
+            "served_from": [],
+            "as_of": None,
+            "stale": False,
+            "notice": False,
+            "inferred_currency": False,
+            "from_image": False,
+            "status": None,
+            "passed": False,
+            "fail_reason": None,
+        }
+        if not priced:
+            not_read += 1
+            item["status"] = "not_yet_read"
+            item["fail_reason"] = (
+                "read by the repaired reader but no priced unit"
+                if reads else "not yet read by the repaired reader")
+            details.append(item)
+            continue
 
-    multi = sum(1 for files in psqm_by_dev.values() if len(files) > 1)
-    failed = sum(1 for row in details if not row["passed"])
+        served = price_sqm.current_prices(slug, today=today, conn=conn)
+        groups = served.get("groups") or []
+        problems: list[str] = []
+        if served.get("price") is None or not groups:
+            problems.append("priced reading exists but no price is served")
+        else:
+            item["served"] = True
+            served_count += 1
+            item["as_of"] = served.get("as_of")
+            sources = []
+            for group in groups:
+                source_id = str((group.get("source") or {}).get("drive_file_id"))
+                sources.append(source_id)
+                scope_key = price_sqm._scope_key(group.get("scope"))
+                newest = max(
+                    (r for r in priced if r["scope_key"] == scope_key),
+                    key=lambda r: (r["list_date"] or min_date, r["drive_file_id"]),
+                    default=None,
+                )
+                # Equal list dates tie, so compare dates, not file ids.
+                if newest is None or (newest["list_date"] or min_date) != (
+                        price_sqm._as_date(group.get("list_date")) or min_date):
+                    problems.append(
+                        f"scope {group.get('scope') or '(whole)'} is not served "
+                        "from its newest priced document")
+                age = (today - (price_sqm._as_date(group.get("list_date"))
+                                or today)).days
+                is_stale = age > config.PRICE_SQM_STALE_DAYS
+                notice = group.get("notice") or {}
+                has_notice = bool(notice.get("en") and notice.get("es")
+                                  and str(group.get("as_of")) in notice["en"])
+                if is_stale:
+                    item["stale"] = True
+                    item["notice"] = has_notice
+                    if not has_notice:
+                        problems.append("older than 90 days without the notice")
+                elif group.get("notice"):
+                    problems.append("notice on a list not older than 90 days")
+                if group.get("currency_basis") != "printed":
+                    item["inferred_currency"] = True
+            item["served_from"] = sources
+            by_id = {r["drive_file_id"]: r for r in priced}
+            if any((by_id.get(sid) or {}).get("input", "text") != "text"
+                   for sid in sources):
+                item["from_image"] = True
+            # The development's newest priced list (by date) must be served,
+            # unless a strictly newer whole-development list replaced it: so
+            # the newest served date can never be older than the newest date
+            # of any priced document. Equal dates tie; either may be served.
+            overall = max((r["list_date"] or min_date) for r in priced)
+            served_newest = max(
+                (price_sqm._as_date(g.get("list_date")) or min_date)
+                for g in groups)
+            if served_newest < overall:
+                problems.append(
+                    "the newest priced document is not among the served lists")
+        if item["served"]:
+            if item["stale"]:
+                stale_count += 1
+            if item["inferred_currency"]:
+                inferred_count += 1
+            if item["from_image"]:
+                image_count += 1
+        if problems:
+            failed += 1
+            item["status"] = "failed"
+            item["fail_reason"] = "; ".join(problems)
+        else:
+            passed += 1
+            item["status"] = "passed"
+            item["passed"] = True
+        details.append(item)
+
+    order = {"failed": 0, "not_yet_read": 1, "passed": 2}
     details_sorted = sorted(
-        details,
-        key=lambda r: (
-            0 if r["older_than_90_days"] else 1,
-            0 if r["no_text_path"] else 1,
-            -(r["age_days"] if r["age_days"] is not None else -1),
-            r["dev_slug"],
-        ),
-    )
+        details, key=lambda r: (order.get(r["status"], 3), r["dev_slug"]))
     return {
         "name": "C4 prices",
-        "passed": len(details) - failed,
+        "passed": passed,
         "total": len(details),
         "failed": failed,
+        "not_yet_read": not_read,
         "developments_with_price_documents": len(details),
+        "served": served_count,
+        "stale": stale_count,
+        "inferred_currency": inferred_count,
+        "served_from_image": image_count,
         "newest_lists_no_text_path": no_text_path,
         "newest_lists_image_only": image_only,
-        "newest_lists_older_than_90_days": older90,
-        "newest_lists_with_price_sqm_reading": has_psqm,
-        "newest_lists_with_extracted_price_range": has_ext,
-        "newest_lists_with_any_price_reading": has_any,
-        "newest_lists_with_per_type_min_max": 0,
-        "per_type_min_max_reason": PER_TYPE_MINMAX_REASON,
-        "developments_with_multiple_price_sqm_documents": multi,
         "developments": details,
         "worst": details_sorted[:20],
     }
@@ -870,8 +944,9 @@ def run_checks(conn: sqlite3.Connection, *, now=None, cap=None) -> dict:
             "proposed_mappings": checks["coverage"]["proposed_mappings"],
             "newest_lists_no_text_path":
                 checks["prices"]["newest_lists_no_text_path"],
-            "newest_lists_older_than_90_days":
-                checks["prices"]["newest_lists_older_than_90_days"],
+            "developments_price_served": checks["prices"]["served"],
+            "developments_price_stale": checks["prices"]["stale"],
+            "developments_price_not_yet_read": checks["prices"]["not_yet_read"],
         },
     }
     report["summary_line"] = summary_line(report)
@@ -891,7 +966,8 @@ def summary_line(report: dict) -> str:
         f"C1 coverage {ratio('coverage')} | "
         f"C2 current-sources {ratio('current_sources')} | "
         f"C3 follows {ratio('follows_documents')} | "
-        f"C4 prices {ratio('prices')} | "
+        f"C4 prices {ratio('prices')} "
+        f"(not yet read {checks['prices']['not_yet_read']}) | "
         f"C5 invented {ratio('nothing_invented')} | "
         f"spend today ${today_cost:.2f}"
     )
@@ -1004,24 +1080,18 @@ def render_markdown(report: dict) -> str:
          c4["developments_with_price_documents"]),
         ("newest lists without text_path", c4["newest_lists_no_text_path"]),
         ("newest lists image-only", c4["newest_lists_image_only"]),
-        ("newest lists older than 90 days",
-         c4["newest_lists_older_than_90_days"]),
-        ("newest lists with price_sqm reading",
-         c4["newest_lists_with_price_sqm_reading"]),
-        ("newest lists with extracted price_range",
-         c4["newest_lists_with_extracted_price_range"]),
-        ("newest lists with per-type min/max",
-         c4["newest_lists_with_per_type_min_max"]),
-        ("per-type min/max note", c4["per_type_min_max_reason"]),
-        ("developments with multiple price_sqm documents",
-         c4["developments_with_multiple_price_sqm_documents"]),
+        ("not yet read by the repaired reader (not a pass)", c4["not_yet_read"]),
+        ("price served", c4["served"]),
+        ("served and older than 90 days (with notice)", c4["stale"]),
+        ("served with an inferred currency", c4["inferred_currency"]),
+        ("served from an image read", c4["served_from_image"]),
     ])
-    lines += ["", "### Worst 20 — developments without per-type min/max", ""]
+    lines += ["", "### Worst 20 — failed, then not yet read", ""]
     lines += _md_table(
-        ["Dev", "Newest list", "Modified", "Age days", "No text", "Image-only"],
-        [[r["dev_slug"], r["newest_list_name"] or r["newest_list_id"],
-          r["modified_time"], r["age_days"], r["no_text_path"], r["image_only"]]
-         for r in c4["worst"]],
+        ["Dev", "Status", "Newest list", "Modified", "Reason"],
+        [[r["dev_slug"], r["status"], r["newest_list_name"] or r["newest_list_id"],
+          r["modified_time"], r["fail_reason"]]
+         for r in c4["worst"] if r["status"] != "passed"],
     )
     lines.append("")
 

@@ -167,6 +167,29 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     return connection
 
 
+def _served_prices():
+    try:
+        from reaiupdate.lib import served_price
+    except ImportError:
+        from lib import served_price
+    return served_price
+
+
+def _history_rows(connection: sqlite3.Connection):
+    """Located price/m² history, minus rows of documents since removed.
+
+    A removed document's history rows are marked ``expired_at`` and kept; they
+    are history, not a figure to aggregate into a market statistic.
+    """
+    columns = {r[1] for r in connection.execute(
+        "PRAGMA table_info(price_sqm_history)").fetchall()}
+    expired = " AND expired_at IS NULL" if "expired_at" in columns else ""
+    return connection.execute(
+        "SELECT * FROM price_sqm_history WHERE location IS NOT NULL"
+        + expired + " ORDER BY captured_at ASC"
+    ).fetchall()
+
+
 def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
     row = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
@@ -293,27 +316,23 @@ def _price_sqm_facts(
 ) -> dict[str, Any]:
     if not _table_exists(connection, "price_sqm"):
         return {"median": None, "currency": None, "source_cutoff": None}
-    rows = connection.execute(
-        "SELECT * FROM price_sqm WHERE dev_slug = ? ORDER BY coalesce(updated_at, created_at) ASC",
-        (slug,),
-    ).fetchall()
+    # Plan §3 / step 4: the development's served price (newest current list of
+    # the repaired reader), not a column-by-column mix of every stored row.
+    row = _served_prices().served_row(connection, slug)
+    if row is None:
+        return {"median": None, "currency": None, "observation_count": 0,
+                "source_cutoff": None}
     latest: dict[str, float] = {}
-    currency = None
-    timestamps: list[Any] = []
-    for row in rows:
-        record = dict(row)
-        timestamps.extend((record.get("updated_at"), record.get("created_at")))
-        if record.get("currency"):
-            currency = str(record["currency"]).upper()
-        for column in PRICE_COLUMNS:
-            value = _float(record.get(column))
-            if value is not None:
-                latest[column] = value
+    for column in PRICE_COLUMNS:
+        value = _float(row.get(column))
+        if value is not None:
+            latest[column] = value
+    currency = str(row["currency"]).upper() if row.get("currency") else None
     return {
         "median": _median(latest.values()),
         "currency": currency,
         "observation_count": len(latest),
-        "source_cutoff": _max_timestamp(timestamps),
+        "source_cutoff": _max_timestamp((row.get("updated_at"),)),
     }
 
 
@@ -448,9 +467,7 @@ def _weekly_updates(
     if not _table_exists(connection, "price_sqm_history"):
         return []
     city_key = _normalise(city_name)
-    rows = connection.execute(
-        "SELECT * FROM price_sqm_history WHERE location IS NOT NULL ORDER BY captured_at ASC"
-    ).fetchall()
+    rows = _history_rows(connection)
     grouped: dict[tuple[str, str, str], list[tuple[float, str, str]]] = defaultdict(list)
     scope_names: dict[tuple[str, str], str] = {}
     for raw in rows:
@@ -591,9 +608,7 @@ def _price_sqm_history(
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = defaultdict(
         lambda: {"values": [], "development_slugs": set(), "latest_at": None}
     )
-    rows = connection.execute(
-        "SELECT * FROM price_sqm_history WHERE location IS NOT NULL ORDER BY captured_at ASC"
-    ).fetchall()
+    rows = _history_rows(connection)
     for raw in rows:
         row = dict(raw)
         location = str(row.get("location") or "").strip()

@@ -1,5 +1,6 @@
 """Regression coverage for the Delta Perc ingestion and sync path."""
 
+import json
 import unittest
 import sqlite3
 import tempfile
@@ -186,7 +187,10 @@ class DeltaPercRegressionTests(unittest.TestCase):
         self.assertTrue(patch_request.call_args_list[0].args[0].endswith("/draft-id/live"))
         self.assertTrue(patch_request.call_args_list[1].args[0].endswith("/draft-id"))
 
-    def test_mcp_price_rows_prefer_newer_source_values_and_keep_older_types(self):
+    def test_mcp_price_rows_use_only_the_newest_row_never_a_mix(self):
+        # Plan §3: no column-by-column mix of several lists. The loader passes
+        # the served price; if more than one row is handed over, the newest
+        # row stands alone and an older list's types are not carried over.
         merged = _merge_mcp_price_rows([
             {
                 "currency": "MXN",
@@ -208,7 +212,7 @@ class DeltaPercRegressionTests(unittest.TestCase):
         ])
 
         self.assertEqual(merged["price_1_bed"], 75_000)
-        self.assertEqual(merged["price_2_bed"], 80_000)
+        self.assertNotIn("price_2_bed", merged)
         self.assertEqual(merged["size_m2_min"], 45)
         self.assertEqual(merged["size_m2_max"], 90)
 
@@ -270,12 +274,17 @@ class DeltaPercRegressionTests(unittest.TestCase):
                 );
                 CREATE TABLE price_sqm (
                     dev_slug TEXT, drive_file_id TEXT, currency TEXT,
-                    price_1_bed REAL, size_m2_min REAL, size_m2_max REAL,
+                    studio REAL, price_1_bed REAL, price_2_bed REAL,
+                    price_3_bed REAL, price_4_bed REAL, penthouse REAL,
+                    villa REAL, general REAL,
+                    size_m2_min REAL, size_m2_max REAL,
+                    type_ranges_json TEXT, units_json TEXT,
                     updated_at TEXT
                 );
                 CREATE TABLE documents (
-                    dev_slug TEXT, drive_file_id TEXT,
-                    modified_time TEXT, relevance TEXT
+                    dev_slug TEXT, drive_file_id TEXT, drive_name TEXT,
+                    doc_type TEXT, doc_type_override TEXT,
+                    created_at TEXT, modified_time TEXT, relevance TEXT
                 );
                 INSERT INTO developments VALUES
                     ('ixuh', 'Ixuh', 'Playa del Carmen', 'Colosio',
@@ -291,10 +300,32 @@ class DeltaPercRegressionTests(unittest.TestCase):
                 INSERT INTO webflow_development_links VALUES
                     ('ixuh', 'property_listings', 'property-collection',
                      'property-item', 'verified');
-                INSERT INTO price_sqm VALUES
-                    ('ixuh', 'price-file', 'MXN', 82930.2, 46.62, 95.64,
-                     '2026-09-08T00:00:00Z');
+                INSERT INTO documents VALUES
+                    ('ixuh', 'price-file', 'prices.pdf', 'price_list', NULL,
+                     '2026-09-01 00:00:00', '2026-09-08T00:00:00Z', NULL);
             """)
+            # The served price is read from the repaired reader's envelope.
+            envelope = {
+                "reader": "text@test", "as_of": "2026-09-08", "scope": None,
+                "currency": "MXN", "currency_basis": "printed", "input": "text",
+                "discounts": [],
+                "types": {"1_bed": {
+                    "min_price": 82930.2 * 46.62, "min_price_size_m2": 46.62,
+                    "max_price": 82930.2 * 95.64, "max_price_size_m2": 95.64,
+                    "size_min_m2": 46.62, "size_max_m2": 95.64,
+                    "units_priced": 3}},
+            }
+            conn.execute(
+                "INSERT INTO price_sqm (dev_slug, drive_file_id, currency, "
+                "price_1_bed, size_m2_min, size_m2_max, type_ranges_json, "
+                "updated_at) VALUES ('ixuh','price-file','MXN',82930.2,46.62,"
+                "95.64,?,'2026-09-08T00:00:00Z')", (json.dumps(envelope),))
+            # A development whose only stored row has no repaired reading, and
+            # one whose document was removed, are served nothing.
+            conn.execute(
+                "INSERT INTO price_sqm (dev_slug, drive_file_id, currency, "
+                "price_1_bed, size_m2_min, size_m2_max, updated_at) VALUES "
+                "('stale','gone-file','MXN',50000,40,60,'2026-09-08T00:00:00Z')")
             conn.commit()
             conn.close()
 

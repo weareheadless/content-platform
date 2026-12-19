@@ -126,17 +126,26 @@ def news_for_listing(dev_slug: str, limit: int = 20) -> list[dict]:
 
 # ── development index (developments + price_sqm + drafts + wire images) ────
 
+def _served_prices():
+    try:
+        from reaiupdate.lib import served_price
+    except ImportError:
+        from lib import served_price
+    return served_price
+
+
 def _latest_price_rows(conn) -> dict[str, dict]:
-    """Merge price_sqm rows per dev (latest non-null per column wins)."""
+    """The served price per development, in the flat price_sqm column shape.
+
+    Plan §3 / step 4: one decision (`price_sqm.current_prices`) — the newest
+    current list of the repaired reader, never a removed list and never a
+    column-by-column mix of several lists. A development with no current priced
+    list is absent (no price).
+    """
     merged: dict[str, dict] = {}
-    for row in conn.execute("SELECT * FROM price_sqm ORDER BY updated_at ASC"):
-        target = merged.setdefault(row["dev_slug"], {})
-        for key in row.keys():
-            if key == "dev_slug":
-                continue
-            value = row[key]
-            if value not in (None, ""):
-                target[key] = value
+    for slug, row in _served_prices().served_rows(conn).items():
+        merged[slug] = {key: value for key, value in row.items()
+                        if key != "dev_slug" and value not in (None, "")}
     return merged
 
 
@@ -430,13 +439,17 @@ def city_brief_payloads() -> list[dict]:
 def city_coverage() -> dict[str, int]:
     """Number of developments with current price data per city (accent-insensitive)."""
     with connect() as conn:
+        served = set(_latest_price_rows(conn))
         rows = conn.execute(
-            """SELECT d.location AS city, COUNT(DISTINCT p.dev_slug) AS n
-               FROM price_sqm p JOIN developments d ON d.slug = p.dev_slug
-               WHERE d.location IS NOT NULL AND d.location != ''
-               GROUP BY d.location"""
+            """SELECT slug, location FROM developments
+               WHERE location IS NOT NULL AND location != ''"""
         ).fetchall()
-    return {city_key(row["city"]): int(row["n"]) for row in rows}
+    counts: dict[str, int] = {}
+    for row in rows:
+        if row["slug"] in served:
+            key = city_key(row["location"])
+            counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def catalog_dev_names() -> set[str]:

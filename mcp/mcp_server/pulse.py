@@ -104,9 +104,14 @@ def build_pulse(db_path=DEFAULT_DB, *, as_of=None, days=7, freshness_days=90,
         connection.execute("BEGIN")
         developments = [dict(row) for row in connection.execute(
             "SELECT slug, location, zone FROM developments WHERE lifecycle_state='active' ORDER BY slug")]
+        # Rows of a removed document are marked `expired_at` (kept, not shown);
+        # a catalog the migration has not reached has no such column yet.
+        history_columns = {r[1] for r in connection.execute(
+            "PRAGMA table_info(price_sqm_history)")}
+        live = "h.expired_at IS NULL" if "expired_at" in history_columns else "1=1"
         history = [dict(row) for row in connection.execute(
             "SELECT h.* FROM price_sqm_history h JOIN developments d ON d.slug=h.dev_slug "
-            "WHERE d.lifecycle_state='active' ORDER BY h.id")]
+            "WHERE d.lifecycle_state='active' AND " + live + " ORDER BY h.id")]
     finally:
         connection.close()
 

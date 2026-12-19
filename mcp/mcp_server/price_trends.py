@@ -174,7 +174,11 @@ def weekly_price_deltas(*, days: int = 7, as_of: str | datetime | None = None,
     excluded_unusable_currency = 0
     excluded_currency_filter = 0
     conn = db.get_conn()
-    rows = conn.execute("SELECT * FROM price_sqm_history").fetchall()
+    # Rows of a removed document are marked `expired_at` (kept as history,
+    # never aggregated into a trend).
+    rows = conn.execute(
+        "SELECT * FROM price_sqm_history WHERE "
+        + db.history_live_clause(conn)).fetchall()
     for raw in rows:
         history_rows += 1
         row = dict(raw)

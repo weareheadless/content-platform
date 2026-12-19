@@ -199,24 +199,21 @@ def price_by_typology(slug: str, fallback_currency: str = '') -> dict | None:
     # MCP keys a development by its own slug ("serenata"); the site appends the
     # city ("serenata-playa-del-carmen"). Try the site slug first, then the
     # progressively shorter forms until a row matches.
-    rows = []
+    # Plan §3 / step 4: the served price (newest current list of the repaired
+    # reader), asked of the one function that decides it; never the newest
+    # stored row with values.
+    sys.path.insert(0, '/srv/content-platform/mcp')
+    from mcp_server import price_sqm
+    row = None
     candidate = slug
-    while candidate and not rows:
-        rows = connection.execute(
-            'SELECT * FROM price_sqm WHERE dev_slug = ? ORDER BY updated_at DESC', (candidate,)).fetchall()
-        candidate = candidate.rsplit('-', 1)[0] if '-' in candidate else '' 
-    # The newest row is not always the priced one: a later rental-only sheet
-    # carries no sale price per m², so take the newest row that has values.
-    chosen, values = None, {}
-    for candidate in rows:
-        row = dict(candidate)
-        values = {TYPOLOGY[key]: row[key] for key in TYPOLOGY if row.get(key)}
-        if values:
-            chosen = row
-            break
-    if not chosen:
+    while candidate and row is None:
+        row = price_sqm.served_flat_row(candidate, conn=connection)
+        candidate = candidate.rsplit('-', 1)[0] if '-' in candidate else ''
+    if not row:
         return None
-    row = chosen
+    values = {TYPOLOGY[key]: row[key] for key in TYPOLOGY if row.get(key)}
+    if not values:
+        return None
     currency = str(row.get('currency') or '').upper()
     if currency not in KNOWN_CURRENCIES:
         currency = fallback_currency
@@ -225,7 +222,8 @@ def price_by_typology(slug: str, fallback_currency: str = '') -> dict | None:
     values = _typology_values(values)
     if not values:
         return None
-    return {'currency': currency, 'asOf': str(row.get('updated_at'))[:10],
+    return {'currency': currency,
+            'asOf': str(row.get('price_as_of') or row.get('updated_at'))[:10],
             'sizeMin': _positive_size(row.get('size_m2_min')),
             'sizeMax': _positive_size(row.get('size_m2_max')), 'values': values}
 

@@ -243,17 +243,24 @@ def _public_slugs(connection: sqlite3.Connection) -> dict[str, str]:
 
 
 def _price_sqm(connection: sqlite3.Connection) -> dict[str, float]:
-    rows = connection.execute(
-        """SELECT dev_slug, general, updated_at FROM price_sqm
-           WHERE general IS NOT NULL AND general > 0
-           ORDER BY updated_at ASC"""
-    ).fetchall()
+    """Served ``general`` price/m² per development (plan §3 / step 4).
+
+    Only the newest current list of the repaired reader counts; a development
+    with no current priced list, or whose list states no ``general`` figure, is
+    absent.
+    """
+    try:
+        from reaiupdate.lib import served_price
+    except ImportError:
+        from lib import served_price
     values: dict[str, float] = {}
-    for row in rows:
+    for slug, row in served_price.served_rows(connection).items():
         try:
-            values[str(row["dev_slug"])] = float(row["general"])
+            value = float(row.get("general"))
         except (TypeError, ValueError):
             continue
+        if value > 0:
+            values[slug] = value
     return values
 
 

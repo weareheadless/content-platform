@@ -708,7 +708,8 @@ def init_db() -> None:
             source_md5      TEXT,
             type_ranges_json TEXT,
             units_json      TEXT,
-            captured_at     TEXT NOT NULL
+            captured_at     TEXT NOT NULL,
+            expired_at      TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_psqmhist_dev ON price_sqm_history(dev_slug, captured_at);
         CREATE INDEX IF NOT EXISTS idx_psqmhist_zone ON price_sqm_history(zone, captured_at);
@@ -1651,6 +1652,12 @@ def init_db() -> None:
     if "units_json" not in pshcols:
         conn.execute(
             "ALTER TABLE price_sqm_history ADD COLUMN units_json TEXT")
+    # Plan §3: a removed document's figures leave the record but history keeps
+    # them. `expired_at` marks those rows (set by `remove_document`); readers
+    # that serve or aggregate history skip them, nothing deletes them.
+    if "expired_at" not in pshcols:
+        conn.execute(
+            "ALTER TABLE price_sqm_history ADD COLUMN expired_at TEXT")
 
     # Listing price history: whether a point was computed from transcribed
     # unit rows or estimated by the model. Rows written before this column
@@ -4963,8 +4970,9 @@ def remove_document(dev_slug: str, drive_file_id: str) -> None:
 
     `price_sqm_history` is deliberately kept (like the append-only
     `extraction_versions`, §3a 6.1): what the sheet said while it existed is
-    history, not a current price. That table has no expiry/status column, so
-    its rows are left as recorded rather than marked.
+    history, not a current price. Its rows for the document are marked with
+    `expired_at` (first removal time wins) and never deleted; history readers
+    skip expired rows unless asked for them.
     """
     conn = get_conn()
     conn.execute(
@@ -4978,6 +4986,11 @@ def remove_document(dev_slug: str, drive_file_id: str) -> None:
     conn.execute(
         "DELETE FROM price_sqm WHERE dev_slug = ? AND drive_file_id = ?",
         (dev_slug, drive_file_id),
+    )
+    conn.execute(
+        "UPDATE price_sqm_history SET expired_at = ? "
+        "WHERE dev_slug = ? AND drive_file_id = ? AND expired_at IS NULL",
+        (datetime.now(timezone.utc).isoformat(), dev_slug, drive_file_id),
     )
     conn.commit()
 
@@ -5328,7 +5341,7 @@ def get_price_sqm_for_dev(dev_slug: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def price_sqm_candidates(dev_slug: str) -> list[dict]:
+def price_sqm_candidates(dev_slug: str, conn=None) -> list[dict]:
     """Price/sqm rows whose document is still in the folder.
 
     The projection (`price_sqm.current_prices`) turns these into the served
@@ -5342,7 +5355,7 @@ def price_sqm_candidates(dev_slug: str) -> list[dict]:
     which does not move on a re-upload), the source timestamps and the audit
     `relevance` flag.
     """
-    rows = get_conn().execute(
+    cursor = (conn or get_conn()).execute(
         """SELECT p.*,
                   d.drive_name      AS source_drive_name,
                   d.doc_type        AS source_doc_type,
@@ -5356,8 +5369,24 @@ def price_sqm_candidates(dev_slug: str) -> list[dict]:
             WHERE p.dev_slug = ?
             ORDER BY p.updated_at""",
         (dev_slug,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    )
+    # A caller's own connection may not set `row_factory = sqlite3.Row`.
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def history_live_clause(conn, alias: str = "") -> str:
+    """SQL condition that skips history rows of removed documents.
+
+    ``expired_at`` arrives with the migration in `init_db`; a catalog the
+    migration has not run on yet has no such column, so the condition is then
+    empty rather than an error.
+    """
+    columns = {r[1] for r in conn.execute(
+        "PRAGMA table_info(price_sqm_history)").fetchall()}
+    if "expired_at" not in columns:
+        return "1=1"
+    return f"{alias + '.' if alias else ''}expired_at IS NULL"
 
 
 def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
@@ -5403,7 +5432,8 @@ def get_price_sqm_history(dev_slug: str | None = None,
                           zone: str | None = None,
                           location: str | None = None,
                           unit_type: str | None = None,
-                          limit: int = 1000) -> list[dict]:
+                          limit: int = 1000,
+                          include_expired: bool = False) -> list[dict]:
     """Query price/sqm history for charts.
 
     Filters: dev_slug, drive_file_id, zone, location (substring match on
@@ -5415,6 +5445,8 @@ def get_price_sqm_history(dev_slug: str | None = None,
     conn = get_conn()
     sql = "SELECT * FROM price_sqm_history WHERE 1=1"
     args = []
+    if not include_expired:
+        sql += " AND " + history_live_clause(conn)
     if dev_slug:
         sql += " AND dev_slug = ?"
         args.append(dev_slug)

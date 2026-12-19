@@ -714,8 +714,8 @@ def _apply_availability_overlay(source: dict, candidates: list[dict]) -> None:
     source["availability_from"] = used
 
 
-def _served_candidates(dev_slug: str,
-                       today: date) -> tuple[list[dict], list[dict]]:
+def _served_candidates(dev_slug: str, today: date,
+                       conn=None) -> tuple[list[dict], list[dict]]:
     """The servable groups of one development, newest coverage group first.
 
     ``(ordered, superseded)``: `ordered` holds one price source per coverage
@@ -725,7 +725,7 @@ def _served_candidates(dev_slug: str,
     list replaced. A group whose last priced unit a newer document marked sold
     states no current price and is left out.
     """
-    rows = db.price_sqm_candidates(dev_slug)
+    rows = db.price_sqm_candidates(dev_slug, conn)
     candidates = [c for c in (_candidate_from_row(row, today) for row in rows) if c]
 
     # The price source of a coverage group is its newest candidate that prices
@@ -778,7 +778,8 @@ def _empty_prices(dev_slug: str) -> dict:
     }
 
 
-def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
+def current_prices(dev_slug: str, *, today: date | None = None,
+                   conn=None) -> dict:
     """The price a development is served from, by plan §3.
 
     Candidates are the development's `price_sqm` rows whose document is still in
@@ -807,9 +808,12 @@ def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
     also converted once into the counterpart currency (`converted` per type,
     `fx_rate`/`fx_as_of` per group) so a consumer never does its own FX; a
     missing rate leaves those fields null and never fails the read.
+
+    ``conn`` reads the candidates from that connection (a read-only one for the
+    catalog checks) instead of the thread-local catalog connection.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, superseded = _served_candidates(dev_slug, today)
+    ordered, superseded = _served_candidates(dev_slug, today, conn)
     if not ordered:
         return _empty_prices(dev_slug)
 
@@ -842,7 +846,8 @@ def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
     }
 
 
-def current_rows(dev_slug: str, *, today: date | None = None) -> list[dict]:
+def current_rows(dev_slug: str, *, today: date | None = None,
+                 conn=None) -> list[dict]:
     """The stored `price_sqm` row behind each served group, newest group first.
 
     For consumers that need what only the row holds — the extraction `notes`,
@@ -853,7 +858,7 @@ def current_rows(dev_slug: str, *, today: date | None = None) -> list[dict]:
     read.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, _superseded = _served_candidates(dev_slug, today)
+    ordered, _superseded = _served_candidates(dev_slug, today, conn)
     return [
         {**candidate["row"], "group_scope": candidate["scope"],
          "group_list_date": candidate["list_date"].isoformat()}
@@ -861,7 +866,8 @@ def current_rows(dev_slug: str, *, today: date | None = None) -> list[dict]:
     ]
 
 
-def current_columns(dev_slug: str, *, today: date | None = None) -> dict:
+def current_columns(dev_slug: str, *, today: date | None = None,
+                    conn=None) -> dict:
     """The served price in the flat per-unit-type shape older consumers read.
 
     `price_per_sqm` has always been a flat map of unit-type column -> one
@@ -877,7 +883,7 @@ def current_columns(dev_slug: str, *, today: date | None = None) -> dict:
     same development is not mixing columns across lists.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, superseded = _served_candidates(dev_slug, today)
+    ordered, superseded = _served_candidates(dev_slug, today, conn)
     if not ordered:
         return {**_empty_prices(dev_slug), "values": {}, "notice": None,
                 "scope": None, "source": None, "date_basis": None}
@@ -929,6 +935,50 @@ def current_columns(dev_slug: str, *, today: date | None = None) -> dict:
         "size_m2_min": size_min,
         "size_m2_max": size_max,
     }
+
+
+def served_flat_row(dev_slug: str, *, today: date | None = None,
+                    conn=None) -> dict | None:
+    """The served price as one legacy-shaped `price_sqm` row, or None.
+
+    For the SQL readers that still want the old flat columns (`studio` ...
+    `general`, `currency`, `size_m2_min/max`, `updated_at`). Every figure is
+    `current_columns`' own — the newest served list's, never pooled with
+    another list or a removed one — so a reader that aggregates (an average
+    price per m² per zone) sees only served, repaired figures. None when the
+    development has no current priced list. `price_as_of`, `price_stale` and
+    `price_notice` carry the 90-day state beside the figures.
+    """
+    flat = current_columns(dev_slug, today=today, conn=conn)
+    if flat.get("price") is None:
+        return None
+    rows = current_rows(dev_slug, today=today, conn=conn)
+    row = {"dev_slug": dev_slug}
+    for column in db.UNIT_TYPE_TO_COL.values():
+        row[column] = flat["values"].get(column)
+    row.update({
+        "drive_file_id": (flat.get("source") or {}).get("drive_file_id"),
+        "currency": flat.get("currency"),
+        "size_m2_min": flat.get("size_m2_min"),
+        "size_m2_max": flat.get("size_m2_max"),
+        "updated_at": rows[0].get("updated_at") if rows else None,
+        "price_as_of": flat.get("as_of"),
+        "price_stale": bool(flat.get("stale")),
+        "price_notice": flat.get("notice"),
+    })
+    return row
+
+
+def served_flat_rows(conn, *, today: date | None = None) -> dict[str, dict]:
+    """`served_flat_row` for every development that has a stored price row."""
+    slugs = [r[0] for r in conn.execute(
+        "SELECT DISTINCT dev_slug FROM price_sqm ORDER BY dev_slug").fetchall()]
+    out: dict[str, dict] = {}
+    for slug in slugs:
+        row = served_flat_row(slug, today=today, conn=conn)
+        if row is not None:
+            out[slug] = row
+    return out
 
 
 # Marker appended to notes when values are rejected (no price+size data).

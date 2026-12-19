@@ -442,6 +442,14 @@ def _development_identity_key(value):
     return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
 
 
+def _served_prices():
+    try:
+        from reaiupdate.lib import served_price
+    except ImportError:
+        from lib import served_price
+    return served_price
+
+
 def _mcp_number(value):
     """Coerce an MCP numeric value without accepting booleans or infinities."""
     if isinstance(value, bool):
@@ -453,7 +461,7 @@ def _mcp_number(value):
 
 
 def _mcp_ordered_price_rows(rows):
-    """Match MCP price_sqm recency semantics without importing the MCP package."""
+    """Order candidate rows oldest to newest (the last one is the newest)."""
     usable = [
         row for row in (rows or [])
         if isinstance(row, dict)
@@ -479,9 +487,14 @@ def _mcp_ordered_price_rows(rows):
 
 
 def _merge_mcp_price_rows(rows):
-    """Merge the latest usable MCP price/sqm value for each unit type."""
+    """The usable MCP price/sqm figures of the newest row, never mixed.
+
+    The loader passes exactly one row: the served price. If more than one is
+    given only the newest is used; an older list's types are not carried over
+    (plan §3: no column-by-column mix of several lists).
+    """
     merged = {}
-    ordered = _mcp_ordered_price_rows(rows)
+    ordered = _mcp_ordered_price_rows(rows)[-1:]
     for row in ordered:
         for column, _label in MCP_PRICE_COLUMNS:
             value = _mcp_number(row.get(column))
@@ -592,8 +605,9 @@ def load_mcp_market_records(db_path=None):
     """Read eligible MCP developments as benchmark observations.
 
     This function is deliberately read-only and uses the catalog's current
-    state plus verified Drive/source gates.  It does not import MCP modules or
-    write anything to SQLite, Qdrant, or Webflow.
+    state plus verified Drive/source gates.  Prices come from the MCP served
+    price (``price_sqm.current_prices``) read through this connection.  It does
+    not write anything to SQLite, Qdrant, or Webflow.
     """
     if not MCP_MARKET_SOURCE_ENABLED:
         return []
@@ -655,26 +669,18 @@ def load_mcp_market_records(db_path=None):
             )
             if not allowed:
                 continue
-            price_rows = conn.execute(
-                """
-                SELECT p.*, d.modified_time AS source_modified_time,
-                       d.relevance AS source_relevance
-                  FROM price_sqm p
-                  LEFT JOIN documents d
-                    ON d.dev_slug = p.dev_slug
-                   AND d.drive_file_id = p.drive_file_id
-                 WHERE p.dev_slug = ?
-                 ORDER BY p.updated_at
-                """,
-                (development["slug"],),
-            ).fetchall()
+            # Plan §3 / step 4: only the served price (newest current list of
+            # the repaired reader) feeds a market statistic; a development with
+            # no current priced list contributes nothing.
+            served = _served_prices().served_row(conn, development["slug"])
+            price_rows = [served] if served else []
             link = {
                 "collection_id": development.get("property_collection_id"),
                 "item_id": development.get("property_item_id"),
                 "link_state": development.get("property_link_state"),
             }
             record = _build_mcp_market_record(
-                development, [dict(price_row) for price_row in price_rows], link,
+                development, price_rows, link,
             )
             if record:
                 records.append(record)

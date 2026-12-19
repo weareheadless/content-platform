@@ -74,7 +74,11 @@ def backfill_price_observations(*, dry_run: bool = False,
     for table, captured_column in sources:
         source_inserted = 0
         scanned = 0
-        for row in conn.execute(f"SELECT * FROM {table}"):
+        # A removed document's history rows are marked `expired_at`: history
+        # keeps them, but they are not unpivoted into market observations.
+        where = (" WHERE " + db.history_live_clause(conn)
+                 if table == "price_sqm_history" else "")
+        for row in conn.execute(f"SELECT * FROM {table}{where}"):
             if limit is not None and scanned >= limit:
                 break
             scanned += 1
