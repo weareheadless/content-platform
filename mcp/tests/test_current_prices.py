@@ -153,18 +153,26 @@ class NewestListWinsTest(_WithDb):
         self.assertEqual(len(served["groups"]), 1)
         self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "new")
 
-    def test_first_appearance_dates_a_list_that_prints_no_date(self):
+    def test_drive_modified_time_dates_a_list_that_prints_no_date(self):
+        # Owner decision 2026-12-19: the Drive date (when the developer last
+        # updated the file) dates an undated list, not our crawl date.
         self._row("undated", self._envelope(as_of=None),
-                  created_at="2026-11-01 00:00:00")
+                  created_at="2026-08-12 00:00:00",
+                  modified_time="2026-11-01T10:00:00Z")
         self._row("printed", self._envelope(
             as_of="2026-10-01",
             types={"2_bed": self._type(700_000, 800_000, 100, 120)}),
-            created_at="2026-10-05 00:00:00")
+            created_at="2026-10-05 00:00:00", modified_time="2026-10-05T00:00:00Z")
 
         served = self._served()
-        # The undated list appeared in the folder later than the printed one,
-        # so it is the newest: first appearance is the fallback date.
         self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "undated")
+        self.assertEqual(served["groups"][0]["date_basis"], "drive_modified")
+        self.assertEqual(served["as_of"], "2026-11-01")
+
+    def test_first_appearance_when_drive_gives_no_date(self):
+        self._row("undated", self._envelope(as_of=None),
+                  created_at="2026-11-01 00:00:00", modified_time=None)
+        served = self._served()
         self.assertEqual(served["groups"][0]["date_basis"], "first_seen")
         self.assertEqual(served["as_of"], "2026-11-01")
 

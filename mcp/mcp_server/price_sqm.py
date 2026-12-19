@@ -464,9 +464,15 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
         types[str(unit_type)] = entry
 
     printed = _as_date(envelope.get("as_of"))
+    # Owner decision 2026-12-19: with no printed date, the list's date is the
+    # Drive file's modified time (when the developer last updated it), not when
+    # our crawler first saw it.
+    drive_date = _as_date(row.get("source_modified_time"))
     first_seen = _as_date(row.get("source_created_at"))
     if printed is not None:
         list_date, date_basis = printed, "printed"
+    elif drive_date is not None:
+        list_date, date_basis = drive_date, "drive_modified"
     elif first_seen is not None:
         list_date, date_basis = first_seen, "first_seen"
     else:
@@ -506,8 +512,8 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
         "stale": (today - list_date).days > config.PRICE_SQM_STALE_DAYS,
         "sort_key": (
             list_date,
-            _as_date(row.get("source_created_at")) or date.min,
             str(row.get("source_modified_time") or ""),
+            _as_date(row.get("source_created_at")) or date.min,
             str(row.get("updated_at") or ""),
         ),
     }
