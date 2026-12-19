@@ -225,6 +225,14 @@ def _usage_fields(response: dict | None) -> tuple[int | None, int | None, float 
         cost = opencode.get("list_cost")
     elif usage.get("cost") is not None:
         cost = usage.get("cost")
+    elif prompt is not None or completion is not None:
+        # A provider that reports tokens but no price (open-design) is priced
+        # from its tokens, so spend caps count it. Rates are conservative
+        # DeepSeek V4.1 Flash list prices per million tokens (opencode's priced
+        # calls fit $0.08 in / $0.59 out, before cache discounts).
+        rate_in = float(os.getenv("LLM_FALLBACK_PRICE_IN_PER_M", "0.14"))
+        rate_out = float(os.getenv("LLM_FALLBACK_PRICE_OUT_PER_M", "0.60"))
+        cost = ((prompt or 0) * rate_in + (completion or 0) * rate_out) / 1e6
     return prompt, completion, cost
 
 

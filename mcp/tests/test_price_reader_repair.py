@@ -759,3 +759,15 @@ class AnswerObjectTest(unittest.TestCase):
         self.assertIs(price_sqm._answer_object([a]), a)
         self.assertIsNone(price_sqm._answer_object([a, {"units": [1]}]))
         self.assertIsNone(price_sqm._answer_object([["A", "1_bed", 1, 2, None]]))
+
+
+class UsageCostFallbackTest(unittest.TestCase):
+    def test_tokens_without_price_are_priced_reported_cost_wins(self):
+        from mcp_server import llm_chain
+        _, _, cost = llm_chain._usage_fields(
+            {"usage": {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000}})
+        self.assertAlmostEqual(cost, 0.74)
+        _, _, cost = llm_chain._usage_fields(
+            {"usage": {"prompt_tokens": 10, "completion_tokens": 10, "cost": 0.5}})
+        self.assertEqual(cost, 0.5)
+        self.assertEqual(llm_chain._usage_fields({"usage": {}})[2], None)
