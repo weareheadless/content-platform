@@ -423,6 +423,34 @@ Next on the same documents, once prices are proven:
 
 The reader already sees the units and the text these come from.
 
+**Susi regional collections ask (2026-12-19), compared with this plan.** Already
+covered: per-type unit vs development pricing (§3, step 4), per-unit prices and
+payment plans (above; `financing_plan` is already extracted), amenities including
+a shared rooftop (step 6, §8), land area (`lot_area_m2_*`), provenance and
+freshness (quotes, list date, 90-day notice, confidence). Genuinely missing, to be
+added to step 6's reader and reference set when it starts, not before:
+
+- **Recurring costs.** `extract_info` already extracts `operating_costs` (HOA,
+  predial, insurance, maintenance with amount and currency), but §3 "Other facts"
+  doesn't name them, so they are neither scored nor resolved. Add them, per unit
+  type when the document states it.
+- **Area split.** The price reader keeps one total area per unit and never sums
+  parts. Keep interior, terrace and land/garden separately when the list prints
+  them, as their own nullable fields.
+- **Private vs shared features.** The amenity checklist mixes community amenities
+  with unit/villa features (private pool, garden, private rooftop/roof rights).
+  Record each feature as `shared` or `private` with its quote; rooftop rights are
+  a private feature of specific units.
+- **Waterfront kind.** Beachfront, marina-front (e.g. TAO Náutico), beach access
+  and walking distance are different claims. Store a waterfront kind with a quote;
+  null when unstated, never inferred from the name or the map.
+- **Materials and finishes.** Already read as `finishes`/`materials` by the old
+  extractor, unscored; include them in step 6's reference set.
+- **Acquisition estimate.** Only document-stated costs (closing costs, notary,
+  trust/fideicomiso, deposits) are catalog facts. Generic statutory rates (ISAI,
+  notary %) are not read from developers' documents and belong to the consumer's
+  estimate, labelled as an estimate with its own source.
+
 Websites:
 
 - Websites read the record and never compute their own facts or prices.
