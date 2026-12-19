@@ -38,6 +38,10 @@ EXTRA_SIZE_DOC_TYPES = {
     "brochure", "technical_specs", "availability_map", "master_plan",
 }
 
+# Version stamped into the stored type_ranges_json envelope by the backfill
+# runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
+PRICE_READER_VERSION = "2026-12-18"
+
 
 def _has_any_value(pps: dict) -> bool:
     """True if any price_per_sqm value is a positive number."""
@@ -476,6 +480,7 @@ Return ONLY JSON:
 {{
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
+  "currency_quote": "exact printed text that states the currency" or null,
   "units": [
     ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
      number, number, "available|sold|reserved" or null]
@@ -501,10 +506,19 @@ Rules:
 - Exception: when the document states that a promotional discount is already
   applied to its prices (for example "descuento del 20% ya aplicado", "precios de
   promoción ... ya incluido") and also shows the pre-promotion price beside them
-  (often struck through), the pre-promotion figure is not the price: use the
-  promoted price for the scheme with the smallest upfront payment.
+  (often struck through), the pre-promotion figure is not the price. Set that
+  one column aside and apply the rule above to the rest: the price is the
+  HIGHEST remaining figure for the unit (the scheme with the smallest upfront
+  payment). Columns with a further payment discount ("3% Desc", contado) are
+  lower and are not the price.
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
+- Currency: put in "currency_quote" the exact printed text that states it (for
+  example "MXN", "USD", "M.N.", "pesos", "dólares", "US$", "Precio (MXN)"). A bare
+  "$" states no currency. When nothing printed states it, set "currency_quote"
+  to null, give the currency the prices imply for this market (whole units
+  priced in the hundreds of thousands are USD; in the millions, MXN), and say
+  in notes that it was inferred.
 
 DOCUMENT TEXT:
 {text}"""
@@ -799,6 +813,7 @@ Return ONLY JSON:
 {{
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
+  "currency_quote": "exact printed text that states the currency" or null,
   "units": [
     ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
      number, number, "available|sold|reserved" or null]
@@ -824,46 +839,26 @@ Rules:
 - Exception: when the document states that a promotional discount is already
   applied to its prices (for example "descuento del 20% ya aplicado", "precios de
   promoción ... ya incluido") and also shows the pre-promotion price beside them
-  (often struck through), the pre-promotion figure is not the price: use the
-  promoted price for the scheme with the smallest upfront payment.
+  (often struck through), the pre-promotion figure is not the price. Set that
+  one column aside and apply the rule above to the rest: the price is the
+  HIGHEST remaining figure for the unit (the scheme with the smallest upfront
+  payment). Columns with a further payment discount ("3% Desc", contado) are
+  lower and are not the price.
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
+- Currency: put in "currency_quote" the exact printed text that states it (for
+  example "MXN", "USD", "M.N.", "pesos", "dólares", "US$", "Precio (MXN)"). A bare
+  "$" states no currency. When nothing printed states it, set "currency_quote"
+  to null, give the currency the prices imply for this market (whole units
+  priced in the hundreds of thousands are USD; in the millions, MXN), and say
+  in notes that it was inferred.
 """
 
 
-def _extract_price_data_via_vision(dev_name: str, pdf_path: str,
-                                   dev_slug: str | None = None,
-                                   drive_file_id: str | None = None) -> dict | None:
-    """Price extraction via the vision model directly on rendered pages.
-
-    Fallback for image-only price lists (no usable text layer): render up to
-    a few pages and ask the vision model the same questions (price_range +
-    unit rows + unit surface range + printed date + scope). Price/m² is
-    computed here from the transcribed rows, with no text to check them
-    against. Returns the same schema as extract_price_data with input
-    ``"image"``, or None.
-
-    If the "PDF" is actually an image (a price list shared as .png/.jpg/.webp),
-    there's nothing to render — send the image directly to the vision model.
-    """
-    if not config.VISION_API_KEY:
-        log.warning("VISION_API_KEY not set — skipping vision price fallback")
-        return None
-    pdf = Path(pdf_path)
-    if not pdf.exists():
-        return None
-
-    # A price list shared as a single image: send it directly (no pdftoppm).
-    if pdf.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
-        return _extract_price_data_from_image(
-            dev_name, pdf, dev_slug=dev_slug, drive_file_id=drive_file_id)
-
-    # 3 pages max: dense table input makes the reasoning model burn its
-    # budget; fewer pages keep it inside the token floor.
-    pages = extractor.render_pdf_pages(pdf, max_pages=3, dpi=150)
-    if not pages:
-        return None
-
+def _vision_price_pages_parsed(dev_name: str, pages: list[Path], *,
+                               dev_slug: str | None = None,
+                               drive_file_id: str | None = None) -> dict | None:
+    """Ask the vision model the price questions about one batch of pages."""
     prompt = _VISION_PRICE_DATA_PROMPT.format(dev_name=dev_name)
     parts: list[dict] = [{"type": "text", "text": prompt}]
     for p in pages:
@@ -885,7 +880,7 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str,
             model=config.IMAGE_CAPTION_MODEL,
             max_tokens=budget,
             response_format={"type": "json_object"},
-            timeout=240,
+            timeout=600,
             api_key=config.VISION_API_KEY,
             base_url=config.VISION_BASE_URL,
             purpose="price_list",
@@ -906,23 +901,233 @@ def _extract_price_data_via_vision(dev_name: str, pdf_path: str,
             if parsed is None:
                 log.warning("vision price-data returned malformed JSON — retrying")
                 continue
-        return _apply_transcribed_units(parsed, source_text=None, vision=True)
+        return parsed
     # Every attempt was truncated or unreadable: the sheet was not read, which is
     # not the same as a sheet with no price.
     raise extractor.ProviderUnavailable("no usable vision answer")
 
 
-def _extract_price_data_from_image(dev_name: str, image_path: Path,
-                                   dev_slug: str | None = None,
-                                   drive_file_id: str | None = None) -> dict | None:
-    """Price extraction from a SINGLE image (price list as .png/.jpg/.webp).
+def _present_text(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    return value.strip().casefold() not in ("", "unknown", "none", "null")
 
-    Some developments share their price list as a single image rather than a
-    PDF. There's nothing to render with pdftoppm — send the image directly to
-    the vision model and ask the same questions (price_range + unit rows +
-    unit surface range + printed date + scope). Price/m² is computed here from
-    the transcribed rows.
+
+def _unit_row_dedupe_key(unit: dict) -> tuple:
+    """Identity of a transcribed row for cross-batch deduplication."""
+    label = str(unit.get("unit") or "").strip().casefold()
+    unit_type = _canonical_unit_type(unit.get("type"))
+    if unit_type is None:
+        unit_type = str(unit.get("type") or "").strip().casefold()
+    price = _unit_price(unit.get("price"))
+    area = _unit_area(unit.get("area_m2"))
+    return (
+        label,
+        unit_type,
+        price if price is not None else repr(unit.get("price")),
+        area if area is not None else repr(unit.get("area_m2")),
+    )
+
+
+def _merge_vision_price_batches(parsed_batches: list[dict]) -> dict:
+    """Merge per-batch vision answers into one result.
+
+    Units are concatenated with identical [unit, type, price, area] rows
+    deduplicated; as_of/scope/currency/discounts come from the first batch that
+    has them; notes are joined.
     """
+    merged: dict = {
+        "price_range": None,
+        "currency": None,
+        "units": [],
+        "size_m2_min": None,
+        "size_m2_max": None,
+        "as_of": None,
+        "as_of_quote": None,
+        "scope": None,
+        "scope_quote": None,
+        "discounts": [],
+        "notes": "",
+    }
+    seen_units: set[tuple] = set()
+    taken: set[str] = set()
+    notes: list[str] = []
+    size_mins: list[float] = []
+    size_maxs: list[float] = []
+    for parsed in parsed_batches:
+        if not isinstance(parsed, dict):
+            continue
+        for unit in normalize_unit_rows(parsed.get("units")):
+            key = _unit_row_dedupe_key(unit)
+            if key in seen_units:
+                continue
+            seen_units.add(key)
+            merged["units"].append(unit)
+        if "price_range" not in taken and _present_text(parsed.get("price_range")):
+            merged["price_range"] = parsed["price_range"]
+            taken.add("price_range")
+        if "currency" not in taken and _present_text(parsed.get("currency")):
+            merged["currency"] = parsed["currency"]
+            merged["currency_quote"] = parsed.get("currency_quote")
+            taken.add("currency")
+        if "as_of" not in taken and _present_text(parsed.get("as_of")):
+            merged["as_of"] = parsed["as_of"]
+            merged["as_of_quote"] = parsed.get("as_of_quote")
+            taken.add("as_of")
+        if "scope" not in taken and _present_text(parsed.get("scope")):
+            merged["scope"] = parsed["scope"]
+            merged["scope_quote"] = parsed.get("scope_quote")
+            taken.add("scope")
+        discounts = parsed.get("discounts")
+        if ("discounts" not in taken and isinstance(discounts, list)
+                and discounts):
+            merged["discounts"] = discounts
+            taken.add("discounts")
+        size_min = _coerce_size(parsed.get("size_m2_min"))
+        size_max = _coerce_size(parsed.get("size_m2_max"))
+        if size_min is not None:
+            size_mins.append(size_min)
+        if size_max is not None:
+            size_maxs.append(size_max)
+        note = parsed.get("notes")
+        if isinstance(note, str) and note.strip():
+            notes.append(note.strip())
+    if size_mins:
+        merged["size_m2_min"] = min(size_mins)
+    if size_maxs:
+        merged["size_m2_max"] = max(size_maxs)
+    merged["notes"] = " | ".join(notes)
+    return merged
+
+
+def _extract_price_data_batches_raw(
+        dev_name: str, pdf: Path, *, all_pages: bool = False,
+        dev_slug: str | None = None,
+        drive_file_id: str | None = None) -> dict | None:
+    """Raw (not yet applied) vision answer for a PDF's rendered pages."""
+    max_pages = 20 if all_pages else 3
+    pages = extractor.render_pdf_pages(pdf, max_pages=max_pages, dpi=150)
+    if not pages:
+        return None
+    pages = pages[:max_pages]
+    if not all_pages:
+        return _vision_price_pages_parsed(
+            dev_name, pages, dev_slug=dev_slug, drive_file_id=drive_file_id)
+    parsed_batches: list[dict] = []
+    for start in range(0, len(pages), 4):
+        parsed = _vision_price_pages_parsed(
+            dev_name, pages[start:start + 4], dev_slug=dev_slug,
+            drive_file_id=drive_file_id)
+        if isinstance(parsed, dict):
+            parsed_batches.append(parsed)
+    if not parsed_batches:
+        return None
+    return _merge_vision_price_batches(parsed_batches)
+
+
+def _extract_price_data_via_vision(dev_name: str, pdf_path: str,
+                                   dev_slug: str | None = None,
+                                   drive_file_id: str | None = None,
+                                   all_pages: bool = False) -> dict | None:
+    """Price extraction via the vision model directly on rendered pages.
+
+    Fallback for image-only price lists (no usable text layer): render up to
+    a few pages and ask the vision model the same questions (price_range +
+    unit rows + unit surface range + printed date + scope). Price/m² is
+    computed here from the transcribed rows, with no text to check them
+    against. Returns the same schema as extract_price_data with input
+    ``"image"``, or None.
+
+    With ``all_pages=True`` every page is rendered (capped at 20) and sent in
+    batches of up to 4 pages per model call; the batch answers are merged
+    before the transcribed rows are applied.
+
+    If the "PDF" is actually an image (a price list shared as .png/.jpg/.webp),
+    there's nothing to render — send the image directly to the vision model.
+    """
+    if not config.VISION_API_KEY:
+        log.warning("VISION_API_KEY not set — skipping vision price fallback")
+        return None
+    pdf = Path(pdf_path)
+    if not pdf.exists():
+        return None
+
+    # A price list shared as a single image: send it directly (no pdftoppm).
+    if pdf.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        return _extract_price_data_from_image(
+            dev_name, pdf, dev_slug=dev_slug, drive_file_id=drive_file_id)
+
+    parsed = _extract_price_data_batches_raw(
+        dev_name, pdf, all_pages=all_pages, dev_slug=dev_slug,
+        drive_file_id=drive_file_id)
+    if parsed is None:
+        return None
+    return _apply_transcribed_units(parsed, source_text=None, vision=True)
+
+
+def extract_price_data_image_checked(
+        dev_name: str, pdf_path: str, *,
+        source_text: str | None = None,
+        dev_slug: str | None = None,
+        drive_file_id: str | None = None) -> dict | None:
+    """Read every page image (capped at 20), then check against layout text.
+
+    Evaluation mode: the vision reader transcribes all pages in batches of up
+    to 4. When ``source_text`` (the PDF's layout text) is non-empty, unit rows
+    whose price or area is absent from the text are dropped with
+    ``_units_substantiated_by_text`` and the as_of/scope quotes are validated
+    against it before ``_apply_transcribed_units`` computes the stored figures.
+    ``input`` is ``"image_checked"`` when text was checked, else ``"image"``.
+    """
+    if not config.VISION_API_KEY:
+        log.warning("VISION_API_KEY not set — skipping vision price fallback")
+        return None
+    pdf = Path(pdf_path)
+    if not pdf.exists():
+        return None
+    if pdf.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        parsed = _vision_price_image_parsed(
+            dev_name, pdf, dev_slug=dev_slug, drive_file_id=drive_file_id)
+    else:
+        parsed = _extract_price_data_batches_raw(
+            dev_name, pdf, all_pages=True, dev_slug=dev_slug,
+            drive_file_id=drive_file_id)
+    if parsed is None:
+        return None
+    if not isinstance(parsed, dict):
+        return _apply_transcribed_units(
+            parsed, source_text=(source_text or None), vision=True)
+    text = (source_text or "").strip()
+    read_units = normalize_unit_rows(parsed.get("units"))
+    checked_units = (_units_substantiated_by_text(read_units, source_text)
+                     if text else [])
+    if text and read_units and not checked_units:
+        # The text layer carries none of the figures the image shows (the
+        # price table is a picture inside the PDF): there is nothing to check
+        # against, so this is an unchecked image read, like an image file.
+        text = ""
+        note = "text layer holds none of the prices; image read unchecked"
+        parsed["notes"] = " | ".join(
+            part for part in ((parsed.get("notes") or "").strip(), note) if part)
+    if text:
+        parsed["units"] = checked_units
+        parsed = _substantiate_as_of(parsed, source_text)
+        parsed = _substantiate_scope(parsed, source_text)
+        result = _apply_transcribed_units(
+            parsed, source_text=source_text, vision=True)
+        if isinstance(result, dict):
+            result["input"] = "image_checked"
+        return result
+    result = _apply_transcribed_units(parsed, source_text=None, vision=True)
+    if isinstance(result, dict):
+        result["input"] = "image"
+    return result
+
+
+def _vision_price_image_parsed(dev_name: str, image_path: Path, *,
+                               dev_slug: str | None = None,
+                               drive_file_id: str | None = None) -> dict | None:
+    """Raw (not yet applied) vision answer for a single image file."""
     if not image_path.exists():
         return None
     try:
@@ -944,7 +1149,7 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path,
             model=config.IMAGE_CAPTION_MODEL,
             max_tokens=budget,
             response_format={"type": "json_object"},
-            timeout=240,
+            timeout=600,
             api_key=config.VISION_API_KEY,
             base_url=config.VISION_BASE_URL,
             purpose="price_list",
@@ -965,8 +1170,26 @@ def _extract_price_data_from_image(dev_name: str, image_path: Path,
             if parsed is None:
                 log.warning("vision price-data image returned malformed JSON — retrying")
                 continue
-        return _apply_transcribed_units(parsed, source_text=None, vision=True)
+        return parsed
     raise extractor.ProviderUnavailable("no usable vision answer")
+
+
+def _extract_price_data_from_image(dev_name: str, image_path: Path,
+                                   dev_slug: str | None = None,
+                                   drive_file_id: str | None = None) -> dict | None:
+    """Price extraction from a SINGLE image (price list as .png/.jpg/.webp).
+
+    Some developments share their price list as a single image rather than a
+    PDF. There's nothing to render with pdftoppm — send the image directly to
+    the vision model and ask the same questions (price_range + unit rows +
+    unit surface range + printed date + scope). Price/m² is computed here from
+    the transcribed rows.
+    """
+    parsed = _vision_price_image_parsed(
+        dev_name, image_path, dev_slug=dev_slug, drive_file_id=drive_file_id)
+    if parsed is None:
+        return None
+    return _apply_transcribed_units(parsed, source_text=None, vision=True)
 
 
 PRICE_TEXT_MAX_CHARS = 120000
@@ -1544,12 +1767,33 @@ def _substantiate_scope(result: dict, source_text: str | None) -> dict:
     return result
 
 
+def _substantiate_currency(result: dict, source_text: str | None) -> dict:
+    """Record whether the currency is printed or inferred.
+
+    ``currency_basis`` is "printed" when ``currency_quote`` appears verbatim in
+    the source text (on the vision path, when the model gave a quote, since
+    there is no text to check), else "inferred": the currency is the reader's
+    judgement from the figures and is kept, flagged. A bare "$" is no quote.
+    """
+    quote = result.get("currency_quote")
+    quote = quote.strip() if isinstance(quote, str) else ""
+    if quote.strip("$ ").strip() == "":
+        quote = ""
+    if quote and source_text is not None:
+        if _normalize_whitespace(quote) not in _normalize_whitespace(source_text):
+            quote = ""
+    result["currency_quote"] = quote or None
+    result["currency_basis"] = "printed" if quote else "inferred"
+    return result
+
+
 def encode_type_ranges(data: dict | None) -> str | None:
     """Serialize the per-type range envelope stored in ``type_ranges_json``.
 
     Envelope: ``{"as_of", "as_of_quote", "scope", "scope_quote", "currency",
-    "input", "types"}``. Returns None when the payload carries none of these
-    fields.
+    "input", "discounts", "types"}``, plus ``"reader"`` when the payload sets
+    it (``"<reader>@<PRICE_READER_VERSION>"``). Returns None when the payload
+    carries none of these fields.
     """
     if not isinstance(data, dict):
         return None
@@ -1567,10 +1811,14 @@ def encode_type_ranges(data: dict | None) -> str | None:
         "scope": data.get("scope"),
         "scope_quote": data.get("scope_quote"),
         "currency": data.get("currency"),
+        "currency_quote": data.get("currency_quote"),
+        "currency_basis": data.get("currency_basis"),
         "input": data.get("input"),
         "discounts": data.get("discounts") if isinstance(data.get("discounts"), list) else [],
         "types": types or {},
     }
+    if data.get("reader") is not None:
+        envelope["reader"] = data.get("reader")
     return json.dumps(envelope, ensure_ascii=False)
 
 
@@ -1607,6 +1855,7 @@ def _apply_transcribed_units(result: dict, *, source_text: str | None,
     result["input"] = "image" if vision else "text"
     result = _substantiate_as_of(result, source_text)
     result = _substantiate_scope(result, source_text)
+    result = _substantiate_currency(result, source_text)
     # Any legacy model figure is discarded: only transcribed rows are stored.
     result["price_per_sqm"] = values
     marker = "computed from units (vision)" if vision else "computed from units"

@@ -1,24 +1,34 @@
 # -*- coding: utf-8 -*-
 """
-Backfill price/sqm extraction for existing price lists.
+Re-read every current price list and store the repaired price/sqm result.
 
-Runs the sampled price/sqm extraction (mcp_server.price_sqm) on every
-existing price_list document that has text but no price_sqm extraction yet.
-This lets us compare price/sqm across devs for market stats.
+Runs the repaired reader (mcp_server.price_sqm) on every ``price_list``
+document that has an existing ``local_path`` (PDFs, scans and image files).
+Results are stored through the normal price/sqm path (current row + history,
+including ``type_ranges_json`` and ``units_json``). The stored envelope carries
+``"reader": "<reader>@<PRICE_READER_VERSION>"`` so a later run can resume.
 
 Usage:
-  python scripts/backfill_price_sqm.py [--dev SLUG] [--all] [--force]
+  python scripts/backfill_price_sqm.py --all [--reader text|image_checked]
+  python scripts/backfill_price_sqm.py --dev SLUG [--force] [--limit N]
+  python scripts/backfill_price_sqm.py --all --reader image_checked --estimate
   python scripts/backfill_price_sqm.py [--dev SLUG] [--all] --sizes-only
 """
 import argparse
+import json
 import logging
+import math
+import re
+import shutil
+import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db, price_sqm  # noqa: E402
+from mcp_server import config, db, extractor, price_sqm  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -29,76 +39,377 @@ log = logging.getLogger("backfill_psqm")
 # Seconds to sleep between LLM calls (rate-limit politeness).
 CALL_DELAY = float(config.__dict__.get("BACKFILL_CALL_DELAY", 1.0))
 
+# Readers supported by the full re-read runner.
+READERS = ("text", "image_checked")
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+ESTIMATED_COST_PER_CALL_USD = 0.0032
 
-def backfill_dev(dev: dict, force: bool = False) -> int:
-    """Run price/sqm extraction on a dev's price lists. Returns count."""
-    slug = dev["slug"]
-    done = 0
-    docs = db.get_documents(slug)
-    # Extra docs that may carry unit sizes (m²) when the price list does not.
-    extra_docs = [
-        (d.get("doc_type"), d.get("text_path"))
-        for d in docs
-        if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
-        and d.get("text_path") and Path(d["text_path"]).exists()
-    ]
+
+def reader_label(reader: str) -> str:
+    """Envelope label stored in type_ranges_json for this reader/version."""
+    return f"{reader}@{price_sqm.PRICE_READER_VERSION}"
+
+
+def _is_image_path(path) -> bool:
+    return Path(str(path)).suffix.lower() in IMAGE_SUFFIXES
+
+
+def layout_text_for_doc(doc: dict) -> str:
+    """Layout text of the document's local PDF (or its stored text file).
+
+    Same rule as ``scripts/score_price_reader.py:layout_text_for_doc``: use
+    ``extractor.extract_text_layout`` for PDFs, otherwise the stored text file.
+    """
+    raw = doc.get("local_path")
+    path = Path(raw) if raw and Path(raw).exists() else None
+    if path is not None and path.suffix.lower() == ".pdf":
+        return extractor.extract_text_layout(path)
+    text_path = doc.get("text_path")
+    if text_path and Path(text_path).exists():
+        return Path(text_path).read_text(encoding="utf-8", errors="ignore")
+    if path is not None and path.suffix.lower() in (".txt", ".md"):
+        return path.read_text(encoding="utf-8", errors="ignore")
+    return ""
+
+
+def _pdf_page_count(path) -> int:
+    """Page count from ``pdfinfo`` (PyMuPDF fallback), at least 1."""
+    pdfinfo = shutil.which("pdfinfo")
+    if pdfinfo:
+        try:
+            completed = subprocess.run(
+                [pdfinfo, str(path)], capture_output=True, text=True,
+                timeout=15,
+            )
+            match = re.search(r"^Pages:\s+(\d+)", completed.stdout or "", re.M)
+            if match:
+                return max(1, int(match.group(1)))
+        except Exception:
+            pass
+    try:
+        import fitz
+        doc = fitz.open(str(path))
+        try:
+            return max(1, int(doc.page_count))
+        finally:
+            doc.close()
+    except Exception:
+        return 1
+
+
+def list_price_documents(dev_slug: str | None = None) -> list[dict]:
+    """Every price_list document with an existing local_path.
+
+    Eligibility uses ``COALESCE(doc_type_override, doc_type) = 'price_list'``
+    and does not require ``text_path`` (image files and scans are included).
+    """
+    sql = """
+        SELECT d.*, dev.name AS dev_name, dev.zone AS dev_zone,
+               dev.location AS dev_location
+          FROM documents d
+          LEFT JOIN developments dev ON dev.slug = d.dev_slug
+         WHERE COALESCE(d.doc_type_override, d.doc_type) = 'price_list'
+    """
+    args: list = []
+    if dev_slug:
+        sql += " AND d.dev_slug = ?"
+        args.append(dev_slug)
+    sql += " ORDER BY d.dev_slug, d.drive_file_id"
+    rows = db.get_conn().execute(sql, args).fetchall()
+    docs: list[dict] = []
+    for row in rows:
+        doc = dict(row)
+        local_path = doc.get("local_path")
+        if not local_path or not Path(local_path).exists():
+            continue
+        docs.append(doc)
+    return docs
+
+
+def _stored_reader(row: dict | None) -> str | None:
+    if not row:
+        return None
+    raw = row.get("type_ranges_json")
+    if not raw:
+        return None
+    try:
+        envelope = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(envelope, dict):
+        return envelope.get("reader")
+    return None
+
+
+def _is_already_read(doc: dict, reader: str, force: bool) -> bool:
+    if force:
+        return False
+    existing = db.get_price_sqm(doc["dev_slug"], doc["drive_file_id"])
+    return _stored_reader(existing) == reader_label(reader)
+
+
+def _extra_docs_for_dev(dev_slug: str) -> list[tuple[str, str]]:
+    """Extra docs that may carry unit sizes (m²) for the text reader."""
+    try:
+        docs = db.get_documents(dev_slug)
+    except Exception:
+        return []
+    extra: list[tuple[str, str]] = []
     for doc in docs:
-        if doc.get("doc_type") != "price_list":
-            continue
+        doc_type = doc.get("doc_type_override") or doc.get("doc_type")
         text_path = doc.get("text_path")
-        if not text_path or not Path(text_path).exists():
+        if (doc_type in price_sqm.EXTRA_SIZE_DOC_TYPES
+                and text_path and Path(text_path).exists()):
+            extra.append((doc_type, text_path))
+    return extra
+
+
+def read_document(doc: dict, reader: str,
+                  extra_docs_cache: dict | None = None) -> dict | None:
+    """Run the selected reader for one document."""
+    slug = doc["dev_slug"]
+    dev_name = doc.get("dev_name") or slug
+    drive_file_id = doc.get("drive_file_id")
+    local_path = doc.get("local_path")
+
+    # Image-only price lists have nothing to render: the vision reader reads
+    # the file directly, on both reader paths.
+    if _is_image_path(local_path):
+        return price_sqm._extract_price_data_via_vision(
+            dev_name, local_path, dev_slug=slug,
+            drive_file_id=drive_file_id,
+        )
+
+    if reader == "image_checked":
+        source_text = layout_text_for_doc(doc)
+        return price_sqm.extract_price_data_image_checked(
+            dev_name, local_path, source_text=source_text,
+            dev_slug=slug, drive_file_id=drive_file_id,
+        )
+
+    # Default text path: text first, page images when the text yields no
+    # priced units (fallback is inside _extract_price_sqm_with_fallback).
+    text_path = doc.get("text_path")
+    if not text_path or not Path(text_path).exists():
+        text_path = ""
+    cache = extra_docs_cache if extra_docs_cache is not None else {}
+    if slug not in cache:
+        cache[slug] = _extra_docs_for_dev(slug)
+    return price_sqm._extract_price_sqm_with_fallback(
+        dev_name, slug, text_path, cache[slug],
+        pdf_path=local_path, drive_file_id=drive_file_id,
+    )
+
+
+def _spend_since(started_iso: str) -> float:
+    try:
+        summary = db.model_spend(started_iso)
+        return float(summary.get("list_cost") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _store_result(dev: dict, doc: dict, result: dict, reader: str) -> None:
+    """Store through the normal price/sqm path (current row + history)."""
+    slug = doc["dev_slug"]
+    drive_file_id = doc["drive_file_id"]
+    result = dict(result)
+    currency, warning = price_sqm.resolve_currency(
+        slug, drive_file_id,
+        result.get("currency"), result.get("price_per_sqm") or {},
+    )
+    result["currency"] = currency
+    result["reader"] = reader_label(reader)
+    if warning:
+        log.warning(f"[{slug}] {warning}")
+    price_sqm.store_price_sqm(
+        slug, drive_file_id, result, source_md5=doc.get("md5"),
+    )
+    price_sqm.capture_history(
+        slug, dev.get("name"), drive_file_id,
+        zone=dev.get("zone"), location=dev.get("location"),
+        currency=currency, pps=result.get("price_per_sqm") or {},
+        notes=result.get("notes"), source_md5=doc.get("md5"),
+        size_m2_min=result.get("size_m2_min"),
+        size_m2_max=result.get("size_m2_max"),
+        type_ranges_json=price_sqm.encode_type_ranges(result),
+        units_json=price_sqm.encode_units(result),
+    )
+
+
+def run_backfill(
+        *, reader: str = "text", dev_slug: str | None = None,
+        limit: int | None = None, max_cost: float | None = None,
+        force: bool = False) -> dict:
+    """Re-read and store every selected price list. Resumable."""
+    if reader not in READERS:
+        raise ValueError(f"unsupported reader: {reader}")
+    started_iso = datetime.now(timezone.utc).isoformat()
+    docs = list_price_documents(dev_slug)
+    selected: list[dict] = []
+    skipped_resume = 0
+    for doc in docs:
+        if _is_already_read(doc, reader, force):
+            skipped_resume += 1
+            continue
+        selected.append(doc)
+        if limit is not None and len(selected) >= limit:
+            break
+
+    stats = {
+        "documents_found": len(docs),
+        "skipped_resume": skipped_resume,
+        "selected": len(selected),
+        "read": 0,
+        "stored": 0,
+        "with_priced_units": 0,
+        "no_prices": 0,
+        "provider_failures": 0,
+        "truncated": 0,
+        "no_result": 0,
+        "errors": 0,
+        "cost_stopped": False,
+        "spend": 0.0,
+    }
+    extra_docs_cache: dict[str, list[tuple[str, str]]] = {}
+    for doc in selected:
+        if max_cost is not None:
+            current_spend = _spend_since(started_iso)
+            if current_spend > max_cost:
+                log.warning(
+                    "stopping before next document: spend $%.4f exceeds "
+                    "--max-cost $%.4f", current_spend, max_cost,
+                )
+                stats["cost_stopped"] = True
+                break
+        slug = doc["dev_slug"]
+        drive_file_id = doc["drive_file_id"]
+        stats["read"] += 1
+        try:
+            result = read_document(doc, reader, extra_docs_cache)
+        except extractor.ProviderUnavailable as exc:
+            stats["provider_failures"] += 1
+            log.warning(
+                f"[{slug}] {drive_file_id} provider unavailable — not stored: "
+                f"{exc}"
+            )
+            time.sleep(CALL_DELAY)
+            continue
+        except Exception as exc:
+            stats["errors"] += 1
+            log.exception(
+                f"[{slug}] {drive_file_id} price re-read failed: {exc}"
+            )
+            time.sleep(CALL_DELAY)
+            continue
+        if result and price_sqm.UNITS_TRUNCATED_MARKER in (
+                result.get("notes") or ""):
+            stats["provider_failures"] += 1
+            stats["truncated"] += 1
+            log.warning(
+                f"[{slug}] {drive_file_id} truncated answer — not stored"
+            )
+            time.sleep(CALL_DELAY)
+            continue
+        if not result:
+            stats["no_result"] += 1
+            log.warning(f"[{slug}] {drive_file_id} reader returned no result")
+            time.sleep(CALL_DELAY)
             continue
 
-        # Skip if already extracted (unless force).
-        if not force:
-            existing = db.get_price_sqm(slug, doc["drive_file_id"])
-            has_price = any(existing.get(col) is not None
-                            for col in db.PRICE_SQM_COLUMNS) if existing else False
-            has_surface = bool(existing and (
-                existing.get("size_m2_min") is not None
-                or existing.get("size_m2_max") is not None
-            ))
-            if existing and has_price and has_surface:
-                continue
-            if existing and not has_price and price_sqm.NO_PRICE_SIZE_MARKER in (
-                    existing.get("notes") or ""):
-                continue
-
-        result = price_sqm._extract_price_sqm_with_fallback(
-            dev.get("name") or slug, slug, text_path, extra_docs,
-            pdf_path=doc.get("local_path"),
-            drive_file_id=doc.get("drive_file_id"),
+        dev = {
+            "slug": slug,
+            "name": doc.get("dev_name") or slug,
+            "zone": doc.get("dev_zone"),
+            "location": doc.get("dev_location"),
+        }
+        _store_result(dev, doc, result, reader)
+        stats["stored"] += 1
+        if price_sqm._has_any_value(result.get("price_per_sqm") or {}):
+            stats["with_priced_units"] += 1
+        else:
+            stats["no_prices"] += 1
+        log.info(
+            f"[{slug}] {drive_file_id} price/sqm ({reader}): "
+            f"{result.get('price_per_sqm')}"
         )
-        if result:
-            # Reuse the currency already detected by the main extraction for
-            # this same document (authoritative), with a magnitude post-check.
-            currency, warning = price_sqm.resolve_currency(
-                slug, doc["drive_file_id"],
-                result.get("currency"), result.get("price_per_sqm") or {},
-            )
-            result["currency"] = currency
-            if warning:
-                log.warning(f"[{slug}] {warning}")
-            price_sqm.store_price_sqm(
-                slug, doc["drive_file_id"], result,
-                source_md5=doc.get("md5"),
-            )
-            # Backfill = first capture: record the initial snapshot so charts
-            # have a baseline even before the update loop sees a change.
-            price_sqm.capture_history(
-                slug, dev.get("name"), doc["drive_file_id"],
-                zone=dev.get("zone"), location=dev.get("location"),
-                currency=currency, pps=result.get("price_per_sqm") or {},
-                notes=result.get("notes"), source_md5=doc.get("md5"),
-                size_m2_min=result.get("size_m2_min"),
-                size_m2_max=result.get("size_m2_max"),
-                type_ranges_json=price_sqm.encode_type_ranges(result),
-                units_json=price_sqm.encode_units(result),
-            )
-            done += 1
-            log.info(f"[{slug}] price/sqm: {result.get('price_per_sqm')}")
         time.sleep(CALL_DELAY)
-    return done
+
+    stats["spend"] = _spend_since(started_iso)
+    log.info(
+        "Price re-read summary: reader=%s read=%d stored=%d "
+        "with_priced_units=%d no_prices=%d provider_failures=%d "
+        "truncated=%d no_result=%d errors=%d skipped_resume=%d spend=$%.4f",
+        reader, stats["read"], stats["stored"], stats["with_priced_units"],
+        stats["no_prices"], stats["provider_failures"], stats["truncated"],
+        stats["no_result"], stats["errors"], stats["skipped_resume"],
+        stats["spend"],
+    )
+    return stats
+
+
+def _estimate_calls(doc: dict, reader: str) -> int:
+    if reader == "text":
+        return 1
+    local_path = doc.get("local_path")
+    if _is_image_path(local_path):
+        return 1
+    if str(local_path).lower().endswith(".pdf"):
+        pages = min(_pdf_page_count(local_path), 20)
+        return math.ceil(pages / 4)
+    return 1
+
+
+def estimate_run(*, reader: str = "text", dev_slug: str | None = None,
+                 limit: int | None = None, force: bool = False) -> dict:
+    """Estimate documents and model calls without calling any model."""
+    if reader not in READERS:
+        raise ValueError(f"unsupported reader: {reader}")
+    docs = list_price_documents(dev_slug)
+    selected: list[dict] = []
+    skipped_resume = 0
+    for doc in docs:
+        if _is_already_read(doc, reader, force):
+            skipped_resume += 1
+            continue
+        selected.append(doc)
+        if limit is not None and len(selected) >= limit:
+            break
+    pdf_count = sum(1 for d in selected
+                    if str(d.get("local_path")).lower().endswith(".pdf"))
+    image_count = sum(1 for d in selected if _is_image_path(d.get("local_path")))
+    other_count = len(selected) - pdf_count - image_count
+    calls = sum(_estimate_calls(doc, reader) for doc in selected)
+    cost = calls * ESTIMATED_COST_PER_CALL_USD
+    return {
+        "documents": len(selected),
+        "pdfs": pdf_count,
+        "images": image_count,
+        "other": other_count,
+        "skipped_resume": skipped_resume,
+        "reader": reader,
+        "estimated_calls": calls,
+        "estimated_cost_usd": round(cost, 4),
+    }
+
+
+def print_estimate(estimate: dict) -> None:
+    print(
+        f"Documents to read: {estimate['documents']} "
+        f"({estimate['pdfs']} PDFs, {estimate['images']} image files)"
+    )
+    print(f"Reader: {estimate['reader']}")
+    print(f"Estimated model calls: {estimate['estimated_calls']}")
+    print(
+        f"Estimated cost: ${estimate['estimated_cost_usd']:.4f} "
+        f"(at ${ESTIMATED_COST_PER_CALL_USD} per call)"
+    )
+
+
+def backfill_dev(dev: dict, force: bool = False, reader: str = "text") -> int:
+    """Compatibility wrapper: re-read one development's price lists."""
+    stats = run_backfill(reader=reader, dev_slug=dev["slug"], force=force)
+    return stats["stored"]
 
 
 def backfill_sizes_dev(dev: dict, force: bool = False) -> int:
@@ -195,45 +506,88 @@ def backfill_sizes_dev(dev: dict, force: bool = False) -> int:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Backfill price/sqm extraction or unit surface ranges",
+        description="Re-read price/sqm extraction or backfill unit surface ranges",
     )
-    parser.add_argument("--dev", type=str, default=None, help="Backfill a single dev")
-    parser.add_argument("--all", action="store_true", help="Backfill all devs with price lists")
-    parser.add_argument("--force", action="store_true", help="Re-extract even if already done")
+    parser.add_argument("--dev", type=str, default=None, help="Restrict to a single dev")
+    parser.add_argument("--all", action="store_true",
+                        help="Run across all devs with price lists (default)")
+    parser.add_argument("--force", action="store_true",
+                        help="Re-read even if the stored envelope has this reader")
+    parser.add_argument(
+        "--reader", choices=READERS, default="text",
+        help="Reader path: text (default) or image_checked",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="Maximum number of documents to read in this run",
+    )
+    parser.add_argument(
+        "--max-cost", type=float, default=None,
+        help="Stop before the next document once model spend exceeds USD",
+    )
+    parser.add_argument(
+        "--estimate", action="store_true",
+        help="Print document/call/cost estimate without calling any model",
+    )
     parser.add_argument(
         "--sizes-only", action="store_true",
         help="Fill only missing min/max unit surface; skip full price extraction",
     )
     args = parser.parse_args()
 
-    config.ensure_dirs()
-    db.init_db()
+    if args.sizes_only:
+        config.ensure_dirs()
+        db.init_db()
+        if args.dev:
+            dev = db.get_development(args.dev) or db.get_development_by_name(args.dev)
+            targets = [dev] if dev else []
+            if not targets:
+                log.error(f"Development '{args.dev}' not found")
+                sys.exit(1)
+        else:
+            targets = []
+            for d in db.list_developments(limit=100000):
+                pls = [x for x in db.get_documents(d["slug"])
+                       if x["doc_type"] == "price_list" and x.get("text_path")]
+                if pls:
+                    targets.append(d)
+        log.info(f"Backfilling unit surface ranges for {len(targets)} devs")
+        total = 0
+        for dev in targets:
+            try:
+                total += backfill_sizes_dev(dev, force=args.force)
+            except Exception as e:
+                log.exception(f"[{dev['slug']}] backfill failed: {e}")
+        log.info(f"Backfill done: {total} unit surface ranges stored")
+        return
 
     if args.dev:
-        dev = db.get_development(args.dev) or db.get_development_by_name(args.dev)
-        targets = [dev] if dev else []
-        if not targets:
+        # Keep the old friendly error when the dev slug/name is unknown.
+        if not (db.get_development(args.dev)
+                or db.get_development_by_name(args.dev)):
             log.error(f"Development '{args.dev}' not found")
             sys.exit(1)
-    else:
-        targets = []
-        for d in db.list_developments(limit=100000):
-            pls = [x for x in db.get_documents(d["slug"])
-                   if x["doc_type"] == "price_list" and x.get("text_path")]
-            if pls:
-                targets.append(d)
 
-    label = "unit surface ranges" if args.sizes_only else "price/sqm"
-    log.info(f"Backfilling {label} for {len(targets)} devs")
-    total = 0
-    for dev in targets:
-        try:
-            n = (backfill_sizes_dev(dev, force=args.force)
-                 if args.sizes_only else backfill_dev(dev, force=args.force))
-            total += n
-        except Exception as e:
-            log.exception(f"[{dev['slug']}] backfill failed: {e}")
-    log.info(f"Backfill done: {total} {label} stored")
+    if args.estimate:
+        estimate = estimate_run(
+            reader=args.reader, dev_slug=args.dev, limit=args.limit,
+            force=args.force,
+        )
+        print_estimate(estimate)
+        return
+
+    config.ensure_dirs()
+    db.init_db()
+    stats = run_backfill(
+        reader=args.reader, dev_slug=args.dev, limit=args.limit,
+        max_cost=args.max_cost, force=args.force,
+    )
+    log.info(
+        "Done: read=%d stored=%d with_priced_units=%d no_prices=%d "
+        "provider_failures=%d spend=$%.4f",
+        stats["read"], stats["stored"], stats["with_priced_units"],
+        stats["no_prices"], stats["provider_failures"], stats["spend"],
+    )
 
 
 if __name__ == "__main__":

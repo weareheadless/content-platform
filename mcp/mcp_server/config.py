@@ -218,6 +218,10 @@ IMAGE_CAPTION_MAX = int(os.getenv("MCP_IMAGE_CAPTION_MAX", "8"))
 IMAGE_CAPTION_MAX_TOKENS = int(os.getenv("MCP_IMAGE_CAPTION_MAX_TOKENS", "8000"))
 # Vision model used for captioning (same as OCR).
 IMAGE_CAPTION_MODEL = None  # the llm.env chain decides
+# Model for calls that carry images (gateway route id, e.g.
+# custom-opencode-go/qwen3.8-flash). Unset: images go through the text chain.
+# Set: image calls go only to the provider that serves that route.
+VISION_CHAIN_MODEL = os.getenv("MCP_VISION_MODEL") or None
 
 # Max PDF pages the full-document vision extractor renders for the model.
 # Many project brochures are long decks (20-30+ pages) where the real content

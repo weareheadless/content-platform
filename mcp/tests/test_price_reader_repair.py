@@ -158,6 +158,41 @@ class TypeRangesFromUnitsTest(unittest.TestCase):
         self.assertNotIn("general", ranges)
 
 
+class CurrencyBasisTest(unittest.TestCase):
+    TEXT = "LISTA DE PRECIOS\nA1 1 rec 50 m2 $1,000,000 MXN DISPONIBLE\n"
+
+    def _apply(self, quote, text, currency="MXN"):
+        result = {
+            "units": [["A1", "1_bed", 1_000_000, 50, "available"]],
+            "currency": currency,
+            "currency_quote": quote,
+        }
+        return price_sqm._apply_transcribed_units(
+            result, source_text=text, vision=text is None)
+
+    def test_quote_found_in_text_is_printed(self):
+        result = self._apply("MXN", self.TEXT)
+        self.assertEqual(result["currency_basis"], "printed")
+        self.assertEqual(result["currency_quote"], "MXN")
+        envelope = json.loads(price_sqm.encode_type_ranges(result))
+        self.assertEqual(envelope["currency_basis"], "printed")
+        self.assertEqual(envelope["currency"], "MXN")
+
+    def test_quote_absent_from_text_is_inferred_and_currency_kept(self):
+        result = self._apply("USD", "A1 1 rec 50 m2 $250,000\n", currency="USD")
+        self.assertEqual(result["currency_basis"], "inferred")
+        self.assertIsNone(result["currency_quote"])
+        self.assertEqual(result["currency"], "USD")
+
+    def test_bare_dollar_sign_is_no_quote(self):
+        result = self._apply("$", self.TEXT)
+        self.assertEqual(result["currency_basis"], "inferred")
+
+    def test_vision_quote_without_text_is_printed(self):
+        result = self._apply("US$", None, currency="USD")
+        self.assertEqual(result["currency_basis"], "printed")
+
+
 class EnforcementAndPersistenceTest(_WithTempDb):
     def test_apply_transcribed_units_keeps_units_and_type_ranges(self):
         text = (
@@ -466,6 +501,193 @@ class RecoverPriceTextTest(_WithTempDb):
         self.assertEqual(again["candidates"], [])
 
 
+class ImageCheckedModeTest(unittest.TestCase):
+    def _fake_chat(self, responses):
+        calls = []
+
+        def fake_chat(*, messages, payload, timeout, **metadata):
+            calls.append({"messages": messages, "metadata": metadata,
+                          "payload": payload})
+            content = json.dumps(responses[len(calls) - 1])
+            provider = mock.Mock()
+            provider.name = "gateway"
+            provider.model = "vision-model"
+            return ({
+                "choices": [{"message": {"content": content},
+                             "finish_reason": "stop"}],
+            }, provider)
+
+        return fake_chat, calls
+
+    def _patched_vision(self, pdf: Path, responses, pages: list[Path]):
+        fake_chat, calls = self._fake_chat(responses)
+        render_patch = mock.patch.object(
+            price_sqm.extractor, "render_pdf_pages", return_value=pages)
+        render = render_patch.start()
+        self.addCleanup(render_patch.stop)
+        for patcher in (
+            mock.patch.object(config, "VISION_API_KEY", "k"),
+            mock.patch.object(price_sqm.image_data_url, "data_url_for_path",
+                              return_value="data:image/jpeg;base64,AAAA"),
+            mock.patch("mcp_server.llm_chain.chat", side_effect=fake_chat),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return render, calls
+
+    def _pdf(self, tmp: str) -> Path:
+        pdf = Path(tmp) / "price_list.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        return pdf
+
+    def _pages(self, count: int) -> list[Path]:
+        return [Path(f"/tmp/mcp-test-page-{i}.jpg")
+                for i in range(1, count + 1)]
+
+    def test_all_pages_batches_nine_pages_into_three_calls_and_merges(self):
+        responses = [
+            {
+                "units": [["A1", "1_bed", 1_000_000, 50, "available"],
+                          ["A2", "1_bed", 1_100_000, 55, "available"]],
+                "currency": "MXN",
+                "as_of": "2026-11",
+                "as_of_quote": "Vigencia noviembre 2026",
+                "notes": "batch one",
+            },
+            {
+                "units": [["B1", "2_bed", 2_000_000, 100, "available"]],
+                "as_of": "2026-10",
+                "as_of_quote": "Vigencia octubre 2026",
+                "scope": "Torre Luna",
+                "scope_quote": "Torre Luna",
+                "discounts": [{"description": "5%", "condition": None,
+                               "quote": "descuento 5%"}],
+                "notes": "batch two",
+            },
+            {
+                "units": [["C1", "3_bed", 3_000_000, 150, "available"]],
+                "currency": "USD",
+                "notes": "batch three",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._pdf(tmp)
+            render, calls = self._patched_vision(
+                pdf, responses, self._pages(9))
+            result = price_sqm._extract_price_data_via_vision(
+                "Dev", str(pdf), dev_slug="dev", drive_file_id="fid",
+                all_pages=True)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(render.call_args.kwargs.get("max_pages"), 20)
+        image_counts = [
+            sum(1 for part in call["messages"][0]["content"]
+                if part.get("type") == "image_url")
+            for call in calls
+        ]
+        self.assertEqual(image_counts, [4, 4, 1])
+        for call in calls:
+            self.assertEqual(call["metadata"].get("purpose"), "price_list")
+        labels = [unit["unit"] for unit in result["units"]]
+        self.assertEqual(labels, ["A1", "A2", "B1", "C1"])
+        self.assertEqual(result["as_of"], "2026-11")
+        self.assertEqual(result["currency"], "MXN")
+        self.assertEqual(result["scope"], "Torre Luna")
+        self.assertEqual(len(result["discounts"]), 1)
+        self.assertIn("batch one | batch two | batch three", result["notes"])
+
+    def test_merge_dedupes_identical_units_across_batches(self):
+        merged = price_sqm._merge_vision_price_batches([
+            {"units": [["A1", "1_bed", 1_000_000, 50, "available"]],
+             "notes": "one"},
+            {"units": [["A1", "1_bed", 1_000_000, 50, "available"],
+                       ["A1", "1_bed", 1_000_000, 50, "sold"],
+                       ["A2", "1_bed", 1_200_000, 60, "available"]],
+             "notes": "two"},
+        ])
+        self.assertEqual([unit["unit"] for unit in merged["units"]],
+                         ["A1", "A2"])
+        self.assertEqual(merged["notes"], "one | two")
+
+    def test_image_checked_text_substantiation_drops_unverified_unit(self):
+        responses = [{
+            "units": [["A1", "1_bed", 1_000_000, 50, "available"],
+                      ["A2", "1_bed", 9_999_999, 55, "available"]],
+            "currency": "MXN",
+            "as_of": "2026-11",
+            "as_of_quote": "Vigencia noviembre 2026",
+            "scope": "Torre Luna",
+            "scope_quote": "Torre Luna",
+            "notes": "ok",
+        }]
+        source_text = (
+            "LISTA DE PRECIOS Vigencia noviembre 2026\n"
+            "Torre Luna\n"
+            "A1 1 rec 50 m2 $1,000,000 MXN DISPONIBLE\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._pdf(tmp)
+            render, calls = self._patched_vision(
+                pdf, responses, self._pages(2))
+            result = price_sqm.extract_price_data_image_checked(
+                "Dev", str(pdf), source_text=source_text,
+                dev_slug="dev", drive_file_id="fid")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(render.call_args.kwargs.get("max_pages"), 20)
+        self.assertEqual(result["input"], "image_checked")
+        self.assertEqual([unit["unit"] for unit in result["units"]], ["A1"])
+        self.assertEqual(result["as_of"], "2026-11")
+        self.assertEqual(result["scope"], "Torre Luna")
+        self.assertEqual(
+            result["type_ranges"]["1_bed"]["min_price"], 1_000_000)
+
+    def test_image_checked_without_text_reports_image_input(self):
+        responses = [{
+            "units": [["A1", "1_bed", 1_000_000, 50, "available"]],
+            "notes": "ok",
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._pdf(tmp)
+            self._patched_vision(pdf, responses, self._pages(2))
+            result = price_sqm.extract_price_data_image_checked(
+                "Dev", str(pdf), source_text="",
+                dev_slug="dev", drive_file_id="fid")
+        self.assertEqual(result["input"], "image")
+
+    def test_image_checked_table_as_picture_keeps_unchecked_image_read(self):
+        # The PDF has text, but its price table is an embedded picture: none
+        # of the image's figures are in the text, so nothing can be checked.
+        responses = [{
+            "units": [["Air 02", "2_bed", 4_250_000, 98.5, "available"]],
+            "notes": "ok",
+        }]
+        source_text = "MANIK Amenidades Ubicación Esquema de pagos 30/70\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._pdf(tmp)
+            self._patched_vision(pdf, responses, self._pages(2))
+            result = price_sqm.extract_price_data_image_checked(
+                "Dev", str(pdf), source_text=source_text,
+                dev_slug="dev", drive_file_id="fid")
+        self.assertEqual(result["input"], "image")
+        self.assertEqual([unit["unit"] for unit in result["units"]], ["Air 02"])
+        self.assertIn("image read unchecked", result["notes"])
+
+    def test_default_vision_path_renders_three_pages_in_one_call(self):
+        responses = [{
+            "units": [["A1", "1_bed", 1_000_000, 50, "available"]],
+            "notes": "ok",
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._pdf(tmp)
+            render, calls = self._patched_vision(
+                pdf, responses, self._pages(9))
+            result = price_sqm._extract_price_data_via_vision(
+                "Dev", str(pdf), dev_slug="dev", drive_file_id="fid")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(render.call_args.kwargs.get("max_pages"), 3)
+        self.assertEqual(result["input"], "image")
+        self.assertEqual(len(result["units"]), 1)
+
+
 class ScoreReaderLogicTest(unittest.TestCase):
     def test_scores_types_scope_as_of_and_reports_input_used(self):
         scorer = _load_script("score_price_reader")
@@ -506,3 +728,25 @@ class ScoreReaderLogicTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VisionChainModelTest(unittest.TestCase):
+    def test_image_calls_use_vision_model_on_its_provider_only(self):
+        from mcp_server import llm_chain
+        provs = [SimpleNamespace(name="commandcode", model="a"),
+                 SimpleNamespace(name="opencode", model="b")]
+        img = [{"role": "user", "content": [
+            {"type": "text", "text": "x"},
+            {"type": "image_url", "image_url": {"url": "data:"}}]}]
+        txt = [{"role": "user", "content": "x"}]
+        with mock.patch.object(config, "VISION_CHAIN_MODEL",
+                               "custom-opencode-go/qwen3.8-flash"), \
+                mock.patch.object(llm_chain, "chain", return_value=provs), \
+                mock.patch("dataclasses.replace",
+                           side_effect=lambda p, **k: SimpleNamespace(name=p.name, **k)):
+            chosen = extractor._vision_providers(img)
+            self.assertEqual([(p.name, p.model) for p in chosen],
+                             [("opencode", "custom-opencode-go/qwen3.8-flash")])
+            self.assertIsNone(extractor._vision_providers(txt))
+        with mock.patch.object(config, "VISION_CHAIN_MODEL", None):
+            self.assertIsNone(extractor._vision_providers(img))

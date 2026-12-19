@@ -96,6 +96,34 @@ def extract_text_layout(pdf_path: Path, max_pages: int | None = None) -> str:
 
 # ── Streaming chat helper ──────────────────────────────────────────────────
 
+def _has_image_part(messages: list) -> bool:
+    for message in messages or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "image_url"
+                for part in content):
+            return True
+    return False
+
+
+def _vision_providers(messages: list):
+    """Providers for a call carrying images when MCP_VISION_MODEL is set.
+
+    A gateway route id (``custom-opencode-go/...``) is valid only on the
+    OpenCode provider; other providers would reject it and stop the chain.
+    Returns None to use the normal chain.
+    """
+    model = config.VISION_CHAIN_MODEL
+    if not model or not _has_image_part(messages):
+        return None
+    import dataclasses
+    from . import llm_chain
+    providers = llm_chain.chain()
+    if model.startswith("custom-opencode-go/"):
+        providers = [p for p in providers if p.name == "opencode"] or providers
+    return [dataclasses.replace(p, model=model) for p in providers]
+
+
 def chat_completion(messages: list, model: str | None = None, max_tokens: int = 2000,
                     temperature: float = 0.0,
                     response_format: dict | None = None,
@@ -134,6 +162,9 @@ def chat_completion(messages: list, model: str | None = None, max_tokens: int = 
         metadata["dev_slug"] = dev_slug
     if ref is not None:
         metadata["ref"] = ref
+    providers = _vision_providers(messages)
+    if providers is not None:
+        metadata["providers"] = providers
     try:
         response, provider = llm_chain.chat(messages=messages, payload=payload,
                                             timeout=float(timeout), **metadata)

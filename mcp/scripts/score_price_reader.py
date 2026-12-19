@@ -289,7 +289,8 @@ def score_result(ref: dict, result: dict | None) -> dict:
 
 
 def run_document(ref: dict, doc: dict | None, *, model: str | None,
-                 vision_model: str | None, cost_db: Path) -> dict:
+                 vision_model: str | None, cost_db: Path,
+                 mode: str = "text") -> dict:
     """Run the repaired reader for one reference document."""
     entry: dict = {
         "dev_slug": ref.get("dev_slug"),
@@ -315,8 +316,10 @@ def run_document(ref: dict, doc: dict | None, *, model: str | None,
         file_id = doc["drive_file_id"]
         # Route the way the pipeline does: an image file goes to the vision
         # reader; a PDF is read from its text first and falls back to page
-        # images only when the text read finds no priced unit rows. The
-        # reference's own "input" is what we expect, not what we choose.
+        # images only when the text read finds no priced unit rows. In
+        # image_checked mode every PDF is read from its page images and checked
+        # against the layout text. The reference's own "input" is what we
+        # expect, not what we choose.
         result = None
         if local is not None and local.suffix.lower() != ".pdf":
             if local is None:
@@ -326,6 +329,14 @@ def run_document(ref: dict, doc: dict | None, *, model: str | None,
                 dev_name, str(local), dev_slug=slug, drive_file_id=file_id)
             if result is not None and not result.get("input"):
                 result["input"] = "image"
+        elif mode == "image_checked":
+            if local is None:
+                raise FileNotFoundError(f"local file missing: {doc.get('local_path')}")
+            layout = layout_text_for_doc(doc)
+            set_model(vision_model or model)
+            result = price_sqm.extract_price_data_image_checked(
+                dev_name, str(local), source_text=layout,
+                dev_slug=slug, drive_file_id=file_id)
         else:
             text, pdf_path = document_text_for_reader(doc)
             set_model(model)
@@ -435,7 +446,7 @@ def summarize(entries: list[dict]) -> dict:
         "total_seconds": round(sum(entry["seconds"] for entry in entries), 3),
         "inputs_used": {
             kind: sum(1 for entry in entries if entry.get("input_used") == kind)
-            for kind in ("text", "image", "text_then_image")
+            for kind in ("text", "image", "text_then_image", "image_checked")
         },
     }
 
@@ -446,6 +457,7 @@ def render_markdown(report: dict) -> str:
         f"# Price reader score — {report['timestamp']}",
         "",
         f"- model: `{report.get('model') or '(reader default)'}`",
+        f"- mode: `{report.get('mode') or 'text'}`",
         f"- vision model: `{report.get('vision_model') or '(reader default)'}`",
         f"- documents: {summary['documents']} "
         f"(errors {summary['errors']})",
@@ -502,8 +514,8 @@ def render_markdown(report: dict) -> str:
 
 
 def dry_run(refs: list[dict], conn: sqlite3.Connection, model: str | None,
-            vision_model: str | None) -> int:
-    print("score_price_reader dry-run (no model calls)")
+            vision_model: str | None, mode: str = "text") -> int:
+    print(f"score_price_reader dry-run (no model calls) mode={mode}")
     for ref in refs:
         doc = find_document(conn, ref.get("dev_slug", ""),
                             ref.get("drive_file_id", ""))
@@ -517,6 +529,13 @@ def dry_run(refs: list[dict], conn: sqlite3.Connection, model: str | None,
             kind = local.suffix.lower() if local else "missing"
             print(f"{doc['dev_slug']} drive_file_id={doc['drive_file_id']} "
                   f"input=image file={kind} page_images=renderable "
+                  f"model={vision_model or model or '(reader default)'}")
+        elif mode == "image_checked":
+            layout = layout_text_for_doc(doc)
+            chars = len(layout.strip())
+            print(f"{doc['dev_slug']} drive_file_id={doc['drive_file_id']} "
+                  f"input=image_checked layout_chars={chars} "
+                  f"layout_text={'non-empty' if chars else 'EMPTY'} "
                   f"model={vision_model or model or '(reader default)'}")
         else:
             layout = layout_text_for_doc(doc)
@@ -536,6 +555,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="gateway model for the text reader (default: reader's)")
     parser.add_argument("--vision-model", default=None,
                         help="gateway model for image inputs (default: --model/reader)")
+    parser.add_argument("--mode", choices=("text", "image_checked"), default="text",
+                        help="reader mode: text (default) or image_checked "
+                             "(every PDF page image, checked against layout text)")
     parser.add_argument("--db", default=str(config.CATALOG_DB),
                         help="catalog sqlite path (opened read-only)")
     parser.add_argument("--reference-dir", default=str(REFERENCE_DIR))
@@ -546,7 +568,8 @@ def main(argv: list[str] | None = None) -> int:
     conn = _readonly_conn(db_path)
     try:
         if args.dry_run:
-            return dry_run(refs, conn, args.model, args.vision_model)
+            return dry_run(refs, conn, args.model, args.vision_model,
+                           mode=args.mode)
         install_model_override()
         cost_db = Path(config.CATALOG_DB)
         entries = []
@@ -555,7 +578,8 @@ def main(argv: list[str] | None = None) -> int:
                                 ref.get("drive_file_id", ""))
             entries.append(run_document(
                 ref, doc, model=args.model,
-                vision_model=args.vision_model, cost_db=cost_db))
+                vision_model=args.vision_model, cost_db=cost_db,
+                mode=args.mode))
             set_model(None)
     finally:
         conn.close()
@@ -565,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
         "timestamp": timestamp,
         "model": args.model,
         "vision_model": args.vision_model,
+        "mode": args.mode,
         "summary": summarize(entries),
         "documents": entries,
     }
