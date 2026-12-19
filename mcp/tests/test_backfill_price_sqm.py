@@ -179,6 +179,18 @@ class BackfillRunnerTest(unittest.TestCase):
         self.assertIsNone(db.get_price_sqm("dev", "bad"))
         self.assertIsNotNone(db.get_price_sqm("dev", "good"))
 
+    def test_stops_after_consecutive_provider_failures(self):
+        for i in range(8):
+            pdf = self._root / f"d{i}.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake")
+            self._add_doc(f"d{i}", str(pdf))
+        with mock.patch.object(self.runner, "read_document",
+                               side_effect=extractor.ProviderUnavailable("out")) as reader, \
+                mock.patch.object(self.runner, "MAX_CONSECUTIVE_PROVIDER_FAILURES", 3):
+            stats = self.runner.run_backfill(dev_slug="dev", reader="text")
+        self.assertEqual(reader.call_count, 3)
+        self.assertTrue(stats["provider_stopped"])
+
     def test_truncated_answer_stores_nothing(self):
         pdf = self._root / "trunc.pdf"
         pdf.write_bytes(b"%PDF-1.4 fake")

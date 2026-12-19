@@ -37,6 +37,7 @@ logging.basicConfig(
 log = logging.getLogger("backfill_psqm")
 
 # Seconds to sleep between LLM calls (rate-limit politeness).
+MAX_CONSECUTIVE_PROVIDER_FAILURES = 5
 CALL_DELAY = float(config.__dict__.get("BACKFILL_CALL_DELAY", 1.0))
 
 # Readers supported by the full re-read runner.
@@ -307,6 +308,8 @@ def run_backfill(
         "spend": 0.0,
     }
     extra_docs_cache: dict[str, list[tuple[str, str]]] = {}
+    consecutive_failures = 0
+    stats["provider_stopped"] = False
     for doc in selected:
         if max_cost is not None:
             current_spend = _spend_since(started_iso)
@@ -324,6 +327,14 @@ def run_backfill(
             result = read_document(doc, reader, extra_docs_cache)
         except extractor.ProviderUnavailable as exc:
             stats["provider_failures"] += 1
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_PROVIDER_FAILURES:
+                log.warning(
+                    "stopping: %d documents in a row got no model answer "
+                    "(providers out of credit or down); resume later",
+                    consecutive_failures)
+                stats["provider_stopped"] = True
+                break
             log.warning(
                 f"[{slug}] {drive_file_id} provider unavailable — not stored: "
                 f"{exc}"
@@ -337,6 +348,7 @@ def run_backfill(
             )
             time.sleep(CALL_DELAY)
             continue
+        consecutive_failures = 0
         if result and price_sqm.UNITS_TRUNCATED_MARKER in (
                 result.get("notes") or ""):
             stats["provider_failures"] += 1
