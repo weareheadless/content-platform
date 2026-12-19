@@ -8,7 +8,9 @@ from nothing else. These tests pin the rules the projection must hold:
   * a per-part list and a whole-development list stand side by side, and a
     strictly newer whole-development list supersedes the parts;
   * a removed document's row is never served, a legacy row without the reader
-    envelope never is, and a brochure or availability map never states a price;
+    envelope never is, and a brochure never states a price;
+  * an availability map is a price candidate when it prints unit prices, and
+    its unit statuses override a priced list's units when it is newer;
   * the 90-day stale flag and the dated notice;
   * no current list means no price at all (never an older list's figure);
   * a list is never preferred for its currency;
@@ -124,11 +126,12 @@ class _WithDb(unittest.TestCase):
         }
 
     def _row(self, fid: str, envelope: dict, *, currency_code="USD",
-             slug: str = "dev", **doc) -> None:
+             slug: str = "dev", units: list | None = None, **doc) -> None:
         self._doc(fid, slug=slug, **doc)
         db.upsert_price_sqm(
             slug, fid, envelope.get("currency") or currency_code,
             {}, type_ranges_json=json.dumps(envelope),
+            units_json=json.dumps(units) if units is not None else None,
         )
 
     def _served(self, slug="dev", today=TODAY) -> dict:
@@ -287,7 +290,13 @@ class NeverServedTest(_WithDb):
 
     def test_a_manual_type_override_is_what_counts(self):
         self._row("map", self._envelope(as_of="2026-11-10"),
-                  doc_type="availability_map", created_at="2026-11-10 00:00:00")
+                  doc_type="price_list", created_at="2026-11-10 00:00:00")
+        # The file is a brochure a person knows to skip: the override, not the
+        # classifier's first guess, decides whether it can state a price.
+        self._conn.execute(
+            """UPDATE documents SET doc_type_override = 'brochure'
+                WHERE dev_slug = 'dev' AND drive_file_id = 'map'""")
+        self._conn.commit()
         self.assertIsNone(self._served()["price"])
         self._conn.execute(
             """UPDATE documents SET doc_type_override = 'price_list'
@@ -306,6 +315,137 @@ class NeverServedTest(_WithDb):
         self.assertEqual(served["reason"], "no current price list")
         self.assertEqual(served["groups"], [])
         self.assertIsNone(served["as_of"])
+
+
+class AvailabilityOverlayTest(_WithDb):
+    """An availability map prices units or moves their status; never both."""
+
+    @staticmethod
+    def _unit_rows(*rows) -> list:
+        return [list(row) for row in rows]
+
+    def test_an_availability_map_with_priced_units_serves_a_price(self):
+        # aurora-towers: one availability map per tower, each printing the
+        # remaining units with their prices.
+        self._row("luna", self._envelope(
+            as_of="2026-11-01", scope="Torre Luna", currency_code="MXN",
+            types={"2_bed": self._type(4_000_000, 5_000_000, 90, 110)}),
+            doc_type="availability_map", created_at="2026-11-01 00:00:00",
+            currency_code="MXN",
+            units=self._unit_rows(
+                ["A-101", "2_bed", 4_000_000, 90, "available"],
+                ["A-102", "2_bed", 5_000_000, 110, "available"]),
+        )
+        self._row("sol", self._envelope(
+            as_of="2026-11-05", scope="Torre Sol", currency_code="MXN",
+            types={"2_bed": self._type(5_000_000, 6_000_000, 95, 115)}),
+            doc_type="availability_map", created_at="2026-11-05 00:00:00",
+            currency_code="MXN",
+            units=self._unit_rows(
+                ["B-201", "2_bed", 5_000_000, 95, "available"],
+                ["B-202", "2_bed", 6_000_000, 115, "available"]),
+        )
+
+        served = self._served()
+        self.assertEqual([g["scope"] for g in served["groups"]],
+                         ["Torre Sol", "Torre Luna"])
+        self.assertEqual(served["price"]["min_price"], 4_000_000)
+        self.assertEqual(served["price"]["max_price"], 6_000_000)
+        self.assertEqual(served["availability_from"], [])
+
+    def test_a_newer_status_only_map_marks_a_unit_sold(self):
+        self._row("list", self._envelope(
+            as_of="2026-11-01", currency_code="MXN",
+            types={"2_bed": self._type(500_000, 700_000, 100, 110)},
+        ), created_at="2026-11-01 00:00:00", currency_code="MXN",
+            units=self._unit_rows(
+                ["A-1", "2_bed", 500_000, 100, "available"],
+                ["A-2", "2_bed", 600_000, 105, "available"],
+                ["A-3", "2_bed", 700_000, 110, "available"]))
+        # A later availability map prints no price: it says only that A-3 sold.
+        self._row("map", self._envelope(
+            as_of="2026-11-10", currency_code="MXN", types={}),
+            doc_type="availability_map", created_at="2026-11-10 00:00:00",
+            currency_code="MXN",
+            units=self._unit_rows(["A-3", "2_bed", None, None, "sold"]))
+
+        served = self._served()
+        self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "list")
+        self.assertEqual(served["groups"][0]["types"]["2_bed"]["max_price"],
+                         600_000)
+        self.assertEqual(served["groups"][0]["types"]["2_bed"]["units_priced"], 2)
+        self.assertEqual(served["price"]["max_price"], 600_000)
+        self.assertEqual(served["availability_from"], ["map"])
+
+    def test_an_older_map_does_not_override_a_newer_price_list(self):
+        self._row("map", self._envelope(
+            as_of="2026-11-01", currency_code="MXN", types={}),
+            doc_type="availability_map", created_at="2026-11-01 00:00:00",
+            currency_code="MXN",
+            units=self._unit_rows(["A-1", "2_bed", None, None, "sold"]))
+        self._row("list", self._envelope(
+            as_of="2026-11-10", currency_code="MXN",
+            types={"2_bed": self._type(500_000, 600_000, 100, 120, units=2)},
+        ), created_at="2026-11-10 00:00:00", currency_code="MXN",
+            units=self._unit_rows(
+                ["A-1", "2_bed", 500_000, 100, "available"],
+                ["A-2", "2_bed", 600_000, 120, "available"]))
+
+        served = self._served()
+        self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "list")
+        self.assertEqual(served["groups"][0]["types"]["2_bed"]["units_priced"], 2)
+        self.assertEqual(served["availability_from"], [])
+
+    def test_a_map_of_another_part_does_not_move_this_parts_units(self):
+        self._row("luna", self._envelope(
+            as_of="2026-11-01", scope="Torre Luna", currency_code="MXN",
+            types={"2_bed": self._type(4_000_000, 4_000_000, 90, 90)}),
+            created_at="2026-11-01 00:00:00", currency_code="MXN",
+            units=self._unit_rows(["A-1", "2_bed", 4_000_000, 90, "available"]))
+        self._row("sol-map", self._envelope(
+            as_of="2026-11-10", scope="Torre Sol", currency_code="MXN",
+            types={}), doc_type="availability_map",
+            created_at="2026-11-10 00:00:00", currency_code="MXN",
+            units=self._unit_rows(["A-1", "2_bed", None, None, "sold"]))
+
+        served = self._served()
+        self.assertEqual(served["groups"][0]["scope"], "Torre Luna")
+        self.assertEqual(served["groups"][0]["types"]["2_bed"]["units_priced"], 1)
+        self.assertEqual(served["availability_from"], [])
+
+    def test_a_status_only_map_alone_states_no_price(self):
+        self._row("map", self._envelope(
+            as_of="2026-11-10", currency_code="MXN", types={}),
+            doc_type="availability_map", created_at="2026-11-10 00:00:00",
+            currency_code="MXN",
+            units=self._unit_rows(
+                ["A-1", "2_bed", None, 100, "sold"],
+                ["A-2", "2_bed", None, 120, "reserved"]))
+
+        served = self._served()
+        self.assertIsNone(served["price"])
+        self.assertEqual(served["reason"], "no current price list")
+        self.assertEqual(served["availability_from"], [])
+
+    def test_a_newer_map_that_prices_units_becomes_the_price_source(self):
+        self._row("list", self._envelope(
+            as_of="2026-11-01", currency_code="MXN",
+            types={"2_bed": self._type(500_000, 600_000, 100, 120)}),
+            created_at="2026-11-01 00:00:00", currency_code="MXN",
+            units=self._unit_rows(
+                ["A-1", "2_bed", 500_000, 100, "available"],
+                ["A-2", "2_bed", 600_000, 120, "available"]))
+        self._row("map", self._envelope(
+            as_of="2026-11-10", currency_code="MXN",
+            types={"2_bed": self._type(650_000, 650_000, 120, 120)}),
+            doc_type="availability_map", created_at="2026-11-10 00:00:00",
+            currency_code="MXN",
+            units=self._unit_rows(["A-2", "2_bed", 650_000, 120, "available"]))
+
+        served = self._served()
+        self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "map")
+        self.assertEqual(served["price"]["min_price"], 650_000)
+        self.assertEqual(served["availability_from"], [])
 
 
 class StaleTest(_WithDb):

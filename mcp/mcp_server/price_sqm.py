@@ -329,6 +329,19 @@ def decode_type_ranges(raw) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _decode_units(raw) -> list:
+    """Decode the ``units_json`` list of transcribed rows, or [] when absent."""
+    if isinstance(raw, list):
+        return raw
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
 def _as_date(value) -> date | None:
     """Parse a printed list date or a timestamp into a date.
 
@@ -401,20 +414,28 @@ def _converted_amounts(amounts: dict, source: str | None,
 
 
 def _candidate_from_row(row: dict, today: date) -> dict | None:
-    """One servable price list from a `price_sqm` row, or None if it is not one.
+    """One servable price observation from a `price_sqm` row, or None.
 
     A row is a candidate only when its document is still in the folder (the
     join in `db.price_sqm_candidates`), it has not been audited as a mismatch,
-    it is a price list, and the stored envelope came from the current reader.
-    A legacy row with values but no envelope cannot say what it read, when the
-    list was printed, or what it covers, so it cannot be served as current.
+    it is a price list or an availability map, and the stored envelope came
+    from the current reader. A legacy row with values but no envelope cannot
+    say what it read, when the list was printed, or what it covers, so it
+    cannot be served as current.
+
+    A candidate states a price only when its envelope priced at least one
+    available unit. An availability map — or a price list whose units are all
+    sold or reserved — is still a candidate: its unit statuses can override the
+    statuses of an older priced list (the overlay in
+    `_apply_availability_overlay`), and that is evidence about the units, never
+    about the price.
     """
     if str(row.get("source_relevance") or "").strip().lower() == "mismatch":
         return None
     doc_type = str(
         row.get("source_doc_type_override") or row.get("source_doc_type") or ""
     ).strip()
-    if doc_type != "price_list":
+    if doc_type not in ("price_list", "availability_map"):
         return None
     envelope = decode_type_ranges(row.get("type_ranges_json"))
     if not envelope or not envelope.get("reader"):
@@ -426,8 +447,6 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
         if entry.get("min_price") is None and entry.get("max_price") is None:
             continue
         types[str(unit_type)] = entry
-    if not types:
-        return None
 
     printed = _as_date(envelope.get("as_of"))
     first_seen = _as_date(row.get("source_created_at"))
@@ -451,6 +470,11 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
         "row": row,
         "drive_file_id": row.get("drive_file_id"),
         "drive_name": row.get("source_drive_name"),
+        "doc_type": doc_type,
+        # The transcribed unit rows. They are what an availability overlay is
+        # applied to, so a candidate that states only statuses can still move a
+        # newer/older priced list's units.
+        "units": normalize_unit_rows(_decode_units(row.get("units_json"))),
         "scope": str(envelope.get("scope") or "").strip() or None,
         "scope_key": _scope_key(envelope.get("scope")),
         "currency": currency_code,
@@ -461,6 +485,9 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
                   list_date.isoformat()),
         "discounts": envelope.get("discounts") or [],
         "types": types,
+        # At least one available unit carries a price: only such a document can
+        # be a price source for its coverage group.
+        "priced": bool(types),
         "stale": (today - list_date).days > config.PRICE_SQM_STALE_DAYS,
         "sort_key": (
             list_date,
@@ -487,6 +514,7 @@ def _served_group(candidate: dict) -> dict:
             "drive_file_id": candidate["drive_file_id"],
             "drive_name": candidate["drive_name"],
         },
+        "availability_from": list(candidate.get("availability_from") or []),
         "discounts": candidate["discounts"],
         "notice": None,
         "fx_rate": None,
@@ -601,38 +629,113 @@ def _development_price(groups: list[dict]) -> dict:
     }
 
 
+def _unit_label_key(label) -> str:
+    """Match key for a printed unit label: casefolded, whitespace collapsed."""
+    return re.sub(r"\s+", " ", str(label or "").strip()).casefold()
+
+
+def _apply_availability_overlay(source: dict, candidates: list[dict]) -> None:
+    """Mark the price source's units with newer availability evidence.
+
+    Every candidate newer than the price source in the same coverage group — or
+    covering the whole development, which speaks for every part of it — that
+    lists a unit with the same printed label overrides that unit's status. The
+    newest such document wins per unit, so a sold unit stays sold even when an
+    older map called it available. Only the statuses are taken: the price, the
+    area and the type always come from the price source's own rows, and the
+    per-type figures are then recomputed from those rows.
+
+    ``source["availability_from"]`` names the documents that moved at least one
+    status; ``source["types"]`` is recomputed only when one did.
+    """
+    newer = [
+        c for c in candidates
+        if c is not source
+        and c["units"]
+        and c["sort_key"] > source["sort_key"]
+        and (c["scope_key"] == source["scope_key"] or c["scope_key"] == "")
+    ]
+    source["availability_from"] = []
+    if not newer or not source["units"]:
+        return
+    units = [dict(unit) for unit in source["units"]]
+    indexes: dict[str, list[int]] = {}
+    for index, unit in enumerate(units):
+        key = _unit_label_key(unit.get("unit"))
+        if key:
+            indexes.setdefault(key, []).append(index)
+    overridden: set[int] = set()
+    used: list[str] = []
+    for candidate in sorted(newer, key=lambda c: c["sort_key"], reverse=True):
+        changed = False
+        for unit in candidate["units"]:
+            key = _unit_label_key(unit.get("unit"))
+            status = _unit_status(unit.get("status"))
+            if not key or status is None:
+                continue
+            for index in indexes.get(key, ()):
+                if index in overridden:
+                    continue
+                units[index]["status"] = status
+                overridden.add(index)
+                changed = True
+        file_id = candidate.get("drive_file_id")
+        if changed and file_id and file_id not in used:
+            used.append(file_id)
+    if not overridden:
+        return
+    source["units"] = units
+    source["types"] = type_ranges_from_units(units)
+    # A price source is chosen for pricing at least one available unit; a
+    # status overlay can mark every remaining one sold, and then this list no
+    # longer states a price at all.
+    source["priced"] = bool(source["types"])
+    source["availability_from"] = used
+
+
 def _served_candidates(dev_slug: str,
                        today: date) -> tuple[list[dict], list[dict]]:
-    """The servable lists of one development, newest coverage group first.
+    """The servable groups of one development, newest coverage group first.
 
-    ``(ordered, superseded)``: `ordered` holds one candidate per coverage group
-    — the newest list that covers it — newest group first; `superseded` names
-    the per-part lists a strictly newer whole-development list replaced.
+    ``(ordered, superseded)``: `ordered` holds one price source per coverage
+    group — the newest list that prices at least one available unit, with newer
+    availability evidence applied to its units — newest group first;
+    `superseded` names the per-part lists a strictly newer whole-development
+    list replaced. A group whose last priced unit a newer document marked sold
+    states no current price and is left out.
     """
     rows = db.price_sqm_candidates(dev_slug)
     candidates = [c for c in (_candidate_from_row(row, today) for row in rows) if c]
 
-    # Newest list wins inside each coverage group. The sort is total so a tie on
-    # the printed date is broken by first appearance, then by the source and
-    # extraction timestamps — never by currency.
-    winners: dict[str, dict] = {}
+    # The price source of a coverage group is its newest candidate that prices
+    # at least one available unit. A status-only availability map never states
+    # a price; it is evidence about the units, applied below.
+    sources: dict[str, dict] = {}
     for candidate in candidates:
+        if not candidate["priced"]:
+            continue
         key = candidate["scope_key"]
-        if key not in winners or candidate["sort_key"] > winners[key]["sort_key"]:
-            winners[key] = candidate
+        current = sources.get(key)
+        if current is None or candidate["sort_key"] > current["sort_key"]:
+            sources[key] = candidate
 
-    whole = winners.get("")
+    whole = sources.get("")
     superseded: list[dict] = []
     if whole:
         superseded = [
-            c for key, c in winners.items()
+            c for key, c in sources.items()
             if key and c["sort_key"][0] < whole["sort_key"][0]
         ]
         for candidate in superseded:
-            winners.pop(candidate["scope_key"], None)
+            sources.pop(candidate["scope_key"], None)
 
-    ordered = sorted(winners.values(), key=lambda c: c["sort_key"], reverse=True)
-    return ordered, superseded
+    ordered = sorted(sources.values(), key=lambda c: c["sort_key"], reverse=True)
+    for candidate in ordered:
+        _apply_availability_overlay(candidate, candidates)
+    # Newer availability evidence can mark the last available unit of a list
+    # sold; the list then states no current price, and the group stops being
+    # served rather than serving an empty range.
+    return [candidate for candidate in ordered if candidate["priced"]], superseded
 
 
 def _empty_prices(dev_slug: str) -> dict:
@@ -650,6 +753,7 @@ def _empty_prices(dev_slug: str) -> dict:
         "size_m2_max": None,
         "groups": [],
         "superseded": [],
+        "availability_from": [],
     }
 
 
@@ -657,16 +761,26 @@ def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
     """The price a development is served from, by plan §3.
 
     Candidates are the development's `price_sqm` rows whose document is still in
-    the folder, is a price list, has not been audited as a mismatch, and whose
-    envelope came from the current reader (the repaired read). Grouped by the
-    part of the development the list covers, the newest list wins in each group
-    — by the printed date, else by first appearance in the folder — and a
+    the folder, has not been audited as a mismatch, is a price list or an
+    availability map, and whose envelope came from the current reader (the
+    repaired read). Grouped by the part of the development the document covers,
+    the price source is the newest document that prices at least one available
+    unit — by the printed date, else by first appearance in the folder — and a
     whole-development list supersedes the per-part lists only when it is newer
     than every one of them.
 
-    A figure is never taken from an older or removed list, a brochure, an
-    availability map, a stored range string or an earlier run, and a list is
-    never preferred for its currency. With no current list there is no price.
+    Newer availability evidence then marks the source's units: a candidate
+    printed after the price source, covering the same part or the whole
+    development, overrides the status of every unit it names, newest such
+    document winning per unit. The price, area and type still come from the
+    price source; only the status moves, and the per-type figures are
+    recomputed from the source's own rows. `availability_from` names the
+    documents that moved a status.
+
+    A figure is never taken from an older or removed list, a brochure, a stored
+    range string or an earlier run; an availability map states a price only
+    through its own printed unit prices, and a list is never preferred for its
+    currency. With no current priced document there is no price.
 
     Every amount stays in the currency the list printed. The same figures are
     also converted once into the counterpart currency (`converted` per type,
@@ -681,6 +795,11 @@ def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
     groups = [_served_group(candidate) for candidate in ordered]
     price = _development_price(groups)
     size_min, size_max = _size_span(groups)
+    availability_from: list[str] = []
+    for group in groups:
+        for file_id in group["availability_from"]:
+            if file_id not in availability_from:
+                availability_from.append(file_id)
     return {
         "dev_slug": dev_slug,
         "price": price,
@@ -698,6 +817,7 @@ def current_prices(dev_slug: str, *, today: date | None = None) -> dict:
              "drive_file_id": c["drive_file_id"]}
             for c in superseded
         ],
+        "availability_from": availability_from,
     }
 
 
@@ -777,6 +897,7 @@ def current_columns(dev_slug: str, *, today: date | None = None) -> dict:
              "drive_file_id": c["drive_file_id"]}
             for c in superseded
         ],
+        "availability_from": list(newest.get("availability_from") or []),
         # The state of the list(s) this column set came from: only the newest
         # group's dated notice can describe the figures in `values`. A second
         # scope's notice is on its own group.
@@ -858,11 +979,13 @@ Answer exactly these questions from this document:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the document has NO unit prices, use null.
 
-2) UNIT ROWS — transcribe ONLY the units that print BOTH a list price and a total
-   unit area. A unit with no price (sold, reserved, or not yet priced) cannot
-   produce a price per square meter and is not wanted. A unit that HAS a price
-   and is marked sold or reserved is still wanted: its status is what excludes it
-   from the computation.
+2) UNIT ROWS — transcribe the units that print BOTH a list price and a total
+   unit area, and also the units that print a sale status with no price. A unit
+   with no price (sold, reserved, or not yet priced) cannot produce a price per
+   square meter; when the document states its status it is still wanted, and it
+   is transcribed with price null and area_m2 only when an area is printed for
+   it. A unit that HAS a price and is marked sold or reserved is still wanted:
+   its status is what excludes it from the computation.
    Each row is a 5-item array: [unit, type, price, area_m2, status]
    - unit: the unit label exactly as printed;
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa".
@@ -870,16 +993,19 @@ Answer exactly these questions from this document:
      estudio, loft, suite, 0 recámaras) is "studio"; a bedroom count gives the
      n_bed type; PH or penthouse is "penthouse". Use null only when nothing on the
      document indicates the type;
-   - price: the FULL LIST PRICE for that unit as a number in the document's currency;
+   - price: the FULL LIST PRICE for that unit as a number in the document's currency,
+     or null when the unit prints no price;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the document gives a total; never a lot/land area. If the document
-     uses square feet/sq ft, convert using 1 sq ft = 0.092903 m²;
+     uses square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no area
+     is printed for that unit;
    - status: "available" (disponible, libre, available), "sold" (vendido, sold),
      "reserved" (apartado, reservado, bloqueado, blocked, reserved), or null when the
-     document does not say.
+     document does not say. When statuses are shown by colour, read each unit's colour
+     through the legend the document states, and keep that legend's wording in notes.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
-   price per square meter. If no unit prints both a price and an area, return an empty
-   list.
+   price per square meter. If no unit prints a price and no unit prints a status, return
+   an empty list.
 
 3) UNIT SURFACE RANGE — the minimum and maximum surface area of an individual
     unit, in square meters. Prefer the total unit area when the document provides
@@ -1205,11 +1331,13 @@ Answer exactly these questions from the pages:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the pages have NO unit prices, use null.
 
-2) UNIT ROWS — transcribe ONLY the units that print BOTH a list price and a total
-   unit area. A unit with no price (sold, reserved, or not yet priced) cannot
-   produce a price per square meter and is not wanted. A unit that HAS a price
-   and is marked sold or reserved is still wanted: its status is what excludes it
-   from the computation.
+2) UNIT ROWS — transcribe the units that print BOTH a list price and a total
+   unit area, and also the units that print a sale status with no price. A unit
+   with no price (sold, reserved, or not yet priced) cannot produce a price per
+   square meter; when the pages state its status it is still wanted, and it is
+   transcribed with price null and area_m2 only when an area is printed for it.
+   A unit that HAS a price and is marked sold or reserved is still wanted: its
+   status is what excludes it from the computation.
    Each row is a 5-item array: [unit, type, price, area_m2, status]
    - unit: the unit label exactly as printed;
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa".
@@ -1217,16 +1345,19 @@ Answer exactly these questions from the pages:
      estudio, loft, suite, 0 recámaras) is "studio"; a bedroom count gives the
      n_bed type; PH or penthouse is "penthouse". Use null only when nothing on the
      pages indicates the type;
-   - price: the FULL LIST PRICE for that unit as a number in the document's currency;
+   - price: the FULL LIST PRICE for that unit as a number in the document's currency,
+     or null when the unit prints no price;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the pages give a total; never a lot/land area. If the pages use
-     square feet/sq ft, convert using 1 sq ft = 0.092903 m²;
+     square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no area
+     is printed for that unit;
    - status: "available" (disponible, libre, available), "sold" (vendido, sold),
      "reserved" (apartado, reservado, bloqueado, blocked, reserved), or null when the
-     pages do not say.
+     pages do not say. When statuses are shown by colour, read each unit's colour
+     through the legend the pages state, and keep that legend's wording in notes.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
-   price per square meter. If no unit prints both a price and an area, return an empty
-   list.
+   price per square meter. If no unit prints a price and no unit prints a status,
+   return an empty list.
 
 3) UNIT SURFACE RANGE — the minimum and maximum surface area of an individual
     unit, in square meters. Prefer total unit area when available; exclude land
@@ -2118,19 +2249,40 @@ def _number_appears_in_text(value: float, numbers: list[float]) -> bool:
     return any(abs(number - value) <= tolerance for number in numbers)
 
 
-def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
-    """Keep only unit rows whose price and area both appear in the source text.
+def _unit_status(value) -> str | None:
+    """Read a transcribed sale status, or None when the row states none."""
+    if not isinstance(value, str):
+        return None
+    status = value.strip()
+    return status or None
 
-    The model transcribes; it must not round, estimate, or infer. A value it
-    returned that is absent from the document is dropped before it can reach
-    the median.
+
+def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
+    """Keep only unit rows the source text actually supports.
+
+    The model transcribes; it must not round, estimate, or infer. A priced row
+    is kept only when both its price and its area appear in the document. A
+    status-only row — no printed price, transcribed so its sale status can mark
+    the unit unavailable — is kept for that status, and only an area it prints
+    has to appear in the text.
     """
     numbers = _numbers_in_text(text)
     kept = []
     for unit in units:
         price = _unit_price(unit.get("price"))
         area = _unit_area(unit.get("area_m2"))
-        if price is None or area is None:
+        status = _unit_status(unit.get("status"))
+        if price is None:
+            # No price: the row is evidence of a status (sold/reserved/
+            # available) and nothing else. It must state one, and any area it
+            # prints must still be in the text.
+            if status is None:
+                continue
+            if area is not None and not _number_appears_in_text(area, numbers):
+                continue
+            kept.append(unit)
+            continue
+        if area is None:
             continue
         if not (_number_appears_in_text(price, numbers)
                 and _number_appears_in_text(area, numbers)):

@@ -44,6 +44,11 @@ READERS = ("text", "image_checked")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 ESTIMATED_COST_PER_CALL_USD = 0.0032
 
+# Document types the re-read covers. Both state unit prices: a price list in the
+# ordinary sense, and an availability map that prints the price of each unit
+# (and the status of the ones that no longer have one).
+DEFAULT_DOC_TYPES = ("price_list", "availability_map")
+
 
 def reader_label(reader: str) -> str:
     """Envelope label stored in type_ranges_json for this reader/version."""
@@ -97,24 +102,53 @@ def _pdf_page_count(path) -> int:
         return 1
 
 
-def list_price_documents(dev_slug: str | None = None) -> list[dict]:
-    """Every price_list document with an existing local_path.
+def parse_doc_types(raw) -> tuple[str, ...]:
+    """Parse ``--doc-types`` into the types the re-read covers.
 
-    Eligibility uses ``COALESCE(doc_type_override, doc_type) = 'price_list'``
-    and does not require ``text_path`` (image files and scans are included).
+    ``None`` (or an empty value) means the default: price lists and the
+    availability maps that print unit prices. Order is preserved but does not
+    matter; the selection always reads a ``price_list`` document before an
+    availability map.
     """
-    sql = """
+    if raw is None:
+        return DEFAULT_DOC_TYPES
+    if isinstance(raw, (list, tuple)):
+        items = [str(item) for item in raw]
+    else:
+        items = str(raw).split(",")
+    parsed = tuple(item.strip() for item in items if item and item.strip())
+    return parsed or DEFAULT_DOC_TYPES
+
+
+def list_price_documents(dev_slug: str | None = None,
+                         doc_types: tuple[str, ...] = DEFAULT_DOC_TYPES
+                         ) -> list[dict]:
+    """Every selected pricing document with an existing local_path.
+
+    Eligibility uses ``COALESCE(doc_type_override, doc_type) IN (...)`` and does
+    not require ``text_path`` (image files and scans are included). By default
+    that is ``price_list`` and ``availability_map``; price lists come first so a
+    run that is stopped by ``--limit`` has stored the ordinary price lists
+    before the maps that only refine them.
+    """
+    types = tuple(doc_types) or DEFAULT_DOC_TYPES
+    placeholders = ", ".join("?" for _ in types)
+    sql = f"""
         SELECT d.*, dev.name AS dev_name, dev.zone AS dev_zone,
                dev.location AS dev_location
           FROM documents d
           LEFT JOIN developments dev ON dev.slug = d.dev_slug
-         WHERE COALESCE(d.doc_type_override, d.doc_type) = 'price_list'
+         WHERE COALESCE(d.doc_type_override, d.doc_type) IN ({placeholders})
     """
-    args: list = []
+    args: list = list(types)
     if dev_slug:
         sql += " AND d.dev_slug = ?"
         args.append(dev_slug)
-    sql += " ORDER BY d.dev_slug, d.drive_file_id"
+    sql += (
+        " ORDER BY CASE COALESCE(d.doc_type_override, d.doc_type)"
+        " WHEN 'price_list' THEN 0 WHEN 'availability_map' THEN 1 ELSE 2 END,"
+        " d.dev_slug, d.drive_file_id"
+    )
     rows = db.get_conn().execute(sql, args).fetchall()
     docs: list[dict] = []
     for row in rows:
@@ -240,12 +274,13 @@ def _store_result(dev: dict, doc: dict, result: dict, reader: str) -> None:
 def run_backfill(
         *, reader: str = "text", dev_slug: str | None = None,
         limit: int | None = None, max_cost: float | None = None,
-        force: bool = False) -> dict:
-    """Re-read and store every selected price list. Resumable."""
+        force: bool = False,
+        doc_types: tuple[str, ...] = DEFAULT_DOC_TYPES) -> dict:
+    """Re-read and store every selected pricing document. Resumable."""
     if reader not in READERS:
         raise ValueError(f"unsupported reader: {reader}")
     started_iso = datetime.now(timezone.utc).isoformat()
-    docs = list_price_documents(dev_slug)
+    docs = list_price_documents(dev_slug, doc_types)
     selected: list[dict] = []
     skipped_resume = 0
     for doc in docs:
@@ -361,11 +396,12 @@ def _estimate_calls(doc: dict, reader: str) -> int:
 
 
 def estimate_run(*, reader: str = "text", dev_slug: str | None = None,
-                 limit: int | None = None, force: bool = False) -> dict:
+                 limit: int | None = None, force: bool = False,
+                 doc_types: tuple[str, ...] = DEFAULT_DOC_TYPES) -> dict:
     """Estimate documents and model calls without calling any model."""
     if reader not in READERS:
         raise ValueError(f"unsupported reader: {reader}")
-    docs = list_price_documents(dev_slug)
+    docs = list_price_documents(dev_slug, doc_types)
     selected: list[dict] = []
     skipped_resume = 0
     for doc in docs:
@@ -388,6 +424,7 @@ def estimate_run(*, reader: str = "text", dev_slug: str | None = None,
         "other": other_count,
         "skipped_resume": skipped_resume,
         "reader": reader,
+        "doc_types": list(tuple(doc_types) or DEFAULT_DOC_TYPES),
         "estimated_calls": calls,
         "estimated_cost_usd": round(cost, 4),
     }
@@ -398,6 +435,8 @@ def print_estimate(estimate: dict) -> None:
         f"Documents to read: {estimate['documents']} "
         f"({estimate['pdfs']} PDFs, {estimate['images']} image files)"
     )
+    if estimate.get("doc_types"):
+        print(f"Document types: {', '.join(estimate['doc_types'])}")
     print(f"Reader: {estimate['reader']}")
     print(f"Estimated model calls: {estimate['estimated_calls']}")
     print(
@@ -518,6 +557,12 @@ def main():
         help="Reader path: text (default) or image_checked",
     )
     parser.add_argument(
+        "--doc-types", default=",".join(DEFAULT_DOC_TYPES),
+        help="Comma-separated document types to re-read "
+             f"(default: {','.join(DEFAULT_DOC_TYPES)}); price lists are read "
+             "before availability maps",
+    )
+    parser.add_argument(
         "--limit", type=int, default=None,
         help="Maximum number of documents to read in this run",
     )
@@ -571,7 +616,7 @@ def main():
     if args.estimate:
         estimate = estimate_run(
             reader=args.reader, dev_slug=args.dev, limit=args.limit,
-            force=args.force,
+            force=args.force, doc_types=parse_doc_types(args.doc_types),
         )
         print_estimate(estimate)
         return
@@ -581,6 +626,7 @@ def main():
     stats = run_backfill(
         reader=args.reader, dev_slug=args.dev, limit=args.limit,
         max_cost=args.max_cost, force=args.force,
+        doc_types=parse_doc_types(args.doc_types),
     )
     log.info(
         "Done: read=%d stored=%d with_priced_units=%d no_prices=%d "

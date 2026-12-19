@@ -158,6 +158,60 @@ class TypeRangesFromUnitsTest(unittest.TestCase):
         self.assertNotIn("general", ranges)
 
 
+class StatusOnlyUnitRowsTest(unittest.TestCase):
+    """A unit that prints only a sale status is transcribed, and kept."""
+
+    TEXT = (
+        "LISTA DE PRECIOS 2026\n"
+        "A-1  2 rec  100 m2  $500,000  DISPONIBLE\n"
+        "A-2  2 rec  120 m2  VENDIDO\n"
+    )
+
+    def test_both_prompts_ask_for_status_only_rows(self):
+        for prompt in (price_sqm.PRICE_DATA_PROMPT,
+                       price_sqm._VISION_PRICE_DATA_PROMPT):
+            self.assertIn("sale status with no price", prompt)
+            self.assertIn("price null", prompt)
+            self.assertIn("legend", prompt)
+
+    def _kept(self, units):
+        return price_sqm._units_substantiated_by_text(
+            price_sqm.normalize_unit_rows(units), self.TEXT)
+
+    def test_a_status_only_row_is_kept_for_its_status(self):
+        units = [
+            ["A-1", "2_bed", 500_000, 100, "available"],
+            ["A-2", "2_bed", None, 120, "Vendido"],
+        ]
+        kept = self._kept(units)
+        self.assertEqual([row["unit"] for row in kept], ["A-1", "A-2"])
+        self.assertIsNone(kept[1]["price"])
+
+    def test_a_row_with_an_invented_price_or_area_is_dropped(self):
+        units = [
+            ["A-1", "2_bed", 500_000, 100, "available"],
+            # A price the document does not print.
+            ["A-2", "2_bed", 9_999_999, 120, "available"],
+            # An area the document does not print for a status-only row.
+            ["A-3", "2_bed", None, 95, "sold"],
+            # Neither a price nor a status.
+            ["A-4", "2_bed", None, 120, None],
+        ]
+        kept = self._kept(units)
+        self.assertEqual([row["unit"] for row in kept], ["A-1"])
+
+    def test_a_status_only_row_does_not_move_the_figures(self):
+        result = price_sqm._apply_transcribed_units(
+            {"units": [["A-1", "2_bed", 500_000, 100, "available"],
+                       ["A-2", "2_bed", None, 120, "sold"]],
+             "currency": "USD", "currency_quote": "USD"},
+            source_text=self.TEXT, vision=False)
+        self.assertEqual(len(result["units"]), 2)
+        self.assertEqual(result["type_ranges"]["2_bed"]["units_priced"], 1)
+        self.assertEqual(result["type_ranges"]["2_bed"]["min_price"], 500_000)
+        self.assertEqual(result["price_per_sqm"], {"2_bed": 5_000.0})
+
+
 class CurrencyBasisTest(unittest.TestCase):
     TEXT = "LISTA DE PRECIOS\nA1 1 rec 50 m2 $1,000,000 MXN DISPONIBLE\n"
 

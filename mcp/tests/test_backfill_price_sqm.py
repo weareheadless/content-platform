@@ -117,6 +117,34 @@ class BackfillRunnerTest(unittest.TestCase):
         reader.assert_called_once()
         self.assertEqual(stats["stored"], 1)
 
+    def test_an_availability_map_is_read_after_the_price_lists(self):
+        pdf = self._root / "lista.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("a-map", str(pdf), doc_type="availability_map")
+        self._add_doc("z-list", str(pdf))
+        # Price lists first: a run stopped by --limit has the ordinary lists.
+        self.assertEqual(
+            [doc["drive_file_id"]
+             for doc in self.runner.list_price_documents("dev")],
+            ["z-list", "a-map"])
+        with mock.patch.object(
+                price_sqm, "_extract_price_sqm_with_fallback",
+                return_value=self._result()):
+            stats = self.runner.run_backfill(dev_slug="dev", reader="text")
+        self.assertEqual(stats["stored"], 2)
+
+    def test_doc_types_narrows_the_selection(self):
+        pdf = self._root / "lista.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("a-map", str(pdf), doc_type="availability_map")
+        self._add_doc("z-list", str(pdf))
+        docs = self.runner.list_price_documents(
+            "dev", self.runner.parse_doc_types("price_list"))
+        self.assertEqual([doc["drive_file_id"] for doc in docs], ["z-list"])
+        self.assertEqual(
+            self.runner.parse_doc_types(None),
+            self.runner.DEFAULT_DOC_TYPES)
+
     def test_resume_skips_document_with_same_reader_and_version(self):
         pdf = self._root / "lista.pdf"
         pdf.write_bytes(b"%PDF-1.4 fake")
