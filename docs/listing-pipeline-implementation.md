@@ -330,7 +330,23 @@ documents. Keep it.
 
 - Make the scanner's own price step use the repaired reader and text.
 - Skip identical content re-uploaded under a new file id (content hash).
-- **BrokerCenter:**
+- **BrokerCenter is raw.** A row's Drive link can be one development's folder, a
+  developer's folder holding several developments, a city folder, or a mix. An AI
+  step must understand the folder before anything is mapped or extracted (owner,
+  2026-12-19). Measured 2026-12-19: the AI that understands folders
+  (`structure_classifier`) runs only inside the scanner, after a folder is
+  already verified; mapping itself (`mapping_service._classify`) is code rules
+  (a folder of only sub-folders is "suspicious_shared_parent"). The 320 proposed
+  mappings have no folder snapshot at all, and 142 of them share a folder with
+  another development, which is the developer-folder case. So:
+  - Before mapping, run the folder-understanding step on the row's link: given
+    the compact tree (names and counts, never file contents) and the
+    BrokerCenter row (development name, developer, city), the AI says what the
+    folder is and which sub-folder belongs to which development. Extend
+    `structure_classifier` for this (developer and city folders, incomplete
+    sub-folders); don't build a second classifier.
+  - Code only verifies: the folder ids exist, each development gets one folder,
+    no folder is claimed by two developments unless the AI split it.
   - A new row creates a candidate and queues `verify_mapping`.
   - The mapping is promoted automatically when exactly one folder matches;
     otherwise it goes on the review list.
