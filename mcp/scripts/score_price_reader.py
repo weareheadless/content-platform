@@ -210,8 +210,19 @@ def _norm_scope(value):
 
 
 def score_result(ref: dict, result: dict | None) -> dict:
-    """Compare one reader result with its reference answer."""
+    """Compare one reader result with its reference answer.
+
+    A reference may list ``alternates``: other complete answers that are equally
+    right (a list printing every price in both MXN and USD). The alternate whose
+    currency matches the reader's is used.
+    """
     result = result if isinstance(result, dict) else {}
+    read_currency = str(result.get("currency") or "").upper()
+    for alternate in ref.get("alternates") or []:
+        if str(alternate.get("currency") or "").upper() == read_currency \
+                and read_currency != str(ref.get("currency") or "").upper():
+            ref = {**ref, **alternate}
+            break
     cand_types = result.get("type_ranges")
     if not isinstance(cand_types, dict):
         cand_types = {}

@@ -1006,16 +1006,22 @@ Answer exactly these questions from this document:
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
      "unknown". Use the document's own unit names, plan names and stated bedroom
      counts: a unit with no separate bedroom (studio, estudio, loft, suite,
-     0 recámaras) is "studio"; a bedroom count gives the n_bed type; PH, PH-1, PH-2,
+     0 recámaras) is "studio"; a bedroom count gives the n_bed type. Unit and plan
+     codes count too: LO or LOFT is "studio", ST or STUDIO is "studio"; PH, PH-1, PH-2,
      PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". Never supply a
      type the document does not print or state: when nothing on the document tells
      the type, use "unknown" (the unit is still transcribed);
    - price: the FULL LIST PRICE for that unit as a plain number in the document's
-     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price;
+     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
+     IMPORTANT: when the document says a promotion or discount is already applied
+     ("descuento ... ya aplicado", "precios de promoción ... ya incluido"), its
+     pre-promotion column ("Precio de Lista", often struck through) is NOT the price;
+     apply the promotion rule in Rules;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the document gives a total; never a lot/land area. If the document
      uses square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
-     total area is printed for that unit. Never supply an area the document does not
+     total area is printed for that unit: never add interior and exterior (or any
+     other columns) together yourself. Never supply an area the document does not
      print. Read footnotes and column notes: when the area column is redefined as
      something other than the unit's total area (patio, terrace, lot, exterior
      measures — for example "(M2)* = patios exteriores"), use the unit's total area
@@ -1106,8 +1112,10 @@ Rules:
   apostrophe, and the decimal mark follows the document's own convention (a comma
   or a dot); read each figure the way that document prints it, and transcribe the
   value it prints without rounding.
-- `status_needs_image`: true only when unit statuses are shown by colour that you
-  could not read, so the statuses of those units are null; otherwise false.
+- `status_needs_image`: true when the status of any priced unit cannot be read from
+  the text — shown by colour you could not read, or a status word (RESERVADA,
+  VENDIDO) printed in the text but not on that unit's row — so those statuses are
+  null; otherwise false.
 
 DOCUMENT TEXT:
 {text}"""
@@ -1437,16 +1445,22 @@ Answer exactly these questions from the pages:
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
      "unknown". Use the pages' own unit names, plan names and stated bedroom
      counts: a unit with no separate bedroom (studio, estudio, loft, suite,
-     0 recámaras) is "studio"; a bedroom count gives the n_bed type; PH, PH-1, PH-2,
+     0 recámaras) is "studio"; a bedroom count gives the n_bed type. Unit and plan
+     codes count too: LO or LOFT is "studio", ST or STUDIO is "studio"; PH, PH-1, PH-2,
      PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". Never supply a
      type the pages do not print or state: when nothing on the pages tells
      the type, use "unknown" (the unit is still transcribed);
    - price: the FULL LIST PRICE for that unit as a plain number in the document's
-     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price;
+     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
+     IMPORTANT: when the document says a promotion or discount is already applied
+     ("descuento ... ya aplicado", "precios de promoción ... ya incluido"), its
+     pre-promotion column ("Precio de Lista", often struck through) is NOT the price;
+     apply the promotion rule in Rules;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the pages give a total; never a lot/land area. If the pages
      use square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
-     total area is printed for that unit. Never supply an area the pages do not
+     total area is printed for that unit (never add interior and exterior or any
+     other columns together yourself). Never supply an area the pages do not
      print. Read footnotes and column notes: when the area column is redefined as
      something other than the unit's total area (patio, terrace, lot, exterior
      measures — for example "(M2)* = patios exteriores"), use the unit's total area

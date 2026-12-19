@@ -35,6 +35,38 @@
   }
  ],
  "excluded": "red rows (sold): 01-05, 102-106, 202-205 (no price printed)",
- "notes": "Re-verified on the page image: the four white (available) rows are 06, 101 (1 BED, plunge pool) and 201, 206 (2 BED + ROOF TOP, type PH2F). Prices: 90/10 column 169,000 / 279,000 and 50/50-in-6-months column 179,000 / 289,000; the plan rule takes the highest scheme (179,000 and 289,000). Types: 1 BED -> 1_bed; PH2F / '2 BED + ROOF TOP' -> penthouse (PH label). The old read dropped the penthouse because the text layer cannot show that 201 and 206 are white. Text layer also carries an MXN copy of the page (3,200,000 ... 5,690,000); the USD table is the page's own 'USD PRICES'.",
- "checked_by": "sonnet hand check 2026-12-19"
+ "notes": "Re-verified on the page image: the four white (available) rows are 06, 101 (1 BED, plunge pool) and 201, 206 (2 BED + ROOF TOP, type PH2F). Prices: 90/10 column 169,000 / 279,000 and 50/50-in-6-months column 179,000 / 289,000; the plan rule takes the highest scheme (179,000 and 289,000). Types: 1 BED -> 1_bed; PH2F / '2 BED + ROOF TOP' -> penthouse (PH label). The old read dropped the penthouse because the text layer cannot show that 201 and 206 are white. Text layer also carries an MXN copy of the page (3,200,000 ... 5,690,000); the USD table is the page's own 'USD PRICES'. | Alternate MXN answer (orchestrator, 2026-12-19): the text layer carries only the MXN columns (90/10 and 50/50); the 50/50 MXN column is the highest scheme: 06 and 101 at 3,400,000, 201 at 5,400,000, 206 at 5,800,000.",
+ "checked_by": "sonnet hand check 2026-12-19",
+ "alternates": [
+  {
+   "currency": "MXN",
+   "currency_printed": "PRECIO MXN",
+   "types": [
+    {
+     "type": "1_bed",
+     "min_price": 3400000,
+     "min_price_unit": "06",
+     "min_price_size_m2": 72.92,
+     "max_price": 3400000,
+     "max_price_unit": "101",
+     "max_price_size_m2": 65.42,
+     "size_min_m2": 65.42,
+     "size_max_m2": 72.92,
+     "units_priced": 2
+    },
+    {
+     "type": "penthouse",
+     "min_price": 5400000,
+     "min_price_unit": "201",
+     "min_price_size_m2": 111.14,
+     "max_price": 5800000,
+     "max_price_unit": "206",
+     "max_price_size_m2": 111.14,
+     "size_min_m2": 111.14,
+     "size_max_m2": 111.14,
+     "units_priced": 2
+    }
+   ]
+  }
+ ]
 }
