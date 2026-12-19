@@ -1,0 +1,55 @@
+{
+ "dev_slug": "icht",
+ "drive_file_id": "1ZlaHw_2joS-kqz_O5ujvZ7FNmjX04O0j",
+ "name": "PRECIOS ICHT 28 OCT 2026.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2026-10-28",
+  "quote": "Wednesday 28th of October 2026"
+ },
+ "currency": "MXN",
+ "currency_printed": "Los precios ... expresados en Pesos Mexicanos; column MXN",
+ "availability_basis": "stated",
+ "availability_quote": "Estatus column: Disponible / Reservado / Vendido",
+ "types": [
+  {
+   "type": "studio",
+   "min_price": 3634602.0,
+   "min_price_unit": "A-201",
+   "min_price_size_m2": 41.0,
+   "max_price": 4711559.0,
+   "max_price_unit": "A-101",
+   "max_price_size_m2": 65.0,
+   "size_min_m2": 41.0,
+   "size_max_m2": 65.0,
+   "units_priced": 15
+  },
+  {
+   "type": "1_bed",
+   "min_price": 5433933.0,
+   "min_price_unit": "A-205",
+   "min_price_size_m2": 63.0,
+   "max_price": 7311794.0,
+   "max_price_unit": "A-104",
+   "max_price_size_m2": 136.0,
+   "size_min_m2": 63.0,
+   "size_max_m2": 136.0,
+   "units_priced": 3
+  },
+  {
+   "type": "2_bed",
+   "min_price": 8431594.0,
+   "min_price_unit": "A-206",
+   "min_price_size_m2": 96.0,
+   "max_price": 8431594.0,
+   "max_price_unit": "A-206",
+   "max_price_size_m2": 96.0,
+   "size_min_m2": 96.0,
+   "size_max_m2": 96.0,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "Reservado and Vendido rows (none prints a price)",
+ "notes": "Independently re-parsed all 82 rows of the text layer: 19 Disponible (55 Vendido, 8 Reservado). studio (SUITE / G SUITE / SUITE SWIM UP, 0 Rec) 15 units 3,634,602-4,711,559, m2 column (total) 41-65; 1_bed (1 BR / G 1BR) A-104, A-205, A-405 5,433,933-7,311,794, 63-136; 2_bed A-206 (2 BR LO) 8,431,594, 96. The 85,576,148 figure is 'VALOR PROYECTO DISPONIBLE', a total, not a unit price.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

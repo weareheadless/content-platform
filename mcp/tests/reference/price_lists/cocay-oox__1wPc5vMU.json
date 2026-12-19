@@ -1,0 +1,52 @@
+{
+ "dev_slug": "cocay-oox",
+ "drive_file_id": "1wPc5vMUv99adRQ6VtkwD0bspO2fP-Ul2",
+ "name": "Precios y esquemas.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "none; '$' only. MXN inferred (prices in the millions)",
+ "availability_basis": "not_stated",
+ "availability_quote": "no unit list: three price tables by unit type, each with a BALCONES and a TERRAZA/SWIM UP row",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 2599000.0,
+   "min_price_unit": "1 RECÁMARA 50 MT2 / BALCONES",
+   "min_price_size_m2": 50.0,
+   "max_price": 2999000.0,
+   "max_price_unit": "1 RECÁMARA 50 MT2 / TERRAZA/SWIM UP",
+   "max_price_size_m2": 50.0,
+   "size_min_m2": 50.0,
+   "size_max_m2": 50.0,
+   "units_priced": 2
+  },
+  {
+   "type": "2_bed",
+   "min_price": 3199000.0,
+   "min_price_unit": "2 RECÁMARAS 50 MT2 / BALCONES",
+   "min_price_size_m2": 50.0,
+   "max_price": 3599000.0,
+   "max_price_unit": "2 RECÁMARAS 50 MT2 / TERRAZA/SWIM UP",
+   "max_price_size_m2": 50.0,
+   "size_min_m2": 50.0,
+   "size_max_m2": 50.0,
+   "units_priced": 2
+  },
+  {
+   "type": "3_bed",
+   "min_price": 5099000.0,
+   "min_price_unit": "3 RECÁMARAS 100 MT2 / BALCONES",
+   "min_price_size_m2": 100.0,
+   "max_price": 5799000.0,
+   "max_price_unit": "3 RECÁMARAS 100 MT2 / TERRAZA/SWIM UP",
+   "max_price_size_m2": 100.0,
+   "size_min_m2": 100.0,
+   "size_max_m2": 100.0,
+   "units_priced": 2
+  }
+ ],
+ "excluded": "the struck-through 'PRECIO' figures and the cash/upfront-discount column",
+ "notes": "Re-verified from the text layer: each table lists 'PRECIO $x' (struck) and 'PREVENTA $y' with a payment-scheme column; the plan rule takes the highest figure that remains after the struck price is set aside = the PREVENTA price (33/34/33 and 30/70 rows). 1 REC 50 MT2: balcones 2,599,000, terraza/swim up 2,999,000; 2 REC 50 MT2 (as printed): 3,199,000 / 3,599,000; 3 REC 100 MT2: 5,099,000 / 5,799,000. units_priced counts the two priced variants per type. The cash-payment row is lower still (e.g. 2,399,000), so 'price' is an interpretation of the plan's rule. 'PRINCIPIOS 2027' is a delivery date, not a list date.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

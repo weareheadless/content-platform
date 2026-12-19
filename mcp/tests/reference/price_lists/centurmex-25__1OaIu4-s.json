@@ -1,0 +1,28 @@
+{
+ "dev_slug": "centurmex-25",
+ "drive_file_id": "1OaIu4-suG_0YU3KyszSMe0l8lTJVGunt",
+ "name": "CENTURMEX 25 LISTA DE PRECIOS Y DISPONIBILIDAD.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "$ 1,751,000 MXN",
+ "availability_basis": "stated",
+ "availability_quote": "VENDIDO / RESERVADO printed instead of a price",
+ "types": [
+  {
+   "type": "unknown",
+   "min_price": 1751000.0,
+   "min_price_unit": "003",
+   "min_price_size_m2": 36.42,
+   "max_price": 2518660.0,
+   "max_price_unit": "501",
+   "max_price_size_m2": 35.43,
+   "size_min_m2": 35.43,
+   "size_max_m2": 36.99,
+   "units_priced": 12
+  }
+ ],
+ "excluded": "VENDIDO and RESERVADO units (no price)",
+ "notes": "Re-verified from the text layer: the document prints unit number, m2 and price only; no type, bedroom count or plan name is printed, so the type is unknown (the old read guessed studio). 12 available priced units: 003 (36.42 m2, 1,751,000) ... 501 (35.43 m2, 2,518,660). Sizes 35.43-36.99.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

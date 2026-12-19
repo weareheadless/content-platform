@@ -1,0 +1,40 @@
+{
+ "dev_slug": "amanatura",
+ "drive_file_id": "1J0x_nz_ZskYRKFHfeyFevpEvv1uLO9pF",
+ "name": "LISTA DE PRECIOS & DISPONIBILIDAD 2025 Espanol (1).pdf",
+ "input": "text_then_image",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "PRECIO USD (column header)",
+ "availability_basis": "colour_only",
+ "availability_quote": "legend RESERVADO (grey) / VENDIDO (gold) / DISPONIBLE (blue) on the page; unit 07 prints $1'400,000 but is gold = sold",
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 1250000.0,
+   "min_price_unit": "04",
+   "min_price_size_m2": 175.0,
+   "max_price": 1400000.0,
+   "max_price_unit": "05",
+   "max_price_size_m2": 235.0,
+   "size_min_m2": 175.0,
+   "size_max_m2": 235.0,
+   "units_priced": 2
+  },
+  {
+   "type": "3_bed",
+   "min_price": 1600000.0,
+   "min_price_unit": "03",
+   "min_price_size_m2": 297.0,
+   "max_price": 1600000.0,
+   "max_price_unit": "03",
+   "max_price_size_m2": 297.0,
+   "size_min_m2": 297.0,
+   "size_max_m2": 297.0,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "01, 02 VENDIDO; 06 RESERVADO (grey); 07 prints a price but is gold (sold)",
+ "notes": "Re-verified on the page image: blue (available) rows are 03 (MANGLE, 3 rec, 297 m2, $1'600,000), 04 (CHIT, 2 rec, 175, $1'250,000), 05 (CHACA, 2 rec, 235, $1'400,000). Unit 07 has a price in the text layer but is gold (sold), so the text layer alone over-counts a 2_bed unit. Prices use an apostrophe thousands separator ($1'250,000).",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

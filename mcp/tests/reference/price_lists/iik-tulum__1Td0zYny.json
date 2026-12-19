@@ -1,0 +1,43 @@
+{
+ "dev_slug": "iik-tulum",
+ "drive_file_id": "1Td0zYny63ISQ0mj1-FlyxFiVORybxwgX",
+ "name": "Lista de precios IIK octubre 2025.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2025-10",
+  "quote": "OCT 2025"
+ },
+ "currency": "MXN",
+ "currency_printed": "PESOS (column P-LISTA 3 PESOS)",
+ "availability_basis": "stated",
+ "availability_quote": "STATUS column: V (vendido) on every unit that prints no price",
+ "types": [
+  {
+   "type": "studio",
+   "min_price": 7539131.28,
+   "min_price_unit": "C-104",
+   "min_price_size_m2": null,
+   "max_price": 7539131.28,
+   "max_price_unit": "C-104",
+   "max_price_size_m2": null,
+   "size_min_m2": null,
+   "size_max_m2": null,
+   "units_priced": 1
+  },
+  {
+   "type": "penthouse",
+   "min_price": 9693616.54,
+   "min_price_unit": "C-406",
+   "min_price_size_m2": null,
+   "max_price": 9693616.54,
+   "max_price_unit": "C-406",
+   "max_price_size_m2": null,
+   "size_min_m2": null,
+   "size_max_m2": null,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "every row marked V has no price",
+ "notes": "Only two units print a price and no V: C-104 (LO, int 95 m2, ext 45 m2, $7,539,131.28) and C-406 (PH-2, int 140 m2, ext 32 m2, $9,693,616.54). No TOTAL area column is printed (interior and exterior are separate columns), so sizes are null under the 'never supply an area the document does not print' rule; interior/exterior are recorded here only as evidence. Type: LO printed as an abbreviation (loft = studio); PH-2 = penthouse (the old read dropped this row).",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

@@ -1,0 +1,28 @@
+{
+ "dev_slug": "deja-vu",
+ "drive_file_id": "1sOKvO6k5Bn8q8OZ-e_y7yy01B6mMs8e3",
+ "name": "Deja Vu - price list (dev_data)",
+ "input": "text",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "Precio en USD (column header)",
+ "availability_basis": "stated",
+ "availability_quote": "Status column: SOLD / RESERVED / AVAILABLE",
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 399000.0,
+   "min_price_unit": "305",
+   "min_price_size_m2": 114.0,
+   "max_price": 429000.0,
+   "max_price_unit": "401",
+   "max_price_size_m2": 114.0,
+   "size_min_m2": 110.02,
+   "size_max_m2": 114.0,
+   "units_priced": 5
+  }
+ ],
+ "excluded": "111 RESERVED (449,000); sold units print prices too (e.g. 102, 103, 109...) and are excluded",
+ "notes": "Re-verified from the text layer: AVAILABLE with price = 305, 307, 308 ($399,000) and 401, 407 ($429,000); all are 2 Bed. Total m2 column: 114, 114, 110.02, 114, 114. 5 units, 399,000-429,000, sizes 110.02-114. No date printed.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

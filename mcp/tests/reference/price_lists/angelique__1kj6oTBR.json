@@ -1,0 +1,40 @@
+{
+ "dev_slug": "angelique",
+ "drive_file_id": "1kj6oTBRu2OeWcEv4UGm2yCwb82Yn5sup",
+ "name": "PRICES USD & AVAILABILITY ANGELIQUE LUXURY CONDOS  (1).pdf",
+ "input": "text_then_image",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "USD PRICES / PRICE USD 90/10, PRICE USD 50/50",
+ "availability_basis": "colour_only",
+ "availability_quote": "legend AVAILABLE (white) / AVAILABLE (yellow) / LOCKED (green) / SOLD (red); the text layer cannot carry the colours",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 179000.0,
+   "min_price_unit": "06",
+   "min_price_size_m2": 72.92,
+   "max_price": 179000.0,
+   "max_price_unit": "06",
+   "max_price_size_m2": 72.92,
+   "size_min_m2": 65.42,
+   "size_max_m2": 72.92,
+   "units_priced": 2
+  },
+  {
+   "type": "penthouse",
+   "min_price": 289000.0,
+   "min_price_unit": "201",
+   "min_price_size_m2": 111.14,
+   "max_price": 289000.0,
+   "max_price_unit": "201",
+   "max_price_size_m2": 111.14,
+   "size_min_m2": 111.14,
+   "size_max_m2": 111.14,
+   "units_priced": 2
+  }
+ ],
+ "excluded": "red rows (sold): 01-05, 102-106, 202-205 (no price printed)",
+ "notes": "Re-verified on the page image: the four white (available) rows are 06, 101 (1 BED, plunge pool) and 201, 206 (2 BED + ROOF TOP, type PH2F). Prices: 90/10 column 169,000 / 279,000 and 50/50-in-6-months column 179,000 / 289,000; the plan rule takes the highest scheme (179,000 and 289,000). Types: 1 BED -> 1_bed; PH2F / '2 BED + ROOF TOP' -> penthouse (PH label). The old read dropped the penthouse because the text layer cannot show that 201 and 206 are white. Text layer also carries an MXN copy of the page (3,200,000 ... 5,690,000); the USD table is the page's own 'USD PRICES'.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

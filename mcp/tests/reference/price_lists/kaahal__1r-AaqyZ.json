@@ -1,0 +1,28 @@
+{
+ "dev_slug": "kaahal",
+ "drive_file_id": "1r-AaqyZ3IrktmyaRcf39hZeZL21FNW79",
+ "name": "Kaahal - price list (dev_data)",
+ "input": "text",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "$135,000 USD",
+ "availability_basis": "not_stated",
+ "availability_quote": "single listing row, RESALE, Delivery Immediate",
+ "types": [
+  {
+   "type": "studio",
+   "min_price": 135000.0,
+   "min_price_unit": "Studio Kaahal",
+   "min_price_size_m2": 43.78,
+   "max_price": 135000.0,
+   "max_price_unit": "Studio Kaahal",
+   "max_price_size_m2": 43.78,
+   "size_min_m2": 43.78,
+   "size_max_m2": 43.78,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "none",
+ "notes": "Re-verified from the text layer: one row, Studio Kaahal, 0 bedrooms, 43.78 m2, $135,000 USD.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

@@ -1,0 +1,28 @@
+{
+ "dev_slug": "kikai",
+ "drive_file_id": "1ojpAbZ7YELc5EaTBGkkRmZcuaiXzWSOt",
+ "name": "KIKAI_Precios 2025.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "$1,750,000.00 mxn; Apartado $100,000 mxn",
+ "availability_basis": "stated",
+ "availability_quote": "Status column: Disponible / No Disponible",
+ "types": [
+  {
+   "type": "unknown",
+   "min_price": 1750000.0,
+   "min_price_unit": "S10",
+   "min_price_size_m2": null,
+   "max_price": 2500000.0,
+   "max_price_unit": "S2",
+   "max_price_size_m2": null,
+   "size_min_m2": null,
+   "size_max_m2": null,
+   "units_priced": 14
+  }
+ ],
+ "excluded": "No Disponible units (S1, S4-S9, S11, S12, S15)",
+ "notes": "Re-verified on the page images: 14 Disponible units. S2 and S3 print '$ 2 500 000' (space thousands separator), S10, S13, S14, S16 print $1,750,000.00 mxn, S17-S24 print $1,950,000.00 mxn. The document prints NO area and NO type or bedroom count for any unit, so type is unknown and sizes are null (the old read supplied '1_bed' and 35 m2 with no source). 'Entrega Junio 2025' is a delivery date.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

@@ -1,0 +1,55 @@
+{
+ "dev_slug": "kolmena",
+ "drive_file_id": "1vsHq3kNVRnqYCdwgZW3ciLM3n9b_fWiX",
+ "name": "Lista de Precios Junio kolmena 2026.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2026-01",
+  "quote": "Precios/ Prices Enero 2026"
+ },
+ "currency": "MXN",
+ "currency_printed": "Precio/ Price MXN",
+ "availability_basis": "stated",
+ "availability_quote": "Estatus/Status column: Disponible / Vendido",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 3071326.47,
+   "min_price_unit": "104 A",
+   "min_price_size_m2": 76.68,
+   "max_price": 3137683.0,
+   "max_price_unit": "104 B",
+   "max_price_size_m2": 75.89,
+   "size_min_m2": 73.32,
+   "size_max_m2": 76.68,
+   "units_priced": 3
+  },
+  {
+   "type": "2_bed",
+   "min_price": 5864132.13,
+   "min_price_unit": "109",
+   "min_price_size_m2": 155.56,
+   "max_price": 5888364.59,
+   "max_price_unit": "101",
+   "max_price_size_m2": 156.08,
+   "size_min_m2": 155.56,
+   "size_max_m2": 156.08,
+   "units_priced": 8
+  },
+  {
+   "type": "3_bed",
+   "min_price": 10607519.0,
+   "min_price_unit": "301",
+   "min_price_size_m2": 287.1,
+   "max_price": 10690669.0,
+   "max_price_unit": "302",
+   "max_price_size_m2": 289.44,
+   "size_min_m2": 287.1,
+   "size_max_m2": 289.44,
+   "units_priced": 3
+  }
+ ],
+ "excluded": "Vendido units, including those that still print a price (305)",
+ "notes": "Re-verified from the text layer: towers Abeja A/B/C, Miel A/B/C (Etapa 1) and Reyna A/B/C (Etapa 2) are one list for the whole development (scope null). Available priced: 1_bed 104 A 3,071,326.47 (76.68), 104 B 3,137,683.00 (75.89), 207 3,078,487.20 (73.32) = 3; 2_bed 109, 209, 112, 212 at 5,864,132.13 (155.56) and 101, 201, 102, 202 at 5,888,364.59 (156.08) = 8; 3_bed 301 10,607,519 (287.10), 302 10,690,669 (289.44), 303 10,619,399 (287.37) = 3. The date is 'Enero 2026' (the file name says Junio).",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

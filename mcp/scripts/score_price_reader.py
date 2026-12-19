@@ -180,6 +180,10 @@ def _exact(actual, expected, tolerance: float = 0.005) -> bool:
 
 def _size_close(actual, expected) -> bool:
     a, e = _number(actual), _number(expected)
+    if a is None and e is None:
+        # The document prints no area for this unit (the reference says null)
+        # and the reader supplied none: that is the correct answer.
+        return True
     if a is None or e is None:
         return False
     return abs(a - e) <= max(SIZE_ABS_TOL, abs(e) * SIZE_REL_TOL)
@@ -540,8 +544,9 @@ def dry_run(refs: list[dict], conn: sqlite3.Connection, model: str | None,
         else:
             layout = layout_text_for_doc(doc)
             chars = len(layout.strip())
+            shown = ref_input if ref_input == "text_then_image" else "text"
             print(f"{doc['dev_slug']} drive_file_id={doc['drive_file_id']} "
-                  f"input=text layout_chars={chars} "
+                  f"input={shown} layout_chars={chars} "
                   f"layout_text={'non-empty' if chars else 'EMPTY'} "
                   f"model={model or '(reader default)'}")
     return 0

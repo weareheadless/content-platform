@@ -1,0 +1,40 @@
+{
+ "dev_slug": "laurel",
+ "drive_file_id": "1oih7y6dQw7ls5c-yWKT9aNcitgcjZCnJ",
+ "name": "PRECIOS LAUREL OCTUBRE 2026.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "none; '$' only, amounts in millions. MXN inferred",
+ "availability_basis": "stated",
+ "availability_quote": "STATUS column: AVAILABLE / SOLD",
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 6800000.0,
+   "min_price_unit": "Bosque",
+   "min_price_size_m2": 150.47,
+   "max_price": 9270000.0,
+   "max_price_unit": "Caoba",
+   "max_price_size_m2": 308.81,
+   "size_min_m2": 150.47,
+   "size_max_m2": 308.81,
+   "units_priced": 6
+  },
+  {
+   "type": "penthouse",
+   "min_price": 8280000.0,
+   "min_price_unit": "Palmeras",
+   "min_price_size_m2": 263.79,
+   "max_price": 8280000.0,
+   "max_price_unit": "Palmeras",
+   "max_price_size_m2": 263.79,
+   "size_min_m2": 263.79,
+   "size_max_m2": 263.79,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "SOLD rows (no price)",
+ "notes": "Re-verified from the text layer: prices print with dot thousands (6.800.000) and decimal commas in the areas (150,47). Available: Bosque B-109 6,800,000 (150.47), Palmeras B-207 'SECOND FLOOR P.H.' 8,280,000 (263.79) -> penthouse; Agave S-105 7,200,000 (159.55), Chit S-110 7,200,000 (164.27), Makulis S-210 7,350,000 (153.63), Lu'um J-101 8,640,000 (252.99), Caoba J-102 9,270,000 (308.81) as 2 bedrooms ('THREE FLOOR HOUSE', 2 bedrooms stated) -> 2_bed. Towers Bosque/Selva/Sabana/Jungla are one list (scope null). The file name's 'OCTUBRE 2026' is not printed on the page.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

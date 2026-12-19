@@ -235,33 +235,48 @@ def price_sqm_from_units(units) -> tuple[dict[str, float], dict[str, int]]:
     return values, counts
 
 
+UNKNOWN_TYPE = "unknown"
+
+
+def _group_type(value) -> str:
+    """The group a priced unit belongs to: its canonical type, else "unknown".
+
+    The reader decides the type from the document's own names and bedroom
+    counts; a unit it could not type is still a priced unit and keeps its own
+    "unknown" group, so the list can still state a price range.
+    """
+    return _canonical_unit_type(value) or UNKNOWN_TYPE
+
+
 def type_ranges_from_units(units) -> dict[str, dict]:
     """Per-type min/max price with size, size range and priced unit count.
 
-    Population is the transcribed rows with a canonical type, a positive list
-    price and a positive area, excluding units marked sold or reserved (the
-    same exclusion as ``price_sqm_from_units``). Returns
-    ``{type: {min_price, min_price_unit, min_price_size_m2, max_price,
-    max_price_unit, max_price_size_m2, size_min_m2, size_max_m2,
-    units_priced}}``. Rows may be compact arrays or legacy objects.
+    Population is the transcribed rows with a positive list price, excluding
+    units marked sold or reserved (the same exclusion as
+    ``price_sqm_from_units``). A unit with no printed area still counts for the
+    price range (its size is null); a unit with no usable type is grouped under
+    ``"unknown"``. Returns ``{type: {min_price, min_price_unit,
+    min_price_size_m2, max_price, max_price_unit, max_price_size_m2,
+    size_min_m2, size_max_m2, units_priced}}``. Rows may be compact arrays or
+    legacy objects.
     """
-    groups: dict[str, list[tuple[dict, float, float]]] = {}
+    groups: dict[str, list[tuple[dict, float, float | None]]] = {}
     for unit in normalize_unit_rows(units):
-        unit_type = _canonical_unit_type(unit.get("type"))
-        if unit_type is None or _status_is_unavailable(unit.get("status")):
+        if _status_is_unavailable(unit.get("status")):
             continue
         price = _unit_price(unit.get("price"))
-        area = _unit_area(unit.get("area_m2"))
-        if price is None or area is None:
+        if price is None:
             continue
-        groups.setdefault(unit_type, []).append((unit, price, area))
+        area = _unit_area(unit.get("area_m2"))
+        groups.setdefault(_group_type(unit.get("type")), []).append(
+            (unit, price, area))
     order = {name: index for index, name in enumerate(UNIT_TYPES)}
     ranges: dict[str, dict] = {}
     for unit_type in sorted(groups, key=lambda name: order.get(name, len(order))):
         rows = groups[unit_type]
         min_row = min(rows, key=lambda row: row[1])
         max_row = max(rows, key=lambda row: row[1])
-        sizes = [row[2] for row in rows]
+        sizes = [row[2] for row in rows if row[2] is not None]
         ranges[unit_type] = {
             "min_price": min_row[1],
             "min_price_unit": min_row[0].get("unit"),
@@ -269,8 +284,8 @@ def type_ranges_from_units(units) -> dict[str, dict]:
             "max_price": max_row[1],
             "max_price_unit": max_row[0].get("unit"),
             "max_price_size_m2": max_row[2],
-            "size_min_m2": min(sizes),
-            "size_max_m2": max(sizes),
+            "size_min_m2": min(sizes) if sizes else None,
+            "size_max_m2": max(sizes) if sizes else None,
             "units_priced": len(rows),
         }
     return ranges
@@ -988,21 +1003,35 @@ Answer exactly these questions from this document:
    its status is what excludes it from the computation.
    Each row is a 5-item array: [unit, type, price, area_m2, status]
    - unit: the unit label exactly as printed;
-   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa".
-     Map the document's own names: a unit with no separate bedroom (studio,
-     estudio, loft, suite, 0 recámaras) is "studio"; a bedroom count gives the
-     n_bed type; PH or penthouse is "penthouse". Use null only when nothing on the
-     document indicates the type;
-   - price: the FULL LIST PRICE for that unit as a number in the document's currency,
-     or null when the unit prints no price;
+   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
+     "unknown". Use the document's own unit names, plan names and stated bedroom
+     counts: a unit with no separate bedroom (studio, estudio, loft, suite,
+     0 recámaras) is "studio"; a bedroom count gives the n_bed type; PH, PH-1, PH-2,
+     PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". Never supply a
+     type the document does not print or state: when nothing on the document tells
+     the type, use "unknown" (the unit is still transcribed);
+   - price: the FULL LIST PRICE for that unit as a plain number in the document's
+     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the document gives a total; never a lot/land area. If the document
-     uses square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no area
-     is printed for that unit;
+     uses square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
+     total area is printed for that unit. Never supply an area the document does not
+     print. Read footnotes and column notes: when the area column is redefined as
+     something other than the unit's total area (patio, terrace, lot, exterior
+     measures — for example "(M2)* = patios exteriores"), use the unit's total area
+     if the document prints one, otherwise null;
    - status: "available" (disponible, libre, available), "sold" (vendido, sold),
      "reserved" (apartado, reservado, bloqueado, blocked, reserved), or null when the
-     document does not say. When statuses are shown by colour, read each unit's colour
-     through the legend the document states, and keep that legend's wording in notes.
+     document does not say. When statuses are shown by colour and the legend that says
+     what each colour means is stated in the document, apply that legend to each unit's
+     colour and keep the legend's wording in notes. When a colour has no stated legend
+     the status is null (never guessed).
+     When statuses are shown only by colour and the colours cannot be read from the
+     text, the status is null for those units and `status_needs_image` is true. A
+     legend word (such as "VENDIDO") printed in the text states no unit's status by
+     itself: never infer a unit's status from text that does not state it.
+   Commercial premises (local comercial, retail space, office) and parking or storage
+   units are not residential units: do not transcribe them.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
    price per square meter. If no unit prints a price and no unit prints a status, return
    an empty list.
@@ -1036,6 +1065,7 @@ Return ONLY JSON:
     ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
      number, number, "available|sold|reserved" or null]
   ],
+  "status_needs_image": true or false,
   "size_m2_min": number or null,
   "size_m2_max": number or null,
   "as_of": "YYYY-MM-DD or YYYY-MM" or null,
@@ -1070,6 +1100,14 @@ Rules:
   to null, give the currency the prices imply for this market (whole units
   priced in the hundreds of thousands are USD; in the millions, MXN), and say
   in notes that it was inferred.
+- NUMBER FORMATS: write every number in your answer as a plain number (2500000,
+  4931380.5), never with separators or currency signs. In the document the thousands
+  separator may be a space (2 500 000), a dot (2.500.000), a comma (2,500,000) or an
+  apostrophe, and the decimal mark follows the document's own convention (a comma
+  or a dot); read each figure the way that document prints it, and transcribe the
+  value it prints without rounding.
+- `status_needs_image`: true only when unit statuses are shown by colour that you
+  could not read, so the statuses of those units are null; otherwise false.
 
 DOCUMENT TEXT:
 {text}"""
@@ -1286,6 +1324,18 @@ def _extract_price_sqm_with_fallback(
             if vision_result is not None:
                 vision_result["input"] = "text_then_image"
             return vision_result
+        if (result.get("status_needs_image") and pdf_path
+                and Path(pdf_path).exists()):
+            # The text carries the figures but not the colours that say which
+            # units are sold or reserved: one read of the page images supplies
+            # those statuses.
+            log.info(
+                f"[{dev_slug}] unit statuses are colour-only — reading the "
+                f"page images for them"
+            )
+            result = _apply_image_statuses(
+                result, dev_name, pdf_path, dev_slug=dev_slug,
+                drive_file_id=drive_file_id)
         return result
     if pdf_path and Path(pdf_path).exists():
         log.info(f"[{dev_slug}] no usable price-list text — vision fallback on PDF")
@@ -1293,9 +1343,53 @@ def _extract_price_sqm_with_fallback(
             dev_name, pdf_path, dev_slug=dev_slug,
             drive_file_id=drive_file_id))
         if vision_result is not None:
-            vision_result["input"] = "text_then_image"
+            # No text read produced anything: the figures came from the image
+            # alone, and the tag says so.
+            vision_result["input"] = "image"
         return vision_result
     return None
+
+
+def _apply_image_statuses(result: dict, dev_name: str, pdf_path: str, *,
+                          dev_slug: str | None = None,
+                          drive_file_id: str | None = None) -> dict:
+    """Take the unit statuses a text read could not see from one image read.
+
+    The text read keeps its verified figures (price, area, type). The image
+    read answers the same questions; for every unit whose printed label matches
+    one of the image answer's units and which has a status there, that status
+    replaces the text read's. Per-type ranges and price/m² are recomputed from
+    the updated rows. When no image answer comes back the text result is kept
+    and still says ``status_needs_image``.
+    """
+    vision = _extract_price_data_via_vision(
+        dev_name, pdf_path, dev_slug=dev_slug, drive_file_id=drive_file_id)
+    if not isinstance(vision, dict):
+        return result
+    seen: dict[str, str] = {}
+    for unit in normalize_unit_rows(vision.get("units")):
+        key = _unit_label_key(unit.get("unit"))
+        status = _unit_status(unit.get("status"))
+        if key and status is not None and key not in seen:
+            seen[key] = status
+    units = []
+    for unit in normalize_unit_rows(result.get("units")):
+        status = seen.get(_unit_label_key(unit.get("unit")))
+        units.append({**unit, "status": status} if status is not None else unit)
+    values, _counts = price_sqm_from_units(units)
+    result["units"] = units
+    result["type_ranges"] = type_ranges_from_units(units)
+    if "deterministic markdown" in (result.get("notes") or ""):
+        result["price_per_sqm"] = {**(result.get("price_per_sqm") or {}), **values}
+    else:
+        result["price_per_sqm"] = values
+    result["status_needs_image"] = False
+    result["input"] = "text_then_image"
+    notes = (result.get("notes") or "").strip()
+    result["notes"] = (
+        f"{notes} | unit statuses read from the page images | {VISION_USED_MARKER}"
+    ).strip(" |")
+    return result
 
 
 def _answer_object(parsed):
@@ -1340,21 +1434,33 @@ Answer exactly these questions from the pages:
    status is what excludes it from the computation.
    Each row is a 5-item array: [unit, type, price, area_m2, status]
    - unit: the unit label exactly as printed;
-   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa".
-     Map the document's own names: a unit with no separate bedroom (studio,
-     estudio, loft, suite, 0 recámaras) is "studio"; a bedroom count gives the
-     n_bed type; PH or penthouse is "penthouse". Use null only when nothing on the
-     pages indicates the type;
-   - price: the FULL LIST PRICE for that unit as a number in the document's currency,
-     or null when the unit prints no price;
+   - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
+     "unknown". Use the pages' own unit names, plan names and stated bedroom
+     counts: a unit with no separate bedroom (studio, estudio, loft, suite,
+     0 recámaras) is "studio"; a bedroom count gives the n_bed type; PH, PH-1, PH-2,
+     PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". Never supply a
+     type the pages do not print or state: when nothing on the pages tells
+     the type, use "unknown" (the unit is still transcribed);
+   - price: the FULL LIST PRICE for that unit as a plain number in the document's
+     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
-     or balcony when the pages give a total; never a lot/land area. If the pages use
-     square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no area
-     is printed for that unit;
+     or balcony when the pages give a total; never a lot/land area. If the pages
+     use square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
+     total area is printed for that unit. Never supply an area the pages do not
+     print. Read footnotes and column notes: when the area column is redefined as
+     something other than the unit's total area (patio, terrace, lot, exterior
+     measures — for example "(M2)* = patios exteriores"), use the unit's total area
+     if the pages print one, otherwise null;
    - status: "available" (disponible, libre, available), "sold" (vendido, sold),
      "reserved" (apartado, reservado, bloqueado, blocked, reserved), or null when the
-     pages do not say. When statuses are shown by colour, read each unit's colour
-     through the legend the pages state, and keep that legend's wording in notes.
+     pages do not say. When statuses are shown by colour and the legend that says
+     what each colour means is stated in the pages, apply that legend to each unit's
+     colour and keep the legend's wording in notes. When a colour has no stated legend
+     the status is null (never guessed).
+     A legend word (such as "VENDIDO") printed away from a unit states no unit's
+     status by itself: look at the unit's own cell or row.
+   Commercial premises (local comercial, retail space, office) and parking or storage
+   units are not residential units: do not transcribe them.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
    price per square meter. If no unit prints a price and no unit prints a status,
    return an empty list.
@@ -1385,6 +1491,7 @@ Return ONLY JSON:
     ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
      number, number, "available|sold|reserved" or null]
   ],
+  "status_needs_image": true or false,
   "size_m2_min": number or null,
   "size_m2_max": number or null,
   "as_of": "YYYY-MM-DD or YYYY-MM" or null,
@@ -1419,6 +1526,14 @@ Rules:
   to null, give the currency the prices imply for this market (whole units
   priced in the hundreds of thousands are USD; in the millions, MXN), and say
   in notes that it was inferred.
+- NUMBER FORMATS: write every number in your answer as a plain number (2500000,
+  4931380.5), never with separators or currency signs. In the document the thousands
+  separator may be a space (2 500 000), a dot (2.500.000), a comma (2,500,000) or an
+  apostrophe, and the decimal mark follows the document's own convention (a comma
+  or a dot); read each figure the way that document prints it, and transcribe the
+  value it prints without rounding.
+- `status_needs_image`: true only when unit statuses are shown by colour that you
+  could not read from the pages, so the statuses of those units are null; otherwise false.
 """
 
 
@@ -2233,14 +2348,44 @@ def _parse_surface_cell(cell: str, header: str,
 _NUMBER_TOKEN = re.compile(r"\d[\d.,]*")
 
 
+# A number printed with space, thin-space or apostrophe thousands separators:
+# `2 500 000`, `2'500'000`, `1 234 567.89`.
+_SPACED_NUMBER = re.compile(
+    r"(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f\u2009']\d{3})+(?:[.,]\d{1,3})?(?![\d])")
+# `$ 4, 990, 000.00`: commas followed by a space.
+_COMMA_SPACED_NUMBER = re.compile(
+    r"(?<![\d.,])\d{1,3}(?:,[ \u00a0]\d{3})+(?:\.\d{1,3})?(?![\d])")
+_GROUPED_DIGITS = re.compile(r"^\d{1,3}(?:[.,]\d{3})+$")
+
+
+def _token_values(token: str) -> list[float]:
+    """Every value one printed number token can mean (verification only).
+
+    The same amount is printed `2,500,000`, `2.500.000`, `2 500 000` or the
+    mixed `4,931.380`; the decimal convention differs between documents. All
+    readings are returned so a transcribed number is matched to the source
+    however the source spells it. A reading only widens what counts as "printed
+    in the document"; it never supplies a value.
+    """
+    values: list[float] = []
+    compact = re.sub(r"[\s\u00a0\u202f\u2009']", "", token)
+    for parsed in (_parse_price_cell(compact), _parse_surface_cell(compact, "")):
+        if parsed is not None:
+            values.append(parsed)
+    if _GROUPED_DIGITS.match(compact):
+        # Every separator groups thousands, whichever character it is.
+        values.append(float(re.sub(r"[.,]", "", compact)))
+    return values
+
+
 def _numbers_in_text(text: str) -> list[float]:
-    """Every number a document states, in both price and surface spellings."""
+    """Every number a document states, in the spellings documents use."""
     numbers: list[float] = []
     for match in _NUMBER_TOKEN.finditer(text or ""):
-        token = match.group()
-        for parsed in (_parse_price_cell(token), _parse_surface_cell(token, "")):
-            if parsed is not None:
-                numbers.append(parsed)
+        numbers.extend(_token_values(match.group()))
+    for pattern in (_SPACED_NUMBER, _COMMA_SPACED_NUMBER):
+        for match in pattern.finditer(text or ""):
+            numbers.extend(_token_values(match.group()))
     return numbers
 
 
@@ -2261,7 +2406,8 @@ def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
     """Keep only unit rows the source text actually supports.
 
     The model transcribes; it must not round, estimate, or infer. A priced row
-    is kept only when both its price and its area appear in the document. A
+    is kept only when its price appears in the document; an area that does
+    not appear is set to null (the row still counts for the price range). A
     status-only row — no printed price, transcribed so its sale status can mark
     the unit unavailable — is kept for that status, and only an area it prints
     has to appear in the text.
@@ -2282,22 +2428,24 @@ def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
                 continue
             kept.append(unit)
             continue
-        if area is None:
+        if not _number_appears_in_text(price, numbers):
             continue
-        if not (_number_appears_in_text(price, numbers)
-                and _number_appears_in_text(area, numbers)):
-            continue
+        if area is None or not _number_appears_in_text(area, numbers):
+            # An area the document does not print is not the unit's area: the
+            # row keeps its (printed) price for the price range and carries no
+            # size, so it cannot produce a price per m².
+            if unit.get("area_m2") is not None:
+                unit = {**unit, "area_m2": None}
         kept.append(unit)
     return kept
 
 
 def _has_priced_unit_rows(result: dict) -> bool:
-    """True when a result contains at least one transcribed priced/area row."""
+    """True when a result contains at least one transcribed priced row."""
     if not isinstance(result, dict):
         return False
     for unit in normalize_unit_rows(result.get("units")):
-        if (_unit_price(unit.get("price")) is not None
-                and _unit_area(unit.get("area_m2")) is not None):
+        if _unit_price(unit.get("price")) is not None:
             return True
     return False
 
@@ -2378,9 +2526,22 @@ def _substantiate_currency(result: dict, source_text: str | None) -> dict:
     if quote and source_text is not None:
         if _normalize_whitespace(quote) not in _normalize_whitespace(source_text):
             quote = ""
+    if quote and _reader_currency(result.get("currency")) is None:
+        # A quote with no currency the reader committed to states nothing the
+        # store can use: the currency is unknown, so it is not "printed".
+        quote = ""
     result["currency_quote"] = quote or None
     result["currency_basis"] = "printed" if quote else "inferred"
     return result
+
+
+CURRENCY_CODES = ("USD", "MXN", "CAD", "EUR")
+
+
+def _reader_currency(value) -> str | None:
+    """A currency code the reader named, or None for unknown/blank."""
+    code = str(value or "").strip().upper()
+    return code if code in CURRENCY_CODES else None
 
 
 def encode_type_ranges(data: dict | None) -> str | None:
@@ -2413,6 +2574,10 @@ def encode_type_ranges(data: dict | None) -> str | None:
         "discounts": data.get("discounts") if isinstance(data.get("discounts"), list) else [],
         "types": types or {},
     }
+    if data.get("status_needs_image") is True:
+        # The statuses are colour-only and no image read supplied them: the
+        # sold/reserved split of this list is unproven.
+        envelope["status_needs_image"] = True
     if data.get("reader") is not None:
         envelope["reader"] = data.get("reader")
     return json.dumps(envelope, ensure_ascii=False)
@@ -2449,6 +2614,8 @@ def _apply_transcribed_units(result: dict, *, source_text: str | None,
     result["units"] = units
     result["type_ranges"] = type_ranges_from_units(units)
     result["input"] = "image" if vision else "text"
+    result["status_needs_image"] = (
+        not vision and result.get("status_needs_image") in (True, "true", "True"))
     result = _substantiate_as_of(result, source_text)
     result = _substantiate_scope(result, source_text)
     result = _substantiate_currency(result, source_text)
@@ -3014,13 +3181,11 @@ def resolve_currency(dev_slug: str, drive_file_id: str,
     try:
         ext = extract_info.get_extraction(dev_slug, drive_file_id)
         if ext and ext.get("data", {}).get("currency"):
-            reused = (ext["data"]["currency"] or "").upper()
+            reused = _reader_currency(ext["data"]["currency"])
     except Exception:
         reused = None
 
-    llm = (llm_currency or "").upper() if llm_currency else None
-    if llm not in ("USD", "MXN", "CAD", "EUR"):
-        llm = None
+    llm = _reader_currency(llm_currency)
 
     # 2. Post-check: magnitude sanity. A price/sqm that is absurdly low for
     #    USD (e.g. < 500) or absurdly high for MXN (e.g. > 500k) suggests the
@@ -3042,6 +3207,31 @@ def resolve_currency(dev_slug: str, drive_file_id: str,
     if reused:
         return reused, warning
     return llm or "unknown", warning
+
+
+def apply_reader_currency(result: dict, dev_slug: str,
+                          drive_file_id: str) -> str | None:
+    """Set ``result["currency"]`` for storage; returns a warning or None.
+
+    The store path's one currency decision, so the `price_sqm.currency` column,
+    the envelope and the history row all carry the same code:
+
+    - a currency the reader quoted from the document (``currency_basis``
+      "printed" with a named currency) always wins;
+    - when the reader's currency is only inferred or unknown, the older
+      `extract_info` currency for the same file may fill in (`resolve_currency`)
+      and the basis stays "inferred".
+    """
+    reader = _reader_currency(result.get("currency"))
+    pps = result.get("price_per_sqm") or {}
+    if result.get("currency_basis") == "printed" and reader:
+        _, warning = resolve_currency(dev_slug, drive_file_id, reader, pps)
+        result["currency"] = reader
+        return warning
+    currency, warning = resolve_currency(
+        dev_slug, drive_file_id, result.get("currency"), pps)
+    result["currency"] = currency
+    return warning
 
 
 def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,

@@ -1,0 +1,43 @@
+{
+ "dev_slug": "fabula-tulum",
+ "drive_file_id": "1tKCEwgon4BMJHSZmQTlOfuf3c_EDgWif",
+ "name": "Fabula Precios & Disponibilidad MXN.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2024-10",
+  "quote": "Actualizado: Octubre 2024"
+ },
+ "currency": "MXN",
+ "currency_printed": "PRECIO $ 5,967,000 MXN; * Precios en MXN",
+ "availability_basis": "not_stated",
+ "availability_quote": "a site map marks Vendido / Reservado units but the prices are per townhome type",
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 4992000.0,
+   "min_price_unit": "Townhome de 2 Habitaciones",
+   "min_price_size_m2": 156.0,
+   "max_price": 4992000.0,
+   "max_price_unit": "Townhome de 2 Habitaciones",
+   "max_price_size_m2": 156.0,
+   "size_min_m2": 156.0,
+   "size_max_m2": 156.0,
+   "units_priced": 1
+  },
+  {
+   "type": "3_bed",
+   "min_price": 5967000.0,
+   "min_price_unit": "Townhome de 3 Habitaciones",
+   "min_price_size_m2": 156.0,
+   "max_price": 5967000.0,
+   "max_price_unit": "Townhome de 3 Habitaciones",
+   "max_price_size_m2": 156.0,
+   "size_min_m2": 156.0,
+   "size_max_m2": 156.0,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "payment-scheme amounts (30/30/30, 2%/5% discount prices, financing instalments)",
+ "notes": "Re-verified from the text layer: Townhome de 3 Habitaciones PRECIO $5,967,000 MXN and Townhome de 2 Habitaciones PRECIO $4,992,000 MXN, each with TOTAL AREA HABITABLE 156 M2 (printed for both). The lower totals in the payment-option tables (5,847,660, 5,668,650 ...) are discounted schemes, not the list price (PRECIO DE LISTA).",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

@@ -1,0 +1,55 @@
+{
+ "dev_slug": "ix",
+ "drive_file_id": "1vaTW3hss9aZNsr217TvNLcJhzCWpvq5G",
+ "name": "iX - price list (dev_data)",
+ "input": "image",
+ "printed_date": {
+  "value": "2025-03",
+  "quote": "PRECIOS MARZO 2025"
+ },
+ "currency": "MXN",
+ "currency_printed": "none; '$' only (precio x m2 59,000-69,000). MXN inferred",
+ "availability_basis": "colour_only",
+ "availability_quote": "rows in red print VENDIDA instead of a price; every white row prints a price",
+ "types": [
+  {
+   "type": "studio",
+   "min_price": 2749000.0,
+   "min_price_unit": "206",
+   "min_price_size_m2": 39.7,
+   "max_price": 2829000.0,
+   "max_price_unit": "203",
+   "max_price_size_m2": 41.0,
+   "size_min_m2": 39.7,
+   "size_max_m2": 41.0,
+   "units_priced": 12
+  },
+  {
+   "type": "penthouse",
+   "min_price": 8249000.0,
+   "min_price_unit": "306",
+   "min_price_size_m2": 154.46,
+   "max_price": 8249000.0,
+   "max_price_unit": "306",
+   "max_price_size_m2": 154.46,
+   "size_min_m2": 154.46,
+   "size_max_m2": 154.46,
+   "units_priced": 1
+  },
+  {
+   "type": "unknown",
+   "min_price": 4529000.0,
+   "min_price_unit": "101",
+   "min_price_size_m2": 76.43,
+   "max_price": 5149000.0,
+   "max_price_unit": "302",
+   "max_price_size_m2": 84.29,
+   "size_min_m2": 76.43,
+   "size_max_m2": 84.29,
+   "units_priced": 9
+  }
+ ],
+ "excluded": "L1-L4, L6 LOCAL COMERCIAL (commercial premises, not residential); red VENDIDA rows",
+ "notes": "Re-verified on the page image (the PDF has no text layer): STUDIO 'A' / 'A' PLUS available = 103,105,107,109 (41.00 m2, 2,779,000), 203,205,207,209 (41.00, 2,829,000), 206,208,210,212 (39.70, 2,749,000) -> 12 units; 'PENT HOUSE LOCK' 306 154.46 m2 8,249,000 (304, 305 VENDIDA) -> penthouse; APARTMENT A/B/C (101, 111, 114, 201, 211, 214, 301, 302, 303) print no bedroom count -> type unknown, 9 units 4,529,000-5,149,000 (76.43-84.29 m2). Vigencia al 31 de marzo de 2025.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

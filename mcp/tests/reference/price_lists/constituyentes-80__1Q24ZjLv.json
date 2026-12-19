@@ -1,0 +1,43 @@
+{
+ "dev_slug": "constituyentes-80",
+ "drive_file_id": "1Q24ZjLvDJmVORKcf51xyJBuyR7RLUQHW",
+ "name": "Precios Constituyentes 80.pdf",
+ "input": "text",
+ "printed_date": {
+  "value": "2026-03-06",
+  "quote": "6/3/2026"
+ },
+ "currency": "MXN",
+ "currency_printed": "PRECIO DE VENTA (MXN)",
+ "availability_basis": "stated",
+ "availability_quote": "ESTATUS column: DISPONIBLE / VENDIDO / APARTADO",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 2196812.8,
+   "min_price_unit": "7",
+   "min_price_size_m2": 42.64,
+   "max_price": 2946081.6,
+   "max_price_unit": "23",
+   "max_price_size_m2": 53.14,
+   "size_min_m2": 39.83,
+   "size_max_m2": 53.14,
+   "units_priced": 13
+  },
+  {
+   "type": "2_bed",
+   "min_price": 3360649.6,
+   "min_price_unit": "8",
+   "min_price_size_m2": 65.23,
+   "max_price": 3910502.4,
+   "max_price_unit": "17",
+   "max_price_size_m2": 72.74,
+   "size_min_m2": 65.23,
+   "size_max_m2": 72.74,
+   "units_priced": 7
+  }
+ ],
+ "excluded": "LOCAL COMERCIAL (commercial, sold); units 4, 9, 15, 24 APARTADO",
+ "notes": "Re-verified from the text layer: TIPO A = 1 Recámara (13 available: 1,2,3,6,7,10,11,14,18,19,21,22,23), TIPO B = 2 Recámaras (7 available: 5,8,12,13,16,17,20). Price = PRECIO DE VENTA, area = TOTAL DE METROS column. 1_bed min unit 7 (42.64 m2) max unit 23 (53.14); 2_bed min unit 8 (65.23) max unit 17 (72.74). Date 6/3/2026 read as 6 March (Spanish document).",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

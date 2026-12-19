@@ -1,0 +1,43 @@
+{
+ "dev_slug": "habanero-living",
+ "drive_file_id": "1FTNCzqL_EDoHWpS_SPTTRhLFs7UUnbft",
+ "name": "Lista de Precios Habanero Living_OCT 2025.pdf",
+ "input": "text_then_image",
+ "printed_date": {
+  "value": "2025-10-07",
+  "quote": "07 Octubre 2025"
+ },
+ "currency": "MXN",
+ "currency_printed": "$7,900,000 MNX (typo for MXN)",
+ "availability_basis": "stated",
+ "availability_quote": "(vendido) / (No disponible) on every other unit",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 2500000.0,
+   "min_price_unit": "501",
+   "min_price_size_m2": null,
+   "max_price": 2500000.0,
+   "max_price_unit": "501",
+   "max_price_size_m2": null,
+   "size_min_m2": null,
+   "size_max_m2": null,
+   "units_priced": 1
+  },
+  {
+   "type": "2_bed",
+   "min_price": 7900000.0,
+   "min_price_unit": "303",
+   "min_price_size_m2": null,
+   "max_price": 7900000.0,
+   "max_price_unit": "303",
+   "max_price_size_m2": null,
+   "size_min_m2": null,
+   "size_max_m2": null,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "all units marked (vendido) / (No disponible)",
+ "notes": "Re-verified on the page image: the page's own note says '(M2)* = Medidas aproximadas a patios exteriores', so the printed 50 and 101 are patio measures, not unit areas, and no total area is printed -> sizes null. 501: 1 recámara, Re-Venta $2,500,000 -> 1_bed; 303: 2 recámaras, llave en mano $7,900,000 MNX -> 2_bed. The text layer carries the prices but not the areas or the note.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

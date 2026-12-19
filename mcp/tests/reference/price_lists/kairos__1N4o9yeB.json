@@ -1,0 +1,28 @@
+{
+ "dev_slug": "kairos",
+ "drive_file_id": "1N4o9yeBdoyCBljfgjcCVkT0LDXf9TurP",
+ "name": "Lista de Precios - Kairos.pdf",
+ "input": "text_then_image",
+ "printed_date": null,
+ "currency": "USD",
+ "currency_printed": "PRECIO/USD (column header)",
+ "availability_basis": "colour_only",
+ "availability_quote": "legend VENDIDO (orange swatch); only units 4 and 6 are coloured, and they print no price",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 178530.0,
+   "min_price_unit": "3",
+   "min_price_size_m2": 59.51,
+   "max_price": 253400.0,
+   "max_price_unit": "2",
+   "max_price_size_m2": 102.58,
+   "size_min_m2": 59.51,
+   "size_max_m2": 102.58,
+   "units_priced": 6
+  }
+ ],
+ "excluded": "units 4 and 6 (VENDIDO, no price)",
+ "notes": "Re-verified on the page image: 6 priced, uncoloured units (1, 2, 3, 5, 7, 8). Unit 8 ($184,481) is NOT marked sold: the text layer carries the legend word 'VENDIDO' but the unit's cell is not coloured, so a reader that infers sold from the legend text drops it. All units are 1 REC. 'Entrega: JULIO 2026' is a delivery date.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

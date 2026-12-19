@@ -1,0 +1,40 @@
+{
+ "dev_slug": "kan-otoch",
+ "drive_file_id": "18DBNKWSnRTqOCnabXEeawvZAb1bSB9j_",
+ "name": "Lista de precios 2025/ disponibilidad.pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "Precios en pesos mexicanos -MXN-",
+ "availability_basis": "stated",
+ "availability_quote": "Disponible / VENDIDA next to each unit",
+ "types": [
+  {
+   "type": "2_bed",
+   "min_price": 4990000.0,
+   "min_price_unit": "Departamento 1",
+   "min_price_size_m2": 112.0,
+   "max_price": 4990000.0,
+   "max_price_unit": "Departamento 1",
+   "max_price_size_m2": 112.0,
+   "size_min_m2": 112.0,
+   "size_max_m2": 112.0,
+   "units_priced": 1
+  },
+  {
+   "type": "penthouse",
+   "min_price": 4290000.0,
+   "min_price_unit": "Departamento 2",
+   "min_price_size_m2": 113.0,
+   "max_price": 4290000.0,
+   "max_price_unit": "Departamento 2",
+   "max_price_size_m2": 113.0,
+   "size_min_m2": 113.0,
+   "size_max_m2": 113.0,
+   "units_priced": 1
+  }
+ ],
+ "excluded": "CASA 1, CASA 2 VENDIDA (no price)",
+ "notes": "Re-verified from the text layer: Departamento 1 (2 Recámaras, 112 m2, $ 4, 990, 000.00, Disponible) and Departamento 2 (PH, 113 m2, 1 Recámara, $ 4, 290, 000.00, Disponible). The price is printed with a space after each comma ('4, 990, 000.00'). PH -> penthouse. The title 'PRECIO DE LISTA 2025' is a year only, so as_of is null. The 30/70 financing table is not a price.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

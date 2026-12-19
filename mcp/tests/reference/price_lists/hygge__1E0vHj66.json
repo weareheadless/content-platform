@@ -1,0 +1,52 @@
+{
+ "dev_slug": "hygge",
+ "drive_file_id": "1E0vHj66l-npQIlSA6jWcYOFMEo88Ay3C",
+ "name": "1. Lista de Precios & Disponibilidad (MXP) (Sept 2026).pdf",
+ "input": "text",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "none in the page text; '$' only (the file name says MXP). MXN inferred",
+ "availability_basis": "stated",
+ "availability_quote": "Status column: Disponible / Vendido; legend Vendido / Reservado / Disponible",
+ "types": [
+  {
+   "type": "1_bed",
+   "min_price": 3130000.0,
+   "min_price_unit": "305",
+   "min_price_size_m2": 56.22,
+   "max_price": 3820000.0,
+   "max_price_unit": "104",
+   "max_price_size_m2": 72.27,
+   "size_min_m2": 56.22,
+   "size_max_m2": 72.27,
+   "units_priced": 2
+  },
+  {
+   "type": "2_bed",
+   "min_price": 4170000.0,
+   "min_price_unit": "101",
+   "min_price_size_m2": 74.71,
+   "max_price": 4170000.0,
+   "max_price_unit": "101",
+   "max_price_size_m2": 74.71,
+   "size_min_m2": 74.71,
+   "size_max_m2": 74.74,
+   "units_priced": 4
+  },
+  {
+   "type": "penthouse",
+   "min_price": 4140000.0,
+   "min_price_unit": "408",
+   "min_price_size_m2": 81.72,
+   "max_price": 5250000.0,
+   "max_price_unit": "403",
+   "max_price_size_m2": 115.6,
+   "size_min_m2": 81.72,
+   "size_max_m2": 115.6,
+   "units_priced": 3
+  }
+ ],
+ "excluded": "sold units (some still print prices, e.g. 201, 303, 306, 307, 409)",
+ "notes": "Re-verified from the text layer: three payment columns (Credito Bancario 15/85, 80/20, 30/70 financiamiento directo); the plan rule takes the highest per unit (the 30/70 column). Available: 101, 202, 302, 308 (2 Rec, 4,170,000), 104 (1 Rec, 3,820,000), 305 (1 Rec, 3,130,000), 402 (PH 1 Rec + RT, 4,350,000), 403 (PH 2 Rec + RT, 5,250,000), 408 (PH 1 Rec + RT, 4,140,000). PH labels -> penthouse. Sizes from the Area (m2) column.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

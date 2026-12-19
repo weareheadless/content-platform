@@ -1211,7 +1211,13 @@ class TranscribedUnitTextPathTest(unittest.TestCase):
 
         self.assertEqual(
             result["price_per_sqm"], {"1_bed": 40000.0, "2_bed": 40000.0})
-        self.assertEqual([u["unit"] for u in result["units"]], ["A101", "B202"])
+        # D404's price is printed, its area is not: the row stays for the price
+        # range with a null area, and cannot produce a price per m².
+        self.assertEqual(
+            [u["unit"] for u in result["units"]], ["A101", "B202", "D404"])
+        self.assertIsNone(result["units"][2]["area_m2"])
+        self.assertEqual(result["type_ranges"]["villa"]["min_price"], 3_400_000)
+        self.assertIsNone(result["type_ranges"]["villa"]["min_price_size_m2"])
         self.assertIn("computed from units: 1_bed=1, 2_bed=1", result["notes"])
 
     def test_markdown_deterministic_medians_still_win(self):

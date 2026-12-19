@@ -1,0 +1,28 @@
+{
+ "dev_slug": "emiliano-42",
+ "drive_file_id": "15BrtR7d1db1bJQgVX-h7lTsuWbL5kzm4",
+ "name": "EMILIANO 42 - ENTREGA INMEDIATA",
+ "input": "image",
+ "printed_date": null,
+ "currency": "MXN",
+ "currency_printed": "$2,990,000 MXN",
+ "availability_basis": "not_stated",
+ "availability_quote": "two priced rows, no status column",
+ "types": [
+  {
+   "type": "studio",
+   "min_price": 2990000.0,
+   "min_price_unit": "401",
+   "min_price_size_m2": 41.14,
+   "max_price": 2990000.0,
+   "max_price_unit": "401",
+   "max_price_size_m2": 41.14,
+   "size_min_m2": 35.01,
+   "size_max_m2": 41.14,
+   "units_priced": 2
+  }
+ ],
+ "excluded": "none",
+ "notes": "Re-verified on the page image: 401 ESTUDIO interior 41.14, exterior '-', TOTAL M2 printed as '1.14' (truncated; the interior 41.14 is the unit's area), $2,990,000 MXN; 404 ESTUDIO interior 32.74, exterior 2.27, total 35.01, $2,990,000 MXN. Single image file; no text layer.",
+ "checked_by": "sonnet hand check 2026-12-19"
+}

@@ -249,11 +249,10 @@ def _store_result(dev: dict, doc: dict, result: dict, reader: str) -> None:
     slug = doc["dev_slug"]
     drive_file_id = doc["drive_file_id"]
     result = dict(result)
-    currency, warning = price_sqm.resolve_currency(
-        slug, drive_file_id,
-        result.get("currency"), result.get("price_per_sqm") or {},
-    )
-    result["currency"] = currency
+    # A currency the reader quoted from the document wins; the older
+    # extract_info currency only fills in when the reader's is inferred/unknown.
+    warning = price_sqm.apply_reader_currency(result, slug, drive_file_id)
+    currency = result["currency"]
     result["reader"] = reader_label(reader)
     if warning:
         log.warning(f"[{slug}] {warning}")

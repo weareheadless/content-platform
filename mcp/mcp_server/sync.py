@@ -558,13 +558,10 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
         pps = {k: v for k, v in (result.get("price_per_sqm") or {}).items()
                if v and v > 0}
         if pps:
-            currency, warning = price_sqm.resolve_currency(
-                slug, doc["drive_file_id"],
-                result.get("currency"), result.get("price_per_sqm") or {},
-            )
+            warning = price_sqm.apply_reader_currency(
+                result, slug, doc["drive_file_id"])
             if warning:
                 log.warning(f"[{slug}] {warning}")
-            result["currency"] = currency
         else:
             # Only mark as permanently-no-data when the source genuinely lacks
             # price OR size data. If the doc HAS both but the LLM returned
