@@ -42,7 +42,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-18"
+PRICE_READER_VERSION = "2026-12-20"
 
 
 def _has_any_value(pps: dict) -> bool:
@@ -1705,6 +1705,7 @@ def _merge_vision_price_batches(parsed_batches: list[dict]) -> dict:
         "discounts": [],
         "notes": "",
     }
+    seen_extras: set[str] = set()
     seen_units: set[tuple] = set()
     taken: set[str] = set()
     notes: list[str] = []
@@ -1734,6 +1735,16 @@ def _merge_vision_price_batches(parsed_batches: list[dict]) -> dict:
             merged["scope"] = parsed["scope"]
             merged["scope_quote"] = parsed.get("scope_quote")
             taken.add("scope")
+        for extra_key in ("unit_details", "payment_plans", "other_costs"):
+            extra = parsed.get(extra_key)
+            if not isinstance(extra, list):
+                continue
+            for item in extra:
+                marker = extra_key + json.dumps(item, sort_keys=True, default=str)
+                if marker in seen_extras:
+                    continue
+                seen_extras.add(marker)
+                merged.setdefault(extra_key, []).append(item)
         discounts = parsed.get("discounts")
         if ("discounts" not in taken and isinstance(discounts, list)
                 and discounts):
@@ -2614,6 +2625,329 @@ def _reader_currency(value) -> str | None:
     return code if code in CURRENCY_CODES else None
 
 
+# ── Printed extras (areas split, private features, HOA, plans, other costs) ──
+#
+# Filled ONLY when the document prints them; never inferred or summed. Each
+# entry carries a verbatim quote. With source text the quote must appear in it
+# and every number must appear in that quote; a value that fails is dropped to
+# null and counted in the notes. On the vision path with no text to check
+# against, an entry needs its quote and is kept as read from the image (the
+# result's ``input`` says so, as for the unit rows). These never feed type
+# ranges, sizes, current_prices or the catalog checks.
+
+UNIT_DETAIL_FIELDS = ("unit", "type", "interior_m2", "terrace_m2", "land_m2",
+                      "private_features", "hoa_amount", "hoa_currency",
+                      "hoa_period", "quote")
+
+# Fixed vocabulary of private features, each gated by words the quote must hold.
+PRIVATE_FEATURE_KEYWORDS = {
+    "private_pool": re.compile(r"pool|alberca|piscina", re.I),
+    "plunge_pool": re.compile(r"plunge|chapoteadero|jacuzzi|splash", re.I),
+    "private_rooftop": re.compile(r"roof|azotea|terraza", re.I),
+    "rooftop_rights": re.compile(r"roof|azotea|derechos", re.I),
+    "private_garden": re.compile(r"garden|jard[ií]n", re.I),
+    "storage": re.compile(r"storage|bodega|almac", re.I),
+}
+_PARKING_FEATURE = re.compile(r"^parking_spaces:(\d{1,2})$")
+_PARKING_KEYWORDS = re.compile(r"parking|estacionamiento|caj[oó]n|cajones", re.I)
+HOA_PERIODS = ("month", "year", "quarter", "per_m2_month")
+COST_KINDS = ("closing", "notary", "trust", "deposit", "reservation", "other")
+
+EXTRAS_PROMPT_TEXT = """
+6) PRINTED EXTRAS — only what this document prints, each with the exact printed
+   text it came from; never infer, estimate, add or compute them. Use null / an
+   empty list when the document prints none (most lists print few of them).
+   - "unit_details": one row per unit (or per unit TYPE when the document states
+     it for the type, then unit is null and type is set) that prints any of:
+     [unit, type, interior_m2, terrace_m2, land_m2, private_features, hoa_amount,
+      hoa_currency, hoa_period, quote]
+     interior_m2 = interior/built area; terrace_m2 = terrace, balcony, patio or
+     roof garden area; land_m2 = lot/garden/terreno of that unit (each only when
+     printed as its own figure, never the sum). private_features: a list from
+     private_pool, plunge_pool, private_rooftop, rooftop_rights, private_garden,
+     storage, parking_spaces:<n> — only when printed against that unit or its
+     type (not community amenities). hoa_amount/hoa_currency/hoa_period
+     (month|year|quarter|per_m2_month): cuota de mantenimiento when printed.
+     quote = the shortest exact printed fragment holding those values.
+   - "payment_plans": one per plan printed (esquema/formas de pago):
+     {{"name", "down_payment_pct", "installments", "balance_on_delivery_pct",
+     "discount_pct", "quote"}}.
+   - "other_costs": closing, notary, trust (fideicomiso), deposit, reservation
+     amounts printed: {{"kind": "closing|notary|trust|deposit|reservation|other",
+     "amount", "currency", "pct", "quote"}}.
+"""
+
+EXTRAS_JSON_TEXT = """  "unit_details": [["<unit or null>", "<type or null>", interior, terrace, land,
+     ["private_pool"], hoa_amount, "MXN|USD", "month", "exact printed text"]],
+  "payment_plans": [{{"name": "...", "down_payment_pct": number or null,
+     "installments": number or null, "balance_on_delivery_pct": number or null,
+     "discount_pct": number or null, "quote": "exact printed text"}}],
+  "other_costs": [{{"kind": "closing", "amount": number or null,
+     "currency": "MXN|USD" or null, "pct": number or null, "quote": "exact printed text"}}],
+"""
+
+
+def _with_extras(prompt: str) -> str:
+    """Add the printed-extras question and answer fields to a price prompt."""
+    assert prompt.count("Return ONLY JSON:") == 1
+    assert prompt.count('  "notes": "one short sentence on data quality"') == 1
+    prompt = prompt.replace(
+        "Return ONLY JSON:", EXTRAS_PROMPT_TEXT.lstrip("\n") + "\nReturn ONLY JSON:", 1)
+    return prompt.replace(
+        '  "notes": "one short sentence on data quality"',
+        EXTRAS_JSON_TEXT + '  "notes": "one short sentence on data quality"', 1)
+
+
+PRICE_DATA_PROMPT = _with_extras(PRICE_DATA_PROMPT)
+_VISION_PRICE_DATA_PROMPT = _with_extras(_VISION_PRICE_DATA_PROMPT)
+
+
+def _fold_for_quote(value) -> str:
+    """Casefolded, pipe-free, single-spaced text for quote matching."""
+    return re.sub(r"\s+", " ", str(value or "").replace("|", " ")).strip().casefold()
+
+
+def _extras_quote(quote, source_text: str | None) -> str | None:
+    """The quote when it is usable: non-empty and, with a source text, in it."""
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    if source_text is None:
+        return quote.strip()
+    folded = _fold_for_quote(quote)
+    return quote.strip() if folded and folded in _fold_for_quote(source_text) else None
+
+
+def _extras_number(value, quote: str | None, source_text: str | None, *,
+                   allow_zero: bool = False) -> float | None:
+    """A printed number: valid, and (with source text) present in the quote."""
+    if quote is None or value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = _unit_price(value)
+    number = _positive_number(value) if not allow_zero else (
+        0.0 if value == 0 else _positive_number(value))
+    if number is None:
+        return None
+    if source_text is not None and not _number_appears_in_text(
+            number, _numbers_in_text(quote)):
+        return None
+    return number
+
+
+def normalize_unit_detail_rows(rows) -> list[dict]:
+    """Unit detail rows as dicts, from the compact array or the object form."""
+    if not isinstance(rows, (list, tuple)):
+        return []
+    out: list[dict] = []
+    for row in rows:
+        if isinstance(row, dict):
+            out.append(row)
+        elif isinstance(row, (list, tuple)):
+            out.append({
+                field: (row[index] if index < len(row) else None)
+                for index, field in enumerate(UNIT_DETAIL_FIELDS)
+            })
+    return out
+
+
+def _verified_features(raw, quote: str | None,
+                       source_text: str | None) -> tuple[list[str], int]:
+    """Vocabulary features whose keywords (and parking count) the quote holds."""
+    if raw is None:
+        return [], 0
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return [], 1
+    kept: list[str] = []
+    dropped = 0
+    for item in raw:
+        name = str(item or "").strip().lower()
+        ok = False
+        if quote is not None:
+            if name in PRIVATE_FEATURE_KEYWORDS:
+                ok = (source_text is None
+                      or bool(PRIVATE_FEATURE_KEYWORDS[name].search(quote)))
+            else:
+                match = _PARKING_FEATURE.match(name)
+                if match:
+                    ok = source_text is None or (
+                        bool(_PARKING_KEYWORDS.search(quote))
+                        and _number_appears_in_text(
+                            float(match.group(1)), _numbers_in_text(quote)))
+        if ok and name not in kept:
+            kept.append(name)
+        elif not ok:
+            dropped += 1
+    return kept, dropped
+
+
+def _sanitize_unit_details(raw, source_text: str | None) -> tuple[list[dict], int]:
+    """Verified unit/type detail entries and how many values were dropped."""
+    entries: list[dict] = []
+    dropped = 0
+    for row in normalize_unit_detail_rows(raw):
+        quote = _extras_quote(row.get("quote"), source_text)
+        label = row.get("unit")
+        label = str(label).strip() if label not in (None, "") else None
+        unit_type = _canonical_unit_type(row.get("type"))
+        entry: dict = {}
+        for key in ("interior_m2", "terrace_m2", "land_m2"):
+            if row.get(key) is None:
+                continue
+            number = _extras_number(row.get(key), quote, source_text)
+            if number is None or _coerce_size(number) is None:
+                dropped += 1
+            else:
+                entry[key] = number
+        features, lost = _verified_features(
+            row.get("private_features"), quote, source_text)
+        dropped += lost
+        if features:
+            entry["private_features"] = features
+        if row.get("hoa_amount") is not None:
+            amount = _extras_number(row.get("hoa_amount"), quote, source_text)
+            if amount is None:
+                dropped += 1
+            else:
+                entry["hoa_amount"] = amount
+                currency = _reader_currency(row.get("hoa_currency"))
+                if currency:
+                    entry["hoa_currency"] = currency
+                period = str(row.get("hoa_period") or "").strip().lower()
+                if period in HOA_PERIODS:
+                    entry["hoa_period"] = period
+        if not entry:
+            continue
+        if not label and not unit_type:
+            dropped += len(entry)
+            continue
+        entry["quote"] = quote
+        if label:
+            entry["unit"] = label
+        if unit_type:
+            entry["type"] = unit_type
+        entries.append(entry)
+    return entries, dropped
+
+
+_PLAN_PCT_FIELDS = ("down_payment_pct", "balance_on_delivery_pct", "discount_pct")
+
+
+def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], int]:
+    if not isinstance(raw, (list, tuple)):
+        return [], 0
+    plans: list[dict] = []
+    dropped = 0
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        quote = _extras_quote(row.get("quote"), source_text)
+        plan: dict = {}
+        for key in (*_PLAN_PCT_FIELDS, "installments"):
+            if row.get(key) is None:
+                continue
+            number = _extras_number(
+                row.get(key), quote, source_text, allow_zero=True)
+            if number is None or (key != "installments" and number > 100):
+                dropped += 1
+            else:
+                plan[key] = number
+        if not plan:
+            continue
+        name = row.get("name")
+        plans.append({
+            "name": name.strip() if isinstance(name, str) and name.strip() else None,
+            **plan, "quote": quote,
+        })
+    return plans, dropped
+
+
+def _sanitize_other_costs(raw, source_text: str | None) -> tuple[list[dict], int]:
+    if not isinstance(raw, (list, tuple)):
+        return [], 0
+    costs: list[dict] = []
+    dropped = 0
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        quote = _extras_quote(row.get("quote"), source_text)
+        cost: dict = {}
+        for key in ("amount", "pct"):
+            if row.get(key) is None:
+                continue
+            number = _extras_number(row.get(key), quote, source_text)
+            if number is None or (key == "pct" and number > 100):
+                dropped += 1
+            else:
+                cost[key] = number
+        if not cost:
+            continue
+        kind = str(row.get("kind") or "other").strip().lower()
+        currency = _reader_currency(row.get("currency")) if "amount" in cost else None
+        costs.append({
+            "kind": kind if kind in COST_KINDS else "other",
+            **cost, "currency": currency, "quote": quote,
+        })
+    return costs, dropped
+
+
+def _attach_unit_details(units: list[dict], details: list[dict]
+                         ) -> tuple[list[dict], list[dict]]:
+    """Put unit-labelled details on the matching transcribed row.
+
+    Returns the rows (a row with no detail stays exactly as it was) and the
+    details that belong to a type or to a unit with no kept row.
+    """
+    rows = [dict(unit) for unit in units]
+    used: set[int] = set()
+    left: list[dict] = []
+    for detail in details:
+        label_key = _unit_label_key(detail.get("unit")) if detail.get("unit") else ""
+        target = None
+        if label_key:
+            for index, unit in enumerate(rows):
+                if index not in used and _unit_label_key(unit.get("unit")) == label_key:
+                    target = index
+                    break
+        if target is None:
+            left.append(detail)
+            continue
+        used.add(target)
+        rows[target].update({k: v for k, v in detail.items()
+                             if k not in ("unit", "type")})
+    return rows, left
+
+
+def apply_printed_extras(result: dict, units: list[dict],
+                         source_text: str | None) -> list[dict]:
+    """Verify the model's printed extras and store them on the result.
+
+    Returns the unit rows (with their details). Sets ``type_extras``,
+    ``payment_plans`` and ``other_costs`` on the result only when non-empty, and
+    records the number of dropped values in the notes.
+    """
+    details, d1 = _sanitize_unit_details(result.pop("unit_details", None), source_text)
+    plans, d2 = _sanitize_payment_plans(result.get("payment_plans"), source_text)
+    costs, d3 = _sanitize_other_costs(result.get("other_costs"), source_text)
+    units, loose = _attach_unit_details(units, details)
+    for key in ("type_extras", "payment_plans", "other_costs"):
+        result.pop(key, None)
+    if loose:
+        result["type_extras"] = loose
+    if plans:
+        result["payment_plans"] = plans
+    if costs:
+        result["other_costs"] = costs
+    dropped = d1 + d2 + d3
+    if dropped:
+        notes = (result.get("notes") or "").strip()
+        result["notes"] = (
+            f"{notes} | printed extras: {dropped} value(s) dropped, quote or "
+            f"number not verified").strip(" |")
+    return units
+
+
 def encode_type_ranges(data: dict | None) -> str | None:
     """Serialize the per-type range envelope stored in ``type_ranges_json``.
 
@@ -2644,6 +2978,9 @@ def encode_type_ranges(data: dict | None) -> str | None:
         "discounts": data.get("discounts") if isinstance(data.get("discounts"), list) else [],
         "types": types or {},
     }
+    for key in ("payment_plans", "other_costs", "type_extras"):
+        if isinstance(data.get(key), list) and data[key]:
+            envelope[key] = data[key]
     if data.get("status_needs_image") is True:
         # The statuses are colour-only and no image read supplied them: the
         # sold/reserved split of this list is unproven.
@@ -2681,8 +3018,9 @@ def _apply_transcribed_units(result: dict, *, source_text: str | None,
     if source_text is not None:
         units = _units_substantiated_by_text(units, source_text)
     values, counts = price_sqm_from_units(units)
-    result["units"] = units
     result["type_ranges"] = type_ranges_from_units(units)
+    # Printed extras are stored beside the rows and never feed any figure above.
+    result["units"] = apply_printed_extras(result, units, source_text)
     result["input"] = "image" if vision else "text"
     result["status_needs_image"] = (
         not vision and result.get("status_needs_image") in (True, "true", "True"))

@@ -209,6 +209,74 @@ def _norm_scope(value):
     return text.casefold() if text else None
 
 
+_EXTRA_UNIT_KEYS = ("interior_m2", "terrace_m2", "land_m2", "private_features",
+                    "hoa_amount", "hoa_currency", "hoa_period")
+_EXTRA_PLAN_KEYS = ("down_payment_pct", "installments",
+                    "balance_on_delivery_pct", "discount_pct")
+_EXTRA_COST_KEYS = ("amount", "pct", "currency")
+
+
+def _extra_equal(actual, expected) -> bool:
+    if isinstance(expected, (list, tuple)):
+        return (isinstance(actual, (list, tuple))
+                and sorted(str(v) for v in actual) == sorted(str(v) for v in expected))
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        return _exact(actual, expected, tolerance=0.005)
+    return _norm_whitespace(actual).casefold() == _norm_whitespace(expected).casefold()
+
+
+def _unit_label(value) -> str:
+    return "".join(str(value or "").split()).casefold()
+
+
+def score_extras(ref: dict, result: dict | None) -> dict | None:
+    """Score the printed extras only where the reference states them.
+
+    A reference opts in with ``units_extra`` (per unit: the keys it states from
+    interior_m2, terrace_m2, land_m2, private_features, hoa_*), ``payment_plans``
+    and/or ``other_costs``. Only the keys a reference entry states are compared;
+    returns None when the reference states none, so old scores are unchanged.
+    """
+    result = result if isinstance(result, dict) else {}
+    checks: list[dict] = []
+    read_units = [u for u in price_sqm.normalize_unit_rows(result.get("units"))
+                  if isinstance(u, dict)]
+    loose = [d for d in (result.get("type_extras") or []) if isinstance(d, dict)]
+    for expected in ref.get("units_extra") or []:
+        label = _unit_label(expected.get("unit"))
+        pool = [u for u in read_units if _unit_label(u.get("unit")) == label]
+        pool += [d for d in loose if label and _unit_label(d.get("unit")) == label]
+        actual = pool[0] if pool else {}
+        for key in _EXTRA_UNIT_KEYS:
+            if key in expected:
+                checks.append({
+                    "what": f"unit {expected.get('unit')} {key}",
+                    "expected": expected[key], "actual": actual.get(key),
+                    "match": _extra_equal(actual.get(key), expected[key])
+                    if expected[key] is not None else actual.get(key) is None,
+                })
+    for expected in ref.get("payment_plans") or []:
+        keys = [k for k in _EXTRA_PLAN_KEYS if k in expected]
+        found = any(
+            all(_extra_equal(p.get(k), expected[k]) for k in keys)
+            for p in (result.get("payment_plans") or []) if isinstance(p, dict))
+        checks.append({"what": f"payment plan {expected.get('name')}",
+                       "expected": {k: expected[k] for k in keys}, "match": found})
+    for expected in ref.get("other_costs") or []:
+        keys = [k for k in _EXTRA_COST_KEYS if k in expected]
+        found = any(
+            _norm_whitespace(c.get("kind")).casefold()
+            == _norm_whitespace(expected.get("kind")).casefold()
+            and all(_extra_equal(c.get(k), expected[k]) for k in keys)
+            for c in (result.get("other_costs") or []) if isinstance(c, dict))
+        checks.append({"what": f"other cost {expected.get('kind')}",
+                       "expected": {k: expected[k] for k in keys}, "match": found})
+    if not checks:
+        return None
+    return {"checked": len(checks),
+            "matched": sum(1 for c in checks if c["match"]), "checks": checks}
+
+
 def score_result(ref: dict, result: dict | None) -> dict:
     """Compare one reader result with its reference answer.
 
@@ -283,7 +351,8 @@ def score_result(ref: dict, result: dict | None) -> dict:
     scope_ok = (_norm_scope(result.get("scope")) == _norm_scope(ref.get("scope"))
                 if scope_checked else None)
 
-    return {
+    extras = score_extras(ref, result)
+    scored = {
         "dev_slug": ref.get("dev_slug"),
         "drive_file_id": ref.get("drive_file_id"),
         "reference_input": ref.get("input", "text"),
@@ -301,6 +370,9 @@ def score_result(ref: dict, result: dict | None) -> dict:
                   if scope_checked else None),
         "result_notes": result.get("notes"),
     }
+    if extras is not None:
+        scored["extras"] = extras
+    return scored
 
 
 def run_document(ref: dict, doc: dict | None, *, model: str | None,
@@ -456,6 +528,10 @@ def summarize(entries: list[dict]) -> dict:
         "currency_match": currency,
         "scope_checked": len(scope_entries),
         "scope_match": scope_ok,
+        "extras_checked": sum(
+            entry["score"].get("extras", {}).get("checked", 0) for entry in entries),
+        "extras_matched": sum(
+            entry["score"].get("extras", {}).get("matched", 0) for entry in entries),
         "total_cost_usd": round(sum(entry["cost"] for entry in entries), 8),
         "total_calls": sum(entry["calls"] for entry in entries),
         "total_seconds": round(sum(entry["seconds"] for entry in entries), 3),
@@ -492,6 +568,8 @@ def render_markdown(report: dict) -> str:
         f"- as_of match: {summary['as_of_match']}/{summary['documents']}",
         f"- scope match: {summary['scope_match']}/{summary['scope_checked']}",
         f"- currency match: {summary['currency_match']}/{summary['documents']}",
+        *([f"- printed extras match: {summary['extras_matched']}/"
+           f"{summary['extras_checked']}"] if summary.get("extras_checked") else []),
         f"- inputs used: {summary['inputs_used']}",
         f"- cost: ${summary['total_cost_usd']:.6f} "
         f"({summary['total_calls']} calls)",
