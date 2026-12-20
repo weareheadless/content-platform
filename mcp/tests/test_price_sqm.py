@@ -666,7 +666,7 @@ class UnitRowShapeTest(unittest.TestCase):
                 price_sqm.extract_price_data("Test Dev", str(pl), [])
 
         prompt = prompts[0]
-        self.assertIn("BOTH a list price and a total", prompt)
+        self.assertIn("transcribe EVERY unit that prints a list price", prompt)
         self.assertIn("[unit, type, price, area_m2, status]", prompt)
         self.assertIn(
             '["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa"',

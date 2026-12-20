@@ -43,7 +43,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-23"
+PRICE_READER_VERSION = "2026-12-24"
 
 
 def _has_any_value(pps: dict) -> bool:
@@ -1055,8 +1055,10 @@ Answer exactly these questions from this document:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the document has NO unit prices, use null.
 
-2) UNIT ROWS — transcribe the units that print BOTH a list price and a total
-   unit area, and also the units that print a sale status with no price. A unit
+2) UNIT ROWS — transcribe EVERY unit that prints a list price (area_m2 null when
+   no total area is printed for it; when the total area is printed once for its
+   prototype or type elsewhere in the document, use that figure), and also the
+   units that print a sale status with no price. A unit
    with no price (sold, reserved, or not yet priced) cannot produce a price per
    square meter; when the document states its status it is still wanted, and it
    is transcribed with price null and area_m2 only when an area is printed for
@@ -1082,10 +1084,9 @@ Answer exactly these questions from this document:
      the type, use "unknown" (the unit is still transcribed);
    - price: the FULL LIST PRICE for that unit as a plain number in the document's
      currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
-     IMPORTANT: when the document says a promotion or discount is already applied
-     ("descuento ... ya aplicado", "precios de promoción ... ya incluido"), its
-     pre-promotion column ("Precio de Lista", often struck through) is NOT the price;
-     apply the promotion rule in Rules;
+     When the document prints both a list price ("Precio de Lista") and an offer,
+     promotion or discounted price, the LIST price is the price (owner decision
+     2026-12-20); record the offer in "discounts";
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the document gives a total; never a lot/land area. If the document
      uses square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
@@ -1159,14 +1160,10 @@ Rules:
   as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
   the FULL LIST PRICE: the highest price for that unit, the one paid without a
   large upfront payment. Never use a cash or upfront-discount column.
-- Exception: when the document states that a promotional discount is already
-  applied to its prices (for example "descuento del 20% ya aplicado", "precios de
-  promoción ... ya incluido") and also shows the pre-promotion price beside them
-  (often struck through), the pre-promotion figure is not the price. Set that
-  one column aside and apply the rule above to the rest: the price is the
-  HIGHEST remaining figure for the unit (the scheme with the smallest upfront
-  payment). Columns with a further payment discount ("3% Desc", contado) are
-  lower and are not the price.
+- A list price printed beside an offer, promotion or already-discounted price
+  ("Precio de Lista" next to "Precio oferta", "descuento ... ya aplicado"), even
+  when struck through, is the price (owner decision 2026-12-20). Record the offer
+  or promotion in "discounts" with its text.
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
 - Currency: put in "currency_quote" the exact printed text that states it (for
@@ -1502,8 +1499,10 @@ Answer exactly these questions from the pages:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the pages have NO unit prices, use null.
 
-2) UNIT ROWS — transcribe the units that print BOTH a list price and a total
-   unit area, and also the units that print a sale status with no price. A unit
+2) UNIT ROWS — transcribe EVERY unit that prints a list price (area_m2 null when
+   no total area is printed for it; when the total area is printed once for its
+   prototype or type elsewhere in the document, use that figure), and also the
+   units that print a sale status with no price. A unit
    with no price (sold, reserved, or not yet priced) cannot produce a price per
    square meter; when the pages state its status it is still wanted, and it is
    transcribed with price null and area_m2 only when an area is printed for it.
@@ -1529,10 +1528,9 @@ Answer exactly these questions from the pages:
      the type, use "unknown" (the unit is still transcribed);
    - price: the FULL LIST PRICE for that unit as a plain number in the document's
      currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
-     IMPORTANT: when the document says a promotion or discount is already applied
-     ("descuento ... ya aplicado", "precios de promoción ... ya incluido"), its
-     pre-promotion column ("Precio de Lista", often struck through) is NOT the price;
-     apply the promotion rule in Rules;
+     When the document prints both a list price ("Precio de Lista") and an offer,
+     promotion or discounted price, the LIST price is the price (owner decision
+     2026-12-20); record the offer in "discounts";
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the pages give a total; never a lot/land area. If the pages
      use square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
@@ -1601,14 +1599,10 @@ Rules:
   as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
   the FULL LIST PRICE: the highest price for that unit, the one paid without a
   large upfront payment. Never use a cash or upfront-discount column.
-- Exception: when the document states that a promotional discount is already
-  applied to its prices (for example "descuento del 20% ya aplicado", "precios de
-  promoción ... ya incluido") and also shows the pre-promotion price beside them
-  (often struck through), the pre-promotion figure is not the price. Set that
-  one column aside and apply the rule above to the rest: the price is the
-  HIGHEST remaining figure for the unit (the scheme with the smallest upfront
-  payment). Columns with a further payment discount ("3% Desc", contado) are
-  lower and are not the price.
+- A list price printed beside an offer, promotion or already-discounted price
+  ("Precio de Lista" next to "Precio oferta", "descuento ... ya aplicado"), even
+  when struck through, is the price (owner decision 2026-12-20). Record the offer
+  or promotion in "discounts" with its text.
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
 - Currency: put in "currency_quote" the exact printed text that states it (for
@@ -2682,8 +2676,9 @@ EXTRAS_PROMPT_TEXT = """
    - "unit_details": one row per unit that prints any of:
      [unit, type, interior_m2, terrace_m2, land_m2, private_features, hoa_amount,
       hoa_currency, hoa_period, quote]
-     interior_m2 = interior/built area; terrace_m2 = terrace, balcony, patio or
-     roof garden; land_m2 = lot/garden/terreno of that unit (each only as its own
+     interior_m2 = interior/built area; terrace_m2 = terrace, balcony or patio
+     (a roof garden or rooftop area is NOT terrace: record private_rooftop, no
+     area); land_m2 = lot/garden/terreno of that unit (each only as its own
      printed figure, never a sum). private_features, from private_pool,
      plunge_pool, private_rooftop, rooftop_rights, private_garden, storage,
      parking_spaces:<n>: a feature named in that unit's row or type ("1 Rec. Plunge

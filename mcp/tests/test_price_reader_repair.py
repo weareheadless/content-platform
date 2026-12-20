@@ -555,6 +555,25 @@ class RecoverPriceTextTest(_WithTempDb):
         self.assertEqual(again["candidates"], [])
 
 
+    def test_an_ocr_copy_that_lost_pages_is_replaced_by_the_text_layer(self):
+        recover = _load_script("recover_price_text")
+        long_pdf = _make_text_pdf(self._root / "long.pdf", 30)
+        layout = recover.extractor.extract_text_layout(long_pdf)
+        ink = sum(1 for ch in layout if not ch.isspace())
+        lost = self._root / "lost.txt"
+        lost.write_text("x" * (ink // 2), encoding="utf-8")
+        full = self._root / "full.txt"
+        full.write_text("x" * ink, encoding="utf-8")
+        self._add_doc("lost-pages", "price_list", str(long_pdf),
+                      text_path=str(lost), text_chars=ink // 2)
+        self._add_doc("full-copy", "price_list", str(long_pdf),
+                      text_path=str(full), text_chars=ink)
+        dry = recover.recover_price_text(
+            apply=False, conn=self._conn, storage_dir=self._storage)
+        self.assertEqual([c["drive_file_id"] for c in dry["candidates"]],
+                         ["lost-pages"])
+
+
 class ImageCheckedModeTest(unittest.TestCase):
     def _fake_chat(self, responses):
         calls = []

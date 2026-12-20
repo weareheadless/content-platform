@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """Recover the layout text layer of price-list / availability-map PDFs.
 
-For documents whose stored text is missing or shorter than 300 chars and
-whose local file is a PDF with a layout-preserved text layer of at least 300
-chars, write the text file where the scanner writes it and set
+For documents whose stored text is missing or shorter than 300 chars, or whose
+stored OCR text has 30% fewer printed characters than the PDF's own layout text
+layer (an older OCR that lost pages), and whose local file is a PDF with a
+layout-preserved text layer of at least 300 chars, write the text file where the scanner writes it and set
 ``documents.text_path`` / ``text_chars`` / ``ocr_engine='layout'``.
 
 Default is a read-only dry run; pass ``--apply`` to write.
@@ -23,6 +24,10 @@ if str(ROOT) not in sys.path:
 from mcp_server import config, db, extractor  # noqa: E402
 
 MIN_LAYOUT_CHARS = 300
+# Stored text from an older OCR pass can lose pages (baikal, 2026-12-20: 4,717
+# OCR chars against a 7,589-char text layer, page 7 missing). The PDF's own text
+# layer replaces it when it is clearly longer.
+LONGER_RATIO = 1.3
 DOC_TYPES = ("price_list", "availability_map")
 
 
@@ -34,17 +39,21 @@ def _readonly_conn() -> sqlite3.Connection:
     return conn
 
 
+def _ink(text: str) -> int:
+    """Printed characters, whitespace excluded."""
+    return sum(1 for ch in text if not ch.isspace())
+
+
 def find_recovery_candidates(conn: sqlite3.Connection) -> list[dict]:
     """Rows whose PDF has a recoverable layout text layer."""
     rows = conn.execute(
         """SELECT dev_slug, drive_file_id, drive_name, doc_type, local_path,
-                  text_path, text_chars
+                  text_path, text_chars, ocr_engine
              FROM documents
-            WHERE doc_type IN (?, ?)
-              AND (text_path IS NULL OR text_path = ''
-                   OR COALESCE(text_chars, 0) < ?)
+            WHERE COALESCE(doc_type_override, doc_type) IN (?, ?)
+              AND COALESCE(ocr_engine, '') != 'layout'
             ORDER BY dev_slug, drive_file_id""",
-        (*DOC_TYPES, MIN_LAYOUT_CHARS),
+        DOC_TYPES,
     ).fetchall()
     candidates: list[dict] = []
     for row in rows:
@@ -55,9 +64,19 @@ def find_recovery_candidates(conn: sqlite3.Connection) -> list[dict]:
         path = Path(local_path)
         if path.suffix.lower() != ".pdf" or not path.exists():
             continue
+        stored = int(doc.get("text_chars") or 0)
+        missing = not doc.get("text_path") or stored < MIN_LAYOUT_CHARS
         text = extractor.extract_text_layout(path)
         if len(text.strip()) < MIN_LAYOUT_CHARS:
             continue
+        if not missing:
+            # Layout text pads with spaces: compare the printed characters only.
+            try:
+                old = Path(doc["text_path"]).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                old = ""
+            if not old or _ink(text) < _ink(old) * LONGER_RATIO:
+                continue
         doc["layout_text"] = text
         doc["layout_chars"] = len(text)
         candidates.append(doc)

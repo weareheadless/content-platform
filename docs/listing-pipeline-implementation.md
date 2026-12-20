@@ -93,9 +93,12 @@ document's own names to these types.
   Torre Luna and Torre Sol, the-leaf's Towers A–D). The reader records what part
   of the development a list covers. "Newest list wins" applies within that part,
   so a newer Torre Luna list never erases Torre Sol's prices.
-- A struck-through price is not the price. When a list shows an original price
-  struck through and a discounted price, the discounted price is the price, and
-  the discount is recorded (xacte).
+- The list price is the price (owner decision 2026-12-20, replacing "a
+  struck-through price is not the price"). When a list prints a list price and an
+  offer, promotion or discounted price, even with the list price struck through,
+  the list price is served and the offer is recorded as a discount.
+- A unit with a price but no area in its row is still read; its area is the one
+  printed for its type elsewhere in the document, else null.
 - The list's date is the date printed on it (quoted). If none is printed, it is
   the Drive file's modified time, when the developer last updated it (owner
   decision 2026-12-19). A re-upload of the same content does not make it newer.
