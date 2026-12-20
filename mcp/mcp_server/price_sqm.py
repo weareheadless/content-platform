@@ -17,6 +17,7 @@ Results are stored in the dedicated `price_sqm` table (current state) plus
 `price_sqm_history` (append-only snapshots for charts / quant analysis). The
 same extraction retains the observed unit surface range in square meters.
 """
+import functools
 import json
 import logging
 import re
@@ -42,7 +43,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-20"
+PRICE_READER_VERSION = "2026-12-21"
 
 
 def _has_any_value(pps: dict) -> bool:
@@ -2663,26 +2664,36 @@ HOA_PERIODS = ("month", "year", "quarter", "per_m2_month")
 COST_KINDS = ("closing", "notary", "trust", "deposit", "reservation", "other")
 
 EXTRAS_PROMPT_TEXT = """
-6) PRINTED EXTRAS — only what this document prints, each with the exact printed
-   text it came from; never infer, estimate, add or compute them. Use null / an
-   empty list when the document prints none (most lists print few of them).
-   - "unit_details": one row per unit (or per unit TYPE when the document states
-     it for the type, then unit is null and type is set) that prints any of:
+6) PRINTED EXTRAS — only what this document prints, each with printed text as
+   proof; never infer, estimate, add or compute them. Use an empty list when the
+   document prints none. A unit row's area_m2 stays the printed TOTAL even when you
+   also give interior/terrace here. A quote is exact printed text; it may join up
+   to 3 exact fragments with " … " (for example a column header … the unit's row),
+   each printed verbatim and in reading order.
+   - "unit_details": one row per unit that prints any of:
      [unit, type, interior_m2, terrace_m2, land_m2, private_features, hoa_amount,
       hoa_currency, hoa_period, quote]
      interior_m2 = interior/built area; terrace_m2 = terrace, balcony, patio or
-     roof garden area; land_m2 = lot/garden/terreno of that unit (each only when
-     printed as its own figure, never the sum). private_features: a list from
-     private_pool, plunge_pool, private_rooftop, rooftop_rights, private_garden,
-     storage, parking_spaces:<n> — only when printed against that unit or its
-     type (not community amenities). hoa_amount/hoa_currency/hoa_period
-     (month|year|quarter|per_m2_month): cuota de mantenimiento when printed.
-     quote = the shortest exact printed fragment holding those values.
-   - "payment_plans": one per plan printed (esquema/formas de pago):
-     {{"name", "down_payment_pct", "installments", "balance_on_delivery_pct",
-     "discount_pct", "quote"}}.
-   - "other_costs": closing, notary, trust (fideicomiso), deposit, reservation
-     amounts printed: {{"kind": "closing|notary|trust|deposit|reservation|other",
+     roof garden; land_m2 = lot/garden/terreno of that unit (each only as its own
+     printed figure, never a sum). private_features, from private_pool,
+     plunge_pool, private_rooftop, rooftop_rights, private_garden, storage,
+     parking_spaces:<n>: a feature named in that unit's row or type ("1 Rec. Plunge
+     Pool", "Jardín / Pool") counts, and so does a column (Alberca/Piscina, Jardín,
+     Roof, Bodega) holding a value above 0 in that unit's row (blank, "-" or 0 =
+     none); then quote "<column header> … <the unit's row>". Community amenity lists
+     are not private features. A figure or feature stated for a unit TYPE only
+     (per-type list or table): one row with unit null and type set (e.g. "2_bed").
+     One statement covering EVERY unit ("Todas las unidades cuentan con alberca
+     privada"): one row with unit null and type "all". hoa_*: cuota de
+     mantenimiento, only with an amount (month|year|quarter|per_m2_month).
+   - "payment_plans": one per plan/scheme (esquema, formas u opción de pago, e.g.
+     "Enganche 30% / Saldo 40% / Finiquito 30%"): down_payment_pct = enganche or
+     depósito %, installments = number of monthly payments (e.g. "12 MSI" is 12),
+     balance_on_delivery_pct = % due at delivery/entrega/finiquito, discount_pct.
+     They are not unit prices; record them here, not only in "discounts".
+   - "other_costs": closing, notary, trust (fideicomiso), deposit or reservation
+     amounts, e.g. "Apartado $100,000" or "Con $50,000 se aparta la unidad" =
+     reservation: {{"kind": "closing|notary|trust|deposit|reservation|other",
      "amount", "currency", "pct", "quote"}}.
 """
 
@@ -2716,14 +2727,51 @@ def _fold_for_quote(value) -> str:
     return re.sub(r"\s+", " ", str(value or "").replace("|", " ")).strip().casefold()
 
 
+_QUOTE_SPLIT = re.compile(r"\||…|\.\.\.|\n")
+MAX_QUOTE_FRAGMENTS = 4
+
+
+@functools.lru_cache(maxsize=4)
+def _folded_source(source_text: str) -> str:
+    return _fold_for_quote(source_text)
+
+
 def _extras_quote(quote, source_text: str | None) -> str | None:
-    """The quote when it is usable: non-empty and, with a source text, in it."""
+    """The quote when it is usable.
+
+    Non-empty and, with a source text, made of at most four exact fragments in
+    reading order. A fragment is the longest run of the quote's cells (split on
+    ``|``, an ellipsis or a line break) that is printed contiguously, so a
+    table row quoted with its pipes is one fragment and ``column header | row``
+    is two. Every fragment must be at least two characters and appear verbatim.
+    """
     if not isinstance(quote, str) or not quote.strip():
         return None
     if source_text is None:
         return quote.strip()
-    folded = _fold_for_quote(quote)
-    return quote.strip() if folded and folded in _fold_for_quote(source_text) else None
+    cells = [_fold_for_quote(part) for part in _QUOTE_SPLIT.split(quote)]
+    cells = [cell for cell in cells if cell]
+    if not cells:
+        return None
+    haystack = _folded_source(source_text)
+    position = 0
+    fragments = 0
+    current = cells[0]
+    for cell in cells[1:] + [None]:
+        if cell is not None:
+            joined = f"{current} {cell}"
+            if haystack.find(joined, position) >= 0:
+                current = joined
+                continue
+        found = haystack.find(current, position)
+        if found < 0 or len(current) < 2:
+            return None
+        position = found
+        fragments += 1
+        if fragments > MAX_QUOTE_FRAGMENTS:
+            return None
+        current = cell
+    return quote.strip()
 
 
 def _extras_number(value, quote: str | None, source_text: str | None, *,
@@ -2759,21 +2807,48 @@ def normalize_unit_detail_rows(rows) -> list[dict]:
     return out
 
 
-def _verified_features(raw, quote: str | None,
-                       source_text: str | None) -> tuple[list[str], int]:
-    """Vocabulary features whose keywords (and parking count) the quote holds."""
+_UNIVERSAL_WORD = re.compile(
+    r"\b(?:todas?|todos|all|every|each|cada|ambos|both)\b", re.I)
+
+
+def _row_backs_unit(label: str | None, quote: str) -> bool:
+    """True when a quote is that unit's row: it names the unit or holds a row of
+    figures (3 numbers), so a community amenity line cannot stand for a unit."""
+    if label:
+        key = _fold_for_quote(label).replace(" ", "")
+        if len(key) >= 2 and key in _fold_for_quote(quote).replace(" ", ""):
+            return True
+    return len(_numbers_in_text(quote)) >= 3
+
+
+def _verified_features(raw, quote: str | None, source_text: str | None, *,
+                       label: str | None = None,
+                       scope: str = "unit") -> tuple[list[str], int]:
+    """Vocabulary features the quote supports.
+
+    The quote must hold the feature word (a unit/type name, or the column header
+    when the quote joins ``header | row``) and, with a source text, be backed:
+    a unit entry's quote is that unit's row (its label or a row of figures), an
+    ``all`` entry's quote states a universal ("todas las unidades..."), a type
+    entry needs only the word. parking_spaces:<n> needs <n> in the quote.
+    """
     if raw is None:
         return [], 0
     if isinstance(raw, str):
         raw = [raw]
     if not isinstance(raw, (list, tuple)):
         return [], 1
+    backed = quote is not None and (
+        source_text is None
+        or (scope == "all" and bool(_UNIVERSAL_WORD.search(quote)))
+        or (scope == "type")
+        or (scope == "unit" and _row_backs_unit(label, quote)))
     kept: list[str] = []
     dropped = 0
     for item in raw:
         name = str(item or "").strip().lower()
         ok = False
-        if quote is not None:
+        if backed:
             if name in PRIVATE_FEATURE_KEYWORDS:
                 ok = (source_text is None
                       or bool(PRIVATE_FEATURE_KEYWORDS[name].search(quote)))
@@ -2792,25 +2867,35 @@ def _verified_features(raw, quote: str | None,
 
 
 def _sanitize_unit_details(raw, source_text: str | None) -> tuple[list[dict], int]:
-    """Verified unit/type detail entries and how many values were dropped."""
+    """Verified unit/type/all detail entries and how many values were dropped.
+
+    A row with unit null and type "all" is a statement covering every unit: it
+    is kept once as ``{"applies_to": "all", ...}`` (features and HOA only, never
+    areas) and is never copied onto the unit rows.
+    """
     entries: list[dict] = []
     dropped = 0
     for row in normalize_unit_detail_rows(raw):
         quote = _extras_quote(row.get("quote"), source_text)
         label = row.get("unit")
         label = str(label).strip() if label not in (None, "") else None
-        unit_type = _canonical_unit_type(row.get("type"))
+        raw_type = str(row.get("type") or "").strip().casefold()
+        applies_all = raw_type == "all" and not label
+        unit_type = None if applies_all else _canonical_unit_type(row.get("type"))
+        scope = "all" if applies_all else ("unit" if label else "type")
         entry: dict = {}
         for key in ("interior_m2", "terrace_m2", "land_m2"):
             if row.get(key) is None:
                 continue
-            number = _extras_number(row.get(key), quote, source_text)
+            number = (None if applies_all
+                      else _extras_number(row.get(key), quote, source_text))
             if number is None or _coerce_size(number) is None:
                 dropped += 1
             else:
                 entry[key] = number
         features, lost = _verified_features(
-            row.get("private_features"), quote, source_text)
+            row.get("private_features"), quote, source_text,
+            label=label, scope=scope)
         dropped += lost
         if features:
             entry["private_features"] = features
@@ -2828,10 +2913,12 @@ def _sanitize_unit_details(raw, source_text: str | None) -> tuple[list[dict], in
                     entry["hoa_period"] = period
         if not entry:
             continue
-        if not label and not unit_type:
+        if not label and not unit_type and not applies_all:
             dropped += len(entry)
             continue
         entry["quote"] = quote
+        if applies_all:
+            entry["applies_to"] = "all"
         if label:
             entry["unit"] = label
         if unit_type:
@@ -2850,6 +2937,7 @@ def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], i
     dropped = 0
     for row in raw:
         if not isinstance(row, dict):
+            dropped += 1
             continue
         quote = _extras_quote(row.get("quote"), source_text)
         plan: dict = {}
@@ -2863,6 +2951,8 @@ def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], i
             else:
                 plan[key] = number
         if not plan:
+            dropped += 1 if not any(row.get(k) is not None for k in
+                                    (*_PLAN_PCT_FIELDS, "installments")) else 0
             continue
         name = row.get("name")
         plans.append({
@@ -2879,6 +2969,7 @@ def _sanitize_other_costs(raw, source_text: str | None) -> tuple[list[dict], int
     dropped = 0
     for row in raw:
         if not isinstance(row, dict):
+            dropped += 1
             continue
         quote = _extras_quote(row.get("quote"), source_text)
         cost: dict = {}
@@ -2891,6 +2982,7 @@ def _sanitize_other_costs(raw, source_text: str | None) -> tuple[list[dict], int
             else:
                 cost[key] = number
         if not cost:
+            dropped += 1 if row.get("amount") is None and row.get("pct") is None else 0
             continue
         kind = str(row.get("kind") or "other").strip().lower()
         currency = _reader_currency(row.get("currency")) if "amount" in cost else None
@@ -2899,6 +2991,11 @@ def _sanitize_other_costs(raw, source_text: str | None) -> tuple[list[dict], int
             **cost, "currency": currency, "quote": quote,
         })
     return costs, dropped
+
+
+def _detail_label_key(label) -> str:
+    """Unit label key for attaching details: footnote asterisks ("102 *") ignored."""
+    return re.sub(r"[\s*]+$", "", _unit_label_key(label))
 
 
 def _attach_unit_details(units: list[dict], details: list[dict]
@@ -2912,19 +3009,23 @@ def _attach_unit_details(units: list[dict], details: list[dict]
     used: set[int] = set()
     left: list[dict] = []
     for detail in details:
-        label_key = _unit_label_key(detail.get("unit")) if detail.get("unit") else ""
-        target = None
-        if label_key:
-            for index, unit in enumerate(rows):
-                if index not in used and _unit_label_key(unit.get("unit")) == label_key:
-                    target = index
-                    break
-        if target is None:
+        label_key = _detail_label_key(detail.get("unit")) if detail.get("unit") else ""
+        matches = ([index for index, unit in enumerate(rows)
+                    if _detail_label_key(unit.get("unit")) == label_key]
+                   if label_key else [])
+        if not matches:
             left.append(detail)
             continue
+        # A free row with that label first (labels can repeat across levels),
+        # else merge what the row does not have yet.
+        target = next((index for index in matches if index not in used), matches[0])
+        fresh = target not in used
         used.add(target)
-        rows[target].update({k: v for k, v in detail.items()
-                             if k not in ("unit", "type")})
+        for key, value in detail.items():
+            if key in ("unit", "type"):
+                continue
+            if fresh or key not in rows[target]:
+                rows[target][key] = value
     return rows, left
 
 

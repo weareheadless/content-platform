@@ -226,7 +226,8 @@ def _extra_equal(actual, expected) -> bool:
 
 
 def _unit_label(value) -> str:
-    return "".join(str(value or "").split()).casefold()
+    """Unit label key: spaces and footnote asterisks ("102 *") ignored."""
+    return "".join(str(value or "").split()).casefold().rstrip("*")
 
 
 def score_extras(ref: dict, result: dict | None) -> dict | None:
@@ -254,15 +255,25 @@ def score_extras(ref: dict, result: dict | None) -> dict | None:
             pool = [d for d in loose if not _unit_label(d.get("unit"))
                     and d.get("type") == wanted]
             pool += [u for u in read_units if u.get("type") == wanted]
-        actual = pool[0] if pool else {}
+        everyone = [d for d in loose if d.get("applies_to") == "all"]
         for key in _EXTRA_UNIT_KEYS:
-            if key in expected:
-                checks.append({
-                    "what": f"unit {expected.get('unit') or expected.get('type')} {key}",
-                    "expected": expected[key], "actual": actual.get(key),
-                    "match": _extra_equal(actual.get(key), expected[key])
-                    if expected[key] is not None else actual.get(key) is None,
-                })
+            if key not in expected:
+                continue
+            # What the unit's own row/entry says; a statement for every unit
+            # ("applies_to": "all") covers a unit that has no value of its own.
+            own = next((p.get(key) for p in pool if p.get(key) is not None), None)
+            general = next((d.get(key) for d in everyone
+                            if d.get(key) is not None), None)
+            if key == "private_features" and (own or general):
+                value = sorted(set(own or []) | set(general or []))
+            else:
+                value = own if own is not None else general
+            checks.append({
+                "what": f"unit {expected.get('unit') or expected.get('type')} {key}",
+                "expected": expected[key], "actual": value,
+                "match": _extra_equal(value, expected[key])
+                if expected[key] is not None else value is None,
+            })
     for expected in ref.get("payment_plans") or []:
         keys = [k for k in _EXTRA_PLAN_KEYS if k in expected]
         found = any(

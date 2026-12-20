@@ -72,10 +72,10 @@ class ExtrasVerification(unittest.TestCase):
         self.assertEqual(result["payment_plans"][0]["down_payment_pct"], 30)
         self.assertEqual(result["other_costs"][0]["pct"], 6)
         self.assertNotIn("interior_m2", result["units"][1])
-        # the second (HOA) detail targets the same unit but A-1 already has one:
-        # it is kept as a loose entry, never lost
-        self.assertEqual(result["type_extras"][0]["hoa_amount"], 2500)
-        self.assertEqual(result["type_extras"][0]["hoa_period"], "month")
+        # the second (HOA) detail targets the same unit: merged into its row
+        self.assertEqual(row["hoa_amount"], 2500)
+        self.assertEqual(row["hoa_period"], "month")
+        self.assertNotIn("type_extras", result)
         env = json.loads(price_sqm.encode_type_ranges(result))
         self.assertEqual(env["payment_plans"][0]["quote"], PLAN["quote"])
         self.assertEqual(env["other_costs"][0]["kind"], "closing")
@@ -243,6 +243,130 @@ class ScorerTypeLevelAndReferences(unittest.TestCase):
             for cost in ref.get("other_costs", []):
                 self.assertIn(cost["kind"], price_sqm.COST_KINDS)
         self.assertEqual(seen, 17)
+
+
+class ExtrasRound2(unittest.TestCase):
+    """Header|row quotes, "all" statements, type tables, plans, scorer fallback."""
+
+    KAIROS = """| UNIDAD | REC | M2 INTERIOR | M2 TERRAZA | ALBERCA | JARDÍN | M2 TOTAL | PRECIO/USD |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | 1 | 46.23 | 11.82 | 11.75 | 18.31 | 88.11 | $213,309.54 |
+| 3 | 1 | 46.23 | 8.58 | 4.7 | 0 | 59.51 | $178,530.00 |
+PRIVATE POOL AND TERRACE
+Todas las unidades cuentan con alberca privada
+"""
+    KROWS = [["1", "1_bed", 213309.54, 88.11, None],
+             ["3", "1_bed", 178530.0, 59.51, None]]
+
+    def _read(self, text, **extra):
+        answer = {"units": [list(r) for r in self.KROWS], "currency": "USD",
+                  "currency_quote": "USD", "notes": ""}
+        answer.update(extra)
+        import copy
+        return price_sqm._apply_transcribed_units(
+            copy.deepcopy(answer), source_text=text, vision=False)
+
+    def test_column_header_plus_row_quote_gives_private_features(self):
+        row = "1 | 1 | 46.23 | 11.82 | 11.75 | 18.31 | 88.11"
+        result = self._read(self.KAIROS, unit_details=[
+            ["1", None, None, None, None, ["private_pool", "private_garden"],
+             None, None, None, f"ALBERCA … JARDÍN … {row}"]])
+        self.assertEqual(result["units"][0]["private_features"],
+                         ["private_pool", "private_garden"])
+        self.assertNotIn("area_m2_extra", result["units"][0])
+        self.assertEqual(result["units"][0]["area_m2"], 88.11)
+
+    def test_header_after_row_or_missing_fragment_is_rejected(self):
+        row = "1 | 1 | 46.23 | 11.82 | 11.75 | 18.31 | 88.11"
+        table_only = self.KAIROS.split("PRIVATE POOL")[0]
+        for quote in (f"{row} | ALBERCA", "ALBERCA | 9 | 9 | 9 | 9"):
+            result = self._read(table_only, unit_details=[
+                ["1", None, None, None, None, ["private_pool"], None, None,
+                 None, quote]])
+            self.assertNotIn("private_features", result["units"][0], quote)
+            self.assertIn("dropped", result["notes"])
+
+    def test_amenity_line_cannot_stand_for_a_unit(self):
+        result = self._read(self.KAIROS, unit_details=[
+            ["1", None, None, None, None, ["private_pool"], None, None, None,
+             "PRIVATE POOL AND TERRACE"]])
+        self.assertNotIn("private_features", result["units"][0])
+
+    def test_all_units_statement_is_stored_once_not_copied(self):
+        result = self._read(self.KAIROS, unit_details=[
+            [None, "all", None, None, None, ["private_pool"], None, None, None,
+             "Todas las unidades cuentan con alberca privada"]])
+        self.assertEqual(result["type_extras"], [{
+            "private_features": ["private_pool"], "applies_to": "all",
+            "quote": "Todas las unidades cuentan con alberca privada"}])
+        for unit in result["units"]:
+            self.assertNotIn("private_features", unit)
+        # not universal, or an area on an "all" row: dropped
+        bad = self._read(self.KAIROS, unit_details=[
+            [None, "all", 50, None, None, ["private_pool"], None, None, None,
+             "PRIVATE POOL AND TERRACE"]])
+        self.assertNotIn("type_extras", bad)
+
+    def test_type_level_fragments_across_table_cells(self):
+        text = ("# Townhome de 3 Habitaciones\n**PRECIO $ 5,967,000 MXN**\n"
+                "| -TOTAL AREA HABITABLE 156 M2 | -REFRIGERADOR |\n"
+                "| -INTERIOR 126 M2 | -ESTUFA/HORNO |\n"
+                "| -TERRAZAS 31 M2 | -CAMPANA |\n"
+                "| -JARDIN PRIVADO aprox 13 M2 | -ROOFTOP PRIVADO |\n")
+        answer = {"units": [["Townhome de 3 Habitaciones", "3_bed", 5967000, 156,
+                             None]], "currency": "MXN", "currency_quote": "MXN"}
+        row = [None, "3_bed", 126, 31, 13, ["private_garden", "private_rooftop"],
+               None, None, None,
+               "-INTERIOR 126 M2 | -TERRAZAS 31 M2 | -JARDIN PRIVADO aprox 13 M2"
+               " | -ROOFTOP PRIVADO"]
+        answer["unit_details"] = [row]
+        import copy
+        result = price_sqm._apply_transcribed_units(
+            copy.deepcopy(answer), source_text=text, vision=False)
+        extra = result["type_extras"][0]
+        self.assertEqual((extra["type"], extra["interior_m2"], extra["terrace_m2"],
+                          extra["land_m2"]), ("3_bed", 126, 31, 13))
+        self.assertEqual(extra["private_features"],
+                         ["private_garden", "private_rooftop"])
+        self.assertNotIn("interior_m2", result["units"][0])
+
+    def test_plan_installments_from_header_fragment_and_reservation_cell(self):
+        text = ("| | Eng/Down | 12 MSI | Entrega/ Deliver |\n|---|---|---|---|\n"
+                "| A | 30% | 60% | 10% |\n"
+                "| ESQUEMA | APARTADO | UN SOLO PAGO |\n| :--- | :--- | :--- |\n"
+                "| Contado | $100,000 mnx | 100% |\n")
+        result = self._read(
+            text,
+            payment_plans=[{"name": "A", "down_payment_pct": 30, "installments": 12,
+                            "balance_on_delivery_pct": 10,
+                            "quote": "12 MSI | A | 30% | 60% | 10%"},
+                           "garbage", {"name": "only a name", "quote": "x"}],
+            other_costs=[{"kind": "reservation", "amount": 100000,
+                          "currency": "MXN",
+                          "quote": "APARTADO | $100,000 mnx"}])
+        self.assertEqual(result["payment_plans"][0]["installments"], 12)
+        self.assertEqual(result["other_costs"][0]["amount"], 100000)
+        # a malformed row and a plan with no number are counted, not silent
+        self.assertIn("2 value(s) dropped", result["notes"])
+
+    def test_scorer_star_labels_and_all_fallback(self):
+        scorer = _load_scorer()
+        result = {"units": [{"unit": "102 *", "land_m2": 29.59}, {"unit": "5"}],
+                  "type_extras": [{"applies_to": "all",
+                                   "private_features": ["private_pool"]}]}
+        ref = {"types": [], "units_extra": [
+            {"unit": "102", "land_m2": 29.59, "private_features": ["private_pool"]},
+            {"unit": "5", "private_features": ["private_pool"]}]}
+        extras = scorer.score_extras(ref, result)
+        self.assertEqual((extras["checked"], extras["matched"]), (3, 3))
+
+    def test_prompt_carries_new_rules(self):
+        for prompt in (price_sqm.PRICE_DATA_PROMPT,
+                       price_sqm._VISION_PRICE_DATA_PROMPT):
+            self.assertIn('type "all"', prompt)
+            self.assertIn("column header", prompt)
+            self.assertIn("12 MSI", prompt)
+        self.assertGreaterEqual(price_sqm.PRICE_READER_VERSION, "2026-12-21")
 
 
 if __name__ == "__main__":
