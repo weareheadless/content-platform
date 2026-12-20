@@ -6,6 +6,10 @@ limits and the execution order, and it wins wherever this runbook differs. The
 publication sections below describe website delivery, which that plan parks
 until the catalog checks pass.
 
+**Before changing any reader:** read the plan's §9 "The trap to stay out of".
+The AI reads documents; code only checks that its numbers appear in the
+document. Never answer a reading error with a new code rule.
+
 This is the canonical operator/agent runbook for the MCP development catalog.
 Choose the workflow by listing type. Sale/presale listings use the durable
 Operations pipeline below. Rentals use the distinct Wix-only rental workflow

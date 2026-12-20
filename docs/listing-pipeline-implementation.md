@@ -460,11 +460,38 @@ Websites:
 
 ## 9. Working rules for the implementing AI
 
+### The trap to stay out of (owner, 2026-12-20)
+
+For weeks, every reading error was answered with another code rule around the AI:
+quotes in pieces, keyword lists, "which row is the unit's" checks, per-field
+verification. Each rule fixed one document and broke another. The documents are
+a mess; code cannot sort them out. The AI can. Rules:
+
+1. **The AI reads.** One document at a time, its own text and images only. It
+   transcribes what is printed and says when something is unclear.
+2. **Code checks one thing:** that each number the AI gives appears in that
+   document. Nothing else. No keyword lists, no layout or row logic, no
+   per-field quote grammar.
+3. **Unclear is not an error to engineer away.** Colour-only status, a type the
+   document doesn't print, a table the AI can't tie to units: store it as
+   uncertain (null or "unknown", low confidence), don't serve it as fact. A
+   missing value beats a new rule.
+4. **A reading error is fixed in the AI's instructions or the pipeline's
+   plumbing** (wrong input, wrong document, lost page), never by a new
+   verification rule. If the instruction fix doesn't hold, accept the measured
+   error rate and mark the field low confidence.
+5. **The bar is the hand check on prices** (§6, ≥95%). Extra fields (areas,
+   features, payment plans, costs) are captured as read and never block a run.
+6. **Stop after two rounds.** If two rounds of fixes on the same kind of error
+   don't move the hand-check number, stop and ask the owner instead of starting
+   a third.
+
+
 - Every subagent runs on `open-design/deepseek-v4.1-flash` (2026-12-19; Sonnet when
   the owner asks), passed explicitly.
 - Change the existing function named in the step; don't build a parallel one.
-- No code interprets documents; the reader does. Code only checks quotes, numbers
-  and dates, and applies §3.
+- No code interprets documents; the reader does. Code checks that numbers appear
+  in the document and applies §3 to what was read. See "The trap" above.
 - Report progress with the numbers from `catalog_checks.py`, not test counts.
 - No live writes beyond the step being executed.
 - No live model runs beyond the step's stated budget.
