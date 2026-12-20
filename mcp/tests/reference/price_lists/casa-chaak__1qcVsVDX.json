@@ -30,5 +30,128 @@
   "further": "payment plans: VERANO 10% discount (30% down, 70% at deed), REGULAR 3% discount (30% down, 60% during construction, 10% at deed); reservation $100,000 MXN"
  },
  "notes": "Total M2 includes covered parking (12.5/11.0) and storage (5.68); interior 51.22-69.5 m2. No 2-bed is available.",
- "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18",
+ "units_extra": [
+  {
+   "unit": "101",
+   "terrace_m2": 1.63,
+   "land_m2": 17.21,
+   "private_features": [
+    "private_garden",
+    "storage"
+   ]
+  },
+  {
+   "unit": "102",
+   "terrace_m2": null,
+   "land_m2": 29.59,
+   "private_features": [
+    "private_garden",
+    "storage"
+   ]
+  },
+  {
+   "unit": "103",
+   "terrace_m2": null,
+   "land_m2": 30.07,
+   "private_features": [
+    "private_garden",
+    "storage"
+   ]
+  },
+  {
+   "unit": "104",
+   "terrace_m2": null,
+   "land_m2": 30.2,
+   "private_features": [
+    "private_garden",
+    "storage"
+   ]
+  },
+  {
+   "unit": "105",
+   "terrace_m2": null,
+   "land_m2": 34.06,
+   "private_features": [
+    "private_garden",
+    "storage"
+   ]
+  },
+  {
+   "unit": "106",
+   "terrace_m2": 18.37,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  },
+  {
+   "unit": "107",
+   "terrace_m2": 11.8,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  },
+  {
+   "unit": "108",
+   "terrace_m2": 11.8,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  },
+  {
+   "unit": "109",
+   "terrace_m2": 11.95,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  },
+  {
+   "unit": "110",
+   "terrace_m2": 11.95,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  },
+  {
+   "unit": "111",
+   "terrace_m2": 11.8,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  },
+  {
+   "unit": "112",
+   "terrace_m2": 10.23,
+   "land_m2": null,
+   "private_features": [
+    "storage"
+   ]
+  }
+ ],
+ "payment_plans": [
+  {
+   "name": "VERANO",
+   "down_payment_pct": 30,
+   "discount_pct": 10
+  },
+  {
+   "name": "RECULAR",
+   "down_payment_pct": 30,
+   "discount_pct": 3
+  }
+ ],
+ "other_costs": [
+  {
+   "kind": "reservation",
+   "amount": 100000,
+   "currency": "MXN"
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

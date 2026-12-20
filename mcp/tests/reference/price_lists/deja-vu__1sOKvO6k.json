@@ -24,5 +24,85 @@
  ],
  "excluded": "111 RESERVED (449,000); sold units print prices too (e.g. 102, 103, 109...) and are excluded",
  "notes": "Re-verified from the text layer: AVAILABLE with price = 305, 307, 308 ($399,000) and 401, 407 ($429,000); all are 2 Bed. Total m2 column: 114, 114, 110.02, 114, 114. 5 units, 399,000-429,000, sizes 110.02-114. No date printed.",
- "checked_by": "sonnet hand check 2026-12-19"
+ "checked_by": "sonnet hand check 2026-12-19",
+ "units_extra": [
+  {
+   "unit": "101",
+   "interior_m2": 88.06,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "102",
+   "interior_m2": 80.37,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "103",
+   "interior_m2": 87.67,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "105",
+   "interior_m2": 80.37
+  },
+  {
+   "unit": "111",
+   "interior_m2": 87.2
+  },
+  {
+   "unit": "201",
+   "interior_m2": 79.38
+  },
+  {
+   "unit": "301",
+   "interior_m2": 80.37
+  },
+  {
+   "unit": "305",
+   "interior_m2": 80.37
+  },
+  {
+   "unit": "401",
+   "interior_m2": 80.37
+  },
+  {
+   "unit": "404",
+   "interior_m2": 125.97,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "405",
+   "interior_m2": 125.97,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "407",
+   "interior_m2": 80.37,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "408",
+   "interior_m2": 78.62,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "411",
+   "interior_m2": 125.97
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

@@ -210,5 +210,40 @@ class ScorerExtras(unittest.TestCase):
                          scorer.score_result(ref_extra, result)["types"])
 
 
+class ScorerTypeLevelAndReferences(unittest.TestCase):
+    def test_type_level_reference_entry(self):
+        scorer = _load_scorer()
+        result = {"units": [], "type_extras": [
+            {"type": "3_bed", "interior_m2": 126, "terrace_m2": 31,
+             "private_features": ["private_garden"], "quote": "q"}]}
+        ref = {"types": [], "units_extra": [
+            {"type": "3_bed", "interior_m2": 126, "terrace_m2": 31},
+            {"type": "2_bed", "interior_m2": 104}]}
+        extras = scorer.score_extras(ref, result)
+        self.assertEqual((extras["checked"], extras["matched"]), (3, 2))
+
+    def test_hand_added_reference_extras_are_well_formed(self):
+        scorer = _load_scorer()
+        seen = 0
+        for ref in scorer.load_references():
+            if "extras_checked_by" not in ref:
+                continue
+            seen += 1
+            for entry in ref.get("units_extra", []):
+                self.assertTrue(entry.get("unit") or entry.get("type"))
+                self.assertLessEqual(
+                    set(entry) - {"unit", "type"}, set(scorer._EXTRA_UNIT_KEYS))
+                for feature in entry.get("private_features") or []:
+                    self.assertTrue(
+                        feature in price_sqm.PRIVATE_FEATURE_KEYWORDS
+                        or feature.startswith("parking_spaces:"), feature)
+            for plan in ref.get("payment_plans", []):
+                self.assertLessEqual(
+                    set(plan) - {"name"}, set(scorer._EXTRA_PLAN_KEYS))
+            for cost in ref.get("other_costs", []):
+                self.assertIn(cost["kind"], price_sqm.COST_KINDS)
+        self.assertEqual(seen, 17)
+
+
 if __name__ == "__main__":
     unittest.main()

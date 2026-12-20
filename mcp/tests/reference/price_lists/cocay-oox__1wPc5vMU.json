@@ -48,5 +48,28 @@
  ],
  "excluded": "the struck-through 'PRECIO' figures and the cash/upfront-discount column",
  "notes": "Re-verified from the text layer: each table lists 'PRECIO $x' (struck) and 'PREVENTA $y' with a payment-scheme column; the plan rule takes the highest figure that remains after the struck price is set aside = the PREVENTA price (33/34/33 and 30/70 rows). 1 REC 50 MT2: balcones 2,599,000, terraza/swim up 2,999,000; 2 REC 50 MT2 (as printed): 3,199,000 / 3,599,000; 3 REC 100 MT2: 5,099,000 / 5,799,000. units_priced counts the two priced variants per type. The cash-payment row is lower still (e.g. 2,399,000), so 'price' is an interpretation of the plan's rule. 'PRINCIPIOS 2027' is a delivery date, not a list date.",
- "checked_by": "sonnet hand check 2026-12-19"
+ "checked_by": "sonnet hand check 2026-12-19",
+ "payment_plans": [
+  {
+   "name": "80/20",
+   "down_payment_pct": 80
+  },
+  {
+   "name": "50/50",
+   "down_payment_pct": 50
+  },
+  {
+   "name": "33/34/33",
+   "down_payment_pct": 33
+  },
+  {
+   "name": "30/70",
+   "down_payment_pct": 30
+  },
+  {
+   "name": "34/32/34",
+   "down_payment_pct": 34
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

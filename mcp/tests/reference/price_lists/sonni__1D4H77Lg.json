@@ -51,5 +51,73 @@
  ],
  "excluded": "units not in the tables (red on the plans)",
  "notes": "60 priced rows over 6 floor pages. Floor 1 column says PRECIO, floors 2-6 say 'Precios F&F' (friends & family). No date printed (file name says 16.12.26).",
- "checked_by": "orchestrator, from the PDF text layer (60 rows tallied) and page image, 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer (60 rows tallied) and page image, 2026-12-18",
+ "units_extra": [
+  {
+   "unit": "101",
+   "interior_m2": 39.93,
+   "terrace_m2": 9.16
+  },
+  {
+   "unit": "102",
+   "interior_m2": 39.76,
+   "terrace_m2": 8.9
+  },
+  {
+   "unit": "109",
+   "interior_m2": 30.94,
+   "terrace_m2": 3.46
+  },
+  {
+   "unit": "113",
+   "interior_m2": 63.77,
+   "terrace_m2": 7.14
+  },
+  {
+   "unit": "119",
+   "interior_m2": 30.94,
+   "terrace_m2": 3.46
+  },
+  {
+   "unit": "201",
+   "interior_m2": 39.93,
+   "terrace_m2": 8.6
+  },
+  {
+   "unit": "202",
+   "interior_m2": 39.76,
+   "terrace_m2": 10.05
+  },
+  {
+   "unit": "203",
+   "interior_m2": 39.76,
+   "terrace_m2": 11.07
+  },
+  {
+   "unit": "207",
+   "interior_m2": 30.94,
+   "terrace_m2": 3.46
+  },
+  {
+   "unit": "213",
+   "interior_m2": 63.77,
+   "terrace_m2": 7.14
+  },
+  {
+   "unit": "220",
+   "interior_m2": 30.94,
+   "terrace_m2": 3.46
+  },
+  {
+   "unit": "302",
+   "interior_m2": 39.76,
+   "terrace_m2": 8.9
+  },
+  {
+   "unit": "305",
+   "interior_m2": 25.82,
+   "terrace_m2": 4.44
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

@@ -244,13 +244,21 @@ def score_extras(ref: dict, result: dict | None) -> dict | None:
     loose = [d for d in (result.get("type_extras") or []) if isinstance(d, dict)]
     for expected in ref.get("units_extra") or []:
         label = _unit_label(expected.get("unit"))
-        pool = [u for u in read_units if _unit_label(u.get("unit")) == label]
-        pool += [d for d in loose if label and _unit_label(d.get("unit")) == label]
+        if label:
+            pool = [u for u in read_units if _unit_label(u.get("unit")) == label]
+            pool += [d for d in loose if _unit_label(d.get("unit")) == label]
+        else:
+            # A type-level entry ({"type": "3_bed", ...}, no unit): the reader's
+            # type entry, else any row of that type that carries the keys.
+            wanted = expected.get("type")
+            pool = [d for d in loose if not _unit_label(d.get("unit"))
+                    and d.get("type") == wanted]
+            pool += [u for u in read_units if u.get("type") == wanted]
         actual = pool[0] if pool else {}
         for key in _EXTRA_UNIT_KEYS:
             if key in expected:
                 checks.append({
-                    "what": f"unit {expected.get('unit')} {key}",
+                    "what": f"unit {expected.get('unit') or expected.get('type')} {key}",
                     "expected": expected[key], "actual": actual.get(key),
                     "match": _extra_equal(actual.get(key), expected[key])
                     if expected[key] is not None else actual.get(key) is None,

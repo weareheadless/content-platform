@@ -31,5 +31,42 @@
   "further": "Contado 95 %, 5 % contra escritura"
  },
  "notes": "Loft = studio. The only 2-bed is reserved, so no 2_bed type. Text layer is complete; the catalog stored no text for it. Immediate delivery.",
- "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18",
+ "units_extra": [
+  {
+   "unit": "06",
+   "interior_m2": 45.45,
+   "terrace_m2": 12.67
+  },
+  {
+   "unit": "08",
+   "interior_m2": 39.8,
+   "terrace_m2": 9.0
+  },
+  {
+   "unit": "10",
+   "interior_m2": 45.26,
+   "terrace_m2": 10.0
+  },
+  {
+   "unit": "11",
+   "interior_m2": 45.26,
+   "terrace_m2": 10.0
+  },
+  {
+   "unit": "03",
+   "interior_m2": 92.45,
+   "terrace_m2": 27.82,
+   "private_features": [
+    "parking_spaces:1"
+   ]
+  }
+ ],
+ "payment_plans": [
+  {
+   "name": "Contado",
+   "down_payment_pct": 95
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

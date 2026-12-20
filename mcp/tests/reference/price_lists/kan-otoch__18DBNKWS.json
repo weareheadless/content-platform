@@ -36,5 +36,12 @@
  ],
  "excluded": "CASA 1, CASA 2 VENDIDA (no price)",
  "notes": "Re-verified from the text layer: Departamento 1 (2 Recámaras, 112 m2, $ 4, 990, 000.00, Disponible) and Departamento 2 (PH, 113 m2, 1 Recámara, $ 4, 290, 000.00, Disponible). The price is printed with a space after each comma ('4, 990, 000.00'). PH -> penthouse. The title 'PRECIO DE LISTA 2025' is a year only, so as_of is null. The 30/70 financing table is not a price.",
- "checked_by": "sonnet hand check 2026-12-19"
+ "checked_by": "sonnet hand check 2026-12-19",
+ "payment_plans": [
+  {
+   "name": "Plan de financiamiento 2025",
+   "down_payment_pct": 30
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

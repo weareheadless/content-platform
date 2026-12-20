@@ -39,5 +39,80 @@
  ],
  "excluded": "payment-scheme amounts (30/30/30, 2%/5% discount prices, financing instalments)",
  "notes": "Re-verified from the text layer: Townhome de 3 Habitaciones PRECIO $5,967,000 MXN and Townhome de 2 Habitaciones PRECIO $4,992,000 MXN, each with TOTAL AREA HABITABLE 156 M2 (printed for both). The lower totals in the payment-option tables (5,847,660, 5,668,650 ...) are discounted schemes, not the list price (PRECIO DE LISTA).",
- "checked_by": "sonnet hand check 2026-12-19"
+ "checked_by": "sonnet hand check 2026-12-19",
+ "units_extra": [
+  {
+   "type": "3_bed",
+   "interior_m2": 126,
+   "terrace_m2": 31,
+   "land_m2": 13,
+   "private_features": [
+    "private_garden",
+    "private_rooftop",
+    "parking_spaces:1"
+   ]
+  },
+  {
+   "type": "2_bed",
+   "interior_m2": 104,
+   "terrace_m2": 52,
+   "land_m2": 13,
+   "private_features": [
+    "private_garden",
+    "private_rooftop",
+    "parking_spaces:1"
+   ]
+  }
+ ],
+ "payment_plans": [
+  {
+   "name": "OPCION DE PAGO 1",
+   "down_payment_pct": 30,
+   "balance_on_delivery_pct": 5,
+   "discount_pct": 0
+  },
+  {
+   "name": "OPCION DE PAGO 2",
+   "down_payment_pct": 40,
+   "balance_on_delivery_pct": 5,
+   "discount_pct": 2
+  },
+  {
+   "name": "OPCION DE PAGO 3",
+   "down_payment_pct": 90,
+   "balance_on_delivery_pct": 5,
+   "discount_pct": 5
+  },
+  {
+   "name": "Plazo de 5 años",
+   "down_payment_pct": 50,
+   "installments": 60
+  },
+  {
+   "name": "Plazo de 4 años",
+   "down_payment_pct": 50,
+   "installments": 48
+  },
+  {
+   "name": "Plazo de 3 años",
+   "down_payment_pct": 50,
+   "installments": 36
+  },
+  {
+   "name": "Plazo de 2 años",
+   "down_payment_pct": 50,
+   "installments": 24
+  },
+  {
+   "name": "Plazo de 1 año",
+   "down_payment_pct": 50,
+   "installments": 12
+  },
+  {
+   "name": "CRÉDITO BANCARIO",
+   "down_payment_pct": 30,
+   "balance_on_delivery_pct": 70
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

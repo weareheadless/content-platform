@@ -11,5 +11,38 @@
  "discount": {
   "further": "Type A 0% (30/20/50), B 2% (35/35/30), C 4% (40/50/10), D 7% (60/30/10), E 10% (90/0/10)"
  },
- "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer and page images, 2026-12-18",
+ "payment_plans": [
+  {
+   "name": "Type A",
+   "discount_pct": 0,
+   "down_payment_pct": 30,
+   "balance_on_delivery_pct": 50
+  },
+  {
+   "name": "Type B",
+   "discount_pct": 2,
+   "down_payment_pct": 35,
+   "balance_on_delivery_pct": 30
+  },
+  {
+   "name": "Type C",
+   "discount_pct": 4,
+   "down_payment_pct": 40,
+   "balance_on_delivery_pct": 10
+  },
+  {
+   "name": "Type D",
+   "discount_pct": 7,
+   "down_payment_pct": 60,
+   "balance_on_delivery_pct": 10
+  },
+  {
+   "name": "Type E",
+   "discount_pct": 10,
+   "down_payment_pct": 90,
+   "balance_on_delivery_pct": 10
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

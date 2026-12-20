@@ -53,5 +53,78 @@
  ],
  "excluded": "24 Vendido, 3 Apartado (incl. PH 01), PH 02 Vendido: no penthouse available",
  "notes": "15 pages: floor plans plus one table row per unit with $ x m2 and price. Two rows (S-603 9,100,000; S-604 7,000,000) split their status and price onto separate lines in the text layer. The earlier benchmark used a page of an older version that showed status by colour only; this version states it.",
- "checked_by": "orchestrator, from the PDF text layer (every unit row tallied, split rows read by hand), 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer (every unit row tallied, split rows read by hand), 2026-12-18",
+ "units_extra": [
+  {
+   "unit": "S-101",
+   "interior_m2": 96.67,
+   "terrace_m2": 43.24
+  },
+  {
+   "unit": "S-102",
+   "interior_m2": 91.93,
+   "terrace_m2": 57.07
+  },
+  {
+   "unit": "S-103",
+   "interior_m2": 136.59,
+   "terrace_m2": 68.91
+  },
+  {
+   "unit": "S-201",
+   "interior_m2": 44.14,
+   "terrace_m2": 2.94
+  },
+  {
+   "unit": "S-202",
+   "interior_m2": 57.08,
+   "terrace_m2": 7.85
+  },
+  {
+   "unit": "S-203",
+   "interior_m2": 135.89,
+   "terrace_m2": 35.35
+  },
+  {
+   "unit": "S-303",
+   "interior_m2": 135.89,
+   "terrace_m2": 26.65
+  },
+  {
+   "unit": "S-501",
+   "interior_m2": 94.35,
+   "terrace_m2": 22.4
+  },
+  {
+   "unit": "S-701",
+   "interior_m2": 94.34,
+   "terrace_m2": 19.16
+  },
+  {
+   "unit": "S-1104",
+   "interior_m2": 62.55,
+   "terrace_m2": 10.21
+  },
+  {
+   "unit": "S-1105",
+   "interior_m2": 92.22,
+   "terrace_m2": 18.25
+  },
+  {
+   "unit": "S-1202",
+   "interior_m2": 92.22,
+   "terrace_m2": 18.25
+  },
+  {
+   "unit": "PH 01",
+   "interior_m2": 157.61,
+   "terrace_m2": 49.01
+  },
+  {
+   "unit": "PH 02",
+   "interior_m2": 157.61,
+   "terrace_m2": 49.01
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

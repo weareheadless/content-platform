@@ -24,5 +24,92 @@
  ],
  "excluded": "units 4 and 6 (VENDIDO, no price)",
  "notes": "Re-verified on the page image: 6 priced, uncoloured units (1, 2, 3, 5, 7, 8). Unit 8 ($184,481) is NOT marked sold: the text layer carries the legend word 'VENDIDO' but the unit's cell is not coloured, so a reader that infers sold from the legend text drops it. All units are 1 REC. 'Entrega: JULIO 2026' is a delivery date.",
- "checked_by": "sonnet hand check 2026-12-19"
+ "checked_by": "sonnet hand check 2026-12-19",
+ "units_extra": [
+  {
+   "unit": "1",
+   "interior_m2": 46.23,
+   "terrace_m2": 11.82,
+   "land_m2": 18.31,
+   "private_features": [
+    "private_pool",
+    "private_garden"
+   ]
+  },
+  {
+   "unit": "2",
+   "interior_m2": 46.23,
+   "terrace_m2": 13.88,
+   "land_m2": 24.7,
+   "private_features": [
+    "private_pool",
+    "private_garden"
+   ]
+  },
+  {
+   "unit": "3",
+   "interior_m2": 46.23,
+   "terrace_m2": 8.58,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "4",
+   "interior_m2": 46.23,
+   "terrace_m2": 8.58,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "5",
+   "interior_m2": 46.23,
+   "terrace_m2": 8.58,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "6",
+   "interior_m2": 46.23,
+   "terrace_m2": 8.58,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "7",
+   "interior_m2": 46.23,
+   "terrace_m2": 8.58,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "8",
+   "interior_m2": 46.23,
+   "terrace_m2": 8.58,
+   "private_features": [
+    "private_pool"
+   ]
+  }
+ ],
+ "payment_plans": [
+  {
+   "down_payment_pct": 30,
+   "balance_on_delivery_pct": 20
+  },
+  {
+   "down_payment_pct": 50,
+   "balance_on_delivery_pct": 10,
+   "discount_pct": 4
+  },
+  {
+   "down_payment_pct": 90,
+   "balance_on_delivery_pct": 10,
+   "discount_pct": 8
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

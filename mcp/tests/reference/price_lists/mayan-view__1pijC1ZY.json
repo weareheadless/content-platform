@@ -36,5 +36,74 @@
  ],
  "excluded": "Sold: A-2001, A-3002, B-2002, B-3001; Reserved: B-1002 (prices shown for reference)",
  "notes": "Sold units print a price; they must be excluded. 2 Bed Lock-Off counted as 2_bed. Immediate delivery. No date printed.",
- "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18",
+ "units_extra": [
+  {
+   "unit": "A-1001",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "A-2001",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "A-2002",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "A-3001",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "A-3002",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "A-4002",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "B-1001",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "B-1002",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "B-2001",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "B-3002",
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "B-4002",
+   "private_features": [
+    "private_pool"
+   ]
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

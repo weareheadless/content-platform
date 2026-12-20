@@ -66,5 +66,85 @@
   "further": "3% / 6% / 11% for the 30-40-30, 70-30 and 100% payment columns"
  },
  "notes": "HARD CASE: the 'Precio de Lista' column is struck through on the page (visible only in the image). Current asking price = the '20% Enganche 80% Entrega' column, which is exactly 80% of the struck list price. A text-only read that takes the highest column returns the struck price. Unit 302 is offered as 2 Rec or 3 Rec (111 m2 either way). No date printed.",
- "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18"
+ "checked_by": "orchestrator, from the PDF text layer and page image, 2026-12-18",
+ "units_extra": [
+  {
+   "unit": "101",
+   "interior_m2": 44,
+   "private_features": [
+    "private_garden",
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "102",
+   "interior_m2": 36,
+   "private_features": [
+    "private_garden",
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "103",
+   "interior_m2": 39,
+   "private_features": [
+    "private_garden",
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "201",
+   "interior_m2": 44,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "202",
+   "interior_m2": 36
+  },
+  {
+   "unit": "203",
+   "interior_m2": 38
+  },
+  {
+   "unit": "301",
+   "interior_m2": 44,
+   "private_features": [
+    "private_pool"
+   ]
+  },
+  {
+   "unit": "401",
+   "interior_m2": 45
+  }
+ ],
+ "payment_plans": [
+  {
+   "down_payment_pct": 20,
+   "balance_on_delivery_pct": 80
+  },
+  {
+   "down_payment_pct": 30,
+   "balance_on_delivery_pct": 30,
+   "discount_pct": 3
+  },
+  {
+   "down_payment_pct": 70,
+   "balance_on_delivery_pct": 30,
+   "discount_pct": 6
+  },
+  {
+   "down_payment_pct": 100,
+   "discount_pct": 11
+  }
+ ],
+ "other_costs": [
+  {
+   "kind": "reservation",
+   "amount": 50000,
+   "currency": "MXN"
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }

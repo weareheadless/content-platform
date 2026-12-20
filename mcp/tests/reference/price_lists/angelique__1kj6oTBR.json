@@ -68,5 +68,116 @@
     }
    ]
   }
- ]
+ ],
+ "units_extra": [
+  {
+   "unit": "01",
+   "interior_m2": 47.14,
+   "terrace_m2": 25.78,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "02",
+   "interior_m2": 39.69,
+   "terrace_m2": 29.63,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "03",
+   "interior_m2": 38.2,
+   "terrace_m2": 16.64,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "05",
+   "interior_m2": 39.69,
+   "terrace_m2": 39.24,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "101",
+   "interior_m2": 53.42,
+   "terrace_m2": 12,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "102",
+   "interior_m2": 40.39,
+   "terrace_m2": 9.53,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "105",
+   "interior_m2": 40.39,
+   "terrace_m2": 9.53,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "106",
+   "interior_m2": 53.42,
+   "terrace_m2": 12,
+   "private_features": [
+    "plunge_pool"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "201",
+   "interior_m2": 87.96,
+   "terrace_m2": 23.18,
+   "private_features": [
+    "private_rooftop"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "202",
+   "interior_m2": 74.35,
+   "terrace_m2": 12.27,
+   "private_features": [
+    "private_rooftop"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "205",
+   "interior_m2": 74.35,
+   "terrace_m2": 12.27,
+   "private_features": [
+    "private_rooftop"
+   ],
+   "land_m2": null
+  },
+  {
+   "unit": "206",
+   "interior_m2": 87.96,
+   "terrace_m2": 23.18,
+   "private_features": [
+    "private_rooftop"
+   ],
+   "land_m2": null
+  }
+ ],
+ "extras_checked_by": "sonnet-hand-check-2026-12-20"
 }
