@@ -3113,6 +3113,11 @@ def apply_printed_extras(result: dict, units: list[dict],
     ``payment_plans`` and ``other_costs`` on the result only when non-empty, and
     records the number of dropped values in the notes.
     """
+    raw_answer = {
+        "unit_details": result.get("unit_details"),
+        "payment_plans": result.get("payment_plans"),
+        "other_costs": result.get("other_costs"),
+    }
     details, d1 = _sanitize_unit_details(result.pop("unit_details", None), source_text)
     plans, d2 = _sanitize_payment_plans(result.get("payment_plans"), source_text)
     costs, d3 = _sanitize_other_costs(result.get("other_costs"), source_text)
@@ -3136,11 +3141,20 @@ def apply_printed_extras(result: dict, units: list[dict],
         result["notes"] = (
             f"{notes} | payment plan stages not summing to 100, kept as printed: "
             f"{', '.join(off)}").strip(" |")
+    result.pop("extras_unverified", None)
     if dropped:
         notes = (result.get("notes") or "").strip()
         result["notes"] = (
             f"{notes} | printed extras: {dropped} value(s) dropped, quote or "
             f"number not verified").strip(" |")
+        # Keep the model's own extras answer, unverified and never served, so a
+        # later fix to the check can re-verify it against the stored text with
+        # no second read (2026-12-20: the same list gave quotes that verified
+        # 39/39 on one call and 14/39 on the next).
+        result["extras_unverified"] = {
+            key: value for key, value in raw_answer.items()
+            if isinstance(value, list) and value
+        } or None
     return units
 
 
@@ -3177,6 +3191,8 @@ def encode_type_ranges(data: dict | None) -> str | None:
     for key in ("payment_plans", "other_costs", "type_extras"):
         if isinstance(data.get(key), list) and data[key]:
             envelope[key] = data[key]
+    if isinstance(data.get("extras_unverified"), dict) and data["extras_unverified"]:
+        envelope["extras_unverified"] = data["extras_unverified"]
     if data.get("status_needs_image") is True:
         # The statuses are colour-only and no image read supplied them: the
         # sold/reserved split of this list is unproven.

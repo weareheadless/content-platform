@@ -103,6 +103,19 @@ class ExtrasVerification(unittest.TestCase):
         self.assertNotIn("other_costs", result)
         self.assertIn("printed extras:", result["notes"])
         self.assertIn("dropped", result["notes"])
+        # The model's own answer is kept, unverified, for a free re-check later.
+        kept = result["extras_unverified"]
+        self.assertEqual(kept["unit_details"], [bad_quote, bad_number])
+        self.assertEqual(kept["payment_plans"][0]["quote"], "no such text 30%")
+        envelope = json.loads(price_sqm.encode_type_ranges(result))
+        self.assertEqual(envelope["extras_unverified"], kept)
+
+    def test_nothing_unverified_when_all_extras_verify(self):
+        detail = GOOD_DETAIL[:6] + [None, None, None] + GOOD_DETAIL[9:]
+        result = _run(_answer(unit_details=[detail], payment_plans=[PLAN],
+                              other_costs=[COST]))
+        self.assertNotIn("dropped", result["notes"])
+        self.assertNotIn("extras_unverified", result)
 
     def test_feature_needs_keyword_and_vocabulary(self):
         quote = "interior 60.5 m2, terraza 20 m2"
