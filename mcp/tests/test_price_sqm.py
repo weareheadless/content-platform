@@ -845,7 +845,7 @@ class CallLlmJsonEscalationTest(unittest.TestCase):
 
 
 class PriceDataBudgetTest(unittest.TestCase):
-    """A dense price list needs room to answer: 8000 -> 16000 -> 32000.
+    """A dense price list needs room to answer: 32000 -> 64000.
 
     An answer that is still empty at the top budget is an UNREAD sheet, not a
     sheet without a price: it must not be stored as "no price".
@@ -882,7 +882,7 @@ class PriceDataBudgetTest(unittest.TestCase):
                  mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
                 result = price_sqm.extract_price_data("Tulum Dev", str(pl), [])
 
-        self.assertEqual(budgets, [8000, 16000, 32000])
+        self.assertEqual(budgets, [32000, 64000])
         self.assertIsNotNone(result)
         self.assertIn(price_sqm.UNITS_TRUNCATED_MARKER, result["notes"])
         # No per-m² figure from a partial answer, and no "no price" claim.

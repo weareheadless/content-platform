@@ -999,9 +999,13 @@ UNITS_TRUNCATED_MARKER = "units_truncated"
 # Output budget for the price-data prompt, the densest answer in the catalogue
 # (a unit row per priced unit). Reasoning tokens count against max_tokens, so a
 # sheet that yields nothing at 4000 needs a higher floor and more headroom:
-# _call_llm_json escalates 1x -> 2x -> 4x, i.e. 8000 -> 16000 -> 32000 here.
-# Other _call_llm_json callers keep their own (smaller) budgets.
-PRICE_DATA_MAX_TOKENS = 8000
+# _call_llm_json escalates 1x -> 2x, capped at LLM_JSON_MAX_OUTPUT_TOKENS, i.e.
+# 32000 -> 64000 here. Providers bill generated tokens, not the cap, so a high
+# floor costs nothing on a short list; a low floor paid for every empty answer
+# below it (2026-12-20: 16 of 36 reference lists needed more than 8000, and empty
+# answers were ~45% of open-design spend). Other callers keep smaller budgets.
+PRICE_DATA_MAX_TOKENS = 32000
+LLM_JSON_MAX_OUTPUT_TOKENS = 64000
 
 
 def _reject_invented_psqm(result: dict, text: str,
@@ -1266,7 +1270,7 @@ def extract_price_data(dev_name: str, price_list_path: str,
         # can leave the document for the next run instead of storing it.
         log.warning(
             "price list not read: answer truncated at the top output budget "
-            f"({PRICE_DATA_MAX_TOKENS * 4} tokens) for {dev_name} "
+            f"({LLM_JSON_MAX_OUTPUT_TOKENS} tokens) for {dev_name} "
             f"({price_list_path})"
         )
         result = {
@@ -2034,7 +2038,12 @@ def _call_llm_json(prompt: str, max_tokens: int = 4000,
         return None
 
     exhausted_at_length = False
-    for attempt, budget in enumerate([max_tokens, max_tokens * 2, max_tokens * 4]):
+    budgets = []
+    for candidate in (max_tokens, max_tokens * 2, max_tokens * 4):
+        candidate = min(candidate, max(max_tokens, LLM_JSON_MAX_OUTPUT_TOKENS))
+        if candidate not in budgets:
+            budgets.append(candidate)
+    for attempt, budget in enumerate(budgets):
         try:
             content, finish = extractor.chat_completion(
                 messages=[{"role": "user", "content": prompt}],

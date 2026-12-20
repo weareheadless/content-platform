@@ -23,8 +23,26 @@ class OutputCeilingTest(unittest.TestCase):
             name="gateway", base_url="https://gateway.test/v1",
             api_key="k", model="deepseek-v4.1-flash")]
 
+    def test_other_providers_are_not_retried_at_the_ceiling(self):
+        # 2026-12-20: on open-design the ceiling retry was a second billed empty
+        # answer; only opencode answers at a smaller budget.
+        calls = []
+
+        def post(url, json=None, **kwargs):
+            calls.append(json["max_tokens"])
+            return _response("")
+
+        provider = llm_chain.Provider(
+            name="open-design", base_url="https://gateway.test/v1",
+            api_key="k", model="deepseek-v4.1-flash")
+        with mock.patch.object(llm_chain.requests, "post", side_effect=post):
+            with self.assertRaises(llm_chain.LLMUnavailable):
+                llm_chain.chat(messages=[{"role": "user", "content": "hi"}],
+                               payload={"max_tokens": 32000}, providers=[provider])
+        self.assertEqual(calls, [32000])
+
     def test_an_empty_answer_at_a_large_budget_is_retried_at_the_ceiling(self):
-        # Measured 2026-12-14: a gateway answers at 4,000 and returns an empty
+        # Measured 2026-12-14: opencode answers at 4,000 and returns an empty
         # body at 32,000 although the model's own limit is larger.
         calls = []
 
@@ -36,9 +54,11 @@ class OutputCeilingTest(unittest.TestCase):
         with mock.patch.object(llm_chain.requests, "post", side_effect=post):
             response, provider = llm_chain.chat(
                 messages=[{"role": "user", "content": "hi"}],
-                payload={"max_tokens": 32000}, providers=self.providers())
+                payload={"max_tokens": 32000}, providers=[llm_chain.Provider(
+                    name="opencode", base_url="https://gateway.test/v1",
+                    api_key="k", model="deepseek-v4.1-flash")])
 
-        self.assertEqual(provider.name, "gateway")
+        self.assertEqual(provider.name, "opencode")
         self.assertEqual(llm_chain.content_of(response), "ok")
         self.assertEqual(calls, [32000, llm_chain.output_ceiling()])
 

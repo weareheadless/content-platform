@@ -292,7 +292,10 @@ def chat(
         body["messages"] = messages
         attempted = [body]
         requested = body.get("max_tokens")
-        if isinstance(requested, int) and requested > ceiling:
+        # Only opencode answers at a smaller budget after an empty one; on other
+        # providers the retry was a second billed empty answer (2026-12-20).
+        if (provider.name == "opencode" and isinstance(requested, int)
+                and requested > ceiling):
             attempted.append({**body, "max_tokens": ceiling})
         for attempt in attempted:
             try:
