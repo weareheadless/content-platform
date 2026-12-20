@@ -474,12 +474,9 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
     if not has_text and not (local_path and Path(local_path).exists()):
         # Nothing to read: no text file AND no PDF for the vision fallback.
         return None
-    extra_docs = [
-        (d.get("doc_type"), d.get("text_path"))
-        for d in db.get_documents(slug)
-        if d.get("doc_type") in price_sqm.EXTRA_SIZE_DOC_TYPES
-        and d.get("text_path") and Path(d["text_path"]).exists()
-    ]
+    # One reading per document: sibling documents are not passed to the price
+    # reader (plan §3).
+    extra_docs: list = []
     needs_range = force or needs_price_range(slug, doc)
     needs_sqm = force or force_sqm or needs_price_sqm(slug, doc)
     if not (needs_range or needs_sqm):
@@ -569,14 +566,7 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
             # re-attempted next run instead of being skipped forever.
             src_text = (Path(text_path).read_text(encoding="utf-8", errors="ignore")
                         if text_path and Path(text_path).exists() else "")
-            extra_texts = []
-            for _doc_type, extra_path in extra_docs:
-                try:
-                    extra_texts.append(Path(extra_path).read_text(
-                        encoding="utf-8", errors="ignore"))
-                except Exception:
-                    pass
-            source_texts = [src_text, *extra_texts]
+            source_texts = [src_text]
             has_p = any(price_sqm._text_has_price_markers(value)
                         for value in source_texts)
             has_s = any(price_sqm._text_has_size_markers(value)

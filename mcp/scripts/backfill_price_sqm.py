@@ -183,22 +183,6 @@ def _is_already_read(doc: dict, reader: str, force: bool) -> bool:
     return _stored_reader(existing) == reader_label(reader)
 
 
-def _extra_docs_for_dev(dev_slug: str) -> list[tuple[str, str]]:
-    """Extra docs that may carry unit sizes (m²) for the text reader."""
-    try:
-        docs = db.get_documents(dev_slug)
-    except Exception:
-        return []
-    extra: list[tuple[str, str]] = []
-    for doc in docs:
-        doc_type = doc.get("doc_type_override") or doc.get("doc_type")
-        text_path = doc.get("text_path")
-        if (doc_type in price_sqm.EXTRA_SIZE_DOC_TYPES
-                and text_path and Path(text_path).exists()):
-            extra.append((doc_type, text_path))
-    return extra
-
-
 def read_document(doc: dict, reader: str,
                   extra_docs_cache: dict | None = None) -> dict | None:
     """Run the selected reader for one document."""
@@ -227,11 +211,9 @@ def read_document(doc: dict, reader: str,
     text_path = doc.get("text_path")
     if not text_path or not Path(text_path).exists():
         text_path = ""
-    cache = extra_docs_cache if extra_docs_cache is not None else {}
-    if slug not in cache:
-        cache[slug] = _extra_docs_for_dev(slug)
+    # One reading per document: sibling documents are not passed to the reader.
     return price_sqm._extract_price_sqm_with_fallback(
-        dev_name, slug, text_path, cache[slug],
+        dev_name, slug, text_path, [],
         pdf_path=local_path, drive_file_id=drive_file_id,
     )
 
@@ -471,21 +453,8 @@ def backfill_sizes_dev(dev: dict, force: bool = False) -> int:
     slug = dev["slug"]
     done = 0
     docs = db.get_documents(slug)
-    extra_texts = []
-    extra_priority = {"brochure": 0, "availability_map": 1, "technical_specs": 2}
-    extra_docs = sorted(
-        (extra for extra in docs
-         if extra.get("doc_type") in extra_priority
-         and extra.get("text_path")
-         and Path(extra["text_path"]).exists()),
-        key=lambda extra: extra_priority[extra["doc_type"]],
-    )
-    for extra in extra_docs:
-        try:
-            extra_texts.append(Path(extra["text_path"]).read_text(
-                encoding="utf-8", errors="ignore"))
-        except OSError:
-            continue
+    # One reading per document: a size range comes from the price list itself.
+    extra_texts: list[str] = []
 
     for doc in docs:
         if doc.get("doc_type") != "price_list":

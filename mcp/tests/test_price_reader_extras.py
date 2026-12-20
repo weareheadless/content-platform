@@ -85,14 +85,18 @@ class ExtrasVerification(unittest.TestCase):
         self.assertEqual(env["payment_plans"][0]["quote"], PLAN["quote"])
         self.assertEqual(env["other_costs"][0]["kind"], "closing")
 
-    def test_unverified_quote_or_number_drops_to_null_and_is_counted(self):
-        bad_quote = ["A-1", None, 60.5, None, None, None, None, None, None,
-                     "interior 99 m2 invented"]
+    def test_number_not_in_the_document_drops_to_null_and_is_counted(self):
+        # The only check (plan §9): a number the model gives must appear in the
+        # document. The quote is stored as given, unchecked.
+        bad_quote = ["A-1", None, 99, None, None, None, None, None, None,
+                     "interior 60.5 m2"]
         bad_number = ["A-2", None, 61, 19, None, None, None, None, None,
                       "interior 60.5 m2, terraza 20 m2"]
+        bad_plan = {"name": "Z", "stages": [{"pct": 77, "when": "signing"}],
+                    "discount_pct": 88, "quote": "no such text"}
         result = _run(_answer(
             unit_details=[bad_quote, bad_number],
-            payment_plans=[{**PLAN, "quote": "no such text 30%"}],
+            payment_plans=[bad_plan],
             other_costs=[{**COST, "pct": 7}]))
         for unit in result["units"]:
             for key in ("interior_m2", "terrace_m2", "land_m2",
@@ -106,7 +110,7 @@ class ExtrasVerification(unittest.TestCase):
         # The model's own answer is kept, unverified, for a free re-check later.
         kept = result["extras_unverified"]
         self.assertEqual(kept["unit_details"], [bad_quote, bad_number])
-        self.assertEqual(kept["payment_plans"][0]["quote"], "no such text 30%")
+        self.assertEqual(kept["payment_plans"][0]["quote"], "no such text")
         envelope = json.loads(price_sqm.encode_type_ranges(result))
         self.assertEqual(envelope["extras_unverified"], kept)
 
@@ -117,13 +121,18 @@ class ExtrasVerification(unittest.TestCase):
         self.assertNotIn("dropped", result["notes"])
         self.assertNotIn("extras_unverified", result)
 
-    def test_feature_needs_keyword_and_vocabulary(self):
+    def test_features_come_from_the_fixed_vocabulary(self):
         quote = "interior 60.5 m2, terraza 20 m2"
         row = ["A-1", None, 60.5, None, None,
-               ["private_pool", "helipad", "parking_spaces:2"], None, None, None, quote]
+               ["private_pool", "helipad", "parking_spaces:2", "parking_spaces:9"],
+               None, None, None, quote]
         result = _run(_answer(unit_details=[row]))
         self.assertEqual(result["units"][0]["interior_m2"], 60.5)
-        self.assertNotIn("private_features", result["units"][0])
+        # unknown words and a parking count that is not in the document drop
+        self.assertEqual(result["units"][0]["private_features"],
+                         ["private_pool", "parking_spaces:2"])
+        self.assertIn("2 value(s) dropped", result["notes"])
+        self.assertEqual(result["units"][0]["quote"], quote)  # stored unchecked
 
     def test_vision_only_keeps_quoted_values_marked_image(self):
         result = _run(_answer(unit_details=[GOOD_DETAIL[:6] + [None, None, None,
@@ -134,7 +143,7 @@ class ExtrasVerification(unittest.TestCase):
         no_quote = _run(_answer(unit_details=[["A-1", None, 60.5, None, None,
                                                None, None, None, None, None]]),
                         text=None)
-        self.assertNotIn("interior_m2", no_quote["units"][0])
+        self.assertEqual(no_quote["units"][0]["interior_m2"], 60.5)  # as read
 
     def test_existing_figures_unchanged(self):
         plain = _run(_answer())
@@ -256,7 +265,7 @@ class ScorerTypeLevelAndReferences(unittest.TestCase):
                     set(entry) - {"unit", "type"}, set(scorer._EXTRA_UNIT_KEYS))
                 for feature in entry.get("private_features") or []:
                     self.assertTrue(
-                        feature in price_sqm.PRIVATE_FEATURE_KEYWORDS
+                        feature in price_sqm.PRIVATE_FEATURES
                         or feature.startswith("parking_spaces:"), feature)
             for plan in ref.get("payment_plans", []):
                 self.assertLessEqual(set(plan), {"name", "stages", "discount_pct"})
@@ -301,22 +310,6 @@ Todas las unidades cuentan con alberca privada
         self.assertNotIn("area_m2_extra", result["units"][0])
         self.assertEqual(result["units"][0]["area_m2"], 88.11)
 
-    def test_header_after_row_or_missing_fragment_is_rejected(self):
-        row = "1 | 1 | 46.23 | 11.82 | 11.75 | 18.31 | 88.11"
-        table_only = self.KAIROS.split("PRIVATE POOL")[0]
-        for quote in (f"{row} | ALBERCA", "ALBERCA | 9 | 9 | 9 | 9"):
-            result = self._read(table_only, unit_details=[
-                ["1", None, None, None, None, ["private_pool"], None, None,
-                 None, quote]])
-            self.assertNotIn("private_features", result["units"][0], quote)
-            self.assertIn("dropped", result["notes"])
-
-    def test_amenity_line_cannot_stand_for_a_unit(self):
-        result = self._read(self.KAIROS, unit_details=[
-            ["1", None, None, None, None, ["private_pool"], None, None, None,
-             "PRIVATE POOL AND TERRACE"]])
-        self.assertNotIn("private_features", result["units"][0])
-
     def test_all_units_statement_is_stored_once_not_copied(self):
         result = self._read(self.KAIROS, unit_details=[
             [None, "all", None, None, None, ["private_pool"], None, None, None,
@@ -326,11 +319,11 @@ Todas las unidades cuentan con alberca privada
             "quote": "Todas las unidades cuentan con alberca privada"}])
         for unit in result["units"]:
             self.assertNotIn("private_features", unit)
-        # not universal, or an area on an "all" row: dropped
+        # an area on an "all" row is dropped (features and HOA only)
         bad = self._read(self.KAIROS, unit_details=[
             [None, "all", 50, None, None, ["private_pool"], None, None, None,
              "PRIVATE POOL AND TERRACE"]])
-        self.assertNotIn("type_extras", bad)
+        self.assertNotIn("interior_m2", bad["type_extras"][0])
 
     def test_type_level_fragments_across_table_cells(self):
         text = ("# Townhome de 3 Habitaciones\n**PRECIO $ 5,967,000 MXN**\n"
@@ -416,10 +409,10 @@ class ExtrasRound3(unittest.TestCase):
         stages = result["payment_plans"][0]["stages"]
         self.assertEqual([(s["pct"], s["when"]) for s in stages],
                          [(30, "signing"), (40, "other"), (20, "delivery")])
-        self.assertNotIn("label", stages[2])
+        self.assertEqual(stages[2]["label"], "Invented")  # label kept as given
         self.assertIn("stages not summing to 100", result["notes"])
         self.assertIn("X=90", result["notes"])
-        self.assertIn("dropped", result["notes"])  # 99 not in quote, label Invented
+        self.assertIn("dropped", result["notes"])  # 99 is not in the document
 
     def test_legacy_shape_converted_and_old_envelope_decodable(self):
         text = "30% enganche 70% entrega"

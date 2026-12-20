@@ -43,7 +43,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-22"
+PRICE_READER_VERSION = "2026-12-23"
 
 
 def _has_any_value(pps: dict) -> bool:
@@ -1069,8 +1069,16 @@ Answer exactly these questions from this document:
      counts: a unit with no separate bedroom (studio, estudio, loft, suite,
      0 recámaras) is "studio"; a bedroom count gives the n_bed type. Unit and plan
      codes count too: LO or LOFT is "studio", ST or STUDIO is "studio"; PH, PH-1, PH-2,
-     PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". Never supply a
-     type the document does not print or state: when nothing on the document tells
+     PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". A unit's type is only what the document prints for that
+     unit: a bedroom count (a recámaras / bedrooms / BR / REC column or "2 REC"),
+     "studio"/"estudio"/"loft", "penthouse"/"PH", "villa"/"house"/"townhouse"/"lot".
+     NEVER decide a type from the floor or level (top floor, roof, "N4"), from the
+     size or price, from the position in the building, or from a model or plan name
+     that carries no bedroom count ("SMART 60", "SMART 60 MINI", "Tipo C", "Zenit",
+     "Aurora", "Eclipse"): such a unit is "unknown", even when its siblings with a
+     printed count are typed. When the document has a bedroom-count column, that count
+     gives the n_bed type, even for a top-floor unit, unless the row itself is
+     labelled penthouse/PH. When nothing printed tells
      the type, use "unknown" (the unit is still transcribed);
    - price: the FULL LIST PRICE for that unit as a plain number in the document's
      currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
@@ -1204,7 +1212,7 @@ DOCUMENT TEXT:
 
 
 def extract_price_data(dev_name: str, price_list_path: str,
-                       extra_doc_paths: list[tuple[str, str]] | None = None,
+                       extra_doc_paths: list[tuple[str, str]] | None = None,  # ignored
                        dev_slug: str | None = None,
                        drive_file_id: str | None = None) -> dict | None:
     """Send a price list to the LLM and ask it to transcribe:
@@ -1236,15 +1244,15 @@ def extract_price_data(dev_name: str, price_list_path: str,
     if len(text) < 50:
         return None
 
+    # One reading per document (plan §3): the model sees, and every quote and
+    # number is verified against, THIS document's text only. ``extra_doc_paths``
+    # (brochures, specs, maps of the same development) used to be appended to
+    # the prompt and to the text quotes were checked against, so a sibling's
+    # prices, areas, plans, extras and scope were credited to this file
+    # (2026-12-20 hand check: buongiorno, baikal, akua-reserve, alba, aldea-om).
+    # The argument is kept so callers keep working; it is ignored.
     extra_texts: list[str] = []
-    for _dt, xp in (extra_doc_paths or []):
-        if xp and Path(xp).exists():
-            try:
-                extra_texts.append(Path(xp).read_text(encoding="utf-8", errors="ignore"))
-            except Exception:
-                pass
-
-    source_text = text + "\n\n" + "\n\n".join(extra_texts)
+    source_text = text
     prompt = PRICE_DATA_PROMPT.format(
         dev_name=dev_name,
         text=_bounded_text(source_text),
@@ -1508,8 +1516,16 @@ Answer exactly these questions from the pages:
      counts: a unit with no separate bedroom (studio, estudio, loft, suite,
      0 recámaras) is "studio"; a bedroom count gives the n_bed type. Unit and plan
      codes count too: LO or LOFT is "studio", ST or STUDIO is "studio"; PH, PH-1, PH-2,
-     PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". Never supply a
-     type the pages do not print or state: when nothing on the pages tells
+     PH 1 Rec + RT, Pent house and Penthouse are all "penthouse". A unit's type is only what the pages prints for that
+     unit: a bedroom count (a recámaras / bedrooms / BR / REC column or "2 REC"),
+     "studio"/"estudio"/"loft", "penthouse"/"PH", "villa"/"house"/"townhouse"/"lot".
+     NEVER decide a type from the floor or level (top floor, roof, "N4"), from the
+     size or price, from the position in the building, or from a model or plan name
+     that carries no bedroom count ("SMART 60", "SMART 60 MINI", "Tipo C", "Zenit",
+     "Aurora", "Eclipse"): such a unit is "unknown", even when its siblings with a
+     printed count are typed. When the pages has a bedroom-count column, that count
+     gives the n_bed type, even for a top-floor unit, unless the row itself is
+     labelled penthouse/PH. When nothing printed tells
      the type, use "unknown" (the unit is still transcribed);
    - price: the FULL LIST PRICE for that unit as a plain number in the document's
      currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
@@ -2637,29 +2653,22 @@ def _reader_currency(value) -> str | None:
 
 # ── Printed extras (areas split, private features, HOA, plans, other costs) ──
 #
-# Filled ONLY when the document prints them; never inferred or summed. Each
-# entry carries a verbatim quote. With source text the quote must appear in it
-# and every number must appear in that quote; a value that fails is dropped to
-# null and counted in the notes. On the vision path with no text to check
-# against, an entry needs its quote and is kept as read from the image (the
-# result's ``input`` says so, as for the unit rows). These never feed type
-# ranges, sizes, current_prices or the catalog checks.
+# Filled ONLY when the document prints them; never inferred or summed. The one
+# check (plan §9): each number the model gives must appear in the document's own
+# text; a value that fails is dropped to null and counted in the notes, and the
+# model's answer is kept in ``extras_unverified``. The quote is stored as given.
+# On a vision read with no text, numbers are kept as read from the image (the
+# result's ``input`` says so). These never feed type ranges, sizes,
+# current_prices or the catalog checks.
 
 UNIT_DETAIL_FIELDS = ("unit", "type", "interior_m2", "terrace_m2", "land_m2",
                       "private_features", "hoa_amount", "hoa_currency",
                       "hoa_period", "quote")
 
-# Fixed vocabulary of private features, each gated by words the quote must hold.
-PRIVATE_FEATURE_KEYWORDS = {
-    "private_pool": re.compile(r"pool|alberca|piscina", re.I),
-    "plunge_pool": re.compile(r"plunge|chapoteadero|jacuzzi|splash", re.I),
-    "private_rooftop": re.compile(r"roof|azotea|terraza", re.I),
-    "rooftop_rights": re.compile(r"roof|azotea|derechos", re.I),
-    "private_garden": re.compile(r"garden|jard[ií]n", re.I),
-    "storage": re.compile(r"storage|bodega|almac", re.I),
-}
+# Fixed vocabulary of private features; a word outside it is dropped.
+PRIVATE_FEATURES = ("private_pool", "plunge_pool", "private_rooftop",
+                    "rooftop_rights", "private_garden", "storage")
 _PARKING_FEATURE = re.compile(r"^parking_spaces:(\d{1,2})$")
-_PARKING_KEYWORDS = re.compile(r"parking|estacionamiento|caj[oó]n|cajones", re.I)
 HOA_PERIODS = ("month", "year", "quarter", "per_m2_month")
 COST_KINDS = ("closing", "notary", "trust", "deposit", "reservation", "other")
 
@@ -2733,62 +2742,15 @@ PRICE_DATA_PROMPT = _with_extras(PRICE_DATA_PROMPT)
 _VISION_PRICE_DATA_PROMPT = _with_extras(_VISION_PRICE_DATA_PROMPT)
 
 
-def _fold_for_quote(value) -> str:
-    """Casefolded, pipe-free, single-spaced text for quote matching."""
-    return re.sub(r"\s+", " ", str(value or "").replace("|", " ")).strip().casefold()
-
-
-_QUOTE_SPLIT = re.compile(r"\||…|\.\.\.|\n")
-MAX_QUOTE_FRAGMENTS = 4
-
-
-@functools.lru_cache(maxsize=4)
-def _folded_source(source_text: str) -> str:
-    return _fold_for_quote(source_text)
-
-
-def _extras_quote(quote, source_text: str | None) -> str | None:
-    """The quote when it is usable.
-
-    Non-empty and, with a source text, made of at most four exact fragments in
-    reading order. A fragment is the longest run of the quote's cells (split on
-    ``|``, an ellipsis or a line break) that is printed contiguously, so a
-    table row quoted with its pipes is one fragment and ``column header | row``
-    is two. Every fragment must be at least two characters and appear verbatim.
-    """
-    if not isinstance(quote, str) or not quote.strip():
-        return None
-    if source_text is None:
-        return quote.strip()
-    cells = [_fold_for_quote(part) for part in _QUOTE_SPLIT.split(quote)]
-    cells = [cell for cell in cells if cell]
-    if not cells:
-        return None
-    haystack = _folded_source(source_text)
-    position = 0
-    fragments = 0
-    current = cells[0]
-    for cell in cells[1:] + [None]:
-        if cell is not None:
-            joined = f"{current} {cell}"
-            if haystack.find(joined, position) >= 0:
-                current = joined
-                continue
-        found = haystack.find(current, position)
-        if found < 0 or len(current) < 2:
-            return None
-        position = found
-        fragments += 1
-        if fragments > MAX_QUOTE_FRAGMENTS:
-            return None
-        current = cell
-    return quote.strip()
-
-
-def _extras_number(value, quote: str | None, source_text: str | None, *,
+def _extras_number(value, source_text: str | None, *,
                    allow_zero: bool = False) -> float | None:
-    """A printed number: valid, and (with source text) present in the quote."""
-    if quote is None or value is None or isinstance(value, bool):
+    """A printed number: valid and, with source text, present in the document.
+
+    The only check on the extras (plan §9): a number the model gives must appear
+    in the document's own text. On a vision read there is no text, so the number
+    is kept as read from the image. The quote is stored as the model gave it.
+    """
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, str):
         value = _unit_price(value)
@@ -2797,9 +2759,14 @@ def _extras_number(value, quote: str | None, source_text: str | None, *,
     if number is None:
         return None
     if source_text is not None and not _number_appears_in_text(
-            number, _numbers_in_text(quote)):
+            number, _numbers_in_text(source_text)):
         return None
     return number
+
+
+def _quote_text(quote) -> str | None:
+    """The model's quote as given (unchecked), or None when blank."""
+    return quote.strip() if isinstance(quote, str) and quote.strip() else None
 
 
 def normalize_unit_detail_rows(rows) -> list[dict]:
@@ -2818,58 +2785,22 @@ def normalize_unit_detail_rows(rows) -> list[dict]:
     return out
 
 
-_UNIVERSAL_WORD = re.compile(
-    r"\b(?:todas?|todos|all|every|each|cada|ambos|both)\b", re.I)
-
-
-def _row_backs_unit(label: str | None, quote: str) -> bool:
-    """True when a quote is that unit's row: it names the unit or holds a row of
-    figures (3 numbers), so a community amenity line cannot stand for a unit."""
-    if label:
-        key = _fold_for_quote(label).replace(" ", "")
-        if len(key) >= 2 and key in _fold_for_quote(quote).replace(" ", ""):
-            return True
-    return len(_numbers_in_text(quote)) >= 3
-
-
-def _verified_features(raw, quote: str | None, source_text: str | None, *,
-                       label: str | None = None,
-                       scope: str = "unit") -> tuple[list[str], int]:
-    """Vocabulary features the quote supports.
-
-    The quote must hold the feature word (a unit/type name, or the column header
-    when the quote joins ``header | row``) and, with a source text, be backed:
-    a unit entry's quote is that unit's row (its label or a row of figures), an
-    ``all`` entry's quote states a universal ("todas las unidades..."), a type
-    entry needs only the word. parking_spaces:<n> needs <n> in the quote.
-    """
+def _vocabulary_features(raw, source_text: str | None) -> tuple[list[str], int]:
+    """Features from the fixed vocabulary; parking needs its count in the text."""
     if raw is None:
         return [], 0
     if isinstance(raw, str):
         raw = [raw]
     if not isinstance(raw, (list, tuple)):
         return [], 1
-    backed = quote is not None and (
-        source_text is None
-        or (scope == "all" and bool(_UNIVERSAL_WORD.search(quote)))
-        or (scope == "type")
-        or (scope == "unit" and _row_backs_unit(label, quote)))
     kept: list[str] = []
     dropped = 0
     for item in raw:
         name = str(item or "").strip().lower()
-        ok = False
-        if backed:
-            if name in PRIVATE_FEATURE_KEYWORDS:
-                ok = (source_text is None
-                      or bool(PRIVATE_FEATURE_KEYWORDS[name].search(quote)))
-            else:
-                match = _PARKING_FEATURE.match(name)
-                if match:
-                    ok = source_text is None or (
-                        bool(_PARKING_KEYWORDS.search(quote))
-                        and _number_appears_in_text(
-                            float(match.group(1)), _numbers_in_text(quote)))
+        ok = name in PRIVATE_FEATURES
+        match = _PARKING_FEATURE.match(name)
+        if match:
+            ok = _extras_number(float(match.group(1)), source_text) is not None
         if ok and name not in kept:
             kept.append(name)
         elif not ok:
@@ -2878,40 +2809,37 @@ def _verified_features(raw, quote: str | None, source_text: str | None, *,
 
 
 def _sanitize_unit_details(raw, source_text: str | None) -> tuple[list[dict], int]:
-    """Verified unit/type/all detail entries and how many values were dropped.
+    """Unit/type/all detail entries and how many values were dropped.
 
     A row with unit null and type "all" is a statement covering every unit: it
     is kept once as ``{"applies_to": "all", ...}`` (features and HOA only, never
-    areas) and is never copied onto the unit rows.
+    areas) and is never copied onto the unit rows. The only check is that each
+    number appears in the document; the quote is kept as given.
     """
     entries: list[dict] = []
     dropped = 0
     for row in normalize_unit_detail_rows(raw):
-        quote = _extras_quote(row.get("quote"), source_text)
+        quote = _quote_text(row.get("quote"))
         label = row.get("unit")
         label = str(label).strip() if label not in (None, "") else None
         raw_type = str(row.get("type") or "").strip().casefold()
         applies_all = raw_type == "all" and not label
         unit_type = None if applies_all else _canonical_unit_type(row.get("type"))
-        scope = "all" if applies_all else ("unit" if label else "type")
         entry: dict = {}
         for key in ("interior_m2", "terrace_m2", "land_m2"):
             if row.get(key) is None:
                 continue
-            number = (None if applies_all
-                      else _extras_number(row.get(key), quote, source_text))
+            number = None if applies_all else _extras_number(row.get(key), source_text)
             if number is None or _coerce_size(number) is None:
                 dropped += 1
             else:
                 entry[key] = number
-        features, lost = _verified_features(
-            row.get("private_features"), quote, source_text,
-            label=label, scope=scope)
+        features, lost = _vocabulary_features(row.get("private_features"), source_text)
         dropped += lost
         if features:
             entry["private_features"] = features
         if row.get("hoa_amount") is not None:
-            amount = _extras_number(row.get("hoa_amount"), quote, source_text)
+            amount = _extras_number(row.get("hoa_amount"), source_text)
             if amount is None:
                 dropped += 1
             else:
@@ -2957,22 +2885,21 @@ def plan_stages(plan) -> list[dict]:
     return stages
 
 
-def _sanitize_plan_stages(raw_stages, quote, source_text) -> tuple[list[dict], int]:
+def _sanitize_plan_stages(raw_stages, source_text) -> tuple[list[dict], int]:
     stages: list[dict] = []
     dropped = 0
-    folded_source = _folded_source(source_text) if source_text is not None else None
     for stage in raw_stages:
         if not isinstance(stage, dict):
             dropped += 1
             continue
         pct = count = None
         if stage.get("pct") is not None:
-            pct = _extras_number(stage.get("pct"), quote, source_text, allow_zero=True)
+            pct = _extras_number(stage.get("pct"), source_text, allow_zero=True)
             if pct is None or pct > 100:
                 pct = None
                 dropped += 1
         if stage.get("count") is not None:
-            count = _extras_number(stage.get("count"), quote, source_text)
+            count = _extras_number(stage.get("count"), source_text)
             if count is None or count != int(count) or count > 120:
                 count = None
                 dropped += 1
@@ -2986,10 +2913,7 @@ def _sanitize_plan_stages(raw_stages, quote, source_text) -> tuple[list[dict], i
             entry["count"] = int(count)
         label = stage.get("label")
         if isinstance(label, str) and label.strip():
-            if folded_source is None or _fold_for_quote(label) in folded_source:
-                entry["label"] = label.strip()
-            else:
-                dropped += 1
+            entry["label"] = label.strip()
         stages.append(entry)
     return stages, dropped
 
@@ -2997,8 +2921,8 @@ def _sanitize_plan_stages(raw_stages, quote, source_text) -> tuple[list[dict], i
 def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], int]:
     """Verified payment plans: ordered printed stages plus the plan's discount.
 
-    Every stage percentage and count must appear in the quote's fragments; a
-    stage label must be printed. Nothing is computed: stages that do not sum to
+    Every stage percentage and count must appear in the document; the label and
+    the quote are kept as given. Nothing is computed: stages that do not sum to
     100 are kept as printed (the caller notes it). A row in the older
     down-payment/delivery shape is converted to stages.
     """
@@ -3010,16 +2934,16 @@ def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], i
         if not isinstance(row, dict):
             dropped += 1
             continue
-        quote = _extras_quote(row.get("quote"), source_text)
+        quote = _quote_text(row.get("quote"))
         raw_stages = row.get("stages")
         if not isinstance(raw_stages, (list, tuple)):
             raw_stages = plan_stages(row)
-        stages, lost = _sanitize_plan_stages(raw_stages, quote, source_text)
+        stages, lost = _sanitize_plan_stages(raw_stages, source_text)
         dropped += lost
         discount = None
         if row.get("discount_pct") is not None:
             discount = _extras_number(
-                row.get("discount_pct"), quote, source_text, allow_zero=True)
+                row.get("discount_pct"), source_text, allow_zero=True)
             if discount is None or discount > 100:
                 discount = None
                 dropped += 1
@@ -3047,12 +2971,12 @@ def _sanitize_other_costs(raw, source_text: str | None) -> tuple[list[dict], int
         if not isinstance(row, dict):
             dropped += 1
             continue
-        quote = _extras_quote(row.get("quote"), source_text)
+        quote = _quote_text(row.get("quote"))
         cost: dict = {}
         for key in ("amount", "pct"):
             if row.get(key) is None:
                 continue
-            number = _extras_number(row.get(key), quote, source_text)
+            number = _extras_number(row.get(key), source_text)
             if number is None or (key == "pct" and number > 100):
                 dropped += 1
             else:
@@ -3145,8 +3069,8 @@ def apply_printed_extras(result: dict, units: list[dict],
     if dropped:
         notes = (result.get("notes") or "").strip()
         result["notes"] = (
-            f"{notes} | printed extras: {dropped} value(s) dropped, quote or "
-            f"number not verified").strip(" |")
+            f"{notes} | printed extras: {dropped} value(s) dropped, "
+            f"number not in the document").strip(" |")
         # Keep the model's own extras answer, unverified and never served, so a
         # later fix to the check can re-verify it against the stored text with
         # no second read (2026-12-20: the same list gave quotes that verified
