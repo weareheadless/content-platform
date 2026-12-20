@@ -52,24 +52,90 @@
  "payment_plans": [
   {
    "name": "80/20",
-   "down_payment_pct": 80
+   "stages": [
+    {
+     "pct": 80,
+     "when": "signing",
+     "label": "ENGANCHE"
+    },
+    {
+     "pct": 20,
+     "when": "other",
+     "label": "FINIQUITO"
+    }
+   ]
   },
   {
    "name": "50/50",
-   "down_payment_pct": 50
+   "stages": [
+    {
+     "pct": 50,
+     "when": "signing",
+     "label": "ENGANCHE"
+    },
+    {
+     "pct": 50,
+     "when": "other",
+     "label": "FINIQUITO"
+    }
+   ]
   },
   {
    "name": "33/34/33",
-   "down_payment_pct": 33
+   "stages": [
+    {
+     "pct": 33,
+     "when": "signing",
+     "label": "ENGANCHE"
+    },
+    {
+     "pct": 34,
+     "when": "monthly",
+     "label": "SALDO A MESES SIN INTERESES"
+    },
+    {
+     "pct": 33,
+     "when": "other",
+     "label": "FINIQUITO"
+    }
+   ]
   },
   {
    "name": "30/70",
-   "down_payment_pct": 30
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "ENGANCHE"
+    },
+    {
+     "pct": 70,
+     "when": "monthly",
+     "label": "SALDO A MESES SIN INTERESES"
+    }
+   ]
   },
   {
    "name": "34/32/34",
-   "down_payment_pct": 34
+   "stages": [
+    {
+     "pct": 34,
+     "when": "signing",
+     "label": "ENGANCHE"
+    },
+    {
+     "pct": 32,
+     "when": "monthly",
+     "label": "SALDO A MESES SIN INTERESES"
+    },
+    {
+     "pct": 34,
+     "when": "other",
+     "label": "FINIQUITO"
+    }
+   ]
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

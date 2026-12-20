@@ -121,21 +121,66 @@
  ],
  "payment_plans": [
   {
-   "down_payment_pct": 20,
-   "balance_on_delivery_pct": 80
+   "name": "20/80",
+   "stages": [
+    {
+     "pct": 20,
+     "when": "signing",
+     "label": "Enganche"
+    },
+    {
+     "pct": 80,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ]
   },
   {
-   "down_payment_pct": 30,
-   "balance_on_delivery_pct": 30,
+   "name": "30/40/30",
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "Enganche"
+    },
+    {
+     "pct": 40,
+     "when": "construction",
+     "label": "Hitos Obra"
+    },
+    {
+     "pct": 30,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ],
    "discount_pct": 3
   },
   {
-   "down_payment_pct": 70,
-   "balance_on_delivery_pct": 30,
+   "name": "70/30",
+   "stages": [
+    {
+     "pct": 70,
+     "when": "signing",
+     "label": "Enganche"
+    },
+    {
+     "pct": 30,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ],
    "discount_pct": 6
   },
   {
-   "down_payment_pct": 100,
+   "name": "100",
+   "stages": [
+    {
+     "pct": 100,
+     "when": "signing",
+     "label": "Enganche"
+    }
+   ],
    "discount_pct": 11
   }
  ],
@@ -146,5 +191,6 @@
    "currency": "MXN"
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

@@ -44,8 +44,11 @@ GOOD_DETAIL = ["A-1", "1_bed", 60.5, 20, None, ["private_pool", "parking_spaces:
                2500, "MXN", "month",
                "interior 60.5 m2, terraza 20 m2, alberca privada, 2 cajones de estacionamiento"]
 HOA_QUOTE = "Cuota de mantenimiento A-1: 2,500 MXN mensual"
-PLAN = {"name": "30/40", "down_payment_pct": 30, "installments": 12,
-        "balance_on_delivery_pct": 40, "discount_pct": 5,
+PLAN = {"name": "30/40", "stages": [
+            {"pct": 30, "when": "signing", "label": "enganche"},
+            {"when": "monthly", "count": 12, "label": "mensualidades"},
+            {"pct": 40, "when": "deed", "label": "contra entrega"}],
+        "discount_pct": 5,
         "quote": "30% enganche, 12 mensualidades, 40% contra entrega, 5% descuento"}
 COST = {"kind": "closing", "amount": None, "currency": None, "pct": 6,
         "quote": "Gastos de escrituración: 6% del precio"}
@@ -69,7 +72,9 @@ class ExtrasVerification(unittest.TestCase):
         self.assertEqual(row["terrace_m2"], 20)
         self.assertEqual(row["private_features"], ["private_pool", "parking_spaces:2"])
         self.assertEqual(row["area_m2"], 80.5)  # printed total, never summed
-        self.assertEqual(result["payment_plans"][0]["down_payment_pct"], 30)
+        self.assertEqual(result["payment_plans"][0]["stages"][0]["pct"], 30)
+        self.assertEqual(result["payment_plans"][0]["stages"][1]["count"], 12)
+        self.assertEqual(result["payment_plans"][0]["discount_pct"], 5)
         self.assertEqual(result["other_costs"][0]["pct"], 6)
         self.assertNotIn("interior_m2", result["units"][1])
         # the second (HOA) detail targets the same unit: merged into its row
@@ -201,7 +206,10 @@ class ScorerExtras(unittest.TestCase):
                                       "private_features": ["parking_spaces:2",
                                                            "private_pool"],
                                       "land_m2": None}],
-                     "payment_plans": [{"down_payment_pct": 30, "installments": 12}],
+                     "payment_plans": [{"stages": [{"pct": 30, "when": "signing"},
+                                                   {"when": "monthly", "count": 12},
+                                                   {"pct": 40, "when": "deed"}],
+                                     "discount_pct": 5}],
                      "other_costs": [{"kind": "closing", "pct": 6},
                                      {"kind": "notary", "pct": 1}]}
         extras = scorer.score_result(ref_extra, result)["extras"]
@@ -238,8 +246,12 @@ class ScorerTypeLevelAndReferences(unittest.TestCase):
                         feature in price_sqm.PRIVATE_FEATURE_KEYWORDS
                         or feature.startswith("parking_spaces:"), feature)
             for plan in ref.get("payment_plans", []):
-                self.assertLessEqual(
-                    set(plan) - {"name"}, set(scorer._EXTRA_PLAN_KEYS))
+                self.assertLessEqual(set(plan), {"name", "stages", "discount_pct"})
+                self.assertTrue(plan["stages"])
+                for stage in plan["stages"]:
+                    self.assertLessEqual(
+                        set(stage), {"pct", "when", "count", "label"})
+                    self.assertIn(stage["when"], price_sqm.PLAN_WHENS)
             for cost in ref.get("other_costs", []):
                 self.assertIn(cost["kind"], price_sqm.COST_KINDS)
         self.assertEqual(seen, 17)
@@ -337,14 +349,19 @@ Todas las unidades cuentan con alberca privada
                 "| Contado | $100,000 mnx | 100% |\n")
         result = self._read(
             text,
-            payment_plans=[{"name": "A", "down_payment_pct": 30, "installments": 12,
-                            "balance_on_delivery_pct": 10,
-                            "quote": "12 MSI | A | 30% | 60% | 10%"},
+            payment_plans=[{"name": "A", "stages": [
+                {"pct": 30, "when": "signing", "label": "Eng/Down"},
+                {"pct": 60, "when": "monthly", "count": 12, "label": "12 MSI"},
+                {"pct": 10, "when": "delivery", "label": "Entrega"}],
+                "quote": "12 MSI | A | 30% | 60% | 10%"},
                            "garbage", {"name": "only a name", "quote": "x"}],
             other_costs=[{"kind": "reservation", "amount": 100000,
                           "currency": "MXN",
                           "quote": "APARTADO | $100,000 mnx"}])
-        self.assertEqual(result["payment_plans"][0]["installments"], 12)
+        stages = result["payment_plans"][0]["stages"]
+        self.assertEqual([(x["pct"], x["when"], x.get("count")) for x in stages],
+                         [(30, "signing", None), (60, "monthly", 12),
+                          (10, "delivery", None)])
         self.assertEqual(result["other_costs"][0]["amount"], 100000)
         # a malformed row and a plan with no number are counted, not silent
         self.assertIn("2 value(s) dropped", result["notes"])
@@ -367,6 +384,105 @@ Todas las unidades cuentan con alberca privada
             self.assertIn("column header", prompt)
             self.assertIn("12 MSI", prompt)
         self.assertGreaterEqual(price_sqm.PRICE_READER_VERSION, "2026-12-21")
+
+
+class ExtrasRound3(unittest.TestCase):
+    KIKAI = Path("/MCP/storage/kikai/text/1ojpAbZ7YELc5EaTBGkkRmZcuaiXzWSOt.txt")
+
+    def test_stages_kept_as_printed_sum_noted_and_unverified_dropped(self):
+        text = "Esquema: Enganche 30% Saldo 40% Finiquito 20% 12 MSI"
+        answer = {"units": [], "currency": "MXN", "currency_quote": "MXN",
+                  "payment_plans": [{"name": "X", "stages": [
+                      {"pct": 30, "when": "signing", "label": "Enganche"},
+                      {"pct": 40, "when": "bogus", "label": "Saldo"},
+                      {"pct": 99, "when": "delivery", "label": "Finiquito"},
+                      {"pct": 20, "when": "delivery", "label": "Invented"}],
+                      "quote": "Enganche 30% Saldo 40% Finiquito 20%"}]}
+        result = price_sqm._apply_transcribed_units(
+            answer, source_text=text, vision=False)
+        stages = result["payment_plans"][0]["stages"]
+        self.assertEqual([(s["pct"], s["when"]) for s in stages],
+                         [(30, "signing"), (40, "other"), (20, "delivery")])
+        self.assertNotIn("label", stages[2])
+        self.assertIn("stages not summing to 100", result["notes"])
+        self.assertIn("X=90", result["notes"])
+        self.assertIn("dropped", result["notes"])  # 99 not in quote, label Invented
+
+    def test_legacy_shape_converted_and_old_envelope_decodable(self):
+        text = "30% enganche 70% entrega"
+        old = {"name": "o", "down_payment_pct": 30, "balance_on_delivery_pct": 70,
+               "quote": "30% enganche 70% entrega"}
+        result = price_sqm._apply_transcribed_units(
+            {"units": [], "currency": "MXN", "currency_quote": "MXN",
+             "payment_plans": [old]}, source_text=text, vision=False)
+        self.assertEqual([(s["pct"], s["when"]) for s in
+                          result["payment_plans"][0]["stages"]],
+                         [(30, "signing"), (70, "delivery")])
+        env = json.loads(price_sqm.encode_type_ranges({
+            "units": [], "payment_plans": [old]}))
+        self.assertEqual([s["when"] for s in price_sqm.plan_stages(
+            env["payment_plans"][0])], ["signing", "delivery"])
+
+    def test_scorer_compares_stages_pct_when_count_and_discount(self):
+        scorer = _load_scorer()
+        plan = {"stages": [{"pct": 30, "when": "signing", "label": "x"},
+                           {"pct": 60, "when": "monthly", "count": 12},
+                           {"pct": 10, "when": "delivery"}], "discount_pct": 3}
+        result = {"payment_plans": [plan]}
+        def score(expected):
+            return scorer.score_extras(
+                {"payment_plans": [expected]}, result)["matched"]
+        self.assertEqual(score({"stages": [
+            {"pct": 30, "when": "signing"}, {"pct": 60, "when": "monthly",
+                                             "count": 12},
+            {"pct": 10, "when": "delivery"}], "discount_pct": 3}), 1)
+        self.assertEqual(score({"stages": [
+            {"pct": 30, "when": "signing"}, {"pct": 60, "when": "monthly"},
+            {"pct": 10, "when": "deed"}]}), 0)           # when differs
+        self.assertEqual(score({"stages": [
+            {"pct": 30, "when": "signing"}, {"pct": 60, "when": "monthly",
+                                             "count": 6},
+            {"pct": 10, "when": "delivery"}]}), 0)       # count differs
+        self.assertEqual(score({"stages": [
+            {"pct": 30, "when": "signing"}, {"pct": 60, "when": "monthly"},
+            {"pct": 10, "when": "delivery"}], "discount_pct": 5}), 0)
+        # a printed 0% stage is no payment; old-shape results still comparable
+        old = {"payment_plans": [{"down_payment_pct": 90, "balance_on_delivery_pct": 10}]}
+        self.assertEqual(scorer.score_extras({"payment_plans": [{"stages": [
+            {"pct": 90, "when": "signing"}, {"pct": 0, "when": "monthly"},
+            {"pct": 10, "when": "delivery"}]}]}, old)["matched"], 1)
+
+    @unittest.skipUnless(KIKAI.exists(), "kikai text not on this machine")
+    def test_kikai_extras_survive_a_list_with_no_area_rows(self):
+        from unittest import mock
+        answer = {"price_range": "1,750,000 - 2,500,000 MXN", "currency": "MXN",
+                  "currency_quote": "mxn",
+                  "units": [["S2", "unknown", 2500000, None, "available"]],
+                  "payment_plans": [{"name": "Esquema de pagos", "stages": [
+                      {"pct": 30, "when": "signing", "label": "Enganche"},
+                      {"pct": 40, "when": "construction", "label": "Saldo"},
+                      {"pct": 30, "when": "delivery", "label": "Finiquito"}],
+                      "quote": "Enganche 30% Saldo 40% Durante construcción "
+                               "Finiquito 30% Hasta entrega y firma"}],
+                  "other_costs": [{"kind": "reservation", "amount": 100000,
+                                   "currency": "MXN",
+                                   "quote": "Apartado $100,000 mxn"}],
+                  "notes": ""}
+        with mock.patch.object(price_sqm, "_call_llm_json", return_value=answer):
+            result = price_sqm.extract_price_data("Kikai", str(self.KIKAI), [])
+        self.assertIn("no unit rows", result["notes"])
+        self.assertEqual(len(result["payment_plans"][0]["stages"]), 3)
+        self.assertEqual(result["other_costs"][0]["amount"], 100000)
+
+    def test_prompt_maps_header_words_and_describes_stages(self):
+        for prompt in (price_sqm.PRICE_DATA_PROMPT,
+                       price_sqm._VISION_PRICE_DATA_PROMPT):
+            self.assertIn("Piscina/Pool/Alberca = private_pool", prompt)
+            self.assertIn("Plunge/Chapoteadero =", prompt)
+            self.assertIn('"stages"', prompt)
+            self.assertIn("Never compute a missing", prompt)
+            prompt.format(dev_name="X", text="t")
+        self.assertGreaterEqual(price_sqm.PRICE_READER_VERSION, "2026-12-22")
 
 
 if __name__ == "__main__":

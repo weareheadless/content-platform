@@ -15,34 +15,105 @@
  "payment_plans": [
   {
    "name": "Type A",
-   "discount_pct": 0,
-   "down_payment_pct": 30,
-   "balance_on_delivery_pct": 50
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "Down Payment"
+    },
+    {
+     "pct": 20,
+     "when": "monthly",
+     "label": "Monthly Payments"
+    },
+    {
+     "pct": 50,
+     "when": "delivery",
+     "label": "Delivery"
+    }
+   ],
+   "discount_pct": 0
   },
   {
    "name": "Type B",
-   "discount_pct": 2,
-   "down_payment_pct": 35,
-   "balance_on_delivery_pct": 30
+   "stages": [
+    {
+     "pct": 35,
+     "when": "signing",
+     "label": "Down Payment"
+    },
+    {
+     "pct": 35,
+     "when": "monthly",
+     "label": "Monthly Payments"
+    },
+    {
+     "pct": 30,
+     "when": "delivery",
+     "label": "Delivery"
+    }
+   ],
+   "discount_pct": 2
   },
   {
    "name": "Type C",
-   "discount_pct": 4,
-   "down_payment_pct": 40,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 40,
+     "when": "signing",
+     "label": "Down Payment"
+    },
+    {
+     "pct": 50,
+     "when": "monthly",
+     "label": "Monthly Payments"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Delivery"
+    }
+   ],
+   "discount_pct": 4
   },
   {
    "name": "Type D",
-   "discount_pct": 7,
-   "down_payment_pct": 60,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 60,
+     "when": "signing",
+     "label": "Down Payment"
+    },
+    {
+     "pct": 30,
+     "when": "monthly",
+     "label": "Monthly Payments"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Delivery"
+    }
+   ],
+   "discount_pct": 7
   },
   {
    "name": "Type E",
-   "discount_pct": 10,
-   "down_payment_pct": 90,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 90,
+     "when": "signing",
+     "label": "Down Payment"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Delivery"
+    }
+   ],
+   "discount_pct": 10
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

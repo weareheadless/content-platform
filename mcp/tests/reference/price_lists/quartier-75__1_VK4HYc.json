@@ -65,8 +65,20 @@
  "payment_plans": [
   {
    "name": "Contado",
-   "down_payment_pct": 95
+   "stages": [
+    {
+     "pct": 95,
+     "when": "other",
+     "label": "Contado"
+    },
+    {
+     "pct": 5,
+     "when": "deed",
+     "label": "contra escritura"
+    }
+   ]
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

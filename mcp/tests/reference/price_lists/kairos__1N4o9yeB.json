@@ -97,19 +97,63 @@
  ],
  "payment_plans": [
   {
-   "down_payment_pct": 30,
-   "balance_on_delivery_pct": 20
+   "name": "30/50/20",
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "DEPÓSITO"
+    },
+    {
+     "pct": 50,
+     "when": "construction",
+     "label": "DURANTE CONSTRUCCIÓN"
+    },
+    {
+     "pct": 20,
+     "when": "delivery",
+     "label": "A LA ENTREGA"
+    }
+   ]
   },
   {
-   "down_payment_pct": 50,
-   "balance_on_delivery_pct": 10,
+   "name": "50/40/10",
+   "stages": [
+    {
+     "pct": 50,
+     "when": "signing",
+     "label": "DEPÓSITO"
+    },
+    {
+     "pct": 40,
+     "when": "construction",
+     "label": "DURANTE CONSTRUCCIÓN"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "A LA ENTREGA"
+    }
+   ],
    "discount_pct": 4
   },
   {
-   "down_payment_pct": 90,
-   "balance_on_delivery_pct": 10,
+   "name": "90/10",
+   "stages": [
+    {
+     "pct": 90,
+     "when": "signing",
+     "label": "DEPÓSITO"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "A LA ENTREGA"
+    }
+   ],
    "discount_pct": 8
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

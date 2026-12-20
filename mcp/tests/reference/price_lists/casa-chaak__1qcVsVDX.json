@@ -137,12 +137,39 @@
  "payment_plans": [
   {
    "name": "VERANO",
-   "down_payment_pct": 30,
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "Enganche"
+    },
+    {
+     "pct": 70,
+     "when": "deed",
+     "label": "Escritura"
+    }
+   ],
    "discount_pct": 10
   },
   {
    "name": "RECULAR",
-   "down_payment_pct": 30,
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "Enganche"
+    },
+    {
+     "pct": 60,
+     "when": "construction",
+     "label": "Durante la Construcción"
+    },
+    {
+     "pct": 10,
+     "when": "deed",
+     "label": "Escritura"
+    }
+   ],
    "discount_pct": 3
   }
  ],
@@ -153,5 +180,6 @@
    "currency": "MXN"
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

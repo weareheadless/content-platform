@@ -132,31 +132,91 @@
  "payment_plans": [
   {
    "name": "A",
-   "down_payment_pct": 30,
-   "installments": 12,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 30,
+     "when": "signing",
+     "label": "Eng/Down"
+    },
+    {
+     "pct": 60,
+     "when": "monthly",
+     "count": 12,
+     "label": "12 MSI"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ]
   },
   {
    "name": "B",
-   "down_payment_pct": 50,
-   "installments": 12,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 50,
+     "when": "signing",
+     "label": "Eng/Down"
+    },
+    {
+     "pct": 40,
+     "when": "monthly",
+     "count": 12,
+     "label": "12 MSI"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ]
   },
   {
    "name": "C",
-   "down_payment_pct": 70,
-   "installments": 12,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 70,
+     "when": "signing",
+     "label": "Eng/Down"
+    },
+    {
+     "pct": 20,
+     "when": "monthly",
+     "count": 12,
+     "label": "12 MSI"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ]
   },
   {
    "name": "D",
-   "down_payment_pct": 90,
-   "balance_on_delivery_pct": 10
+   "stages": [
+    {
+     "pct": 90,
+     "when": "signing",
+     "label": "Eng/Down"
+    },
+    {
+     "pct": 10,
+     "when": "delivery",
+     "label": "Entrega"
+    }
+   ]
   },
   {
    "name": "E",
-   "down_payment_pct": 100,
-   "balance_on_delivery_pct": 0
+   "stages": [
+    {
+     "pct": 100,
+     "when": "signing",
+     "label": "Eng/Down"
+    }
+   ]
   }
  ],
  "other_costs": [
@@ -166,5 +226,6 @@
    "currency": "MXN"
   }
  ],
- "extras_checked_by": "sonnet-hand-check-2026-12-20"
+ "extras_checked_by": "sonnet-hand-check-2026-12-20",
+ "payment_plans_checked_by": "sonnet-hand-check-2026-12-22"
 }

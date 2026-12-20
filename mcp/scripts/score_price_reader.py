@@ -230,6 +230,40 @@ def _unit_label(value) -> str:
     return "".join(str(value or "").split()).casefold().rstrip("*")
 
 
+def _scored_stages(plan) -> list[dict]:
+    """A plan's stages for comparison: zero-percent stages (a printed "0%") and
+    stages with neither percentage nor count are not payments."""
+    out = []
+    for stage in price_sqm.plan_stages(plan):
+        pct, count = stage.get("pct"), stage.get("count")
+        if (pct is None and count is None) or (pct == 0 and count is None):
+            continue
+        out.append(stage)
+    return out
+
+
+def _plan_matches(expected: dict, plan: dict) -> bool:
+    """Same ordered stages (percentage and ``when``; ``count`` and ``pct`` only
+    where the reference states them) and the same discount when the reference
+    states one."""
+    want, got = _scored_stages(expected), _scored_stages(plan)
+    if len(want) != len(got):
+        return False
+    for w, g in zip(want, got):
+        if str(w.get("when")) != str(g.get("when")):
+            return False
+        if "pct" in w and not _exact(g.get("pct"), w.get("pct")):
+            return False
+        if "count" in w and not _exact(g.get("count"), w.get("count")):
+            return False
+    if "discount_pct" in expected:
+        wanted, read = expected["discount_pct"], plan.get("discount_pct")
+        if not wanted:  # no discount, or a printed 0%: both mean none
+            return not read
+        return _exact(read, wanted)
+    return True
+
+
 def score_extras(ref: dict, result: dict | None) -> dict | None:
     """Score the printed extras only where the reference states them.
 
@@ -275,6 +309,15 @@ def score_extras(ref: dict, result: dict | None) -> dict | None:
                 if expected[key] is not None else value is None,
             })
     for expected in ref.get("payment_plans") or []:
+        if "stages" in expected:
+            found = any(_plan_matches(expected, plan)
+                        for plan in (result.get("payment_plans") or [])
+                        if isinstance(plan, dict))
+            checks.append({"what": f"payment plan {expected.get('name')}",
+                           "expected": {"stages": expected["stages"],
+                                        "discount_pct": expected.get("discount_pct")},
+                           "match": found})
+            continue
         keys = [k for k in _EXTRA_PLAN_KEYS if k in expected]
         found = any(
             all(_extra_equal(p.get(k), expected[k]) for k in keys)

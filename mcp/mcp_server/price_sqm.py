@@ -43,7 +43,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-21"
+PRICE_READER_VERSION = "2026-12-22"
 
 
 def _has_any_value(pps: dict) -> bool:
@@ -2680,17 +2680,27 @@ EXTRAS_PROMPT_TEXT = """
      parking_spaces:<n>: a feature named in that unit's row or type ("1 Rec. Plunge
      Pool", "Jardín / Pool") counts, and so does a column (Alberca/Piscina, Jardín,
      Roof, Bodega) holding a value above 0 in that unit's row (blank, "-" or 0 =
-     none); then quote "<column header> … <the unit's row>". Community amenity lists
+     none); then quote "<column header> … <the unit's row>". Use the document's
+     own header word: Piscina/Pool/Alberca = private_pool, Plunge/Chapoteadero =
+     plunge_pool, Jardín = private_garden, Bodega = storage, Roof/Azotea =
+     private_rooftop. Community amenity lists
      are not private features. A figure or feature stated for a unit TYPE only
      (per-type list or table): one row with unit null and type set (e.g. "2_bed").
      One statement covering EVERY unit ("Todas las unidades cuentan con alberca
      privada"): one row with unit null and type "all". hoa_*: cuota de
      mantenimiento, only with an amount (month|year|quarter|per_m2_month).
-   - "payment_plans": one per plan/scheme (esquema, formas u opción de pago, e.g.
-     "Enganche 30% / Saldo 40% / Finiquito 30%"): down_payment_pct = enganche or
-     depósito %, installments = number of monthly payments (e.g. "12 MSI" is 12),
-     balance_on_delivery_pct = % due at delivery/entrega/finiquito, discount_pct.
-     They are not unit prices; record them here, not only in "discounts".
+   - "payment_plans": one per plan/scheme (esquema, formas u opción de pago):
+     {{"name", "stages": [{{"pct", "when", "count", "label"}}], "discount_pct",
+     "quote"}}. stages = the printed payments IN ORDER, each with its printed
+     percentage; when = signing (enganche, depósito, down payment) | reservation |
+     construction (durante construcción, hitos de obra) | monthly | delivery
+     (entrega, finiquito at delivery) | deed (contra escritura) | other;
+     count = number of payments of a monthly/construction stage ("12 MSI" is 12);
+     label = the printed word ("Enganche", "Finiquito"). Never compute a missing
+     percentage (pct null if not printed). Example: "Enganche 30% / Saldo 40%
+     durante construcción / Finiquito 30% hasta entrega" = 3 stages: signing 30,
+     construction 40, delivery 30. discount_pct = the discount printed for that plan.
+     Plans are not unit prices: record them here, not only in "discounts".
    - "other_costs": closing, notary, trust (fideicomiso), deposit or reservation
      amounts, e.g. "Apartado $100,000" or "Con $50,000 se aparta la unidad" =
      reservation: {{"kind": "closing|notary|trust|deposit|reservation|other",
@@ -2699,8 +2709,9 @@ EXTRAS_PROMPT_TEXT = """
 
 EXTRAS_JSON_TEXT = """  "unit_details": [["<unit or null>", "<type or null>", interior, terrace, land,
      ["private_pool"], hoa_amount, "MXN|USD", "month", "exact printed text"]],
-  "payment_plans": [{{"name": "...", "down_payment_pct": number or null,
-     "installments": number or null, "balance_on_delivery_pct": number or null,
+  "payment_plans": [{{"name": "...", "stages": [{{"pct": number or null,
+     "when": "signing|reservation|construction|monthly|delivery|deed|other",
+     "count": number or null, "label": "printed word"}}],
      "discount_pct": number or null, "quote": "exact printed text"}}],
   "other_costs": [{{"kind": "closing", "amount": number or null,
      "currency": "MXN|USD" or null, "pct": number or null, "quote": "exact printed text"}}],
@@ -2927,10 +2938,70 @@ def _sanitize_unit_details(raw, source_text: str | None) -> tuple[list[dict], in
     return entries, dropped
 
 
-_PLAN_PCT_FIELDS = ("down_payment_pct", "balance_on_delivery_pct", "discount_pct")
+PLAN_WHENS = ("signing", "reservation", "construction", "monthly", "delivery",
+              "deed", "other")
+
+
+def plan_stages(plan) -> list[dict]:
+    """The stages of a stored payment plan, from the stage shape or the older
+    ``down_payment_pct`` / ``balance_on_delivery_pct`` shape (still decodable)."""
+    if not isinstance(plan, dict):
+        return []
+    if isinstance(plan.get("stages"), list):
+        return [stage for stage in plan["stages"] if isinstance(stage, dict)]
+    stages = []
+    if plan.get("down_payment_pct") is not None:
+        stages.append({"pct": plan["down_payment_pct"], "when": "signing"})
+    if plan.get("balance_on_delivery_pct") is not None:
+        stages.append({"pct": plan["balance_on_delivery_pct"], "when": "delivery"})
+    return stages
+
+
+def _sanitize_plan_stages(raw_stages, quote, source_text) -> tuple[list[dict], int]:
+    stages: list[dict] = []
+    dropped = 0
+    folded_source = _folded_source(source_text) if source_text is not None else None
+    for stage in raw_stages:
+        if not isinstance(stage, dict):
+            dropped += 1
+            continue
+        pct = count = None
+        if stage.get("pct") is not None:
+            pct = _extras_number(stage.get("pct"), quote, source_text, allow_zero=True)
+            if pct is None or pct > 100:
+                pct = None
+                dropped += 1
+        if stage.get("count") is not None:
+            count = _extras_number(stage.get("count"), quote, source_text)
+            if count is None or count != int(count) or count > 120:
+                count = None
+                dropped += 1
+        if pct is None and count is None:
+            continue
+        when = str(stage.get("when") or "other").strip().lower()
+        entry = {"when": when if when in PLAN_WHENS else "other"}
+        if pct is not None:
+            entry["pct"] = pct
+        if count is not None:
+            entry["count"] = int(count)
+        label = stage.get("label")
+        if isinstance(label, str) and label.strip():
+            if folded_source is None or _fold_for_quote(label) in folded_source:
+                entry["label"] = label.strip()
+            else:
+                dropped += 1
+        stages.append(entry)
+    return stages, dropped
 
 
 def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], int]:
+    """Verified payment plans: ordered printed stages plus the plan's discount.
+
+    Every stage percentage and count must appear in the quote's fragments; a
+    stage label must be printed. Nothing is computed: stages that do not sum to
+    100 are kept as printed (the caller notes it). A row in the older
+    down-payment/delivery shape is converted to stages.
+    """
     if not isinstance(raw, (list, tuple)):
         return [], 0
     plans: list[dict] = []
@@ -2940,25 +3011,30 @@ def _sanitize_payment_plans(raw, source_text: str | None) -> tuple[list[dict], i
             dropped += 1
             continue
         quote = _extras_quote(row.get("quote"), source_text)
-        plan: dict = {}
-        for key in (*_PLAN_PCT_FIELDS, "installments"):
-            if row.get(key) is None:
-                continue
-            number = _extras_number(
-                row.get(key), quote, source_text, allow_zero=True)
-            if number is None or (key != "installments" and number > 100):
+        raw_stages = row.get("stages")
+        if not isinstance(raw_stages, (list, tuple)):
+            raw_stages = plan_stages(row)
+        stages, lost = _sanitize_plan_stages(raw_stages, quote, source_text)
+        dropped += lost
+        discount = None
+        if row.get("discount_pct") is not None:
+            discount = _extras_number(
+                row.get("discount_pct"), quote, source_text, allow_zero=True)
+            if discount is None or discount > 100:
+                discount = None
                 dropped += 1
-            else:
-                plan[key] = number
-        if not plan:
-            dropped += 1 if not any(row.get(k) is not None for k in
-                                    (*_PLAN_PCT_FIELDS, "installments")) else 0
+        if not stages and discount is None:
+            if not raw_stages and row.get("discount_pct") is None:
+                dropped += 1
             continue
         name = row.get("name")
-        plans.append({
-            "name": name.strip() if isinstance(name, str) and name.strip() else None,
-            **plan, "quote": quote,
-        })
+        plan = {"name": name.strip() if isinstance(name, str) and name.strip() else None}
+        if stages:
+            plan["stages"] = stages
+        if discount is not None:
+            plan["discount_pct"] = discount
+        plan["quote"] = quote
+        plans.append(plan)
     return plans, dropped
 
 
@@ -3050,6 +3126,16 @@ def apply_printed_extras(result: dict, units: list[dict],
     if costs:
         result["other_costs"] = costs
     dropped = d1 + d2 + d3
+    off = []
+    for plan in plans:
+        pcts = [stage.get("pct") for stage in plan.get("stages") or []]
+        if pcts and None not in pcts and abs(sum(pcts) - 100) > 0.5:
+            off.append(f"{plan.get('name') or 'plan'}={sum(pcts):g}")
+    if off:
+        notes = (result.get("notes") or "").strip()
+        result["notes"] = (
+            f"{notes} | payment plan stages not summing to 100, kept as printed: "
+            f"{', '.join(off)}").strip(" |")
     if dropped:
         notes = (result.get("notes") or "").strip()
         result["notes"] = (
