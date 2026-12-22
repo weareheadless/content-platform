@@ -744,5 +744,32 @@ class PreviewSiteTextTests(unittest.TestCase):
         self.assertEqual(project.call_args.kwargs["site_id"], SITE)
 
 
+
+
+class DripSummaryTest(unittest.TestCase):
+    def test_summary_counts_holds_mix_coverage_and_spend(self):
+        report = {
+            "live": True, "catalog_size": 10,
+            "counts": {"total": {"candidates": 4}},
+            "items": [
+                {"slug": "a", "outcome": "accepted", "accepted": True, "confidence": "high"},
+                {"slug": "b", "outcome": "held_wix_error", "confidence": "low",
+                 "held_reason": "sync_development failed: Wix sync is blocked: no mapping"},
+            ],
+            "preview_held": [{"slug": "c", "reason": "origin_unreachable"}],
+            "spend_today": {"price_reread": {"calls": 3, "list_cost": 0.12}},
+        }
+        summary = drip_job.summarize(report)
+        self.assertEqual((summary["sent"], summary["accepted"]), (1, 1))
+        self.assertEqual(summary["held_by_reason"],
+                         {"Wix sync is blocked": 1, "preview: origin_unreachable": 1})
+        self.assertEqual(summary["confidence_mix"], {"high": 1, "low": 1})
+        self.assertEqual((summary["current_on_site"], summary["outstanding"]), (7, 3))
+        self.assertEqual(summary["spend_today_usd"], 0.12)
+        self.assertIn("## Summary", drip_job._render_markdown({
+            **report, "site_id": "s", "date": "2026-12-22", "generated_at": "t",
+            "limits": {}, "counts": {"total": {"candidates": 4}}}))
+
+
 if __name__ == "__main__":
     unittest.main()

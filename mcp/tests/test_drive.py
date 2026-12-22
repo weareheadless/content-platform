@@ -112,5 +112,36 @@ class DriveAccessTest(unittest.TestCase):
         self.assertIn("token expired", error)
 
 
+class DownloadPublicHtmlTest(unittest.TestCase):
+    """A Drive HTML page served with 200 is not the document."""
+
+    def _response(self, body, content_type):
+        response = mock.Mock(status_code=200, headers={"Content-Type": content_type})
+        response.iter_content.return_value = iter([body])
+        return response
+
+    def test_an_html_page_is_refused_and_nothing_is_written(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "list.pdf"
+            page = self._response(b"<!doctype html><html><title>Sign in</title>", "text/html")
+            with mock.patch.object(drive.requests, "get", return_value=page):
+                result = drive.download_public("f1", target, expected_mime="application/pdf")
+            self.assertIsNone(result)
+            self.assertFalse(target.exists())
+
+    def test_a_real_file_is_written(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "list.pdf"
+            pdf = self._response(b"%PDF-1.7 body", "application/pdf")
+            with mock.patch.object(drive.requests, "get", return_value=pdf):
+                result = drive.download_public("f1", target, expected_mime="application/pdf")
+            self.assertEqual(result, target)
+            self.assertEqual(target.read_bytes(), b"%PDF-1.7 body")
+
+
 if __name__ == "__main__":
     unittest.main()

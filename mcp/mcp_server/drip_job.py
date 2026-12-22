@@ -173,6 +173,71 @@ def _site_text_usage(conn, day):
             "model_calls": int(count or 0), "list_cost": float(cost or 0.0)}
 
 
+def _item_confidence_level(item):
+    facts = (item or {}).get("facts") if isinstance(item, dict) else None
+    confidence = (facts or {}).get("confidence")
+    return confidence.get("level") if isinstance(confidence, dict) else None
+
+
+def _spend_today(conn, day):
+    """All model spend recorded today, by purpose (re-reads, site text, …)."""
+    try:
+        rows = conn.execute(
+            """SELECT coalesce(purpose, '?'), count(*), coalesce(sum(list_cost), 0)
+                 FROM model_calls WHERE substr(called_at, 1, 10)=?
+                GROUP BY 1 ORDER BY 3 DESC""",
+            (day.isoformat(),),
+        ).fetchall()
+    except Exception:
+        return {}
+    return {str(r[0]): {"calls": int(r[1]), "list_cost": round(float(r[2]), 4)}
+            for r in rows}
+
+
+def summarize(report):
+    """Step 8: what reached the site today, what was held and why, the
+    confidence mix, how much of the catalogue is current, and the spend."""
+    items = report.get("items") or []
+    held_by_reason = {}
+    for item in items:
+        if str(item.get("outcome") or "").startswith("held"):
+            reason = str(item.get("held_reason") or item.get("outcome"))
+            reason = reason.replace("sync_development failed: ", "")
+            reason = reason.split(";")[0].split(": ")[0][:80]
+            held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
+    for entry in report.get("preview_held") or []:
+        key = f"preview: {entry.get('reason')}"
+        held_by_reason[key] = held_by_reason.get(key, 0) + 1
+    mix = {}
+    for item in items:
+        level = item.get("confidence") or "none"
+        mix[level] = mix.get(level, 0) + 1
+    counts = report.get("counts") or {}
+    total = counts.get("total") or {}
+    size = int(report.get("catalog_size") or 0)
+    outstanding = int(total.get("candidates") or 0)
+    sent = sum(1 for i in items if i.get("outcome") in ("sent", "accepted")
+               or i.get("sent"))
+    accepted = sum(1 for i in items if i.get("outcome") == "accepted"
+                   or i.get("accepted"))
+    if report.get("live") and not any(i.get("accepted") for i in items):
+        # The Atlas lane records an accepted live send as `sent`.
+        accepted = sum(1 for i in items if i.get("outcome") == "sent")
+    spend = report.get("spend_today") or {}
+    return {
+        "sent": sent,
+        "accepted": accepted,
+        "held_by_reason": held_by_reason,
+        "confidence_mix": mix,
+        "catalog_size": size,
+        # Candidates are counted before today's sends; an accepted item is current.
+        "current_on_site": max(0, size - outstanding + accepted) if size else None,
+        "outstanding": max(0, outstanding - accepted),
+        "spend_today_usd": round(sum(v.get("list_cost", 0) for v in spend.values()), 4),
+        "spend_by_purpose": spend,
+    }
+
+
 def _render_markdown(report):
     counts = report["counts"]
     lines = [
@@ -187,8 +252,22 @@ def _render_markdown(report):
     if report.get("live_receipt_body_hash") is not None:
         lines.append(
             f"- live receipt body hash: {report['live_receipt_body_hash']}")
+    summary = summarize(report)
+    held_text = ", ".join(f"{k} ×{v}" for k, v in summary["held_by_reason"].items()) or "none"
+    mix_text = ", ".join(f"{k} {v}" for k, v in sorted(summary["confidence_mix"].items())) or "none"
+    spend_text = ", ".join(f"{k} ${v['list_cost']} ({v['calls']} calls)"
+                           for k, v in summary["spend_by_purpose"].items()) or "none"
     lines += [
         f"- write_text: {report.get('write_text')}",
+        "",
+        "## Summary",
+        "",
+        f"- sent {summary['sent']}, accepted {summary['accepted']}",
+        f"- held: {held_text}",
+        f"- confidence (selected items): {mix_text}",
+        f"- coverage: {summary['current_on_site']} of {summary['catalog_size']} current on the site; "
+        f"{summary['outstanding']} outstanding",
+        f"- model spend today: ${summary['spend_today_usd']} — {spend_text}",
         "",
         "## Counts",
         "",
@@ -509,6 +588,7 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
             "warnings": entry.get("warnings") or [],
             "held_reason": entry.get("held_reason"),
             "missing_reasons": entry.get("missing_reasons") or [],
+            "confidence": _item_confidence_level(entry.get("item")),
         })
 
     usage = _site_text_usage(conn, day)
@@ -523,6 +603,8 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
         "skipped_held": skipped_held,
         "preview_held": preview_held,
         "counts": counts,
+        "catalog_size": len(active),
+        "spend_today": _spend_today(conn, day),
         "items": public_items,
         "site_text": usage,
         "receipt_body_hash": (receipt.get("bodyHash")
@@ -1015,6 +1097,8 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         "recovery_note": _RECOVERY_NOTE,
         "skipped_held": [],
         "counts": counts,
+        "catalog_size": len(active),
+        "spend_today": _spend_today(conn, day),
         "items": public_items,
         "site_text": usage,
         "receipt_body_hash": None,

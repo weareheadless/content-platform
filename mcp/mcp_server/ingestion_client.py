@@ -294,6 +294,7 @@ CLEAR_EXPLAINED_BY = {
     "lot_area_m2_min": ("facts.lotAreaM2Min",), "lot_area_m2_max": ("facts.lotAreaM2Max",),
     "total_units": ("facts.totalUnits",), "developer": ("facts.developer",),
     "delivery_date": ("facts.deliveryDate",),
+    "delivery_status": ("facts.deliveryStatus",),
     "financing_plan": ("facts.financingPlan",),
     "currency": ("facts.price.currency",),
     "price_from": ("facts.price.from",), "price_to": ("facts.price.to",),

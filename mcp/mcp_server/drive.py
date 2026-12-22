@@ -315,19 +315,44 @@ def download_file(file_meta: dict, local_path: Path) -> Path | None:
         log.warning(f"API download failed for {file_id} ({e}); trying public URL.")
 
     # Public direct-download fallback.
-    return download_public(file_id, local_path)
+    return download_public(file_id, local_path, expected_mime=mime)
 
 
-def download_public(file_id: str, local_path: Path) -> Path | None:
-    """Download a publicly-shared file via the direct URL (no API)."""
+def is_html_page(head: bytes) -> bool:
+    """True when bytes start like an HTML document (a Drive sign-in, quota or
+    warning page served with 200 in place of the file)."""
+    start = head.lstrip()[:15].lower()
+    return start.startswith((b"<!doctype html", b"<html"))
+
+
+def download_public(file_id: str, local_path: Path,
+                    expected_mime: str | None = None) -> Path | None:
+    """Download a publicly-shared file via the direct URL (no API).
+
+    Drive answers a private or quota-limited file with an HTML page and status
+    200. That page is not the document: it is refused, never written under the
+    document's name, so the file stays missing with a logged reason instead of
+    being read as an empty price list.
+    """
     url = f"https://drive.google.com/uc?export=download&id={file_id}&confirm=t"
+    wants_html = "html" in str(expected_mime or "").lower()
     for attempt in range(config.DOWNLOAD_RETRIES):
         try:
             r = requests.get(url, stream=True, timeout=120)
             if r.status_code == 200:
+                chunks = r.iter_content(chunk_size=8192)
+                first = next(chunks, b"")
+                content_type = str(r.headers.get("Content-Type") or "").lower()
+                if not wants_html and (is_html_page(first)
+                                       or content_type.startswith("text/html")):
+                    log.warning(
+                        f"Public download for {file_id} returned an HTML page, "
+                        "not the file (not shared publicly or quota); not stored")
+                    return None
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(local_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
+                    f.write(first)
+                    for chunk in chunks:
                         f.write(chunk)
                 return local_path
             log.warning(f"Public download HTTP {r.status_code} for {file_id}")
