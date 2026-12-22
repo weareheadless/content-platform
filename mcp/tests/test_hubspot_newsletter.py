@@ -21,6 +21,7 @@ from mcp_server.hubspot_newsletter import brand, renderer, select, service, stor
 from mcp_server.hubspot_newsletter.client import HubSpotClient
 from mcp_server.hubspot_newsletter.config import Settings, load_mapping
 from mcp_server.hubspot_newsletter.exceptions import (
+    HubSpotDraftVerificationError,
     HubSpotModuleNotFoundError,
     HubSpotModuleTypeError,
     NewsletterCopyError,
@@ -305,6 +306,23 @@ class ServiceTests(unittest.TestCase):
         row = store.get_draft("newsletter-2026-11-04", db_path=self.db)
         self.assertEqual(row["status"], store.STATUS_FAILED)
         self.assertEqual(self.client.clones, 1)
+
+    def test_a_clone_that_is_not_an_unpublished_draft_fails_verification(self):
+        clone_email = self.client.clone_email
+
+        def published_clone(source_email_id, clone_name):
+            clone = clone_email(source_email_id, clone_name)
+            self.client.emails[clone["id"]].update(state="PUBLISHED", isPublished=True)
+            return clone
+
+        self.client.clone_email = published_clone
+        with self.assertRaises(HubSpotDraftVerificationError) as caught:
+            service.create_draft(newsletter=make_newsletter(), settings=self.settings,
+                                 client=self.client, db_path=self.db)
+        self.assertEqual(caught.exception.email_id, "900001")
+        self.assertEqual(self.client.updates, [])
+        row = store.get_draft("newsletter-2026-11-04", db_path=self.db)
+        self.assertEqual(row["status"], store.STATUS_FAILED)
 
     def test_resume_after_failure_reuses_the_clone(self):
         self.client.fail_update = True

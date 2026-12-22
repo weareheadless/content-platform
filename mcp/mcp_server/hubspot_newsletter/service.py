@@ -274,7 +274,7 @@ def _populate_and_verify(client: HubSpotClient, settings: Settings, newsletter: 
                          created: bool, warnings: list[str], db_path) -> DraftResult:
     clone = client.get_email(email_id)
     if clone.get("state") != "DRAFT" or clone.get("isPublished"):
-        raise NewsletterDraftVerificationError(
+        raise HubSpotDraftVerificationError(
             f"clone {email_id} is not an unpublished draft (state={clone.get('state')})",
             email_id=email_id)
     content = clone.get("content") or {}
