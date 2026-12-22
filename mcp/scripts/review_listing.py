@@ -43,7 +43,7 @@ def _print_packet(packet: dict) -> None:
         print(f"- conflict {conflict['field']}: {conflict['status']} {conflict['values']}")
     for issue in typed.get("area_issues") or []:
         print(f"- area {issue['code']}: {issue['detail']}")
-    if typed.get("delivery", {}).get("planned_in_past"):
+    if (typed.get("delivery") or {}).get("planned_in_past"):
         print("- delivery: planned in the past, no completion evidence")
     for gate in packet.get("gates") or []:
         print(f"- gate {gate['code']}: {gate.get('message')}")

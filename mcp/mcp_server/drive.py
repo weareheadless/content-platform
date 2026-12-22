@@ -212,7 +212,7 @@ def list_folder_snapshot(folder_id: str) -> DriveSnapshot:
             while True:
                 resp = service.files().list(
                     q=q,
-                    fields="nextPageToken, files(id, name, mimeType, modifiedTime, md5Checksum, size, parents)",
+                    fields="nextPageToken, files(id, name, mimeType, modifiedTime, md5Checksum, size, parents, imageMediaMetadata(time))",
                     pageToken=page_token,
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
@@ -238,7 +238,7 @@ def list_folder_snapshot(folder_id: str) -> DriveSnapshot:
                         # Skip the size check for exportable Workspace files.
                         if mime not in EXPORTABLE_MIMES:
                             size = int(f.get("size") or 0)
-                            if size < config.MIN_FILE_SIZE_BYTES:
+                            if size < config.MIN_FILE_SIZE_BYTES and mime not in IMAGE_MIMES:
                                 continue
                             if size > config.MAX_FILE_SIZE_BYTES:
                                 continue

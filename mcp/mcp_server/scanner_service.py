@@ -150,7 +150,9 @@ def _file_changes(dev_slug: str, snapshot, run_id: int) -> dict:
     candidates = classifier.classify_documents([
         dict(file) for file in snapshot.files
     ])
-    candidates = [file for file in candidates if file.get("doc_type") != "skip"]
+    images = [file for file in candidates if file.get("mimeType") in drive.IMAGE_MIMES]
+    candidates = [file for file in candidates if file.get("doc_type") != "skip"
+                  and file.get("mimeType") not in drive.IMAGE_MIMES]
     candidates = classifier.select_files_for_download(
         candidates,
         max_files=config.MAX_FILES_PER_DEV,
@@ -158,6 +160,7 @@ def _file_changes(dev_slug: str, snapshot, run_id: int) -> dict:
         max_other=config.MAX_OTHER_DOCS_PER_DEV,
         max_per_type=config.MAX_DOCS_PER_TYPE,
     )
+    candidates.extend(images)
     current_ids = {file.get("id") for file in snapshot.files}
     for file in candidates:
         previous = before.get(file.get("id"))
@@ -363,13 +366,14 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                 # for files it actually ingested. Do not run a full sync merely
                 # because an aggregate folder contains child-development files
                 # that are not parent documents.
-                if files_processed:
+                if files_processed and (not isinstance(ingest, dict)
+                                        or ingest.get("non_image_processed", files_processed)):
                     from . import sync
                     with _heartbeat_loop(
                         run_id,
                         stage=f"sync_development:{dev['slug']}",
                     ):
-                        sync.sync_development(dev)
+                        sync.sync_development(dev, changed_only=True)
                     scan_service.mark_ingestion_complete(dev["slug"])
                     # Website publication is not triggered by the scanner (catalog plan, step 0).
                 scan_service.mark_ingestion_complete(dev["slug"])

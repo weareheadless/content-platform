@@ -653,7 +653,8 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
 def sync_development(dev: dict, dry_run: bool = False,
                      force_price: bool = False,
                      force_full: bool = False,
-                     image_caption_limit: int | None = None) -> dict:
+                     image_caption_limit: int | None = None,
+                     changed_only: bool = False) -> dict:
     """Check EVERY field for one development and fill what's missing.
 
     Steps:
@@ -668,6 +669,9 @@ def sync_development(dev: dict, dry_run: bool = False,
         force_price: force re-extract price data even when present.
         force_full: force re-extract the full doc (amenities/description/
             unit_types/delivery) even when present.
+        changed_only: scanner path. The scanner already read the price lists
+            it ingested and drip_vision reviews every image, so skip the
+            whole-development price gap re-read and the legacy captioner.
 
     Returns stats {price_range, price_sqm, amenities, description, delivery,
     captions}.
@@ -713,7 +717,7 @@ def sync_development(dev: dict, dry_run: bool = False,
         text_path = doc.get("text_path")
 
         # ── Price data (range + /sqm) — ONE LLM call fills both gaps ──
-        if doc_type in ("price_list", "availability_map") and (
+        if doc_type in ("price_list", "availability_map") and not changed_only and (
             force_price or needs_price_range(slug, doc) or needs_price_sqm(slug, doc)
         ):
             if dry_run:
@@ -791,7 +795,9 @@ def sync_development(dev: dict, dry_run: bool = False,
             stats["listing_type"] = max(1, stats["listing_type"])
 
     # ── Image captions + category (once per dev, capped) ──
-    if not dry_run:
+    if changed_only:
+        pass  # drip_vision owns image review on the scanner path
+    elif not dry_run:
         n = (image_caption.caption_development_images(slug)
              if image_caption_limit is None else
              image_caption.caption_development_images(slug, max_images=image_caption_limit))

@@ -45,6 +45,94 @@ EXTRA_SIZE_DOC_TYPES = {
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
 PRICE_READER_VERSION = "2026-12-24"
 
+# Namespace in `source_suppressions` for an explicitly reviewed corrupt price
+# reading. The key binds the suppression to the document content hash so a
+# changed source stops matching; it never marks the document itself as a
+# mismatch, and the stored row/history stay untouched.
+PRICE_READING_SUPPRESSION_SOURCE = "price_sqm_reading"
+
+
+def _price_suppression_key(dev_slug: str, drive_file_id: str,
+                           source_md5: str) -> str:
+    return f"{dev_slug}:{drive_file_id}:{source_md5}"
+
+
+def _price_suppression_reason(dev_slug, drive_file_id, source_md5,
+                              conn=None) -> str | None:
+    """The active reviewed-reading suppression reason for this source hash."""
+    dev_slug = str(dev_slug or "").strip()
+    drive_file_id = str(drive_file_id or "").strip()
+    source_md5 = str(source_md5 or "").strip()
+    if not (dev_slug and drive_file_id and source_md5):
+        return None
+    row = (conn or db.get_conn()).execute(
+        """SELECT reason FROM source_suppressions
+            WHERE source=? AND source_key=?""",
+        (PRICE_READING_SUPPRESSION_SOURCE,
+         _price_suppression_key(dev_slug, drive_file_id, source_md5)),
+    ).fetchone()
+    if not row:
+        return None
+    return str(row[0] or "reviewed corrupt price reading").strip()
+
+
+def suppress_price_reading(dev_slug: str, drive_file_id: str,
+                           source_md5: str, *, reason: str,
+                           actor: str | None = None) -> dict:
+    """Suppress one explicitly reviewed corrupt stored price reading.
+
+    Bound to the stored row's ``source_md5`` (a different source hash no longer
+    matches), reversible through ``release_price_reading_suppression``, and
+    keeps the price row and its history intact. It is a price-path decision only
+    and never changes ``documents.relevance`` or any other document metadata.
+    """
+    dev_slug = str(dev_slug or "").strip()
+    drive_file_id = str(drive_file_id or "").strip()
+    source_md5 = str(source_md5 or "").strip()
+    reason = str(reason or "").strip()
+    if not (dev_slug and drive_file_id and source_md5):
+        raise ValueError("dev_slug, drive_file_id and source_md5 are required")
+    if not reason:
+        raise ValueError("a reviewed suppression needs a reason")
+    row = db.get_price_sqm(dev_slug, drive_file_id)
+    if not row:
+        raise ValueError("price reading does not exist")
+    stored_hash = str(row.get("source_md5") or "").strip()
+    if not stored_hash or stored_hash != source_md5:
+        raise ValueError(
+            "source_md5 does not match the stored price reading's source hash")
+    db.set_source_suppression(
+        PRICE_READING_SUPPRESSION_SOURCE,
+        _price_suppression_key(dev_slug, drive_file_id, source_md5),
+        reason,
+        created_by=actor,
+    )
+    return {
+        "dev_slug": dev_slug,
+        "drive_file_id": drive_file_id,
+        "source_md5": source_md5,
+        "reason": reason,
+        "suppressed": True,
+    }
+
+
+def release_price_reading_suppression(dev_slug: str, drive_file_id: str,
+                                      source_md5: str) -> bool:
+    """Reverse a reviewed price-reading suppression; returns whether one existed."""
+    dev_slug = str(dev_slug or "").strip()
+    drive_file_id = str(drive_file_id or "").strip()
+    source_md5 = str(source_md5 or "").strip()
+    if not (dev_slug and drive_file_id and source_md5):
+        raise ValueError("dev_slug, drive_file_id and source_md5 are required")
+    with db.transaction() as conn:
+        cur = conn.execute(
+            """DELETE FROM source_suppressions
+                WHERE source=? AND source_key=?""",
+            (PRICE_READING_SUPPRESSION_SOURCE,
+             _price_suppression_key(dev_slug, drive_file_id, source_md5)),
+        )
+    return cur.rowcount > 0
+
 
 def _has_any_value(pps: dict) -> bool:
     """True if any price_per_sqm value is a positive number."""
@@ -429,7 +517,7 @@ def _converted_amounts(amounts: dict, source: str | None,
     return converted
 
 
-def _candidate_from_row(row: dict, today: date) -> dict | None:
+def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
     """One servable price observation from a `price_sqm` row, or None.
 
     A row is a candidate only when its document is still in the folder (the
@@ -445,6 +533,10 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
     statuses of an older priced list (the overlay in
     `_apply_availability_overlay`), and that is evidence about the units, never
     about the price.
+
+    A reviewed, source-hash-bound suppression keeps a corrupt reading from
+    serving and blocks fallback in its coverage group; the row and history stay
+    stored, and the blocked reason is distinct from having no current list.
     """
     if str(row.get("source_relevance") or "").strip().lower() == "mismatch":
         return None
@@ -485,6 +577,10 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
     currency_code = str(
         envelope.get("currency") or row.get("currency") or ""
     ).strip().upper() or None
+    source_md5 = str(row.get("source_md5") or "").strip() or None
+    suppressed = _price_suppression_reason(
+        row.get("dev_slug"), row.get("drive_file_id"), source_md5, conn,
+    )
     return {
         # The stored row, kept so a consumer that needs what only the row holds
         # (the extraction `notes` with a type's unit count) can read it without
@@ -492,6 +588,8 @@ def _candidate_from_row(row: dict, today: date) -> dict | None:
         "row": row,
         "drive_file_id": row.get("drive_file_id"),
         "drive_name": row.get("source_drive_name"),
+        "source_md5": source_md5,
+        "suppressed": suppressed,
         "doc_type": doc_type,
         # The transcribed unit rows. They are what an availability overlay is
         # applied to, so a candidate that states only statuses can still move a
@@ -673,6 +771,7 @@ def _apply_availability_overlay(source: dict, candidates: list[dict]) -> None:
     newer = [
         c for c in candidates
         if c is not source
+        and not c.get("suppressed")
         and c["units"]
         and c["sort_key"] > source["sort_key"]
         and (c["scope_key"] == source["scope_key"] or c["scope_key"] == "")
@@ -716,25 +815,30 @@ def _apply_availability_overlay(source: dict, candidates: list[dict]) -> None:
 
 
 def _served_candidates(dev_slug: str, today: date,
-                       conn=None) -> tuple[list[dict], list[dict]]:
+                       conn=None) -> tuple[list[dict], list[dict], list[dict]]:
     """The servable groups of one development, newest coverage group first.
 
-    ``(ordered, superseded)``: `ordered` holds one price source per coverage
-    group — the newest list that prices at least one available unit, with newer
-    availability evidence applied to its units — newest group first;
+    ``(ordered, superseded, blocked)``: `ordered` holds one price source per
+    coverage group — the newest list that prices at least one available unit,
+    with newer availability evidence applied to its units — newest group first;
     `superseded` names the per-part lists a strictly newer whole-development
-    list replaced. A group whose last priced unit a newer document marked sold
-    states no current price and is left out.
+    list replaced; `blocked` names coverage groups whose newest reviewed source
+    is suppressed (no fallback to older data). A group whose last priced unit a
+    newer document marked sold states no current price and is left out.
     """
     rows = db.price_sqm_candidates(dev_slug, conn)
-    candidates = [c for c in (_candidate_from_row(row, today) for row in rows) if c]
+    candidates = [
+        c for c in (_candidate_from_row(row, today, conn) for row in rows) if c
+    ]
 
     # The price source of a coverage group is its newest candidate that prices
-    # at least one available unit. A status-only availability map never states
-    # a price; it is evidence about the units, applied below.
+    # at least one available unit, or a reviewed-suppressed candidate (which
+    # blocks the group rather than letting an older list serve in its place).
+    # A status-only availability map never states a price; it is evidence about
+    # the units, applied below.
     sources: dict[str, dict] = {}
     for candidate in candidates:
-        if not candidate["priced"]:
+        if not (candidate["priced"] or candidate.get("suppressed")):
             continue
         key = candidate["scope_key"]
         current = sources.get(key)
@@ -752,20 +856,46 @@ def _served_candidates(dev_slug: str, today: date,
             sources.pop(candidate["scope_key"], None)
 
     ordered = sorted(sources.values(), key=lambda c: c["sort_key"], reverse=True)
+    evidence_candidates = [
+        c for c in candidates if not c.get("suppressed")
+    ]
+    served: list[dict] = []
+    blocked: list[dict] = []
     for candidate in ordered:
-        _apply_availability_overlay(candidate, candidates)
-    # Newer availability evidence can mark the last available unit of a list
-    # sold; the list then states no current price, and the group stops being
-    # served rather than serving an empty range.
-    return [candidate for candidate in ordered if candidate["priced"]], superseded
+        if candidate.get("suppressed"):
+            blocked.append({
+                "scope": candidate["scope"],
+                "drive_file_id": candidate["drive_file_id"],
+                "drive_name": candidate["drive_name"],
+                "source_md5": candidate.get("source_md5"),
+                "reason": candidate["suppressed"],
+            })
+            continue
+        _apply_availability_overlay(candidate, evidence_candidates)
+        # Newer availability evidence can mark the last available unit of a
+        # list sold; the list then states no current price, and the group stops
+        # being served rather than serving an empty range.
+        if candidate["priced"]:
+            served.append(candidate)
+    return served, superseded, blocked
 
 
-def _empty_prices(dev_slug: str) -> dict:
+def _empty_prices(dev_slug: str, blocked: list[dict] | None = None) -> dict:
     """The answer for a development with no current price list."""
+    blocked = list(blocked or [])
+    reason = "no current price list"
+    if blocked:
+        details = "; ".join(dict.fromkeys(
+            str(item.get("reason") or "").strip()
+            for item in blocked if str(item.get("reason") or "").strip()
+        ))
+        reason = (f"price reading suppressed: {details}" if details
+                  else "price reading suppressed")
     return {
         "dev_slug": dev_slug,
         "price": None,
-        "reason": "no current price list",
+        "reason": reason,
+        "blocked": blocked,
         "stale": False,
         "as_of": None,
         "currency": None,
@@ -805,6 +935,11 @@ def current_prices(dev_slug: str, *, today: date | None = None,
     through its own printed unit prices, and a list is never preferred for its
     currency. With no current priced document there is no price.
 
+    An explicitly reviewed, source-hash-bound suppression of a corrupt reading
+    is reported under `blocked` and is never bypassed with an older list; with
+    no other served group the reason names the suppression instead of "no
+    current price list".
+
     Every amount stays in the currency the list printed. The same figures are
     also converted once into the counterpart currency (`converted` per type,
     `fx_rate`/`fx_as_of` per group) so a consumer never does its own FX; a
@@ -814,9 +949,9 @@ def current_prices(dev_slug: str, *, today: date | None = None,
     catalog checks) instead of the thread-local catalog connection.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, superseded = _served_candidates(dev_slug, today, conn)
+    ordered, superseded, blocked = _served_candidates(dev_slug, today, conn)
     if not ordered:
-        return _empty_prices(dev_slug)
+        return _empty_prices(dev_slug, blocked)
 
     groups = [_served_group(candidate) for candidate in ordered]
     price = _development_price(groups)
@@ -830,6 +965,7 @@ def current_prices(dev_slug: str, *, today: date | None = None,
         "dev_slug": dev_slug,
         "price": price,
         "reason": None,
+        "blocked": blocked,
         "stale": any(group["stale"] for group in groups),
         "as_of": groups[0]["as_of"],
         "currency": price["currency"],
@@ -859,7 +995,7 @@ def current_rows(dev_slug: str, *, today: date | None = None,
     read.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, _superseded = _served_candidates(dev_slug, today, conn)
+    ordered, _superseded, _blocked = _served_candidates(dev_slug, today, conn)
     return [
         {**candidate["row"], "group_scope": candidate["scope"],
          "group_list_date": candidate["list_date"].isoformat()}
@@ -884,10 +1020,11 @@ def current_columns(dev_slug: str, *, today: date | None = None,
     same development is not mixing columns across lists.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, superseded = _served_candidates(dev_slug, today, conn)
+    ordered, superseded, blocked = _served_candidates(dev_slug, today, conn)
     if not ordered:
-        return {**_empty_prices(dev_slug), "values": {}, "notice": None,
-                "scope": None, "source": None, "date_basis": None}
+        return {**_empty_prices(dev_slug, blocked), "values": {},
+                "notice": None, "scope": None, "source": None,
+                "date_basis": None}
     groups = [_served_group(candidate) for candidate in ordered]
     price = _development_price(groups)
     newest = groups[0]
@@ -915,6 +1052,7 @@ def current_columns(dev_slug: str, *, today: date | None = None,
         "currency": newest["currency"],
         "price": price,
         "reason": None,
+        "blocked": blocked,
         "stale": any(group["stale"] for group in groups),
         "as_of": newest["as_of"],
         "date_basis": newest["date_basis"],
@@ -1220,10 +1358,10 @@ def extract_price_data(dev_name: str, price_list_path: str,
     The model does not compute price/m². Every stored figure is the median of
     list price / total area over the transcribed available units of that type,
     after dropping any unit whose price or area is absent from the source text.
-    Markdown tables receive a deterministic pass whose exact medians win over
-    the model's transcription. Per-type min/max price/size ranges are computed
-    from the substantiated units, and as_of/scope are kept only when their
-    quote appears in the source text.
+    The model's own amounts and currency are kept (plan §9: no deterministic
+    table/column override); per-type min/max price/size ranges are computed from
+    the substantiated units, and as_of/scope are kept only when their quote
+    appears in the source text.
 
     Returns {"price_range", "currency", "price_per_sqm", "units",
     "type_ranges", "size_m2_min", "size_m2_max", "as_of", "as_of_quote",
@@ -1289,39 +1427,13 @@ def extract_price_data(dev_name: str, price_list_path: str,
                 "output budget"
             ),
         }
-    # A labelled markdown price table is stronger evidence than a sampled model
-    # transcription.  Merge its exact row-level medians after the model call so
-    # a transcription mistake cannot survive into the stored current/history
-    # rows.  This also provides a useful result when the text API is unavailable.
-    deterministic_psqm = extract_price_sqm_from_markdown(text)
-    if deterministic_psqm:
-        if not isinstance(result, dict):
-            result = {}
-        result["price_per_sqm"] = {
-            **(result.get("price_per_sqm") or {}),
-            **deterministic_psqm,
-        }
-        table_range = extract_price_range_from_markdown(text)
-        if table_range:
-            currency = table_range.get("currency") or _detect_currency_from_text(text)
-            minimum = table_range["price_min"]
-            maximum = table_range["price_max"]
-            result["currency"] = currency
-            result["price_range"] = (
-                f"from {minimum:,.0f} {currency}"
-                if minimum == maximum
-                else f"{minimum:,.0f} - {maximum:,.0f} {currency}"
-            )
-        marker = "deterministic markdown price/sqm"
-        notes = (result.get("notes") or "").strip()
-        result["notes"] = f"{notes} | {marker}".strip(" |")
     if result and _has_any_value(result.get("price_per_sqm")):
         # Safety net: only keep values computable from real price+size data
         # (the prompt already refuses to invent; this catches the edge case).
         result = _reject_invented_psqm(result, text, extra_texts)
     if result:
-        # A markdown price table is an exact source for the range. Prefer it
-        # over an LLM estimate, while retaining the LLM path for other layouts.
+        # Unit size ranges may still come from the document's own markdown or
+        # explicit text; this is surface area, not a price/currency override.
         size_sources = [text]
         if not _text_has_size_context(text):
             size_sources.extend(
@@ -1453,10 +1565,7 @@ def _apply_image_statuses(result: dict, dev_name: str, pdf_path: str, *,
     values, _counts = price_sqm_from_units(units)
     result["units"] = units
     result["type_ranges"] = type_ranges_from_units(units)
-    if "deterministic markdown" in (result.get("notes") or ""):
-        result["price_per_sqm"] = {**(result.get("price_per_sqm") or {}), **values}
-    else:
-        result["price_per_sqm"] = values
+    result["price_per_sqm"] = values
     result["status_needs_image"] = False
     result["input"] = "text_then_image"
     notes = (result.get("notes") or "").strip()

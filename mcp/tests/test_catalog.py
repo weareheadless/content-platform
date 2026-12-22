@@ -11,7 +11,7 @@ import tempfile
 from unittest import mock
 from pathlib import Path
 
-from mcp_server import catalog, facts, price_sqm
+from mcp_server import catalog, config, db, facts, price_sqm
 
 
 def _doc(doc_type, name, local_path):
@@ -872,3 +872,77 @@ class OperatorPriceTest(unittest.TestCase):
         self.assertEqual(structured["price_range"], "2,600,000")
         self.assertEqual(structured["currency_source"], "default")
         self.assertIsNone(structured["currency"])
+
+
+class SaleClassPayloadReadTest(unittest.TestCase):
+    """Sale-class overlays work for pinned and current payload reads."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch = mock.patch.object(
+            config, "CATALOG_DB", Path(self.dir.name) / "catalog.db")
+        patch.start()
+        self.addCleanup(patch.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        db.insert_development(
+            {"slug": "sale-class-read", "name": "Sale Class Read",
+             "location": "Tulum", "zone": "Region 15",
+             "property_type": "Condo"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.save_development_sale_class(
+            "sale-class-read", sale_class="completed", confidence="high",
+            reasoning="Delivery is complete", prompt_version="test",
+            evidence=[{"document": "Lista.pdf", "quote": "Listo para entregar"}],
+        )
+        # Original schema without the additive fact_readings.action column.
+        conn = db.get_conn()
+        conn.execute("ALTER TABLE fact_readings DROP COLUMN action")
+        conn.commit()
+
+    def _insert_publication(self, payload):
+        now = "2026-12-08T00:00:00+00:00"
+        conn = db.get_conn()
+        conn.execute(
+            """INSERT INTO publication_drafts
+               (dev_slug, target, revision, generated_payload_json, overrides_json,
+                effective_payload_json, validation_json, content_hash, status,
+                created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("sale-class-read", "mcp", 1, "{}", "{}", json.dumps(payload),
+             "{}", "hash", "approved", now, now),
+        )
+        draft_id = conn.execute(
+            "SELECT MAX(id) FROM publication_drafts").fetchone()[0]
+        conn.execute(
+            """INSERT INTO publication_revisions
+               (dev_slug, target, draft_id, draft_revision, content_hash,
+                payload_json, status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            ("sale-class-read", "mcp", draft_id, 1, "hash",
+             json.dumps(payload), "succeeded", now),
+        )
+        conn.commit()
+
+    def test_published_and_current_reads_use_the_sale_class_without_action_column(self):
+        published_payload = {
+            "development": {"name": "Sale Class Read", "price_history": {}},
+            "structured": {"listing_type": "Presale"},
+        }
+        self._insert_publication(published_payload)
+        dev = db.get_development("sale-class-read")
+
+        published = catalog.build_payload(
+            dev, include_published=True, require_published=True)
+        current = catalog.build_payload(dev, include_published=False)
+
+        for payload in (published, current):
+            self.assertEqual(payload["structured"]["listing_type"], "ForSale")
+        self.assertEqual(published["structured"]["sale_class"], "completed")
+        self.assertEqual(
+            published["structured"]["sale_class_evidence"],
+            [{"document": "Lista.pdf", "quote": "Listo para entregar"}],
+        )

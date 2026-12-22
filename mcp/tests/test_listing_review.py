@@ -1883,6 +1883,42 @@ class OmissionTest(unittest.TestCase):
             [area for area in effective["typed_facts"]["areas"]
              if area.get("kind") == "unspecified"], [])
 
+    def test_delivery_and_class_omissions_clear_dependent_fields(self):
+        payload = self._payload()
+        payload["development"].update({
+            "delivery_status": "ready", "status": "Presale",
+            "listing_type": "Presale",
+        })
+        payload["structured"].update({
+            "listing_type": "Presale",
+            "listing_type_evidence": [{"quote": "Entrega 2025"}],
+            "listing_type_conflicts": [],
+            "sale_class": "presale",
+            "sale_class_evidence": [{"quote": "Entrega 2025"}],
+        })
+        effective, removed = listing_review.apply_omissions(
+            payload, self._decision("delivery"))
+        self.assertEqual(removed, ["delivery", "delivery_status"])
+        self.assertNotIn("delivery", effective["development"])
+        self.assertNotIn("delivery_status", effective["development"])
+        self.assertNotIn("delivery", effective["typed_facts"])
+        self.assertEqual(effective["development"]["status"], "Presale")
+
+        effective, removed = listing_review.apply_omissions(
+            payload, self._decision("listing_type"))
+        self.assertEqual(removed, [
+            "listing_type", "listing_type_conflicts",
+            "listing_type_evidence", "sale_class", "sale_class_evidence",
+            "status",
+        ])
+        for key in ("listing_type", "listing_type_evidence",
+                    "listing_type_conflicts", "sale_class",
+                    "sale_class_evidence"):
+            self.assertNotIn(key, effective["structured"])
+        for key in ("status", "listing_type"):
+            self.assertNotIn(key, effective["development"])
+        self.assertEqual(effective["development"]["delivery"], "2027")
+
     def test_the_price_fact_is_withheld_wherever_it_is_carried(self):
         effective, _ = listing_review.apply_omissions(
             self._payload(), self._decision("price_range"))

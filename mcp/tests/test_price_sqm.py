@@ -321,44 +321,52 @@ class ExtractPriceDataTest(_WithTempDb):
             {"size_m2_min": 59.0, "size_m2_max": 155.0},
         )
 
-    def test_deterministic_table_values_override_model_transcription(self):
+    def test_model_reading_is_not_overridden_by_markdown_columns(self):
+        table = (
+            "LUA 3030 - LISTA DE PRECIOS LANZAMIENTO - NOV 2026\n"
+            "PRICE LIST - NOV 2026\n"
+            "| NIVEL | UNIDAD | TIPO/TYPE | M2 Total | PRECIO USD* | PRECIO MXN | ESTATUS |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| N3 | 302 | Estudio | 38.20 | $147,838 | $2,735,000 | DISPONIBLE |\n"
+            "| N5/N6 | 604 | PH | 82.00 | $327,243 | $6,054,000 | DISPONIBLE |\n"
+            "Los precios están expresados en pesos mexicanos (MXN).\n"
+        )
+
         def fake_llm(prompt, max_tokens=4000, **_kwargs):
             return {
-                "price_range": "x",
-                "currency": "USD",
+                "price_range": "2,735,000 - 6,054,000 MXN",
+                "currency": "MXN",
+                "currency_quote": "Los precios están expresados en pesos mexicanos (MXN).",
                 "units": [
-                    {"unit": "101", "type": "1_bed", "price": 175000,
-                     "area_m2": 59, "status": "available"},
-                    {"unit": "102", "type": "2_bed", "price": 240000,
-                     "area_m2": 80, "status": "available"},
+                    {"unit": "302", "type": "studio", "price": 2_735_000,
+                     "area_m2": 38.2, "status": "available"},
+                    {"unit": "604", "type": "penthouse", "price": 6_054_000,
+                     "area_m2": 82.0, "status": "available"},
                 ],
                 "notes": "model transcription",
             }
 
         with tempfile.TemporaryDirectory() as tmp:
             pl = Path(tmp) / "price_list.txt"
-            pl.write_text(self.POLO_STYLE_TABLE, encoding="utf-8")
+            pl.write_text(table, encoding="utf-8")
             with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
-                result = price_sqm.extract_price_data("Polo 5ta", str(pl), [])
+                result = price_sqm.extract_price_data("Lua 3030", str(pl), [])
 
         self.assertEqual(result["currency"], "MXN")
-        self.assertEqual(result["price_range"], "175,000 - 512,000 MXN")
-        self.assertEqual(result["price_per_sqm"]["1_bed"], 3131.87)
-        self.assertEqual(result["price_per_sqm"]["2_bed"], 3000.0)
-        self.assertEqual(result["price_per_sqm"]["3_bed"], 3303.23)
-        self.assertIn("deterministic markdown price/sqm", result["notes"])
+        self.assertEqual(result["price_range"], "2,735,000 - 6,054,000 MXN")
+        self.assertEqual(result["price_per_sqm"], {
+            "studio": 71596.86, "penthouse": 73829.27,
+        })
+        self.assertNotIn("deterministic markdown", result["notes"])
 
-    def test_deterministic_table_path_works_without_text_api(self):
+    def test_no_ai_answer_does_not_parse_markdown_as_a_price_reading(self):
         with tempfile.TemporaryDirectory() as tmp:
             pl = Path(tmp) / "price_list.txt"
             pl.write_text(self.POLO_STYLE_TABLE, encoding="utf-8")
             with mock.patch.object(price_sqm, "_call_llm_json", return_value=None):
                 result = price_sqm.extract_price_data("Polo 5ta", str(pl), [])
 
-        self.assertIsNotNone(result)
-        self.assertEqual(result["price_per_sqm"], {
-            "1_bed": 3131.87, "2_bed": 3000.0, "3_bed": 3303.23,
-        })
+        self.assertIsNone(result)
 
     def test_single_call_returns_both_price_range_and_sqm(self):
         """One call transcribes the unit rows; the median per type is computed."""
@@ -1220,7 +1228,7 @@ class TranscribedUnitTextPathTest(unittest.TestCase):
         self.assertIsNone(result["type_ranges"]["villa"]["min_price_size_m2"])
         self.assertIn("computed from units: 1_bed=1, 2_bed=1", result["notes"])
 
-    def test_markdown_deterministic_medians_still_win(self):
+    def test_model_medians_are_not_overridden_by_markdown_table(self):
         payload = {
             "price_range": "175,000 - 512,000 MXN",
             "currency": "MXN",
@@ -1235,12 +1243,48 @@ class TranscribedUnitTextPathTest(unittest.TestCase):
 
         result = self._extract(ExtractPriceDataTest.POLO_STYLE_TABLE, payload)
 
-        # The model's rows would give 1_bed 2,966.10 and 2_bed 3,352.94; the
-        # table's exact row medians replace them.
-        self.assertEqual(result["price_per_sqm"]["1_bed"], 3131.87)
-        self.assertEqual(result["price_per_sqm"]["2_bed"], 3000.0)
+        # The model's rows give 1_bed 2,966.10 and 2_bed 3,352.94; a markdown
+        # table's columns must not replace the model's amounts or currency.
+        self.assertEqual(result["price_per_sqm"], {
+            "1_bed": 2966.1, "2_bed": 3352.94,
+        })
+        self.assertEqual(result["currency"], "MXN")
+        self.assertEqual(result["price_range"], "175,000 - 512,000 MXN")
         self.assertIn("computed from units", result["notes"])
-        self.assertIn("deterministic markdown price/sqm", result["notes"])
+        self.assertNotIn("deterministic markdown", result["notes"])
+
+    def test_single_currency_model_reading_keeps_currency_and_numeric_checks(self):
+        text = (
+            "PRICE LIST TULUM availability\n"
+            "D1 1 rec 68 m2 $2,000,000 MXN DISPONIBLE\n"
+            "D2 2 rec 90 m2 $3,000,000 MXN DISPONIBLE\n"
+            "Prices in MXN.\n"
+        )
+        payload = {
+            "price_range": "2,000,000 - 3,000,000 MXN",
+            "currency": "MXN",
+            "currency_quote": "Prices in MXN.",
+            "units": [
+                {"unit": "D1", "type": "1_bed", "price": 2_000_000,
+                 "area_m2": 68, "status": "available"},
+                {"unit": "D2", "type": "2_bed", "price": 3_000_000,
+                 "area_m2": 90, "status": "available"},
+                # Not in the source text: the numeric presence check drops it.
+                {"unit": "D3", "type": "3_bed", "price": 8_888_888,
+                 "area_m2": 120, "status": "available"},
+            ],
+            "notes": "transcribed",
+        }
+
+        result = self._extract(text, payload)
+
+        self.assertEqual(result["currency"], "MXN")
+        self.assertEqual(result["price_range"], "2,000,000 - 3,000,000 MXN")
+        self.assertEqual(result["price_per_sqm"], {
+            "1_bed": 29411.76, "2_bed": 33333.33,
+        })
+        self.assertNotIn("3_bed", result["price_per_sqm"])
+        self.assertEqual([u["unit"] for u in result["units"]], ["D1", "D2"])
 
     def test_legacy_answer_without_units_stores_no_per_sqm(self):
         text = (

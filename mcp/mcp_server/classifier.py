@@ -623,10 +623,14 @@ def select_gallery_images(images: list[dict], limit: int = 8, *,
         return []
     candidates = []
     for index, image in enumerate(images or []):
-        if image.get("is_real_estate", 1) == 0 or image.get("fresh_tag") == "construction":
+        if image.get("is_real_estate", 1) == 0 or image.get("fresh_tag") in {
+            "construction", "floor_plan",
+        }:
+            continue
+        if str(image.get("kind") or "").casefold() == "floor_plan":
             continue
         if str(image.get("caption_category") or image.get("category") or "").casefold() in {
-            "construction", "document", "other_non_real_estate",
+            "construction", "document", "other_non_real_estate", "floor_plan",
         }:
             continue
         if score_image({

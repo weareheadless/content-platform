@@ -11,12 +11,14 @@ Tables:
 The catalog is the single source of truth for the MCP server. It is written
 only by the crawler / scanner / extractor scripts and read by the MCP server.
 """
+import contextvars
 import json
 import hashlib
 import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import unicodedata
@@ -32,6 +34,10 @@ log = logging.getLogger(__name__)
 # sqlite3 is thread-safe per-connection; the MCP server may serve concurrent
 # requests, so each thread gets its own connection.
 _local = threading.local()
+# Optional in-memory filter for a read-only recomputation of the catalogue
+# before a set of reviewed repairs was applied. It never changes stored rows.
+_fact_reading_filter = contextvars.ContextVar("mcp_fact_reading_filter", default=None)
+_fact_reading_restore = contextvars.ContextVar("mcp_fact_reading_restore", default=None)
 
 
 def _now() -> str:
@@ -190,10 +196,43 @@ def _require(value: str, allowed: set[str], label: str) -> str:
     return value
 
 
+_LIVE_CATALOG_DB = (
+    Path(__file__).resolve().parent.parent / "data" / "mcp_catalog.db"
+).resolve()
+
+
+def _running_under_tests() -> bool:
+    if os.environ.get("MCP_TEST_ISOLATION") == "1":
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if "unittest" in sys.modules:
+        return True
+    argv = getattr(sys, "orig_argv", None) or sys.argv
+    for argument in argv:
+        name = Path(str(argument)).name
+        if name in {"unittest", "pytest"} or name.startswith("pytest"):
+            return True
+    return False
+
+
+def _refuse_live_catalog_in_tests() -> None:
+    """Fail closed if a test process reaches the live catalog by default."""
+    target = Path(config.CATALOG_DB).resolve()
+    if target == _LIVE_CATALOG_DB and _running_under_tests():
+        raise RuntimeError(
+            "Refusing to open the live MCP catalog during tests: "
+            f"{_LIVE_CATALOG_DB}. Set MCP_DATA_DIR to a temporary directory "
+            "before importing mcp_server.config, or run tests through "
+            "tests/sitecustomize.py (PYTHONPATH includes /MCP/tests)."
+        )
+
+
 def get_conn() -> sqlite3.Connection:
     """Return a thread-local connection to the catalog DB."""
     conn = getattr(_local, "conn", None)
     if conn is None:
+        _refuse_live_catalog_in_tests()
         config.ensure_dirs()
         conn = sqlite3.connect(
             str(config.CATALOG_DB),
@@ -436,6 +475,7 @@ def init_db() -> None:
             scope           TEXT NOT NULL DEFAULT 'development',
             value_json      TEXT NOT NULL,
             status          TEXT NOT NULL DEFAULT 'active',  -- active | superseded | stale
+            action          TEXT NOT NULL DEFAULT 'value',   -- value | withhold
             source_label    TEXT NOT NULL,
             source_id       TEXT,
             source_quote    TEXT,
@@ -1453,6 +1493,7 @@ def init_db() -> None:
         ("evidence_as_of", "TEXT"),
         ("stale_reason", "TEXT"),
         ("invalidated_at", "TEXT"),
+        ("action", "TEXT NOT NULL DEFAULT 'value'"),
     ):
         if reading_cols and column not in reading_cols:
             conn.execute(f"ALTER TABLE fact_readings ADD COLUMN {column} {sql_type}")
@@ -2611,6 +2652,7 @@ def _commit_review(conn: sqlite3.Connection, record: dict, readings: list[dict],
     if errors:
         raise ValueError(
             "the resolved fact set is not valid: " + "; ".join(errors))
+    _require_fact_reading_action_column(conn, readings)
 
     pending = {
         (str(reading.get("field_name") or ""), str(reading.get("scope") or "development"))
@@ -2722,6 +2764,15 @@ def get_listing_review_decision(dev_slug: str, input_hash: str | None = None,
         params.append(review_version)
     sql += " ORDER BY created_at DESC, id DESC LIMIT 1"
     row = get_conn().execute(sql, tuple(params)).fetchone()
+    return _review_row(row) if row else None
+
+
+def get_listing_review_decision_by_id(decision_id: int) -> dict | None:
+    """Return one stored review decision by its row id."""
+    row = get_conn().execute(
+        "SELECT * FROM listing_review_decisions WHERE id=?",
+        (int(decision_id),),
+    ).fetchone()
     return _review_row(row) if row else None
 
 
@@ -2861,6 +2912,7 @@ def _fact_reading_row(row) -> dict:
     item = dict(row)
     item["value"] = _decode_json(item.pop("value_json", None))
     item["locator"] = _decode_json(item.pop("locator_json", None)) or {}
+    item["action"] = item.get("action") or "value"
     return item
 
 
@@ -2894,6 +2946,27 @@ def _locator_hash(locator) -> str | None:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _fact_reading_has_action_column(conn: sqlite3.Connection) -> bool:
+    """Whether the additive fact_readings.action schema migration has run."""
+    return any(
+        row[1] == "action"
+        for row in conn.execute("PRAGMA table_info(fact_readings)").fetchall()
+    )
+
+
+def _require_fact_reading_action_column(conn: sqlite3.Connection,
+                                        records: list[dict]) -> None:
+    """Fail before any write when a withholding needs the un-migrated column."""
+    if not any(str(item.get("action") or "value").strip() == "withhold"
+               for item in records):
+        return
+    if not _fact_reading_has_action_column(conn):
+        raise ValueError(
+            "withholding a fact reading requires the fact_readings.action "
+            "column; run db.init_db() to migrate"
+        )
+
+
 def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
                        pending_bounds: set | None = None) -> dict:
     """Insert/rotate one reading on an already-open write transaction (no commit).
@@ -2910,17 +2983,37 @@ def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
         raise ValueError("development does not exist")
     field_name = str(record.get("field_name") or "").strip()
     scope = str(record.get("scope") or "development").strip()
+    action = str(record.get("action") or "value").strip()
+    if action not in facts.READING_ACTIONS:
+        raise ValueError(f"unsupported fact reading action: {action!r}")
+    if action == "withhold" and not _fact_reading_has_action_column(conn):
+        raise ValueError(
+            "withholding a fact reading requires the fact_readings.action "
+            "column; run db.init_db() to migrate"
+        )
     value = record.get("value")
-    if value is None:
-        raise ValueError("a fact reading needs a value")
-    reason = facts.reading_value_error(field_name, scope, value)
-    if reason:
-        raise ValueError(reason)
+    source_quote = str(record.get("source_quote") or "").strip() or None
+    locator = record.get("locator") if isinstance(record.get("locator"), dict) else None
+    if action == "withhold":
+        if value is not None:
+            raise ValueError("a withheld fact cannot carry a value")
+        if field_name not in facts.REVIEW_WITHHOLD_FIELDS:
+            raise ValueError(
+                f"field cannot be withheld from a fact reading: {field_name!r}"
+            )
+        if scope not in facts.READING_SCOPES:
+            raise ValueError(f"unsupported reading scope: {scope!r}")
+        if not (locator and any(locator.values())):
+            raise ValueError("a withheld fact needs its evidence locator")
+    else:
+        if value is None:
+            raise ValueError("a fact reading needs a value")
+        reason = facts.reading_value_error(field_name, scope, value)
+        if reason:
+            raise ValueError(reason)
     source_label = str(record.get("source_label") or "").strip()
     if not source_label:
         raise ValueError("a fact reading needs its source label")
-    source_quote = str(record.get("source_quote") or "").strip() or None
-    locator = record.get("locator") if isinstance(record.get("locator"), dict) else None
     if not source_quote and not (locator and any(locator.values())):
         raise ValueError("a fact reading needs a quote or a locator")
     reading_version = str(record.get("reading_version") or "").strip()
@@ -2931,25 +3024,41 @@ def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
     evidence_as_of = str(record.get("evidence_as_of") or "").strip() or None
 
     if method == "review":
-        # A review reading is bound to the exact snapshot that was reviewed. It
-        # must carry the quote that proves it: a locator alone is not evidence
-        # (this pipeline renders no artifact to look at).
-        if not source_quote:
-            raise ValueError("a review reading needs its source quote")
-        # The hash is required and must equal the current document, with no
-        # lookup fallback: adopting whatever the document says now would let a
-        # reading reviewed against old content become active after it changed.
-        source_hash = str(record.get("source_hash") or "").strip()
-        if not source_hash:
-            raise ValueError("a review reading needs its source document hash")
+        # A review reading is bound to the exact snapshot that was reviewed. A
+        # value reading must carry the quote that proves it: a locator alone is
+        # not evidence (this pipeline renders no artifact to look at). A
+        # reviewed withholding has no value to quote; its binding is the review
+        # input plus either a source document hash or the source manifest the
+        # decision was made against.
         if not str(record.get("review_input_hash") or "").strip():
             raise ValueError("a review reading needs its review input hash")
         if not evidence_as_of:
             raise ValueError("a review reading needs its evidence date")
-        document = get_document_by_drive_id(dev_slug, source_id) if source_id else None
-        current_md5 = str((document or {}).get("md5") or "")
-        if not current_md5 or current_md5 != source_hash:
-            raise ValueError("source document content changed")
+        if action == "withhold":
+            if not source_quote and not (locator or {}).get("source_manifest_hash"):
+                raise ValueError("a withheld reading needs its source binding")
+            source_hash = str(record.get("source_hash") or "").strip() or None
+            if source_hash:
+                document = (get_document_by_drive_id(dev_slug, source_id)
+                            if source_id else None)
+                current_md5 = str((document or {}).get("md5") or "")
+                if not source_id or not current_md5 or current_md5 != source_hash:
+                    raise ValueError("source document content changed")
+            elif not (locator or {}).get("source_manifest_hash"):
+                raise ValueError("a withheld reading needs its source binding")
+        else:
+            if not source_quote:
+                raise ValueError("a review reading needs its source quote")
+            # The hash is required and must equal the current document, with no
+            # lookup fallback: adopting whatever the document says now would let
+            # a reading reviewed against old content become active after it changed.
+            source_hash = str(record.get("source_hash") or "").strip()
+            if not source_hash:
+                raise ValueError("a review reading needs its source document hash")
+            document = get_document_by_drive_id(dev_slug, source_id) if source_id else None
+            current_md5 = str((document or {}).get("md5") or "")
+            if not current_md5 or current_md5 != source_hash:
+                raise ValueError("source document content changed")
         review_input_hash = str(record.get("review_input_hash") or "").strip()
     else:
         # Manual/operator readings keep the historical lookup fallback and need
@@ -2975,6 +3084,8 @@ def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
         "mapping_revision": mapping_revision,
         "review_input_hash": review_input_hash,
     }
+    if action != "value":
+        material["action"] = action
     input_hash = facts.reading_hash(material)
     supplied = str(record.get("input_hash") or "")
     if supplied and supplied != input_hash:
@@ -2995,7 +3106,7 @@ def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
     # A single stored bound cannot invert the range its active companion fixes,
     # unless that companion is part of the same already-validated commit.
     companion = facts.BOUND_COMPANIONS.get(field_name)
-    if companion and (companion, scope) not in (pending_bounds or set()):
+    if action == "value" and companion and (companion, scope) not in (pending_bounds or set()):
         other = conn.execute(
             """SELECT value_json FROM fact_readings
                 WHERE dev_slug=? AND field_name=? AND scope=? AND status='active'""",
@@ -3034,21 +3145,40 @@ def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
             WHERE dev_slug=? AND field_name=? AND scope=? AND status='active'""",
         (now, dev_slug, field_name, scope),
     )
-    cursor = conn.execute(
-        """INSERT INTO fact_readings
-           (dev_slug, field_name, scope, value_json, status, source_label,
-            source_id, source_quote, locator_json, method, actor,
-            reading_version, input_hash, source_hash, locator_hash,
-            mapping_revision, review_input_hash, evidence_as_of, created_at)
-           VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (dev_slug, field_name, scope,
-         json.dumps(value, ensure_ascii=False, sort_keys=True),
-         source_label, source_id, source_quote,
-         json.dumps(locator or {}, ensure_ascii=False, sort_keys=True),
-         method, record.get("actor"), reading_version, input_hash,
-         source_hash, locator_hash, mapping_revision, review_input_hash,
-         evidence_as_of, now),
-    )
+    if action == "withhold":
+        cursor = conn.execute(
+            """INSERT INTO fact_readings
+               (dev_slug, field_name, scope, value_json, status, action, source_label,
+                source_id, source_quote, locator_json, method, actor,
+                reading_version, input_hash, source_hash, locator_hash,
+                mapping_revision, review_input_hash, evidence_as_of, created_at)
+               VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, field_name, scope,
+             json.dumps(value, ensure_ascii=False, sort_keys=True), action,
+             source_label, source_id, source_quote,
+             json.dumps(locator or {}, ensure_ascii=False, sort_keys=True),
+             method, record.get("actor"), reading_version, input_hash,
+             source_hash, locator_hash, mapping_revision, review_input_hash,
+             evidence_as_of, now),
+        )
+    else:
+        # Ordinary value readings work on the original schema too: the
+        # migration supplies action='value' by default where the column exists.
+        cursor = conn.execute(
+            """INSERT INTO fact_readings
+               (dev_slug, field_name, scope, value_json, status, source_label,
+                source_id, source_quote, locator_json, method, actor,
+                reading_version, input_hash, source_hash, locator_hash,
+                mapping_revision, review_input_hash, evidence_as_of, created_at)
+               VALUES (?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dev_slug, field_name, scope,
+             json.dumps(value, ensure_ascii=False, sort_keys=True),
+             source_label, source_id, source_quote,
+             json.dumps(locator or {}, ensure_ascii=False, sort_keys=True),
+             method, record.get("actor"), reading_version, input_hash,
+             source_hash, locator_hash, mapping_revision, review_input_hash,
+             evidence_as_of, now),
+        )
     row = conn.execute(
         "SELECT * FROM fact_readings WHERE id=?", (cursor.lastrowid,),
     ).fetchone()
@@ -3066,11 +3196,34 @@ def save_fact_reading(record: dict) -> dict:
     active-reading unique index.
     """
     conn = get_conn()
+    _require_fact_reading_action_column(conn, [record])
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = _save_fact_reading(conn, record)
         conn.commit()
         return row
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def save_fact_readings(records: list[dict]) -> list[dict]:
+    """Store a reviewed set of readings (values and/or withholdings) atomically."""
+    records = list(records or [])
+    if not records:
+        return []
+    conn = get_conn()
+    _require_fact_reading_action_column(conn, records)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        pending = {
+            (str(item.get("field_name") or ""), str(item.get("scope") or "development"))
+            for item in records if item.get("field_name")
+        }
+        rows = [_save_fact_reading(conn, item, pending_bounds=pending)
+                for item in records]
+        conn.commit()
+        return rows
     except Exception:
         conn.rollback()
         raise
@@ -3084,10 +3237,35 @@ def get_active_fact_readings(dev_slug: str) -> dict:
             ORDER BY field_name, scope""",
         (dev_slug,),
     ).fetchall()
-    return {
+    result = {
         f"{row['field_name']}:{row['scope']}": _fact_reading_row(row)
         for row in rows
     }
+    predicate = _fact_reading_filter.get()
+    if predicate is not None:
+        result = {key: reading for key, reading in result.items()
+                  if not predicate(reading)}
+    restore = _fact_reading_restore.get()
+    if restore:
+        for key, reading in restore.items():
+            result.setdefault(key, reading)
+    return result
+
+
+@contextmanager
+def excluding_fact_readings(predicate, restore: dict | None = None):
+    """Temporarily hide matching active readings from read-only composition.
+
+    `restore` optionally re-supplies the exact historical readings those repairs
+    superseded, so the pre-repair candidate can be composed in memory.
+    """
+    filter_token = _fact_reading_filter.set(predicate)
+    restore_token = _fact_reading_restore.set(restore or {})
+    try:
+        yield
+    finally:
+        _fact_reading_filter.reset(filter_token)
+        _fact_reading_restore.reset(restore_token)
 
 
 def list_fact_readings(*, active_only: bool = True, limit: int = 5000) -> list[dict]:
@@ -3101,7 +3279,8 @@ def list_fact_readings(*, active_only: bool = True, limit: int = 5000) -> list[d
 
 def fact_reading_is_current(reading: dict, *,
                             documents_by_id: dict | None = None,
-                            mapping_revision: int | None = None
+                            mapping_revision: int | None = None,
+                            source_manifest_hash: str | None = None
                             ) -> tuple[bool, str | None]:
     """Whether a reading's evidence still matches the catalogue.
 
@@ -3109,7 +3288,8 @@ def fact_reading_is_current(reading: dict, *,
     document's content hash and the development's mapping revision are
     unchanged. A reading that predates evidence identity (no `source_hash`) is
     left to the backfill: it cannot be checked, so it is treated as current
-    rather than silently dropped.
+    rather than silently dropped. A reviewed fact bound to a source manifest
+    (for example a withholding) also stops applying when that manifest moves.
     """
     from . import facts
 
@@ -3127,6 +3307,9 @@ def fact_reading_is_current(reading: dict, *,
             return False, "source document is no longer available"
         if str(document.get("md5") or "") != source_hash:
             return False, "source document content changed"
+    locator = reading.get("locator")
+    locator = locator if isinstance(locator, dict) else {}
+    bound_manifest = str(locator.get("source_manifest_hash") or "").strip()
     stored_revision = reading.get("mapping_revision")
     if stored_revision is not None and mapping_revision is not None:
         try:
@@ -3134,6 +3317,9 @@ def fact_reading_is_current(reading: dict, *,
                 return False, "source mapping revision changed"
         except (TypeError, ValueError):
             return False, "source mapping revision is unreadable"
+    if bound_manifest and source_manifest_hash is not None \
+            and bound_manifest != str(source_manifest_hash):
+        return False, "source manifest changed"
     return True, None
 
 
@@ -3153,6 +3339,12 @@ def invalidate_stale_fact_readings(dev_slug: str, *,
         for document in documents if document.get("drive_file_id")
     }
     mapping_revision = _current_mapping_revision(dev_slug)
+    manifest_hash = None
+    try:
+        from . import listing_review
+        manifest_hash = listing_review.source_manifest_hash(dev_slug, documents)
+    except Exception:  # noqa: BLE001 - optional cross-check; legacy rows lack it
+        manifest_hash = None
     readings = get_active_fact_readings(dev_slug)
     now = _now()
     stale = []
@@ -3161,6 +3353,7 @@ def invalidate_stale_fact_readings(dev_slug: str, *,
             current, reason = fact_reading_is_current(
                 reading, documents_by_id=documents_by_id,
                 mapping_revision=mapping_revision,
+                source_manifest_hash=manifest_hash,
             )
             if current:
                 continue

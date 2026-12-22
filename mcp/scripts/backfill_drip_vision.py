@@ -1,0 +1,53 @@
+"""Resume byte-deduplicated photo review. Explicit --apply required."""
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcp_server import db, drip_vision
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--limit", type=int)
+    args = parser.parse_args()
+    if db._running_under_tests():
+        raise RuntimeError("Not available in tests")
+    conn = db.get_conn()
+    if not args.apply:
+        print(conn.execute("SELECT count(*) FROM documents WHERE mime_type LIKE 'image/%'").fetchone()[0])
+        return
+    drip_vision.initialize(conn)
+    rows = conn.execute("""WITH pending AS (
+        SELECT d.*,row_number() OVER (PARTITION BY dev_slug ORDER BY
+            CASE WHEN caption_category IN ('showroom','render','exterior') THEN 0 ELSE 1 END,
+            d.id) AS priority FROM documents d LEFT JOIN drip_image_sources s
+            ON s.document_id=d.id AND s.source_md5 IS d.md5
+        WHERE d.mime_type LIKE 'image/%' AND s.document_id IS NULL)
+        SELECT * FROM pending ORDER BY priority,dev_slug LIMIT ?""",
+        (args.limit or -1,)).fetchall()
+    failures = 0
+    for n, doc in enumerate(rows, 1):
+        try:
+            drip_vision.process(doc)
+            failures = 0
+        except drip_vision.InconsistentFlags:
+            logging.warning("Inconsistent flags; deferred document %s", doc["id"])
+            failures = 0
+        except Exception:
+            logging.exception("Review deferred: document %s", doc["id"])
+            failures += 1
+            if failures >= 3:
+                raise
+        if n % 25 == 0 or n == len(rows):
+            usage = conn.execute("""SELECT count(*),sum(list_cost),sum(list_cost IS NULL)
+                FROM model_calls WHERE purpose='drip_vision'""").fetchone()
+            print(json.dumps(dict(processed=n, pending_at_start=len(rows),
+                                  calls=usage[0], list_usd=usage[1], unpriced=usage[2])), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -926,6 +926,17 @@ _DERIVED_FACT_FIELDS = frozenset({
 # pipeline lost: nothing is removed and nothing is refused. Only a name outside
 # this vocabulary could point at payload data the pipeline failed to locate, and
 # that is the case `OmissionUnresolved` exists for.
+# Dependent payload fields each non-numeric withholding projection clears.
+# A delivery omission must not leave `delivery_status` behind, and a
+# listing-type/sale-class omission must not leave the class, its evidence or
+# the development's status/listing type behind.
+_WITHHOLDING_GROUP_FIELDS = {
+    "delivery": ("delivery", "delivery_status"),
+    "listing_type": ("listing_type", "sale_class", "status",
+                     "listing_type_evidence", "sale_class_evidence",
+                     "listing_type_conflicts"),
+}
+
 _KNOWN_FIELD_NAMES = frozenset(
     set(facts.RESOLVED_FIELDS)
     | {name for pair in facts.BOUND_PAIRS for name in pair}
@@ -934,6 +945,9 @@ _KNOWN_FIELD_NAMES = frozenset(
     | set(_DERIVED_FACT_FIELDS)
     | set(_PRICE_FACT_FIELDS)
     | set(IDENTITY_FIELDS)
+    | set(facts.WITHHOLDABLE_FIELDS)
+    | set(facts.WITHHOLDING_TARGETS)
+    | set(_WITHHOLDING_GROUP_FIELDS["listing_type"])
     | {"description", "introduction", "short_description", "summary", "title",
        "price_on_request", "price_status"}
 )
@@ -1036,6 +1050,12 @@ def _expanded_omissions(names: list[str]) -> list[str]:
         # the same fact's provenance.
         add("currency_source")
         for name in _PRICE_FACT_FIELDS:
+            add(name)
+    if seen & {"delivery", "delivery_status", "delivery.planned"}:
+        for name in _WITHHOLDING_GROUP_FIELDS["delivery"]:
+            add(name)
+    if seen & set(_WITHHOLDING_GROUP_FIELDS["listing_type"]):
+        for name in _WITHHOLDING_GROUP_FIELDS["listing_type"]:
             add(name)
     return expanded
 
@@ -3229,4 +3249,410 @@ def review_state(dev_slug: str) -> dict | None:
         "input_hash": stored["input_hash"],
         "created_at": stored["created_at"],
         "reason": (stored.get("payload") or {}).get("reason"),
+    }
+
+
+def _reviewed_decision_info(dev_slug: str, stored: dict, *,
+                            current_packet: dict | None = None) -> dict:
+    """Validate the complete existing review identity of a stored decision.
+
+    Fails closed when any identity part is missing or no longer matches: review
+    and interpretation versions, stored input/candidate fingerprints, reviewed
+    source metadata and mapping revision, and the current candidate packet.
+    """
+    if not isinstance(stored, dict):
+        raise ReviewError("review decision is missing")
+    if str(stored.get("dev_slug") or "") != str(dev_slug):
+        raise ReviewError("review decision belongs to another development")
+    if str(stored.get("review_version") or "") != REVIEW_VERSION:
+        raise ReviewError("review version changed")
+    stored_hash = str(stored.get("input_hash") or "").strip()
+    if not stored_hash:
+        raise ReviewError("review decision has no input fingerprint")
+    decision = str(stored.get("decision") or "")
+    if decision not in {"approve", "approve_with_omissions"}:
+        raise ReviewError(
+            f"decision {decision!r} does not authorize fact repairs"
+        )
+    payload = stored.get("payload")
+    if not isinstance(payload, dict):
+        raise ReviewError("review decision has no validated payload")
+    if str(payload.get("decision") or "") != decision:
+        raise ReviewError("decision payload does not match the stored decision")
+    packet = payload.get("packet")
+    if not isinstance(packet, dict):
+        raise ReviewError("review decision has no reviewed packet")
+    required = (
+        "dev_slug", "input_hash", "review_version", "prompt_version",
+        "render_version", "mapping_revision", "documents", "source_coverage",
+        "as_of",
+    )
+    missing = [key for key in required
+               if key not in packet or packet.get(key) is None]
+    if missing:
+        raise ReviewError(
+            "reviewed packet is missing identity field(s): "
+            + ", ".join(missing)
+        )
+    if not isinstance(packet.get("source_coverage"), dict):
+        raise ReviewError("reviewed packet source coverage is invalid")
+    if str(packet.get("dev_slug") or "") != str(dev_slug):
+        raise ReviewError("reviewed packet belongs to another development")
+    if str(packet.get("review_version") or "") != REVIEW_VERSION:
+        raise ReviewError("reviewed packet version changed")
+    if str(packet.get("prompt_version") or "") != PROMPT_VERSION:
+        raise ReviewError("reviewed interpretation version changed")
+    if str(packet.get("render_version") or "") != source_context.RENDER_VERSION:
+        raise ReviewError("reviewed source render version changed")
+    if str(payload.get("review_version") or "") != REVIEW_VERSION:
+        raise ReviewError("decision payload review version is missing or changed")
+    if str(payload.get("prompt_version") or "") != PROMPT_VERSION:
+        raise ReviewError("decision payload interpretation version is missing or changed")
+    packet_hash = str(packet.get("input_hash") or "").strip()
+    if not packet_hash:
+        raise ReviewError("reviewed packet has no input fingerprint")
+    if input_hash(packet) != packet_hash:
+        raise ReviewError("reviewed packet fingerprint does not match its content")
+    payload_hash = str(payload.get("input_hash") or "").strip()
+    if not payload_hash or payload_hash != packet_hash:
+        raise ReviewError("decision payload input fingerprint does not match its packet")
+    authorized = str(payload.get("authorized_input_hash") or "").strip()
+    review_input_hash = str(payload.get("review_input_hash") or "").strip()
+    if authorized:
+        if authorized != stored_hash:
+            raise ReviewError("decision row fingerprint does not match authorized candidate")
+        if review_input_hash != packet_hash:
+            raise ReviewError("reviewed input fingerprint does not match packet")
+    else:
+        if stored_hash != packet_hash:
+            raise ReviewError("decision row fingerprint does not match reviewed input")
+        if review_input_hash and review_input_hash != packet_hash:
+            raise ReviewError("decision payload reviewed input fingerprint does not match packet")
+
+    reviewed_docs = packet.get("documents")
+    if not isinstance(reviewed_docs, list):
+        raise ReviewError("reviewed packet has no document metadata")
+    if any(not isinstance(item, dict) for item in reviewed_docs):
+        raise ReviewError("reviewed packet document metadata is invalid")
+    current_docs = _document_metadata(dev_slug)
+    def _canonical_docs(docs):
+        return sorted(
+            json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+            for item in docs if isinstance(item, dict)
+        )
+    if _canonical_docs(current_docs) != _canonical_docs(reviewed_docs):
+        raise ReviewError("reviewed source documents changed; review again")
+
+    mapping = db.get_current_drive_mapping(dev_slug) or {}
+    if mapping.get("revision") is None:
+        raise ReviewError("current drive mapping revision is missing")
+    try:
+        current_revision = int(mapping["revision"])
+    except (TypeError, ValueError) as exc:
+        raise ReviewError("current drive mapping revision is unreadable") from exc
+    reviewed_revision = packet.get("mapping_revision")
+    if isinstance(reviewed_revision, bool):
+        raise ReviewError("reviewed mapping revision is missing or invalid")
+    try:
+        reviewed_revision = int(reviewed_revision)
+    except (TypeError, ValueError) as exc:
+        raise ReviewError("reviewed mapping revision is missing or invalid") from exc
+    if reviewed_revision != current_revision:
+        raise ReviewError("reviewed mapping revision changed; review again")
+
+    if current_packet is None:
+        from . import operations_service  # lazy: avoids an import cycle
+        current_payload = operations_service.build_mcp_generated_payload(dev_slug)
+        current_packet = build_packet(dev_slug, payload=current_payload)
+    for key, expected in (
+        ("review_version", REVIEW_VERSION),
+        ("prompt_version", PROMPT_VERSION),
+        ("render_version", source_context.RENDER_VERSION),
+    ):
+        if str(current_packet.get(key) or "") != expected:
+            raise ReviewError(f"current {key} does not match the reviewed identity")
+    try:
+        current_packet_revision = int(current_packet.get("mapping_revision"))
+    except (TypeError, ValueError) as exc:
+        raise ReviewError("current packet mapping revision is missing") from exc
+    if current_packet_revision != current_revision:
+        raise ReviewError("current packet mapping revision changed")
+    current_hash = str(current_packet.get("input_hash") or "").strip()
+    if not current_hash:
+        raise ReviewError("current candidate has no input fingerprint")
+    accepted = {packet_hash}
+    if authorized:
+        accepted.add(authorized)
+    return {
+        "decision": decision,
+        "payload": payload,
+        "packet": packet,
+        "packet_hash": packet_hash,
+        "stored_hash": stored_hash,
+        "authorized_hash": authorized,
+        "current_hash": current_hash,
+        "accepted_hashes": accepted,
+        "mapping_revision": current_revision,
+        "documents": current_docs,
+    }
+
+
+def _record_matches_reading(record: dict, reading: dict) -> bool:
+    if str(record.get("field_name") or "") != str(reading.get("field_name") or ""):
+        return False
+    if str(record.get("scope") or "development") != str(
+            reading.get("scope") or "development"):
+        return False
+    if str(record.get("action") or "value") != str(
+            reading.get("action") or "value"):
+        return False
+    if not facts.values_equal(record.get("value"), reading.get("value")):
+        return False
+    if str(record.get("source_label") or "") != str(reading.get("source_label") or ""):
+        return False
+    if str(record.get("source_id") or "") != str(reading.get("source_id") or ""):
+        return False
+    if str(record.get("source_quote") or "") != str(reading.get("source_quote") or ""):
+        return False
+    return True
+
+
+def _baseline_identity_hash(dev_slug: str, expected_records: list[dict],
+                            packet: dict, decision_id: int) -> str:
+    """Current candidate identity with this decision's own repairs hidden.
+
+    Read-only: excludes only active readings that exactly match the repairs this
+    stored decision produces and restores the exact historical readings those
+    repairs superseded. An exact replay (or resuming a partial write) still
+    proves the reviewed candidate is unchanged; any unrelated payload change
+    moves the hash and fails closed.
+    """
+    from . import operations_service  # lazy: avoids an import cycle
+    packet_hash = str(packet.get("input_hash") or "")
+
+    def is_decision_repair(reading: dict) -> bool:
+        if str(reading.get("review_input_hash") or "") != packet_hash:
+            return False
+        if str(reading.get("action") or "value") == "withhold":
+            locator = reading.get("locator")
+            locator = locator if isinstance(locator, dict) else {}
+            if str(locator.get("decision_id") or "") != str(decision_id):
+                return False
+        return any(_record_matches_reading(record, reading)
+                   for record in expected_records)
+
+    restore: dict[str, dict] = {}
+    active_now = db.get_active_fact_readings(dev_slug)
+    for reading in active_now.values():
+        if not is_decision_repair(reading):
+            continue
+        field_name = str(reading.get("field_name") or "")
+        scope = str(reading.get("scope") or "development")
+        key = f"{field_name}:{scope}"
+        if key in restore:
+            continue
+        previous = db.get_conn().execute(
+            """SELECT * FROM fact_readings
+                WHERE dev_slug=? AND field_name=? AND scope=?
+                  AND status='superseded'
+                  AND superseded_at=?
+                ORDER BY id DESC LIMIT 1""",
+            (dev_slug, field_name, scope, reading.get("created_at")),
+        ).fetchone()
+        if previous is not None:
+            # The restore is in-memory only: present the superseded row as it
+            # was when active. The query avoids the additive `action` column so
+            # a pre-migration read-only dry run still works.
+            historical = db._fact_reading_row(previous)
+            historical["status"] = "active"
+            historical["superseded_at"] = None
+            restore[key] = historical
+
+    with db.excluding_fact_readings(is_decision_repair, restore):
+        current_payload = operations_service.build_mcp_generated_payload(dev_slug)
+        baseline = build_packet(dev_slug, payload=current_payload)
+    return str(baseline.get("input_hash") or "")
+
+
+def apply_reviewed_facts(dev_slug: str, *, decision_id: int,
+                         fields: list[str] | None = None,
+                         apply: bool = False) -> dict:
+    """Apply a stored review's source-bound fact repairs to catalog resolution.
+
+    Offline and deterministic: it reads one *already stored* review decision
+    (never creates a review or calls a model), enforces the full existing review
+    identity (interpretation versions, candidate/input fingerprints, reviewed
+    source metadata and mapping revision), and converts:
+
+    - an `omit` of a readable resolved field into a durable withholding reading
+      (the resolver masks readings and observations for that field);
+    - a `correct` of a readable field into the same review-bound reading the
+      review path already defines (`readings_from_decision`).
+
+    Both are written through the existing `fact_readings` history, carrying the
+    source hash/manifest binding, mapping revision and review input hash.
+    Operator overrides still win over a withholding or reading in resolution.
+    Unsupported fields (for example delivery/currency/zone) are reported, not
+    guessed. A stale decision or any missing identity field fails closed before
+    writing; exact replay is idempotent. With `apply=False` nothing is written.
+    """
+    dev = db.get_development(dev_slug)
+    if not dev:
+        raise ReviewError(f"unknown development: {dev_slug}")
+    stored = db.get_listing_review_decision_by_id(decision_id)
+    if not stored:
+        raise ReviewError(f"unknown review decision: {decision_id}")
+    info = _reviewed_decision_info(dev_slug, stored)
+    decision = info["decision"]
+    payload = info["payload"]
+    packet = info["packet"]
+    packet_hash = info["packet_hash"]
+    manifest_hash = source_manifest_hash(dev_slug, db.get_documents(dev_slug))
+    evidence_as_of = str(packet.get("as_of") or "").strip()
+    if not evidence_as_of:
+        raise ReviewError("reviewed packet has no evidence date")
+
+    selected = None
+    if fields is not None:
+        selected = set()
+        for name in fields:
+            canonical = _canonical_field_name(name)
+            if canonical:
+                selected.update(_expanded_omissions([canonical]))
+
+    fields_list = payload.get("fields") if isinstance(payload, dict) else None
+    fields_list = [item for item in (fields_list or []) if isinstance(item, dict)]
+    unsupported: list[dict] = []
+    omission_items: dict[str, dict] = {}
+    for item in fields_list:
+        action = str(item.get("action") or "").strip()
+        canonical = _canonical_field_name(item.get("name"))
+        if not canonical:
+            continue
+        if action == "omit":
+            targets = [name for name in _expanded_omissions([canonical])
+                       if name in facts.READABLE_FIELDS]
+            withholding_target = facts.withholding_target_name(canonical)
+            if withholding_target:
+                targets.append(withholding_target)
+            targets = list(dict.fromkeys(targets))
+            if not targets:
+                unsupported.append({
+                    "field": canonical, "action": action,
+                    "reason_code": item.get("reason_code"),
+                    "reason": "not a readable or withholdable resolved fact",
+                })
+                continue
+            for target in targets:
+                omission_items.setdefault(target, item)
+        elif action == "correct":
+            targets = [name for name in _expanded_omissions([canonical])
+                       if name in facts.READABLE_FIELDS]
+            if not targets:
+                # `areas` corrections expand inside `readings_from_decision`;
+                # other non-readable fields (delivery, currency, ...) need the
+                # audited structured correction path.
+                if canonical not in {"areas", "area"}:
+                    unsupported.append({
+                        "field": canonical, "action": action,
+                        "reason_code": item.get("reason_code"),
+                        "reason": "not a readable resolved fact",
+                    })
+        elif action in {"unresolved", "propose_correction"}:
+            unsupported.append({
+                "field": canonical, "action": action,
+                "reason_code": item.get("reason_code"),
+                "reason": item.get("reason"),
+            })
+
+    records: list[dict] = []
+    withheld_fields: set[str] = set()
+    for field_name, item in omission_items.items():
+        if selected is not None and field_name not in selected:
+            continue
+        scope = str(item.get("scope") or "development").strip()
+        if scope not in facts.READING_SCOPES:
+            scope = "development"
+        locator = {
+            "decision_id": stored.get("id"),
+            "decision_input_hash": stored.get("input_hash"),
+            "reviewed_input_hash": packet_hash,
+            "review_version": stored.get("review_version"),
+            "reason_code": item.get("reason_code"),
+            "reason": item.get("reason"),
+            "source_manifest_hash": manifest_hash,
+            "mapping_revision": info["mapping_revision"],
+        }
+        records.append({
+            "dev_slug": dev_slug,
+            "field_name": field_name,
+            "scope": scope,
+            "value": None,
+            "action": "withhold",
+            "source_label": f"listing_review:{stored.get('id')}",
+            "source_id": None,
+            "source_quote": None,
+            "locator": locator,
+            "method": "review",
+            "actor": None,
+            "reading_version": facts.READING_VERSION,
+            "review_input_hash": packet_hash,
+            "mapping_revision": info["mapping_revision"],
+            "evidence_as_of": evidence_as_of,
+        })
+        withheld_fields.add(field_name)
+
+    corrections = readings_from_decision(payload, packet)
+    corrected_fields: list[str] = []
+    for reading in corrections:
+        field_name = str(reading.get("field_name") or "")
+        if selected is not None and field_name not in selected:
+            continue
+        records.append(reading)
+        if field_name not in corrected_fields:
+            corrected_fields.append(field_name)
+
+    # Deduplicate repeated targets (for example an alias and its canonical name).
+    unique: list[dict] = []
+    seen: set[tuple] = set()
+    for record in records:
+        key = (record.get("field_name"), record.get("scope") or "development",
+               record.get("action") or "value")
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(record)
+    records = unique
+
+    identity_current = info["current_hash"] in info["accepted_hashes"]
+    baseline_matched = False
+    if not identity_current:
+        baseline_hash = _baseline_identity_hash(
+            dev_slug, records, packet, stored.get("id"))
+        baseline_matched = baseline_hash == packet_hash
+        if not baseline_matched:
+            raise ReviewError(
+                "reviewed candidate changed; the stored decision is stale"
+            )
+
+    rows: list[dict] = []
+    if apply and records:
+        rows = db.save_fact_readings(records)
+    elif apply:
+        rows = []
+    return {
+        "dev_slug": dev_slug,
+        "decision_id": stored.get("id"),
+        "decision": decision,
+        "decision_input_hash": stored.get("input_hash"),
+        "review_input_hash": packet_hash,
+        "source_manifest_hash": manifest_hash,
+        "mapping_revision": info["mapping_revision"],
+        "identity_current": identity_current,
+        "baseline_matched": baseline_matched,
+        "applied": bool(apply),
+        "withheld_fields": sorted(withheld_fields),
+        "corrected_fields": sorted(corrected_fields),
+        "unsupported": unsupported,
+        "readings": rows if apply else records,
     }

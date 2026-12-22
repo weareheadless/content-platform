@@ -130,7 +130,8 @@ class _WithDb(unittest.TestCase):
         self._doc(fid, slug=slug, **doc)
         db.upsert_price_sqm(
             slug, fid, envelope.get("currency") or currency_code,
-            {}, type_ranges_json=json.dumps(envelope),
+            {}, source_md5=f"md5-{fid}",
+            type_ranges_json=json.dumps(envelope),
             units_json=json.dumps(units) if units is not None else None,
         )
 
@@ -323,6 +324,114 @@ class NeverServedTest(_WithDb):
         self.assertEqual(served["reason"], "no current price list")
         self.assertEqual(served["groups"], [])
         self.assertIsNone(served["as_of"])
+
+
+class ReviewedReadingSuppressionTest(_WithDb):
+    """A reviewed corrupt reading is withheld by source hash, never replaced."""
+
+    def _old_and_bad(self):
+        self._row("old", self._envelope(
+            as_of="2026-11-01", currency_code="MXN",
+            types={"2_bed": self._type(4_000_000, 5_000_000, 90, 110)}),
+            created_at="2026-11-01 00:00:00", currency_code="MXN")
+        self._row("bad", self._envelope(
+            as_of="2026-11-10", currency_code="USD",
+            types={"2_bed": self._type(2_735_000, 6_054_000, 38.2, 82.0)}),
+            created_at="2026-11-10 00:00:00", currency_code="USD")
+
+    def test_suppressed_newest_reading_withholds_price_without_fallback(self):
+        self._old_and_bad()
+        db.capture_price_sqm_history(
+            "dev", "Dev", "bad", zone="Tulum", location="Centro",
+            currency="USD", values={"2_bed": 50_000},
+            size_m2_min=38.2, size_m2_max=82.0,
+            captured_at="2026-11-10T00:00:00+00:00",
+        )
+        history_before = [dict(r) for r in self._conn.execute(
+            "SELECT * FROM price_sqm_history WHERE dev_slug='dev' ORDER BY id")]
+        row_before = db.get_price_sqm("dev", "bad")
+
+        result = price_sqm.suppress_price_reading(
+            "dev", "bad", "md5-bad",
+            reason="reviewed corrupt currency reading", actor="tester",
+        )
+        self.assertTrue(result["suppressed"])
+
+        # The stored reading and its history stay intact; only serving blocks.
+        self.assertEqual(db.get_price_sqm("dev", "bad"), row_before)
+        history_after = [dict(r) for r in self._conn.execute(
+            "SELECT * FROM price_sqm_history WHERE dev_slug='dev' ORDER BY id")]
+        self.assertEqual(history_before, history_after)
+        self.assertEqual(self._conn.execute(
+            "SELECT quote(relevance) FROM documents WHERE dev_slug='dev' AND drive_file_id='bad'"
+        ).fetchone()[0], "NULL")
+
+        served = self._served()
+        self.assertIsNone(served["price"])
+        self.assertEqual(served["groups"], [])
+        self.assertTrue(served["reason"].startswith("price reading suppressed:"))
+        self.assertNotEqual(served["reason"], "no current price list")
+        self.assertIn("reviewed corrupt currency reading", served["reason"])
+        self.assertEqual([item["drive_file_id"] for item in served["blocked"]],
+                         ["bad"])
+        self.assertEqual(served["blocked"][0]["source_md5"], "md5-bad")
+        self.assertEqual(price_sqm.current_rows("dev", today=TODAY), [])
+
+        columns = price_sqm.current_columns("dev", today=TODAY)
+        self.assertEqual(columns["values"], {})
+        self.assertIsNone(columns["currency"])
+        self.assertIn("price reading suppressed", columns["reason"])
+        self.assertEqual([item["drive_file_id"] for item in columns["blocked"]],
+                         ["bad"])
+
+    def test_suppression_is_source_hash_bound_and_reversible(self):
+        self._row("bad", self._envelope(
+            as_of="2026-11-10", currency_code="USD",
+            types={"2_bed": self._type(2_735_000, 6_054_000, 38.2, 82.0)}),
+            created_at="2026-11-10 00:00:00")
+        with self.assertRaises(ValueError):
+            price_sqm.suppress_price_reading(
+                "dev", "bad", "different-hash", reason="reviewed corrupt")
+        price_sqm.suppress_price_reading(
+            "dev", "bad", "md5-bad", reason="reviewed corrupt")
+        self.assertIsNone(self._served()["price"])
+
+        # A changed document/source hash stops matching the suppression.
+        self._conn.execute(
+            "UPDATE price_sqm SET source_md5 = ? WHERE dev_slug = 'dev' AND drive_file_id = 'bad'",
+            ("md5-corrected",),
+        )
+        self._conn.commit()
+        corrected = self._served()
+        self.assertEqual(corrected["price"]["min_price"], 2_735_000)
+        self.assertEqual(corrected["blocked"], [])
+
+        self.assertTrue(price_sqm.release_price_reading_suppression(
+            "dev", "bad", "md5-bad"))
+        self.assertFalse(price_sqm.release_price_reading_suppression(
+            "dev", "bad", "md5-bad"))
+        restored = self._served()
+        self.assertEqual(restored["price"]["min_price"], 2_735_000)
+        self.assertEqual(restored["blocked"], [])
+
+    def test_suppression_does_not_affect_unrelated_development(self):
+        self._row("bad", self._envelope(
+            as_of="2026-11-10", currency_code="USD",
+            types={"2_bed": self._type(2_735_000, 6_054_000, 38.2, 82.0)}),
+            created_at="2026-11-10 00:00:00")
+        self._row("other", self._envelope(
+            as_of="2026-11-10", currency_code="MXN",
+            types={"2_bed": self._type(4_000_000, 5_000_000, 90, 110)}),
+            created_at="2026-11-10 00:00:00", slug="other",
+            currency_code="MXN")
+        price_sqm.suppress_price_reading(
+            "dev", "bad", "md5-bad", reason="reviewed corrupt")
+
+        self.assertIsNone(self._served("dev")["price"])
+        other = self._served("other")
+        self.assertEqual(other["price"]["min_price"], 4_000_000)
+        self.assertEqual(other["currency"], "MXN")
+        self.assertEqual(other["blocked"], [])
 
 
 class AvailabilityOverlayTest(_WithDb):

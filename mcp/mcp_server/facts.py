@@ -33,6 +33,7 @@ from . import normalize
 
 FACTS_VERSION = "typed-facts-1"
 READING_VERSION = "listing-reading-1"
+READING_ACTIONS = ("value", "withhold")
 
 # Fields a settled reading may override on the resolved payload. Price and
 # currency are deliberately excluded: they carry basis and currency risk and
@@ -54,6 +55,136 @@ RESOLVED_FIELDS = (
     "size_m2_max", "lot_area_m2_max", "bedrooms_min", "bathrooms",
 )
 READABLE_FIELDS = frozenset(RESOLVED_FIELDS)
+
+# Non-numeric listing claims a reviewed omission may withhold through the same
+# evidence-bound `fact_readings` history. They have no numeric value and never
+# enter `resolve_facts`; their payload projections are cleared on read. The
+# names on the left are accepted omission/dispute spellings; the values are the
+# withholding row actually stored. `listing_type` and `sale_class` are one
+# classification projection (`WITHHOLDING_GROUPS`).
+WITHHOLDABLE_FIELDS = frozenset({"delivery", "listing_type", "sale_class"})
+WITHHOLDING_TARGETS = {
+    "delivery_status": "delivery",
+    "delivery.planned": "delivery",
+    "status": "listing_type",
+    "listing_type_evidence": "listing_type",
+    "listing_type_conflicts": "listing_type",
+    "sale_class_evidence": "sale_class",
+}
+WITHHOLDING_GROUPS = {
+    "delivery": "delivery",
+    "listing_type": "listing_type",
+    "sale_class": "listing_type",
+}
+WITHHOLDING_PROJECTIONS = {
+    "delivery": {
+        "development": ("delivery", "delivery_status"),
+        "typed_facts": ("delivery",),
+    },
+    "listing_type": {
+        "development": ("status", "listing_type"),
+        "structured": ("listing_type", "listing_type_evidence",
+                       "listing_type_conflicts", "sale_class",
+                       "sale_class_evidence"),
+    },
+}
+REVIEW_WITHHOLD_FIELDS = (
+    READABLE_FIELDS | WITHHOLDABLE_FIELDS | frozenset(WITHHOLDING_TARGETS)
+)
+
+
+def withholding_target_name(name: str) -> str | None:
+    """Canonical withholding row name for a reviewer-facing field name."""
+    key = str(name or "").strip().casefold().replace(" ", "_").replace("-", "_")
+    if not key:
+        return None
+    if key in WITHHOLDABLE_FIELDS:
+        return key
+    return WITHHOLDING_TARGETS.get(key)
+
+
+def withholding_group(name: str) -> str:
+    """The projection group a stored withholding row belongs to."""
+    target = withholding_target_name(name) or str(name or "").strip().casefold()
+    return WITHHOLDING_GROUPS.get(target, target)
+
+
+def withholding_overridden(structured: dict | None, group: str) -> bool:
+    """Whether an explicit operator override exists for this projection group."""
+    overrides = structured.get("manual_fact_overrides") \
+        if isinstance(structured, dict) else None
+    if not isinstance(overrides, dict):
+        return False
+    names = ("delivery", "delivery_status") \
+        if group == "delivery" else ("listing_type", "sale_class", "status")
+    return any(
+        isinstance(overrides.get(name), dict)
+        and overrides[name].get("value") is not None
+        for name in names
+    )
+
+
+def active_withholding_groups(dev_slug: str | None, *,
+                              documents: list[dict] | None = None,
+                              mapping_revision: int | None = None,
+                              manifest_hash: str | None = None) -> dict[str, dict]:
+    """Current reviewed withholding rows for non-numeric listing projections.
+
+    Read-only and additive: a missing table, un-migrated `action` column or
+    missing evidence metadata withholds nothing. Freshness uses the same
+    document, mapping and source-manifest checks as numeric readings, so a
+    changed source makes the withholding inapplicable instead of stale.
+    """
+    slug = str(dev_slug or "").strip()
+    if not slug:
+        return {}
+    try:
+        from . import db  # local: keeps `facts` importable without a database
+        active = db.get_active_fact_readings(slug)
+    except Exception:  # noqa: BLE001 - additive table/legacy process
+        return {}
+    candidates = []
+    for reading in (active or {}).values():
+        if not isinstance(reading, dict):
+            continue
+        if str(reading.get("action") or "value").strip() != "withhold":
+            continue
+        field_name = str(reading.get("field_name") or "")
+        if withholding_target_name(field_name) is None:
+            continue
+        if str(reading.get("scope") or "development").strip() != "development":
+            continue
+        candidates.append(reading)
+    if not candidates:
+        return {}
+    try:
+        from . import listing_review  # local: avoids an import cycle
+        if documents is None:
+            documents = db.get_documents(slug)
+        documents_by_id = {
+            str(document.get("drive_file_id")): document
+            for document in documents if document.get("drive_file_id")
+        }
+        if mapping_revision is None:
+            mapping = db.get_current_drive_mapping(slug) or {}
+            mapping_revision = mapping.get("revision")
+        if manifest_hash is None:
+            manifest_hash = listing_review.source_manifest_hash(slug)
+    except Exception:  # noqa: BLE001 - missing metadata withholds nothing
+        return {}
+    result: dict[str, dict] = {}
+    for reading in candidates:
+        current, _reason = db.fact_reading_is_current(
+            reading, documents_by_id=documents_by_id,
+            mapping_revision=mapping_revision,
+            source_manifest_hash=manifest_hash,
+        )
+        if not current:
+            continue
+        group = withholding_group(str(reading.get("field_name") or ""))
+        if group and group not in result:
+            result[group] = reading
+    return result
 
 # Scopes a settled reading may be written at. The coarse `SCOPES` enums plus the
 # concrete typologies `observation_scope` derives, so a typology reading can be
@@ -220,6 +351,12 @@ def reading_hash(record: dict) -> str:
         value = record.get(key)
         if value not in (None, "", 0, {}):
             material[key] = value
+    action = str(record.get("action") or "value").strip()
+    if action and action != "value":
+        # Withholdings are a different claim from a numeric value even when both
+        # carry the same field, source and review identity. A value reading keeps
+        # its historical fingerprint.
+        material["action"] = action
     blob = json.dumps(material, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -1374,6 +1511,27 @@ def resolve_facts(structured: dict | None, *, current_readings=None,
                 continue
         reading = readings.get(field)
         if reading is not None:
+            action = str(reading.get("action") or "value").strip()
+            if action == "withhold":
+                # A reviewed withholding is an explicit "no value" for this
+                # field: it masks both active readings and extracted
+                # observations, while an operator override above still wins
+                # and the reading history stays intact.
+                locator = reading.get("locator")
+                locator = locator if isinstance(locator, dict) else {}
+                reason = (str(locator.get("reason_code") or "").strip()
+                          or "reviewed_withholding")
+                values[field] = None
+                provenance[field] = {
+                    "kind": "withheld", "source": reading.get("source_label"),
+                    "input_hash": reading.get("input_hash") or reading.get("source_hash"),
+                    "status": "withheld", "reason": reason,
+                }
+                unresolved.append({
+                    "field": field, "status": "withheld", "reason": reason,
+                    "observations": [],
+                })
+                continue
             reading_value = _field_number(reading.get("value"))
             if reading_value is not None:
                 values[field] = reading_value
@@ -1536,8 +1694,15 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
 
     raw_type = structured.get("property_type") or dev.get("property_type")
     canonical_type = normalize.canonical_property_type(raw_type)
+    withheld_groups = active_withholding_groups(
+        dev.get("slug") or structured.get("dev_slug")
+    )
+    delivery_withheld = (
+        "delivery" in withheld_groups
+        and not withholding_overridden(structured, "delivery")
+    )
 
-    return {
+    result = {
         "version": FACTS_VERSION,
         "as_of": observed,
         "price": price,
@@ -1548,3 +1713,6 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
         "conflicts": normalize_conflicts(structured.get("fact_conflicts")),
         "property_type": {"raw": raw_type, "canonical": canonical_type},
     }
+    if delivery_withheld:
+        result["delivery"] = None
+    return result

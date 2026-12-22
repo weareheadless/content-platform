@@ -624,6 +624,94 @@ class DevelopmentNotPublished(RuntimeError):
         )
 
 
+def _operator_resale_status(row: dict | None) -> bool:
+    """Whether an operator-entered `Resale` status outranks a class reading."""
+    return str((row or {}).get("status") or "").strip().casefold() in {
+        "resale", "re-sale", "reventa",
+    }
+
+
+def _class_withheld(withheld: dict | None, development_row: dict | None,
+                    structured: dict | None) -> bool:
+    """Whether the listing-type/sale-class projection is currently withheld."""
+    if "listing_type" not in (withheld or {}):
+        return False
+    if _operator_resale_status(development_row):
+        return False
+    return not facts.withholding_overridden(structured, "listing_type")
+
+
+def _delivery_withheld(withheld: dict | None, structured: dict | None) -> bool:
+    if "delivery" not in (withheld or {}):
+        return False
+    return not facts.withholding_overridden(structured, "delivery")
+
+
+def _apply_withholdings(slug: str, payload: dict, *,
+                        dev: dict | None = None,
+                        withheld: dict | None = None) -> dict:
+    """Read overlay: clear fields projected from a reviewed withholding.
+
+    Pure with respect to stored data: copies the payload blocks it masks and
+    never alters a frozen publication revision. An operator override still
+    wins (an explicit fact override, or an operator `Resale` status for the
+    classification projection). A withholding whose source manifest, mapping
+    revision or review identity moved is ignored by
+    `facts.active_withholding_groups`, so stale claims do not resurface.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    if withheld is None:
+        withheld = facts.active_withholding_groups(slug)
+    if not withheld:
+        return payload
+    development_row = dev if isinstance(dev, dict) else (
+        db.get_development(slug) or {}
+    )
+    structured = payload.get("structured") if isinstance(
+        payload.get("structured"), dict) else {}
+    delivery_withheld = _delivery_withheld(withheld, structured)
+    class_withheld = _class_withheld(withheld, development_row, structured)
+    if not delivery_withheld and not class_withheld:
+        return payload
+    result = dict(payload)
+    if delivery_withheld:
+        development = result.get("development")
+        if isinstance(development, dict):
+            development = dict(development)
+            for key in facts.WITHHOLDING_PROJECTIONS["delivery"]["development"]:
+                if key in development:
+                    development[key] = None
+            result["development"] = development
+        typed = result.get("typed_facts")
+        if isinstance(typed, dict):
+            typed = dict(typed)
+            for key in facts.WITHHOLDING_PROJECTIONS["delivery"]["typed_facts"]:
+                if key in typed:
+                    typed[key] = None
+            result["typed_facts"] = typed
+    if class_withheld:
+        development = result.get("development")
+        if isinstance(development, dict):
+            development = dict(development)
+            for key in facts.WITHHOLDING_PROJECTIONS["listing_type"]["development"]:
+                if key in development:
+                    development[key] = None
+            result["development"] = development
+        structured = result.get("structured")
+        if isinstance(structured, dict):
+            structured = dict(structured)
+            for key in ("listing_type", "sale_class"):
+                if key in structured:
+                    structured[key] = None
+            for key in ("listing_type_evidence", "sale_class_evidence",
+                        "listing_type_conflicts"):
+                if key in structured:
+                    structured[key] = []
+            result["structured"] = structured
+    return result
+
+
 def _apply_sale_class(slug: str, payload: dict) -> dict:
     """Overlay the document-read sale class on a pinned payload.
 
@@ -635,19 +723,23 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
     payload had no class, and the site would have been told `presale`.
 
     Applied on read rather than by rewriting the publication, so a re-read never
-    looks like a republish.
+    looks like a republish. A current reviewed withholding of the listing
+    type/sale class suppresses the overlay and clears any pinned class fields,
+    exactly as an operator `Resale` status already outranks the reader.
     """
+    withheld = facts.active_withholding_groups(slug)
+    development_row = db.get_development(slug) or {}
+    payload = _apply_withholdings(slug, payload, dev=development_row,
+                                  withheld=withheld)
+    structured = payload.get("structured") if isinstance(
+        payload.get("structured"), dict) else {}
+    if _class_withheld(withheld, development_row, structured):
+        return payload
     fact = db.get_development_sale_class(slug)
     if not fact or not fact.get("sale_class"):
         return payload
     structured = dict(payload.get("structured") or {})
-    # The caller already holds the row (build_payload/find/search); reuse it
-    # rather than reading it again.
-    development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
-    operator_resale = str(development_row.get("status") or "").strip().casefold() in {
-        "resale", "re-sale", "reventa",
-    }
-    if operator_resale:
+    if _operator_resale_status(development_row):
         return payload
     structured["listing_type"] = {
         "presale": "Presale", "completed": "ForSale", "resale": "Resale",
@@ -794,6 +886,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     elif require_published:
         raise DevelopmentNotPublished(dev["slug"])
     slug = dev["slug"]
+    withheld_groups = facts.active_withholding_groups(slug)
     docs = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         for doc in db.get_documents(slug)
@@ -875,6 +968,8 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         if canonical_listing_type in {"Resale", "Presale", "Rental"}
         else structured.get("listing_type") or canonical_listing_type
     )
+    if _class_withheld(withheld_groups, dev, structured):
+        listing_type = None
 
     # Image gallery — split marketing images from construction-progress shots.
     # Construction images keep their timestamps so users can see the
@@ -992,7 +1087,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         }
 
     subject = db.subject_identity(dev)
-    return {
+    payload = {
         "development": {
             "name": dev.get("name"),
             "location": dev.get("location"),
@@ -1069,6 +1164,8 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "unclassified": len(other_docs),
         },
     }
+    return _apply_withholdings(slug, payload, dev=dev,
+                               withheld=withheld_groups)
 
 
 # ── Candidate = approved base + evidence-backed deltas (§3a 6.3) ───────────
@@ -1159,6 +1256,8 @@ def build_candidate_payload(dev_slug: str) -> dict:
     structured = payload.setdefault("structured", {})
     if not isinstance(structured, dict):
         return payload
+    withheld_groups = facts.active_withholding_groups(dev_slug)
+    class_withheld = _class_withheld(withheld_groups, dev, structured)
     unresolved_by_field = {
         str(item.get("field")): item
         for item in (structured.get("unresolved") or [])
@@ -1230,6 +1329,11 @@ def build_candidate_payload(dev_slug: str) -> dict:
     for field in CANDIDATE_FACT_FIELDS:
         fresh = _candidate_fresh_value(structured, field)
         approved_value = _approved_value(field)
+        if field == "listing_type" and class_withheld:
+            # A current reviewed withholding clears the classification in the
+            # candidate too; never resurrect the approved revision's class.
+            fresh = None
+            approved_value = None
         if fresh is not None:
             if approved_value is None:
                 changed.append(field)
@@ -1286,7 +1390,8 @@ def build_candidate_payload(dev_slug: str) -> dict:
             )
         except Exception:  # noqa: BLE001 - additive view; never fail composition
             pass
-    return payload
+    return _apply_withholdings(dev_slug, payload, dev=dev,
+                               withheld=withheld_groups)
 
 
 def _candidate_withheld_reason(field: str, unresolved_by_field: dict) -> str:
@@ -2255,13 +2360,22 @@ def _build_structured(slug: str, documents: list[dict],
     # `club-aqua`, `torre-48`). The reader was describing the building; the CRM was
     # describing the unit on offer. An operator statement wins, and the reading is
     # kept as evidence of what the building is.
-    sale_class_fact = db.get_development_sale_class(slug)
     # The caller already holds the row (build_payload/find/search); reuse it
     # rather than reading it again.
     development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
-    operator_resale = str(development_row.get("status") or "").strip().casefold() in {
-        "resale", "re-sale", "reventa",
-    }
+    withheld_groups = facts.active_withholding_groups(slug)
+    class_withheld = _class_withheld(
+        withheld_groups, development_row,
+        {"manual_fact_overrides": manual_fact_overrides},
+    )
+    if class_withheld:
+        listing_type = None
+        listing_type_evidence = []
+        listing_type_conflicts = []
+        sale_class_fact = None
+    else:
+        sale_class_fact = db.get_development_sale_class(slug)
+    operator_resale = _operator_resale_status(development_row)
     if sale_class_fact and sale_class_fact.get("sale_class") and not operator_resale:
         listing_type = {
             "presale": "Presale", "completed": "ForSale", "resale": "Resale",
@@ -2367,6 +2481,15 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         mapping_revision = mapping.get("revision")
     except Exception:
         mapping_revision = None
+    source_manifest_hash = None
+    try:
+        from . import listing_review
+        # The reviewed manifest covers every document in the development (the
+        # payload's `documents` list excludes images); recompute it from the
+        # catalogue rows so a withholding's binding matches the review packet.
+        source_manifest_hash = listing_review.source_manifest_hash(slug)
+    except Exception:  # noqa: BLE001 - legacy readings lack the manifest binding
+        source_manifest_hash = None
 
     suppressed = []
     readings: dict[str, dict] = {}
@@ -2383,6 +2506,7 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         current, reason = db.fact_reading_is_current(
             reading, documents_by_id=documents_by_id,
             mapping_revision=mapping_revision,
+            source_manifest_hash=source_manifest_hash,
         )
         if not current:
             suppressed.append({"field": field_name, "reason": reason or "not current"})

@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import catalog, config, db, facts, listing_review
+from mcp_server import (catalog, config, db, facts, listing_review,
+                         operations_service)
 
 _DIFF_PATH = Path(__file__).resolve().parent.parent / "scripts" / "fact_readings_diff.py"
 _SPEC = importlib.util.spec_from_file_location("fact_readings_diff", _DIFF_PATH)
@@ -153,6 +154,78 @@ class ReadingStorageTest(_DbTest):
     def test_a_null_value_is_refused(self):
         with self.assertRaises(ValueError):
             db.save_fact_reading(_reading(value=None))
+
+    def test_original_schema_ordinary_readings_save_and_replay_without_column(self):
+        conn = db.get_conn()
+        conn.execute("ALTER TABLE fact_readings DROP COLUMN action")
+        conn.commit()
+        first = db.save_fact_reading(_reading())
+        self.assertEqual(first["action"], "value")
+        self.assertEqual(first["status"], "active")
+        replay = db.save_fact_reading(_reading())
+        self.assertEqual(replay["id"], first["id"])
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+
+        max_record = _reading(
+            field_name="size_m2_max", value=50, source_quote="50 m2")
+        batch = db.save_fact_readings([_reading(), max_record])
+        self.assertEqual([row["id"] for row in batch][0], first["id"])
+        self.assertTrue(all(row["action"] == "value" for row in batch))
+        again = db.save_fact_readings([_reading(), max_record])
+        self.assertEqual([row["id"] for row in again],
+                         [row["id"] for row in batch])
+        history = db.list_fact_readings(active_only=False)
+        self.assertEqual(len(history), 2)
+        active = db.get_active_fact_readings("d")
+        self.assertEqual(active["size_m2_min:development"]["value"], 20)
+        self.assertEqual(active["size_m2_max:development"]["value"], 50)
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 50})
+        self.assertEqual(structured["size_m2_min"], 20)
+        self.assertEqual(structured["size_m2_max"], 50)
+
+    def test_original_schema_refuses_withholding_without_partial_writes(self):
+        conn = db.get_conn()
+        conn.execute("ALTER TABLE fact_readings DROP COLUMN action")
+        conn.commit()
+        existing = db.save_fact_reading(_reading())
+        before = db.list_fact_readings(active_only=False)
+        max_record = _reading(
+            field_name="size_m2_max", value=50, source_quote="50 m2")
+        withhold = {
+            "dev_slug": "d",
+            "field_name": "size_m2_min",
+            "scope": "development",
+            "value": None,
+            "action": "withhold",
+            "source_label": "listing_review:1",
+            "source_id": None,
+            "source_quote": None,
+            "locator": {
+                "decision_id": 1,
+                "reason_code": "size_conflict",
+                "source_manifest_hash": "manifest",
+            },
+            "method": "review",
+            "reading_version": facts.READING_VERSION,
+            "review_input_hash": "review-input-1",
+            "mapping_revision": 1,
+            "evidence_as_of": "2026-12-08",
+        }
+        # The ordinary record comes first: the guard must refuse the batch
+        # before beginning a transaction or writing any part of it.
+        with self.assertRaisesRegex(ValueError, "fact_readings.action column"):
+            db.save_fact_readings([max_record, withhold])
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(db.list_fact_readings(active_only=False), before)
+        active = db.get_active_fact_readings("d")
+        self.assertEqual(active["size_m2_min:development"]["id"], existing["id"])
+        self.assertNotIn("size_m2_max:development", active)
+
+        with self.assertRaisesRegex(ValueError, "fact_readings.action column"):
+            db.save_fact_reading(withhold)
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(db.list_fact_readings(active_only=False), before)
 
 
 class ApplyTest(_DbTest):
@@ -627,6 +700,589 @@ class ReviewCommitTest(_DbTest):
             active["size_m2_min:development"]["value"],
             active["size_m2_max:development"]["value"],
         )
+
+
+class ReviewedFactRepairTest(_DbTest):
+    """Applying an existing review's source-bound omissions/corrections offline."""
+
+    def _insert_document(self, *, file_id="doc-1", md5="hash-1"):
+        super()._insert_document(file_id=file_id, md5=md5)
+        conn = db.get_conn()
+        conn.execute(
+            "UPDATE documents SET local_path=?, mime_type='application/pdf' "
+            "WHERE dev_slug='d' AND drive_file_id=?",
+            (f"docs/{file_id}.pdf", file_id),
+        )
+        conn.commit()
+
+    def _store_review(self, fields, *, decision="approve_with_omissions"):
+        payload = operations_service.build_mcp_generated_payload("d")
+        packet = listing_review.build_packet("d", payload=payload)
+        decision_payload = {
+            "decision": decision,
+            "fields": fields,
+            "packet": packet,
+            "input_hash": packet["input_hash"],
+            "review_version": listing_review.REVIEW_VERSION,
+            "prompt_version": listing_review.PROMPT_VERSION,
+        }
+        return db.save_listing_review_decision({
+            "dev_slug": "d",
+            "input_hash": packet["input_hash"],
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": decision,
+            "payload": decision_payload,
+        })
+
+    def _withhold_size(self, *, apply=True, fields=None):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        db.save_fact_reading(_reading(
+            value=20, source_id="doc-1", source_hash="hash-1",
+            source_quote="20 m2",
+        ))
+        stored = self._store_review([{
+            "name": "size_m2_min", "action": "omit",
+            "scope": "development", "reason_code": "size_conflict",
+            "reason": "interior and total sizes conflict",
+        }])
+        result = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], fields=fields, apply=apply,
+        )
+        return stored, result
+
+    def test_a_reviewed_omission_withholds_a_resolved_fact_and_keeps_history(self):
+        stored, result = self._withhold_size()
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["withheld_fields"], ["size_m2_max", "size_m2_min"])
+        self.assertEqual(result["source_manifest_hash"],
+                         listing_review.source_manifest_hash("d"))
+        active = db.get_active_fact_readings("d")
+        self.assertEqual(active["size_m2_min:development"]["action"], "withhold")
+        self.assertEqual(active["size_m2_max:development"]["action"], "withhold")
+        self.assertEqual(
+            active["size_m2_min:development"]["review_input_hash"],
+            result["review_input_hash"],
+        )
+        self.assertEqual(active["size_m2_min:development"]["mapping_revision"], 1)
+        history = db.list_fact_readings(active_only=False)
+        self.assertEqual(len(history), 3)
+        self.assertTrue(any(
+            item["value"] == 20 and item["status"] == "superseded"
+            for item in history
+        ))
+
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 50})
+        self.assertIsNone(structured["size_m2_min"])
+        self.assertIsNone(structured["size_m2_max"])
+        self.assertEqual(structured["resolution"]["size_m2_min"]["kind"], "withheld")
+        self.assertEqual(structured["resolution"]["size_m2_max"]["kind"], "withheld")
+        self.assertNotIn("applied_readings", structured)
+        self.assertTrue(any(
+            item["field"] == "size_m2_min" and item["status"] == "withheld"
+            for item in structured["unresolved"]
+        ))
+
+        repeat = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=True)
+        self.assertEqual([row["id"] for row in repeat["readings"]],
+                         [row["id"] for row in result["readings"]])
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 3)
+        again = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 50})
+        self.assertEqual(again["size_m2_min"], structured["size_m2_min"])
+        self.assertEqual(again["size_m2_max"], structured["size_m2_max"])
+        self.assertEqual(again["resolution"], structured["resolution"])
+
+    def test_a_reviewed_correction_writes_a_source_bound_reading(self):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        stored = self._store_review([{
+            "name": "bathrooms", "action": "correct", "value": 2,
+            "scope": "development",
+            "evidence": {
+                "document": "doc-1.pdf", "document_id": "doc-1",
+                "quote": "2 bathrooms",
+            },
+        }], decision="approve")
+        result = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=True)
+        self.assertEqual(result["corrected_fields"], ["bathrooms"])
+        reading = db.get_active_fact_readings("d")["bathrooms:development"]
+        self.assertEqual(reading["value"], 2)
+        self.assertEqual(reading["action"], "value")
+        self.assertEqual(reading["source_hash"], "hash-1")
+        self.assertEqual(reading["review_input_hash"],
+                         result["review_input_hash"])
+        self.assertEqual(reading["mapping_revision"], 1)
+        self.assertEqual(reading["source_quote"], "2 bathrooms")
+        structured = catalog._apply_fact_readings("d", {"bathrooms": 1})
+        self.assertEqual(structured["bathrooms"], 2)
+        self.assertEqual(structured["applied_readings"][0]["field"], "bathrooms")
+
+        repeat = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=True)
+        self.assertEqual([row["id"] for row in repeat["readings"]],
+                         [row["id"] for row in result["readings"]])
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+
+    def test_an_unsupported_correction_is_reported_not_written(self):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        stored = self._store_review([
+            {
+                "name": "size_m2_min", "action": "omit",
+                "scope": "development", "reason_code": "size_conflict",
+            },
+            {
+                "name": "delivery", "action": "correct", "value": "MARCH 2027",
+                "scope": "development",
+                "evidence": {
+                    "document": "doc-1.pdf", "document_id": "doc-1",
+                    "quote": "MARCH 2027",
+                },
+            },
+        ])
+        result = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=True)
+        self.assertEqual(result["withheld_fields"], ["size_m2_max", "size_m2_min"])
+        self.assertEqual([item["field"] for item in result["unsupported"]],
+                         ["delivery"])
+        self.assertFalse(any(
+            row["field_name"] == "delivery"
+            for row in db.list_fact_readings(active_only=False)
+        ))
+
+    def test_changed_evidence_makes_the_withholding_inapplicable_and_stale(self):
+        self._withhold_size()
+        self._set_document_md5("doc-1", "hash-2")
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 50})
+        self.assertEqual(structured["size_m2_min"], 30)
+        self.assertEqual(structured["size_m2_max"], 50)
+        reasons = {item["field"]: item["reason"]
+                   for item in structured["suppressed_readings"]}
+        self.assertEqual(reasons["size_m2_min"], "source manifest changed")
+        self.assertEqual(reasons["size_m2_max"], "source manifest changed")
+
+        invalidated = db.invalidate_stale_fact_readings("d")
+        self.assertEqual({item["field_name"] for item in invalidated},
+                         {"size_m2_min", "size_m2_max"})
+        self.assertTrue(all(item["status"] == "stale" for item in invalidated))
+        self.assertTrue(all(item["stale_reason"] == "source manifest changed"
+                            for item in invalidated))
+        self.assertEqual(db.get_active_fact_readings("d"), {})
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 3)
+
+    def test_changed_mapping_revision_makes_the_withholding_inapplicable(self):
+        self._withhold_size()
+        self._insert_mapping(revision=2)
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 50})
+        self.assertEqual(structured["size_m2_min"], 30)
+        self.assertEqual(structured["size_m2_max"], 50)
+        reasons = {item["field"]: item["reason"]
+                   for item in structured["suppressed_readings"]}
+        self.assertEqual(reasons["size_m2_min"], "source mapping revision changed")
+        self.assertEqual(reasons["size_m2_max"], "source mapping revision changed")
+
+    def test_a_stale_review_cannot_be_applied(self):
+        stored, _ = self._withhold_size(apply=False)
+        self._set_document_md5("doc-1", "hash-2")
+        with self.assertRaises(listing_review.ReviewError):
+            listing_review.apply_reviewed_facts(
+                "d", decision_id=stored["id"], apply=True)
+        self.assertFalse(any(
+            item["action"] == "withhold"
+            for item in db.list_fact_readings(active_only=False)
+        ))
+        self._set_document_md5("doc-1", "hash-1")
+        self._insert_mapping(revision=2)
+        with self.assertRaises(listing_review.ReviewError):
+            listing_review.apply_reviewed_facts(
+                "d", decision_id=stored["id"], apply=True)
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+
+    def test_changed_payload_with_unchanged_documents_is_refused(self):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        stored = self._store_review([{
+            "name": "size_m2_min", "action": "omit",
+            "scope": "development", "reason_code": "size_conflict",
+        }])
+        # Same documents and mapping, but the candidate payload moved: a new
+        # reading changes the candidate identity.
+        db.save_fact_reading(_reading(
+            field_name="bathrooms", value=3, source_quote="3 bathrooms"))
+        before = db.list_fact_readings(active_only=False)
+        with self.assertRaises(listing_review.ReviewError):
+            listing_review.apply_reviewed_facts(
+                "d", decision_id=stored["id"], apply=True)
+        after = db.list_fact_readings(active_only=False)
+        self.assertEqual([row["id"] for row in after], [row["id"] for row in before])
+        self.assertFalse(any(row["action"] == "withhold" for row in after))
+
+    def test_missing_review_identity_fails_closed_without_writes(self):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        stored = db.save_listing_review_decision({
+            "dev_slug": "d",
+            "input_hash": "bogus-input",
+            "review_version": listing_review.REVIEW_VERSION,
+            "decision": "approve_with_omissions",
+            "payload": {
+                "decision": "approve_with_omissions",
+                "fields": [{
+                    "name": "size_m2_min", "action": "omit",
+                    "scope": "development", "reason_code": "size_conflict",
+                }],
+                "packet": {
+                    "dev_slug": "d",
+                    "input_hash": "bogus-input",
+                },
+            },
+        })
+        with self.assertRaises(listing_review.ReviewError):
+            listing_review.apply_reviewed_facts(
+                "d", decision_id=stored["id"], apply=True)
+        self.assertEqual(db.list_fact_readings(active_only=False), [])
+
+    def test_changed_payload_after_apply_refuses_replay_without_writes(self):
+        stored, _ = self._withhold_size()
+        # Same documents and mapping, but an unrelated payload change arrives
+        # after the withholding was applied. Exact repair hiding must not make
+        # that changed candidate look reviewed again.
+        db.save_fact_reading(_reading(
+            field_name="bathrooms", value=3, source_quote="3 bathrooms"))
+        before = db.list_fact_readings(active_only=False)
+        with self.assertRaises(listing_review.ReviewError):
+            listing_review.apply_reviewed_facts(
+                "d", decision_id=stored["id"], apply=True)
+        after = db.list_fact_readings(active_only=False)
+        self.assertEqual([row["id"] for row in after],
+                         [row["id"] for row in before])
+        self.assertEqual([row["status"] for row in after],
+                         [row["status"] for row in before])
+
+    def test_review_identity_tampering_fails_closed_without_writes(self):
+        stored, _ = self._withhold_size(apply=False)
+        conn = db.get_conn()
+        row = conn.execute(
+            "SELECT payload_json, input_hash FROM listing_review_decisions WHERE id=?",
+            (stored["id"],),
+        ).fetchone()
+        original_payload = json.loads(row["payload_json"])
+        original_hash = row["input_hash"]
+
+        def restore():
+            conn.execute(
+                "UPDATE listing_review_decisions SET payload_json=?, input_hash=? WHERE id=?",
+                (json.dumps(original_payload, sort_keys=True),
+                 original_hash, stored["id"]),
+            )
+            conn.commit()
+
+        def call_with(payload, row_hash=None):
+            conn.execute(
+                "UPDATE listing_review_decisions SET payload_json=?, input_hash=? WHERE id=?",
+                (json.dumps(payload, sort_keys=True),
+                 original_hash if row_hash is None else row_hash, stored["id"]),
+            )
+            conn.commit()
+            return listing_review.apply_reviewed_facts(
+                "d", decision_id=stored["id"], apply=True)
+
+        try:
+            cases = []
+            missing_source = json.loads(json.dumps(original_payload))
+            missing_source["packet"].pop("source_coverage")
+            cases.append(("missing source coverage", missing_source, None))
+            missing_as_of = json.loads(json.dumps(original_payload))
+            missing_as_of["packet"].pop("as_of")
+            cases.append(("missing evidence date", missing_as_of, None))
+            no_prompt = json.loads(json.dumps(original_payload))
+            no_prompt.pop("prompt_version")
+            cases.append(("missing payload prompt version", no_prompt, None))
+            no_payload_hash = json.loads(json.dumps(original_payload))
+            no_payload_hash.pop("input_hash")
+            cases.append(("missing payload input fingerprint", no_payload_hash, None))
+            wrong_payload_hash = json.loads(json.dumps(original_payload))
+            wrong_payload_hash["input_hash"] = "0" * 64
+            cases.append(("payload input fingerprint mismatch",
+                          wrong_payload_hash, None))
+            tampered_source = json.loads(json.dumps(original_payload))
+            tampered_source["packet"]["source_coverage"]["documents"][0][
+                "content_hash"] = "tampered"
+            cases.append(("packet content fingerprint mismatch",
+                          tampered_source, None))
+            for label, payload, row_hash in cases:
+                with self.subTest(label=label):
+                    with self.assertRaises(listing_review.ReviewError):
+                        call_with(payload, row_hash=row_hash)
+                    self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+            restore()
+            with self.assertRaises(listing_review.ReviewError):
+                call_with(original_payload, row_hash="0" * 64)
+            self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+        finally:
+            restore()
+
+    def test_interpretation_versions_are_checked_even_when_rehashed(self):
+        stored, _ = self._withhold_size(apply=False)
+        conn = db.get_conn()
+        row = conn.execute(
+            "SELECT payload_json, input_hash FROM listing_review_decisions WHERE id=?",
+            (stored["id"],),
+        ).fetchone()
+        original_payload = json.loads(row["payload_json"])
+        original_hash = row["input_hash"]
+
+        def restore():
+            conn.execute(
+                "UPDATE listing_review_decisions SET payload_json=?, input_hash=? WHERE id=?",
+                (json.dumps(original_payload, sort_keys=True),
+                 original_hash, stored["id"]),
+            )
+            conn.commit()
+
+        try:
+            for key, value in (
+                ("review_version", "listing-review-0"),
+                ("prompt_version", "listing-review-prompt-0"),
+                ("render_version", "source-context-0"),
+            ):
+                with self.subTest(field=key):
+                    payload = json.loads(json.dumps(original_payload))
+                    payload["packet"][key] = value
+                    packet_hash = listing_review.input_hash(payload["packet"])
+                    payload["packet"]["input_hash"] = packet_hash
+                    payload["input_hash"] = packet_hash
+                    conn.execute(
+                        "UPDATE listing_review_decisions SET payload_json=?, input_hash=? WHERE id=?",
+                        (json.dumps(payload, sort_keys=True),
+                         packet_hash, stored["id"]),
+                    )
+                    conn.commit()
+                    with self.assertRaises(listing_review.ReviewError):
+                        listing_review.apply_reviewed_facts(
+                            "d", decision_id=stored["id"], apply=True)
+                    self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+                    restore()
+        finally:
+            restore()
+
+    def test_unmigrated_reading_reads_have_no_action_column_dependency(self):
+        self._insert_document(md5="hash-1")
+        db.save_fact_reading(_reading())
+        # Simulate a live DB before the additive migration: drop the column and
+        # keep reading through the normal catalog path.
+        conn = db.get_conn()
+        conn.execute("ALTER TABLE fact_readings DROP COLUMN action")
+        conn.commit()
+        active = db.get_active_fact_readings("d")
+        self.assertEqual(active["size_m2_min:development"]["action"], "value")
+        self.assertEqual(active["size_m2_min:development"]["value"], 20)
+        history = db.list_fact_readings(active_only=False)
+        self.assertEqual(history[0]["action"], "value")
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 50})
+        self.assertEqual(structured["size_m2_min"], 20)
+        self._set_document_md5("doc-1", "hash-2")
+        stale = db.invalidate_stale_fact_readings("d")
+        self.assertEqual([item["id"] for item in stale], [active[
+            "size_m2_min:development"]["id"]])
+        # The additive migration then restores the column with the legacy
+        # default, leaving the existing rows readable and unchanged.
+        db.init_db()
+        columns = {row["name"] for row in conn.execute(
+            "PRAGMA table_info(fact_readings)")}
+        self.assertIn("action", columns)
+        stored = db.list_fact_readings(active_only=False)[0]
+        self.assertEqual(stored["action"], "value")
+        self.assertEqual(stored["status"], "stale")
+
+    def test_an_operator_override_beats_a_reviewed_withholding(self):
+        self._withhold_size()
+        structured = catalog._apply_fact_readings("d", {
+            "size_m2_min": 30,
+            "size_m2_max": 50,
+            "manual_fact_overrides": {
+                "size_m2_min": {"value": 70, "source_label": "Owner reference"},
+                "size_m2_max": {"value": 130, "source_label": "Owner reference"},
+            },
+        })
+        self.assertEqual(structured["size_m2_min"], 70)
+        self.assertEqual(structured["size_m2_max"], 130)
+        self.assertEqual(structured["resolution"]["size_m2_min"]["kind"], "operator")
+        self.assertEqual(structured["resolution"]["size_m2_max"]["kind"], "operator")
+        suppressed = {item["field"]: item["reason"]
+                      for item in structured["suppressed_readings"]}
+        self.assertEqual(suppressed["size_m2_min"], "operator_override")
+        self.assertEqual(suppressed["size_m2_max"], "operator_override")
+        active = db.get_active_fact_readings("d")
+        self.assertEqual(active["size_m2_min:development"]["action"], "withhold")
+        self.assertEqual(active["size_m2_max:development"]["action"], "withhold")
+
+    def _projection_fixture(self, *, status="Presale"):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        db.update_development_fields("d", {
+            "delivery": "Inmediata", "delivery_status": "ready",
+            "status": status,
+        })
+        db.save_development_sale_class(
+            "d", sale_class="presale", confidence="high",
+            reasoning="The documents describe a future delivery.",
+            prompt_version="test",
+            evidence=[{"document": "doc-1.pdf", "quote": "Entrega 2025"}],
+        )
+
+    def _withhold_projection(self, name, *, apply=True):
+        stored = self._store_review([{
+            "name": name, "action": "omit", "scope": "development",
+            "reason_code": "unsupported_claim",
+            "reason": "the source documents do not establish the claim",
+        }])
+        result = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=apply,
+        )
+        return stored, result
+
+    def test_a_reviewed_delivery_omission_withholds_the_whole_projection(self):
+        self._projection_fixture()
+        stored, result = self._withhold_projection("delivery")
+        self.assertEqual(result["withheld_fields"], ["delivery"])
+        active = db.get_active_fact_readings("d")
+        row = active["delivery:development"]
+        self.assertEqual(row["action"], "withhold")
+        self.assertEqual(row["review_input_hash"], result["review_input_hash"])
+        self.assertEqual(row["mapping_revision"], 1)
+        self.assertEqual(
+            row["locator"]["source_manifest_hash"],
+            result["source_manifest_hash"],
+        )
+
+        payload = catalog.build_payload(
+            db.get_development("d"), include_published=False)
+        self.assertIsNone(payload["development"]["delivery"])
+        self.assertIsNone(payload["development"]["delivery_status"])
+        self.assertIsNone(payload["typed_facts"]["delivery"])
+        typed = facts.typed_facts(payload["structured"], db.get_development("d"))
+        self.assertIsNone(typed["delivery"])
+        self.assertEqual(payload["development"]["listing_type"], "Presale")
+
+        # Replay is idempotent and uses the decision's own repairs as baseline.
+        repeat = listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=True)
+        self.assertEqual([row["id"] for row in repeat["readings"]],
+                         [row["id"] for row in result["readings"]])
+        self.assertEqual(len(db.list_fact_readings(active_only=False)), 1)
+
+    def test_a_reviewed_listing_type_omission_clears_class_projections(self):
+        self._projection_fixture()
+        _stored, result = self._withhold_projection("listing_type")
+        self.assertEqual(result["withheld_fields"], ["listing_type"])
+        self.assertEqual(
+            db.get_active_fact_readings("d")["listing_type:development"]["action"],
+            "withhold",
+        )
+        payload = catalog.build_payload(
+            db.get_development("d"), include_published=False)
+        self.assertIsNone(payload["development"]["status"])
+        self.assertIsNone(payload["development"]["listing_type"])
+        self.assertIsNone(payload["structured"]["listing_type"])
+        self.assertEqual(payload["structured"]["listing_type_evidence"], [])
+        self.assertEqual(payload["structured"]["listing_type_conflicts"], [])
+        self.assertEqual(payload["development"]["delivery"], "Inmediata")
+
+    def test_a_sale_class_omission_withholds_the_same_class_projection(self):
+        self._projection_fixture()
+        _stored, result = self._withhold_projection("sale_class")
+        self.assertEqual(result["withheld_fields"], ["sale_class"])
+        self.assertIn("sale_class:development",
+                      db.get_active_fact_readings("d"))
+        payload = catalog.build_payload(
+            db.get_development("d"), include_published=False)
+        self.assertIsNone(payload["development"]["listing_type"])
+        self.assertIsNone(payload["structured"]["listing_type"])
+
+    def test_pinned_and_candidate_reads_do_not_resurrect_withheld_claims(self):
+        self._projection_fixture()
+        stale_payload = {
+            "development": {
+                "name": "D", "delivery": "Inmediata",
+                "delivery_status": "ready", "status": "Presale",
+                "listing_type": "Presale", "price_history": {},
+            },
+            "structured": {
+                "listing_type": "Presale",
+                "listing_type_evidence": [{"quote": "Entrega 2025"}],
+                "listing_type_conflicts": [],
+                "sale_class": "presale",
+                "sale_class_evidence": [{"quote": "Entrega 2025"}],
+            },
+            "typed_facts": {
+                "as_of": "2026-12-08",
+                "delivery": {"raw": "Inmediata", "planned": None,
+                             "state": "ready"},
+            },
+        }
+        _insert_publication("d", stale_payload)
+        stored = self._store_review([
+            {"name": "delivery", "action": "omit",
+             "scope": "development", "reason_code": "unsupported_claim"},
+            {"name": "listing_type", "action": "omit",
+             "scope": "development", "reason_code": "unsupported_claim"},
+        ])
+        listing_review.apply_reviewed_facts(
+            "d", decision_id=stored["id"], apply=True)
+
+        dev = db.get_development("d")
+        published = catalog.build_payload(
+            dev, include_published=True, require_published=True)
+        candidate = catalog.build_candidate_payload("d")
+        fresh = catalog.build_payload(dev, include_published=False)
+        for payload in (published, candidate, fresh):
+            self.assertIsNone(payload["development"]["delivery"])
+            self.assertIsNone(payload["development"]["delivery_status"])
+            self.assertIsNone(payload["development"]["status"])
+            self.assertIsNone(payload["development"]["listing_type"])
+            self.assertIsNone(payload["structured"]["listing_type"])
+            self.assertEqual(
+                payload["structured"]["listing_type_evidence"], [])
+            self.assertEqual(payload["structured"]["listing_type_conflicts"], [])
+            self.assertIsNone(payload["typed_facts"]["delivery"])
+        self.assertIsNone(published["structured"].get("sale_class"))
+        self.assertFalse(published["structured"].get("sale_class_evidence"))
+        # The frozen revision itself is untouched.
+        frozen = db.get_latest_publication_revision("d", "mcp")["payload"]
+        self.assertEqual(frozen["development"]["delivery"], "Inmediata")
+        self.assertEqual(frozen["structured"]["listing_type"], "Presale")
+        self.assertEqual(frozen["structured"]["sale_class"], "presale")
+
+    def test_operator_resale_still_beats_a_class_withholding(self):
+        self._projection_fixture(status="Resale")
+        _stored, result = self._withhold_projection("listing_type")
+        self.assertEqual(result["withheld_fields"], ["listing_type"])
+        payload = catalog.build_payload(
+            db.get_development("d"), include_published=False)
+        self.assertEqual(payload["development"]["status"], "Resale")
+        self.assertEqual(payload["development"]["listing_type"], "Resale")
+
+    def test_a_changed_source_manifest_makes_projection_withholding_inapplicable(self):
+        self._projection_fixture()
+        self._withhold_projection("delivery")
+        self._set_document_md5("doc-1", "hash-2")
+        dev = db.get_development("d")
+        payload = catalog.build_payload(dev, include_published=False)
+        self.assertEqual(payload["development"]["delivery"], "Inmediata")
+        self.assertEqual(payload["development"]["delivery_status"], "ready")
+        self.assertEqual(facts.active_withholding_groups("d"), {})
+        stale = db.invalidate_stale_fact_readings("d")
+        self.assertEqual({item["field_name"] for item in stale}, {"delivery"})
+        self.assertEqual(
+            db.get_active_fact_readings("d").get("delivery:development"), None)
 
 
 if __name__ == "__main__":

@@ -220,7 +220,9 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             return output()
 
     files = classifier.classify_documents(files)
-    files = [f for f in files if f.get("doc_type") != "skip"]
+    images = [f for f in files if f.get("mimeType") in drive.IMAGE_MIMES]
+    files = [f for f in files if f.get("doc_type") != "skip"
+             and f.get("mimeType") not in drive.IMAGE_MIMES]
 
     # Select a bounded, prioritized subset (key docs first, then gallery +
     # a few "other" docs). Never download everything.
@@ -232,13 +234,9 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
         max_per_type=config.MAX_DOCS_PER_TYPE,
     )
 
-    # ── Vision classification budget per folder ──────────────────────────
-    # Track how many images we've classified per folder path. We cap at 5
-    # per folder to save API costs — same-folder images are typically about
-    # the same subject, so classifying a sample is enough. Past the cap,
-    # we fall back to keyword-based tagging.
-    from collections import defaultdict
-    folder_vision_count: dict[str, int] = defaultdict(int)
+    # Only documents are sampled. Changed photos are reviewed individually.
+    files.extend(images)
+    stats["non_image_processed"] = 0
 
     processed_count = 0
     for f in files:
@@ -247,6 +245,9 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
         if existing and existing.get("doc_type_override"):
             f["doc_type"] = existing["doc_type_override"]
         if not change_detection.file_needs_processing(existing, f):
+            if existing and f.get("mimeType") in drive.IMAGE_MIMES:
+                from mcp_server import drip_vision
+                drip_vision.observe(existing, f)
             continue  # unchanged
 
         mime = f.get("mimeType", "")
@@ -293,58 +294,6 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
                 text_chars = len(text)
                 ocr_engine = engine
 
-        # ── Image classification (vision model, not just keywords) ──────
-        # For new images, we use the vision model to determine what they
-        # actually show (construction, showroom, interior, etc.). This is
-        # more reliable than keyword matching on filenames.
-        #
-        # To save costs, we only classify up to 5 images per folder. Within
-        # the same folder, images are typically about the same subject, so
-        # the result is propagated to all images in that folder.
-        fresh_tag = None
-        caption = None
-        caption_category = None
-        is_real_estate = 1
-        if mime in drive.IMAGE_MIMES:
-            # Determine the folder path for budget tracking.
-            full_path = f.get("path", "")
-            folder_key = str(Path(full_path).parent) if full_path else "/"
-
-            # Try vision classification if we have budget left for this folder.
-            if folder_vision_count[folder_key] < 5 and config.VISION_API_KEY:
-                folder_vision_count[folder_key] += 1
-                from mcp_server import image_caption
-                vision_result = image_caption.classify_image(result)
-                if vision_result:
-                    # Vision result tells us the real category.
-                    if vision_result["is_construction"]:
-                        fresh_tag = "construction"
-                    elif vision_result["is_showroom"]:
-                        fresh_tag = "showroom"
-                    caption = vision_result.get("caption")
-                    caption_category = vision_result.get("category")
-                    is_real_estate = vision_result.get("is_real_estate", True)
-                    log.info(
-                        f"[{slug}] vision classified {f.get('name')}: "
-                        f"{vision_result['category']} "
-                        f"(construction={vision_result['is_construction']}, "
-                        f"real_estate={is_real_estate})"
-                    )
-                else:
-                    log.warning(
-                        f"[{slug}] vision classify failed for {f.get('name')}; "
-                        "falling back to keyword tag"
-                    )
-                    fresh_tag = detect_fresh_tag(f.get("name"))
-            else:
-                # Fall back to keyword-based tagging (no vision cost).
-                if folder_vision_count[folder_key] >= 5:
-                    log.debug(
-                        f"[{slug}] folder '{folder_key}' hit 5-image cap; "
-                        f"using keyword tag for {f.get('name')}"
-                    )
-                fresh_tag = detect_fresh_tag(f.get("name"))
-
         db.upsert_document({
             "dev_slug": slug,
             "drive_file_id": file_id,
@@ -359,10 +308,7 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             "text_path": str(text_path) if text_path else None,
             "text_chars": text_chars,
             "ocr_engine": ocr_engine,
-            "fresh_tag": fresh_tag,
-            "caption": caption,
-            "caption_category": caption_category,
-            "is_real_estate": is_real_estate if mime in drive.IMAGE_MIMES else 1,
+            "is_real_estate": int(mime not in drive.IMAGE_MIMES),
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
 
@@ -415,6 +361,16 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             stats["failed"] += 1
             log.error("[%s] file %s was downloaded but not persisted in documents", slug, file_id)
             continue
+        if mime in drive.IMAGE_MIMES:
+            from mcp_server import drip_vision
+            try:
+                drip_vision.observe(updated_document, f)
+                updated_document = db.get_document_by_drive_id(slug, file_id)
+            except Exception:
+                stats["failed"] += 1
+                log.exception("[%s] image review deferred: %s", slug, file_id)
+        else:
+            stats["non_image_processed"] += 1
         change_events.record_ingested_file(
             slug, f, updated_document, previous=existing, run_id=run_id,
         )

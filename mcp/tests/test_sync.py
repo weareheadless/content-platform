@@ -233,6 +233,19 @@ class StoreExtractionClassificationTest(_WithTempDb):
         )
 
 
+class ScannerChangedOnlyTest(_WithTempDb):
+    def test_scanner_sync_skips_price_gap_reread_and_legacy_captions(self):
+        slug = "test-dev"
+        self._insert_dev(slug, delivery="May 2026")
+        self._insert_doc(slug, "old-list", "price_list")
+        dev = db.get_development(slug)
+        with mock.patch.object(sync, "_do_price_data") as price, \
+                mock.patch.object(sync.image_caption, "caption_development_images") as caption:
+            sync.sync_development(dev, changed_only=True)
+        price.assert_not_called()
+        caption.assert_not_called()
+
+
 class ApplyDeliveryTest(_WithTempDb):
     def test_sets_raw_and_derived_fields(self):
         self._insert_dev(delivery=None)

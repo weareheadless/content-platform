@@ -292,7 +292,7 @@ def _payload_coverage(published: dict[str, dict]) -> dict:
         typed_facts = facts.typed_facts(structured, development)
         typed[f"price:{typed_facts['price_status']}"] += 1
         typed[f"price_basis:{typed_facts['price']['basis']}"] += 1
-        if typed_facts["delivery"]["planned_in_past"]:
+        if (typed_facts.get("delivery") or {}).get("planned_in_past"):
             typed["delivery:planned_in_past"] += 1
         for issue in typed_facts["area_issues"]:
             typed_issues[f"area:{issue['code']}"] += 1

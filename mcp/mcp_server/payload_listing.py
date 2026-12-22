@@ -281,6 +281,58 @@ def build_product(dev: dict, payload: dict, price_minor: int | None, slug: str |
     return {key: value for key, value in product.items() if value is not None}
 
 
+def _usd_price_per_sqm(payload: dict):
+    """USD per m² from one verified priced unit's own price and surface.
+
+    The served price data pairs a type's minimum price with that unit's own
+    area (`price_sqm_min` / `min_price_size_m2`) and carries the converted USD
+    amount. The development's minimum surface can belong to a different, even
+    sold, unit, so it must never be paired with the development's minimum price.
+    No corresponding USD pair means no price-per-m² fact.
+    """
+    price_per_sqm = payload.get("price_per_sqm")
+    if not isinstance(price_per_sqm, dict):
+        return None
+
+    def usd_pair(entry, default_currency=None):
+        amount = number(entry.get("min_price"))
+        size = number(entry.get("min_price_size_m2"))
+        if size is None:
+            size = number(entry.get("size_m2_min"))
+        currency = text(entry.get("currency") or default_currency).upper()
+        if currency != "USD":
+            converted = entry.get("converted")
+            if not isinstance(converted, dict) or text(converted.get("currency")).upper() != "USD":
+                return None
+            amount = number(converted.get("min_price"))
+        if amount is None or amount <= 0 or size is None or size <= 0:
+            return None
+        return amount, size
+
+    price = price_per_sqm.get("price")
+    if isinstance(price, dict):
+        pair = usd_pair(price)
+        return round(pair[0] / pair[1]) if pair else None
+
+    groups = price_per_sqm.get("groups")
+    if isinstance(groups, list):
+        best = None
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("types"), dict):
+                continue
+            for entry in group["types"].values():
+                if not isinstance(entry, dict):
+                    continue
+                pair = usd_pair(entry, group.get("currency"))
+                if pair and (best is None or pair[0] < best[0]):
+                    best = pair
+        if best:
+            return round(best[0] / best[1])
+
+    legacy_usd = number(price_per_sqm.get("usd"))
+    return legacy_usd if legacy_usd is not None else None
+
+
 def build_facts(dev: dict, payload: dict, price_minor: int | None) -> list[dict]:
     structured = payload.get("structured") or {}
     unit_types = structured.get("unit_types")
@@ -288,10 +340,9 @@ def build_facts(dev: dict, payload: dict, price_minor: int | None) -> list[dict]
     if not types:
         types = text(dev.get("property_type"))
     size_min = number(structured.get("size_m2_min")) or number(payload.get("size_m2_min"))
-    per_sqm = number((payload.get("price_per_sqm") or {}).get("usd")
-                     if isinstance(payload.get("price_per_sqm"), dict) else None)
-    if per_sqm is None and price_minor and size_min:
-        per_sqm = round(price_minor / 100 / size_min)
+    # The minimum price and the development's minimum area can belong to
+    # different units; use only a verified priced unit's corresponding pair.
+    per_sqm = _usd_price_per_sqm(payload)
     values = {
         "bedrooms_min": number(structured.get("bedrooms_min")),
         "bedrooms_max": number(structured.get("bedrooms_max")),

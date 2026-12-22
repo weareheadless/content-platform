@@ -8,8 +8,21 @@ a revision recorded for everything sent.
 """
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
 import unittest
 from unittest import mock
+
+# Keep the module runnable outside pytest: isolate the catalog environment
+# before any mcp_server import so no test can reach the live catalog.
+if not os.environ.get("MCP_DATA_DIR"):
+    _TEST_ROOT = tempfile.mkdtemp(prefix="mcp-payload-listing-tests-")
+    os.environ["MCP_DATA_DIR"] = os.path.join(_TEST_ROOT, "data")
+    os.environ["MCP_STORAGE_DIR"] = os.path.join(_TEST_ROOT, "storage")
+    os.environ["MCP_LOGS_DIR"] = os.path.join(_TEST_ROOT, "logs")
+    atexit.register(shutil.rmtree, _TEST_ROOT, ignore_errors=True)
 
 from mcp_server import payload_listing
 
@@ -119,6 +132,118 @@ class PureFieldMapTest(unittest.TestCase):
         second = payload_listing.payload_hash(dict(product), list(facts))
         self.assertEqual(first, second)
         self.assertNotEqual(first, payload_listing.payload_hash({**product, "title": "Other"}, facts))
+
+
+class PricePerSqmFactTest(unittest.TestCase):
+    """Price per m² comes from one priced unit's own price and area, never the
+    development minimum surface paired with the minimum price."""
+
+    def _fact(self, payload, price_minor=178_642_52):
+        facts = payload_listing.build_facts(_dev(), payload, price_minor)
+        return next((fact["value"] for fact in facts
+                     if fact["key"] == "price-per-sqm"), None)
+
+    def test_casa_habanero_uses_the_40m2_priced_unit_not_the_30m2_minimum(self):
+        payload = {
+            "structured": {"size_m2_min": 30.0, "size_m2_max": 53.0},
+            "size_m2_min": 30.0,
+            "size_m2_max": 53.0,
+            "price_per_sqm": {
+                "values": {"price_1_bed": 87157.61},
+                "currency": "MXN",
+                "price": {
+                    "min_price": 3_590_000.0,
+                    "max_price": 3_890_000.0,
+                    "currency": "MXN",
+                    "size_m2_min": 40.0,
+                    "size_m2_max": 46.0,
+                    "converted": {
+                        "currency": "USD",
+                        "min_price": 178_642.52,
+                        "max_price": 193_570.86,
+                    },
+                },
+            },
+        }
+        # 3,590,000 MXN at 40 m² (unit 701), not 178,642.52 USD / 30 m² (5955).
+        self.assertEqual(self._fact(payload), 4466)
+
+    def test_existence_uses_its_priced_unit_pair_in_usd(self):
+        payload = {
+            "structured": {"size_m2_min": 62.5, "size_m2_max": 138.0},
+            "size_m2_min": 62.5,
+            "size_m2_max": 138.0,
+            "price_per_sqm": {
+                "values": {},
+                "currency": "USD",
+                "price": {
+                    "min_price": 234_375.0,
+                    "max_price": 629_000.0,
+                    "currency": "USD",
+                    "size_m2_min": 62.5,
+                    "size_m2_max": 123.2,
+                    "converted": {
+                        "currency": "MXN",
+                        "min_price": 4_710_000.0,
+                        "max_price": 12_640_384.0,
+                    },
+                },
+            },
+        }
+        # Unit A-13: 234,375 USD at 62.5 m².
+        self.assertEqual(self._fact(payload, price_minor=234_375_00), 3750)
+
+    def test_no_corresponding_priced_unit_omits_the_fact(self):
+        payload = {
+            "structured": {
+                "price_range": "3,590,000 - 3,890,000 MXN",
+                "currency": "MXN",
+                "size_m2_min": 30.0,
+            },
+            "price_per_sqm": {"currency": "MXN", "values": {"2_bed": 60000}},
+        }
+        self.assertIsNone(self._fact(payload))
+
+    def test_group_fallback_pairs_min_price_with_its_own_size(self):
+        payload = {
+            "structured": {"size_m2_min": 30.0},
+            "price_per_sqm": {
+                "groups": [{
+                    "currency": "MXN",
+                    "types": {
+                        "1_bed": {
+                            "min_price": 3_590_000.0,
+                            "min_price_size_m2": 40.0,
+                            "size_m2_min": 30.0,
+                            "size_m2_max": 53.0,
+                            "currency": "MXN",
+                            "converted": {
+                                "currency": "USD",
+                                "min_price": 178_642.52,
+                            },
+                        },
+                    },
+                }],
+            },
+        }
+        self.assertEqual(self._fact(payload), 4466)
+
+    def test_missing_size_or_usd_conversion_omits_the_fact(self):
+        payload = {
+            "structured": {"size_m2_min": 30.0},
+            "price_per_sqm": {
+                "price": {
+                    "min_price": 3_590_000.0,
+                    "currency": "MXN",
+                    "size_m2_min": None,
+                    "converted": {"currency": "USD", "min_price": 178_642.52},
+                },
+            },
+        }
+        self.assertIsNone(self._fact(payload))
+        payload["price_per_sqm"]["price"]["size_m2_min"] = 40.0
+        payload["price_per_sqm"]["price"]["converted"] = None
+        self.assertIsNone(self._fact(payload))
 
 
 class ReceiptTest(unittest.TestCase):
