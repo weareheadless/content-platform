@@ -1,0 +1,19 @@
+{
+  "site_id": "costa-atlas-824e",
+  "version": "2026-12-22.2",
+  "name": "Costa Atlas",
+  "audience": "International and Mexican buyers comparing new developments along the Mexican Caribbean coast on a map. They read several listings side by side and want to know what a property physically is, fast.",
+  "voice": "Plain, precise, neutral: an atlas entry, not an advert. Concrete nouns, short declarative sentences, no superlatives, no exclamation marks, no 'luxury', 'paradise', 'unique', 'exclusive', 'dream', 'investment opportunity'. Never addresses the reader as 'you'. Spanish is written natively for a Mexican reader (recámara, alberca, departamento), not translated from the English.",
+  "sections": {
+    "summary": "Overview. One to three short paragraphs separated by a blank line, at most 140 words in total; shorter when the facts are few. Never pad, restate or add filler to reach a length. Paragraph 1: what the property is (type, configuration, scale) and where (town, neighbourhood when given). Paragraph 2: the unit configurations and built areas. Paragraph 3 (only when amenities are given): the amenities named in the facts, as a sentence, not a list; do not say whether they are shared or private.",
+    "brief": "In brief. One paragraph, at most 55 words: the single most useful thing to know about this property's physical offer, from the facts only. Different sentences from the summary, not a repeat of its first paragraph."
+  },
+  "never": [
+    "prices, price per m2, currencies, discounts, payment plans or financing",
+    "dates, years, delivery or handover timing, construction progress",
+    "availability, sold or remaining units, sales stage (presale, resale)",
+    "yields, rental income, appreciation, returns or any investment claim",
+    "market, town or neighbourhood commentary beyond naming the place",
+    "anything not in the facts given"
+  ]
+}

@@ -517,6 +517,27 @@ def _converted_amounts(amounts: dict, source: str | None,
     return converted
 
 
+_CURRENCY_WORDS = {
+    "USD": re.compile(r"\bUSD\b|US\s?\$|\bd[oó]lar", re.I),
+    "MXN": re.compile(r"\bMXN\b|\bM\.?\s?N\.?\b|\bpesos?\b", re.I),
+}
+
+
+def _currency_contradiction(quote, currency) -> str | None:
+    """The reader's own currency quote names the other currency only.
+
+    The same kind of check as numbers-in-the-document: the stated currency must
+    agree with the text the reader quoted for it. A contradiction is unclear,
+    so the list's price is withheld (never converted or guessed).
+    """
+    if not isinstance(quote, str) or currency not in _CURRENCY_WORDS:
+        return None
+    other = "MXN" if currency == "USD" else "USD"
+    if _CURRENCY_WORDS[other].search(quote) and not _CURRENCY_WORDS[currency].search(quote):
+        return "currency_contradicts_quote"
+    return None
+
+
 def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
     """One servable price observation from a `price_sqm` row, or None.
 
@@ -580,7 +601,7 @@ def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
     source_md5 = str(row.get("source_md5") or "").strip() or None
     suppressed = _price_suppression_reason(
         row.get("dev_slug"), row.get("drive_file_id"), source_md5, conn,
-    )
+    ) or _currency_contradiction(envelope.get("currency_quote"), currency_code)
     return {
         # The stored row, kept so a consumer that needs what only the row holds
         # (the extraction `notes` with a type's unit count) can read it without
@@ -3184,6 +3205,12 @@ def apply_printed_extras(result: dict, units: list[dict],
             if isinstance(value, list) and value
         } or None
     return units
+
+
+def reader_stamp(input_kind: str | None) -> str:
+    """The envelope's reader label: same labels as the backfill script."""
+    reader = "image_checked" if input_kind == "image_checked" else "text"
+    return f"{reader}@{PRICE_READER_VERSION}"
 
 
 def encode_type_ranges(data: dict | None) -> str | None:

@@ -575,6 +575,10 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
                 result["notes"] = (result.get("notes") or "") + f" | {price_sqm.NO_PRICE_SIZE_MARKER}"
         if pps or result.get("size_m2_min") is not None or result.get("size_m2_max") is not None:
             _capture_history_if_changed(dev, doc, result)
+        # Stamp the reader like scripts/backfill_price_sqm.py does: serving
+        # (`_candidate_from_row`) only trusts an envelope that names the current
+        # reader, so an unstamped scanner read silently dropped the price.
+        result.setdefault("reader", price_sqm.reader_stamp(result.get("input")))
         price_sqm.store_price_sqm(
             slug, doc["drive_file_id"], result,
             source_md5=doc.get("md5"),

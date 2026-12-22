@@ -1,0 +1,106 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import db, ingestion_projection, site_text
+from test_ingestion_projection import _make_dev
+
+
+def copy(summary_words=55, brief_words=20):
+    en = {"summary": " ".join(["Property"] * summary_words),
+          "brief": " ".join(["Configuration"] * brief_words)}
+    es = {"summary": " ".join(["Proyecto"] * summary_words),
+          "brief": " ".join(["Configuración"] * brief_words)}
+    return {"en": en, "es": es}
+
+
+class SiteTextTests(unittest.TestCase):
+    def setUp(self):
+        file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        file.close()
+        self.path = Path(file.name)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.patcher = mock.patch.object(db, "get_conn", return_value=self.conn)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        db.init_db()
+        self.facts = {"developer": "D", "propertyTypes": ["Condo"], "townSlug": "playa-del-carmen",
+                      "neighbourhoodSlug": None, "bedroomsMin": 1, "bedroomsMax": 2,
+                      "price": {"from": 123}, "priceHistory": [1], "deliveryDate": "2027-01-01",
+                      "availability": "available", "financingPlan": "x", "updatedFromSourceAt": "x",
+                      "lat": 2, "lng": 3, "bathrooms": 2, "totalUnits": 40}
+
+    def tearDown(self):
+        self.conn.close()
+        self.path.unlink(missing_ok=True)
+
+    def test_text_facts_allowlist_and_town(self):
+        out = site_text.text_facts(self.facts)
+        self.assertEqual(out["town"], "Playa del Carmen")
+        self.assertNotIn("price", out)
+        self.assertNotIn("deliveryDate", out)
+        self.assertNotIn("availability", out)
+        self.assertNotIn("financingPlan", out)
+        self.assertNotIn("lat", out)
+        self.assertEqual(out["totalUnits"], 40)
+
+    def test_check_text(self):
+        facts = site_text.text_facts(self.facts)
+        self.assertEqual(site_text.check_text(copy(), facts), [])
+        for bad in ("contains 999", "in 2024", "MXN", "30%", "preventa"):
+            value = copy()
+            value["en"]["summary"] = " ".join(["Property"] * 50) + " " + bad
+            self.assertTrue(site_text.check_text(value, facts), bad)
+        self.assertTrue(any("word count" in x for x in site_text.check_text(copy(brief_words=2), facts)))
+
+    def test_write_reuse_retry_fail_and_changed_facts(self):
+        calls = []
+        good = copy()
+        def chat(messages):
+            calls.append(messages)
+            return json.dumps(good)
+        first = site_text.write_site_text("x", "Name", self.facts, "costa-atlas-824e", conn=self.conn, chat=chat)
+        self.assertFalse(first["reused"])
+        self.assertEqual(len(calls), 1)
+        second = site_text.write_site_text("x", "Name", self.facts, "costa-atlas-824e", conn=self.conn, chat=chat)
+        self.assertTrue(second["reused"])
+        self.assertEqual(len(calls), 1)
+
+        bad = copy()
+        bad["en"]["summary"] += " 999"
+        responses = iter([json.dumps(bad), json.dumps(good)])
+        retried = site_text.write_site_text("y", "Name", self.facts, "costa-atlas-824e", conn=self.conn,
+                                            chat=lambda _: next(responses))
+        self.assertIsNotNone(retried["copy"])
+        changed = {**self.facts, "totalUnits": 41}
+        self.assertFalse(site_text.write_site_text("x", "Name", changed, "costa-atlas-824e",
+                                                   conn=self.conn, chat=chat)["reused"])
+        responses = iter([json.dumps(bad), json.dumps(bad)])
+        failed = site_text.write_site_text("z", "Name", self.facts, "costa-atlas-824e", conn=self.conn,
+                                           chat=lambda _: next(responses))
+        self.assertIsNone(failed["copy"])
+        self.assertIsNone(site_text.frozen_site_text("z", "Name", self.facts, "costa-atlas-824e", conn=self.conn))
+
+    def test_projection_uses_site_copy_and_missing_reason(self):
+        _make_dev("site-copy", "Jade")
+        with mock.patch("mcp_server.ingestion_projection._current_frozen_bundle",
+                        return_value=(None, None, "fp", False)):
+            missing = ingestion_projection.project_listing("site-copy", 1, site_id="costa-atlas-824e")
+            self.assertIsNone(missing["item"]["copy"]["en"]["summary"])
+            self.assertTrue(any(item["reason"] == "site_text_missing"
+                                for item in missing["missing_reasons"]))
+            facts = missing["item"]["facts"]
+            text = copy()
+            site_text.write_site_text("site-copy", "Jade", facts, "costa-atlas-824e",
+                                      conn=self.conn, chat=lambda _: json.dumps(text))
+            present = ingestion_projection.project_listing("site-copy", 2, site_id="costa-atlas-824e")
+            self.assertEqual(present["item"]["copy"]["en"]["summary"], text["en"]["summary"])
+            self.assertEqual(present["item"]["copy"]["en"]["title"], "Jade")
+
+
+if __name__ == "__main__":
+    unittest.main()

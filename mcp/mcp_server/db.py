@@ -311,6 +311,29 @@ def init_db() -> None:
             created_at      TEXT NOT NULL,
             updated_at      TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS site_texts (
+            dev_slug TEXT NOT NULL,
+            site_id TEXT NOT NULL,
+            input_hash TEXT NOT NULL,
+            writer_version TEXT NOT NULL,
+            brief_version TEXT NOT NULL,
+            copy_json TEXT NOT NULL,
+            model TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(dev_slug, site_id, input_hash)
+        );
+        -- Trend-only reads of historical price lists (plan, market-intelligence
+        -- track): one row per document version, dated by detection.
+        CREATE TABLE IF NOT EXISTS history_readings (
+            md5 TEXT NOT NULL,
+            dev_slug TEXT NOT NULL,
+            detected TEXT,
+            is_current INTEGER NOT NULL DEFAULT 0,
+            reading_json TEXT NOT NULL,
+            reader TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(dev_slug, md5)
+        );
 
         CREATE TABLE IF NOT EXISTS documents (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,

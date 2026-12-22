@@ -279,6 +279,11 @@ def _media_sort_key(item: dict):
     )
 
 
+MAX_GALLERY = 60
+MAX_FLOOR_PLANS = 10
+MAX_CONSTRUCTION = 30  # 60 + 10 + 30 = the contract's 100 references per item
+
+
 def _construction_sort_key(item: dict):
     return (item["captured_timestamp"], item["index"])
 
@@ -348,11 +353,16 @@ def build_media(rows) -> dict:
     floor_plans.sort(key=_media_sort_key)
     construction.sort(key=_construction_sort_key)
 
+    # Contract §8: at most 100 media references per item, media and
+    # construction together. Keep the best-ranked gallery, the floor plans
+    # and the newest construction captures (still oldest first on the wire).
+    marketing = _dedupe_by_hash(marketing)[:MAX_GALLERY]
+    floor_plans = _dedupe_by_hash(floor_plans)[:MAX_FLOOR_PLANS]
     media_items = _dedupe_by_hash(marketing + floor_plans)
     media_hashes = {item["sha256"] for item in media_items}
     construction_items = _dedupe_by_hash(
         [item for item in construction if item["sha256"] not in media_hashes]
-    )
+    )[-MAX_CONSTRUCTION:]
 
     media = [_entry(item, order) for order, item in enumerate(media_items)]
     cover_index = next((

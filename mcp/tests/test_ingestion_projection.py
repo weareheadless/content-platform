@@ -212,6 +212,14 @@ class IngestionProjectionTests(unittest.TestCase):
         self.assertEqual(price["sheetDateMin"], "2026-11-30")
         self.assertEqual(price["sheetDateMax"], "2026-11-30")
         self.assertEqual(price["sheetDateBasis"], "printed")
+        history = facts["priceHistory"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["date"], "2026-11-30")
+        self.assertEqual(history[0]["currency"], "USD")
+        self.assertEqual(history[0]["price"], 250000)
+        self.assertEqual(facts["pricePerSqm"]["currency"], "USD")
+        self.assertFalse(facts["pricePerSqm"]["indicative"])
+        self.assertTrue(all(v > 0 for v in facts["pricePerSqm"]["values"].values()))
         self.assertEqual(len(price["unitInventory"]), 3)
         sold = next(unit for unit in price["unitInventory"]
                     if unit["price"] == 300000)

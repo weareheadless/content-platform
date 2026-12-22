@@ -12,6 +12,7 @@ Covers:
   - _do_llm_extraction: preserves the price path's price_range/currency.
   - sync_development: fills delivery from a full-doc result end-to-end.
 """
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -331,6 +332,16 @@ class MarkerLogicTest(_WithTempDb):
         # Still considered missing -> re-attempted next run.
         doc = db.get_document_by_drive_id("test-dev", "fid1")
         self.assertTrue(sync.needs_price_sqm("test-dev", doc))
+
+    def test_scanner_read_is_stamped_with_the_current_reader(self):
+        self._insert_dev()
+        row = self._do_price_data(
+            "test-dev", "fid-stamp", "PRICE LIST\nD1 68 m2 $2,000,000 MXN",
+            result={"currency": "MXN", "price_per_sqm": {}, "input": "text",
+                    "units": [["D1", "1_bed", 2000000, 68.0, "disponible"]]},
+        )
+        envelope = json.loads(row["type_ranges_json"])
+        self.assertEqual(envelope["reader"], f"text@{price_sqm.PRICE_READER_VERSION}")
 
     def test_doc_without_data_is_marked(self):
         self._insert_dev()

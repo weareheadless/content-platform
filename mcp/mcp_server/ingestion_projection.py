@@ -24,7 +24,7 @@ import re
 import unicodedata
 from datetime import date, datetime, timezone
 
-from . import catalog, db, places, price_sqm
+from . import catalog, db, history_trend, places, price_sqm
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -327,6 +327,113 @@ def _unit_inventory(candidates: list[dict], miss_reason: str | None,
     return inventory
 
 
+_WIRE_CURRENCIES = {"USD", "MXN", "CAD", "EUR"}
+
+
+def _amenities(structured: dict) -> list[str] | None:
+    """Source amenity keys as extracted; null when the documents state none."""
+    seen: list[str] = []
+    for value in structured.get("amenities") or []:
+        text = str(value or "").strip()[:100]
+        if text and text not in seen:
+            seen.append(text)
+    return seen[:50] or None
+
+
+def _price_history(slug: str, identity=()) -> list[dict] | None:
+    """Dated asking prices from every stored list reading, oldest first.
+
+    One reading per document version (latest reader wins). A list is dated by
+    its printed date, else the Drive modified time of that version, else when
+    it first appeared (§3). Lists sharing a date and currency (towers, phases)
+    give one point: the lowest from-price and, when ranges are printed, the
+    highest price. Nothing is converted or computed beyond min/max.
+    """
+    conn = db.get_conn()
+    modified = {(r[0], r[1]): r[2] for r in conn.execute(
+        "SELECT drive_file_id, md5, modified_time FROM documents WHERE dev_slug=?", (slug,))}
+    readings: dict[tuple, dict] = {}
+    rows = conn.execute(
+        """SELECT drive_file_id, source_md5, currency, type_ranges_json, captured_at AS seen
+             FROM price_sqm_history WHERE dev_slug=?
+           UNION ALL
+           SELECT drive_file_id, source_md5, currency, type_ranges_json, updated_at AS seen
+             FROM price_sqm WHERE dev_slug=?""", (slug, slug)).fetchall()
+    first_seen: dict[tuple, str] = {}
+    for file_id, md5, currency, ranges_json, seen in rows:
+        key = (file_id, md5)
+        if seen and (key not in first_seen or str(seen) < first_seen[key]):
+            first_seen[key] = str(seen)
+        try:
+            ranges = json.loads(ranges_json or "{}")
+        except ValueError:
+            continue
+        types = ranges.get("types") if isinstance(ranges, dict) else None
+        if not isinstance(types, dict) or not types:
+            continue
+        if key not in readings or str(seen or "") > readings[key]["seen"]:
+            readings[key] = {"ranges": ranges, "types": types,
+                             "currency": currency, "seen": str(seen or "")}
+    points: dict[tuple, dict] = {}
+    for key, reading in readings.items():
+        ranges = reading["ranges"]
+        day = (_date_text(ranges.get("as_of"))
+               or _date_text(str(modified.get(key) or "")[:10])
+               or _date_text(first_seen.get(key, "")[:10]))
+        for kind, value in reading["types"].items():
+            if not isinstance(value, dict):
+                continue
+            currency = str(value.get("currency") or ranges.get("currency")
+                           or reading["currency"] or "").upper()
+            low, high = value.get("min_price"), value.get("max_price")
+            if not day or currency not in _WIRE_CURRENCIES or not isinstance(low, (int, float)) or low <= 0:
+                continue
+            point = points.setdefault((day, currency), {"date": day, "price": low,
+                                                        "priceMax": None, "currency": currency})
+            point["price"] = min(point["price"], low)
+            # The top of the range is the highest printed price of any type,
+            # including a type with one price (min == max).
+            top = high if isinstance(high, (int, float)) and high > low else low
+            point["top"] = max(point.get("top") or top, top)
+    # Older lists read only for the trend add dated points; a granular reading
+    # of the same document version, or of the same day and currency, wins.
+    granular_md5 = {key[1] for key in readings if key[1]}
+    for point in history_trend.price_points(conn, slug, exclude_md5=granular_md5,
+                                            identity=identity):
+        points.setdefault((point["date"], point["currency"]), point)
+    ordered = sorted(points.values(), key=lambda p: (p["date"], p["currency"]))
+    for point in ordered:
+        top = point.pop("top", None)
+        if top is not None:
+            point["priceMax"] = top if top > point["price"] else None
+    return ordered[-200:] or None
+
+
+def _price_per_sqm(groups: list, currency: str | None) -> dict | None:
+    """Per-type from-price per m² of the served lists, in the served currency.
+
+    Code computes it from printed price and area (§3). `indicative` is true
+    when any served list is older than 90 days.
+    """
+    if not currency or currency.upper() not in _WIRE_CURRENCIES:
+        return None
+    values: dict[str, float] = {}
+    stale = False
+    for group in groups:
+        stale = stale or bool(group.get("stale"))
+        for kind, value in (group.get("types") or {}).items():
+            if not isinstance(value, dict) or str(value.get("currency") or "").upper() != currency.upper():
+                continue
+            ends = [v for v in (value.get("price_sqm_min"), value.get("price_sqm_max"))
+                    if isinstance(v, (int, float)) and v > 0]
+            if ends:
+                values[kind] = round(min([values.get(kind, min(ends))] + ends), 2)
+    if not values:
+        return None
+    return {"currency": currency.upper(), "indicative": stale,
+            "values": dict(list(sorted(values.items()))[:20])}
+
+
 def _all_price_candidates(slug: str, today: date) -> list[dict]:
     """Current price/availability rows in the same candidate shape price_sqm uses."""
     rows = db.price_sqm_candidates(slug)
@@ -349,6 +456,7 @@ def project_listing(
     coverIndex: int | None = None,
     constructionUpdates: list[dict] | None = None,
     today: date | None = None,
+    site_id: str | None = None,
 ) -> dict:
     """Return ``{"item": <§4.2 item>, "missing_reasons": [...], ...}``.
 
@@ -652,14 +760,15 @@ def project_listing(
     if updated_from_source_at is None:
         miss("facts.updatedFromSourceAt", "source_timestamp_not_stated")
 
-    # ── copy: frozen read_write_check bundle only when it is current ────────
+    # ── copy: legacy frozen bundle, or per-site frozen text ────────────────
     frozen, frozen_revision_id, fingerprint, any_frozen = _current_frozen_bundle(slug)
-    if frozen is None:
+    if site_id is None and frozen is None:
         copy_reason = "frozen_copy_not_current" if any_frozen else "frozen_copy_missing"
         for locale in ("en", "es"):
             for field in ("summary", "brief"):
                 miss(f"copy.{locale}.{field}", copy_reason)
-    copy_out = _copy_from_frozen(name, frozen, price_notices, miss)
+    copy_out = _copy_from_frozen(
+        name, frozen, price_notices, miss if site_id is None else (lambda _field, _reason: None))
 
     if not media_list:
         miss("media", "no_media_supplied")
@@ -696,8 +805,21 @@ def project_listing(
         "availability": listing_availability,
         "unitTypes": unit_types,
         "financingPlan": financing_plan,
+        "amenities": _amenities(structured),
+        "priceHistory": _price_history(slug, identity=(name, slug, town_slug)),
+        "pricePerSqm": _price_per_sqm(groups, price_currency),
         "updatedFromSourceAt": updated_from_source_at,
     }
+    if site_id is not None:
+        from . import site_text
+        site_copy = site_text.frozen_site_text(slug, name or "", facts, site_id)
+        for locale in ("en", "es"):
+            if site_copy and isinstance(site_copy.get(locale), dict):
+                copy_out[locale]["summary"] = site_copy[locale].get("summary")
+                copy_out[locale]["brief"] = site_copy[locale].get("brief")
+            else:
+                for field in ("summary", "brief"):
+                    miss(f"copy.{locale}.{field}", "site_text_missing")
     item = {
         "externalId": slug,
         "revision": revision,

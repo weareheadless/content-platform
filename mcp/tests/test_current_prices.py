@@ -139,6 +139,22 @@ class _WithDb(unittest.TestCase):
         return price_sqm.current_prices(slug, today=today)
 
 
+class CurrencyContradictionTest(_WithDb):
+    def test_quote_naming_only_the_other_currency_withholds_the_price(self):
+        envelope = self._envelope(currency_code="MXN")
+        envelope["currency_quote"] = "5,000 USD"
+        self._row("list", envelope)
+        served = self._served()
+        self.assertEqual(served["groups"], [])
+        self.assertEqual(served["blocked"][0]["reason"], "currency_contradicts_quote")
+
+    def test_quote_without_a_currency_word_is_not_a_contradiction(self):
+        envelope = self._envelope(currency_code="USD")
+        envelope["currency_quote"] = "TIPO DE CAMBIO TOPADO EN $18.0"
+        self._row("list", envelope)
+        self.assertEqual(len(self._served()["groups"]), 1)
+
+
 class NewestListWinsTest(_WithDb):
     def test_the_newest_printed_date_wins(self):
         self._row("old", self._envelope(as_of="2026-01-10"),

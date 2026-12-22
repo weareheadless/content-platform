@@ -49,6 +49,17 @@ def _row(**overrides):
 
 
 class BuildMediaTest(unittest.TestCase):
+    def test_caps_references_at_contract_limit(self):
+        rows = [_row(sha256=_sha(i), url=f"https://static.casamigo.net/property-images/jade/{i}.webp",
+                     category="render" if i < 80 else "construction",
+                     is_construction=i >= 80,
+                     captured_at=f"2025-08-{1 + i % 28:02d}T14:36:53Z")
+                for i in range(140)]
+        result = atlas_media.build_media(rows)
+        self.assertEqual(len(result["media"]), atlas_media.MAX_GALLERY)
+        self.assertEqual(len(result["constructionUpdates"]), atlas_media.MAX_CONSTRUCTION)
+        self.assertLessEqual(len(result["media"]) + len(result["constructionUpdates"]), 100)
+
     def test_empty_rows(self):
         self.assertEqual(
             atlas_media.build_media([]),
