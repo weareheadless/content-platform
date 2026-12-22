@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""The Headless `Listings` field map (ADAPTERS.md §3.2 / §3.6).
+"""The Headless `Listings` field map (docs/ARCHITECTURE.md §5.1).
 
 These cover the cases the checklist names: full facts, missing price, missing
 size, a conflicted field, and a price/m² that must not become a unit price.
@@ -103,7 +103,7 @@ class ListingsFieldMapTest(unittest.TestCase):
         self.assertEqual(fields["saleStatus"], "resale")
 
     def test_price_per_sqm_never_becomes_a_unit_price(self):
-        """ADAPTERS.md §1.3: a sampled estimate is not a unit price."""
+        """docs/ARCHITECTURE.md §5.1: a sampled estimate is not a unit price."""
         payload = _payload()
         payload["structured"].pop("price_range")
         payload["price_per_sqm"] = {"currency": "MXN", "values": {"2 Bedroom": 60000}}

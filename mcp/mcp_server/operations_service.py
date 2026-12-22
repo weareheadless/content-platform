@@ -1207,7 +1207,7 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
         # A map point is one optional fact with a designed empty state, not a
         # precondition. Blocking publication on it is why the last mile needed a
         # human for every listing instead of only the ambiguous ones
-        # (docs/listing-content-architecture.md §5.9). The page renders without a
+        # (docs/ARCHITECTURE.md §4.3). The page renders without a
         # map; a wrong pin would be worse than none.
         warnings.append({
             "code": "location_optional", "field": "development.location_coordinates",

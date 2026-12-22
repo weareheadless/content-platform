@@ -8,7 +8,7 @@ nothing ever filled the address.
 
 That is arithmetic, not judgement: a confirmed point has one formatted address. So
 this is a lookup with one correct answer, and it needs no human
-(`docs/listing-content-architecture.md` §5.9, A1). The pin is never changed; only
+(`docs/ARCHITECTURE.md` §4.3, A1). The pin is never changed; only
 the address that describes it is recorded.
 
 Usage:

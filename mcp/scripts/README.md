@@ -1,9 +1,8 @@
 # MCP Pipelines
 
-> This guide covers the MCP SQLite pipeline. The canonical architecture is
-> [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md); destination
-> adapters are documented in [`../../docs/ADAPTERS.md`](../../docs/ADAPTERS.md).
-> The legacy research pipeline lives in `reaiupdate/`.
+> Operator CLIs for the MCP catalog. How the system runs, including the job
+> worker, scanner and drip, is in
+> [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 
 Use `mcpctl.py` as the entry point for routine work. Run commands from
 `/MCP`, preferably with the project virtualenv:
@@ -18,8 +17,9 @@ cd /MCP
 ```text
 seed -> crawl/scan -> extract -> audit/repair
                        +--> MCP publication (immutable revision)
-                              +--> Payload adapter  (Casamigo)
-                              +--> Wix adapter      (Susi / rentals)
+                              +--> drip.py              (Costa Atlas, Susi)
+                              +--> create_listing_in_payload.py (Casamigo)
+                              +--> create_rental_listing_from_drive.py (rentals)
 ```
 
 ### Seed and Ingest
@@ -103,26 +103,9 @@ scripts for now:
 
 `reuse_components.py` is shared library code, not a user-facing command.
 
-## Local Admin UI
+## Operations UI
 
-The basic location-review UI runs separately from the public listing server and
-binds to localhost only:
-
-```text
-http://127.0.0.1:8767/
-```
-
-It reads MCP development data, uses the existing server-side Google Maps key
-for candidate search, and writes only after a human selects and confirms a
-result. It does not edit Google Drive or publish a consumer listing; listing
-publication runs through the Operations desk.
-
-Start it manually when needed:
-
-```bash
-python web/admin.py
-```
-
-The PM2 processes are named `mcp_admin` and `mcp_jobs` and are configured in
-`ecosystem.config.js`.
-
+`web/admin.py` (pm2 `mcp_admin`) is the Operations desk: sources, mapping,
+location review, forced extraction and listing publication. It binds to
+localhost (`http://127.0.0.1:8767/`). The pm2 processes are configured in
+`../ecosystem.config.js`.

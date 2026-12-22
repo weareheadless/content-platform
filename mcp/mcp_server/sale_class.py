@@ -24,7 +24,7 @@ This follows them, and adds what those do not have — the verdict must quote th
 source, and a quote that is not in the text is rejected.
 
 Called from extraction, result stored in the catalog like any other fact. Never
-called at render or publish time (docs/listing-content-architecture.md §5.7).
+called at render or publish time (docs/ARCHITECTURE.md §4.1).
 """
 from __future__ import annotations
 

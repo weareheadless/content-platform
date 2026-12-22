@@ -6,7 +6,7 @@
 >
 > **Scope:** This app and its bidirectional sync target the legacy `/REAIupdate`
 > Qdrant pipeline. The new `/MCP` SQLite workflow has separate Webflow adapters;
-> see [`../PIPELINES.md`](../PIPELINES.md) before changing sync behavior.
+> see [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) before changing sync behavior.
 
 ---
 

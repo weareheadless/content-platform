@@ -3,8 +3,8 @@
 
 The pipeline's last manual step is the map point, and it became manual because an
 automatic geocoder could not tell one development from a neighbour with a similar
-name — so a wrong pin looked like a success (`docs/listing-content-architecture.md`
-§5.9). This is the bounded version of that automation: it proposes from the
+name — so a wrong pin looked like a success (`docs/ARCHITECTURE.md`
+§4.3). This is the bounded version of that automation: it proposes from the
 development's own sources, and it only records a coordinate it can corroborate.
 
 Three outcomes, and only the middle one needs a human:

@@ -1,50 +1,33 @@
 # MCP package
 
-The catalog, scanner, extraction pipeline, MCP server and destination adapters.
-This package is the canonical data layer; it is not a website.
-
-Read [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md) for the model and
-[`../docs/ADAPTERS.md`](../docs/ADAPTERS.md) before adding a destination.
+The catalog, scanner, readers, MCP server, publication and delivery. How it
+runs is in [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md); the rules and
+owner decisions are in
+[`../docs/listing-pipeline-implementation.md`](../docs/listing-pipeline-implementation.md);
+the operator runbook is [`AGENTS.md`](AGENTS.md).
 
 ## Layout
 
 ```
 mcp_server/
-  config.py                  # env-driven configuration
-  db.py                      # SQLite catalog and publication revisions
-  drive.py                   # Drive auth, listing, download
-  classifier.py              # document classification
-  extractor.py               # text extraction (PyMuPDF, OCR fallback)
-  extract_info.py            # per-document AI extraction
-  price_sqm.py               # sampled price/m² and surface range
-  sync.py                    # the single extraction/update path
-  catalog.py                 # build_payload + _build_structured
-  operations_service.py      # drafts, validation, publication
-  publication_snapshot.py    # pinned payload helpers for workers
-  payload_listing.py         # Payload adapter (Casamigo)
-  webflow_service.py         # Webflow adapter (transitional)
-  wix_content.py             # Wix mapping
-  wix_service.py             # Wix publication
-  investment_analysis_service.py  # analysis cache and quality gate
-  validation.py              # completeness gate
-  server.py                  # MCP server (stdio + HTTP)
-scripts/                     # thin CLIs over sync.py and publication
-tests/                       # unit and integration tests
-bin/                         # launchers
-```
-
-## Setup
-
-```bash
-# Dependencies live in the host venv
-/REAIupdate/reai-venv/bin/pip install -r /MCP/requirements.txt
-
-# Seed the catalog without downloading files
-cd /MCP
-PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py --seed-only
-
-# Validate the crawl on a few developments
-PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py --limit 5
+  db.py                      SQLite catalog, jobs, publication revisions
+  drive.py, scanner_service.py, scan_service.py   Drive listing and the hourly scan
+  sync.py                    the single extraction/update path
+  price_sqm.py, extract_info.py, drip_vision.py   readers (price lists, documents, images)
+  catalog.py, facts.py, freshness.py              resolved record
+  operations_service.py      drafts, publication, delivery obligations
+  read_write_check.py        listing text: read, write, check
+  ingestion_projection.py, ingestion_client.py, drip_job.py   Costa Atlas drip
+  wix_service.py, wix_content.py, susi_preview.py  Susi (Wix Headless Listings)
+  payload_listing.py         Casamigo (Payload)
+  rental_listing.py          rental workflow
+  market_position.py, history_trend.py            market figures
+  server.py                  MCP server
+scripts/                     job worker, scanner, drip, operator CLIs (see scripts/README.md)
+web/                         admin (Operations) and landing apps
+site_briefs/                 per-site text briefs (configuration)
+bin/                         launchers
+tests/                       unit and integration tests
 ```
 
 ## Tests
@@ -53,20 +36,3 @@ PYTHONPATH=/MCP /REAIupdate/reai-venv/bin/python scripts/crawl_basetotal_pdfs.py
 cd /MCP
 PYTHONPATH=/MCP:/MCP/tests /REAIupdate/reai-venv/bin/python -m unittest discover -s tests
 ```
-
-## Run
-
-```bash
-/MCP/bin/launch_mcp.sh
-```
-
-The operator runbook is [`AGENTS.md`](AGENTS.md). Field normalization is
-[`NORMALIZATION.md`](NORMALIZATION.md).
-
-## Rules
-
-- One extraction path: `sync.sync_development`.
-- One fact store: the MCP catalog.
-- Adapters map facts; they do not extract or analyze.
-- A conflicted fact is omitted, not guessed.
-- The analysis is a content generator, not a fact source.

@@ -783,7 +783,7 @@ class OperatorPriceTest(unittest.TestCase):
     development row (with its provenance in `summary`), and no price list
     extraction exists. Composition used to publish the listing as
     price-on-request while the row stated a price, so a review had nothing to
-    adjudicate (docs/listing-pipeline-contract-repair.md §3e).
+    adjudicate.
     """
 
     def _payload(self, docs=(), extractions=(), price_lists=(), **dev_fields):

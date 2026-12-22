@@ -3,7 +3,7 @@
 
 `payload_listing.py` was the only adapter with no extraction in its import
 closure, and the only one with no publication receipt. These tests pin both, per
-`ADAPTERS.md` §1 and §3.6: a field map that performs no I/O, a stable identity, and
+`docs/ARCHITECTURE.md` §5.1: a field map that performs no I/O, a stable identity, and
 a revision recorded for everything sent.
 """
 from __future__ import annotations

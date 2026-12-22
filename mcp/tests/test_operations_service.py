@@ -172,7 +172,7 @@ class OperationsDbTest(unittest.TestCase):
 
         The payload used to carry no price while the row stated
         `MXN 2,600,000`, so the reviewer was asked to omit a `price_range` that
-        the gate then refused (docs/listing-pipeline-contract-repair.md §3e).
+        the gate then refused.
         """
         dev = self.add_ready_dev()
         extract_info.store_extraction(

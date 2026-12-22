@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Publish approved MCP facts so consumers stop extracting on read.
 
-`docs/listing-content-architecture.md` §5.7: a consumer read returns the approved
+`docs/ARCHITECTURE.md` §4.1: a consumer read returns the approved
 publication or says it cannot; it never extracts. That boundary is only safe once
 the facts the catalog already has are published, so this is the step that closes
 the gap — not a new pipeline, just the existing publication path run over the

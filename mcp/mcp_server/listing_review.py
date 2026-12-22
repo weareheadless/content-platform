@@ -62,7 +62,7 @@ CONFLICT_RESOLUTIONS = ("resolved", "unresolved", "range")
 
 # Fields the pipeline treats as identity. A wrong value is correctable, but only
 # through an audited proposal: a silent rewrite moves the remote item, breaks its
-# URL and rewrites history (docs/listing-content-architecture.md §5.6).
+# URL and rewrites history (docs/ARCHITECTURE.md §5.3).
 IDENTITY_FIELDS = {"slug", "city", "sale_status", "currency"}
 
 # Gates the reviewer may not clear. Each is a fact about the world or the local

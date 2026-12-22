@@ -4,7 +4,7 @@
 `catalog.build_payload` used to fall through to `_build_structured` when a
 development had no approved publication, so every MCP request, Wix sync and
 Casamigo publish could trigger extraction. That is the boundary
-`docs/listing-content-architecture.md` §5.7 removes: extraction belongs to
+`docs/ARCHITECTURE.md` §4.1 removes: extraction belongs to
 ingestion, and a publisher must read approved facts or say it cannot.
 
 These tests pin the boundary itself, not one caller, because the failure mode is

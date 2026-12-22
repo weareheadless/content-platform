@@ -4,7 +4,7 @@
 A listing asserts a position *in the present tense* — this price, this availability,
 this judgement. An article may be a little stale and still be a good article; a
 listing with a two-year-old price is not stale prose, it is a false claim. That
-asymmetry is why this predicate exists (`docs/listing-content-architecture.md` §11).
+asymmetry is why this predicate exists (`docs/ARCHITECTURE.md` §4.2).
 
 The rule is about **evidence age, not cause**. A development whose Drive folder
 stopped being shared, one whose developer simply never sent a new sheet, and one

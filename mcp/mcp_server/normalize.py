@@ -415,7 +415,7 @@ def extract_location_raw(text: str | None) -> str | None:
 # already stated. They lived in `extract_info`, which forced every consumer that
 # needed to name a listing's category to import the document extractor. Moving
 # them here is what lets the publish path import nothing that extracts
-# (docs/listing-content-architecture.md §5.7).
+# (docs/ARCHITECTURE.md §4.1).
 
 _PRESALE_LISTING_RE = re.compile(
     r"\b(?:pre[\s-]?sale|pre[\s-]?venta|preventa|off[\s-]?plan)\b",

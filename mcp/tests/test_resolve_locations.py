@@ -3,7 +3,7 @@
 
 The map point became a manual step because a geocoder could not tell a
 development from a neighbour and a wrong pin looked like success
-(`docs/listing-content-architecture.md` §5.9). These tests pin the three
+(`docs/ARCHITECTURE.md` §4.3). These tests pin the three
 outcomes and the corroboration rule that separates them.
 """
 from __future__ import annotations

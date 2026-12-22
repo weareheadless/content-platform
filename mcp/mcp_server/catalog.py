@@ -609,7 +609,7 @@ class DevelopmentNotPublished(RuntimeError):
     """A read required approved facts, but this development has no publication.
 
     Raised instead of extracting on read. Extraction belongs to ingestion
-    (`docs/listing-content-architecture.md` §5.7): a publisher that extracts
+    (`docs/ARCHITECTURE.md` §4.1): a publisher that extracts
     produces a different answer depending on when it ran, so the same listing
     could be written twice in one day with different facts. The caller reports
     "not published" and the ingestion worker publishes the facts the catalog
@@ -1198,7 +1198,7 @@ _CANDIDATE_TEXT_FIELDS = ("price_range", "currency", "listing_type")
 
 # Identity and classification are not ordinary facts: a consumer pins them (the
 # Wix link stores `currency`/`sale_status`) and deriving them from the catalogue
-# moved 128 prices (docs/listing-content-architecture.md §5.6). A fresh value
+# moved 128 prices (docs/ARCHITECTURE.md §5.3). A fresh value
 # that differs from the approved revision is therefore held for review rather
 # than auto-applied — the same guarantee `listing_review.IDENTITY_FIELDS` gives.
 _CANDIDATE_REVIEW_GATED_FIELDS = {

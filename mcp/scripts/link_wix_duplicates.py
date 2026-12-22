@@ -3,7 +3,7 @@
 
 Nine developments are live under a slug whose city differs from the catalog's
 (`akasha---playa-del-carmen` while the catalog says Tulum, and eight more). The
-adapter matches by slug (ADAPTERS.md §1.4), so a sync would create a second page
+adapter matches by slug (docs/ARCHITECTURE.md §5.1), so a sync would create a second page
 and orphan the live one — measured in `scripts/validate_wix_sync.py`.
 
 This records the existing link and pins the live identity, which is what the sync

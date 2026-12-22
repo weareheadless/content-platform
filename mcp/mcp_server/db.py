@@ -7180,7 +7180,7 @@ def record_publication(dev_slug: str, target: str, *, payload: dict,
 
     Adapters publish a computed field map straight to the target; they never
     produce a reviewable draft the way MCP and Webflow do. Their receipt still
-    has to answer the two questions `ADAPTERS.md` §1 asks: what was sent
+    has to answer the two questions `docs/ARCHITECTURE.md` §5.1 asks: what was sent
     (`content_hash` + `payload`) and where it landed (`remote_item_id`).
 
     `publication_revisions.draft_id` is a non-null foreign key to a draft, so the

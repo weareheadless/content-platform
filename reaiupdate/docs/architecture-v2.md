@@ -6,7 +6,7 @@
 >
 > **Pipeline boundary:** This is the legacy `/REAIupdate` Qdrant design. It does
 > not describe the new `/MCP` SQLite pipeline. See
-> [`../PIPELINES.md`](../PIPELINES.md) for the current workspace map.
+> [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) for the current workspace map.
 
 ---
 

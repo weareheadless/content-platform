@@ -2,7 +2,7 @@
 """Record what each live Wix listing currently publishes, so a sync preserves it.
 
 The sync now treats identity, classification, published prose and the published
-price as the target's decisions (`docs/listing-content-architecture.md` §5.6). To
+price as the target's decisions (`docs/ARCHITECTURE.md` §5.3). To
 do that it needs to know the source range each published price came from — the
 `pinned_price_source`. This script reads the live collection, matches each item to
 its development, and records the pin. It writes nothing to Wix.

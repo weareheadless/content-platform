@@ -952,7 +952,7 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
             fields["priceShape"] = str(delivered_price["shape"])
         price_display = delivered_price.get("note_en") or ""
     # ── freshness ────────────────────────────────────────────────────────────
-    # A price is a present-tense claim (docs/listing-content-architecture.md §11).
+    # A price is a present-tense claim (docs/ARCHITECTURE.md §4.2).
     # When the evidence is expired the listing says so instead of asserting a
     # figure nobody can stand behind, and the reason is never guessed: we can
     # prove a source stopped being shared, not why.
@@ -1917,7 +1917,7 @@ def _find_listings_item_by_slug(slug_value: str, headers: dict) -> dict | None:
     """Find a Headless listing by its slug.
 
     The typed collection carries a slug and the site routes on it, so it is the
-    stable identity (ADAPTERS.md §1.4). The Editor path had no such field and
+    stable identity (docs/ARCHITECTURE.md §5.1). The Editor path had no such field and
     matched on a display title plus location, which cannot work against this
     schema.
     """
@@ -2175,7 +2175,7 @@ def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str) -> 
     A price follows its source sheet, not the currency market. While the source
     range is the one that produced the published figure, the published figure
     stands — otherwise every sync rewrites 128 live prices as the rate drifts
-    (`docs/listing-content-architecture.md` §5.6).
+    (`docs/ARCHITECTURE.md` §5.3).
     """
     if live_data.get("priceFrom") in (None, ""):
         return False
@@ -2213,8 +2213,8 @@ def _pinned_identity(item: dict | None, fields: dict, *,
 
     Measured 2026-12-02, against the 214 live Susi items: deriving these from the
     catalog would have moved 9 URLs, flipped 13 categories, blanked 28 cities and
-    rewritten the price currency on every run (`docs/listing-content-architecture.md`
-    §5.6). They are the target's decisions, not the catalog's facts, so an update
+    rewritten the price currency on every run (`docs/ARCHITECTURE.md`
+    §5.3). They are the target's decisions, not the catalog's facts, so an update
     reads them from the remote item and a create writes them once.
 
     Precedence: what the remote item already holds, then the pin recorded when the
@@ -2759,7 +2759,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
         pinned={**_pin_link_values(identity), "price_source": source_range},
     )
     # The receipt is what makes "what is Susi serving, and from which facts"
-    # answerable without asking Wix (ADAPTERS.md §3.5).
+    # answerable without asking Wix (docs/ARCHITECTURE.md §5.1).
     receipt = None
     if config.WIX_HEADLESS_ENABLED:
         try:

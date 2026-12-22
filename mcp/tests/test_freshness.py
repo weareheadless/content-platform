@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """A listing's claims have exactly as much standing as the evidence under them.
 
-`docs/listing-content-architecture.md` §11. These pin the three states and, more
+`docs/ARCHITECTURE.md` §4.2. These pin the three states and, more
 importantly, the two things the gate must never do: assert *why* evidence stopped
 arriving, and let a verdict survive evidence older than a year.
 """

@@ -155,7 +155,7 @@ def listing_slug(dev: dict, bearer: str | None = None) -> str:
     keeps that convention so its URL matches the rest of the site.
 
     Without a bearer this is pure and computes the convention, which is what a
-    field map needs (ADAPTERS.md §3.3: no network). With a bearer it probes for an
+    field map needs (docs/ARCHITECTURE.md §5.1: no network). With a bearer it probes for an
     existing product so a publish updates instead of duplicating — an identity
     resolution that belongs at publish time, not in the map.
     """
@@ -517,7 +517,7 @@ def write_listing(dev: dict, payload: dict, images: list[dict], bearer: str,
     result = {"slug": product["slug"], "productId": product_id, "facts": written,
               "images": len(gallery), "published": published, "priceMinor": price_minor}
     # The receipt is what makes "what does Casamigo serve, and from which facts"
-    # answerable from the store (ADAPTERS.md §3.5). A publish that cannot record
+    # answerable from the store (docs/ARCHITECTURE.md §5.1). A publish that cannot record
     # itself is not a publish, so a failure here is reported, not swallowed.
     try:
         from mcp_server import db

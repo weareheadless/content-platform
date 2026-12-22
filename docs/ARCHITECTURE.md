@@ -1,291 +1,272 @@
-# Architecture
+# Architecture: how it runs
 
-Status: current (2026-11-06). Supersedes the 2026-08-01 design (removed;
-see git history).
+`content-platform` is the real-estate data layer for the Riviera Maya. It is
+not a website. The MCP catalog owns the facts about developments; websites
+receive projections of those facts and never compute their own.
 
-## 1. What this repository is
-
-`content-platform` is the canonical real-estate data layer for the Riviera
-Maya. It is not a website.
-
-The MCP catalog owns the facts. Tenant sites are projections of those facts in
-their own format. The MCP server exposes the same facts to LLMs.
+Read the plan before you change behaviour:
+[`listing-pipeline-implementation.md`](listing-pipeline-implementation.md)
+holds the rules for the record, the owner decisions, the execution order and
+the working rules for an AI. This document is the map of what runs now. The
+operator runbook is [`../mcp/AGENTS.md`](../mcp/AGENTS.md).
 
 ```
-Developer Drive folders
-        │ scan + extract
-        ▼
-MCP catalog (SQLite) ──────────────► MCP server ──► LLMs
-        │
-        ▼
-MCP publication (immutable revision)
-        │
-        ├──► Payload adapter ──► Casamigo
-        ├──► Wix adapter     ──► Susi Macdonald / rentals
-        └──► Webflow adapter ──► legacy Casamigo (transitional)
+BrokerCenter list ──► candidates ──► verified Drive folder per development
+                                            │ scanner (hourly): list, download, extract text
+                                            ▼
+                         MCP catalog (SQLite, mcp/data/mcp_catalog.db)
+                         readings → resolved record (catalog/facts/price_sqm/freshness)
+                │                     │                               │
+                ▼                     ▼                               ▼
+          MCP server (LLMs)   publication revision (frozen)    weekly city research,
+                              + read_write_check text          market datasets
+                                      │
+                ┌─────────────────────┼──────────────────────┐
+                ▼                     ▼                      ▼
+     Costa Atlas (ingestion    Susi (Wix Headless       Casamigo (Payload,
+     API, daily drip)          `Listings`)              operator CLI)
 ```
 
-The important boundary: **facts live once, in MCP**. An adapter may change the
-shape, language and emphasis of a listing, but it must not invent or re-derive
-a fact.
+## 1. Repository layout
 
-## 2. Layers
+| Path | What it is |
+| --- | --- |
+| `mcp/` | The catalog: `mcp_server/` (library + MCP server), `scripts/` (workers and operator CLIs), `web/` (admin and landing apps), `tests/` |
+| `reaiupdate/` | Market intelligence and generated site content (city research, market ticker, daily pick, weekly report, newsletter inputs) and the legacy admin app. Imported as the package `reaiupdate` |
+| `ops/` | Migration-era tools and their tests |
+| `docs/` | This document, the plan, and developer-research notes |
 
-### 2.1 Sources
+On the host, `/MCP` and `/REAIupdate` are symlinks into the checkout at
+`/srv/content-platform`, which runs `main`.
 
-Each development has a Drive folder mapped to its slug. The folder holds the
-developer's documents: brochures, price lists, availability maps, financing
-plans, technical specs, photos and construction updates.
+## 2. What runs
 
-`mapping_service.py` verifies that a folder is a complete, unique development
-root. `sync.py` downloads and classifies new or changed files. A file is
-re-processed only when its `md5` or `modifiedTime` changes.
+### 2.1 Long-running processes (pm2)
 
-### 2.2 Catalog
+| Name | Entry | Role |
+| --- | --- | --- |
+| `mcp_scanner` | `mcp/scripts/run_mcp_scanner.py --cycle-seconds 3600` | Hourly scan of every verified Drive folder (`scanner_service.run_cycle`): detects added, changed and removed files, downloads and extracts text, reviews images with vision within budget, syncs changed developments (`sync.sync_development(changed_only=True)`) |
+| `mcp_jobs` | `mcp/scripts/run_catalog_jobs.py` | The durable job worker. Runs `pipeline_jobs` rows (`db.JOB_TYPES`): `verify_mapping`, `initial_ingest`, `remap_and_reingest`, `extract`, `validate_ready`, `publish_mcp`, `publish_listing`, `auto_update_listing`, `sync_wix_listing`, `archive_development`, `full_drive_audit`. Run exactly one; restart it after worker-code changes when no job is active |
+| `mcp_server` | `mcp/mcp_server/server.py` | The MCP server that LLMs query. It reads the catalog, not a website copy |
+| `mcp_admin` | `mcp/web/admin.py` | Operations UI: sources, mapping, extraction, publication, review cases |
+| `mcp_landing` | `mcp/web/landing.py` | Public landing page for the MCP server |
+| `admin_app` | `reaiupdate/orchestrators/app.py` (uvicorn :8002) | Legacy reaiupdate admin app |
 
-The catalog is SQLite (`mcp/data/mcp_catalog.db`). The tables that matter for
-publishing:
+### 2.2 Scheduled jobs (crontab, launchers in `reaiupdate/bin/`)
 
-| Table | Owns |
-|---|---|
-| `developments` | Identity: name, slug, location, zone, delivery, status |
-| `documents` | Source files, doc type, hash, modified time, public/private |
-| `extracted` | One AI extraction per document (`data` JSON) |
-| `price_sqm` | Sampled price per m² and observed unit surface range |
-| `publication_drafts` | Mutable draft per target (`mcp`, `webflow`, ...) |
-| `publication_revisions` | Immutable published snapshot per target |
-| `investment_analysis_cache` | Research-backed brief keyed by source fingerprint |
-| `jobs` / `change_events` / `review_cases` | Durable work, audit trail, exceptions |
+| When | Launcher | Does |
+| --- | --- | --- |
+| 06:15, 07:20, 08:25, 09:30 daily | `launch_drip_live.sh costa-atlas-824e` | `mcp/scripts/drip.py --site … --live`, 5 recovery / 3 change / 20 new per day (§5.2) |
+| 02:30 daily | `launch_exchange_rate.sh` | Writes `data/exchange_rates.json` from the `fx-rates` Cloudflare Worker |
+| 03:00 daily | `launch_dealwidget.sh` | Daily pick dataset (`intelligence/generate_daily_pickv2.py`) |
+| 12:00 daily | `launch_generate_market_ticker.sh` | Market ticker dataset |
+| Mon 07:00 | `launch_market_data_weekly.sh` | Market data processing and market monitor |
+| Mon 07:30 | `launch_city_brochures_weekly.sh` | Weekly city research and packages, Spanish market desk, Wix city-guide sync |
+| daily 08:00 | `monitor_city_brochures_weekly.sh` | Health check of the weekly city run |
+| Mon 08:00 | `launch_weekly_report.sh` | Weekly report and blog live data |
+| Mon 09:00 | `mcp/scripts/weekly_newsletter.sh` | HubSpot newsletter draft (`mcp_server.hubspot_newsletter`) |
 
-`documents` is the source of truth for what was extracted. `extracted` is the
-source of truth for what the AI read. `structured` (below) is the resolved view
-that adapters consume. Never publish directly from `documents` or `extracted`.
+The Susi lane of the drip (§5.3) exists in `drip_job` but has no cron entry.
 
-### 2.3 Extraction
+### 2.3 Data
 
-`sync.sync_development(dev)` is the single extraction path. It fills gaps and
-re-extracts changed documents:
+- `mcp/data/mcp_catalog.db`: the catalog (developments, documents, readings,
+  `price_sqm`, facts, publication drafts and revisions, delivery obligations,
+  jobs, `change_events`, review cases, model-call log).
+- `mcp_storage` on disk: downloaded source files and their extracted text.
+- `/var/www/reai_assets/casamigo/<name>.json`: generated site datasets, served
+  as `https://static.casamigo.net/assets/casamigo/<name>.json` (§6).
 
-1. **Prices** — one bounded call per price list: `price_range`, currency, unit
-   types, observed surface range. The same call writes `price_sqm` samples.
-2. **Full document** — one call per brochure/price list: description, unit
-   types, amenities, delivery, developer.
-3. **Delivery** — written back to `developments.delivery` and normalized into a
-   status class.
-4. **Images** — classified as marketing, construction or non-property.
+## 3. The record
 
-Every trigger script (`scan_mcp_updates.py`, `smart_re_extract.py`,
-`extract_price_data.py`) is a thin CLI over `sync.py`. Do not add a second
-extraction path.
+The rules for what a fact is are in the plan (§3 "Rules for the record" and the
+owner decisions). In short: the AI reads one document at a time; code checks
+that every number it gives appears in that document; the newest current document
+wins; a removed document's figures leave the record; anything unstated is null
+with a reason. Prices come from the newest price list per unit type, kept in the
+list's own currency.
 
-### 2.4 Fact resolution
+| Stage | Code |
+| --- | --- |
+| Discover and map | `reaiupdate/scripts/sync_basetotal.py`, `reconcile_brokercenter.py`, `development_service.create_candidate`, `mapping_service`, `structure_classifier` |
+| Watch | `scanner_service.run_cycle`, `drive.list_folder_snapshot`, `scan_mcp_updates.process_new_files` |
+| Read | `price_sqm.extract_price_data` (price lists, availability maps), `extract_info.extract_document_info` (other facts), `drip_vision` (images) |
+| Resolve | `catalog._build_structured`, `price_sqm.current_prices`, `facts`, `freshness` |
+| Confidence | computed by code (`read_write_check`, `ingestion_projection`): high/medium/low with reasons and newest source date |
 
-`catalog._build_structured(slug, documents)` merges the per-document
-extractions into one `structured` dict. This is the contract adapters read.
+`sync.sync_development` is the one extraction path; trigger scripts are thin
+CLIs over it. Do not add a second one.
 
-Key fields:
+Operator overrides with provenance win over readings. Evidence-backed
+corrections recorded in `listing_disputes` (historical) are still applied by
+`catalog`/`facts` while their source manifest is unchanged.
 
-| Field | Meaning |
-|---|---|
-| `price_range` | Source-stated range or starting price, with currency |
-| `currency` | Currency of the unit prices |
-| `size_m2_min` / `size_m2_max` | Development surface range |
-| `bedrooms_min` / `bedrooms_max` | Documented unit configurations |
-| `unit_types` | Source wording for the mix |
-| `amenities` | Canonical amenity vocabulary |
-| `developer_name` | Explicit source identity |
-| `fact_evidence` | Observations: field, value, source, quote |
-| `fact_conflicts` | Observations that disagree |
-| `manual_fact_overrides` | Operator-provided values with a source label |
+## 4. Publication
 
-Rules:
+### 4.1 Reads never extract
 
-- **Price range is source-stated.** It comes from the most recently modified
-  priced price list, then an availability map, then a brochure. Never infer it.
-- **Price/m² is sampled.** `price_sqm` estimates a representative rate from a
-  few units. It is a market signal, not a unit price. Never multiply it by a
-  surface to produce a listing price.
-- **Size range is the development range.** A single unit's surface is not a
-  range. If only one unit is known, keep it as a single-unit fact and do not
-  present it as the development range.
-- **Conflicts are recorded, not guessed.** A field with unresolved conflict is
-  omitted from publication. The page uses its designed empty state.
-- **Manual overrides are explicit.** They carry a source label and survive
-  re-extraction. They are not a silent correction of a source fact.
+A consumer reads an approved, frozen revision. `catalog.build_payload` with
+`require_published=True` returns the latest approved `mcp` publication; an
+unpublished development is `not_published`, and the caller says so. Extraction
+is reachable only from the scanner and the job worker, never from a website
+sync or an MCP tool read.
 
-Delivery is read from `development.delivery` and normalized into
-`development.delivery_status`; it is not duplicated in `structured`.
+### 4.2 Freshness
 
-`price_per_sqm` is published separately from `structured.price_range`. Adapters
-must not merge them into one number.
+`freshness.state_for` gives every listing one of three states, and the price,
+notice and confidence follow it together:
 
-### 2.5 Publication
+- `fresh`: newest dated price evidence under 90 days.
+- `stale`: older than 90 days. The amount is kept with a dated notice ("Prices
+  as of <date>; may have changed" / "Precios a <fecha>; pueden haber
+  cambiado") and confidence is at most medium.
+- `expired`: no dated evidence, or the source is gone. A Drive folder that
+  fails three consecutive scans (`drive_scan_state.source_health='unreachable'`)
+  or that left the root crawl is expired (D4). No price is asserted;
+  descriptive facts stay. The first complete scan reverses it.
 
-The MCP publication is the canonical snapshot that adapters consume.
+With no current price list a listing publishes as "Price on request" /
+"Precio a consultar". A missing price never blocks publication.
 
-1. `build_mcp_generated_payload(dev_slug)` calls
-   `catalog.build_payload(include_published=False)` and appends
-   `_source_manifest` (document hashes and modified times).
-2. `generate_mcp_draft` merges generated values with the draft's operator
-   overrides, validates the result and saves a `publication_drafts` row with a
-   content hash and revision.
-3. `publish_mcp` writes an immutable `publication_revisions` row. The payload
-   in that row is what downstream adapters should read.
-4. A tenant draft records `base_revision`: the MCP revision it was built from.
-   If the MCP revision changes, the tenant draft is stale.
+### 4.3 Locations
 
-`publication_drafts` and `publication_revisions` are the tenant-copy model. A
-tenant copy is disposable: it can always be rebuilt from the MCP revision plus
-its own overrides.
+A map pin is never guessed. `scripts/resolve_locations.py` resolves a location
+only when two sources corroborate it (a source coordinate, or a quoted street
+the lookup echoes back); everything else becomes a proposal in
+`catalog_review_cases` for the owner. A pin is optional for publication.
 
-### 2.6 Adapters
+### 4.4 The publication job
 
-An adapter maps the MCP payload to one destination. It is deterministic: no
-LLM, no extraction, no fact invention.
+`operations_service.publish_listing` queues `publish_listing`. The worker
+verifies the snapshot and records the revision (`complete_mcp_publication`),
+which runs `read_write_check.run(slug)`: READ extracts and verifies facts with
+quotes, WRITE drafts EN and ES from verified facts only, CHECK reviews and
+removes any sentence still flagged. The bundle, `verified_facts`, `confidence`
+and the audit are frozen on the revision and reused for the same source
+fingerprint and flow version without a model call. Recording the revision
+creates delivery obligations (Wix for a linked or first-time sale listing).
 
-| Adapter | Module | Destination | State |
-|---|---|---|---|
-| Payload | `payload_listing.py` | Casamigo (Payload/Cloudflare) | Current |
-| Wix | `wix_content.py`, `wix_service.py` | Susi Macdonald, rentals | Current |
-| Webflow | `webflow_service.py` | Legacy Casamigo | Transitional |
+Listing text never states prices, dates, availability or yields; those come
+from fields (plan §8 "Listing pages").
 
-The Wix rental extraction/publishing workflow is a supported path for Susi's
-rentals. Do not treat it as legacy or remove it with the Webflow adapter.
+## 5. Delivery
 
-The full adapter contract is in [`ADAPTERS.md`](ADAPTERS.md).
+### 5.1 The adapter contract
 
-### 2.6.1 Weekly city research
+An adapter maps a frozen revision to one destination.
 
-The weekly city brief is backend work, not an adapter. It has the same
-provider/consumer boundary as the rest of the platform:
+1. **Deterministic.** No model call, no extraction, no free text.
+2. **No fact re-derivation.** Read the projected fields as given.
+3. **No synthetic prices.** A price range is source-stated; price/m² is a
+   sampled market signal. Never multiply one by a surface to make a unit price.
+4. **Stable identity.** Upsert by a stable id or slug, never by title.
+5. **Fail closed.** A missing required field is an error or an omitted field
+   with a designed empty state, never a guessed value.
+6. **Identity and classification are write-once** (§5.3).
+7. **A receipt for every write**: target, base revision, content hash, remote
+   id, status, answerable from the store without asking the destination.
 
-- **Provider:** `reaiupdate/scripts/refresh_city_brochures_weekly.py` reads only
-  the MCP catalog — `reaiupdate/mcp_city_source.py` for the tracked cities and
-  the publishable listings, `webflow/city_intelligence_mcp.py` for market
-  context — and writes a research packet plus a city package.
-- **Consumers:** Wix city guides and the Susi blog read
-  `<city>_city_research.json`; Casamigo's market desk reads
-  `<city>_city_brochure_package.json`.
+Field maps are pure (no network, no database). Tests use a fixture payload and
+cover full facts, a missing price, a missing size, a conflicted field (omitted),
+a price/m² value (never a unit price) and an idempotent re-publish.
 
-The research never reads a tenant (no Webflow CMS, no Payload API, no Wix). A
-consumer that needs different data changes the artifact or its own adapter, not
-the provider read. The city package's shortlist is built from MCP developments
-with a public route, image and price; an empty shortlist is a valid "no current
-inventory" result, not a source failure.
+### 5.2 Costa Atlas: the daily drip
 
-### 2.6.2 Generated site datasets
+`ingestion_projection.project_listing(slug, rev, site_id=…)` is the one
+projection both sites receive (field table: plan §8 "Delivery spec").
+`drip_job.run` selects candidates (expired changes first, then recovery,
+changes, new; expired new rows last), dry-runs them in one batch through
+`ingestion_client`, and sends live only a byte-identical, clean dry-run
+receipt. A batch is held only for an unexplained cleared field, a validation
+error, a location downgrade or a price contradiction (D2). A 429 defers the rest
+to the next run. Each run writes `drip-<site>-<date>.md`: sent, accepted, held
+with reason, confidence mix, coverage and spend.
 
-Scheduled generators publish to the site's own data host, not to a CMS:
-`reaiupdate/lib/site_publish.py` writes `/var/www/reai_assets/casamigo/<name>.json`,
-served as `https://static.casamigo.net/assets/casamigo/<name>.json`. The market
-ticker, daily pick, weekly report, market monitor and listing signals follow
-this contract. The exported pages keep their snapshot and swap in the current
-dataset at runtime; a failed request leaves the snapshot untouched.
-`PUBLISH_TARGET=site` selects this destination and `webflow_configured()` gates
-the legacy Webflow write.
+### 5.3 Susi: Wix Headless `Listings`
 
-### 2.7 Tenants
+www.susimacdonald.com renders the Headless project (`WIX_CMS_SITE_ID`) and its
+typed `Listings` collection. The legacy Editor project's `Recipes` collection
+renders nothing and is not a target.
 
-A tenant is a destination plus a format. The facts are shared; the format is
-not.
+- **Four fields an update never writes:** `slug`, `city`, `saleStatus`,
+  `currency`. Deriving them once produced 9 duplicate pages, 13 flipped
+  categories, 28 blanked cities and 128 moved prices across 214 live items.
+  They are written on create and read from the remote item on update
+  (`wix_links.pinned_*`).
+- **Price:** converted into the row's pinned currency with the daily rate
+  (D1, `currency.convert`). A rate move alone does not rewrite a live price:
+  the published figure is frozen until the source range changes
+  (`pinned_price_source`). Freshness can still withdraw it.
+- **Spanish** is written to row columns (`titleEs`, `summaryEs`,
+  `descriptionEs`, `metaDescriptionEs`, `noticeEs`, `warningEs`) by
+  `wix_service.build_listings_fields`. Wix Translation Manager is not used.
+- **Media:** one `heroImage` and one `gallery` of media objects
+  (`_media_descriptor`); bare URLs render nothing.
+- **Text:** existing text is kept; new text fills only empty rows, from the
+  frozen per-site text (`site_text`, brief `mcp/site_briefs/susimacdonald.json`).
+- **Expired source** (D4): a live row is updated even without a publication,
+  limited to `wix_service.EXPIRY_FIELDS` (price, notice, confidence).
+- New rows go in as `published: false` until go-live. `warning`/`warningEs`
+  are editorial; the drip never writes them.
+- `scripts/susi_preview.py` must show zero defects before a write.
 
-| Tenant | Format | Facts it shows |
-|---|---|---|
-| Casamigo | Investment listing | Price range, sampled price/m², memo, price list, map, timeline, calculator |
-| Susi Macdonald | Buyer advisory | Price range, unit mix, location, gallery, consultation CTA |
-| Future | Whatever the adapter maps | The subset its business needs |
+Verify a write by reading the item back; a sync response is not proof.
 
-Tenant overrides (copy, gallery order, branding, contact flow) live with the
-tenant copy. Canonical facts are read-only.
+### 5.4 Casamigo: Payload
 
-### 2.8 LLM access
+`payload_listing.py` builds the product and `productAttributes` from approved
+facts only (`build_payload(require_published=True)`) and records a `casamigo`
+publication revision. It is run by the operator CLI
+`scripts/create_listing_in_payload.py`, not automatically. `productAttributes`
+cannot be queried on the gateway, so attribute writes are create-or-exists: a
+409 on a duplicate is expected.
 
-The MCP server (`mcp_server/server.py`) is the LLM-facing interface. It reads
-the canonical catalog, not a tenant copy.
+### 5.5 Rentals
 
-- An LLM answer should be traceable to a development, a document and a date.
-- A tenant copy is a publishing cache; it is not the source of truth.
-- The investment brief is a content generator that consumes resolved facts. It
-  is not an extractor and must not be used to fill fact gaps.
+Rentals use their own Drive-to-Wix workflow,
+`scripts/create_rental_listing_from_drive.py` (runbook: `mcp/AGENTS.md`). They
+never go through `publish_listing`, the drip, the investment brief or Casamigo.
 
-## 3. Update policy
+### 5.6 Adding a destination
 
-The target policy separates cheap fact updates from expensive analysis.
+Name the target (`wix:susi`, `payload:casamigo`), write the field map from the
+projection down before coding, keep it pure, validate (required fields, price
+has a currency, `min <= max`, safe HTML, media minimum), write the receipt, and
+add fixture tests per §5.1. If a field is missing, add it to the record with
+evidence; never derive it in the adapter.
 
-**Facts update themselves.** A new or changed price list, delivery date or
-document updates the resolved facts and the tenant copies. No analysis
-regeneration is required.
+## 6. Generated site content (`reaiupdate/`)
 
-**Analysis is capped.** The research-backed brief is the expensive artifact.
-It regenerates at most once per 30 days per tenant-listing, and only when the
-analysis input hash changed. The input hash covers the facts that can change
-the thesis:
+- **Weekly city research.** `reaiupdate/scripts/refresh_city_brochures_weekly.py`
+  reads only the MCP catalog (`reaiupdate/mcp_city_source.py`,
+  `webflow/city_intelligence_mcp.py`) and writes `<city>_city_research.json`
+  (read by Wix city guides and the Susi blog) and
+  `<city>_city_brochure_package.json` (Casamigo market desk). It never reads a
+  website. An empty shortlist is a valid "no current inventory" result.
+- **Datasets.** `reaiupdate/lib/site_publish.py` writes the market ticker, daily
+  pick, weekly report, market monitor and listing signals to the static host.
+  Pages keep their snapshot and swap in the current dataset at runtime. The
+  Webflow mirror is retired.
+- **Market intelligence** (sales progress, price position) is computed by MCP
+  (`market_position.py`, `history_trend.py`) and shown on listings as numbers
+  only; the narrative lives on town pages (plan, "Market-intelligence track").
 
-- listing type
-- price range and sampled price/m²
-- unit mix and surface range
-- amenities
-- developer identity
-- delivery **class** (`presale` / `under_construction` / `ready`), not the
-  exact delivery date
-- city research version
-- writer/prompt version
+## 7. Design rules
 
-A delivery date change updates the fact; it does not invalidate the analysis.
-A delivery class change does.
+1. One fact store. MCP owns the facts; website copies are projections.
+2. The AI reads documents; code only checks that its numbers appear in them.
+3. Never invent a fact: unstated is null with a reason, and lowers confidence.
+4. No synthetic unit prices.
+5. No model call in an adapter.
+6. Identity and classification are write-once on the destination.
+7. LLMs read MCP, never a website copy.
 
-**Thin facts get a verified-facts summary.** When there is not enough evidence
-for a researched brief, publish a short template built from the verified facts
-("From $X · 1–3 bedrooms · 65–120 m² · presale · Tulum. Full underwriting
-pending."). Do not publish a negative verdict built from missing data.
+## 8. Glossary
 
-**Materiality.** Price/m² moves above 10%, a delivery class change, a unit-mix
-change or a developer identity change mark the analysis stale. Everything else
-is a fact update.
-
-## 4. Current state and known gaps
-
-The architecture above is the target. These are the current exceptions; they
-are migration work, not reasons to add a parallel design.
-
-| Gap | Where | Effect |
-|---|---|---|
-| `PUBLICATION_TARGETS` is `{mcp, webflow}` | `db.py` | Payload and Wix are direct adapters, not revision-backed targets |
-| `build_payload` prefers the last published MCP revision | `catalog.py` | A new document can leave the MCP snapshot stale until republished |
-| Casamigo preview push reads the Webflow export | `ops/push_listing_preview.py` | It bypasses the Payload adapter and can synthesize a price |
-| `source_hash` includes `dev` and `documents` | `investment_analysis_service.py` | A delivery date or photo change invalidates the analysis |
-| `size_m2_min/max` can be a single unit | `catalog.py` | Jade shows 91.91 m² instead of the 41.94–77.2 m² range |
-| `validation.py` checks completeness, not coherence | `validation.py` | Price range vs price/m², sale vs rental and size vs unit mix are not gated |
-| Analysis input uses the exact delivery date | `reuse_components.py` | Every date change can force an expensive regeneration |
-| No monthly analysis cap yet | `investment_analysis_service.py` | A changed input can regenerate immediately; the 30-day cap is target policy |
-| No verified-facts template yet | `reuse_components.py` | Thin listings fall back to a researched brief or nothing |
-
-Do not solve these by adding another fact store, a second extraction path or a
-tenant-specific schema. Fix the canonical layer and let the adapters follow.
-
-## 5. Design rules
-
-1. **One fact store.** MCP owns the facts. Tenant copies are projections.
-2. **No synthetic unit prices.** A source-stated range and a sampled price/m²
-   are different facts.
-3. **No adapter re-derivation.** If two adapters need the same value, resolve
-   it once in `structured`.
-4. **No LLM in adapters.** Context-sensitive judgment belongs in extraction and
-   analysis, not in field mapping.
-5. **Omit, don't guess.** A conflicted field is hidden; the page has an empty
-   state for it.
-6. **Fail closed.** Missing tenant identity, source, schema or binding is an
-   error, not a fallback.
-7. **LLMs read MCP.** A tenant copy is not the source of truth for an answer.
-
-## 6. Glossary
-
-- **Development** — one property project (not a developer).
-- **Document** — one source file in a development's Drive folder.
-- **Extraction** — the AI reading of one document.
-- **Structured** — the resolved fact view for a development.
-- **Price range** — the source-stated unit price range.
-- **Price/m²** — a sampled estimate from a few units, separate from the range.
-- **MCP revision** — an immutable published snapshot of the structured facts.
-- **Tenant copy** — a destination-specific projection of an MCP revision.
-- **Adapter** — the deterministic mapping from MCP facts to a tenant format.
+- **Development**: one property project (not a developer).
+- **Document**: one source file in a development's Drive folder.
+- **Reading**: the AI's transcription of one document.
+- **Record / structured**: the resolved facts for a development.
+- **Revision**: an immutable, approved snapshot of the record plus its frozen text.
+- **Projection**: the destination-shaped view of a revision.
+- **Adapter**: the deterministic mapping from a projection to a destination.

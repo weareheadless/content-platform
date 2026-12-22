@@ -3,7 +3,7 @@
 
 Measured 2026-12-02 against the 214 live Susi items, deriving these from the
 catalog would have moved 9 URLs, flipped 13 categories, blanked 28 cities and
-rewritten 128 prices (`docs/listing-content-architecture.md` §5.6). These tests
+rewritten 128 prices (`docs/ARCHITECTURE.md` §5.3). These tests
 pin the fix: on update the adapter keeps what the target holds, and the price only
 moves when the source range moved.
 """

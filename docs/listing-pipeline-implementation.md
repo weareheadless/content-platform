@@ -1,13 +1,14 @@
 # Catalog pipeline — implementation plan
 
 Updated 2026-12-22. **Start with "Execution plan (owner, 2026-12-22)" below.** The
-scanner and photo review run under the owner's 2026-12-21 authorization; §4's
-zero-call allowance still applies to everything else. This
+scanner and photo review run under the owner's 2026-12-21 authorization, and the
+execution plan authorizes its own named work (the price-list backfill, the live
+drip); §4's zero-call allowance still applies to everything else. This
 execution order supersedes the 2026-12-18 backfill plan and replaces the listing-pipeline
 contract of 2026-12-13/14 (kept in git history at `8a07252`). Where the runbook
-(`mcp/AGENTS.md`), `listing-pipeline-production-plan.md`,
-`listing-pipeline-contract-repair.md` or `pipeline-contract.md` disagree with this
-plan, this plan wins.
+(`mcp/AGENTS.md`) or `ARCHITECTURE.md` disagree with this plan, this plan wins;
+within this plan, a newer dated owner decision wins over an older one.
+How the system runs now is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ### Step 11 photo acceptance (owner, 2026-12-21)
 
@@ -38,9 +39,7 @@ receiver verifies and stores the bytes and category in its own Cloudflare
 library. Ingest listings without marketing photos but hold them from public
 display as awaiting photos. Keep dated progress even before public display.
 
-### Step 11 state and next steps (2026-12-21, read this after compaction)
-
-**Where it stands.**
+### Step 11 state (2026-12-21, updated by the execution plan)
 
 - Photos: every image reviewed by vision (17,711/17,721; the rest deferred:
   inconsistent flags, one oversized file, one stale). Vision spend $2.92 to date.
@@ -48,27 +47,22 @@ display as awaiting photos. Keep dated progress even before public display.
   394/791 overall (`mcp/data/reports/atlas-phase4-origin.csv`).
 - Scanner: `mcp_scanner` runs hourly with full-folder image review. Since
   `bac77b5` its development sync no longer re-reads every price list or runs the
-  legacy captioner (`sync_development(changed_only=True)`); run 577 started
-  with that fix. Three of four text providers are out of credit (commandcode,
-  open-design, openrouter); each read fails over to opencode.
-- Costa Atlas: ingestion API proven (phase 4, adoption in place, throwaway site
-  deleted). First live staging batch `ing_c5d69d6468cd429094c9803edb775b3f`:
-  5 Tulum listings accepted, 80 media, 5 covers. Location and neighbourhood
-  fixed in the projection (place/exact/none; no `region-*` ids); revision-2
-  dry run of the 5 is clean (`mcp/data/reports/atlas-geo-rev2-dry.json`).
-  **Paused:** no Atlas batch (drip or backfill) until the Atlas lead says resume
-  through the owner. The platform now returns `location_downgrade` and
-  `field_cleared_on_adopt` warnings; treat either as unclean.
+  legacy captioner (`sync_development(changed_only=True)`).
+- Costa Atlas: ingestion API proven (phase 4, first staging batch
+  `ing_c5d69d6468cd429094c9803edb775b3f`, 5 Tulum listings, 80 media). Location
+  and neighbourhood come from the projection (place/exact/none; no `region-*`
+  ids). The Atlas pause of 2026-12-21 is lifted by D3: the live drip runs daily.
+  The platform returns `location_downgrade` and `field_cleared_on_adopt`
+  warnings; D2 says which of them hold a batch.
 - Susi (Wix Headless): Spanish is written in row columns (`titleEs`,
   `summaryEs`, `descriptionEs`, `metaDescriptionEs`, `noticeEs`, `warningEs`);
-  the Translation Manager note in the runbook is obsolete. Delivery waits on
-  §8's release rule (checks hold 7 days, owner releases). The SEO lead
-  (session `ses_d6c09bfa7ffePg9mYB6BjpTnYn`) is told when the checks first pass
-  and when delivery is released.
+  Wix Translation Manager is not used. The SEO lead
+  (session `ses_d6c09bfa7ffePg9mYB6BjpTnYn`) is told when Susi updates first go
+  live (execution plan step 8).
 - Text: a listing is never displayed without text, so text is part of every
   drip batch, per site (§8 "Listing pages").
 
-### Execution plan (owner, 2026-12-22) — supersedes the next steps below
+### Execution plan (owner, 2026-12-22)
 
 The owner directed: start updating the database and both websites now, with the
 data and market numbers already gathered. The implementing AI executes this list
@@ -171,26 +165,6 @@ then fixes the cause.
    reason, confidence mix, coverage and spend. The SEO lead is told when Susi
    updates first go live.
 
-### Superseded next steps (2026-12-21, kept for reference)
-
-1. **Delivery spec** (owner approval): every field with level, served now or
-   later, empty state; slots for later fields; listing position and link
-   fields; minimum cohort size and maximum age for market figures; matching
-   Susi collection columns. Lives in this plan's §8.
-2. **Per-site text:** freeze text per listing and per site (site brief as
-   configuration); draft Susi's brief from her existing pages for approval;
-   Atlas text for the 5 staging listings at their next revision.
-3. **Wix write preview:** read-only report of what each write would change;
-   zero defects before any write to Susi.
-4. **Continuous drip to non-public surfaces:** Costa Atlas staging
-   (`costa-atlas-824e`, noindex) once resumed; Susi as hidden drafts only after
-   confirming the Headless site does not render them. Cadence: at most 5
-   recoveries, 3 changes, 2 new per day per site.
-5. **Daily report** (§6 step 6): sent, accepted, held with reason, coverage
-   trend, corrections, spend. Corrections fix the source or generator and go
-   out as the next revision.
-6. **Go-live per site** on owner release: make the listings visible.
-
 ### Market-intelligence track (owner, 2026-12-22)
 
 The edge over competitors: per-development sales progress (share sold,
@@ -268,13 +242,14 @@ Target operation after the restart gates in §6. Recovery starts at Resolve.
 | **Read** | Only admitted gaps. Store each reading by content for reuse. | Budgeted | `price_sqm.extract_price_data`, `extract_info.extract_document_info`, `extracted`, `price_sqm` |
 | **Resolve** | Rebuild from current evidence using §3. | No | `catalog._build_structured`, `price_sqm.current_prices`, `facts`, `freshness` |
 
-These stay out of the automatic path until the checks pass:
+These stayed out of the automatic path until the checks passed. D3 (2026-12-22)
+puts the Atlas drip and Susi fact updates back in, with per-site text; Casamigo
+delivery and the investment brief stay out:
 
-- listing copy (`read_write_check` WRITE/CHECK);
-- `listing_review`;
+- listing copy (`read_write_check` WRITE/CHECK), except per-site drip text;
 - publication jobs;
 - the investment brief;
-- Wix, Atlas and Casamigo delivery.
+- Wix, Atlas and Casamigo delivery, except as D3 directs.
 
 ## 3. Rules for the record
 
@@ -476,6 +451,7 @@ Proposed daily ceilings, measured in distinct listings attempted, not successes:
 | Refresh changed listings, material changes first | 3 |
 | Admit new BrokerCenter candidates, oldest first | 2 |
 
+The execution plan (step 5) sets Atlas's live drip to 5 / 3 / 20.
 Deduplicate across queues. Unused slots expire. Discovery may queue raw rows
 without spending. A shared folder does not admit all its developments.
 The ten-listing ceiling never overrides §4. Continue free reconciliation first;
@@ -597,8 +573,7 @@ defer reader expansion and website work. This list authorizes no new reads.
   estimate, labelled as an estimate with its own source.
 
 **Listing pages, market intelligence and text (owner, 2026-12-21).** Replaces
-`listing-content-architecture.md` §8.1/§8.4 and the runbook's one frozen copy
-per listing where they disagree.
+the earlier one-frozen-copy-per-listing design where they disagree.
 
 A page is assembled from independent parts, each refreshed on its own
 schedule, so one update never regenerates everything:
@@ -645,7 +620,8 @@ Websites:
 - Websites read the record and never compute their own facts or prices.
 - Listing copy is written from the record, not by re-reading documents.
 - Wix, Atlas and Casamigo deliveries resume once the checks have held for 7 days
-  and the owner releases them.
+  and the owner releases them. D3 (2026-12-22) released the Atlas staging drip
+  and Susi fact updates; go-live of hidden rows still waits for the owner.
 - **Change feed (Susi SEO lead, 2026-12-21).** Consumers (town pages,
   collections, CrawlSEO) need new-listing, price-change, status-change and
   withdrawal signals. Reuse the existing per-slug revision ledger
@@ -664,7 +640,7 @@ is kept, or null, so the site renders no block. Nothing is padded.
 | Record (item) | Atlas | Susi `Listings` column | Susi rule |
 | --- | --- | --- | --- |
 | name, `copy.*.title` | title | `title`, `titleEs` | create only |
-| — | — | `slug`, `city`, `saleStatus`, `currency` | create only, never on update (§5.6) |
+| — | — | `slug`, `city`, `saleStatus`, `currency` | create only, never on update (ARCHITECTURE.md §5.3) |
 | `copy.*.summary` (per site) | Overview | `summary`, `summaryEs` | brief `site_briefs/susimacdonald.json`; written for new rows and empty rows; existing rows only after the owner approves the brief |
 | `copy.*.brief` (per site) | In brief | `metaDescription`, `metaDescriptionEs` | same as summary |
 | long description | — | `description`, `descriptionEs` | unchanged (existing frozen bundle) |

@@ -4,7 +4,7 @@
 >
 > **Scope:** This document describes the legacy `/REAIupdate` Qdrant pipeline
 > only. The new `/MCP` SQLite pipeline is separate. See
-> [`../PIPELINES.md`](../PIPELINES.md) for the side-by-side workspace map.
+> [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) for the side-by-side workspace map.
 
 ## Data Flow
 

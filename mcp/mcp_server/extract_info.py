@@ -796,8 +796,8 @@ _READY_UNIT_RE = re.compile(
 
 
 # Classification moved to `normalize` so consumers can name a listing's category
-# without importing the document extractor (docs/listing-content-architecture.md
-# §5.7). Kept here as aliases because this module is the historical importer.
+# without importing the document extractor (docs/ARCHITECTURE.md
+# §4.1). Kept here as aliases because this module is the historical importer.
 normalize_listing_type = normalize.normalize_listing_type
 
 

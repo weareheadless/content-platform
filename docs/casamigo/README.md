@@ -4,8 +4,8 @@ Casamigo is one tenant of the MCP data layer. Its listing format is
 investment-first: source-stated price range, sampled price/m², analyst memo,
 price-list viewer, map, timeline and closing calculator.
 
-The canonical architecture is [`../ARCHITECTURE.md`](../ARCHITECTURE.md); the
-adapter contract is [`../ADAPTERS.md`](../ADAPTERS.md).
+The architecture and the adapter contract are in
+[`../ARCHITECTURE.md`](../ARCHITECTURE.md) (§5.1, §5.4).
 
 ## Documents
 

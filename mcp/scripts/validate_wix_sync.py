@@ -2,7 +2,7 @@
 """Validate catalog → Wix before writing anything.
 
 This is the step the architecture doc requires before a batch
-(`docs/listing-content-architecture.md` §5.6, U6). It reads the catalog and the
+(`docs/ARCHITECTURE.md` §5.3, U6). It reads the catalog and the
 live collection, computes what a sync *would* do, and reports it. It never
 writes.
 
