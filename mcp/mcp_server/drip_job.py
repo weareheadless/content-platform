@@ -224,9 +224,14 @@ def summarize(report):
         # The Atlas lane records an accepted live send as `sent`.
         accepted = sum(1 for i in items if i.get("outcome") == "sent")
     spend = report.get("spend_today") or {}
+    earlier = report.get("sent_earlier_today") or {}
+    earlier_total = int(earlier.get("new") or 0) + int(earlier.get("update") or 0)
     return {
         "sent": sent,
         "accepted": accepted,
+        "sent_earlier_today": earlier_total,
+        "deferred": sum(1 for i in items if i.get("outcome") == "deferred_rate_limited"),
+        "rate_limited": report.get("rate_limited"),
         "held_by_reason": held_by_reason,
         "confidence_mix": mix,
         "catalog_size": size,
@@ -262,7 +267,9 @@ def _render_markdown(report):
         "",
         "## Summary",
         "",
-        f"- sent {summary['sent']}, accepted {summary['accepted']}",
+        f"- sent {summary['sent']}, accepted {summary['accepted']}; "
+        f"accepted by earlier runs today {summary['sent_earlier_today']}",
+        f"- deferred to the next hourly run (rate limit): {summary['deferred']}",
         f"- held: {held_text}",
         f"- confidence (selected items): {mix_text}",
         f"- coverage: {summary['current_on_site']} of {summary['catalog_size']} current on the site; "
@@ -341,6 +348,37 @@ def _chunks(entries, stamp):
     if current:
         batches.append(current)
     return batches
+
+
+def _sent_today(ledger, day):
+    """Items this site already accepted today, from the revision ledger.
+
+    The ingestion API accepts one replace batch per site per hour, so a day's
+    quota is sent over several hourly runs; each run subtracts what earlier
+    runs sent. Revision 1 is a new listing; a later revision is an update.
+    """
+    conn = getattr(ledger, "conn", None)
+    if conn is None:
+        return {"new": 0, "update": 0}
+    try:
+        rows = conn.execute(
+            """SELECT revision FROM ingestion_revisions
+                WHERE site_id=? AND source=? AND substr(recorded_at, 1, 10)=?""",
+            (ledger.site_id, ledger.source, day.isoformat()),
+        ).fetchall()
+    except Exception:
+        return {"new": 0, "update": 0}
+    new = sum(1 for row in rows if int(row[0] or 0) == 1)
+    return {"new": new, "update": len(rows) - new}
+
+
+def _rate_limit_retry_after(exc):
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        for key in ("retryAfter", "retry_after"):
+            if body.get(key) is not None:
+                return body.get(key)
+    return None
 
 
 def _previously_held(site_id, day):
@@ -430,9 +468,15 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
     ranked_new_slugs = [entry[2] for entry in ranked_new]
 
     selected = []
+    sent_today = _sent_today(ledger, day)
     delta_change = max(0, int(effective_limits.get("change", 0)))
-    delta_new = max(0, int(effective_limits.get("new", 0)))
+    delta_new = max(0, int(effective_limits.get("new", 0)) - sent_today["new"])
     delta_recovery = max(0, int(effective_limits.get("recovery", 0)))
+    # Updates already sent today use the change slots first, then recovery.
+    updates_left = sent_today["update"]
+    used = min(updates_left, delta_change)
+    delta_change -= used
+    delta_recovery = max(0, delta_recovery - (updates_left - used))
 
     for current, slug in change_candidates[:delta_change]:
         result = preview_cache[slug]
@@ -537,16 +581,41 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
                      if entry["outcome"] == "clean"]
     live_receipts = []
     sent_entries = []
+    rate_limited = None
+    batches_sent = []
     if live and clean_entries:
         for chunk in _chunks(clean_entries, stamp):
+            if rate_limited is not None:
+                for entry in chunk:
+                    entry["outcome"] = "deferred_rate_limited"
+                continue
             clean_items = [entry["item"] for entry in chunk]
             chunk_receipt = client.dry_run(
                 clean_items, mode="replace", sent_at=stamp)
             live_receipts.append(chunk_receipt)
-            client.submit_reviewed_replace(
-                clean_items, sent_at=stamp, receipt=chunk_receipt,
-                missing_by_id={entry["item"]["externalId"]: entry["missing_reasons"]
-                               for entry in chunk})
+            try:
+                submitted = client.submit_reviewed_replace(
+                    clean_items, sent_at=stamp, receipt=chunk_receipt,
+                    missing_by_id={entry["item"]["externalId"]: entry["missing_reasons"]
+                                   for entry in chunk})
+            except ingestion_client.IngestionAPIError as exc:
+                if exc.status != 429:
+                    raise
+                # One replace batch per site per hour: the next hourly run
+                # sends the rest. Nothing in this chunk reached the site.
+                rate_limited = {"code": exc.code,
+                                "retry_after": _rate_limit_retry_after(exc)}
+                log.warning("[%s] ingestion rate limit; %d items deferred to the "
+                            "next run", site_id, len(chunk))
+                for entry in chunk:
+                    entry["outcome"] = "deferred_rate_limited"
+                continue
+            # The platform queues a batch (202) and processes items after;
+            # keep where to read the batch so the day's verification can.
+            if isinstance(submitted, dict):
+                batches_sent.append({
+                    key: submitted.get(key) for key in
+                    ("batchId", "status", "location", "bodyHash", "createdAt")})
             for item in clean_items:
                 ledger.record_item(item)
             if hasattr(ledger, "conn") and ledger.conn is not None:
@@ -567,7 +636,7 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
         elif outcome == "sent":
             counts[cls]["clean"] += 1
             counts[cls]["sent"] += 1
-        elif outcome == "clean":
+        elif outcome in {"clean", "deferred_rate_limited"}:
             counts[cls]["clean"] += 1
     total = {"candidates": 0, "selected": 0, "held": 0, "clean": 0, "sent": 0}
     for cls in CLASSES:
@@ -603,6 +672,9 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
         "skipped_held": skipped_held,
         "preview_held": preview_held,
         "counts": counts,
+        "sent_earlier_today": sent_today,
+        "rate_limited": rate_limited,
+        "batches_sent": batches_sent,
         "catalog_size": len(active),
         "spend_today": _spend_today(conn, day),
         "items": public_items,

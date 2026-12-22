@@ -201,6 +201,52 @@ class DripJobTests(unittest.TestCase):
         item = _item(slug, revision)
         self.ledger.record_item(item, recorded_at=recorded_at)
 
+    def test_rate_limit_defers_the_rest_and_writes_the_report(self):
+        for slug in ("n-a", "n-b", "n-c"):
+            self.add_dev(slug)
+        self.patch_preview()
+        client = FakeClient(self.ledger)
+        calls = {"n": 0}
+        original = client.submit_reviewed_replace
+
+        def limited(items, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise ingestion_client.IngestionAPIError(
+                    429, "rate_limited", "rate_limited",
+                    {"error": "rate_limited", "retryAfter": 3500})
+            return original(items, **kwargs)
+
+        client.submit_reviewed_replace = limited
+        one_per_batch = lambda entries, stamp: [[e] for e in entries]
+        with mock.patch.object(drip_job, "_chunks", side_effect=one_per_batch):
+            report = drip_job.run(SITE, client=client, live=True,
+                                  today="2026-12-22", limits={"new": 3})
+        outcomes = [item["outcome"] for item in report["items"]]
+        self.assertEqual(outcomes, ["sent", "deferred_rate_limited",
+                                    "deferred_rate_limited"])
+        self.assertEqual(calls["n"], 2)  # the third batch is not attempted
+        self.assertEqual(report["rate_limited"]["retry_after"], 3500)
+        self.assertIsNone(self.ledger.current("n-b"))
+        self.assertTrue(Path(report["report_paths"]["json"]).exists())
+        self.assertEqual(drip_job.summarize(report)["deferred"], 2)
+
+    def test_todays_earlier_sends_count_against_the_daily_quota(self):
+        for slug in ("n-a", "n-b", "n-c", "c-1", "c-2"):
+            self.add_dev(slug)
+        self.record_change("c-1", 1, "2026-12-20T00:00:00Z")
+        self.record_change("c-2", 1, "2026-12-20T00:00:00Z")
+        # An earlier run today sent one new listing and one update.
+        self.record_change("n-a", 1, "2026-12-22T11:20:00Z")
+        self.record_change("c-1", 2, "2026-12-22T11:20:00Z")
+        self.patch_preview()
+        client = FakeClient(self.ledger)
+        report = drip_job.run(SITE, client=client, live=False, today="2026-12-22",
+                              limits={"recovery": 0, "change": 1, "new": 2})
+        self.assertEqual(report["sent_earlier_today"], {"new": 1, "update": 1})
+        self.assertEqual(report["counts"]["change"]["selected"], 0)
+        self.assertEqual(report["counts"]["new"]["selected"], 1)
+
     def test_cadence_caps_per_class_and_deterministic_order(self):
         for slug in ("n-a", "n-b", "n-c"):
             self.add_dev(slug)
