@@ -31,7 +31,10 @@ def main(argv=None):
     parser.add_argument("--site", required=True, help="Ingestion site id")
     parser.add_argument("--live", action="store_true",
                         help="Send clean items after a second dry run")
-    parser.add_argument("--limit-new", type=int, default=2)
+    parser.add_argument(
+        "--limit-new", type=int, default=2,
+        help="New items per day (default 2, the Susi cadence; Atlas's 20 comes "
+             "from launch_drip_live.sh)")
     parser.add_argument("--limit-change", type=int, default=3)
     parser.add_argument("--limit-recovery", type=int, default=5)
     parser.add_argument("--no-text", action="store_true",

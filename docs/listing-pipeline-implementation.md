@@ -145,7 +145,9 @@ then fixes the cause.
 5. **Atlas live drip.** The cron `launch_drip_dry.sh` becomes the daily drip
    with `--live` on `costa-atlas-824e`. Live sends still need a byte-identical,
    clean dry-run receipt. Cadence is 5 recovery, 3 change and 20 new per day, so
-   about 36 days for the catalogue.
+   about 36 days for the catalogue. The 20 is passed by `launch_drip_live.sh`;
+   the code default (`drip_job.DEFAULT_LIMITS` 5/3/2) is the Susi cadence
+   (2026-12-22).
    *Done when:* the first live batch is accepted, `media_pending` is 0, and the
    daily report lists every item sent and held.
 6. **Susi.**
