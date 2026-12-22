@@ -1,7 +1,8 @@
 # Catalog pipeline — implementation plan
 
-Updated 2026-12-21. **Start with §5 and §6: recover ten listings from stored
-evidence. Zero model calls. Keep the scanner and bulk reads stopped.** This
+Updated 2026-12-21. **Start with "Step 11 state and next steps" below.** The
+scanner and photo review run under the owner's 2026-12-21 authorization; §4's
+zero-call allowance still applies to everything else. This
 execution order supersedes the 2026-12-18 backfill plan and replaces the listing-pipeline
 contract of 2026-12-13/14 (kept in git history at `8a07252`). Where the runbook
 (`mcp/AGENTS.md`), `listing-pipeline-production-plan.md`,
@@ -36,6 +37,57 @@ dimensions and MIME. A changed hash advances the listing revision. The
 receiver verifies and stores the bytes and category in its own Cloudflare
 library. Ingest listings without marketing photos but hold them from public
 display as awaiting photos. Keep dated progress even before public display.
+
+### Step 11 state and next steps (2026-12-21, read this after compaction)
+
+**Where it stands.**
+
+- Photos: every image reviewed by vision (17,711/17,721; the rest deferred:
+  inconsistent flags, one oversized file, one stale). Vision spend $2.92 to date.
+  Coverage audit (before the backlog finished): Tulum 142/145 with a cover,
+  394/791 overall (`mcp/data/reports/atlas-phase4-origin.csv`).
+- Scanner: `mcp_scanner` runs hourly with full-folder image review. Since
+  `bac77b5` its development sync no longer re-reads every price list or runs the
+  legacy captioner (`sync_development(changed_only=True)`); run 577 started
+  with that fix. Three of four text providers are out of credit (commandcode,
+  open-design, openrouter); each read fails over to opencode.
+- Costa Atlas: ingestion API proven (phase 4, adoption in place, throwaway site
+  deleted). First live staging batch `ing_c5d69d6468cd429094c9803edb775b3f`:
+  5 Tulum listings accepted, 80 media, 5 covers. Location and neighbourhood
+  fixed in the projection (place/exact/none; no `region-*` ids); revision-2
+  dry run of the 5 is clean (`mcp/data/reports/atlas-geo-rev2-dry.json`).
+  **Paused:** no Atlas batch (drip or backfill) until the Atlas lead says resume
+  through the owner. The platform now returns `location_downgrade` and
+  `field_cleared_on_adopt` warnings; treat either as unclean.
+- Susi (Wix Headless): Spanish is written in row columns (`titleEs`,
+  `summaryEs`, `descriptionEs`, `metaDescriptionEs`, `noticeEs`, `warningEs`);
+  the Translation Manager note in the runbook is obsolete. Delivery waits on
+  §8's release rule (checks hold 7 days, owner releases). The SEO lead
+  (session `ses_d6c09bfa7ffePg9mYB6BjpTnYn`) is told when the checks first pass
+  and when delivery is released.
+- Text: a listing is never displayed without text, so text is part of every
+  drip batch, per site (§8 "Listing pages").
+
+**Next steps, in order** (build around the drip from existing pieces; no new
+dashboards or services):
+
+1. **Delivery spec** (owner approval): every field with level, served now or
+   later, empty state; slots for later fields; listing position and link
+   fields; minimum cohort size and maximum age for market figures; matching
+   Susi collection columns. Lives in this plan's §8.
+2. **Per-site text:** freeze text per listing and per site (site brief as
+   configuration); draft Susi's brief from her existing pages for approval;
+   Atlas text for the 5 staging listings at their next revision.
+3. **Wix write preview:** read-only report of what each write would change;
+   zero defects before any write to Susi.
+4. **Continuous drip to non-public surfaces:** Costa Atlas staging
+   (`costa-atlas-824e`, noindex) once resumed; Susi as hidden drafts only after
+   confirming the Headless site does not render them. Cadence: at most 5
+   recoveries, 3 changes, 2 new per day per site.
+5. **Daily report** (§6 step 6): sent, accepted, held with reason, coverage
+   trend, corrections, spend. Corrections fix the source or generator and go
+   out as the next revision.
+6. **Go-live per site** on owner release: make the listings visible.
 
 ## 1. The goal
 

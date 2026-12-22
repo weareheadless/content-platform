@@ -235,6 +235,11 @@ Spanish are backfilled with
 items with no MCP source are reported as unmapped and left untouched. Bump
 `wix_translation.WRITER_VERSION` when the Spanish prompts change.
 
+**Obsolete (2026-12-21):** the Headless `Listings` collection carries Spanish in
+row columns (`titleEs`, `summaryEs`, `descriptionEs`, `metaDescriptionEs`,
+`noticeEs`, `warningEs`) that `wix_service.build_fields` writes and the site
+reads; Translation Manager does not apply. Historical note follows.
+
 **Measured blocker (2026-12-02):** Spanish does not reach the Headless collection,
 for two independent reasons.
 
