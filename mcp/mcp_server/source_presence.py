@@ -162,19 +162,6 @@ def refresh_from_root(root_slugs: set[str], *, as_of: str | None = None,
     }
 
 
-def refused_removal(slug: str, action: str) -> SourceStateError:
-    """The error a caller gets when it tries to remove a listing for a stale source.
-
-    Kept as a named function so the refusal reads the same everywhere it can
-    happen, and so the reason is recorded in one place.
-    """
-    return SourceStateError(
-        f"{action} refused for {slug}: a source that is not sharing is indistinguishable "
-        "from a source we cannot read, so the listing stays with a stale notice. "
-        "Removal is an explicit owner action with a confirmation and a reason."
-    )
-
-
 def notice(locale: str = "en") -> str:
     """The page text for a stale listing, in the requested locale."""
     return STALE_NOTICE.get(locale, STALE_NOTICE["en"])

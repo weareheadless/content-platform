@@ -167,19 +167,6 @@ def fail(job_id: int, error: str, *, stage: str = "failed",
     return update(job_id, stage=stage, progress=progress, error=error, status="failed")
 
 
-def review_required(job_id: int, summary: str, *, stage: str = "review_required",
-                    progress: dict | None = None) -> bool:
-    """Finish a job safely when an operator decision is required."""
-    return update(
-        job_id, stage=stage, progress=progress, error=summary,
-        status="review_required", message=summary,
-    )
-
-
 def retry(job_id: int) -> bool:
     return db.retry_job(job_id)
 
-
-def resume_review(job_id: int, *, progress: dict | None = None) -> bool:
-    """Resume a job after the operator resolves its review checkpoint."""
-    return db.resume_review_job(job_id, progress=progress)

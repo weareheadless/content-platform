@@ -2319,21 +2319,6 @@ def _split_table_row(row: str) -> list[str]:
     return [cell.strip() for cell in s.split("|")]
 
 
-def _find_m2_column(headers: list[str]) -> int | None:
-    """Return the index of the column most likely containing m² values."""
-    best_idx = None
-    best_score = 0
-    for idx, h in enumerate(headers):
-        m = _M2_COL_KEYWORDS.search(h)
-        if m:
-            # Prefer columns with explicit "m2" or "m²" in header.
-            score = 3 if re.search(r"m[2²]", h) else 2 if "construc" in h.lower() else 1
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-    return best_idx
-
-
 def _find_price_column(headers: list[str]) -> int | None:
     """Return the index of the column most likely containing prices.
 

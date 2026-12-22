@@ -545,23 +545,6 @@ def run_once() -> dict | None:
             except Exception:
                 log.exception("Could not refresh operations state for %s", job["dev_slug"])
         return {"id": job["id"], "status": "succeeded", "progress": progress}
-    except operations_service.PublicationReviewRequired as exc:
-        progress = dict(exc.progress or _job_progress(job))
-        progress["stage"] = "review_required"
-        if exc.review_case:
-            progress["review_case"] = exc.review_case
-        job_service.review_required(
-            job["id"], exc.summary, progress=progress,
-        )
-        if job.get("dev_slug"):
-            try:
-                operations_service.rebuild_pipeline_state(job["dev_slug"])
-            except Exception:
-                log.exception("Could not refresh review state for %s", job["dev_slug"])
-        return {
-            "id": job["id"], "status": "review_required",
-            "error": exc.summary, "progress": progress,
-        }
     except Exception as exc:
         if job_service.is_provider_unavailable(exc):
             outcome = job_service.defer_provider_unavailable(job, exc)

@@ -75,10 +75,3 @@ class NewsletterValidationError(HubSpotNewsletterError):
 class NewsletterCopyError(HubSpotNewsletterError):
     """The copy model failed or returned something unusable. Never retryable here."""
 
-
-class NewsletterDraftExistsError(HubSpotNewsletterError):
-    """A draft for this newsletter_id already exists and must not be overwritten."""
-
-    def __init__(self, message: str, *, newsletter_id: str, email_id: str, **kw):
-        super().__init__(message, email_id=email_id, **kw)
-        self.newsletter_id = newsletter_id

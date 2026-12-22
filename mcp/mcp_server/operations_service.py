@@ -81,17 +81,6 @@ class PublicationBlocked(ValueError):
         super().__init__(summary)
 
 
-class PublicationReviewRequired(RuntimeError):
-    """A worker reached a safe stop that needs an operator decision."""
-
-    def __init__(self, summary: str, *, progress: dict | None = None,
-                 review_case: dict | None = None):
-        self.summary = summary
-        self.progress = progress or {}
-        self.review_case = review_case
-        super().__init__(summary)
-
-
 def _now() -> str:
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()

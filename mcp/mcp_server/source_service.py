@@ -140,13 +140,3 @@ def reconcile_sources(observations: dict[str, dict], *, source: str) -> dict:
         "results": results,
     }
 
-
-def suppress_source(source: str, source_key: str, reason: str, *, actor: str | None = None) -> None:
-    db.set_source_suppression(source, source_key, reason, created_by=actor)
-
-
-def protect_development(slug: str) -> dict:
-    if not db.get_development(slug):
-        raise ValueError(f"unknown development: {slug}")
-    db.update_development_fields(slug, {"seed_policy": "protected"})
-    return db.get_development(slug) or {}

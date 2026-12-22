@@ -293,55 +293,6 @@ def collect(slug: str) -> dict | None:
     }
 
 
-def prune_invalid(*, apply: bool = False, logger=print) -> dict:
-    """Remove entities whose name is no longer a valid identity.
-
-    An earlier merge folded several companies onto `Inversiones Capital`, whose
-    name reduces to the single word `capital` and can no longer identify anyone.
-    The companies it absorbed were re-created from their CVs, so the husk is all
-    that remains. Left in place it would keep a developer page for a company that
-    does not exist.
-    """
-    doomed = [d for d in db.list_developers() if _clean_name(d.get("name")) is None]
-    logger(f"entities: {len(db.list_developers())} | invalid: {len(doomed)}")
-    for item in doomed:
-        logger(f"  remove {item['slug']} ({item['name']!r})")
-    if apply and doomed:
-        db.delete_developers([str(d["slug"]) for d in doomed])
-    return {"invalid": [str(d["slug"]) for d in doomed]}
-
-
-def reconcile_keys(*, apply: bool = False, logger=print) -> dict:
-    """Fold entities written before the merge rule existed onto one canonical key.
-
-    An earlier run wrote `ACU Desarrollos` and `ACU Developments` as two rows with
-    keys `acu` and `acu developments`, so no later rebuild could merge them: the
-    unique constraint is on the key, and the keys never collided. This walks the
-    existing rows in creation order and folds each match onto the row that was
-    created first, which is the one any stored reference already points at.
-    """
-    developers = [d for d in db.list_developers() if d.get("normalized_name")]
-    developers.sort(key=lambda d: str(d.get("created_at") or ""))
-    canonical: list[dict] = []
-    folds: list[dict] = []
-    for item in developers:
-        name = str(item["name"])
-        keep = next((c for c in canonical if same_developer(name, str(c["name"]))), None)
-        if keep is None:
-            canonical.append(item)
-            continue
-        folds.append({
-            "duplicate": str(item["slug"]),
-            "keep": str(keep["slug"]),
-            "key": str(keep["normalized_name"]),
-            "names": [str(keep["name"]), name],
-        })
-    logger(f"entities: {len(developers)} | fold onto an earlier entity: {len(folds)}")
-    if apply and folds:
-        db.fold_developer_entities(folds)
-    return {"entities": len(developers), "folds": folds}
-
-
 def rebuild_from_cv_reads(*, apply: bool = False, logger=print) -> dict:
     """Build developer entities from the CVs that have been read.
 

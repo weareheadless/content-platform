@@ -1690,23 +1690,6 @@ def _normalize_rental_sections(value: str) -> str:
     return re.sub(r"(?is)(<h2\b[^>]*>)(.*?)(</h2>)", heading, text)
 
 
-def _ensure_lot_area_bullet(value: str, lot_area: str) -> str:
-    """Render land area separately in the Asset Specifications list."""
-    if not lot_area:
-        return value
-    heading = re.search(r"(?i)<h2[^>]*>\s*Asset Specifications[^<]*</h2>", value)
-    if not heading:
-        return value
-    list_end = value.find("</ul>", heading.end())
-    if list_end < 0:
-        return value
-    section = value[heading.end():list_end]
-    if re.search(r"(?i)lot\s+area|lot\s+size|land\s+area", section):
-        return value
-    item = f"<li><strong>Lot Area:</strong> {html.escape(lot_area)}</li>"
-    return value[:list_end] + item + value[list_end:]
-
-
 def _format_fact_range(low, high=None) -> str | None:
     def render(value):
         try:

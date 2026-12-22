@@ -155,22 +155,6 @@ def _list_items(value: Tag) -> list[dict]:
     return items
 
 
-def _fact_rows(value: Tag) -> list[tuple[str, str]]:
-    rows = []
-    for li in value.find_all("li"):
-        strong = li.find("strong")
-        if strong:
-            label = _text(strong).rstrip(":")
-            full = _text(li)
-            val = full[len(label):].lstrip(": ").strip() if full.startswith(label) else full
-        else:
-            label, _, val = _text(li).partition(":")
-            label, val = label.strip(), val.strip()
-        if label and val:
-            rows.append((label, val))
-    return rows
-
-
 def _is_formatted(value: str) -> bool:
     text = str(value or "")
     return (
@@ -287,15 +271,6 @@ def format_amenities_html(value: str, *, title: str, kicker: str = "Amenities") 
         inner += _lead(paragraphs[0])
         inner += "".join(_paragraph(part) for part in paragraphs[1:])
     return _container("amenities", inner)
-
-
-def _top_level_content(soup: BeautifulSoup) -> list:
-    return [
-        child for child in soup.contents
-        if isinstance(child, Tag) or (
-            isinstance(child, NavigableString) and str(child).strip()
-        )
-    ]
 
 
 def _neighborhood_section_content(h3: Tag) -> tuple[list[str], list[dict]]:

@@ -129,6 +129,3 @@ def reconcile_legacy_crawl_mapping(mapping_id: int, *, evidence: dict,
     )
     return promote_mapping(mapping_id, actor=actor)
 
-
-def retire_mapping(mapping_id: int) -> bool:
-    return db.retire_drive_mapping(mapping_id)

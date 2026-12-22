@@ -504,12 +504,6 @@ def _property_url(dev_slug: str) -> str | None:
     return _PROPERTY_URL_CACHE[item_id]
 
 
-def _first_image(dev_slug: str, group: dict) -> dict | None:
-    """Representative image: changed image first, then any catalog image."""
-    gallery = _copy_gallery(dev_slug, group, category="General", limit=1)
-    return gallery[0] if gallery else None
-
-
 # ── LLM step ───────────────────────────────────────────────────────────────
 
 def _parse_items(content: str | None) -> list[dict] | None:

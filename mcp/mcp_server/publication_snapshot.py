@@ -80,14 +80,6 @@ def _payload_entries(payload: dict | None, payload_key: str) -> list[dict]:
     return entries
 
 
-def document_entries(payload: dict | None, doc_type: str) -> list[dict]:
-    """Return the source-document metadata captured in the pinned payload."""
-    return [
-        entry for entry in _payload_entries(payload, "documents")
-        if entry.get("type") == doc_type
-    ]
-
-
 def filter_documents(docs: list[dict], payload: dict | None,
                      payload_key: str) -> list[dict]:
     """Limit mutable catalog rows to sources present in the pinned payload."""
@@ -117,26 +109,3 @@ def filter_documents(docs: list[dict], payload: dict | None,
     }
     return [by_name[name] for name in wanted if name in by_name]
 
-
-def source_manifest_mismatch(payload: dict | None, docs: list[dict]) -> str | None:
-    """Return a safe-stop reason when the pinned source rows no longer match."""
-    manifest = payload.get("_source_manifest") if isinstance(payload, dict) else None
-    if not isinstance(manifest, list):
-        return None
-    current = {
-        str(doc.get("drive_file_id") or ""): doc
-        for doc in docs
-        if doc.get("drive_file_id")
-    }
-    for expected in manifest:
-        if not isinstance(expected, dict):
-            continue
-        file_id = str(expected.get("drive_file_id") or "")
-        actual = current.get(file_id)
-        if not actual:
-            return f"source document disappeared: {expected.get('drive_name') or file_id}"
-        for key in ("md5", "modified_time", "size_bytes", "publicly_shareable"):
-            value = expected.get(key)
-            if value is not None and actual.get(key) != value:
-                return f"source document changed: {expected.get('drive_name') or file_id}"
-    return None

@@ -94,10 +94,6 @@ def notice(state: dict) -> dict[str, str]:
             "es": STATE_TEXT_ES[kind].format(as_of=as_of)}
 
 
-class FreshnessError(ValueError):
-    """A date that cannot be read, named so an operator can fix it."""
-
-
 def _parse(value: str | None) -> datetime | None:
     text = str(value or "").strip()
     if not text:

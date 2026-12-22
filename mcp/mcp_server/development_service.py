@@ -139,15 +139,6 @@ def create_candidate(name: str, drive_url: str, *, slug: str | None = None,
     }
 
 
-def set_seed_policy(slug: str, policy: str, *, actor: str | None = None) -> dict:
-    if policy not in db.SEED_POLICIES:
-        raise ValueError(f"invalid seed policy: {policy}")
-    if not db.get_development(slug):
-        raise ValueError(f"unknown development: {slug}")
-    db.update_development_fields(slug, {"seed_policy": policy})
-    return db.get_development(slug) or {}
-
-
 def change_lifecycle(slug: str, target: str, *, actor: str | None = None,
                      reason: str | None = None, confirmation: str | bool | None = None,
                      replacements: list[str] | None = None) -> dict:
@@ -195,6 +186,3 @@ def archive_development(slug: str, *, reason: str, actor: str | None = None,
         confirmation=confirmation, replacements=replacements,
     )
 
-
-def activate_development(slug: str, *, actor: str | None = None) -> dict:
-    return change_lifecycle(slug, "active", actor=actor)

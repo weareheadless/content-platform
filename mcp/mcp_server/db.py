@@ -21,7 +21,6 @@ import sqlite3
 import sys
 import threading
 import time
-import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -2097,10 +2096,6 @@ def get_public_development(slug: str) -> dict | None:
     return get_active_development(slug)
 
 
-def get_active_development_by_name(name: str) -> dict | None:
-    return get_development_by_name(name, include_inactive=False)
-
-
 def insert_development(dev: dict, *, lifecycle_state: str = "candidate",
                        seed_policy: str = "protected",
                        canonical_source: str | None = None) -> bool:
@@ -2206,11 +2201,6 @@ def get_development_developer(dev_slug: str) -> dict | None:
     return dict(row) if row else None
 
 
-def list_development_developers() -> list[dict]:
-    rows = get_conn().execute("SELECT * FROM development_developer").fetchall()
-    return [dict(row) for row in rows]
-
-
 def clear_development_developer(dev_slug: str) -> bool:
     with transaction() as conn:
         cur = conn.execute("DELETE FROM development_developer WHERE dev_slug=?", (dev_slug,))
@@ -2249,18 +2239,6 @@ def get_developer(slug: str) -> dict | None:
     result["aliases"] = _decode_json(result.pop("aliases_json", None)) or []
     result["evidence"] = _decode_json(result.pop("evidence_json", None)) or {}
     return result
-
-
-def delete_developers(slugs: list[str]) -> int:
-    """Delete developer rows by slug. Findings and CV reads cascade with them."""
-    if not slugs:
-        return 0
-    removed = 0
-    with transaction() as conn:
-        for slug in slugs:
-            cur = conn.execute("DELETE FROM developers WHERE slug=?", (str(slug),))
-            removed += cur.rowcount
-    return removed
 
 
 def fold_developer_entities(folds: list[dict]) -> int:
@@ -2302,13 +2280,6 @@ def fold_developer_entities(folds: list[dict]) -> int:
             conn.execute("DELETE FROM developers WHERE slug=?", (duplicate,))
             folded += 1
     return folded
-
-
-def get_developer_by_key(key: str) -> dict | None:
-    row = get_conn().execute(
-        "SELECT slug FROM developers WHERE normalized_name=?", (key,)
-    ).fetchone()
-    return get_developer(row["slug"]) if row else None
 
 
 def list_developers() -> list[dict]:
@@ -2790,24 +2761,6 @@ def get_listing_review_decision(dev_slug: str, input_hash: str | None = None,
     return _review_row(row) if row else None
 
 
-def get_listing_review_decision_by_id(decision_id: int) -> dict | None:
-    """Return one stored review decision by its row id."""
-    row = get_conn().execute(
-        "SELECT * FROM listing_review_decisions WHERE id=?",
-        (int(decision_id),),
-    ).fetchone()
-    return _review_row(row) if row else None
-
-
-def list_listing_review_decisions(*, limit: int = 500) -> list[dict]:
-    rows = get_conn().execute(
-        """SELECT * FROM listing_review_decisions
-            ORDER BY created_at DESC, id DESC LIMIT ?""",
-        (int(limit),),
-    ).fetchall()
-    return [_review_row(row) for row in rows]
-
-
 def _listing_dispute_row(row) -> dict:
     if not row:
         return None
@@ -2861,15 +2814,6 @@ def record_listing_dispute(record: dict, *, count_attempt: bool = True) -> dict:
     return _listing_dispute_row(row)
 
 
-def get_listing_dispute(dev_slug: str, fingerprint: str) -> dict | None:
-    row = get_conn().execute(
-        """SELECT * FROM listing_disputes WHERE dev_slug=? AND fingerprint=?
-            ORDER BY updated_at DESC, id DESC LIMIT 1""",
-        (dev_slug, fingerprint),
-    ).fetchone()
-    return _listing_dispute_row(row)
-
-
 def list_listing_disputes(dev_slug: str, *, statuses=None) -> list[dict]:
     sql, params = "SELECT * FROM listing_disputes WHERE dev_slug=?", [dev_slug]
     if statuses:
@@ -2897,38 +2841,6 @@ def get_corrected_dispute(dev_slug: str, field: str,
         (dev_slug, field, source_manifest_hash),
     ).fetchone()
     return _listing_dispute_row(row)
-
-
-def open_listing_dispute(dev_slug: str) -> dict | None:
-    """A dispute that blocks delivery.
-
-    `needs_evidence` and `resolved_unknown` mean the evidence cannot establish
-    the fact: the field is withheld from the listing (published as N/A / N/D),
-    never a reason to block the listing. `refused` and `unresolved` still block
-    (identity and hard-gate fields keep reconciliation blocking).
-    """
-    row = get_conn().execute(
-        """SELECT * FROM listing_disputes WHERE dev_slug=?
-             AND status IN ('open','unresolved','refused')
-             ORDER BY updated_at DESC, id DESC LIMIT 1""",
-        (dev_slug,),
-    ).fetchone()
-    return _listing_dispute_row(row)
-
-
-def clear_listing_dispute(dev_slug: str, fingerprint: str, status: str,
-                          *, count_attempt: bool = True, **fields) -> dict:
-    if status not in {"confirmed", "corrected", "scope_split", "unresolved",
-                      "needs_evidence", "resolved_unknown", "refused",
-                      "superseded"}:
-        raise ValueError("dispute status must be a terminal adjudication outcome")
-    current = get_listing_dispute(dev_slug, fingerprint) or {}
-    current.update(fields)
-    current.update({"dev_slug": dev_slug, "fingerprint": fingerprint,
-                    "status": status})
-    if not current.get("field") or not current.get("claim"):
-        raise ValueError("a dispute needs field and claim")
-    return record_listing_dispute(current, count_attempt=count_attempt)
 
 
 def _fact_reading_row(row) -> dict:
@@ -3275,22 +3187,6 @@ def get_active_fact_readings(dev_slug: str) -> dict:
     return result
 
 
-@contextmanager
-def excluding_fact_readings(predicate, restore: dict | None = None):
-    """Temporarily hide matching active readings from read-only composition.
-
-    `restore` optionally re-supplies the exact historical readings those repairs
-    superseded, so the pre-repair candidate can be composed in memory.
-    """
-    filter_token = _fact_reading_filter.set(predicate)
-    restore_token = _fact_reading_restore.set(restore or {})
-    try:
-        yield
-    finally:
-        _fact_reading_filter.reset(filter_token)
-        _fact_reading_restore.reset(restore_token)
-
-
 def list_fact_readings(*, active_only: bool = True, limit: int = 5000) -> list[dict]:
     sql = "SELECT * FROM fact_readings"
     if active_only:
@@ -3430,13 +3326,6 @@ def restore_development_record(slug: str) -> bool:
             (_now(), slug),
         )
     return cur.rowcount > 0
-
-
-def delete_development(slug: str) -> bool:
-    """Hard deletion is intentionally disabled; archive records instead."""
-    raise RuntimeError(
-        f"Hard deletion is disabled for '{slug}'. Use development_service.archive_development()."
-    )
 
 
 def set_development_gmaps(slug: str, lat: float, lng: float,
@@ -3677,17 +3566,6 @@ def promote_drive_mapping(mapping_id: int, *, verified_by: str,
     return dict(result)
 
 
-def retire_drive_mapping(mapping_id: int) -> bool:
-    with transaction() as conn:
-        cur = conn.execute(
-            """UPDATE development_drive_mappings
-                  SET is_current=0, mapping_state='retired', retired_at=?, updated_at=?
-                WHERE id=?""",
-            (_now(), _now(), mapping_id),
-        )
-    return cur.rowcount > 0
-
-
 # ── Drive scan health ─────────────────────────────────────────────────────
 
 def get_drive_scan_state(dev_slug: str) -> dict | None:
@@ -3709,13 +3587,6 @@ def update_drive_structure_state(dev_slug: str, structure_hash: str,
     )
     get_conn().commit()
     return cur.rowcount > 0
-
-
-def list_drive_scan_states(limit: int = 1000) -> list[dict]:
-    rows = get_conn().execute(
-        "SELECT * FROM drive_scan_state ORDER BY dev_slug LIMIT ?", (limit,)
-    ).fetchall()
-    return [dict(row) for row in rows]
 
 
 def record_drive_scan_result(dev_slug: str, snapshot_status: str, file_count: int,
@@ -3924,15 +3795,6 @@ def record_source_observation(source: str, source_key: str, observed_slug: str,
     return dict(row)
 
 
-def get_latest_source_observation(source: str, source_key: str) -> dict | None:
-    row = get_conn().execute(
-        """SELECT * FROM source_development_observations
-           WHERE source=? AND source_key=? ORDER BY observed_at DESC, id DESC LIMIT 1""",
-        (source, source_key),
-    ).fetchone()
-    return dict(row) if row else None
-
-
 def is_source_suppressed(source: str, source_key: str) -> bool:
     return get_conn().execute(
         "SELECT 1 FROM source_suppressions WHERE source=? AND source_key=?",
@@ -4025,16 +3887,6 @@ def resolve_review_case(case_id: int, resolution: dict | list | None = None,
     return cur.rowcount > 0
 
 
-def reopen_review_case(case_id: int) -> bool:
-    with transaction() as conn:
-        cur = conn.execute(
-            """UPDATE catalog_review_cases SET status='open', resolved_at=NULL,
-                      resolved_by=NULL, updated_at=? WHERE id=?""",
-            (_now(), case_id),
-        )
-    return cur.rowcount > 0
-
-
 def add_development_replacement(archived_slug: str, replacement_slug: str,
                                 reason: str | None = None) -> None:
     if archived_slug == replacement_slug:
@@ -4052,20 +3904,6 @@ def add_development_replacement(archived_slug: str, replacement_slug: str,
         )
 
 
-def list_development_replacements(slug: str | None = None) -> list[dict]:
-    if slug:
-        rows = get_conn().execute(
-            """SELECT * FROM development_replacements
-               WHERE archived_slug=? OR replacement_slug=? ORDER BY created_at""",
-            (slug, slug),
-        ).fetchall()
-    else:
-        rows = get_conn().execute(
-            "SELECT * FROM development_replacements ORDER BY created_at"
-        ).fetchall()
-    return [dict(row) for row in rows]
-
-
 # ── Webflow links ─────────────────────────────────────────────────────────
 
 def get_webflow_link(dev_slug: str, collection_kind: str) -> dict | None:
@@ -4075,25 +3913,6 @@ def get_webflow_link(dev_slug: str, collection_kind: str) -> dict | None:
         (dev_slug, collection_kind),
     ).fetchone()
     return dict(row) if row else None
-
-
-def list_webflow_links(*, dev_slug: str | None = None,
-                       collection_kind: str | None = None,
-                       limit: int = 1000) -> list[dict]:
-    clauses = []
-    values: list[object] = []
-    if dev_slug:
-        clauses.append("dev_slug=?")
-        values.append(dev_slug)
-    if collection_kind:
-        clauses.append("collection_kind=?")
-        values.append(collection_kind)
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = get_conn().execute(
-        f"SELECT * FROM webflow_development_links{where} ORDER BY dev_slug, collection_kind LIMIT ?",
-        (*values, limit),
-    ).fetchall()
-    return [dict(row) for row in rows]
 
 
 def save_webflow_link(dev_slug: str, collection_kind: str, collection_id: str,
@@ -4134,166 +3953,6 @@ def save_webflow_link(dev_slug: str, collection_kind: str, collection_id: str,
             (dev_slug, collection_kind),
         ).fetchone()
     return dict(row)
-
-
-def reassign_webflow_link(dev_slug: str, collection_kind: str, collection_id: str,
-                          item_id: str, *, replace_existing: bool = False,
-                          match_method: str | None = None,
-                          verified_by: str | None = None) -> dict:
-    """Move an existing Webflow item mapping to a reviewed development.
-
-    A target owned by another active mapping requires explicit replacement. The
-    current link row is moved atomically so the unique item constraint cannot
-    leave two developments pointing at the same Property Listing.
-    """
-    if not dev_slug or not collection_kind or not collection_id or not item_id:
-        raise ValueError("development, collection, and item IDs are required")
-    now = _now()
-    with transaction() as conn:
-        current = conn.execute(
-            """SELECT * FROM webflow_development_links
-               WHERE dev_slug=? AND collection_kind=?""",
-            (dev_slug, collection_kind),
-        ).fetchone()
-        occupant = conn.execute(
-            """SELECT * FROM webflow_development_links
-               WHERE collection_id=? AND item_id=? AND dev_slug != ?""",
-            (collection_id, item_id, dev_slug),
-        ).fetchone()
-        active_occupant = (
-            occupant and occupant["link_state"] not in {"unlinked", "archived"}
-        )
-        if active_occupant and not replace_existing:
-            raise ValueError(
-                f"Webflow item is already linked to development {occupant['dev_slug']}"
-            )
-
-        if current and current["item_id"] != item_id:
-            conn.execute(
-                "DELETE FROM webflow_development_links WHERE dev_slug=? AND collection_kind=?",
-                (dev_slug, collection_kind),
-            )
-
-        if occupant:
-            if active_occupant:
-                # The current link for dev_slug was removed above, so the
-                # unique primary key and item constraint permit this move.
-                conn.execute(
-                    """UPDATE webflow_development_links
-                          SET dev_slug=?, collection_kind=?, link_state='verified',
-                              match_method=?, verified_at=?, verified_by=?,
-                              last_sync_at=NULL, last_sync_status=NULL, last_error=NULL,
-                              updated_at=?
-                        WHERE dev_slug=? AND collection_kind=?""",
-                    (dev_slug, collection_kind, match_method, now, verified_by, now,
-                     occupant["dev_slug"], occupant["collection_kind"]),
-                )
-            else:
-                conn.execute(
-                    "DELETE FROM webflow_development_links WHERE dev_slug=? AND collection_kind=?",
-                    (occupant["dev_slug"], occupant["collection_kind"]),
-                )
-
-        conn.execute(
-            """INSERT INTO webflow_development_links
-               (dev_slug, collection_kind, collection_id, item_id, link_state,
-                match_method, verified_at, verified_by, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(dev_slug, collection_kind) DO UPDATE SET
-                 collection_id=excluded.collection_id, item_id=excluded.item_id,
-                 link_state=excluded.link_state, match_method=excluded.match_method,
-                 verified_at=excluded.verified_at, verified_by=excluded.verified_by,
-                 last_sync_at=NULL, last_sync_status=NULL, last_error=NULL,
-                 updated_at=excluded.updated_at""",
-            (dev_slug, collection_kind, collection_id, item_id, "verified",
-             match_method, now, verified_by, now, now),
-        )
-        row = conn.execute(
-            """SELECT * FROM webflow_development_links
-               WHERE dev_slug=? AND collection_kind=?""",
-            (dev_slug, collection_kind),
-        ).fetchone()
-    return dict(row)
-
-
-def list_webflow_property_match_decisions(*, dev_slug: str | None = None,
-                                          collection_id: str | None = None,
-                                          decision: str | None = None,
-                                          limit: int = 1000) -> list[dict]:
-    clauses = []
-    values: list[object] = []
-    if dev_slug:
-        clauses.append("dev_slug=?")
-        values.append(dev_slug)
-    if collection_id:
-        clauses.append("collection_id=?")
-        values.append(collection_id)
-    if decision:
-        clauses.append("decision=?")
-        values.append(decision)
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = get_conn().execute(
-        f"""SELECT * FROM webflow_property_match_decisions{where}
-            ORDER BY decided_at DESC LIMIT ?""",
-        (*values, limit),
-    ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def save_webflow_property_match_decision(dev_slug: str, collection_id: str,
-                                         item_id: str, decision: str, *,
-                                         reason: str | None = None,
-                                         decided_by: str | None = None) -> dict:
-    if not dev_slug or not collection_id or not item_id or not decision:
-        raise ValueError("development, collection, item, and decision are required")
-    now = _now()
-    with transaction() as conn:
-        conn.execute(
-            """INSERT INTO webflow_property_match_decisions
-               (dev_slug, collection_id, item_id, decision, reason, decided_at, decided_by)
-               VALUES (?,?,?,?,?,?,?)
-               ON CONFLICT(dev_slug, collection_id, item_id) DO UPDATE SET
-                 decision=excluded.decision, reason=excluded.reason,
-                 decided_at=excluded.decided_at, decided_by=excluded.decided_by""",
-            (dev_slug, collection_id, item_id, decision, reason, now, decided_by),
-        )
-        row = conn.execute(
-            """SELECT * FROM webflow_property_match_decisions
-               WHERE dev_slug=? AND collection_id=? AND item_id=?""",
-            (dev_slug, collection_id, item_id),
-        ).fetchone()
-    return dict(row)
-
-
-def clear_webflow_property_match_decision(dev_slug: str, collection_id: str,
-                                          item_id: str) -> bool:
-    with transaction() as conn:
-        cur = conn.execute(
-            """DELETE FROM webflow_property_match_decisions
-               WHERE dev_slug=? AND collection_id=? AND item_id=?""",
-            (dev_slug, collection_id, item_id),
-        )
-    return cur.rowcount > 0
-
-
-def set_webflow_link_state(dev_slug: str, collection_kind: str,
-                           link_state: str, *, last_sync_status: str | None = None,
-                           last_error: str | None = None) -> bool:
-    with transaction() as conn:
-        cur = conn.execute(
-            """UPDATE webflow_development_links SET link_state=?,
-                      last_sync_at=CASE WHEN ? IS NOT NULL THEN ? ELSE last_sync_at END,
-                      last_sync_status=COALESCE(?, last_sync_status),
-                      last_error=?, updated_at=?
-                    WHERE dev_slug=? AND collection_kind=?""",
-            (link_state, last_sync_status, _now() if last_sync_status is not None else None,
-             last_sync_status, last_error, _now(), dev_slug, collection_kind),
-        )
-    return cur.rowcount > 0
-
-
-def unlink_webflow_link(dev_slug: str, collection_kind: str) -> bool:
-    return set_webflow_link_state(dev_slug, collection_kind, "unlinked")
 
 
 # ── Wix publication links ──────────────────────────────────────────────────
@@ -4351,22 +4010,6 @@ def save_wix_link(dev_slug: str, *, site_id: str, collection_id: str,
             "SELECT * FROM wix_links WHERE dev_slug=?", (dev_slug,)
         ).fetchone()
     return dict(row)
-
-
-def clear_wix_link_pins(dev_slug: str) -> None:
-    """Drop the pinned identity so the next sync re-reads it from the target.
-
-    Only for an operator who has deliberately changed the live item's slug or
-    category; the sync never clears a pin on its own.
-    """
-    with transaction() as conn:
-        conn.execute(
-            """UPDATE wix_links SET pinned_slug=NULL, pinned_city=NULL,
-                      pinned_sale_status=NULL, pinned_currency=NULL,
-                      pinned_price_source=NULL, updated_at=?
-               WHERE dev_slug=?""",
-            (_now(), dev_slug),
-        )
 
 
 def get_wix_media_cache(dev_slug: str, source_key: str, *, site_id: str) -> dict | None:
@@ -4836,34 +4479,6 @@ def defer_job(job_id: int, *, delay_seconds: int, progress: dict | None = None,
             error=(error or "")[:1000] or None,
         )
     return dict(row)
-
-
-def resume_review_job(job_id: int, *, progress: dict | None = None,
-                      message: str = "Review resolved; job requeued") -> bool:
-    """Requeue a job paused for operator review without creating a duplicate."""
-    progress_json = json.dumps(progress, sort_keys=True) if progress is not None else None
-    now = _now()
-    with transaction() as conn:
-        cur = conn.execute(
-            """UPDATE pipeline_jobs SET status='queued', stage='review_resolved',
-                      progress_json=COALESCE(?, progress_json), error=NULL,
-                      finished_at=NULL, heartbeat_at=NULL, lease_expires_at=NULL,
-                      available_at=NULL, updated_at=?
-                    WHERE id=? AND status='review_required'""",
-            (progress_json, now, job_id),
-        )
-        if cur.rowcount:
-            row = conn.execute(
-                "SELECT * FROM pipeline_jobs WHERE id=?", (job_id,)
-            ).fetchone()
-            event_progress = progress
-            if event_progress is None:
-                event_progress = _decode_json(row["progress_json"])
-            _append_pipeline_job_event(
-                conn, job_id, "review_resolved", "queued",
-                progress=event_progress, message=message,
-            )
-    return cur.rowcount > 0
 
 
 def list_crawl_targets(limit: int = 20) -> list[dict]:
@@ -5442,23 +5057,6 @@ def add_review_item(parent_slug: str, name: str | None, folder_path: str | None,
     )
     conn.commit()
     return cur.lastrowid
-
-
-def list_review_queue(status: str | None = None) -> list[dict]:
-    conn = get_conn()
-    if status:
-        rows = conn.execute(
-            "SELECT * FROM review_queue WHERE status = ? ORDER BY created_at", (status,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM review_queue ORDER BY created_at").fetchall()
-    return [dict(r) for r in rows]
-
-
-def mark_review_resolved(review_id: int, status: str = "resolved") -> None:
-    conn = get_conn()
-    conn.execute("UPDATE review_queue SET status = ? WHERE id = ?", (status, review_id))
-    conn.commit()
 
 
 # ── price/sqm (current state + history) ────────────────────────────────────
@@ -6124,18 +5722,6 @@ def count_change_events(*, dev_slug: str | None = None,
     ).fetchone()[0]
 
 
-def acknowledge_change_event(event_id: int, *, actor: str | None = None,
-                             resolved: bool = False) -> bool:
-    now = _now()
-    with transaction() as conn:
-        cur = conn.execute(
-            f"""UPDATE change_events SET acknowledged_at=?, acknowledged_by=?
-                {', resolved_at=?' if resolved else ''} WHERE id=?""",
-            (now, actor, now, event_id) if resolved else (now, actor, event_id),
-        )
-    return cur.rowcount > 0
-
-
 # ── Pulse wire storage ─────────────────────────────────────────────────────
 
 def get_wire_state(key: str, default: str | None = None) -> str | None:
@@ -6400,30 +5986,6 @@ def upsert_city_brief(city_name: str, payload: dict) -> None:
         )
 
 
-def get_city_brief(city_name: str) -> dict | None:
-    row = get_conn().execute(
-        "SELECT * FROM city_briefs WHERE city_name=?", (city_name,)
-    ).fetchone()
-    if not row:
-        return None
-    result = dict(row)
-    result["payload"] = _decode_json(result.pop("payload_json", None))
-    return result
-
-
-def list_city_briefs(*, limit: int = 200) -> list[dict]:
-    rows = get_conn().execute(
-        "SELECT * FROM city_briefs ORDER BY updated_at DESC LIMIT ?",
-        (max(1, min(int(limit), 1000)),),
-    ).fetchall()
-    out = []
-    for row in rows:
-        item = dict(row)
-        item["payload"] = _decode_json(item.pop("payload_json", None))
-        out.append(item)
-    return out
-
-
 def insert_market_trend(city_name: str, payload: dict, *,
                         timestamp: int | None = None,
                         snapshot_date: str | None = None) -> None:
@@ -6454,19 +6016,6 @@ def latest_market_trend(city_name: str, *, within_seconds: int | None = None,
     result = dict(row)
     result["payload"] = _decode_json(result.pop("payload_json", None))
     return result
-
-
-def set_development_market_stats(dev_slug: str, payload: dict) -> None:
-    """Deprecated blob setter: writes the long-format row instead."""
-    record_development_market_stats(
-        dev_slug,
-        payload.get("captured_at") or _now(),
-        price_pps=payload.get("price_pps") or payload.get("calculated_pps"),
-        benchmark_pps=payload.get("benchmark_pps"),
-        benchmark_scope=payload.get("benchmark_scope") or payload.get("benchmark_used"),
-        delta_pct=payload.get("delta_pct"),
-        category=payload.get("category") or payload.get("primary_category"),
-    )
 
 
 def get_development_market_stats(dev_slug: str) -> dict | None:
@@ -6645,82 +6194,6 @@ def list_developer_cv_reads(*, prompt_version: str | None = None) -> list[dict]:
         item["payload"] = _decode_json(item.pop("payload_json", None)) or {}
         result.append(item)
     return result
-
-
-def save_developer_finding(record: dict) -> dict:
-    """Store one validated finding. Refuses a developer that does not exist.
-
-    The validation itself lives in `developer_reputation.validate`, so the rules
-    are in one place; this only persists a record that already passed them.
-    """
-    slug = str(record.get("developer_slug") or "")
-    if not get_developer(slug):
-        raise ValueError(f"unknown developer: {slug}")
-    url = str(record.get("source_url") or "")
-    if not url:
-        raise ValueError("a finding needs a source_url")
-    now = _now()
-    with transaction() as conn:
-        conn.execute(
-            """INSERT INTO developer_findings
-               (developer_slug, category, source_kind, source_url, source_title,
-                observed_at, summary, quote, language, published, reviewed_by,
-                metadata_json, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(developer_slug, source_url) DO UPDATE SET
-                 category=excluded.category, source_kind=excluded.source_kind,
-                 source_title=excluded.source_title, observed_at=excluded.observed_at,
-                 summary=excluded.summary, quote=excluded.quote,
-                 language=excluded.language, metadata_json=excluded.metadata_json,
-                 updated_at=excluded.updated_at""",
-            (slug, record["category"], record["source_kind"], url,
-             record["source_title"], record["observed_at"], record["summary"],
-             record.get("quote") or None, record.get("language") or "en",
-             1 if record.get("published") else 0, record.get("reviewed_by"),
-             json.dumps(record.get("metadata") or {}, sort_keys=True), now, now),
-        )
-    return get_developer_finding(slug, url) or {}
-
-
-def get_developer_finding(slug: str, url: str) -> dict | None:
-    row = get_conn().execute(
-        "SELECT * FROM developer_findings WHERE developer_slug=? AND source_url=?",
-        (slug, url)).fetchone()
-    if not row:
-        return None
-    item = dict(row)
-    item["metadata"] = _decode_json(item.pop("metadata_json", None)) or {}
-    item["published"] = bool(item.get("published"))
-    return item
-
-
-def list_developer_findings(slug: str, *, published_only: bool = False) -> list[dict]:
-    sql = "SELECT * FROM developer_findings WHERE developer_slug=?"
-    if published_only:
-        sql += " AND published=1"
-    sql += " ORDER BY observed_at DESC"
-    result = []
-    for row in get_conn().execute(sql, (slug,)):
-        item = dict(row)
-        item["metadata"] = _decode_json(item.pop("metadata_json", None)) or {}
-        item["published"] = bool(item.get("published"))
-        result.append(item)
-    return result
-
-
-def release_developer_finding(slug: str, url: str, *, reviewer: str) -> dict:
-    """Mark one finding publishable. The reviewer is recorded, never inferred."""
-    if not str(reviewer or "").strip():
-        raise ValueError("releasing a finding requires the reviewer's identity")
-    conn = get_conn()
-    cur = conn.execute(
-        "UPDATE developer_findings SET published=1, reviewed_by=?, updated_at=?"
-        " WHERE developer_slug=? AND source_url=?",
-        (str(reviewer).strip(), _now(), slug, url))
-    conn.commit()
-    if not cur.rowcount:
-        raise ValueError(f"no finding for {slug} at {url}")
-    return get_developer_finding(slug, url) or {}
 
 
 def mark_development_source_stale(slug: str, *, reason: str, as_of: str | None,
@@ -7640,12 +7113,6 @@ def clear_delivery_hold(target: str) -> bool:
     with transaction() as conn:
         cursor = conn.execute("DELETE FROM delivery_holds WHERE target=?", (target,))
     return bool(cursor.rowcount)
-
-
-def list_delivery_holds() -> list[dict]:
-    rows = get_conn().execute(
-        "SELECT * FROM delivery_holds ORDER BY target").fetchall()
-    return [dict(row) for row in rows]
 
 
 def held_deliveries(target: str) -> list[dict]:

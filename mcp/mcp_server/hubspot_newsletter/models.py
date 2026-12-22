@@ -7,7 +7,6 @@ before any HubSpot call, so a bad input never leaves a half-populated draft.
 
 from __future__ import annotations
 
-from datetime import date
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -90,18 +89,6 @@ class ArticleItem(BaseModel):
         return v
 
 
-class ResearchSource(BaseModel):
-    title: str
-    publisher: str
-    published_at: str
-    url: str
-
-    @field_validator('url')
-    @classmethod
-    def _url(cls, value):
-        return _require_https(value, 'research source URL')
-
-
 class Newsletter(BaseModel):
     newsletter_id: str
     name: str
@@ -164,7 +151,3 @@ class DraftResult(BaseModel):
     def as_dict(self) -> dict:
         return self.model_dump()
 
-
-def default_newsletter_id(when: date | None = None) -> str:
-    when = when or date.today()
-    return f"newsletter-{when.isoformat()}"

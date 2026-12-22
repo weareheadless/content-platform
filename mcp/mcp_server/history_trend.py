@@ -49,10 +49,6 @@ def series_key(scope) -> str:
     return text if text and text not in {"whole project", "whole", "all", "project"} else "whole"
 
 
-def has_data(point) -> bool:
-    return bool(point.get("types")) or any(point.get(k) is not None for k in COUNTS)
-
-
 def sold_share(point):
     """Sold over the units the list prints; else over the three printed counts."""
     sold = point.get("sold")

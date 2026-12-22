@@ -84,24 +84,6 @@ CANDIDATES = (
 _loaded = False
 
 
-def _load_host_env() -> None:
-    """Read the rotating keys once, without overriding anything already set."""
-    global _loaded
-    if _loaded:
-        return
-    _loaded = True
-    if not LLM_ENV_FILE.is_file():
-        return
-    for line in LLM_ENV_FILE.read_text(errors="ignore").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        name, value = name.strip(), value.strip().strip("'\"")
-        if name and value and not os.environ.get(name):
-            os.environ[name] = value
-
-
 def providers() -> list[Provider]:
     """The host chain from `llm_chain`: one order and one model for every caller.
 

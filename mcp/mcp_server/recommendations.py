@@ -148,15 +148,6 @@ def recommend(
     return ranked[:criteria["limit"]]
 
 
-def rank_recommendations(
-    developments: Iterable[Mapping[str, Any]],
-    profile: Mapping[str, Any] | None = None,
-    **kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Alias for :func:`recommend` for server integrations that prefer a verb."""
-    return recommend(developments, profile, **kwargs)
-
-
 def _build_criteria(profile: Mapping[str, Any] | None, **overrides: Any) -> dict[str, Any]:
     if profile is None:
         raw: dict[str, Any] = {}

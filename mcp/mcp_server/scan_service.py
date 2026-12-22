@@ -71,13 +71,5 @@ def record_snapshot(dev: dict, snapshot: drive.DriveSnapshot, *,
     return state
 
 
-def should_ingest(snapshot: drive.DriveSnapshot) -> bool:
-    return snapshot.status == "complete" and bool(snapshot.files)
-
-
-def should_reconcile_stale(snapshot: drive.DriveSnapshot) -> bool:
-    return should_ingest(snapshot)
-
-
 def mark_ingestion_complete(dev_slug: str) -> bool:
     return db.mark_data_current(dev_slug)

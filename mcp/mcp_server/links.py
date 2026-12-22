@@ -24,7 +24,6 @@ If PUBLIC_BASE_URL is empty, the local file path is returned instead
 """
 import base64
 import hashlib
-import hmac
 import time
 from pathlib import Path
 
@@ -68,10 +67,3 @@ def make_document_url(local_path: str | Path, lead_id: int | None = None) -> str
         url += f"&lead_id={lead_id}"
     return url
 
-
-def verify_link(rel_path: str, expires: int, sig: str) -> bool:
-    """Validate a signed link (mirrors nginx secure_link logic)."""
-    if int(expires) < time.time():
-        return False
-    expected = sign_link(rel_path, int(expires))
-    return hmac.compare_digest(expected, sig)
