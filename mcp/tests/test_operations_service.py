@@ -1200,10 +1200,6 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-1", "revision": 1, "content_hash": "hash-1",
             }},
-        ), mock.patch.object(
-            operations_service, "assert_publishable",
-            return_value={"input_hash": "h", "decision": "approve",
-                          "override_reason": None},
         ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
@@ -1226,10 +1222,6 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-2", "revision": 1, "content_hash": "hash-2",
             }},
-        ), mock.patch.object(
-            operations_service, "assert_publishable",
-            return_value={"input_hash": "h", "decision": "approve",
-                          "override_reason": None},
         ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
@@ -1244,7 +1236,7 @@ class OperationsDbTest(unittest.TestCase):
                          operations_service.LISTING_PUBLICATION_JOB)
         review_jobs = [
             job for job in db.list_jobs(dev_slug=dev["slug"])
-            if job["job_type"] == operations_service.LISTING_REVIEW_JOB
+            if job["job_type"] == "listing_review"
         ]
         self.assertEqual(review_jobs, [])
 
@@ -1255,10 +1247,6 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-4", "revision": 1, "content_hash": "hash-4",
             }},
-        ), mock.patch.object(
-            operations_service, "assert_publishable",
-            return_value={"input_hash": "h", "decision": "approve",
-                          "override_reason": None},
         ):
             result = operations_service.queue_automatic_listing_update(dev["slug"])
 
@@ -1269,7 +1257,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertIn(":automatic:", result["job"]["idempotency_key"])
         self.assertEqual(
             [job for job in db.list_jobs(dev_slug=dev["slug"])
-             if job["job_type"] == operations_service.LISTING_REVIEW_JOB], [])
+             if job["job_type"] == "listing_review"], [])
 
     def test_a_rental_with_no_live_consumer_keeps_the_operator_first_publish(self):
         dev = self.add_ready_dev()
@@ -1318,10 +1306,6 @@ class OperationsDbTest(unittest.TestCase):
             return_value={"ready": True, "mcp_draft": {
                 "id": "draft-3", "revision": 1, "content_hash": "hash-3",
             }},
-        ), mock.patch.object(
-            operations_service, "assert_publishable",
-            return_value={"input_hash": "h", "decision": "approve",
-                          "override_reason": None},
         ):
             consumers = operations_service.live_consumer_items(dev["slug"])
             result = operations_service.queue_automatic_listing_update(dev["slug"])

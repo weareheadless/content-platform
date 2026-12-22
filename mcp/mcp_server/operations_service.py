@@ -31,7 +31,6 @@ SCHEMA_VERSION = "ops.v1"
 SOURCE_KIND = "basetotal_drive"
 LISTING_PUBLICATION_JOB = "publish_listing"
 AUTOMATIC_LISTING_UPDATE_JOB = "auto_update_listing"
-LISTING_REVIEW_JOB = "listing_review"
 LISTING_PUBLICATION_CONFIRMATION_PREFIX = "publish-listing:"
 FULL_REPUBLISH_CONFIRMATION_PREFIX = "full-republish:"
 OVERVIEW_REFRESH_CONFIRMATION_PREFIX = "refresh-overview:"
@@ -41,11 +40,6 @@ BROCHURE_REFRESH_CONFIRMATION_PREFIX = "refresh-brochure:"
 # Overview refresh is not deduplicated against output from an earlier writer.
 OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
-# §3f S12: one automatic review per review input hash. The key is durable, so a
-# candidate the automation already reviewed is never reviewed automatically again.
-AUTOMATIC_LISTING_REVIEW_IDEMPOTENCY_PREFIX = "automatic-listing-review:"
-LISTING_REVIEW_APPROVALS = {"approve", "approve_with_omissions"}
-LISTING_REVIEW_BLOCKED_CASE = "listing_review_blocked"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
 READ_WRITE_CHECK_FLOW = "read_write_check"
 READ_WRITE_CHECK_FLOW_VERSION = "3"
@@ -96,25 +90,6 @@ class PublicationReviewRequired(RuntimeError):
         self.progress = progress or {}
         self.review_case = review_case
         super().__init__(summary)
-
-
-class PublicationReviewBlocked(ValueError):
-    """The listing review does not authorize this payload (§3c S8).
-
-    Raised by `assert_publishable` at every path that creates an approved
-    revision or queues a consumer. A `ValueError` subclass so existing callers
-    that guard with `ValueError` keep working; the attributes let a caller report
-    the decision and the reason without a traceback.
-    """
-
-    def __init__(self, dev_slug: str, *, decision: str | None, reason: str,
-                 input_hash: str | None = None):
-        self.dev_slug = dev_slug
-        self.decision = decision
-        self.reason = reason
-        self.input_hash = input_hash
-        label = decision or "no_review"
-        super().__init__(f"listing publication blocked ({label}): {reason}")
 
 
 def _now() -> str:
@@ -246,23 +221,23 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
     marked `pending_review`. It is deliberately not the consumer read path
     (`catalog.build_payload(include_published=True)`), which is unchanged.
     """
-    from . import listing_review
+    from . import dispute_corrections as dc
 
     _dev(dev_slug)
     payload = catalog.build_candidate_payload(dev_slug)
-    manifest_hash = listing_review.source_manifest_hash(dev_slug)
+    manifest_hash = dc.source_manifest_hash(dev_slug)
     structured = payload.get("structured") if isinstance(payload.get("structured"), dict) else {}
     corrections: dict = {}
-    correction_fields = (*listing_review._STRUCTURED_DISPUTE_FIELDS,
-                         *listing_review._STRUCTURED_LIST_DISPUTE_FIELDS,
-                         *listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS)
+    correction_fields = (*dc.STRUCTURED_DISPUTE_FIELDS,
+                         *dc.STRUCTURED_LIST_DISPUTE_FIELDS,
+                         *dc.STRUCTURED_RANGE_CORRECTION_FIELDS)
     for field in correction_fields:
         correction = db.get_corrected_dispute(dev_slug, field, manifest_hash)
         if not correction or correction.get("supported_value") in (None, ""):
             continue
         value = correction["supported_value"]
-        if field in listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS:
-            low_field, high_field = listing_review._STRUCTURED_RANGE_CORRECTION_FIELDS[field]
+        if field in dc.STRUCTURED_RANGE_CORRECTION_FIELDS:
+            low_field, high_field = dc.STRUCTURED_RANGE_CORRECTION_FIELDS[field]
             bounds = None
             if isinstance(value, (list, tuple)) and len(value) == 2:
                 bounds = (value[0], value[1])
@@ -278,13 +253,13 @@ def build_mcp_generated_payload(dev_slug: str) -> dict:
                 structured[high_field] = float(bounds[1])
             except (TypeError, ValueError):
                 continue
-        elif field in listing_review._STRUCTURED_LIST_DISPUTE_FIELDS:
+        elif field in dc.STRUCTURED_LIST_DISPUTE_FIELDS:
             items = ([part.strip() for part in value.split(",") if part.strip()]
                      if isinstance(value, str) else value)
             if not isinstance(items, (list, tuple)) or not items:
                 continue
             structured[field] = [str(item).strip() for item in items if str(item).strip()]
-        elif field in listing_review._STRUCTURED_DISPUTE_FIELDS:
+        elif field in dc.STRUCTURED_DISPUTE_FIELDS:
             structured[field] = value
             if field == "delivery":
                 payload.setdefault("development", {})["delivery"] = value
@@ -2011,307 +1986,6 @@ def retry_job(job_id: int) -> dict:
 # READ -> WRITE -> CHECK directly and keeps identity/policy hard gates in
 # preflight. Retained so older callers and module tests keep working.
 
-def assert_publishable(dev_slug: str, payload: dict, *, actor: str | None = None,
-                       allow_incomplete_review: bool = False,
-                       override_reason: str | None = None,
-                       decision_input_hash: str | None = None) -> dict:
-    """Read the stored review that authorizes a payload; return what to publish.
-
-    The identity check is against the **unmodified** candidate: the payload the
-    review was taken of, which is the hash the decision is stored under. An
-    `approve_with_omissions` does not block because the candidate still carries
-    an omitted value — an omission is part of the authorisation. The returned
-    `effective_payload` is the candidate minus the fields the decision omits,
-    and that is what every publication path writes.
-
-    `decision_input_hash` is for a caller that holds an already-approved
-    revision (the freshness path republishes the revision's own payload): the
-    recorded identity selects the decision, and the payload is then required to
-    carry nothing further the decision omits.
-
-    Returns ``{"input_hash", "decision", "override_reason", "effective_payload",
-    "omitted_fields"}`` for the caller to store on the revision. Raises
-    `PublicationReviewBlocked` when there is no decision, when it is a refusal,
-    when an unoverridden `needs_evidence` blocks, when the decision names a field
-    the payload cannot locate, or when a payload presented under a recorded
-    identity still carries a value that identity omits.
-    """
-    from . import listing_review
-
-    supplied_identity = str(decision_input_hash or "").strip() or None
-    input_hash = supplied_identity
-    if not input_hash:
-        packet = listing_review.build_packet(dev_slug, payload=payload)
-        input_hash = packet["input_hash"]
-    reason = str(override_reason or "").strip()
-    override = bool(allow_incomplete_review) and bool(reason)
-    stored = db.get_listing_review_decision(
-        dev_slug, input_hash, listing_review.REVIEW_VERSION,
-    )
-    if not stored:
-        if not override:
-            raise PublicationReviewBlocked(
-                dev_slug, decision=None, input_hash=input_hash,
-                reason="no listing review decision exists for the current input",
-            )
-        return {"input_hash": input_hash, "decision": "operator_override",
-                "override_reason": reason, "effective_payload": payload,
-                "omitted_fields": []}
-
-    decision = str(stored.get("decision") or "")
-    decision_payload = stored.get("payload") or {}
-    if decision == "refuse":
-        raise PublicationReviewBlocked(
-            dev_slug, decision=decision, input_hash=input_hash,
-            reason=str(decision_payload.get("reason") or "the listing was refused"),
-        )
-    if decision == "needs_evidence":
-        if not override:
-            raise PublicationReviewBlocked(
-                dev_slug, decision=decision, input_hash=input_hash,
-                reason=str(decision_payload.get("reason")
-                           or "the review requires more evidence"),
-            )
-        return {"input_hash": input_hash, "decision": decision,
-                "override_reason": reason, "effective_payload": payload,
-                "omitted_fields": []}
-    if decision in {"approve", "approve_with_omissions"}:
-        try:
-            effective, removed = listing_review.apply_omissions(
-                payload, decision_payload,
-                # A payload read from an approved revision was reduced by this
-                # same decision: its omitted names no longer have an address,
-                # which is the outcome we want, not an unresolvable one.
-                replay=supplied_identity is not None,
-            )
-        except listing_review.ReviewError as exc:
-            raise PublicationReviewBlocked(
-                dev_slug, decision=decision, input_hash=input_hash,
-                reason=str(exc),
-            ) from exc
-        if supplied_identity and removed:
-            # The revision was approved without these values already. Carrying
-            # one now means the approved payload is no longer the one that was
-            # authorised.
-            raise PublicationReviewBlocked(
-                dev_slug, decision=decision, input_hash=input_hash,
-                reason=("the approved payload still carries "
-                        + ", ".join(removed)
-                        + " which its review omitted"),
-            )
-        return {"input_hash": input_hash, "decision": decision,
-                "override_reason": None, "effective_payload": effective,
-                "omitted_fields": removed}
-    raise PublicationReviewBlocked(
-        dev_slug, decision=decision or None, input_hash=input_hash,
-        reason=f"unknown review decision {decision!r}",
-    )
-
-
-def _omitted_fields_present(payload: dict, decision_payload: dict) -> list[str]:
-    """Fields the review omitted that the payload still carries with a value.
-
-    Read-only measurement for reports and tests; publication applies the
-    omission with `listing_review.apply_omissions` instead of refusing.
-    """
-    from . import listing_review
-
-    fields = decision_payload.get("fields") if isinstance(decision_payload, dict) else None
-    if not isinstance(fields, list):
-        return []
-    structured = payload.get("structured") if isinstance(payload, dict) else None
-    if not isinstance(structured, dict):
-        structured = {}
-    containers = [structured, payload if isinstance(payload, dict) else {}]
-    present: list[str] = []
-    for item in fields:
-        if not isinstance(item, dict) or str(item.get("action") or "") != "omit":
-            continue
-        name = listing_review._canonical_field_name(item.get("name"))
-        if not name:
-            continue
-        for container in containers:
-            if name in container and container.get(name) not in (None, "", [], {}):
-                if name not in present:
-                    present.append(name)
-                break
-    return present
-
-
-def _listing_review_decision_fields(dev_slug: str,
-                                    input_hash: str | None) -> dict:
-    """The fields and evidence requests behind a stored review decision.
-
-    Read from the decision the boundary consulted, so a reported block quotes the
-    reviewer rather than recomputing what it might have meant.
-    """
-    from . import listing_review
-
-    if not input_hash:
-        return {"fields": [], "evidence_requests": []}
-    stored = db.get_listing_review_decision(
-        dev_slug, input_hash, listing_review.REVIEW_VERSION,
-    )
-    payload = (stored or {}).get("payload") or {}
-    if not isinstance(payload, dict):
-        return {"fields": [], "evidence_requests": []}
-    fields = []
-    for item in payload.get("fields") or []:
-        if not isinstance(item, dict):
-            continue
-        fields.append({
-            "name": item.get("name"),
-            "action": item.get("action"),
-            "scope": item.get("scope"),
-            "reason_code": item.get("reason_code"),
-        })
-    requests = [str(item) for item in payload.get("evidence_requests") or []
-                if str(item).strip()]
-    return {"fields": fields, "evidence_requests": requests}
-
-
-def _record_listing_review_block(dev_slug: str, *, decision: str | None,
-                                 reason: str, input_hash: str | None,
-                                 fields: list[dict] | None = None,
-                                 evidence_requests: list[str] | None = None,
-                                 repeated: bool = False,
-                                 actor: str = "scanner") -> dict:
-    """Record a durable, operator-visible stop for a review that did not approve.
-
-    A `refuse`, an unmet `needs_evidence`, or an omission the payload still
-    carries is an evidence problem, not a missing step: the automation stops and
-    says why, with the exact fields the reviewer decided about. It never
-    overrides the decision and never queues another review of the same candidate.
-    """
-    if fields is None or evidence_requests is None:
-        stored = _listing_review_decision_fields(dev_slug, input_hash)
-        fields = stored["fields"] if fields is None else fields
-        evidence_requests = (stored["evidence_requests"]
-                             if evidence_requests is None else evidence_requests)
-    names = sorted({str(item.get("name")) for item in fields if item.get("name")})
-    label = decision or "no_review"
-    summary = f"{dev_slug}: listing update blocked by the {label} review"
-    if names:
-        summary += " (" + ", ".join(names) + ")"
-    if repeated:
-        summary += (" — the automatic review of this candidate did not clear the"
-                    " block")
-    summary += f": {reason}"
-    identity = input_hash or "no-input"
-    case = db.open_review_case(
-        LISTING_REVIEW_BLOCKED_CASE, "high", summary, dev_slug=dev_slug,
-        evidence={
-            "decision": decision, "reason": reason, "input_hash": input_hash,
-            "fields": fields, "evidence_requests": evidence_requests,
-            "repeated": bool(repeated), "actor": actor,
-        },
-        dedupe_key=f"{LISTING_REVIEW_BLOCKED_CASE}:{dev_slug}:{identity}",
-    )
-    db.record_change_event(
-        "listing_review_blocked", "warning", "operations", summary,
-        dev_slug=dev_slug,
-        details={
-            "decision": decision, "reason": reason, "input_hash": input_hash,
-            "fields": names, "evidence_requests": evidence_requests,
-            "review_case_id": case.get("id"),
-        },
-        dedupe_key=f"listing_review_blocked:{dev_slug}:{identity}",
-    )
-    return {
-        "status": "review_blocked", "dev_slug": dev_slug, "decision": decision,
-        "reason": reason, "input_hash": input_hash, "fields": names,
-        "evidence_requests": evidence_requests, "review_case_id": case.get("id"),
-        "repeated": bool(repeated),
-    }
-
-
-def queue_automatic_listing_review(dev_slug: str, *, input_hash: str | None,
-                                   reason: str, actor: str = "scanner") -> dict:
-    """Queue the one automatic review a blocked source change is allowed.
-
-    A missing decision is a missing pipeline step, not an evidence problem: the
-    review is queued so the chain continues without a human. The job's idempotency
-    key is the review input hash, so the same candidate is reviewed automatically
-    at most once; if that review did not unblock the update, the second attempt
-    records the block and stops instead of asking again. A queued/running review
-    for this development wins (mutual exclusion), never a second job.
-    """
-    identity = input_hash or "no-input"
-    key = f"{AUTOMATIC_LISTING_REVIEW_IDEMPOTENCY_PREFIX}{dev_slug}:{identity}"
-    prior = db.get_job_by_idempotency_key(key)
-    if prior:
-        if prior.get("status") in {"queued", "running"}:
-            return {
-                "status": "review_queued", "dev_slug": dev_slug, "job": prior,
-                "input_hash": input_hash, "already_active": True, "reason": reason,
-            }
-        return _record_listing_review_block(
-            dev_slug, decision=None, input_hash=input_hash,
-            reason=("an automatic review already ran for this candidate and did "
-                    f"not authorize it: {reason}"),
-            repeated=True, actor=actor,
-        )
-    active = db.get_active_job(LISTING_REVIEW_JOB, dev_slug)
-    if active:
-        return {
-            "status": "review_queued", "dev_slug": dev_slug, "job": active,
-            "input_hash": input_hash, "already_active": True, "reason": reason,
-        }
-    job = job_service.enqueue(
-        LISTING_REVIEW_JOB, dev_slug, requested_by=actor,
-        progress={
-            "workflow": LISTING_PUBLICATION_WORKFLOW,
-            "trigger": "automatic_update_blocked",
-            "reason": "no_review_decision",
-            "review_input_hash": input_hash,
-            "automatic": True,
-            "stage": "queued",
-        },
-        idempotency_key=key,
-    )
-    db.record_change_event(
-        "listing_review_queued", "info", "operations",
-        f"Automatic listing review queued for {dev_slug}", dev_slug=dev_slug,
-        job_id=job.get("id"),
-        details={"trigger": "automatic_update_blocked", "input_hash": input_hash},
-        dedupe_key=f"listing_review_queued:{dev_slug}:{identity}",
-    )
-    return {
-        "status": "review_queued", "dev_slug": dev_slug, "job": job,
-        "input_hash": input_hash, "already_active": False, "reason": reason,
-    }
-
-
-def resume_automatic_after_review(dev_slug: str, *, decision: str | None,
-                                  input_hash: str | None = None,
-                                  reason: str | None = None,
-                                  fields: list[dict] | None = None,
-                                  evidence_requests: list[str] | None = None,
-                                  actor: str = "listing-review") -> dict:
-    """Hand a stored review decision back to the delivery it governs (§3f S12).
-
-    An approving decision re-drives the publication for the development so the
-    chain continues from evidence to delivery without an operator step —
-    including a non-rental listing with no live consumer item (owner decision
-    2026-12-15). That automatic first publication still waits for the copy gate
-    and refuses an open fact dispute; a Wix delivery hold still holds it.
-    Rentals keep the first-publication gate because they use separate workflow.
-    `needs_evidence` and `refuse` never publish; they record a durable blocked
-    state carrying the reviewer's reason and the exact fields at issue.
-    """
-    label = str(decision or "")
-    if label not in LISTING_REVIEW_APPROVALS:
-        return _record_listing_review_block(
-            dev_slug, decision=label or None, input_hash=input_hash,
-            reason=str(reason or "").strip()
-            or "the review did not approve the listing",
-            fields=fields, evidence_requests=evidence_requests, actor=actor,
-        )
-    return queue_automatic_listing_update(
-        dev_slug, actor=actor, resume_after_review=True,
-    )
-
-
 def queue_automatic_listing_update(dev_slug: str, *, actor: str = "scanner",
                                    resume_after_review: bool = False) -> dict:
     """Queue the source-driven publication for a development.
@@ -2555,39 +2229,6 @@ def queue_freshness_update(dev_slug: str, *, source_revision: int,
     return {"status": status, "dev_slug": dev_slug, "job": job}
 
 
-def queue_listing_review(dev_slug: str, *, actor: str = "operator") -> dict:
-    """Queue one durable evidence-backed review of a development's listing.
-
-    The review is additive: it stores an adjudication and never publishes. A
-    stored decision for the same input fingerprint is reused by the worker, so
-    re-queuing an unchanged listing makes no model call.
-    """
-    dev = _dev(dev_slug)
-    if (dev.get("lifecycle_state") or "active") != "active":
-        return {
-            "status": "blocked", "dev_slug": dev_slug,
-            "reason": f"development is {dev.get('lifecycle_state')}",
-        }
-    if not db.get_documents(dev_slug):
-        return {
-            "status": "blocked", "dev_slug": dev_slug,
-            "reason": "no ingested MCP documents to review",
-        }
-    existing = db.get_active_job(LISTING_REVIEW_JOB, dev_slug)
-    if existing:
-        return {"status": "already_active", "dev_slug": dev_slug, "job": existing}
-    job = job_service.enqueue(
-        LISTING_REVIEW_JOB, dev_slug, requested_by=actor,
-    )
-    db.record_change_event(
-        "listing_review_queued", "info", "operations",
-        f"Listing review queued for {dev_slug}", dev_slug=dev_slug,
-        job_id=job.get("id"),
-        dedupe_key=f"listing_review_queued:{dev_slug}:{job.get('id')}",
-    )
-    return {"status": "queued", "dev_slug": dev_slug, "job": job}
-
-
 def publish_listing(dev_slug: str, *, confirmation: str | bool | None = None,
                     actor: str = "admin", full_republish: bool = False,
                     refresh_overview: bool = False,
@@ -2702,24 +2343,6 @@ def _publication_checkpoint(job: dict, progress: dict, stage: str,
         job["id"], stage=stage, progress=progress, message=message,
     )
     return progress
-
-
-def _publication_review(dev_slug: str, job: dict, progress: dict, summary: str,
-                        *, section: str, case_type: str,
-                        evidence: dict | list | None = None,
-                        blockers: list[dict] | None = None) -> None:
-    identity = progress.get("mcp_content_hash") or "snapshot"
-    case = db.open_review_case(
-        case_type, "high", summary, dev_slug=dev_slug, evidence=evidence,
-        dedupe_key=f"{case_type}:{dev_slug}:{identity}:{job.get('id')}",
-    )
-    progress["review_case_id"] = case["id"]
-    progress["review_section"] = section
-    if blockers:
-        progress["blockers"] = blockers
-    raise PublicationReviewRequired(
-        summary, progress=progress, review_case=case,
-    )
 
 
 def complete_listing_publication(job: dict) -> dict:
@@ -2847,188 +2470,6 @@ def publish_mcp(dev_slug: str, *, draft_id: int, revision: int,
         },
     )
     return {"job": job, "draft": draft}
-
-
-# ── legacy copy gate (retired from publication/automatic paths) ──────────────
-#
-# Owner decision 2026-12-18 replaced this gate with READ -> WRITE -> CHECK; the
-# publication worker and Wix delivery write the frozen `read_write_check`
-# bundle instead. This helper remains for reference and direct legacy tests; no
-# publication, automatic or delivery path calls `ensure_approved_copy`.
-
-_COPY_BLOCK_MAX_ITEMS = 6
-_COPY_BLOCK_MAX_CHARS = 900
-
-
-class PublicationCopyBlocked(RuntimeError):
-    """The public copy a publication would write did not pass the copy gate.
-
-    `findings` is the reviewer's list (the unresolved ones are the reason) and
-    `blockers` the codes a withheld block adds. Nothing was frozen on a revision
-    and nothing was published when this is raised: a rejected bundle is never
-    stored, and a withheld block is a blocker rather than filler.
-    """
-
-    def __init__(self, dev_slug: str, findings=None, blockers=None, *,
-                 bundle_hash: str | None = None, revision_id: int | None = None):
-        self.dev_slug = str(dev_slug)
-        self.findings = list(findings or [])
-        self.blockers = list(blockers or [])
-        self.bundle_hash = bundle_hash
-        self.revision_id = revision_id
-        super().__init__(_copy_block_message(
-            self.dev_slug, self.findings, self.blockers))
-
-
-class PublicationFactDispute(PublicationCopyBlocked):
-    """A source-backed fact conflict requiring a decision.
-
-    `retryable=True` marks a budget exhaustion that stopped adjudication before
-    the fact had been adjudicated twice (owner policy: one retry, two
-    adjudications, then withdraw as unknown). The dispute is not settled and
-    nothing was withheld, so a job runner may defer and re-run the publication
-    instead of recording it as a content failure.
-    """
-
-    def __init__(self, dev_slug, findings=None, blockers=None, *, resolutions=None,
-                 reason=None, retryable=False):
-        super().__init__(dev_slug, findings, blockers)
-        self.resolutions = list(resolutions or [])
-        self.reason = str(reason or "a decision is needed")
-        self.retryable = bool(retryable)
-        details = [f"{r.get('field')}: observations "
-                   f"{r.get('observations') or r.get('values') or r.get('supported_value') or 'unresolved'}; "
-                   f"evidence {r.get('evidence') or r.get('quote') or 'not cited'}"
-                   for r in self.resolutions]
-        self.args = (f"fact dispute blocks publication of {dev_slug}: "
-                     + ("; ".join(details) or self.reason)
-                     + f"; decision needed: {self.reason}",)
-
-
-def _copy_block_message(dev_slug: str, findings: list[dict],
-                        blockers: list[dict]) -> str:
-    """The blocking findings in one operator-readable line.
-
-    A job records this as its error, so it names what is wrong and what to
-    change instead of only saying that a gate refused.
-    """
-    items: list[str] = []
-    for finding in findings:
-        if finding.get("resolved"):
-            continue
-        problem = " ".join(str(finding.get("problem") or "").split())
-        if not problem:
-            continue
-        instruction = " ".join(str(finding.get("instruction") or "").split())
-        items.append(f"{finding.get('block') or 'copy'}: {problem}"
-                     + (f" (fix: {instruction})" if instruction else ""))
-    for blocker in blockers:
-        problem = " ".join(str(blocker.get("problem") or "").split())
-        if problem and not any(problem in item for item in items):
-            items.append(f"{blocker.get('block') or blocker.get('code') or 'copy'}: "
-                         f"{problem}")
-    shown = items[:_COPY_BLOCK_MAX_ITEMS]
-    message = (f"copy review blocked the publication of {dev_slug}: "
-               + ("; ".join(shown) or "the public copy was rejected"))
-    if len(items) > len(shown):
-        message += f"; and {len(items) - len(shown)} further finding(s)"
-    if len(message) > _COPY_BLOCK_MAX_CHARS:
-        message = message[:_COPY_BLOCK_MAX_CHARS - 3].rstrip(" ;,") + "..."
-    return message
-
-
-def ensure_approved_copy(dev_slug: str, *, revision: dict | None = None,
-                         payload: dict | None = None, complete=None,
-                         refresh: bool = False,
-                         settled: list[dict] | None = None) -> dict:
-    """The public copy a listing may be published with, approved by the gate.
-
-    Returns the `wix_content` bundle the consumer writes: the English blocks
-    (title, SEO, intro, description, amenities) plus `es` from
-    `wix_translation`, after `copy_review.review_copy` approved it.
-
-    - A `revision` that already carries `generated_content` is returned as-is:
-      no model call and no write, which is what makes a retry of a delivery
-      free. `refresh=True` re-runs the gate and overwrites the freeze only for
-      an explicit re-approval.
-    - Otherwise the copy is generated from the effective payload — the pinned
-      revision's own payload when one is given, so a revision N job can never
-      review or freeze N+1's facts — reviewed with the review evidence
-      (`listing_review._read_sources`), and frozen on the revision when one is
-      given.
-    - A refusal raises `PublicationCopyBlocked` carrying the findings. Nothing is
-      frozen and nothing is published.
-
-    Generation memoises its own input-keyed output (`wix_content_cache`); that is
-    a cache of what a writer produced, not an approval, and the gate runs again
-    for the same input. This function never writes a CMS field or adjudicates
-    facts itself. `settled` supplies prior resolutions; pinned revisions do not
-    change facts.
-    """
-    from . import copy_review, listing_review, wix_content, wix_translation
-
-    dev = _dev(dev_slug)
-    slug = str(dev["slug"])
-    revision_id: int | None = None
-    if revision is not None:
-        if not isinstance(revision, dict) or revision.get("id") is None:
-            raise ValueError("ensure_approved_copy needs a stored revision with an id")
-        if str(revision.get("dev_slug") or slug) != slug:
-            raise ValueError(
-                f"revision {revision.get('id')} does not belong to {slug}")
-        revision_id = int(revision["id"])
-        frozen = revision.get("generated_content")
-        if not refresh and isinstance(frozen, dict):
-            return frozen
-        pinned = revision.get("payload")
-        if isinstance(pinned, dict) and pinned:
-            if isinstance(payload, dict) and payload \
-                    and content_hash(payload) != content_hash(pinned):
-                raise ValueError(
-                    f"revision {revision_id} pins its own approved payload; refusing "
-                    "to review a different payload against it")
-            effective = pinned
-        else:
-            effective = payload if isinstance(payload, dict) and payload \
-                else catalog.build_payload(dev)
-    else:
-        effective = payload if isinstance(payload, dict) and payload \
-            else catalog.build_payload(dev)
-
-    bundle = wix_content.get_or_generate(dev, effective)
-    if not isinstance(bundle, dict):
-        raise ValueError("Wix copy generation did not return a content bundle")
-    # Spanish is not optional: Wix resolves `/es` from translation content and
-    # falls back to English silently, so the gate blocks an English-only bundle.
-    spanish = wix_translation.get_or_generate(dev, effective, generated=bundle)
-    if isinstance(spanish, dict) and spanish and bundle.get("es") is not spanish:
-        bundle = {**bundle, "es": spanish}
-
-    review = copy_review.review_copy(
-        dev, effective, evidence=listing_review._read_sources(slug),
-        generated=bundle, complete=complete, settled=settled,
-    )
-    if not review.get("approved"):
-        raise PublicationCopyBlocked(
-            slug, review.get("findings"), review.get("blockers"),
-            bundle_hash=review.get("bundle_hash"), revision_id=revision_id,
-        )
-    approved = review.get("bundle") or bundle
-    # What the gate refused to publish is part of the record: a withheld optional
-    # block is an omission a reader can see on the item, and the revision should
-    # explain it rather than leave only a shorter description.
-    if review.get("warnings") or review.get("withheld"):
-        approved = {**approved,
-                    "copy_withheld": list(review.get("withheld") or []),
-                    "copy_warnings": list(review.get("warnings") or [])}
-    if revision_id is not None:
-        # Freeze exactly what passed, on the revision it was reviewed for. A
-        # repaired bundle is stored on the revision (whose identity is the
-        # revision), never back into the input-keyed generation cache.
-        db.update_revision_generated_content(slug, revision_id, approved)
-        log.info("approved copy frozen on revision %s for %s (findings=%s)",
-                 revision_id, slug, len(review.get("findings") or []))
-    return approved
 
 
 def _document_content_hash(doc: dict) -> str:

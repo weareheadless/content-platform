@@ -427,10 +427,49 @@ def build_prompt(packet: dict) -> str:
 # Model call and structural enforcement
 # ---------------------------------------------------------------------------
 
-def _call_model(prompt: str) -> tuple[str, dict]:
-    from . import listing_review, llm_chain
+def _review_providers():
+    """The provider(s) for a reviewer model, when `MCP_REVIEW_MODEL` is set.
 
-    providers = listing_review._review_providers()
+    The host chain runs a reasoning model whose thinking can consume the whole
+    output budget; a review needs a model that answers directly. A shared
+    pipeline setting, not a per-tenant one.
+    """
+    from . import llm_chain
+
+    model = os.getenv("MCP_REVIEW_MODEL", "").strip()
+    if not model:
+        return None
+    wanted = os.getenv("MCP_REVIEW_PROVIDER", "openrouter").strip().lower()
+    providers = [
+        llm_chain.Provider(name=item.name, base_url=item.base_url,
+                           api_key=item.api_key, model=model)
+        for item in llm_chain.chain()
+        if not wanted or item.name == wanted
+    ]
+    return providers or None
+
+
+def _response_text(response: dict) -> tuple[str, str | None]:
+    """The answer text and finish reason from a chat completion response."""
+    choice = (response.get("choices") or [{}])[0] or {}
+    message = choice.get("message") or {}
+    text = message.get("content") or ""
+    if not text.strip():
+        reasoning = message.get("reasoning_content") or ""
+        start, end = reasoning.find("{"), reasoning.rfind("}")
+        candidate = reasoning[start:end + 1] if start != -1 and end > start else ""
+        try:
+            json.loads(candidate)
+            text = candidate
+        except ValueError:
+            text = ""
+    return text, choice.get("finish_reason")
+
+
+def _call_model(prompt: str) -> tuple[str, dict]:
+    from . import llm_chain
+
+    providers = _review_providers()
     try:
         response, provider = llm_chain.chat(
             messages=[{"role": "user", "content": prompt}],
@@ -444,14 +483,29 @@ def _call_model(prompt: str) -> tuple[str, dict]:
         )
     except llm_chain.LLMUnavailable as exc:
         raise ProviderUnavailable(str(exc)) from exc
-    text, _finish = listing_review._response_text(response)
+    text, _finish = _response_text(response)
     return text, {"provider": provider.name, "model": provider.model}
 
 
-def _parse_json(text: str) -> dict | None:
-    from . import listing_review
-
-    return listing_review._parse_json(text)
+def _parse_json(text: str | None) -> dict | None:
+    """Parse a model answer that may be fenced or padded with prose."""
+    if not text or not text.strip():
+        return None
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", candidate)
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    try:
+        parsed = json.loads(candidate)
+    except ValueError:
+        start, end = candidate.find("{"), candidate.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        try:
+            parsed = json.loads(candidate[start:end + 1])
+        except ValueError:
+            return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _shape_error(parsed: object) -> str | None:

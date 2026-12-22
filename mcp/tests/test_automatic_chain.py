@@ -106,7 +106,7 @@ class _Base(unittest.TestCase):
                 if job["job_type"] == job_type]
 
     def _review_jobs(self):
-        return self._jobs(operations_service.LISTING_REVIEW_JOB)
+        return self._jobs("listing_review")
 
     def _update_jobs(self):
         return self._jobs(operations_service.AUTOMATIC_LISTING_UPDATE_JOB)
@@ -158,15 +158,11 @@ class AutomaticDeliveryTest(_Base):
         self.assertEqual(self._review_jobs(), [])
 
     def test_a_stored_legacy_refusal_does_not_block_the_automatic_update(self):
-        from mcp_server import listing_review
-
         self._link()
-        payload = operations_service.build_mcp_generated_payload(self.slug)
-        packet = listing_review.build_packet(self.slug, payload=payload)
         db.save_listing_review_decision({
             "dev_slug": self.slug,
-            "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
+            "input_hash": "legacy-input-hash",
+            "review_version": "listing-review-1",
             "decision": "refuse",
             "payload": {"decision": "refuse", "reason": "legacy refusal"},
             "model": "test",

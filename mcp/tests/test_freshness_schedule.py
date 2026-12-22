@@ -143,14 +143,11 @@ class _Base(unittest.TestCase):
 
     def _approving_decision(self, payload, *, slug=None, decision="approve"):
         """Store an approving review decision for this exact payload (§3c S8)."""
-        from mcp_server import listing_review
-
         slug = slug or self.slug
-        packet = listing_review.build_packet(slug, payload=payload)
         db.save_listing_review_decision({
             "dev_slug": slug,
-            "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
+            "input_hash": "legacy-input-hash",
+            "review_version": "listing-review-1",
             "decision": decision,
             "payload": {"decision": decision, "fields": [], "reason": "test"},
             "model": "test",
@@ -413,16 +410,10 @@ class ReviewBoundaryTest(_Base):
         self._receipt(self._receipt_fields(self.approved, notice=""))
 
     def _store_decision(self, decision):
-        from mcp_server import listing_review
-
-        packet = listing_review.build_packet(
-            self.slug,
-            payload=operations_service.build_mcp_generated_payload(self.slug),
-        )
         db.save_listing_review_decision({
             "dev_slug": self.slug,
-            "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
+            "input_hash": "legacy-input-hash",
+            "review_version": "listing-review-1",
             "decision": decision,
             "payload": {"decision": decision, "reason": "legacy decision"},
             "model": "test",

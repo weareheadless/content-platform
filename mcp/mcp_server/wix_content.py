@@ -410,8 +410,8 @@ def _withheld_spec_names(*, structured=None, payload=None, omitted=None,
         dev_slug = structured.get("dev_slug")
     if dev_slug:
         try:
-            from . import listing_review
-            names |= set(listing_review.withheld_dispute_fields(dev_slug) or ())
+            from . import dispute_corrections
+            names |= set(dispute_corrections.withheld_dispute_fields(dev_slug) or ())
         except Exception:  # noqa: BLE001 - additive; never break rendering
             pass
     expanded = set(names)

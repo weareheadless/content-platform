@@ -57,7 +57,7 @@ JOB_STATUSES = {"queued", "running", "succeeded", "failed", "review_required", "
 JOB_TYPES = {
     "verify_mapping", "initial_ingest", "remap_and_reingest", "extract",
     "validate_ready", "publish_mcp", "publish_listing", "auto_update_listing",
-    "listing_review", "sync_wix_listing", "archive_development",
+    "sync_wix_listing", "archive_development",
     "full_drive_audit",
 }
 # Webflow was disengaged entirely by owner decision on 2026-12-06. Historical
@@ -444,7 +444,7 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_place_assignments_place
             ON development_place_assignments(place_id);
 
-        -- Append-only adjudications from mcp_server.listing_review. One row per
+        -- Append-only adjudications from the retired listing reviewer (historical). One row per
         -- (development, input fingerprint, review version): re-running the same
         -- input reuses the decision instead of asking the model again, and a
         -- source change produces a new fingerprint instead of overwriting the
@@ -3364,8 +3364,8 @@ def invalidate_stale_fact_readings(dev_slug: str, *,
     mapping_revision = _current_mapping_revision(dev_slug)
     manifest_hash = None
     try:
-        from . import listing_review
-        manifest_hash = listing_review.source_manifest_hash(dev_slug, documents)
+        from . import dispute_corrections
+        manifest_hash = dispute_corrections.source_manifest_hash(dev_slug, documents)
     except Exception:  # noqa: BLE001 - optional cross-check; legacy rows lack it
         manifest_hash = None
     readings = get_active_fact_readings(dev_slug)

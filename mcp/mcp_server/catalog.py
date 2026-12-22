@@ -1200,7 +1200,7 @@ _CANDIDATE_TEXT_FIELDS = ("price_range", "currency", "listing_type")
 # Wix link stores `currency`/`sale_status`) and deriving them from the catalogue
 # moved 128 prices (docs/ARCHITECTURE.md §5.3). A fresh value
 # that differs from the approved revision is therefore held for review rather
-# than auto-applied — the same guarantee `listing_review.IDENTITY_FIELDS` gives.
+# than auto-applied — the same guarantee `dispute_corrections.IDENTITY_FIELDS` gives.
 _CANDIDATE_REVIEW_GATED_FIELDS = {
     "currency": "identity_change_requires_review",
     "listing_type": "classification_change_requires_review",
@@ -2483,11 +2483,11 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         mapping_revision = None
     source_manifest_hash = None
     try:
-        from . import listing_review
+        from . import dispute_corrections
         # The reviewed manifest covers every document in the development (the
         # payload's `documents` list excludes images); recompute it from the
         # catalogue rows so a withholding's binding matches the review packet.
-        source_manifest_hash = listing_review.source_manifest_hash(slug)
+        source_manifest_hash = dispute_corrections.source_manifest_hash(slug)
     except Exception:  # noqa: BLE001 - legacy readings lack the manifest binding
         source_manifest_hash = None
 

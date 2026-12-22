@@ -129,15 +129,11 @@ class _Base(unittest.TestCase):
 
 class RetiredReviewGateTest(_Base):
     def test_a_stored_refusal_does_not_block_queueing_or_publication(self):
-        from mcp_server import listing_review
-
         self._link()
-        draft = self._draft()
-        packet = listing_review.build_packet(
-            self.slug, payload=draft["effective_payload"])
+        self._draft()
         db.save_listing_review_decision({
-            "dev_slug": self.slug, "input_hash": packet["input_hash"],
-            "review_version": listing_review.REVIEW_VERSION,
+            "dev_slug": self.slug, "input_hash": "legacy-input-hash",
+            "review_version": "listing-review-1",
             "decision": "refuse",
             "payload": {"decision": "refuse", "reason": "legacy refusal"},
             "model": "test", "created_at": db._now(),
@@ -166,7 +162,7 @@ class RetiredReviewGateTest(_Base):
         self.assertEqual(result["status"], "queued")
         self.assertEqual(
             [j for j in db.list_jobs(dev_slug=self.slug)
-             if j["job_type"] == operations_service.LISTING_REVIEW_JOB], [])
+             if j["job_type"] == "listing_review"], [])
 
 
 class HardGateTest(_Base):

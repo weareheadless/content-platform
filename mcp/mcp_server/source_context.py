@@ -13,7 +13,7 @@ reporting exactly what was not shown. Rendering changes only whitespace and line
 separation plus labels on their own line (`[page 3]`, `[table]`, `[note]`,
 `[...]`), never a character inside a content line, so a quote copied from the
 excerpt is still a contiguous passage of the document's full text once
-`listing_review._normalize_quote` collapses whitespace.
+whitespace is collapsed.
 """
 from __future__ import annotations
 

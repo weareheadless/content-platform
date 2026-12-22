@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import (config, db, extractor, job_service, listing_review,
+from mcp_server import (config, db, extractor, job_service,
                         llm_chain, location_review, wix_content)
 
 _WORKER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run_catalog_jobs.py"
@@ -54,7 +54,6 @@ class ProviderOutageRetryTest(unittest.TestCase):
 
     def test_provider_error_types_are_recognised(self):
         for error in (
-            listing_review.ReviewUnavailable("no provider answered"),
             llm_chain.LLMUnavailable("every provider refused"),
             location_review.ProviderUnavailable("no vision provider"),
             extractor.ProviderUnavailable("no provider answered"),
@@ -66,7 +65,7 @@ class ProviderOutageRetryTest(unittest.TestCase):
         job = job_service.enqueue("full_drive_audit", requested_by="test")
         with mock.patch.object(
                 run_catalog_jobs, "execute",
-                side_effect=listing_review.ReviewUnavailable(
+                side_effect=llm_chain.LLMUnavailable(
                     "no provider answered the copy review: every provider refused")):
             result = run_catalog_jobs.run_once()
 
@@ -115,7 +114,7 @@ class ProviderOutageRetryTest(unittest.TestCase):
         delays = []
         with mock.patch.object(
                 run_catalog_jobs, "execute",
-                side_effect=listing_review.ReviewUnavailable("every provider refused")):
+                side_effect=llm_chain.LLMUnavailable("every provider refused")):
             for attempt in range(1, job_service.MAX_PROVIDER_RETRIES + 1):
                 self._make_ready(job["id"])
                 result = run_catalog_jobs.run_once()

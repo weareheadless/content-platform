@@ -158,7 +158,7 @@ def active_withholding_groups(dev_slug: str | None, *,
     if not candidates:
         return {}
     try:
-        from . import listing_review  # local: avoids an import cycle
+        from . import dispute_corrections
         if documents is None:
             documents = db.get_documents(slug)
         documents_by_id = {
@@ -169,7 +169,7 @@ def active_withholding_groups(dev_slug: str | None, *,
             mapping = db.get_current_drive_mapping(slug) or {}
             mapping_revision = mapping.get("revision")
         if manifest_hash is None:
-            manifest_hash = listing_review.source_manifest_hash(slug)
+            manifest_hash = dispute_corrections.source_manifest_hash(slug)
     except Exception:  # noqa: BLE001 - missing metadata withholds nothing
         return {}
     result: dict[str, dict] = {}

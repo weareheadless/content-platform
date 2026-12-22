@@ -40,6 +40,8 @@ WRITER_VERSION = "wix-es-writer-v10"
 # The slots the SEO values are written into. They are caps, not style: a repaired
 # block is accepted only if it still fits the field it replaces.
 SEO_TITLE_MAX_CHARS = 60
+# Below this many body words an overview is no longer a description.
+MIN_DESCRIPTION_WORDS = 12
 META_MAX_CHARS = 155
 # The collection this schema translates. It was "Recipes" — the retired Editor
 # collection — so even a successful lookup would have pointed at the wrong CMS.
@@ -661,10 +663,6 @@ REQUISITOS:
 CIFRAS APROBADAS (usables tal cual): {supported_facts or 'ninguna suministrada'}
 DATOS FUENTE: {details}{_english_reference(reference)}"""
     writer = generate or _generate
-    # Imported here: `copy_review` reaches back into this module for its section
-    # writer, and only its own floor for a description is needed here.
-    from . import copy_review
-
     evidence = _subject_figures(details, supported_facts)
     value = wix_writer.scrub_property_overview(
         writer(prompt), evidence, view_source=details)
@@ -672,7 +670,7 @@ DATOS FUENTE: {details}{_english_reference(reference)}"""
     # margin. Here the retake exists for one reason: the guard removed so much that the
     # section is no longer a description at all, which is the copy gate's own floor —
     # a legitimately short overview must not cost a second model call.
-    if wix_writer._overview_body_words(value) >= copy_review.MIN_DESCRIPTION_WORDS:
+    if wix_writer._overview_body_words(value) >= MIN_DESCRIPTION_WORDS:
         return value
     # Mostly inventory: write the overview once more before accepting a thin one.
     retake = wix_writer.scrub_property_overview(

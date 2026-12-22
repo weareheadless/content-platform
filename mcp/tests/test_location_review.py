@@ -10,7 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, llm_chain, location_review, listing_review
+from mcp_server import config, db, llm_chain, location_review
 
 
 def _provider(name="opencode"):
@@ -90,7 +90,7 @@ class _Base(unittest.TestCase):
                                return_value=excerpts)
         p2 = mock.patch.object(location_review, "gather_candidates",
                                return_value=candidates)
-        p3 = mock.patch.object(listing_review, "_review_providers",
+        p3 = mock.patch.object(location_review, "_review_providers",
                                return_value=None)
         p1.start(); p2.start(); p3.start()
         self.addCleanup(p1.stop); self.addCleanup(p2.stop); self.addCleanup(p3.stop)

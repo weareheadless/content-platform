@@ -572,7 +572,7 @@ _OMITTED_LEGACY_FIELDS = {
 def _canonical_omitted(name: object) -> str:
     """A review field name in the vocabulary this map answers.
 
-    Mirrors `listing_review._canonical_field_name` — an adapter does not import
+    Mirrors `dispute_corrections.canonical_field_name` — an adapter does not import
     the reviewer — so `structured.zone`, `development.zone` and `payload.zone`
     are one name here exactly as they are there.
     """
