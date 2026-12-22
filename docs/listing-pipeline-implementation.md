@@ -89,6 +89,41 @@ dashboards or services):
    out as the next revision.
 6. **Go-live per site** on owner release: make the listings visible.
 
+### Market-intelligence track (owner, 2026-12-22)
+
+The edge over competitors: per-development sales progress (share sold,
+velocity) and price trends, built from a year of collected price lists.
+Runs beside the drip; AI reads, code computes (§9).
+
+**Two tiers, by cost:**
+
+- **Latest list per development: granular.** Every priced unit with type, area,
+  price and status, as §3 already reads it. A stronger model only where status
+  is shown by colour alone. At most one such read per development per month.
+- **History: trend only.** Per list: per-type min/max price and counts of
+  sold / reserved / available units, read with the cheapest model. Reuse any
+  existing reading of the same content hash at no cost. Never re-read history
+  at unit level.
+
+**Dates.** A historical list is dated by when it was detected: its file's write
+time on disk (basis `detected`). No model call to find a printed date for
+history. The latest list keeps §3's dating.
+
+**Sources of history:** superseded lists still under `mcp_storage` (752 files,
+219 developments, detected 2026-07..12), the older archive in
+`/mnt/storage/reai_documents` (~300, 2025-11..2026-04), and
+`price_sqm_history` readings since 2026-08. Deduplicate by content hash.
+
+**Metrics (code):** share sold per date with its basis (units printed on the
+list, or the project's total units when known); velocity = change in units sold
+per month between dated points; price and price/m² change per unit type. Every
+figure carries as-of date, basis and sample. Fewer than two comparable points:
+no velocity, never a guess. History never sets a current price.
+
+**Order:** (1) inventory, no model; (2) pilot on 10 developments with ≥3 points,
+hand-checked, cost measured; (3) backfill on owner go; (4) serve through the
+delivery spec (listing position block, town pages).
+
 ## 1. The goal
 
 An accurate database of real-estate developments that stays current by itself.
