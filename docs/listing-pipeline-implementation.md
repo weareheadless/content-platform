@@ -550,6 +550,50 @@ Websites:
   (`ingestion_client.RevisionLedger`) and `change_events`; expose them read-only
   to consumers rather than having each site diff the record. No new service.
 
+### Delivery spec (draft 2026-12-22, owner approval pending)
+
+One projection (`ingestion_projection.project_listing(slug, rev, site_id=…)`)
+feeds both sites. Atlas receives it as the ingestion item. Susi receives the
+same values mapped onto the Headless `Listings` columns that
+`susimacdonald-headless/scripts/lib/listing-rows.mjs` reads, which is the only
+mapping the site uses. Empty state is always: field omitted, so the remote value
+is kept, or null, so the site renders no block. Nothing is padded.
+
+| Record (item) | Atlas | Susi `Listings` column | Susi rule |
+| --- | --- | --- | --- |
+| name, `copy.*.title` | title | `title`, `titleEs` | create only |
+| — | — | `slug`, `city`, `saleStatus`, `currency` | create only, never on update (§5.6) |
+| `copy.*.summary` (per site) | Overview | `summary`, `summaryEs` | brief `site_briefs/susimacdonald.json`; written for new rows and empty rows; existing rows only after the owner approves the brief |
+| `copy.*.brief` (per site) | In brief | `metaDescription`, `metaDescriptionEs` | same as summary |
+| long description | — | `description`, `descriptionEs` | unchanged (existing frozen bundle) |
+| `facts.price` | price | `priceFrom`, `priceTo`, `priceShape`, `priceOnRequest`, `priceNote` | converted to the row's pinned currency |
+| `copy.*.notices` | notices | `notice`, `noticeEs` | always |
+| per-m² history | `pricePerSqm`, `priceHistory` | `priceHistory` (per-m² JSON, `price-history.mjs`) | existing `_price_history_field`, unchanged |
+| `propertyTypes`, `bedroomsMin/Max`, `bathrooms` | facts | `propertyTypes`, `bedsFrom`, `bedsTo`, `baths` | omitted when null |
+| `lat`, `lng`, `locationPrecision` | location | `latitude`, `longitude`, `address` | written only when `exact` |
+| `neighbourhoodSlug` | neighbourhood | `neighbourhood` (name) | only when resolved |
+| `media`, `coverIndex` | media, cover | `heroImage`, `gallery` (media objects) | cover first |
+| — | — | `warning`, `warningEs` | editorial; the drip never writes them |
+| new item | — | `published: false` | hidden until go-live |
+
+Later slots (null now, filled by an ordinary revision): operating costs, area
+split, private/shared feature, waterfront kind, finishes.
+
+**Market figures on a listing** (numbers only, `mcp_server/market_position.py`):
+
+- `salesProgress`: sold share, units printed, sold, as-of date. Uses
+  whole-project lists only (`covers_whole`) and lists that state status per unit.
+  A change is shown only when it compares two lists at least 182 days apart with
+  the same inventory (within 5%) and moves by at least 3 units and 5 points.
+  Not sent when the newest list is over 180 days old; a list whose sold count
+  exceeds its printed units is not used. First run (2026-12-22): 75 sendable,
+  0 changes yet (history starts mid-2026, so changes appear from early 2027).
+- `position`: per unit type, price/m² against the town median for the same type
+  and currency. Shown only with a cohort of at least 5 other developments, and
+  flagged indicative when the own list or most of the cohort is over 90 days old.
+- Both need a contract field on Atlas (platform lead) and a column on Susi.
+  Until then they are computed and reported, not sent.
+
 ## 9. Working rules for the implementing AI
 
 ### The trap to stay out of (owner, 2026-12-20)

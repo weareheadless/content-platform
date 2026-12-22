@@ -276,6 +276,26 @@ def _validate_mode(mode: Any) -> str:
     return mode
 
 
+# Legacy Atlas fields the owner agreed may go empty when an MCP item adopts an
+# existing row (freshness and editorial fields, the free-text town and the
+# neighbourhood name). Clearing anything else is unclean and holds the item.
+ADOPT_CLEARABLE = frozenset({
+    "freshness", "freshness_as_of", "memo", "rating", "verdict", "town", "neighbourhood",
+})
+
+
+def warnings_acceptable(warnings: Any) -> bool:
+    """True for no warnings, or only adopt-clears of the agreed legacy fields."""
+    if not isinstance(warnings, list):
+        return False
+    for warning in warnings:
+        code, _, fields = str(warning).partition(":")
+        names = {name.strip() for name in fields.split(",") if name.strip()}
+        if code != "field_cleared_on_adopt" or not names or not names <= ADOPT_CLEARABLE:
+            return False
+    return True
+
+
 def _validate_item_identity(item: Any) -> dict:
     if not isinstance(item, dict):
         raise ValidationError("each item must be an object")
@@ -824,7 +844,8 @@ class IngestionClient:
             media = item.get("media", []) + item.get("constructionUpdates", [])
             decisions = result.get("media", [])
             if (item.get("withdrawn") or result.get("externalId") != item["externalId"]
-                    or result.get("outcome") != "accepted" or result.get("warnings") != []
+                    or result.get("outcome") != "accepted"
+                    or not warnings_acceptable(result.get("warnings"))
                     or result.get("reason") or result.get("wouldWriteRevision") != item["revision"]
                     or result.get("semanticHash") != semantic_item_hash(item)
                     or sorted(m["sha256"] for m in media) != sorted(m["sha256"] for m in decisions)

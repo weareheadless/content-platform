@@ -32,7 +32,8 @@ def verify_origin(row):
             raise ValueError("served_evidence_mismatch")
 
 
-def preview(slug, *, ledger=None, withdraw=False, replacement=None):
+def preview(slug, *, ledger=None, withdraw=False, replacement=None,
+            site_id=None, write_text=True):
     previous = ledger.current(slug) if ledger is not None else None
     revision = previous["revision"] if previous else 1
     if withdraw:
@@ -48,7 +49,21 @@ def preview(slug, *, ledger=None, withdraw=False, replacement=None):
         manifest = atlas_media.build_media(rows)
         for row in manifest["media"] + manifest["constructionUpdates"]:
             verify_origin(row)
-        result = ingestion_projection.project_listing(slug, revision, media=manifest)
+        if site_id is not None and write_text:
+            from . import site_text
+            first = ingestion_projection.project_listing(slug, revision)
+            first_item = first.get("item") if isinstance(first, dict) else None
+            first_item = first_item if isinstance(first_item, dict) else {}
+            copy_en = ((first_item.get("copy") or {}).get("en") or {})
+            name = copy_en.get("title") or dev.get("name") or slug
+            facts = first_item.get("facts") if isinstance(first_item.get("facts"), dict) else {}
+            if site_text.frozen_site_text(slug, name, facts, site_id) is None:
+                site_text.write_site_text(slug, name, facts, site_id)
+        if site_id is None:
+            result = ingestion_projection.project_listing(slug, revision, media=manifest)
+        else:
+            result = ingestion_projection.project_listing(
+                slug, revision, media=manifest, site_id=site_id)
         result["media_gaps"] = gaps
     item = result["item"]
     changed = not previous or ingestion_client.semantic_item_hash(item) != previous["semantic_hash"]

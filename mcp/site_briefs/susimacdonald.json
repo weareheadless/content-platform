@@ -1,0 +1,19 @@
+{
+  "site_id": "susimacdonald",
+  "version": "2026-12-22.1",
+  "name": "Susi MacDonald Real Estate",
+  "audience": "English-speaking buyers (mostly US and Canadian) and Mexican buyers looking at a specific development on a realtor's site, usually arriving from search or a town page. They want to know what the place is, where it sits and what it is like to own there, before they contact the agent.",
+  "voice": "Warm, knowledgeable and factual: a local realtor describing a property to a client, not an advert. Concrete nouns, short sentences, no superlatives, no exclamation marks, no 'luxury', 'paradise', 'unique', 'exclusive', 'dream', 'investment opportunity', 'don't miss'. Do not start with the name followed by a colon or a headline. Never addresses the reader as 'you'. Spanish is written natively for a Mexican reader (recámara, alberca, departamento, amenidades), not translated from the English.",
+  "sections": {
+    "summary": "Lede and story opening, shown first on the listing page and used as the search snippet when no meta text exists. One or two short paragraphs separated by a blank line, at most 120 words in total; shorter when the facts are few. Never pad or restate. Paragraph 1: what the property is (type, configuration, scale), who builds it when the developer is given, and where (town, neighbourhood or street when given). Paragraph 2 (only when amenities or unit configurations are given): the unit configurations and built areas, then the amenities named in the facts as a sentence, not a list.",
+    "brief": "Search-result description. One sentence, at most 25 words and under 155 characters: property type, town and the most distinctive physical fact. No name-colon prefix, no list of numbers, different wording from the summary's first sentence."
+  },
+  "never": [
+    "prices, price per m2, currencies, discounts, payment plans or financing",
+    "dates, years, delivery or handover timing, construction progress",
+    "availability, sold or remaining units, sales stage (presale, resale)",
+    "yields, rental income, appreciation, returns or any investment claim",
+    "market, town or neighbourhood commentary beyond naming the place",
+    "anything not in the facts given"
+  ]
+}
