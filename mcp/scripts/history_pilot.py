@@ -30,6 +30,24 @@ def image_data(path):
     return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
 
 
+def pptx_text(path):
+    """Slide text in slide order; a pptx is a zip, never send its bytes."""
+    import re
+    import zipfile
+    from xml.etree import ElementTree
+    ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    with zipfile.ZipFile(path) as z:
+        names = sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                       key=lambda n: int(re.search(r"(\d+)\.xml$", n).group(1)))
+        slides = []
+        for i, name in enumerate(names, 1):
+            root = ElementTree.fromstring(z.read(name))
+            rows = [" ".join(t.text or "" for t in p.iter(ns + "t")).strip()
+                    for p in root.iter(ns + "p")]
+            slides.append(f"--- slide {i}\n" + "\n".join(r for r in rows if r))
+    return "\n".join(slides)
+
+
 def read_file(row):
     path = Path(row["path"])
     ext = path.suffix.lower()
@@ -53,6 +71,9 @@ def read_file(row):
             text = None
     elif ext in (".jpg", ".jpeg", ".webp"):
         content.append({"type": "image_url", "image_url": {"url": image_data(path)}})
+    elif ext == ".pptx":
+        text = pptx_text(path)
+        content.append({"type": "text", "text": text})
     else:
         text = path.read_text(errors="replace")
         content.append({"type": "text", "text": text})
