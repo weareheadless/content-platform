@@ -407,6 +407,50 @@ defer reader expansion and website work. This list authorizes no new reads.
   notary %) are not read from developers' documents and belong to the consumer's
   estimate, labelled as an estimate with its own source.
 
+**Listing pages, market intelligence and text (owner, 2026-12-21).** Replaces
+`listing-content-architecture.md` §8.1/§8.4 and the runbook's one frozen copy
+per listing where they disagree.
+
+A page is assembled from independent parts, each refreshed on its own
+schedule, so one update never regenerates everything:
+
+| Part | Source | Refresh | Shown where |
+| --- | --- | --- | --- |
+| Listing facts | the record (§3) | when a source document changes | listing |
+| Listing position | computed by MCP, no model: price/m² vs town median for the same unit type, quartile, cohort size, date | when its price or the cohort changes | listing |
+| Market narrative | weekly city report | weekly | town page only |
+| Developer profile | developer research (step 6b) | monthly | developer page only |
+| Listing text | written per site from the listing facts and developer facts | when those facts change | listing |
+| Town/developer page text | written per site from the report or profile | when the report or profile changes | town or developer page |
+
+Rules:
+
+1. **Market intelligence is never repeated on listing pages.** The narrative
+   (market state, trends, tailwinds/headwinds, neighbourhoods, town price
+   ranges, coverage) lives once per site on the town page; the developer profile
+   on the developer page. A listing shows only its computed position, the date of
+   its price list, and links to its town and developer pages.
+2. **The position is numbers, not prose:** figures, band, cohort size and date,
+   with at most one short framing sentence worded per site. A fixed sentence with
+   changed digits is duplicate content.
+3. **Shown only when the data supports it.** A cohort figure or town price figure
+   appears only when its sample meets a minimum size and is current (thresholds
+   set in the delivery spec). Otherwise the block is absent, never padded.
+4. **Listing text never states prices, dates, availability or yields.** Those
+   are rendered from fields, so a price change is a field update, not a rewrite.
+   The weekly report is not an input to listing text.
+5. **Text is per site.** Facts are shared; paragraphs are not. Each site has a
+   brief (voice, audience, length, sections) as configuration, not code. Text is
+   checked against the same verified facts and frozen per listing and per site.
+6. **Websites only read.** MCP computes positions and town figures; no site
+   computes its own.
+
+Before the first live drip, the delivery spec fixes every field (level, served
+now or later, empty state), the slots for later fields (operating costs, area
+split, private/shared, waterfront kind, finishes), the position and link
+fields, and the matching Susi collection columns, so filling them later is an
+ordinary revision, not a resync.
+
 Websites:
 
 - Websites read the record and never compute their own facts or prices.
