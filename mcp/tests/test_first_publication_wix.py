@@ -146,7 +146,6 @@ class _FirstPublicationTest(unittest.TestCase):
                 ("WIX_SYNC_ENABLED", True),
                 ("WIX_API_KEY", "test-key"),
                 ("WIX_HEADLESS_ENABLED", True),
-                ("WIX_SPANISH_ENABLED", False),
                 ("WIX_LISTINGS_SITE_ID", SITE_ID),
                 ("WIX_LISTINGS_COLLECTION", COLLECTION),
                 ("WIX_HEADLESS_SITE_ID", SITE_ID),

@@ -23,7 +23,7 @@ import requests
 
 from . import (catalog, config, currency as currency_module, db, facts,
                freshness as freshness_module, links, normalize, rental_listing,
-               wix_content, wix_translation)
+               wix_content)
 
 log = logging.getLogger(__name__)
 
@@ -1284,22 +1284,6 @@ def preview(dev_slug: str) -> dict:
     payload = _rental_payload(dev, catalog.build_payload(dev))
     generated_content = wix_content.get_or_generate(dev, payload)
     fields = listing_field_map()(dev, payload, generated_content=generated_content)
-    spanish_preview = None
-    if config.WIX_SPANISH_ENABLED:
-        try:
-            spanish_content = wix_translation.get_or_generate(
-                dev, payload, generated=generated_content,
-            )
-            spanish_preview = {
-                "locale": config.WIX_SPANISH_LOCALE,
-                "fields": wix_translation.translation_fields(
-                    fields, spanish_content,
-                    source=wix_content.legacy_source_payload(dev, payload),
-                ),
-            }
-        except wix_translation.WixTranslationError as exc:
-            spanish_preview = {"locale": config.WIX_SPANISH_LOCALE,
-                               "error": str(exc)}
     link = db.get_wix_link(dev_slug)
     return {
         "dev_slug": dev_slug,
@@ -1315,7 +1299,6 @@ def preview(dev_slug: str) -> dict:
         "last_sync_error": link.get("last_sync_error") if link else None,
         "field_count": len(fields),
         "fields": fields,
-        "spanish": spanish_preview,
         "content_generation": "legacy_writer_mcp_source_adapter",
         "media_images_available": len(payload.get("gallery") or []),
         "document_links_available": sum(
@@ -2469,27 +2452,6 @@ def sync_development(dev_slug: str, *, confirmation: str,
         dev, payload, generated_content=generated_content,
         omitted=omitted_fields,
     )
-    # Spanish copy is generated before the CMS write so a writer failure aborts
-    # the sync instead of leaving an English-only item live on a bilingual site.
-    # An approved bundle carries its own Spanish: it is what the copy gate read
-    # and approved, so a later writer-version bump must not regenerate it behind
-    # that approval. Only a sync with no approved bundle generates here.
-    spanish_content = None
-    if config.WIX_SPANISH_ENABLED and not expiry_only:
-        frozen_spanish = (
-            generated_content.get("es")
-            if isinstance(generated_content_override, dict) else None
-        )
-        if isinstance(frozen_spanish, dict) and any(
-            str(frozen_spanish.get(key) or "").strip()
-            for key in ("seo_title", "meta_description", "intro_html",
-                        "description_html", "amenities_html", "price_display")
-        ):
-            spanish_content = frozen_spanish
-        else:
-            spanish_content = wix_translation.get_or_generate(
-                dev, payload, generated=generated_content,
-            )
     headers = _headers()
     # Importing a photo uploads it to the consumer's media manager, which is a
     # write. A dry-run mapping of a held target therefore reports the source
@@ -2772,22 +2734,9 @@ def sync_development(dev_slug: str, *, confirmation: str,
         except Exception:  # noqa: BLE001 - a receipt must not fail a live write
             log.warning("Wix receipt not recorded for %s", dev_slug, exc_info=True)
 
-    spanish = None
-    if spanish_content is not None:
-        # The English item is already live, so a Spanish write failure is
-        # reported on the result instead of failing an otherwise complete sync.
-        try:
-            spanish = wix_translation.sync_translation(
-                dev, payload, item_id, fields=fields, content=spanish_content,
-            )
-        except wix_translation.WixTranslationError as exc:
-            log.warning("Spanish Wix copy was not written for %s: %s", dev_slug, exc)
-            spanish = {"status": "failed", "locale": config.WIX_SPANISH_LOCALE,
-                       "error": str(exc)}
     return {"status": "succeeded", "action": action, "item_id": item_id,
             "published": not is_draft, "draft": is_draft,
             "fields_written": len(fields), "images_imported_or_reused": len(gallery),
             "identity_pinned": _pin_link_values(identity),
             "receipt_id": (receipt or {}).get("id"),
-            "payload_source": "approved_publication" if payload_approved else "extracted_on_read",
-            "spanish": spanish}
+            "payload_source": "approved_publication" if payload_approved else "extracted_on_read"}

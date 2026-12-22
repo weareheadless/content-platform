@@ -81,7 +81,6 @@ class _HoldTest(unittest.TestCase):
                 ("WIX_SYNC_ENABLED", True),
                 ("WIX_API_KEY", "test-key"),
                 ("WIX_HEADLESS_ENABLED", False),
-                ("WIX_SPANISH_ENABLED", False),
                 ("WIX_LISTINGS_SITE_ID", SITE_ID),
                 ("WIX_LISTINGS_COLLECTION", COLLECTION),
                 ("WIX_SITE_ID", SITE_ID),
@@ -330,27 +329,6 @@ class QueuedWorkTest(_HoldTest):
         self.assertEqual(wix["status"], "held")
         self.assertEqual(self.obligation(revision["id"])["state"], "held")
         self.assertEqual(self.wix_jobs(), [])
-
-
-class DirectScriptTest(_HoldTest):
-    """A script that writes the CMS directly honours the same hold."""
-
-    def test_the_spanish_backfill_refuses_a_held_consumer(self):
-        import sys
-
-        script = (Path(__file__).resolve().parent.parent / "scripts"
-                  / "backfill_wix_spanish.py")
-        spec = importlib.util.spec_from_file_location("backfill_wix_spanish_hold",
-                                                     script)
-        backfill = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(backfill)
-        self.hold()
-        with self.wix_config(), \
-             mock.patch.object(sys, "argv", ["backfill_wix_spanish.py"]), \
-             mock.patch.object(wix_service, "_request") as request:
-            code = backfill.main()
-        self.assertEqual(code, 2)
-        request.assert_not_called()
 
 
 class ReleaseTest(_HoldTest):

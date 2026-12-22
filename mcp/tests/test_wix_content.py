@@ -628,7 +628,6 @@ class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
 
 
     def test_studio_beside_only_three_bedroom_villas_does_not_invent_a_range(self):
-        from mcp_server import wix_translation
         dev = {"name": "Villas IICH", "property_type": "Casas"}
         source = {
             "development_name": "Villas IICH", "city": "Tulum",
@@ -646,12 +645,8 @@ class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
                          "subject_kind": "development"},
             include_financial=False)
         self.assertIn("Layout:</strong> Studio, 3 Bedrooms", specs)
-        es_specs = wix_translation._spanish_specs_section(
-            source, {"structured": {"unit_types": source["unit_types"]}}, None)
-        self.assertIn("Distribución:</strong> Estudio, 3 recámaras", es_specs)
 
     def test_commercial_local_is_kept_in_the_layout_specs(self):
-        from mcp_server import wix_translation
         source = {
             "development_name": "Musa del Puerto", "city": "Puerto Morelos",
             "listing_type": "Presale",
@@ -662,12 +657,8 @@ class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
                          "subject_kind": "development"},
             include_financial=False)
         self.assertIn("Layout:</strong> Loft, 1–3 Bedrooms, Commercial Unit", specs)
-        es_specs = wix_translation._spanish_specs_section(
-            source, {"structured": {"unit_types": source["unit_types"]}}, None)
-        self.assertIn("Distribución:</strong> Loft, 1-3 recámaras, Local comercial", es_specs)
 
     def test_villa_inventory_uses_villa_type_in_titles_and_meta(self):
-        from mcp_server import wix_translation
         dev = {"name": "Bespoke", "property_type": "Condo"}
         source = {
             "development_name": "Bespoke", "city": "Tankah",
@@ -675,8 +666,6 @@ class DiscreteLayoutAndVillaTypeTest(unittest.TestCase):
         }
         self.assertIn("Villa in Tankah", wix_content._seo_title(dev, source))
         self.assertIn("presale villa in Tankah", wix_content._seo_meta(dev, source))
-        self.assertEqual(wix_translation._spanish_seo_title(source, dev),
-                         "Bespoke | Villa en Tankah")
 
 
 

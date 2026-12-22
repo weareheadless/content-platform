@@ -85,10 +85,10 @@ _DOCUMENT_VOICE_RE = re.compile(
     r"|\baccording\s+to\b"
     r"|\bper\s+the\s+(?:source|document|brochure|list)\b"
     r"|\b(?:lista\s+de\s+precios|hoja\s+de\s+c[aá]lculo|folleto)\b"
-    # Spanish vocabulary for the same rule. `wix_translation` reuses this guard on
-    # the /es overview, and "el documento" / "según el folleto" is the same defect
-    # as "the document" / "according to the brochure". None of these alternatives
-    # can match English prose, so the English path is unchanged.
+    # Spanish vocabulary for the same rule: "el documento" / "según el folleto"
+    # is the same defect as "the document" / "according to the brochure". None
+    # of these alternatives can match English prose, so the English path is
+    # unchanged.
     r"|\b(?:el|este|ese|dicho|mismo|nuestro)\s+"
     r"(?:documento|archivo|pdf|folleto|listado)\b"
     r"|\bseg[uú]n\s+(?:el|la|los|las)\b"
@@ -122,8 +122,8 @@ _CURRENCY_RE = re.compile(
 )
 
 # Discount tables and payment arithmetic are never description material. The
-# Spanish terms are the same rule for the /es overview (`wix_translation` reuses
-# this guard); "apartado" is the local word for a reservation deposit.
+# Spanish terms are the same rule for Spanish prose; "apartado" is the local word
+# for a reservation deposit.
 _PERCENT_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*%")
 _FINANCING_RE = re.compile(
     r"(?i)\b(?:down\s+payment|reservation\s+deposit|monthly\s+instal?ments?|"

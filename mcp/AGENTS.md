@@ -177,11 +177,8 @@ The rules are in `../docs/ARCHITECTURE.md` §5.3. The operator-facing points:
   `currency`. They are written once on create and read from the remote item on
   update.
 - Spanish is written to row columns (`titleEs`, `summaryEs`, `descriptionEs`,
-  `metaDescriptionEs`, `noticeEs`, `warningEs`). When `WIX_SPANISH_ENABLED` is
-  set, the sync still attempts a Translation Manager write
-  (`wix_translation.sync_translation`) and reports its failure on the result
-  without failing the sync; the site does not read that content. Do not create
-  a second CMS item per locale.
+  `metaDescriptionEs`, `noticeEs`, `warningEs`) from the frozen bundle; the
+  Translation Manager is not used. Do not create a second CMS item per locale.
 - Media: `heroImage` (first curated photo) and `gallery`, both media objects
   from `_media_descriptor`; bare URL strings render nothing. Image titles are an
   empty string, never `null`. Files go in the Media Manager folder of the

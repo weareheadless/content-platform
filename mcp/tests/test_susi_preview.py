@@ -11,7 +11,6 @@ from unittest import mock
 
 from mcp_server import (
     db, llm_chain, site_text, susi_preview, wix_content, wix_service,
-    wix_translation,
 )
 
 
@@ -424,7 +423,6 @@ class SusiPreviewTests(unittest.TestCase):
                                return_value=payload), \
              mock.patch.object(wix_service.config, "WIX_API_KEY", "test-key"), \
              mock.patch.object(wix_service.config, "WIX_HEADLESS_ENABLED", True), \
-             mock.patch.object(wix_service.config, "WIX_SPANISH_ENABLED", False), \
              mock.patch.object(wix_service.config, "WIX_LISTINGS_SITE_ID", "site-1"), \
              mock.patch.object(wix_service.config, "WIX_LISTINGS_COLLECTION", "Listings"), \
              mock.patch.object(wix_service, "sync_blockers", return_value=[]), \
@@ -479,14 +477,13 @@ class SusiPreviewTests(unittest.TestCase):
         mocks = []
         with mock.patch.object(llm_chain, "chain", raising) as m0, \
              mock.patch.object(wix_content, "get_or_generate", raising) as m1, \
-             mock.patch.object(wix_translation, "get_or_generate", raising) as m2, \
              mock.patch.object(wix_service.requests, "get", raising) as m3, \
              mock.patch.object(wix_service.requests, "post", raising) as m4, \
              mock.patch.object(wix_service.requests, "put", raising) as m5, \
              mock.patch.object(wix_service.requests, "patch", raising) as m6, \
              mock.patch.object(susi_preview.catalog, "build_payload",
                                return_value=payload):
-            mocks = [m0, m1, m2, m3, m4, m5, m6]
+            mocks = [m0, m1, m3, m4, m5, m6]
             result = susi_preview.preview_all(
                 snapshot_path=snapshot, conn=self.conn,
             )
