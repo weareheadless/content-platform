@@ -471,7 +471,11 @@ def _all_price_candidates(slug: str, today: date) -> list[dict]:
 # Owner D2 (2026-12-22): every listing publishes with a code-computed confidence
 # score instead of being held for a missing fact. The levels and thresholds are
 # read_write_check.compute_confidence's, fed from the projected facts.
+SOURCE_EXPIRED = "source_expired_not_shared"
+SOURCE_EXPIRED_REASON = "source no longer shared"
+
 _CONFIDENCE_REASONS_ES = {
+    SOURCE_EXPIRED_REASON: "la fuente ya no se comparte",
     "price display missing": "sin precio publicado",
     "fewer than 2 of size_m2, bedrooms, delivery verified":
         "menos de 2 de superficie, recámaras y entrega verificados",
@@ -480,6 +484,14 @@ _CONFIDENCE_REASONS_ES = {
     "availability not stated": "disponibilidad no indicada",
     "no current price list": "sin lista de precios vigente",
 }
+
+
+def expired_confidence(confidence: dict) -> dict:
+    """An expired source's confidence: low, and the expiry is the first reason."""
+    reasons = [SOURCE_EXPIRED_REASON] + [
+        r for r in (confidence or {}).get("reasons") or [] if r != SOURCE_EXPIRED_REASON]
+    return {**(confidence or {}), "level": "low", "reasons": reasons[:5],
+            "reasonsEs": [_CONFIDENCE_REASONS_ES.get(r, r) for r in reasons[:5]]}
 
 
 def listing_confidence(facts: dict, *, today: date | None = None) -> dict:
@@ -894,24 +906,59 @@ def project_listing(
         "pricePerSqm": _price_per_sqm(groups, price_currency),
         "updatedFromSourceAt": updated_from_source_at,
     }
+    # An expired source (the developer stopped sharing: the Drive folder no
+    # longer answers, or it left the root crawl) states no current price or
+    # availability, the same rule the Susi row follows (`freshness`,
+    # owner 2026-12-22). Everything priced is withheld with the reason; the
+    # descriptive facts stay, and the confidence says why it is low.
+    from . import freshness as freshness_module
+    source_freshness = freshness_module.state_for(slug)
+    source_expired = (
+        source_freshness.get("state") == freshness_module.EXPIRED
+        and source_freshness.get("source_state") in {"stale", "unreachable"})
+    def expire(field):
+        # The expiry is the reason, even where another one was recorded first.
+        for entry in missing:
+            if entry["field"] == field:
+                entry["reason"] = SOURCE_EXPIRED
+                return
+        miss(field, SOURCE_EXPIRED)
+
+    if source_expired:
+        for key in ("from", "to", "currency", "sheetDateMin", "sheetDateMax",
+                    "sheetDateBasis"):
+            facts["price"][key] = None
+            expire(f"facts.price.{key}")
+        facts["price"]["unitInventory"] = []
+        expire("facts.price.unitInventory")
+        for key in ("availability", "priceHistory", "pricePerSqm"):
+            facts[key] = None
+            expire(f"facts.{key}")
     # Market numbers (contract 924ffbb0): sent as computed, omitted (null) when
     # stale or below threshold, with the reason recorded.
     from . import market_position
     market_conn = db.get_conn()
-    facts["salesProgress"] = market_position.wire_sales_progress(
-        market_position.sales_progress(market_conn, slug, today=today_value))
-    if facts["salesProgress"] is None:
-        miss("facts.salesProgress", "no_current_whole_project_list")
-    facts["pricePosition"] = market_position.wire_price_position(
-        market_position.price_position(
-            slug, market_position.cohort_for(market_conn, today=today_value)))
-    if facts["pricePosition"] is None:
-        miss("facts.pricePosition", "no_cohort_of_5_or_no_price_per_sqm")
+    if source_expired:
+        facts["salesProgress"] = facts["pricePosition"] = None
+        expire("facts.salesProgress")
+        expire("facts.pricePosition")
+    else:
+        facts["salesProgress"] = market_position.wire_sales_progress(
+            market_position.sales_progress(market_conn, slug, today=today_value))
+        if facts["salesProgress"] is None:
+            miss("facts.salesProgress", "no_current_whole_project_list")
+        facts["pricePosition"] = market_position.wire_price_position(
+            market_position.price_position(
+                slug, market_position.cohort_for(market_conn, today=today_value)))
+        if facts["pricePosition"] is None:
+            miss("facts.pricePosition", "no_cohort_of_5_or_no_price_per_sqm")
     confidence = listing_confidence(facts, today=today_value)
+    if source_expired:
+        confidence = expired_confidence(confidence)
     facts["confidence"] = confidence if confidence.get("sourcesNewest") else None
     if facts["confidence"] is None:
         miss("facts.confidence", "no_dated_source")
-    if facts["pricePerSqm"] is None:
+    if facts["pricePerSqm"] is None and not source_expired:
         miss("facts.pricePerSqm", "no_priced_unit_with_area")
     if site_id is not None:
         from . import site_text

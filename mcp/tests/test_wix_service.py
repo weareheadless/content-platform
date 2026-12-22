@@ -1083,6 +1083,40 @@ class AutomaticWixUpdateTest(unittest.TestCase):
         self.assertEqual(self.save_link.call_args.kwargs["item_id"], "item-1")
         self.assertEqual(self.save_link.call_args.kwargs["link_state"], "linked")
 
+    def test_an_expired_source_without_a_publication_writes_only_the_expiry(self):
+        """D4: price, notice and confidence change; every other live field stays."""
+        expired = {"state": wix_service.freshness_module.EXPIRED, "as_of": "2026-12-05",
+                   "source_state": "unreachable", "verdict_allowed": False,
+                   "text": "x", "text_es": "y"}
+        live = self.remote_item(description="<p>Live text</p>", priceFrom=250000,
+                                priceOnRequest=False, bedsFrom=2, summaryEs="<p>ES</p>")
+        with mock.patch.object(wix_service.config, "WIX_HEADLESS_ENABLED", True), \
+             mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
+             mock.patch.object(wix_service.db, "get_latest_publication_revision",
+                               return_value=None), \
+             mock.patch.object(wix_service.db, "get_current_drive_mapping",
+                               return_value=None), \
+             mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=expired), \
+             mock.patch.object(wix_service, "_listing_confidence_fields",
+                               return_value={"confidence": "low"}), \
+             mock.patch.object(wix_service, "_request", side_effect=[
+                 live, live, {"dataItems": [live["dataItem"]]},
+             ]) as request:
+            self.assertEqual(wix_service.sync_blockers(self.DEV["slug"]), [])
+            self.sync()
+        self.generate.assert_not_called()
+        self.gallery_items.assert_not_called()
+        puts = [call for call in request.call_args_list
+                if call.args[0] is wix_service.requests.put]
+        self.assertEqual(len(puts), 1)
+        data = puts[0].kwargs["json"]["dataItem"]["data"]
+        self.assertEqual(data["description"], "<p>Live text</p>")
+        self.assertEqual(data["bedsFrom"], 2)
+        self.assertEqual(data["summaryEs"], "<p>ES</p>")
+        self.assertIsNone(data["priceFrom"])
+        self.assertEqual(data["confidence"], "low")
+
     def test_a_missing_link_is_blocked_without_a_lookup_or_a_create(self):
         with mock.patch.object(wix_service.db, "get_wix_link", return_value=None), \
              mock.patch.object(wix_service, "_request") as request:

@@ -102,6 +102,27 @@ then fixes the cause.
   published rows get fact updates once the write preview shows zero defects. New
   Susi rows go in as `published:false` until go-live. Existing Susi text is
   kept, and new text fills only empty rows (§8).
+- **D4 A Drive folder that 404s means the listing is expired** (owner,
+  2026-12-22). When the developer takes a folder down, they have stopped
+  sharing it. Once the scan's failure threshold is passed
+  (`drive_scan_state.source_health='unreachable'`, 3 consecutive failures),
+  `freshness.state_for` returns `expired` with `source_state: unreachable`. The
+  same route already applies to a development that left the root crawl
+  (`development_source_state='stale'`).
+  - Susi: a price on request, plus the expired notice in both languages.
+  - Atlas: price, unit inventory, availability, price history, price per m²,
+    sales progress and price position are all null, with the reason
+    `source_expired_not_shared`. Confidence is `low`, and the first reason is
+    "source no longer shared".
+  - Descriptive facts stay. The listing is not withdrawn or deleted.
+  - A live Susi row whose source expired is updated even without a current
+    mapping or an approved MCP publication. Without a publication, the write is
+    limited to `wix_service.EXPIRY_FIELDS` (price, notice, confidence), merged
+    over the live row. No gallery import and no text. A create stays blocked.
+  - The Susi drip skips the text writer for a row whose text fields are all
+    filled. New text only fills empty fields, so no model call is needed.
+  - The drip sends expired live rows first as changes and expired new rows last.
+  - The first complete scan reverses the expiry by itself.
 
 **Work, in order** (each step has a done-check):
 

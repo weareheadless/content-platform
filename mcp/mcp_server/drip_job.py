@@ -63,6 +63,18 @@ def _is_rental(row):
                               "long term rental", "short term rental"})
 
 
+def _source_expired_slugs(conn):
+    """Developments whose source stopped sharing (`freshness` expiry by source)."""
+    expired = set()
+    for sql in ("SELECT dev_slug FROM drive_scan_state WHERE source_health='unreachable'",
+                "SELECT dev_slug FROM development_source_state WHERE state='stale'"):
+        try:
+            expired.update(str(row[0]) for row in conn.execute(sql).fetchall())
+        except Exception:
+            continue
+    return expired
+
+
 def _media_rank(conn, slug):
     """Local media/cover rank for deterministic new-candidate ordering."""
     rows, _gaps = drip_evidence.manifest_rows(conn, slug)
@@ -455,7 +467,11 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
             change_candidates.append((current, slug))
 
     # Deterministic order within each class.
+    # A listing whose source just expired goes first: until it is updated the
+    # site shows a price nobody can stand behind (owner 2026-12-22).
+    expired = _source_expired_slugs(conn)
     change_candidates.sort(key=lambda pair: (
+        0 if pair[1] in expired else 1,
         pair[0].get("revision") or 0,
         pair[0].get("recorded_at") or "",
         pair[1],
@@ -463,9 +479,11 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
     ranked_new = []
     for slug in new_slugs:
         media_count, has_cover = _media_rank(conn, slug)
-        ranked_new.append((-media_count, 0 if has_cover else 1, slug))
+        # A new listing whose source has expired has no price to offer: last.
+        ranked_new.append((1 if slug in expired else 0, -media_count,
+                           0 if has_cover else 1, slug))
     ranked_new.sort()
-    ranked_new_slugs = [entry[2] for entry in ranked_new]
+    ranked_new_slugs = [entry[-1] for entry in ranked_new]
 
     selected = []
     sent_today = _sent_today(ledger, day)
@@ -781,6 +799,17 @@ def _susi_text_complete(frozen):
     return True
 
 
+_SUSI_TEXT_FIELDS = ("summary", "description", "metaDescription",
+                     "summaryEs", "descriptionEs", "metaDescriptionEs")
+
+
+def _susi_remote_text_complete(remote_data):
+    """True when the live row already has every text field filled."""
+    if not isinstance(remote_data, dict) or not remote_data:
+        return False
+    return all(not _susi_empty(remote_data.get(key)) for key in _SUSI_TEXT_FIELDS)
+
+
 def _susi_text_for(slug, conn, write_text):
     """Return (frozen_site_text, name) for the site, writing missing text."""
     from . import site_text, susi_preview
@@ -962,7 +991,11 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         else:
             new_slugs.append(slug)
 
+    # A listing whose source just expired goes first: until it is updated the
+    # site shows a price nobody can stand behind (owner 2026-12-22).
+    expired = _source_expired_slugs(conn)
     change_candidates.sort(key=lambda pair: (
+        0 if pair[1] in expired else 1,
         (pair[0] or {}).get("revision") or 0,
         (pair[0] or {}).get("recorded_at") or "",
         pair[1],
@@ -970,9 +1003,11 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
     ranked_new = []
     for slug in new_slugs:
         media_count, has_cover = _media_rank(conn, slug)
-        ranked_new.append((-media_count, 0 if has_cover else 1, slug))
+        # A new listing whose source has expired has no price to offer: last.
+        ranked_new.append((1 if slug in expired else 0, -media_count,
+                           0 if has_cover else 1, slug))
     ranked_new.sort()
-    ranked_new_slugs = [entry[2] for entry in ranked_new]
+    ranked_new_slugs = [entry[-1] for entry in ranked_new]
 
     delta_change = max(0, int(effective_limits.get("change", 0)))
     delta_new = max(0, int(effective_limits.get("new", 0)))
@@ -1028,18 +1063,31 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         counts[cls]["selected"] += 1
         report_items.append(entry)
 
-        try:
-            frozen, name = _susi_text_for(slug, conn, write_text)
-        except Exception as exc:  # noqa: BLE001 - model/unavailable hold
-            entry["outcome"] = "held_incomplete"
-            entry["held_reason"] = f"site_text unavailable: {exc}"
-            continue
-        if not _susi_text_complete(frozen):
-            entry["outcome"] = "held_incomplete"
-            entry["held_reason"] = (
-                "site_text_missing" if frozen is None
-                else "site_text incomplete for site")
-            continue
+        link = _susi_listing_link(slug)
+        remote_view = None
+        if link is not None and link.get("item_id"):
+            remote_view = remote_by_id.get(str(link["item_id"]))
+        remote_data = remote_view.get("current") if remote_view else {}
+
+        if _susi_remote_text_complete(remote_data):
+            # New text only fills empty fields (D3), so a row whose text is all
+            # there needs none: no model call, and a fact update (an expired
+            # source above all) is not held behind a text writer.
+            frozen = {}
+            name = str((db.get_development(slug) or {}).get("name") or slug).strip()
+        else:
+            try:
+                frozen, name = _susi_text_for(slug, conn, write_text)
+            except Exception as exc:  # noqa: BLE001 - model/unavailable hold
+                entry["outcome"] = "held_incomplete"
+                entry["held_reason"] = f"site_text unavailable: {exc}"
+                continue
+            if not _susi_text_complete(frozen):
+                entry["outcome"] = "held_incomplete"
+                entry["held_reason"] = (
+                    "site_text_missing" if frozen is None
+                    else "site_text incomplete for site")
+                continue
 
         try:
             preview_row = _susi_preview_row(
@@ -1058,11 +1106,6 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
             entry["held_reason"] = defects
             continue
 
-        link = _susi_listing_link(slug)
-        remote_view = None
-        if link is not None and link.get("item_id"):
-            remote_view = remote_by_id.get(str(link["item_id"]))
-        remote_data = remote_view.get("current") if remote_view else {}
         generated = _susi_generated_content(frozen, name, remote_data)
 
         try:

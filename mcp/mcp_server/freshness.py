@@ -157,6 +157,25 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
             "text": STATE_TEXT[EXPIRED].format(as_of=source.get("as_of") or ""),
             "text_es": STATE_TEXT_ES[EXPIRED].format(as_of=source.get("as_of") or ""),
         }
+    # A Drive folder that has stopped answering (repeated 404 after the scan's
+    # failure threshold, `drive_scan_state.source_health='unreachable'`) is the
+    # developer no longer sharing it (owner, 2026-12-22): the listing expires
+    # the same way. It recovers by itself on the first complete scan.
+    scan = db.get_drive_scan_state(slug) or {}
+    if scan.get("source_health") == "unreachable":
+        since = str(scan.get("first_failure_at") or "")[:10] or None
+        return {
+            "state": EXPIRED,
+            "as_of": since,
+            "age_days": None,
+            "document": None,
+            "doc_type": None,
+            "reason": "the source folder is no longer shared",
+            "verdict_allowed": False,
+            "source_state": "unreachable",
+            "text": STATE_TEXT[EXPIRED].format(as_of=since or ""),
+            "text_es": STATE_TEXT_ES[EXPIRED].format(as_of=since or ""),
+        }
     evidence = newest_evidence(slug)
     if not evidence:
         return {"state": EXPIRED, "as_of": None, "age_days": None,

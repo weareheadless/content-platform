@@ -214,6 +214,43 @@ class WixPersistenceTest(_CatalogDbTest):
                          "wix:image://v1/file.jpg/file.jpg#originWidth=10&originHeight=10")
 
 
+class ExpiredSourceSyncTest(_CatalogDbTest):
+    """D4: an expired source reaches its live row; it never creates one."""
+
+    def _expire(self, slug):
+        for _ in range(3):
+            db.record_drive_scan_result(slug, "unreachable", 0, mapping_revision=1,
+                                        error_code="404")
+
+    def test_linked_expired_listing_is_not_blocked_but_a_create_is(self):
+        from mcp_server import config, wix_service
+        self.add_dev("gone", lifecycle_state="active")
+        self.add_dev("gone-new", lifecycle_state="active")
+        self._expire("gone")
+        self._expire("gone-new")
+        db.save_wix_link("gone", site_id=config.WIX_LISTINGS_SITE_ID,
+                         collection_id=config.WIX_LISTINGS_COLLECTION, item_id="i1")
+        with mock.patch.object(wix_service, "missing_configuration", return_value=[]):
+            self.assertTrue(wix_service.expired_source_update("gone"))
+            self.assertEqual(wix_service.sync_blockers("gone"), [])
+            self.assertFalse(wix_service.expired_source_update("gone-new"))
+            self.assertTrue(wix_service.sync_blockers("gone-new"))
+
+    def test_a_healthy_linked_listing_keeps_its_blockers(self):
+        from mcp_server import config, wix_service
+        self.add_dev("here", lifecycle_state="active")
+        db.save_wix_link("here", site_id=config.WIX_LISTINGS_SITE_ID,
+                         collection_id=config.WIX_LISTINGS_COLLECTION, item_id="i2")
+        db.get_conn().execute(
+            "INSERT INTO documents (dev_slug, drive_file_id, drive_name, doc_type, "
+            "modified_time, created_at) VALUES ('here','f','P.pdf','price_list',"
+            "'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')")
+        with mock.patch.object(wix_service, "missing_configuration", return_value=[]):
+            self.assertFalse(wix_service.expired_source_update("here"))
+            self.assertIn("a verified current Drive development-root mapping is required",
+                          wix_service.sync_blockers("here"))
+
+
 class PublicDocumentVisibilityTest(_CatalogDbTest):
     def test_private_source_document_is_omitted_from_public_catalog_payload(self):
         dev = self.add_dev("alpha", lifecycle_state="active")

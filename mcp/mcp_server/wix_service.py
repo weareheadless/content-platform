@@ -843,6 +843,9 @@ def _listing_confidence_fields(slug: str, *, today=None, shown_price=_NOT_GIVEN)
         price["from"] = shown_price
         facts = {**facts, "price": price}
     confidence = ingestion_projection.listing_confidence(facts, today=today)
+    projected_reasons = (facts.get("confidence") or {}).get("reasons") or []
+    if projected_reasons[:1] == [ingestion_projection.SOURCE_EXPIRED_REASON]:
+        confidence = ingestion_projection.expired_confidence(confidence)
     out: dict = {}
     level = str(confidence.get("level") or "").strip()
     if level:
@@ -1250,12 +1253,28 @@ def sync_blockers(dev_slug: str) -> list[str]:
         return blockers + ["development does not exist"]
     if dev.get("lifecycle_state") != "active":
         blockers.append("development must be active before Wix sync")
+    if expired_source_update(dev_slug):
+        # The source stopped sharing (owner D4, 2026-12-22): the update that
+        # says so must reach the live row, and it cannot wait for a source that
+        # will not come back. A create stays blocked.
+        return blockers
     if dev.get("data_state") != "current":
         blockers.append("current ingested catalog data is required")
     mapping = db.get_current_drive_mapping(dev_slug)
     if not mapping or mapping.get("mapping_state") != "verified" or mapping.get("folder_kind") != "development_root":
         blockers.append("a verified current Drive development-root mapping is required")
     return blockers
+
+
+def expired_source_update(dev_slug: str) -> bool:
+    """An existing live listing whose source has expired (`freshness`, D4)."""
+    state = freshness_module.state_for(dev_slug)
+    if not (state.get("state") == freshness_module.EXPIRED
+            and state.get("source_state") in {"stale", "unreachable"}):
+        return False
+    link = db.get_wix_link(dev_slug)
+    return bool(link and is_listing_target(link)
+                and str(link.get("link_state") or "") != "retired")
 
 
 def preview(dev_slug: str) -> dict:
@@ -2114,6 +2133,14 @@ def _price_source_range(structured: dict, dev: dict) -> str:
 
 # Fields the catalogue facts own outright. When the facts omit one, the live
 # value is cleared rather than kept (see the merge in `sync_development`).
+# What an expired source's update writes when it has no approved publication
+# (D4): the price it can no longer stand behind, the notice and the confidence.
+EXPIRY_FIELDS = frozenset({
+    "notice", "noticeEs", "priceOnRequest", "priceShape", "priceFrom", "priceTo",
+    "priceNote", "priceHistory", "confidence", "confidenceReasons",
+    "confidenceReasonsEs",
+})
+
 _FACT_OWNED_CLEARABLE = (
     "notice", "noticeEs", "priceNote", "priceFrom", "priceTo", "priceHistory",
     "priceShape",
@@ -2391,13 +2418,21 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # development produce a different listing depending on when the job ran
     # (§5.7). The exception names the development so the caller publishes it from
     # ingestion instead of guessing.
+    # An expired source with no approved publication can still say it expired
+    # (D4): the write is then limited to the fields the expiry owns, merged over
+    # the live row, so no unapproved fact reaches the site.
+    expiry_only = False
     if not payload_approved and payload_override is None:
-        if db.get_latest_publication_revision(dev_slug, "mcp") is None:
+        if (db.get_latest_publication_revision(dev_slug, "mcp") is None
+                and expired_source_update(dev_slug)):
+            expiry_only = True
+        elif db.get_latest_publication_revision(dev_slug, "mcp") is None:
             raise WixSyncError(
                 f"{dev_slug} has no approved MCP publication; publish its facts "
                 "before syncing it to Wix (scripts/publish_mcp_facts.py)"
             )
-        payload_approved = True
+        else:
+            payload_approved = True
     expected_item_id = str(expected_item_id).strip() if expected_item_id else None
     pinned_item = None
     pinned_link = None
@@ -2417,6 +2452,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     payload = _rental_payload(dev, payload)
     generated_content = (
         generated_content_override if isinstance(generated_content_override, dict)
+        else {} if expiry_only
         else wix_content.get_or_generate(dev, payload)
     )
     # Delivery is the projection of the payload the review authorised: a fact it
@@ -2439,7 +2475,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # and approved, so a later writer-version bump must not regenerate it behind
     # that approval. Only a sync with no approved bundle generates here.
     spanish_content = None
-    if config.WIX_SPANISH_ENABLED:
+    if config.WIX_SPANISH_ENABLED and not expiry_only:
         frozen_spanish = (
             generated_content.get("es")
             if isinstance(generated_content_override, dict) else None
@@ -2460,7 +2496,10 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # gallery instead of uploading it: the refusal must leave the held consumer
     # untouched, and a preview is still readable.
     held_dry_run = bool(hold) and dry_run
-    gallery = [] if held_dry_run else _gallery_items(dev, payload, headers)
+    # An expired source cannot supply photos (its folder is gone); the write is
+    # a merge over the live item, so sending no gallery keeps the live one.
+    gallery = ([] if held_dry_run or expired_source_update(dev_slug)
+               else _gallery_items(dev, payload, headers))
     if gallery:
         gallery_top, gallery_bottom = _split_wix_gallery(gallery)
         if config.WIX_HEADLESS_ENABLED:
@@ -2559,6 +2598,12 @@ def sync_development(dev_slug: str, *, confirmation: str,
         item, fields, payload, dev, stored, subject_kind,
         generated_content_override,
     )
+    if expiry_only:
+        if item is None:
+            raise WixSyncError(
+                f"{dev_slug}: an expiry-only update needs the live item; refusing to create")
+        fields = {key: value for key, value in fields.items() if key in EXPIRY_FIELDS}
+        identity = {}
     live_data = _item_data(item or {})
     source_range = _price_source_range(payload.get("structured") or {}, dev)
     if dry_run:
@@ -2584,7 +2629,9 @@ def sync_development(dev_slug: str, *, confirmation: str,
             "identity_pinned": identity,
             "images_available": (len(payload.get("gallery") or [])
                                  if held_dry_run else len(gallery)),
-            "payload_source": "approved_publication" if payload_approved else "extracted_on_read",
+            "payload_source": ("expiry_only" if expiry_only else
+                               "approved_publication" if payload_approved
+                               else "extracted_on_read"),
         }
 
     merged_fields = dict(live_data)
@@ -2601,7 +2648,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # a column it has no value for: `descriptionEs` is rich text, unlike the
     # nullable English fields this loop already writes that way.
     for owned in _fact_owned_clearable():
-        if owned in fields:
+        if owned in fields or (expiry_only and owned not in EXPIRY_FIELDS):
             continue
         if owned in _SPANISH_TWIN_FIELDS and not str(live_data.get(owned) or "").strip():
             continue
@@ -2612,7 +2659,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     for owned in _omitted_wix_fields(
         omitted_fields, legacy=not config.WIX_HEADLESS_ENABLED,
     ):
-        if owned not in fields:
+        if owned not in fields and not expiry_only:
             merged_fields[owned] = None
     merged_fields.update(identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}

@@ -159,6 +159,33 @@ class IngestionProjectionTests(unittest.TestCase):
         self.assertEqual(ingestion_projection.delivery_display(
             db.get_development("now")), "immediate")
 
+    def test_an_unreachable_source_withholds_price_and_says_why(self):
+        slug = "ing-proj-expired"
+        _make_dev(slug)
+        _add_extracted_doc(slug)
+        _add_price(slug)
+        before = ingestion_projection.project_listing(
+            slug, 1, today=date(2026, 12, 21))["item"]["facts"]
+        self.assertIsNotNone(before["price"]["from"])
+        for _ in range(3):
+            db.record_drive_scan_result(slug, "unreachable", 0, mapping_revision=1,
+                                        error_code="404")
+        result = ingestion_projection.project_listing(slug, 2, today=date(2026, 12, 21))
+        facts = result["item"]["facts"]
+        missing = _missing(result)
+        self.assertIsNone(facts["price"]["from"])
+        self.assertEqual(facts["price"]["unitInventory"], [])
+        self.assertIsNone(facts["availability"])
+        self.assertIsNone(facts["salesProgress"])
+        self.assertEqual(missing["facts.price.from"], ingestion_projection.SOURCE_EXPIRED)
+        self.assertEqual(missing["facts.availability"], ingestion_projection.SOURCE_EXPIRED)
+        if facts["confidence"] is not None:
+            self.assertEqual(facts["confidence"]["level"], "low")
+            self.assertEqual(facts["confidence"]["reasons"][0], "source no longer shared")
+            self.assertEqual(facts["confidence"]["reasonsEs"][0], "la fuente ya no se comparte")
+        # The descriptive facts stay.
+        self.assertEqual(facts["developer"], before["developer"])
+
     def test_region_supplies_area_but_is_not_a_neighbourhood(self):
         _make_dev("area")
         _make_dev("nearby")

@@ -509,6 +509,27 @@ class DripJobTests(unittest.TestCase):
         self.assertEqual(report["report_paths"]["md"], str(md_path))
 
 
+class SusiRemoteTextTests(unittest.TestCase):
+    """A live row with all its text needs no new text (D3 fills only empties)."""
+
+    FULL = {"summary": "<p>S</p>", "description": "<p>D</p>", "metaDescription": "M",
+            "summaryEs": "<p>R</p>", "descriptionEs": "<p>Desc</p>",
+            "metaDescriptionEs": "Meta", "titleEs": "T"}
+
+    def test_complete_row_needs_no_text_and_keeps_its_own(self):
+        self.assertTrue(drip_job._susi_remote_text_complete(self.FULL))
+        built = drip_job._susi_generated_content({}, "Name", self.FULL)
+        self.assertNotIn("intro_html", built)
+        self.assertNotIn("description_html", built)
+        self.assertEqual(built["es"]["intro_html"], "<p>R</p>")
+        self.assertEqual(built["es"]["meta_description"], "Meta")
+
+    def test_a_missing_field_still_needs_text(self):
+        self.assertFalse(drip_job._susi_remote_text_complete({**self.FULL, "descriptionEs": ""}))
+        self.assertFalse(drip_job._susi_remote_text_complete({}))
+        self.assertFalse(drip_job._susi_remote_text_complete(None))
+
+
 class SusiDripLaneTests(unittest.TestCase):
     """The Wix lane: same cadence, no ingestion client, preview-gated writes."""
 

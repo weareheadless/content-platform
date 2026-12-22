@@ -137,5 +137,22 @@ class StateForTest(unittest.TestCase):
         self.assertFalse(state["verdict_allowed"])
 
 
+    def test_an_unreachable_drive_folder_is_expired_and_recovers(self):
+        for _ in range(3):
+            self.db.record_drive_scan_result(
+                "d", "unreachable", 0, mapping_revision=1, error_code="404",
+                error="File not found")
+        state = freshness.state_for("d", now=NOW)
+        self.assertEqual(state["state"], freshness.EXPIRED)
+        self.assertEqual(state["source_state"], "unreachable")
+        self.assertFalse(state["verdict_allowed"])
+        self.db.record_drive_scan_result("d", "complete", 4, mapping_revision=1)
+        self.assertEqual(freshness.state_for("d", now=NOW)["state"], freshness.STALE)
+
+    def test_one_failed_scan_does_not_expire(self):
+        self.db.record_drive_scan_result(
+            "d", "unreachable", 0, mapping_revision=1, error_code="404")
+        self.assertEqual(freshness.state_for("d", now=NOW)["state"], freshness.STALE)
+
 if __name__ == "__main__":
     unittest.main()
