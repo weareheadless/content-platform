@@ -133,6 +133,32 @@ class IngestionProjectionTests(unittest.TestCase):
         facts = ingestion_projection.project_listing("pin", 2)["item"]["facts"]
         self.assertEqual((facts["locationPrecision"], facts["lat"]), ("place", 20.123))
 
+    def test_a_passed_planned_date_is_not_reported_as_delivered(self):
+        _make_dev("passed")
+        conn = db.get_conn()
+        conn.execute("UPDATE developments SET delivery='ago-2026', delivery_date='2026-08-01', "
+                     "delivery_status='ready' WHERE slug='passed'")
+        conn.commit()
+        result = ingestion_projection.project_listing("passed", 1)
+        facts = result["item"]["facts"]
+        self.assertIsNone(facts["deliveryStatus"])
+        self.assertEqual(facts["deliveryDate"], "2026-08-01")
+        self.assertEqual(_missing(result)["facts.deliveryStatus"],
+                         "planned_date_passed_delivery_unconfirmed")
+        dev = db.get_development("passed")
+        self.assertEqual(ingestion_projection.delivery_display(dev), "2026-08")
+
+    def test_an_explicit_immediate_delivery_stays_ready(self):
+        _make_dev("now")
+        conn = db.get_conn()
+        conn.execute("UPDATE developments SET delivery='Inmediata', delivery_date=NULL, "
+                     "delivery_status='ready' WHERE slug='now'")
+        conn.commit()
+        facts = ingestion_projection.project_listing("now", 1)["item"]["facts"]
+        self.assertEqual(facts["deliveryStatus"], "ready")
+        self.assertEqual(ingestion_projection.delivery_display(
+            db.get_development("now")), "immediate")
+
     def test_region_supplies_area_but_is_not_a_neighbourhood(self):
         _make_dev("area")
         _make_dev("nearby")
@@ -373,3 +399,28 @@ class IngestionProjectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ListingConfidenceTest(unittest.TestCase):
+    """Owner D2 (2026-12-22): code-computed confidence, bilingual reasons."""
+
+    def test_no_price_is_low_with_spanish_reasons(self):
+        from datetime import date
+        from mcp_server.ingestion_projection import listing_confidence
+        result = listing_confidence({"price": {}, "sizeM2Min": 50, "bedroomsMin": 1,
+                                     "updatedFromSourceAt": "2026-12-01T00:00:00Z"},
+                                    today=date(2026, 12, 22))
+        self.assertEqual(result["level"], "low")
+        self.assertIn("sin precio publicado", result["reasonsEs"])
+        self.assertEqual(len(result["reasons"]), len(result["reasonsEs"]))
+
+    def test_complete_current_listing_is_high(self):
+        from datetime import date
+        from mcp_server.ingestion_projection import listing_confidence
+        result = listing_confidence({
+            "price": {"from": 100000, "sheetDateMax": "2026-12-01"},
+            "sizeM2Min": 50, "bedroomsMin": 1, "deliveryDate": "2027-06",
+            "availability": "available",
+            "updatedFromSourceAt": "2026-12-01T00:00:00Z"}, today=date(2026, 12, 22))
+        self.assertEqual(result["level"], "high")
+        self.assertEqual(result["reasons"], [])

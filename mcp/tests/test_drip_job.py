@@ -19,6 +19,8 @@ from mcp_server import (
     drip_vision,
     ingestion_client,
     site_text,
+    susi_preview,
+    wix_service,
 )
 
 SITE = "costa-atlas-demo"
@@ -128,7 +130,7 @@ class FakeClient:
         self.dry_run_receipts.append(receipt)
         return copy.deepcopy(receipt)
 
-    def submit_reviewed_replace(self, items, *, sent_at, receipt):
+    def submit_reviewed_replace(self, items, *, sent_at, receipt, missing_by_id=None):
         self.submit_calls.append({
             "items": copy.deepcopy(list(items)),
             "sent_at": sent_at,
@@ -459,6 +461,224 @@ class DripJobTests(unittest.TestCase):
         self.assertIn("0.75", markdown)
         self.assertEqual(report["report_paths"]["json"], str(json_path))
         self.assertEqual(report["report_paths"]["md"], str(md_path))
+
+
+class SusiDripLaneTests(unittest.TestCase):
+    """The Wix lane: same cadence, no ingestion client, preview-gated writes."""
+
+    SITE = drip_job.SUSI_SITE_ID
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.conn = sqlite3.connect(self.tmp_path / "test.db")
+        self.conn.row_factory = sqlite3.Row
+        self.addCleanup(self.conn.close)
+        self.patchers = [
+            mock.patch.object(db, "get_conn", return_value=self.conn),
+            mock.patch.object(config, "DATA_DIR", self.tmp_path / "data"),
+        ]
+        for patcher in self.patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        db.init_db()
+        drip_vision.initialize(self.conn)
+        self.frozen = {
+            "en": {
+                "summary": "Frozen English summary of the development in Tulum.",
+                "brief": "Frozen English brief in Tulum.",
+            },
+            "es": {
+                "summary": "Resumen en español del desarrollo en Tulum.",
+                "brief": "Texto breve en español en Tulum.",
+            },
+        }
+        self.sync_calls = []
+        self.readback_calls = []
+        self.preview_defects = {}
+        self.frozen_result = (self.frozen, "Test Dev")
+        self.sync_result = None
+        self.sync_side_effect = None
+        self.preview_all = mock.patch.object(
+            susi_preview, "preview_all", side_effect=self.fake_preview_all)
+        self.preview_all.start()
+        self.addCleanup(self.preview_all.stop)
+        for patcher in (
+            mock.patch.object(drip_job, "_susi_text_for",
+                              side_effect=lambda *a, **k: self.frozen_result),
+            mock.patch.object(
+                drip_job, "_susi_projection",
+                side_effect=lambda slug, revision, site_id, day: {
+                    "confidence": {"level": "medium"},
+                    "item": {
+                        "externalId": slug, "revision": revision,
+                        "withdrawn": False, "replacementSourceId": None,
+                        "facts": {}, "copy": {}, "media": [],
+                        "coverIndex": None, "constructionUpdates": [],
+                    },
+                }),
+            mock.patch.object(wix_service, "_headers", return_value={}),
+            mock.patch.object(wix_service, "sync_development",
+                              side_effect=self.fake_sync),
+            mock.patch.object(wix_service, "_read_linked_item",
+                              side_effect=self.fake_readback),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def add_dev(self, slug, *, status="Presale", lifecycle="active"):
+        now = "2026-12-22T00:00:00+00:00"
+        self.conn.execute(
+            """INSERT INTO developments
+               (slug, name, status, property_type, lifecycle_state,
+                created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (slug, "Test Dev", status, "Condo", lifecycle, now, now))
+        self.conn.commit()
+
+    def add_link(self, slug, item_id):
+        db.save_wix_link(
+            slug, site_id="site-1", collection_id="Listings",
+            item_id=item_id, link_state="linked",
+        )
+
+    def fake_preview_all(self, *, snapshot_path=None, conn=None, slugs=None,
+                         remote_items=None, remote_source=None):
+        slug = (slugs or [None])[0]
+        return {"rows": [{
+            "slug": slug,
+            "defects": list(self.preview_defects.get(slug, [])),
+            "action": "update" if self._linked(slug) else "create",
+        }]}
+
+    def _linked(self, slug):
+        link = db.get_wix_link(slug)
+        return bool(link)
+
+    def fake_sync(self, slug, **kwargs):
+        self.sync_calls.append({"slug": slug, **kwargs})
+        if self.sync_side_effect:
+            return self.sync_side_effect(slug, **kwargs)
+        if kwargs.get("dry_run"):
+            return {"status": "dry_run", "action": "create" if not self._linked(slug) else "update"}
+        return {"status": "succeeded", "action": "created",
+                "item_id": f"item-{slug}", "published": False, "draft": True}
+
+    def fake_readback(self, item_id, headers):
+        self.readback_calls.append(item_id)
+        return {"id": item_id, "data": {
+            "title": "Test Dev", "published": False, "_publishStatus": "DRAFT",
+            "confidence": "high",
+        }}
+
+    def run_lane(self, *, live=False, limits=None, remote_items=None):
+        return drip_job.run_susi(
+            self.SITE, live=live, today="2026-12-22",
+            limits=limits or {"change": 3, "new": 2, "recovery": 0},
+            write_text=True, remote_items=remote_items or [],
+        )
+
+    def test_dry_run_writes_nothing(self):
+        self.add_dev("new-one")
+        report = self.run_lane(live=False, limits={"change": 0, "new": 1,
+                                                   "recovery": 0})
+        self.assertEqual(len(self.sync_calls), 1)
+        call = self.sync_calls[0]
+        self.assertEqual(call["slug"], "new-one")
+        self.assertIs(call["dry_run"], True)
+        self.assertEqual(call["confirmation"],
+                         wix_service.confirmation_token("new-one"))
+        generated = call["generated_content_override"]
+        self.assertEqual(generated["intro_html"], self.frozen["en"]["summary"])
+        self.assertIn(self.frozen["en"]["summary"],
+                      generated["description_html"])
+        self.assertEqual(generated["meta_description"],
+                         self.frozen["en"]["brief"])
+        self.assertEqual(self.readback_calls, [])
+        self.assertIsNone(db.get_wix_link("new-one"))
+        self.assertIsNone(ingestion_client.RevisionLedger(
+            self.conn, site_id=self.SITE).current("new-one"))
+        item = report["items"][0]
+        self.assertEqual(item["outcome"], "clean")
+        self.assertEqual(item["confidence"], "medium")
+        self.assertFalse(item["sent"])
+
+    def test_a_preview_defect_holds_the_slug(self):
+        self.add_dev("bad")
+        self.preview_defects["bad"] = [{
+            "kind": "b", "detail": "explicit clear of non-empty 'summary'"}]
+        report = self.run_lane()
+        self.assertEqual(self.sync_calls, [])
+        item = report["items"][0]
+        self.assertEqual(item["outcome"], "held_defect")
+        self.assertIn("explicit clear", item["held_reason"])
+        self.assertEqual(report["counts"]["new"]["held"], 1)
+        self.assertEqual(report["counts"]["new"]["clean"], 0)
+
+    def test_live_calls_sync_once_per_clean_slug_and_reads_back(self):
+        self.add_dev("clean-a")
+        self.add_dev("clean-b")
+        report = self.run_lane(live=True, limits={"change": 0, "new": 2,
+                                                  "recovery": 0})
+        self.assertEqual(
+            [call["slug"] for call in self.sync_calls],
+            ["clean-a", "clean-b"])
+        for call in self.sync_calls:
+            self.assertIs(call["dry_run"], False)
+            self.assertEqual(call["confirmation"],
+                             wix_service.confirmation_token(call["slug"]))
+        self.assertEqual(len(self.readback_calls), 2)
+        by_slug = {item["slug"]: item for item in report["items"]}
+        for slug in ("clean-a", "clean-b"):
+            self.assertEqual(by_slug[slug]["outcome"], "accepted")
+            self.assertTrue(by_slug[slug]["accepted"])
+            self.assertTrue(by_slug[slug]["sent"])
+        self.assertEqual(report["counts"]["new"]["sent"], 2)
+        saved = json.loads(
+            (self.tmp_path / "data" / "reports"
+             / "drip-susimacdonald-2026-12-22.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["items"][0]["confidence"], "high")
+        self.assertTrue((self.tmp_path / "data" / "reports"
+                         / "drip-susimacdonald-2026-12-22.md").is_file())
+
+    def test_text_is_not_proposed_for_a_row_with_existing_summary(self):
+        self.add_dev("existing")
+        self.add_link("existing", "item-existing")
+        remote = {"id": "item-existing", "data": {
+            "slug": "existing---tulum", "title": "Existing",
+            "summary": "Existing English summary",
+            "description": "Existing English description",
+            "metaDescription": "Existing English meta",
+            "summaryEs": "Resumen existente",
+            "descriptionEs": "Descripción existente",
+            "metaDescriptionEs": "Meta existente",
+            "titleEs": "Título existente",
+        }}
+        report = self.run_lane(
+            limits={"change": 1, "new": 0, "recovery": 0},
+            remote_items=[remote])
+        self.assertEqual(len(self.sync_calls), 1)
+        generated = self.sync_calls[0]["generated_content_override"]
+        for key in ("intro_html", "description_html", "meta_description"):
+            self.assertNotIn(key, generated)
+        self.assertNotIn(self.frozen["en"]["summary"],
+                         json.dumps(generated, ensure_ascii=False))
+        es = generated["es"]
+        self.assertEqual(es["intro_html"], "Resumen existente")
+        self.assertEqual(es["description_html"], "Descripción existente")
+        self.assertEqual(es["meta_description"], "Meta existente")
+        self.assertEqual(es["seo_title"], "Título existente")
+        self.assertEqual(report["items"][0]["outcome"], "clean")
+
+    def test_missing_site_text_holds_the_slug_incomplete(self):
+        self.add_dev("no-text")
+        self.frozen_result = (None, "Test Dev")
+        report = self.run_lane()
+        self.assertEqual(self.sync_calls, [])
+        item = report["items"][0]
+        self.assertEqual(item["outcome"], "held_incomplete")
+        self.assertEqual(item["held_reason"], "site_text_missing")
 
 
 class PreviewSiteTextTests(unittest.TestCase):

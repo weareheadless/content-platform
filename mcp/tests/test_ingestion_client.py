@@ -544,3 +544,33 @@ class ClientTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExplainedAdoptClearTest(unittest.TestCase):
+    """Owner D2 (2026-12-22): a deliberate null with a reason explains a clear."""
+
+    def test_clear_with_missing_reason_is_acceptable(self):
+        from mcp_server.ingestion_client import warnings_acceptable
+        missing = [{"field": "facts.sizeM2Min", "reason": "size_m2_not_stated"},
+                   {"field": "facts.sizeM2Max", "reason": "size_m2_not_stated"}]
+        self.assertTrue(warnings_acceptable(
+            ["field_cleared_on_adopt:freshness,size_m2_min,size_m2_max,town"], missing))
+
+    def test_clear_without_reason_holds(self):
+        from mcp_server.ingestion_client import warnings_acceptable
+        self.assertFalse(warnings_acceptable(
+            ["field_cleared_on_adopt:size_m2_min"], []))
+
+    def test_price_sheet_date_needs_both_bounds_missing(self):
+        from mcp_server.ingestion_client import warnings_acceptable
+        one = [{"field": "facts.price.sheetDateMin", "reason": "no current price list"}]
+        both = one + [{"field": "facts.price.sheetDateMax", "reason": "no current price list"}]
+        warning = ["field_cleared_on_adopt:price_sheet_date"]
+        self.assertFalse(warnings_acceptable(warning, one))
+        self.assertTrue(warnings_acceptable(warning, both))
+
+    def test_unknown_column_and_other_warnings_hold(self):
+        from mcp_server.ingestion_client import warnings_acceptable
+        missing = [{"field": "facts.lat", "reason": "x"}]
+        self.assertFalse(warnings_acceptable(["field_cleared_on_adopt:latitude"], missing))
+        self.assertFalse(warnings_acceptable(["location_downgrade:exact->place"], missing))

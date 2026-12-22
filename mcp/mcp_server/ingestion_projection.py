@@ -92,6 +92,28 @@ def _positive_int(value) -> int | None:
     return number if number >= 0 else None
 
 
+_READY_MARKERS = {"inmediata", "inmediato", "immediate", "now", "ready",
+                  "listo", "disponible", "entrega inmediata"}
+
+
+def delivery_stated_ready(raw) -> bool:
+    """True only when the source's own delivery text says ready now."""
+    return str(raw or "").strip().lower() in _READY_MARKERS
+
+
+def delivery_display(dev: dict, *, today=None) -> str | None:
+    """The source-stated delivery for a listing row: `immediate`, `YYYY-MM`
+    (a planned month) or None. A planned month is shown as planned whether or
+    not it has passed; the site words it as "planned", never "delivered"."""
+    raw = (dev or {}).get("delivery")
+    if delivery_stated_ready(raw):
+        return "immediate"
+    date_text = _date_text((dev or {}).get("delivery_date"))
+    if date_text and str(raw or "").strip():
+        return date_text[:7]
+    return None
+
+
 def _date_text(value) -> str | None:
     text = str(value or "").strip()
     if not text:
@@ -446,6 +468,60 @@ def _all_price_candidates(slug: str, today: date) -> list[dict]:
     return candidates
 
 
+# Owner D2 (2026-12-22): every listing publishes with a code-computed confidence
+# score instead of being held for a missing fact. The levels and thresholds are
+# read_write_check.compute_confidence's, fed from the projected facts.
+_CONFIDENCE_REASONS_ES = {
+    "price display missing": "sin precio publicado",
+    "fewer than 2 of size_m2, bedrooms, delivery verified":
+        "menos de 2 de superficie, recámaras y entrega verificados",
+    "sources may be outdated": "las fuentes pueden estar desactualizadas",
+    "price list older than 90 days": "lista de precios de más de 90 días",
+    "availability not stated": "disponibilidad no indicada",
+    "no current price list": "sin lista de precios vigente",
+}
+
+
+def listing_confidence(facts: dict, *, today: date | None = None) -> dict:
+    """``{"level", "reasons", "reasonsEs", "sourcesNewest"}`` for projected facts."""
+    from . import read_write_check
+
+    price = facts.get("price") if isinstance(facts.get("price"), dict) else {}
+    verified = {
+        "size_m2": facts.get("sizeM2Min") or facts.get("sizeM2Max"),
+        "bedrooms": facts.get("bedroomsMin") if facts.get("bedroomsMin") is not None
+        else facts.get("bedroomsMax"),
+        "bathrooms": facts.get("bathrooms"),
+        "delivery": facts.get("deliveryDate") or (
+            facts.get("deliveryStatus") if facts.get("deliveryStatus") == "delivered"
+            else None),
+        "total_units": facts.get("totalUnits"),
+        "developer": facts.get("developer"),
+        "amenities": facts.get("amenities"),
+        "unit_types": facts.get("unitTypes"),
+    }
+    has_price = price.get("from") is not None
+    availability = None
+    if facts.get("availability"):
+        availability = {"status_basis": "stated",
+                        "as_of": price.get("sheetDateMax")}
+    _statuses, confidence = read_write_check.compute_confidence(
+        verified, [],
+        price_display="price" if has_price else "",
+        sources_newest=facts.get("updatedFromSourceAt"),
+        availability=availability,
+        price_source="availability" if has_price else "none",
+        now=today,
+    )
+    reasons = list(confidence.get("reasons") or [])
+    return {
+        "level": confidence.get("level"),
+        "reasons": reasons,
+        "reasonsEs": [_CONFIDENCE_REASONS_ES.get(r, r) for r in reasons],
+        "sourcesNewest": confidence.get("sources_newest"),
+    }
+
+
 def project_listing(
     slug: str,
     revision: int,
@@ -686,6 +762,14 @@ def project_listing(
         delivery_date = _date_text(planned)
     if delivery_date is None:
         miss("facts.deliveryDate", "delivery_date_not_stated")
+    # `normalize.parse_delivery` calls a project "ready" once its planned month
+    # has passed. That is an inference from the calendar, not a statement: no
+    # source said it was delivered. Only an explicit marker ("Inmediata") says
+    # ready; a passed planned date keeps the date and leaves the status unknown.
+    if (delivery_status == "ready" and delivery_date
+            and not delivery_stated_ready(dev.get("delivery"))):
+        delivery_status = None
+        miss("facts.deliveryStatus", "planned_date_passed_delivery_unconfirmed")
 
     unit_availabilities = [
         item.get("availability") for item in unit_inventory
@@ -810,6 +894,25 @@ def project_listing(
         "pricePerSqm": _price_per_sqm(groups, price_currency),
         "updatedFromSourceAt": updated_from_source_at,
     }
+    # Market numbers (contract 924ffbb0): sent as computed, omitted (null) when
+    # stale or below threshold, with the reason recorded.
+    from . import market_position
+    market_conn = db.get_conn()
+    facts["salesProgress"] = market_position.wire_sales_progress(
+        market_position.sales_progress(market_conn, slug, today=today_value))
+    if facts["salesProgress"] is None:
+        miss("facts.salesProgress", "no_current_whole_project_list")
+    facts["pricePosition"] = market_position.wire_price_position(
+        market_position.price_position(
+            slug, market_position.cohort_for(market_conn, today=today_value)))
+    if facts["pricePosition"] is None:
+        miss("facts.pricePosition", "no_cohort_of_5_or_no_price_per_sqm")
+    confidence = listing_confidence(facts, today=today_value)
+    facts["confidence"] = confidence if confidence.get("sourcesNewest") else None
+    if facts["confidence"] is None:
+        miss("facts.confidence", "no_dated_source")
+    if facts["pricePerSqm"] is None:
+        miss("facts.pricePerSqm", "no_priced_unit_with_area")
     if site_id is not None:
         from . import site_text
         site_copy = site_text.frozen_site_text(slug, name or "", facts, site_id)
@@ -834,6 +937,7 @@ def project_listing(
     return {
         "item": item,
         "missing_reasons": missing,
+        "confidence": confidence,
         "frozen_copy": {
             "current": frozen is not None,
             "revision_id": frozen_revision_id,

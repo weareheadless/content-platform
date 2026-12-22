@@ -284,15 +284,57 @@ ADOPT_CLEARABLE = frozenset({
 })
 
 
-def warnings_acceptable(warnings: Any) -> bool:
-    """True for no warnings, or only adopt-clears of the agreed legacy fields."""
+# Atlas column -> the item fields whose deliberate null explains its clear.
+# Owner D2 (2026-12-22): a fact our sources do not state is sent as null with
+# its reason; Atlas clearing its unsourced legacy value is then correct.
+CLEAR_EXPLAINED_BY = {
+    "size_m2_min": ("facts.sizeM2Min",), "size_m2_max": ("facts.sizeM2Max",),
+    "bedrooms_min": ("facts.bedroomsMin",), "bedrooms_max": ("facts.bedroomsMax",),
+    "bathrooms": ("facts.bathrooms",),
+    "lot_area_m2_min": ("facts.lotAreaM2Min",), "lot_area_m2_max": ("facts.lotAreaM2Max",),
+    "total_units": ("facts.totalUnits",), "developer": ("facts.developer",),
+    "delivery_date": ("facts.deliveryDate",),
+    "financing_plan": ("facts.financingPlan",),
+    "currency": ("facts.price.currency",),
+    "price_from": ("facts.price.from",), "price_to": ("facts.price.to",),
+    "price_sheet_date": ("facts.price.sheetDateMin", "facts.price.sheetDateMax"),
+    "price_per_sqm": ("facts.pricePerSqm",),
+    "sales_progress": ("facts.salesProgress",),
+    "price_position": ("facts.pricePosition",),
+    "confidence": ("facts.confidence",),
+}
+
+
+def _missing_fields(missing_reasons: Any) -> set[str]:
+    fields = set()
+    for entry in missing_reasons or ():
+        if isinstance(entry, Mapping) and entry.get("reason"):
+            fields.add(str(entry.get("field") or ""))
+        elif isinstance(entry, str):
+            fields.add(entry)
+    return fields
+
+
+def warnings_acceptable(warnings: Any, missing_reasons: Any = ()) -> bool:
+    """True for no warnings, or only adopt-clears that are explained.
+
+    A clear is explained when the field is one of the agreed legacy fields, or
+    when the item deliberately sends it as null with a recorded missing reason
+    (owner D2). Any other warning, or a clear of a field we did not mean to
+    leave empty, is an unexplained loss and holds the item.
+    """
     if not isinstance(warnings, list):
         return False
+    missing = _missing_fields(missing_reasons)
     for warning in warnings:
         code, _, fields = str(warning).partition(":")
         names = {name.strip() for name in fields.split(",") if name.strip()}
-        if code != "field_cleared_on_adopt" or not names or not names <= ADOPT_CLEARABLE:
+        if code != "field_cleared_on_adopt" or not names:
             return False
+        for name in names - ADOPT_CLEARABLE:
+            explained_by = CLEAR_EXPLAINED_BY.get(name)
+            if not explained_by or not all(f in missing for f in explained_by):
+                return False
     return True
 
 
@@ -424,6 +466,10 @@ def _urllib_transport(timeout: float):
             return error.code, dict(error.headers or {}), payload
         except urllib.error.URLError as error:
             raise IngestionError(f"ingestion request failed: {error.reason}") from error
+        except (TimeoutError, OSError) as error:
+            # A read timeout is a socket error, not a URLError: name it the same
+            # way so a caller can tell "no answer" from a rejected request.
+            raise IngestionError(f"ingestion request failed: {error}") from error
 
     return transport
 
@@ -830,8 +876,12 @@ class IngestionClient:
     def _refuse_live_write(self) -> None:
         raise LiveWriteRefused("Live replacement requires a reviewed dry-run receipt")
 
-    def submit_reviewed_replace(self, items, *, sent_at, receipt):
-        """Send only the exact replacement validated for this site and source."""
+    def submit_reviewed_replace(self, items, *, sent_at, receipt, missing_by_id=None):
+        """Send only the exact replacement validated for this site and source.
+
+        ``missing_by_id`` maps externalId to the projection's missing reasons,
+        which explain an adopt-clear (owner D2)."""
+        missing_by_id = missing_by_id or {}
         if _running_under_tests() or self.base_url != DEFAULT_API_BASE or not sent_at:
             raise LiveWriteRefused("Live replacement disabled")
         request = self.prepare(items, mode="replace", dry_run=True, sent_at=sent_at)
@@ -845,7 +895,8 @@ class IngestionClient:
             decisions = result.get("media", [])
             if (item.get("withdrawn") or result.get("externalId") != item["externalId"]
                     or result.get("outcome") != "accepted"
-                    or not warnings_acceptable(result.get("warnings"))
+                    or not warnings_acceptable(result.get("warnings"),
+                                               missing_by_id.get(item["externalId"]))
                     or result.get("reason") or result.get("wouldWriteRevision") != item["revision"]
                     or result.get("semanticHash") != semantic_item_hash(item)
                     or sorted(m["sha256"] for m in media) != sorted(m["sha256"] for m in decisions)
@@ -925,9 +976,22 @@ class IngestionClient:
 
     def dry_run(self, items: Sequence[Mapping[str, Any]], *,
                 mode: str = "replace", sent_at: str | None = None) -> dict:
-        """Submit with ``dry_run=true`` and return the per-item receipts."""
-        return self.submit(
-            items, mode=mode, dry_run=True, sent_at=sent_at)
+        """Submit with ``dry_run=true`` and return the per-item receipts.
+
+        A dry run writes nothing, so a transport failure (timeout, dropped
+        connection) is retried; a live send never is.
+        """
+        attempts = 3
+        for attempt in range(attempts):
+            try:
+                return self.submit(
+                    items, mode=mode, dry_run=True, sent_at=sent_at)
+            except IngestionAPIError:
+                raise
+            except IngestionError:
+                if attempt == attempts - 1:
+                    raise
+        raise AssertionError("unreachable")
 
     def reconcile(self, items: Sequence[Mapping[str, Any]] | None = None, *,
                   sent_at: str | None = None) -> dict:

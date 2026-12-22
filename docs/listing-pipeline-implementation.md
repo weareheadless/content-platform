@@ -1,6 +1,6 @@
 # Catalog pipeline — implementation plan
 
-Updated 2026-12-21. **Start with "Step 11 state and next steps" below.** The
+Updated 2026-12-22. **Start with "Execution plan (owner, 2026-12-22)" below.** The
 scanner and photo review run under the owner's 2026-12-21 authorization; §4's
 zero-call allowance still applies to everything else. This
 execution order supersedes the 2026-12-18 backfill plan and replaces the listing-pipeline
@@ -68,8 +68,89 @@ display as awaiting photos. Keep dated progress even before public display.
 - Text: a listing is never displayed without text, so text is part of every
   drip batch, per site (§8 "Listing pages").
 
-**Next steps, in order** (build around the drip from existing pieces; no new
-dashboards or services):
+### Execution plan (owner, 2026-12-22) — supersedes the next steps below
+
+The owner directed: start updating the database and both websites now, with the
+data and market numbers already gathered. The implementing AI executes this list
+in order without asking for approvals. It stops only for a failed check, and
+then fixes the cause.
+
+**Owner decisions (2026-12-22):**
+
+- **D1 Currency is never a blocker.** The record keeps each price in the
+  currency its list states. A site shows its own pinned currency, converted with
+  the daily rate from the `fx-rates` Cloudflare Worker (`data/exchange_rates.json`
+  through `mcp_server.currency.convert`), and records the rate date. Market
+  comparisons convert to USD before they compare. The unit exception in
+  `wix_service._price_currency_pin` is removed: a unit priced in MXN on a USD row
+  is converted, and the row's currency never changes. Withholding stays only for
+  `currency_contradicts_quote`, a reading that contradicts its own document,
+  because that is an accuracy error, not a currency difference.
+- **D2 Publish with a confidence score; never hold for a missing fact.** Every
+  listing carries `confidence` (high/medium/low, reasons in EN and ES, newest
+  source date). Code computes it, as `read_write_check` already does, and both
+  sites display it. When our sources do not state a fact, it is sent as null
+  with its reason and it lowers confidence. An Atlas adopt-clear of a field that
+  has a recorded missing reason is accepted, because keeping an unsourced legacy
+  value would be the inaccuracy. A batch is held only for:
+  - a cleared field with no missing reason (an unexplained loss);
+  - a validation error;
+  - a location downgrade;
+  - a price contradiction.
+- **D3 Sites update now.** Atlas staging (noindex) runs the live drip from the
+  next daily run, and the Atlas lead is informed, not asked. Susi's existing
+  published rows get fact updates once the write preview shows zero defects. New
+  Susi rows go in as `published:false` until go-live. Existing Susi text is
+  kept, and new text fills only empty rows (§8).
+
+**Work, in order** (each step has a done-check):
+
+1. **Database: read every current price list with the current reader.**
+   `scripts/backfill_price_sqm.py --all` covers 585 documents in 160
+   developments, at about $1.9 on opencode. It resumes after interruption. Each
+   failed document is retried once.
+   *Done when:* no active development has an unread current list without a
+   recorded failure reason.
+2. **Currency (D1).** Remove the unit currency pin, so the price is converted
+   to the pinned currency. `market_position.price_position` compares in USD,
+   with the rate date in the figure.
+   *Done when:* the aak-g01 preview defect is gone and the tests pass.
+3. **Confidence (D2).**
+   - `ingestion_projection` emits `confidence` from the existing code.
+   - Atlas gets a `facts.confidence` contract field, requested from the
+     platform lead together with `salesProgress` and `pricePosition`.
+   - Susi gets the `Listings` columns `confidence`, `confidenceReasons`,
+     `confidenceReasonsEs` and `priceShape`, plus a badge in
+     `ListingDetailView.astro`.
+   *Done when:* both sites render the badge on a test listing.
+4. **Gate (D2).** `ingestion_client.warnings_acceptable` accepts
+   `field_cleared_on_adopt` when every cleared field carries a missing reason in
+   the item.
+   *Done when:* a fresh dry run holds only the D2 exceptions.
+5. **Atlas live drip.** The cron `launch_drip_dry.sh` becomes the daily drip
+   with `--live` on `costa-atlas-824e`. Live sends still need a byte-identical,
+   clean dry-run receipt. Cadence is 5 recovery, 3 change and 20 new per day, so
+   about 36 days for the catalogue.
+   *Done when:* the first live batch is accepted, `media_pending` is 0, and the
+   daily report lists every item sent and held.
+6. **Susi.**
+   - The drip job gets a `susimacdonald` lane that calls
+     `wix_service.sync_development` with the frozen per-site text as
+     `generated_content_override`.
+   - Updates use `resolve_update`, the single pin logic the preview also uses.
+   - The preview (`scripts/susi_preview.py`) must show zero defects before each
+     daily write.
+   *Done when:* the 147 linked rows are updated and read back, and the new rows
+   exist as drafts.
+7. **Market numbers on the sites.** `salesProgress` and `pricePosition` go into
+   the projection, omitted when stale or below threshold (§8). They are sent as
+   soon as the Atlas contract field and the Susi column exist. The narrative on
+   town and developer pages follows after that.
+8. **Daily report.** `drip-<site>-<date>.md` shows sent, accepted, held with
+   reason, confidence mix, coverage and spend. The SEO lead is told when Susi
+   updates first go live.
+
+### Superseded next steps (2026-12-21, kept for reference)
 
 1. **Delivery spec** (owner approval): every field with level, served now or
    later, empty state; slots for later fields; listing position and link
@@ -550,7 +631,7 @@ Websites:
   (`ingestion_client.RevisionLedger`) and `change_events`; expose them read-only
   to consumers rather than having each site diff the record. No new service.
 
-### Delivery spec (draft 2026-12-22, owner approval pending)
+### Delivery spec (2026-12-22; in force under the execution plan, with D1–D3 overriding)
 
 One projection (`ingestion_projection.project_listing(slug, rev, site_id=…)`)
 feeds both sites. Atlas receives it as the ingestion item. Susi receives the

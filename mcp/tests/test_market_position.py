@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import unittest
+from unittest import mock
 from datetime import date
 
 from mcp_server.market_position import price_position, sales_progress
@@ -165,18 +166,29 @@ class PricePositionTests(unittest.TestCase):
         self.assertEqual(position["cohortSize"], 5)
         self.assertEqual(position["currency"], "USD")
 
-    def test_currency_mismatch_is_excluded_from_cohort(self):
+    def test_other_currencies_join_the_cohort_in_usd(self):
+        # Owner D1 (2026-12-22): MXN peers are converted, not excluded.
         own = entry("me", "tulum", 6000, currency="USD")
         peers = [entry(f"p{i}", "tulum", v, currency="USD")
-                 for i, v in enumerate((2000, 3000, 4000, 5000, 6000), 1)]
-        other_currency = [
-            entry("mx1", "tulum", 100, currency="MXN"),
-            entry("mx2", "tulum", 200, currency="MXN"),
-        ]
-        result = price_position("me", cohort(own, *peers, *other_currency))
+                 for i, v in enumerate((2000, 3000, 4000), 1)]
+        mxn = [entry("mx1", "tulum", 100000, currency="MXN"),
+               entry("mx2", "tulum", 120000, currency="MXN")]
+        with mock.patch("mcp_server.currency.convert",
+                        side_effect=lambda a, src, dst: a / 20.0), \
+             mock.patch("mcp_server.currency.rate_as_of", return_value="2026-12-22"):
+            result = price_position("me", cohort(own, *peers, *mxn))
         position = result["types"]["1_bed"]
         self.assertEqual(position["cohortSize"], 5)
         self.assertEqual(position["townMedian"], 4000)
+        self.assertEqual(position["currency"], "USD")
+        self.assertEqual(position["rateAsOf"], "2026-12-22")
+
+    def test_no_rate_skips_the_type(self):
+        own = entry("me", "tulum", 120000, currency="MXN")
+        with mock.patch("mcp_server.currency.convert", return_value=None):
+            result = price_position("me", cohort(own))
+        self.assertEqual(result["types"], {})
+        self.assertEqual(result["skipped"][0]["reason"], "no_exchange_rate")
 
     def test_indicative_when_more_than_half_of_cohort_is_indicative(self):
         own = entry("me", "tulum", 6000, indicative=False)

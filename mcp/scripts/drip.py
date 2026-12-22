@@ -50,18 +50,23 @@ def main(argv=None):
             return 2
 
     db.init_db()
-    conn = db.get_conn()
-    ledger = ingestion_client.RevisionLedger(conn, site_id=args.site)
-    client = drip_preview.configured_client(site_id=args.site)
-    client.ledger = ledger
     limits = {
         "recovery": args.limit_recovery,
         "change": args.limit_change,
         "new": args.limit_new,
     }
-    report = drip_job.run(
-        args.site, client=client, live=bool(args.live), limits=limits,
-        write_text=not args.no_text)
+    if args.site == drip_job.SUSI_SITE_ID:
+        report = drip_job.run_susi(
+            args.site, live=bool(args.live), limits=limits,
+            write_text=not args.no_text)
+    else:
+        conn = db.get_conn()
+        ledger = ingestion_client.RevisionLedger(conn, site_id=args.site)
+        client = drip_preview.configured_client(site_id=args.site)
+        client.ledger = ledger
+        report = drip_job.run(
+            args.site, client=client, live=bool(args.live), limits=limits,
+            write_text=not args.no_text)
     print(json.dumps({
         "site_id": report["site_id"],
         "date": report["date"],

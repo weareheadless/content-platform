@@ -239,10 +239,20 @@ def price_position(slug: str, cohort) -> dict | None:
 
     ``cohort`` holds the precomputed entries of every active non-rental
     development (slug -> {"townSlug", "pricePerSqm"}). The median is built from
-    peers in the same town, same unit type and same currency, never including
-    the development itself, and a type is emitted only for a cohort of at least
-    ``MIN_COHORT_SIZE`` peers.
+    peers in the same town and same unit type, never including the development
+    itself, and a type is emitted only for a cohort of at least
+    ``MIN_COHORT_SIZE`` peers. Owner D1 (2026-12-22): currency is never a
+    blocker; every value is compared in USD at the daily fx-rates Worker rate,
+    and the figure carries that rate's date.
     """
+    from mcp_server import currency as currency_module
+
+    def usd(value, code):
+        if code == "USD":
+            return float(value)
+        converted = currency_module.convert(float(value), code, "USD")
+        return float(converted) if converted is not None else None
+
     entries = dict(_cohort_entries(cohort))
     own = entries.get(slug)
     if not isinstance(own, dict):
@@ -263,6 +273,10 @@ def price_position(slug: str, cohort) -> dict | None:
         if (not isinstance(own_value, (int, float)) or isinstance(own_value, bool)
                 or own_value <= 0):
             continue
+        own_usd = usd(own_value, currency)
+        if own_usd is None:
+            skipped.append({"unitType": kind, "reason": "no_exchange_rate"})
+            continue
         peers: list[tuple[float, bool]] = []
         for other_slug, entry in entries.items():
             if other_slug == slug or not isinstance(entry, dict):
@@ -273,7 +287,7 @@ def price_position(slug: str, cohort) -> dict | None:
             if not isinstance(other_pps, dict):
                 continue
             other_currency = str(other_pps.get("currency") or "").upper()
-            if other_currency != currency:
+            if not other_currency:
                 continue
             other_values = other_pps.get("values")
             if not isinstance(other_values, dict):
@@ -282,17 +296,23 @@ def price_position(slug: str, cohort) -> dict | None:
             if (not isinstance(other_value, (int, float))
                     or isinstance(other_value, bool) or other_value <= 0):
                 continue
-            peers.append((other_value, bool(other_pps.get("indicative"))))
+            other_usd = usd(other_value, other_currency)
+            if other_usd is None:
+                continue
+            peers.append((other_usd, bool(other_pps.get("indicative"))))
         if len(peers) < MIN_COHORT_SIZE:
             skipped.append({"unitType": kind, "reason": "cohort_below_5"})
             continue
         town_median = median([value for value, _ in peers])
         cohort_indicative = sum(1 for _, flag in peers if flag) > len(peers) / 2
         types[kind] = {
-            "value": own_value,
-            "currency": currency,
+            "value": round(own_usd, 2),
+            "currency": "USD",
+            "statedValue": own_value,
+            "statedCurrency": currency,
+            "rateAsOf": currency_module.rate_as_of(),
             "townMedian": round(town_median, 2),
-            "ratio": round(own_value / town_median, 2) if town_median else None,
+            "ratio": round(own_usd / town_median, 2) if town_median else None,
             "cohortSize": len(peers),
             "indicative": bool(pps.get("indicative")) or cohort_indicative,
         }
@@ -309,8 +329,8 @@ def _served_price_per_sqm(conn, slug: str, today: date) -> dict | None:
     return ingestion_projection._price_per_sqm(groups, currency)
 
 
-def build_all(conn, *, today: date) -> list[dict]:
-    """One row per active non-rental development, cohort computed once."""
+def build_cohort(conn, *, today: date) -> dict[str, dict]:
+    """Every active non-rental development's town and served price/m²."""
     developments = _rows(
         conn,
         "SELECT * FROM developments WHERE lifecycle_state = 'active' ORDER BY slug",
@@ -326,6 +346,68 @@ def build_all(conn, *, today: date) -> list[dict]:
             "townSlug": _town_slug(conn, dev),
             "pricePerSqm": _served_price_per_sqm(conn, slug, today),
         }
+    return cohort
+
+
+_COHORT_CACHE: dict[date, dict] = {}
+
+
+def cohort_for(conn, *, today: date) -> dict[str, dict]:
+    """The day's cohort, built once per process (a drip previews ~725 items)."""
+    if today not in _COHORT_CACHE:
+        _COHORT_CACHE.clear()
+        _COHORT_CACHE[today] = build_cohort(conn, today=today)
+    return _COHORT_CACHE[today]
+
+
+def wire_sales_progress(progress: dict | None) -> dict | None:
+    """The ingestion contract's `facts.salesProgress`, or None when not sent."""
+    if not isinstance(progress, dict) or progress.get("stale"):
+        return None
+    change = progress.get("change")
+    wire_change = None
+    if isinstance(change, dict):
+        wire_change = {
+            "fromShare": change.get("fromSoldShare"),
+            "soldDelta": change.get("soldDelta"),
+            "shareDeltaPts": change.get("shareDeltaPts"),
+            "months": change.get("months"),
+        }
+    return {
+        "soldShare": progress["soldShare"],
+        "unitsPrinted": progress["unitsPrinted"],
+        "sold": progress["sold"],
+        "asOf": progress["asOf"],
+        "stale": False,
+        "change": wire_change,
+        "changeNullReason": None if wire_change else progress.get("changeNullReason"),
+    }
+
+
+_WIRE_POSITION_KEYS = ("value", "currency", "townMedian", "ratio", "cohortSize",
+                       "indicative", "statedValue", "statedCurrency", "rateAsOf")
+
+
+def wire_price_position(position: dict | None) -> dict | None:
+    """The ingestion contract's `facts.pricePosition`, or None when not sent."""
+    types = (position or {}).get("types") if isinstance(position, dict) else None
+    if not isinstance(types, dict) or not types:
+        return None
+    out = {}
+    for kind in sorted(types)[:20]:
+        entry = types[kind]
+        if not isinstance(entry, dict) or not entry.get("townMedian"):
+            continue
+        wire = {key: entry.get(key) for key in _WIRE_POSITION_KEYS}
+        if wire.get("rateAsOf"):
+            wire["rateAsOf"] = str(wire["rateAsOf"])[:10]
+        out[kind] = wire
+    return {"types": out} if out else None
+
+
+def build_all(conn, *, today: date) -> list[dict]:
+    """One row per active non-rental development, cohort computed once."""
+    cohort = build_cohort(conn, today=today)
     rows = []
     for slug, meta in cohort.items():
         rows.append({

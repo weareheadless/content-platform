@@ -737,28 +737,23 @@ def _delivered_price(price: dict) -> dict:
         return delivered
     if high is None:
         high = low
-    subject_kind = str(price.get("subject_kind") or "development")
-    if subject_kind == "unit":
-        if not currency:
-            delivered["shape"] = "on_request"
-            delivered["reason"] = "the stated price does not name its currency"
-            return delivered
-        delivered["currency"] = currency
-    else:
-        if not currency:
-            delivered["shape"] = "on_request"
-            delivered["reason"] = "the stated price does not name its currency"
-            return delivered
-        converted_low = currency_module.convert(low, currency, "USD")
-        converted_high = currency_module.convert(high, currency, "USD")
-        if converted_low is None or converted_high is None:
-            delivered["shape"] = "on_request"
-            delivered["reason"] = "the price could not be converted to USD"
-            return delivered
-        # Whole dollars: a converted figure carries cents that read as false
-        # precision on a listing page and in the card price string.
-        low, high = round(float(converted_low)), round(float(converted_high))
-        delivered["currency"] = "USD"
+    # Owner D1 (2026-12-22): currency is never a blocker. A unit and a
+    # development alike are shown in the collection's USD convention, converted
+    # with the daily fx-rates Worker rate; the record keeps the stated currency.
+    if not currency:
+        delivered["shape"] = "on_request"
+        delivered["reason"] = "the stated price does not name its currency"
+        return delivered
+    converted_low = currency_module.convert(low, currency, "USD")
+    converted_high = currency_module.convert(high, currency, "USD")
+    if converted_low is None or converted_high is None:
+        delivered["shape"] = "on_request"
+        delivered["reason"] = "the price could not be converted to USD"
+        return delivered
+    # Whole dollars: a converted figure carries cents that read as false
+    # precision on a listing page and in the card price string.
+    low, high = round(float(converted_low)), round(float(converted_high))
+    delivered["currency"] = "USD"
     # A `from` price has one amount and a qualifier; a range that collapsed to
     # one amount is exact, not a range with equal bounds.
     delivered["shape"] = ("exact" if shape == "range" and low == high else shape)
@@ -794,11 +789,9 @@ def _price_currency_pin(payload: dict, fields: dict) -> dict:
     rewrote 128 prices (§5.6). A unit's price is not converted: it is the amount
     its operator stated, in the currency they stated, so the pin follows it.
     """
-    if _payload_subject_kind(payload) != "unit":
-        return {}
-    if not fields.get("currency"):
-        return {}
-    return {"currency": fields["currency"]}
+    # Owner D1 (2026-12-22): a unit's price is converted like any other, so
+    # the row's pinned currency never moves.
+    return {}
 
 
 def _freshness_for(slug: str, price: dict, *, subject_kind: str) -> dict:
@@ -819,6 +812,50 @@ def _freshness_for(slug: str, price: dict, *, subject_kind: str) -> dict:
         return state
     return {**state, "state": freshness_module.state_from_date(fact_date),
             "as_of": fact_date}
+
+
+_NOT_GIVEN = object()
+
+
+def _listing_confidence_fields(slug: str, *, today=None, shown_price=_NOT_GIVEN) -> dict:
+    """The code-computed confidence columns for one listing row.
+
+    The facts are the projection's (`ingestion_projection.project_listing`), so
+    the level and reasons are the same D2 score the Atlas item carries. This is
+    an ordinary fact map field: written on create and update, never identity or
+    prose. A rental or a development whose projection fails simply has no badge.
+    """
+    from . import ingestion_projection
+
+    try:
+        projected = ingestion_projection.project_listing(slug, 1, today=today)
+    except Exception:  # noqa: BLE001 - a failure here must not break the map
+        log.debug("listing confidence unavailable for %s", slug, exc_info=True)
+        return {}
+    item = projected.get("item") if isinstance(projected, dict) else {}
+    facts = item.get("facts") if isinstance(item, dict) else {}
+    if not isinstance(facts, dict) or not facts:
+        return {}
+    if shown_price is not _NOT_GIVEN:
+        # The badge judges the price this row shows (a unit's stated asking
+        # price, or price on request), not only the project's price list.
+        price = dict(facts.get("price") or {})
+        price["from"] = shown_price
+        facts = {**facts, "price": price}
+    confidence = ingestion_projection.listing_confidence(facts, today=today)
+    out: dict = {}
+    level = str(confidence.get("level") or "").strip()
+    if level:
+        out["confidence"] = level
+    reasons = [str(reason).strip() for reason in (confidence.get("reasons") or [])
+               if str(reason).strip()]
+    reasons_es = [str(reason).strip() for reason in (confidence.get("reasonsEs") or [])
+                  if str(reason).strip()]
+    if reasons:
+        out["confidenceReasons"] = reasons
+    if reasons_es:
+        out["confidenceReasonsEs"] = reasons_es
+    return out
 
 
 def build_listings_fields(dev: dict, payload: dict | None = None, *,
@@ -860,7 +897,11 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         "title": name,
         "slug": wix_slug,
         "city": _city_slug(location),
-        "published": True,
+        # Owner D3 (2026-12-22): a row created by the drip stays hidden until
+        # go-live. An update keeps the live row's own publish state, pinned in
+        # `resolve_update`, so this default never publishes an existing draft
+        # and never hides a live row.
+        "published": False,
     }
     if dev.get("zone") or development.get("zone"):
         fields["neighbourhood"] = str(dev.get("zone") or development.get("zone")).strip()
@@ -1132,6 +1173,19 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         evidence = development.get("developer_evidence") or {}
         if evidence.get("slug"):
             fields["developerSlug"] = str(evidence["slug"])
+
+    # Source-stated delivery (`immediate` or a planned `YYYY-MM`); the site
+    # words it per locale. A review that withheld `delivery` drops it below.
+    from . import ingestion_projection
+    if not rental:
+        delivery = ingestion_projection.delivery_display(dev)
+        if delivery:
+            fields["delivery"] = delivery
+
+    confidence_fields = _listing_confidence_fields(
+        slug, shown_price=None if fields.get("priceOnRequest") else fields.get("priceFrom"))
+    if confidence_fields:
+        fields.update(confidence_fields)
 
     return _without_omitted(
         {key: value for key, value in fields.items()
@@ -2226,14 +2280,78 @@ def _require_pinned_remote_item(item: dict, expected_item_id: str) -> None:
         )
 
 
+def resolve_update(item, fields, payload, dev, stored, subject_kind,
+                   generated_content_override=None):
+    """Apply the non-catalog overrides to a proposed update and return the pair.
+
+    Identity and classification are the target's decisions, not the catalog's:
+    the live item's values outrank the stored link pin, which outranks the
+    catalog. A unit's currency follows its own asking price, the live title and
+    protected copy are kept, and a frozen price is kept only while its source
+    range is unchanged. This is the exact resolution ``sync_development`` uses
+    on update, shared with the read-only Susi preview.
+    """
+    resolved_fields = dict(fields)
+    identity = _pinned_identity(item, resolved_fields, pinned=stored or {})
+    # A unit's asking price is a statement in the currency it names, not a
+    # converted catalogue figure: the price is the contract, so the pinned
+    # currency follows the price the row states.
+    identity.update(_price_currency_pin(payload, resolved_fields))
+    if item is not None:
+        remote_title = str(_item_data(item).get("title") or "").strip()
+        if remote_title:
+            identity["title"] = remote_title
+            # The live title is authoritative for a linked item (a legacy
+            # display name like "Namaste Bacalar" vs the catalog's "Namaste").
+            resolved_fields["title"] = remote_title
+
+    live_data = _item_data(item or {})
+    # The publish state is the target's decision: an update must not publish a
+    # draft row the catalogue map defaults to hidden.
+    if item is not None and isinstance(live_data.get("published"), bool):
+        identity["published"] = live_data["published"]
+    elif item is not None:
+        # `published: false` is a create-only default; an update never hides
+        # a row whose publish state it cannot read.
+        resolved_fields.pop("published", None)
+    source_range = _price_source_range(payload.get("structured") or {}, dev)
+    # A freeze protects a price from exchange-rate drift; it never protects a
+    # price that freshness has withdrawn. Expired removes `priceFrom` from the
+    # fields, and an expired listing must not get its old figure back from the
+    # live item. A unit states its price in its own currency, so there is no
+    # rate to drift and nothing to freeze.
+    frozen = (subject_kind != "unit" and "priceFrom" in resolved_fields
+              and _price_is_frozen(
+                  live_data, str((stored or {}).get("pinned_price_source") or ""),
+                  source_range,
+              ))
+    if frozen:
+        for key in ("priceFrom", "priceTo", "priceNote", "priceOnRequest"):
+            if key in live_data:
+                identity[key] = live_data[key]
+            else:
+                resolved_fields.pop(key, None)
+    if item is not None:
+        identity.update(_content_owned(_pinned_copy(live_data, resolved_fields),
+                                      generated_content_override))
+        identity.update(_pinned_classification(live_data))
+    return resolved_fields, identity
+
+
 def sync_development(dev_slug: str, *, confirmation: str,
                      payload_override: dict | None = None,
                      generated_content_override: dict | None = None,
                      dry_run: bool = False,
                      payload_approved: bool = False,
                      expected_item_id: str | None = None,
-                     omitted: Iterable[str] | None = None) -> dict:
+                     omitted: Iterable[str] | None = None,
+                     drip_lane: bool = False) -> dict:
     """Create or update one Wix CMS item after explicit operator confirmation.
+
+    ``drip_lane`` is passed only by ``drip_job.run_susi`` (owner D3,
+    2026-12-22): the gated daily drip is the one Susi delivery path, so it
+    writes through the 2026-12-13 hold, which keeps holding the automatic
+    publication path and its queued obligations.
 
     ``payload_approved`` marks a payload read from an approved MCP publication.
     Without it the payload is extracted on read, which is what ``dry_run`` exists
@@ -2265,7 +2383,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # `dry_run` writes nothing (it reviews the mapping against the live item), so
     # an operator can still read what a release would change.
     hold = delivery_hold(dev_slug)
-    if hold and not dry_run:
+    if hold and not dry_run and not drip_lane:
         raise WixSyncError(delivery_hold_error(hold))
     dev = db.get_development(dev_slug)
     # A sync is a consumer: it reads approved facts, or it refuses — checked before
@@ -2436,50 +2554,13 @@ def sync_development(dev_slug: str, *, confirmation: str,
             "automatic Wix update read a different item than the queued target; "
             "refusing to write"
         )
-    # Identity and classification are the target's decisions, not the catalog's.
-    # Pin the title too: the live slug was derived from it, so rewriting the title
-    # without the slug leaves the URL contradicting the page.
-    identity = _pinned_identity(item, fields, pinned=stored or {})
-    # A unit's asking price is a statement in the currency it names, not a
-    # converted catalogue figure: the price is the contract, so the pinned
-    # currency follows the price the row states. (§5.6 protects against deriving
-    # identity from *converted* values; this is the operator's own amount.)
     subject_kind = _payload_subject_kind(payload)
-    identity.update(_price_currency_pin(payload, fields))
-    if item is not None:
-        remote_title = str(_item_data(item).get("title") or "").strip()
-        if remote_title:
-            identity["title"] = remote_title
-            # The live title is authoritative for a linked item (a legacy
-            # display name like "Namaste Bacalar" vs the catalog's "Namaste").
-            # Verify what will actually be written, not the canonical variant.
-            fields["title"] = remote_title
-
+    fields, identity = resolve_update(
+        item, fields, payload, dev, stored, subject_kind,
+        generated_content_override,
+    )
     live_data = _item_data(item or {})
     source_range = _price_source_range(payload.get("structured") or {}, dev)
-    # A freeze protects a price from exchange-rate drift; it never protects a
-    # price that freshness has withdrawn. Expired removes `priceFrom` from the
-    # fields, and an expired listing must not get its old figure back from the
-    # live item.
-    # The frozen-price rule stops exchange-rate drift on a *converted* figure. A
-    # unit states its price in its own currency, so there is no rate to drift
-    # and nothing to freeze; freezing it would keep the wrong currency live.
-    frozen = (subject_kind != "unit" and "priceFrom" in fields
-              and _price_is_frozen(
-                  live_data, str((stored or {}).get("pinned_price_source") or ""),
-                  source_range,
-              ))
-    if frozen:
-        # Keep the published figure and the pin that justified it.
-        for key in ("priceFrom", "priceTo", "priceNote", "priceOnRequest"):
-            if key in live_data:
-                identity[key] = live_data[key]
-            else:
-                fields.pop(key, None)
-    if item is not None:
-        identity.update(_content_owned(_pinned_copy(live_data, fields),
-                                      generated_content_override))
-        identity.update(_pinned_classification(live_data))
     if dry_run:
         # Report what the facts would write, and separately what identity is
         # deliberately kept, so neither hides the other.

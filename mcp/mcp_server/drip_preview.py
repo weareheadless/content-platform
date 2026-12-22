@@ -13,7 +13,19 @@ def configured_client(*, site_id):
     token = os.environ.get("INGEST_API_TOKEN")
     if not token:
         raise RuntimeError("INGEST_API_TOKEN is not configured")
-    return ingestion_client.IngestionClient(site_id=site_id, token=token)
+    # A dry run of a full batch can take over a minute on the platform side.
+    return ingestion_client.IngestionClient(site_id=site_id, token=token, timeout=180.0)
+
+
+def _get_origin(url, attempts=3):
+    """GET a media origin; a transient network failure is retried, then held."""
+    last = None
+    for _ in range(attempts):
+        try:
+            return requests.get(url, timeout=30, allow_redirects=False)
+        except requests.RequestException as exc:
+            last = exc
+    raise ValueError("origin_unreachable") from last
 
 
 def verify_origin(row):
@@ -21,7 +33,7 @@ def verify_origin(row):
     for key in ("url", "source_page"):
         if not row[key].startswith(prefix):
             raise ValueError("unexpected_origin")
-        response = requests.get(row[key], timeout=30, allow_redirects=False)
+        response = _get_origin(row[key])
         if response.status_code != 200:
             raise ValueError(f"{key}_unavailable")
         if key == "url":

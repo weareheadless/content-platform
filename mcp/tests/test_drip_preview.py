@@ -30,3 +30,16 @@ class PreviewTests(unittest.TestCase):
         with patch.object(client, "_running_under_tests", return_value=False):
             with self.assertRaises(client.LiveWriteRefused):
                 client.IngestionClient("throwaway", "dummy").prepare([{}], dry_run=False)
+
+
+class OriginRetryTest(unittest.TestCase):
+    def test_timeout_is_retried_then_held(self):
+        from unittest import mock
+        import requests
+        from mcp_server import drip_preview
+        with mock.patch.object(drip_preview.requests, "get",
+                               side_effect=requests.exceptions.ReadTimeout("t")) as get:
+            with self.assertRaises(ValueError) as ctx:
+                drip_preview._get_origin("https://static.casamigo.net/x.jpg")
+        self.assertEqual(str(ctx.exception), "origin_unreachable")
+        self.assertEqual(get.call_count, 3)

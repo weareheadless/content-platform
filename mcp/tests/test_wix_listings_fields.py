@@ -69,7 +69,8 @@ class ListingsFieldMapTest(unittest.TestCase):
         self.assertEqual(fields["baths"], 2.0)
         self.assertEqual(fields["builtArea"], 120.0)
         self.assertEqual(fields["propertyTypes"], ["condo"])
-        self.assertTrue(fields["published"])
+        # Owner D3 (2026-12-22): a new row is created hidden until go-live.
+        self.assertIs(fields["published"], False)
 
     def test_sale_price_is_converted_not_copied(self):
         fields = self.build()
@@ -127,6 +128,80 @@ class ListingsFieldMapTest(unittest.TestCase):
         fields = self.build(payload=payload)
         for key, value in fields.items():
             self.assertNotIn(value, ("", [], {}), f"{key} should have been omitted")
+
+
+class DeliveryFieldTest(unittest.TestCase):
+    def build(self, **dev):
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=_fresh()):
+            return wix_service.build_listings_fields(
+                _dev(**dev), _payload(), generated_content={})
+
+    def test_planned_month_and_immediate_are_written(self):
+        self.assertEqual(self.build(delivery="mar-2027", delivery_date="2027-03-01")["delivery"],
+                         "2027-03")
+        self.assertEqual(self.build(delivery="Inmediata")["delivery"], "immediate")
+
+    def test_no_stated_delivery_writes_nothing(self):
+        self.assertNotIn("delivery", self.build())
+
+
+class ConfidenceFieldsTest(unittest.TestCase):
+    """D2: every Susi row carries the code-computed confidence and its reasons."""
+
+    def build(self):
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=_fresh()):
+            return wix_service.build_listings_fields(
+                _dev(), _payload(), generated_content={})
+
+    def test_confidence_columns_come_from_the_projected_facts(self):
+        from mcp_server import ingestion_projection
+
+        facts = {
+            "price": {"from": None, "to": None, "currency": None},
+            "sizeM2Min": None, "bedroomsMin": 1, "bathrooms": None,
+            "availability": None,
+            "updatedFromSourceAt": "2026-12-01T00:00:00Z",
+        }
+        projected = {"item": {"facts": facts}}
+        with mock.patch.object(
+                ingestion_projection, "project_listing",
+                return_value=projected) as project:
+            fields = self.build()
+        project.assert_called_once_with("test-dev", 1, today=None)
+        # The badge judges the price the row shows, not only the price list.
+        shown = dict(facts, price=dict(facts["price"], **{"from": fields["priceFrom"]}))
+        expected = ingestion_projection.listing_confidence(shown)
+        self.assertEqual(fields["confidence"], expected["level"])
+        self.assertEqual(fields["confidenceReasons"], expected["reasons"])
+        self.assertEqual(fields["confidenceReasonsEs"], expected["reasonsEs"])
+
+    def test_a_projection_failure_omits_the_confidence_columns(self):
+        from mcp_server import ingestion_projection
+
+        with mock.patch.object(
+                ingestion_projection, "project_listing",
+                side_effect=ValueError("unknown development")):
+            fields = self.build()
+        for key in ("confidence", "confidenceReasons", "confidenceReasonsEs"):
+            self.assertNotIn(key, fields)
+
+    def test_create_is_unpublished_and_update_keeps_the_live_publish_state(self):
+        fields = self.build()
+        self.assertIs(fields["published"], False)
+        live = {"id": "item-1", "data": {"slug": "live---tulum",
+                                         "city": "tulum", "saleStatus": "presale",
+                                         "currency": "USD", "published": True}}
+        resolved, identity = wix_service.resolve_update(
+            live, fields, _payload(), _dev(), None, "development")
+        self.assertIs(resolved["published"], False)
+        self.assertIs(identity["published"], True)
+        # A create has no remote state to pin and writes its hidden default.
+        resolved_new, identity_new = wix_service.resolve_update(
+            None, fields, _payload(), _dev(), None, "development")
+        self.assertIs(resolved_new["published"], False)
+        self.assertNotIn("published", identity_new)
 
 
 class PriceHistoryFieldTest(unittest.TestCase):
@@ -396,19 +471,20 @@ class TypedPriceDeliveryTest(unittest.TestCase):
         # carry must not survive on the page as a qualifier for no amount.
         self.assertIn("priceShape", wix_service._FACT_OWNED_CLEARABLE)
 
-    def test_a_unit_keeps_the_currency_its_price_states(self):
-        fields = self.build(
-            {"slug": "aak-g01", "name": "AAK G01", "location": "Tulum",
-             "subject_kind": "unit", "parent_slug": "aak", "unit_code": "G01"},
-            _typed_payload(_price("exact", 2_600_000, raw="MXN 2,600,000"),
-                           subject_kind="unit"),
-        )
-        # A unit's asking price is the contract: not converted, not guessed.
-        self.assertEqual(fields["currency"], "MXN")
-        self.assertEqual(fields["priceFrom"], 2_600_000.0)
-        self.assertIn("MXN", fields["priceNote"])
-        self.assertIn("2,600,000", fields["priceNote"])
-        self.assertNotIn("USD", fields["priceNote"])
+    def test_a_unit_price_is_converted_to_usd(self):
+        # Owner D1 (2026-12-22): currency is never a blocker; a unit is shown
+        # in the collection's USD convention at the daily rate.
+        with mock.patch.object(wix_service.currency_module, "convert",
+                          side_effect=lambda amount, src, dst: amount / 20.0):
+            fields = self.build(
+                {"slug": "aak-g01", "name": "AAK G01", "location": "Tulum",
+                 "subject_kind": "unit", "parent_slug": "aak", "unit_code": "G01"},
+                _typed_payload(_price("exact", 2_600_000, raw="MXN 2,600,000"),
+                               subject_kind="unit"),
+            )
+        self.assertEqual(fields["currency"], "USD")
+        self.assertEqual(fields["priceFrom"], 130_000.0)
+        self.assertNotIn("MXN", fields["priceNote"])
 
     def test_a_stated_price_without_a_currency_is_withheld(self):
         fields = self.build(

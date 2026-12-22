@@ -108,10 +108,11 @@ class UnitPriceCurrencyPinTest(unittest.TestCase):
                       "observed_at": "2026-10-19"},
         }}
 
-    def test_a_unit_price_pins_its_own_currency(self):
+    def test_a_unit_price_never_moves_the_row_currency(self):
+        # Owner D1 (2026-12-22): a unit's price is converted, the pin stays.
         pin = wix_service._price_currency_pin(
             self._payload("unit"), {"currency": "MXN"})
-        self.assertEqual(pin, {"currency": "MXN"})
+        self.assertEqual(pin, {})
 
     def test_a_development_keeps_the_identity_pin(self):
         self.assertEqual(

@@ -180,6 +180,25 @@ class DirectWriteTest(_HoldTest):
                 )
         request.assert_not_called()
 
+    def test_the_drip_lane_passes_the_hold_and_reaches_the_write(self):
+        """Owner D3 (2026-12-22): only the gated drip lane writes through it."""
+        self.hold()
+        generate = mock.Mock(return_value=dict(GENERATED))
+        with self.wix_config(), \
+             mock.patch.object(wix_service, "sync_blockers", return_value=[]), \
+             mock.patch.object(wix_service.wix_content, "get_or_generate", generate), \
+             mock.patch.object(wix_service, "_request",
+                               side_effect=RuntimeError("reached Wix")) as request:
+            with self.assertRaises(Exception) as raised:
+                wix_service.sync_development(
+                    self.slug,
+                    confirmation=wix_service.confirmation_token(self.slug),
+                    payload_override=dict(PAYLOAD),
+                    drip_lane=True,
+                )
+        self.assertNotIn("on hold", str(raised.exception))
+        self.assertTrue(request.called)
+
     def test_a_held_dry_run_still_maps_and_uploads_nothing(self):
         """A dry run writes nothing, so it stays readable while held."""
         self.hold()
