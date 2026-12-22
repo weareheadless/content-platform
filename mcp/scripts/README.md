@@ -98,7 +98,7 @@ scripts for now:
 - Ingest: `crawl_basetotal_pdfs.py`, `scan_mcp_updates.py`, `ingest_dev_data_docs.py`
 - Extract: `smart_re_extract.py`, `extract_basetotal_text.py`, `extract_price_data.py`, `re_extract_text.py`, `re_ocr_price_lists.py`, `backfill_price_sqm.py`
 - Repair: `fix_cluster_folders.py`, `audit_document_relevance.py`, `trim_excess_documents.py`
-- Audit: `audit_drive_folders.py`, `probe_crawl_targets.py`, `inspect_catalog.py`, `ask_price_questions.py`
+- Audit: `audit_drive_folders.py`, `inspect_catalog.py`
 - Special operations: `backfill_gmaps.py`, `reset_catalog.py`
 
 `reuse_components.py` is shared library code, not a user-facing command.
