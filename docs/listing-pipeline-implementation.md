@@ -237,6 +237,35 @@ image hash advances the listing revision.
 
 ## 6. Websites
 
+### What a listing shows (owner, 2026-12-23)
+
+This is the end of the pipeline. Every listing page on every site shows these
+facts **when the record has them**. A fact the record doesn't have is not
+shown, and its missing reason lowers confidence. Nothing is padded or guessed.
+
+| Shown | From the record | Shown only when |
+| --- | --- | --- |
+| Price from / to | newest current list, per unit type (§5) | a current list; older than 90 days with the dated notice; else "Price on request" |
+| Price per m² from / to | computed by code from the list's price/size pairs | the price is shown |
+| Available units | units the newest list marks available, per type, with the list date | the list states status per unit (not colour only) |
+| Sold percentage | `salesProgress`: share sold, units printed, as-of date | §6 "Market figures" thresholds |
+| Description | per-site text from verified facts (`read_write_check`) | always; no price, date, availability or yield in it |
+| Amenities | verified amenities, EN and ES, each with its quote | stated in a current document |
+| Delivery date | planned `YYYY-MM` or "immediate" | stated in a current document |
+| Developer | name, linked to its developer page (profile, track record) | the developer is proven from the documents or the BrokerCenter row |
+| Also | unit types, bedrooms, bathrooms, sizes, location, photos, confidence | as stated |
+
+An expired listing (D4) shows none of the price, per-m², availability or sold
+figures; it shows the expired notice and keeps its descriptive facts.
+
+**Where each site stands (2026-12-23).** The Atlas projection already carries
+all of them (`price`, `pricePerSqm`, `availability` and `unitInventory`,
+`salesProgress`, `amenities`, `deliveryDate`, `developer`). Susi's `Listings`
+collection carries price, description, delivery (65 rows), developer name (64)
+and a text `availability` (43); it has **no column** for amenities, price per
+m², available-unit counts or sold percentage, and no developer pages yet.
+Phase 3b closes this.
+
 **Listing pages are assembled from independent parts** (owner 2026-12-21),
 each refreshed on its own schedule:
 
@@ -335,6 +364,18 @@ the-leaf, tankah-52 and tringulo.
 *Done when:* every linked row's readback has no findings, and the daily report
 lists every row sent and held.
 
+**Phase 3b — Complete the Susi listing** (§6 "What a listing shows").
+Add `Listings` columns `amenities`, `amenitiesEs`, `pricePerSqmFrom`,
+`pricePerSqmTo`, `availableUnits` (per type, with the list date) and
+`salesProgress`; `wix_service.build_listings_fields` fills them from the same
+projection Atlas gets; `ListingDetailView.astro` renders each block only when
+its value is present, in both languages. Developer pages follow with the
+developer research (§7, after steady state); until then the developer name is
+shown unlinked.
+*Done when:* a test listing that has every fact shows all of them on both
+language pages, a listing missing a fact shows no empty block, and the
+readback check covers the new columns.
+
 **Phase 4 — Clean up** (§8), one commit per item, full suite green.
 
 **Steady state.** The scanner reads each new or changed document once; the
@@ -343,7 +384,7 @@ with readback; the daily report shows sent, held with reason, confidence mix,
 coverage and spend. Nothing is re-read, patched or pinned by hand.
 
 **After the steady state holds for 7 days, on owner go:** BrokerCenter
-discovery and the Pulse wire back on; market figures on both sites; Casamigo
+discovery and the Pulse wire back on; price position on both sites; Casamigo
 delivery; merge into `main` and push. Then, each as an ordinary revision into
 slots that are null now: recurring costs (`extract_info` already reads
 `operating_costs`), area split (interior, terrace, land), private vs shared
@@ -374,6 +415,7 @@ cron, write-once identity, recovery wording).
 | Caller-side output budgets and their doubling retries: `price_sqm._call_llm_json` and `PRICE_DATA_MAX_TOKENS`, `extract_info._call_llm_json`, `read_write_check.MAX_OUTPUT_TOKENS` and the split write, `wix_writer` budget, `image_caption`, `wire`, `drip_vision`, `developer_cv`, `location_review`, `structure_classifier`, `generate_investment_brief.call_deepseek_text` | Dead since `llm_chain.chat` strips every cap (rule 4.2); the retries only cost money |
 | Direct DeepSeek call in `reaiupdate/webflow/city_research_deepseek.py` | Bypasses the provider chain (rule 4.3); route it through `llm_chain.chat` |
 | `PRICE_READER_VERSION` as a re-read trigger | Phase 0 (rule 4.1) |
+| Bathrooms parsed by regex from description text in `wix_service.build_listings_fields` | Code interpreting a document (§9); bathrooms come from the record or are absent |
 | One-off scripts nothing runs: `list_price_reread_affected.py`, `history_pilot.py`, `dry_run_read_write_check.py`, `audit_read_write_check.py`, `export_qdrant_snapshot.py`, `freeze_release_population.py`, `backfill_drip_vision.py`, `backfill_addresses.py` | Their runs are done; each is checked for a caller before removal |
 | Local branches merged into `main` | After the merge |
 
