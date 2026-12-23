@@ -1373,8 +1373,13 @@ Answer exactly these questions from this document:
      whole document prices in one currency, every row carries that currency.
      When the document prints prices in more than one currency (for example
      some rows marked "Mxn" in a "PRECIO USD" table) each row carries the one
-     printed for it. Use "unknown" when prices appear in more than one currency
-     and nothing printed says which one this unit's price is in;
+     printed for it. A row in a table whose price column names a currency
+     ("PRECIO USD") is in that currency, also when the row's cells are shifted
+     into the next column, unless the row itself marks another one ("Mxn").
+     Use "unknown" only when the row prints no currency of its own and its
+     figure cannot be in the currency its table names (for example millions in
+     a USD column, beside rows marked "Mxn"), or when nothing printed names a
+     currency for it at all in a list that mixes currencies;
    - seller: "developer" when the row marks the unit as offered by the developer
      ("Desarrollador", "Developer", "Preventa directa"), "resale" when it marks
      the unit as a resale by an owner ("Reventa", "Resale", "Owner"), null when
@@ -1802,8 +1807,13 @@ Answer exactly these questions from the pages:
      whole document prices in one currency, every row carries that currency.
      When the document prints prices in more than one currency (for example
      some rows marked "Mxn" in a "PRECIO USD" table) each row carries the one
-     printed for it. Use "unknown" when prices appear in more than one currency
-     and nothing printed says which one this unit's price is in;
+     printed for it. A row in a table whose price column names a currency
+     ("PRECIO USD") is in that currency, also when the row's cells are shifted
+     into the next column, unless the row itself marks another one ("Mxn").
+     Use "unknown" only when the row prints no currency of its own and its
+     figure cannot be in the currency its table names (for example millions in
+     a USD column, beside rows marked "Mxn"), or when nothing printed names a
+     currency for it at all in a list that mixes currencies;
    - seller: "developer" when the row marks the unit as offered by the developer
      ("Desarrollador", "Developer", "Preventa directa"), "resale" when it marks
      the unit as a resale by an owner ("Reventa", "Resale", "Owner"), null when
