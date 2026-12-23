@@ -2157,17 +2157,42 @@ def _fact_owned_clearable() -> tuple:
                  if key not in _SPANISH_TWIN_FIELDS)
 
 
-def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str) -> bool:
+# How far a frozen live price may sit from today's figure before it is
+# rewritten; the same tolerance `susi_validate` checks a row against.
+PRICE_FREEZE_TOLERANCE = 0.05
+
+
+def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str,
+                     resolved: dict | None = None) -> bool:
     """Whether the live price must be kept rather than recomputed.
 
     A price follows its source sheet, not the currency market. While the source
     range is the one that produced the published figure, the published figure
     stands — otherwise every sync rewrites 128 live prices as the rate drifts
-    (`docs/ARCHITECTURE.md` §5.3).
+    (`docs/ARCHITECTURE.md` §5.3). The freeze absorbs drift, not error: a live
+    figure further than `PRICE_FREEZE_TOLERANCE` from today's price (a large
+    rate move, or a new sheet the range text does not show) is rewritten.
     """
     if live_data.get("priceFrom") in (None, ""):
         return False
-    return bool(pinned_source) and pinned_source == source_range
+    if not (bool(pinned_source) and pinned_source == source_range):
+        return False
+    if resolved is None:
+        return True
+    if str(live_data.get("currency") or "USD").upper() != str(
+            resolved.get("currency") or "USD").upper():
+        return False
+    for key in ("priceFrom", "priceTo"):
+        live, want = live_data.get(key), resolved.get(key)
+        if live in (None, "") and want in (None, ""):
+            continue
+        try:
+            live, want = float(live), float(want)
+        except (TypeError, ValueError):
+            return False
+        if want <= 0 or abs(live - want) > PRICE_FREEZE_TOLERANCE * want:
+            return False
+    return True
 
 
 def _differs(live: object, candidate: object) -> bool:
@@ -2338,7 +2363,7 @@ def resolve_update(item, fields, payload, dev, stored, subject_kind,
     frozen = (subject_kind != "unit" and "priceFrom" in resolved_fields
               and _price_is_frozen(
                   live_data, str((stored or {}).get("pinned_price_source") or ""),
-                  source_range,
+                  source_range, resolved_fields,
               ))
     if frozen:
         for key in ("priceFrom", "priceTo", "priceNote", "priceOnRequest"):

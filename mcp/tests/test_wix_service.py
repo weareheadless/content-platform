@@ -1444,3 +1444,31 @@ class OmittedFactDeliverySyncTest(unittest.TestCase):
         )
         self.assertIsNone(submitted.get("bedsFrom"))
         self.assertIsNone(submitted.get("bedsTo"))
+
+
+class PriceFreezeTest(unittest.TestCase):
+    """The freeze absorbs exchange-rate drift, never a price that is wrong."""
+
+    LIVE = {"priceFrom": 94909.0, "priceTo": 162948.0, "currency": "USD"}
+
+    def test_drift_within_tolerance_keeps_the_live_price(self):
+        self.assertTrue(wix_service._price_is_frozen(
+            self.LIVE, "MXN 1,600,000", "MXN 1,600,000",
+            {"priceFrom": 92000.0, "priceTo": 158000.0, "currency": "USD"}))
+
+    def test_a_figure_beyond_tolerance_is_rewritten(self):
+        # Measured lik-xelba 2026-12-23: live 94,909 against today's 85,326.
+        self.assertFalse(wix_service._price_is_frozen(
+            self.LIVE, "MXN 1,600,000", "MXN 1,600,000",
+            {"priceFrom": 85326.0, "priceTo": 146496.0, "currency": "USD"}))
+
+    def test_a_new_upper_bound_is_rewritten(self):
+        # marina-aqua: a new sheet added a range the frozen row did not have.
+        self.assertFalse(wix_service._price_is_frozen(
+            {"priceFrom": 600000.0, "currency": "USD"}, "USD 600,000", "USD 600,000",
+            {"priceFrom": 600000.0, "priceTo": 749730.0, "currency": "USD"}))
+
+    def test_a_changed_source_range_is_rewritten(self):
+        self.assertFalse(wix_service._price_is_frozen(
+            self.LIVE, "MXN 1,600,000", "MXN 1,500,000",
+            {"priceFrom": 94909.0, "priceTo": 162948.0, "currency": "USD"}))
