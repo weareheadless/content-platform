@@ -18,6 +18,7 @@ from mcp_server import (
     drip_preview,
     drip_vision,
     ingestion_client,
+    susi_validate,
     site_text,
     susi_preview,
     wix_service,
@@ -567,6 +568,10 @@ class SusiDripLaneTests(unittest.TestCase):
         self.frozen_result = (self.frozen, "Test Dev")
         self.sync_result = None
         self.sync_side_effect = None
+        self.row_findings = {}
+        self.live_findings = []
+        self.live_calls = []
+        self.publish_calls = []
         self.preview_all = mock.patch.object(
             susi_preview, "preview_all", side_effect=self.fake_preview_all)
         self.preview_all.start()
@@ -590,9 +595,24 @@ class SusiDripLaneTests(unittest.TestCase):
                               side_effect=self.fake_sync),
             mock.patch.object(wix_service, "_read_linked_item",
                               side_effect=self.fake_readback),
+            mock.patch.object(susi_validate, "check_row",
+                              side_effect=lambda dev, remote, **k: list(
+                                  self.row_findings.get(dev.get("slug"), []))),
+            mock.patch.object(susi_validate, "check_live",
+                              side_effect=self.fake_check_live),
+            mock.patch.object(wix_service, "set_listing_published",
+                              side_effect=self.fake_set_published),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def fake_check_live(self, row, **kwargs):
+        self.live_calls.append(row.get("slug"))
+        return list(self.live_findings)
+
+    def fake_set_published(self, slug, item_id, published, *, confirmation):
+        self.publish_calls.append((slug, item_id, published))
+        return {"status": "succeeded", "item_id": item_id, "published": published}
 
     def add_dev(self, slug, *, status="Presale", lifecycle="active"):
         now = "2026-12-22T00:00:00+00:00"
@@ -644,7 +664,82 @@ class SusiDripLaneTests(unittest.TestCase):
             self.SITE, live=live, today="2026-12-22",
             limits=limits or {"change": 3, "new": 2, "recovery": 0},
             write_text=True, remote_items=remote_items or [],
+            live_wait=0, sleep=lambda seconds: None,
         )
+
+    def test_a_validated_hidden_row_is_published_and_checked_live(self):
+        self.add_dev("clean-a")
+        report = self.run_lane(live=True, limits={"change": 0, "new": 1, "recovery": 0})
+        self.assertEqual(self.publish_calls, [("clean-a", "item-clean-a", True)])
+        item = report["items"][0]
+        self.assertEqual(item["outcome"], "accepted")
+        self.assertTrue(item["published_now"])
+        self.assertEqual(item["validation"], [])
+        self.assertEqual(item["live_check"], "ok")
+        self.assertEqual(len(self.live_calls), 1)
+
+    def test_a_row_with_findings_stays_hidden(self):
+        self.add_dev("bad")
+        self.row_findings = {"bad": ["priceOnRequest: row says False, record says True"]}
+        report = self.run_lane(live=True, limits={"change": 0, "new": 1, "recovery": 0})
+        self.assertEqual(self.publish_calls, [])
+        item = report["items"][0]
+        self.assertEqual(item["outcome"], "held_validation")
+        self.assertIn("priceOnRequest", item["held_reason"])
+        self.assertFalse(item["accepted"])
+        self.assertTrue(item["sent"])
+
+    def test_a_published_row_missing_from_the_live_page_is_hidden_again(self):
+        self.add_dev("gone")
+        self.live_findings = ["/real-estate-listings/gone: HTTP 301"]
+        report = self.run_lane(live=True, limits={"change": 0, "new": 1, "recovery": 0})
+        self.assertEqual(self.publish_calls, [("gone", "item-gone", True),
+                                              ("gone", "item-gone", False)])
+        item = report["items"][0]
+        self.assertEqual(item["outcome"], "held_live_check")
+        self.assertIn("HTTP 301", item["held_reason"])
+        self.assertFalse(item["accepted"])
+
+    def test_a_hidden_linked_row_is_recovery_even_when_unchanged(self):
+        self.add_dev("waiting")
+        self.add_link("waiting", "item-waiting")
+        remote = {"id": "item-waiting", "data": {"slug": "waiting---tulum",
+                                                 "published": False}}
+        report = self.run_lane(limits={"change": 0, "new": 0, "recovery": 1},
+                               remote_items=[remote])
+        self.assertEqual([(i["slug"], i["class"]) for i in report["items"]],
+                         [("waiting", "recovery")])
+        self.assertEqual(report["counts"]["recovery"]["candidates"], 1)
+
+    def test_a_live_row_with_findings_is_a_change_candidate(self):
+        self.add_dev("stale")
+        self.add_link("stale", "item-stale")
+        self.row_findings = {"stale": ["description: states a year ('2026')"]}
+        remote = {"id": "item-stale", "data": {"slug": "stale---tulum", "published": True}}
+        report = self.run_lane(limits={"change": 1, "new": 0, "recovery": 0},
+                               remote_items=[remote])
+        self.assertEqual([(i["slug"], i["class"]) for i in report["items"]],
+                         [("stale", "change")])
+
+    def test_failing_prose_is_replaced_as_a_set(self):
+        self.add_dev("legacy")
+        self.add_link("legacy", "item-legacy")
+        remote = {"id": "item-legacy", "data": {
+            "slug": "legacy---tulum", "title": "Legacy", "published": True,
+            "summary": "Legacy summary from 250,000 USD with strong appreciation",
+            "description": "<p>Legacy description.</p>",
+            "metaDescription": "Legacy meta",
+            "summaryEs": "Resumen existente", "descriptionEs": "Descripción existente",
+            "metaDescriptionEs": "Meta existente", "titleEs": "Legado",
+        }}
+        self.run_lane(limits={"change": 1, "new": 0, "recovery": 0},
+                      remote_items=[remote])
+        generated = self.sync_calls[0]["generated_content_override"]
+        self.assertEqual(generated["intro_html"], self.frozen["en"]["summary"])
+        self.assertEqual(generated["meta_description"], self.frozen["en"]["brief"])
+        self.assertEqual(generated["es"]["intro_html"], self.frozen["es"]["summary"])
+        self.assertEqual(generated["es"]["meta_description"], self.frozen["es"]["brief"])
+        self.assertEqual(generated["es"]["seo_title"], "Legado")
 
     def test_dry_run_writes_nothing(self):
         self.add_dev("new-one")

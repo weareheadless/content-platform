@@ -193,7 +193,10 @@ renders nothing and is not a target.
   categories, 28 blanked cities and 128 moved prices across 214 live items.
   They are written on create and read from the remote item on update
   (`wix_links.pinned_*`).
-- **Price:** converted into the row's pinned currency with the daily rate
+- **Price:** today's record price (`catalog.with_current_price`: the newest
+  current price list, as `price_sqm.current_prices` serves it to Atlas), not
+  the figure the publication froze; no current list is "Price on request".
+  It is converted into the row's pinned currency with the daily rate
   (D1, `currency.convert`). A rate move alone does not rewrite a live price:
   the published figure is frozen until the source range changes
   (`pinned_price_source`). Freshness can still withdraw it.
@@ -202,12 +205,22 @@ renders nothing and is not a target.
   `wix_service.build_listings_fields`. Wix Translation Manager is not used.
 - **Media:** one `heroImage` and one `gallery` of media objects
   (`_media_descriptor`); bare URLs render nothing.
-- **Text:** existing text is kept; new text fills only empty rows, from the
-  frozen per-site text (`site_text`, brief `mcp/site_briefs/susimacdonald.json`).
+- **Text:** from the frozen per-site text (`site_text`, brief
+  `mcp/site_briefs/susimacdonald.json`). It fills empty fields, and it replaces
+  existing prose as a set when that prose states a price, a currency, a year,
+  availability, delivery or a yield, or its Spanish twin is the English text
+  (`susi_validate.prose_findings`; owner, 2026-12-23). Other prose is kept.
 - **Expired source** (D4): a live row is updated even without a publication,
   limited to `wix_service.EXPIRY_FIELDS` (price, notice, confidence).
-- New rows go in as `published: false` until go-live. `warning`/`warningEs`
-  are editorial; the drip never writes them.
+- **Go-live** (owner, 2026-12-23): a new row is created `published: false`.
+  After the write the drip reads it back and checks it against the record
+  (`susi_validate.check_row`: price, notice, city, both languages, prose rules,
+  media objects, confidence). Only a row with no findings is shown
+  (`wix_service.set_listing_published`); then both live pages must show its
+  title, price and hero within `SUSI_LIVE_WAIT_SECONDS`, or it is hidden again.
+  A hidden linked row is the drip's recovery class; a live row with findings
+  is a change candidate. A live row is never hidden by the drip.
+  `warning`/`warningEs` are editorial; the drip never writes them.
 - `scripts/susi_preview.py` must show zero defects before a write.
 
 Verify a write by reading the item back; a sync response is not proof.

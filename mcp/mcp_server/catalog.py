@@ -751,6 +751,55 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
     return result
 
 
+# The structured keys that make up the one typed price and its display form.
+CURRENT_PRICE_KEYS = (
+    "price", "price_range", "currency", "currency_source",
+    "price_rejected", "price_reason", "price_observations",
+)
+
+
+def with_current_price(dev: dict, payload: dict) -> dict:
+    """The payload with today's price fact in place of the one it was frozen with.
+
+    A publication freezes the facts it approved, but the price is a present-tense
+    claim: plan §3 and D1 say it is the newest *current* price list's, decided
+    by `price_sqm.current_prices`, and the Atlas projection already reads it that
+    way. A Susi row written from the frozen copy kept a figure its source no
+    longer supports — a brochure or availability-map amount from the old chain,
+    or a superseded list (`costera`, `magia-102g`) — and missed a list read after
+    publication (`kolmena`). So a site write takes the price from the same
+    composition the draft uses; prose, identity and every other fact stay the
+    approved ones. The price never enters listing text, so frozen copy stays
+    valid.
+
+    A unit subject keeps its approved price: its operator-stated asking price is
+    the evidence, and the draft composes the same one. A rental carries a
+    monthly rent, never a sale price, and is left alone.
+    """
+    if not isinstance(payload, dict) or not isinstance(dev, dict) or not dev.get("slug"):
+        return payload
+    structured = payload.get("structured") if isinstance(payload.get("structured"), dict) else {}
+    subject_kind = str(structured.get("subject_kind")
+                       or db.subject_identity(dev).get("subject_kind")
+                       or "development")
+    if subject_kind == "unit":
+        return payload
+    from . import wix_content
+    if wix_content.is_rental_listing(dev, structured):
+        return payload
+    draft = build_payload(dev, include_published=False)
+    draft_structured = draft.get("structured") if isinstance(draft.get("structured"), dict) else {}
+    result = dict(payload)
+    merged = dict(structured)
+    for key in CURRENT_PRICE_KEYS:
+        if key in draft_structured:
+            merged[key] = draft_structured[key]
+        else:
+            merged.pop(key, None)
+    result["structured"] = merged
+    return result
+
+
 def _apply_price_history(slug: str, payload: dict) -> dict:
     """Overlay the current computed price history on a pinned payload.
 

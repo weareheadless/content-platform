@@ -15,6 +15,10 @@ log = logging.getLogger(__name__)
 SUSI_SITE_ID = "susimacdonald"
 SUSI_SNAPSHOT_PATH = "/home/admin/susimacdonald-headless/data/snapshot/Listings.json"
 DEFAULT_LIMITS = {"recovery": 5, "change": 3, "new": 2}
+# How long the Susi lane waits for a published row to appear on the live pages
+# (the site caches its CMS read for minutes), and how often it looks.
+SUSI_LIVE_WAIT_SECONDS = 900
+SUSI_LIVE_POLL_SECONDS = 60
 # A media origin or served-evidence failure holds that listing for the day and
 # is reported; it never stops the batch.
 PREVIEW_HOLD_REASONS = frozenset({
@@ -23,8 +27,10 @@ PREVIEW_HOLD_REASONS = frozenset({
 })
 CLASSES = ("recovery", "change", "new")
 _RECOVERY_NOTE = (
-    "RevisionLedger records revision, semantic hash, kind and timestamp but no "
-    "delivery/receipt status, so the recovery class is empty."
+    "Atlas: RevisionLedger records revision, semantic hash, kind and timestamp "
+    "but no delivery/receipt status, so the recovery class is empty. Susi: "
+    "recovery is a linked row still hidden (published: false), written and "
+    "waiting to pass validation and be shown."
 )
 
 
@@ -322,6 +328,17 @@ def _render_markdown(report):
             f"| {esc(warnings)} | {esc(held)} | {esc(missing_text)} |")
     if not report.get("items"):
         lines.append("| — | — | — | — | — | — | — | — |")
+    checked = [item for item in report.get("items") or []
+               if item.get("validation") is not None or item.get("live_check")]
+    if checked:
+        lines += ["", "## Validation", "",
+                  "| slug | published now | record check | live pages |",
+                  "| --- | --- | --- | --- |"]
+        for item in checked:
+            found = "; ".join(item.get("validation") or []) or "ok"
+            lines.append(
+                f"| {esc(item.get('slug'))} | {'yes' if item.get('published_now') else 'no'} "
+                f"| {esc(found)} | {esc(item.get('live_check') or '—')} |")
     usage = report.get("site_text") or {}
     lines += [
         "",
@@ -803,6 +820,44 @@ _SUSI_TEXT_FIELDS = ("summary", "description", "metaDescription",
                      "summaryEs", "descriptionEs", "metaDescriptionEs")
 
 
+def _susi_row_findings(slug, remote_data):
+    """`susi_validate.check_row` for a live row; a row that cannot be checked
+    counts as one with findings."""
+    from . import susi_validate
+
+    dev = db.get_development(slug)
+    if not dev:
+        return ["no development"]
+    try:
+        findings = susi_validate.check_row(dev, remote_data)
+    except Exception as exc:  # noqa: BLE001
+        return [f"validation failed: {exc.__class__.__name__}: {exc}"]
+    # `city` is written once on create and never by an update, so a write
+    # cannot fix it; it alone must not pick the row every day.
+    return [f for f in findings if not f.startswith("city:")]
+
+
+def _susi_text_view(remote_data):
+    """The live row as the text writer sees it: failing prose counts as empty.
+
+    Existing Susi prose is kept unless it states what listing prose never may
+    (a price, a currency, a year, availability, delivery, a yield) or its
+    Spanish twin is the English text (`susi_validate.prose_findings`). Then all
+    of it is replaced by the checked per-site text, so English and Spanish stay
+    one consistent set (owner, 2026-12-23).
+    """
+    from . import susi_validate
+
+    if not isinstance(remote_data, dict) or not remote_data:
+        return remote_data
+    if not susi_validate.prose_findings(remote_data):
+        return remote_data
+    view = dict(remote_data)
+    for key in _SUSI_TEXT_FIELDS:
+        view[key] = ""
+    return view
+
+
 def _susi_remote_text_complete(remote_data):
     """True when the live row already has every text field filled."""
     if not isinstance(remote_data, dict) or not remote_data:
@@ -949,9 +1004,21 @@ def _susi_defect_reason(row):
 
 
 def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
-             write_text=True, remote_items=None):
-    """Select, gate, and (when live) write the Susi Wix listings."""
-    from . import susi_preview, wix_service
+             write_text=True, remote_items=None, publish=True,
+             live_wait=SUSI_LIVE_WAIT_SECONDS, sleep=None, get=None):
+    """Select, gate, and (when live) write, validate and show the Susi listings.
+
+    A row is written hidden, read back and checked against its record
+    (`susi_validate.check_row`). A hidden row that passes is published and its
+    live English and Spanish pages are checked (`check_live`) until they show
+    it or `live_wait` runs out; a row whose pages never show it is hidden again.
+    A live row is never hidden by this lane: its findings are reported.
+    """
+    import time as _time
+
+    from . import susi_preview, susi_validate, wix_service
+
+    sleep = sleep or _time.sleep
 
     if not site_id:
         raise ValueError("site_id is required")
@@ -976,12 +1043,40 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
             continue
         active.append(slug)
 
+    if remote_items is None:
+        try:
+            remote_items = susi_preview.fetch_remote_items()
+            remote_source = "live_api"
+        except Exception as exc:  # noqa: BLE001 - snapshot fallback like preview
+            log.warning("Susi remote read failed (%s); using snapshot", exc)
+            try:
+                remote_items = susi_preview._load_snapshot(SUSI_SNAPSHOT_PATH)
+            except Exception:
+                remote_items = []
+            remote_source = f"snapshot_fallback:{exc.__class__.__name__}: {exc}"
+    else:
+        remote_source = "remote_items"
+    remote_by_id, _remote_by_slug = _susi_remote_index(remote_items)
+
+    recovery_candidates = []
     change_candidates = []
     new_slugs = []
     for slug in active:
         link = _susi_listing_link(slug)
         current = ledger.current(slug)
         if link is not None:
+            view = remote_by_id.get(str(link.get("item_id") or ""))
+            if view and (view.get("current") or {}).get("published") is False:
+                # Written hidden and waiting to be shown: it goes first, and it
+                # is not skipped for being unchanged since it was written.
+                recovery_candidates.append((current, slug))
+                continue
+            if view and _susi_row_findings(slug, view.get("current") or {}):
+                # The live row disagrees with its record (a withdrawn price,
+                # prose that states one): it needs a write even when the
+                # projection has not moved since the ledger last recorded it.
+                change_candidates.append((current, slug))
+                continue
             if current is not None:
                 revision = int(current.get("revision") or 1)
                 digest = _susi_semantic_hash(slug, revision, site_id, day)
@@ -1009,9 +1104,13 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
     ranked_new.sort()
     ranked_new_slugs = [entry[-1] for entry in ranked_new]
 
+    delta_recovery = max(0, int(effective_limits.get("recovery", 0)))
     delta_change = max(0, int(effective_limits.get("change", 0)))
     delta_new = max(0, int(effective_limits.get("new", 0)))
     selected = []
+    recovery_candidates.sort(key=lambda pair: pair[1])
+    for current, slug in recovery_candidates[:delta_recovery]:
+        selected.append({"class": "recovery", "slug": slug, "current": current})
     for current, slug in change_candidates[:delta_change]:
         selected.append({"class": "change", "slug": slug, "current": current})
     for slug in ranked_new_slugs[:delta_new]:
@@ -1021,24 +1120,9 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         cls: {"candidates": 0, "selected": 0, "held": 0, "clean": 0, "sent": 0}
         for cls in CLASSES
     }
-    counts["recovery"]["candidates"] = 0
+    counts["recovery"]["candidates"] = len(recovery_candidates)
     counts["change"]["candidates"] = len(change_candidates)
     counts["new"]["candidates"] = len(new_slugs)
-
-    if remote_items is None:
-        try:
-            remote_items = susi_preview.fetch_remote_items()
-            remote_source = "live_api"
-        except Exception as exc:  # noqa: BLE001 - snapshot fallback like preview
-            log.warning("Susi remote read failed (%s); using snapshot", exc)
-            try:
-                remote_items = susi_preview._load_snapshot(SUSI_SNAPSHOT_PATH)
-            except Exception:
-                remote_items = []
-            remote_source = f"snapshot_fallback:{exc.__class__.__name__}: {exc}"
-    else:
-        remote_source = "remote_items"
-    remote_by_id, _remote_by_slug = _susi_remote_index(remote_items)
 
     report_items = []
     for selected_entry in selected:
@@ -1067,7 +1151,8 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         remote_view = None
         if link is not None and link.get("item_id"):
             remote_view = remote_by_id.get(str(link["item_id"]))
-        remote_data = remote_view.get("current") if remote_view else {}
+        remote_data = _susi_text_view(
+            remote_view.get("current") if remote_view else {})
 
         if _susi_remote_text_complete(remote_data):
             # New text only fills empty fields (D3), so a row whose text is all
@@ -1147,8 +1232,6 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
             entry["held_reason"] = (
                 f"readback returned item {remote_id!r}, expected {item_id!r}")
             continue
-        entry["outcome"] = "accepted"
-        entry["accepted"] = True
         entry["readback"] = {
             "item_id": remote_id or item_id,
             "published": remote_data.get("published"),
@@ -1156,6 +1239,31 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         }
         if remote_data.get("confidence"):
             entry["confidence"] = str(remote_data.get("confidence"))
+        try:
+            findings = susi_validate.check_row(db.get_development(slug) or {}, remote_data)
+        except Exception as exc:  # noqa: BLE001 - an unchecked row is not shown
+            findings = [f"validation failed: {exc.__class__.__name__}: {exc}"]
+        entry["validation"] = findings
+        hidden = remote_data.get("published") is False
+        if findings and hidden:
+            # Written, but not shown: the row stays hidden until it passes.
+            entry["outcome"] = "held_validation"
+            entry["held_reason"] = "; ".join(findings)
+            continue
+        if hidden and publish:
+            try:
+                wix_service.set_listing_published(
+                    slug, item_id, True,
+                    confirmation=wix_service.confirmation_token(slug))
+            except Exception as exc:  # noqa: BLE001
+                entry["outcome"] = "held_publish"
+                entry["held_reason"] = f"publish failed: {exc}"
+                continue
+            entry["published_now"] = True
+            entry["readback"]["published"] = True
+        entry["outcome"] = "accepted"
+        entry["accepted"] = True
+        entry["live_row"] = remote_data
         projected = _susi_projection(slug, revision, site_id, day)
         item = projected.get("item") if isinstance(projected, dict) else None
         if isinstance(item, dict):
@@ -1167,6 +1275,45 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
                 log.warning("Susi ledger record failed for %s: %s", slug, exc)
         else:
             log.warning("Susi ledger item unavailable for %s", slug)
+
+    # The live pages: a published row is only delivered when both locales show
+    # it. The site caches its CMS read for minutes, so this waits for it.
+    pending = [entry for entry in report_items
+               if live and entry.get("accepted") and entry.get("live_row")
+               and (entry.get("readback") or {}).get("published")]
+    deadline = _time.monotonic() + max(0, int(live_wait or 0))
+    last: dict = {}
+    while pending:
+        still = []
+        for entry in pending:
+            row = dict(entry["live_row"])
+            row["published"] = True
+            found = susi_validate.check_live(row, get=get)
+            last[entry["slug"]] = found
+            if found:
+                still.append(entry)
+            else:
+                entry["live_check"] = "ok"
+        pending = still
+        if not pending or _time.monotonic() >= deadline:
+            break
+        sleep(SUSI_LIVE_POLL_SECONDS)
+    for entry in pending:
+        found = last.get(entry["slug"]) or ["not checked"]
+        entry["live_check"] = "; ".join(found)
+        if entry.get("published_now"):
+            # Shown but not on the site: hidden again, so a broken page is not
+            # left up; the next run picks it up as recovery.
+            try:
+                wix_service.set_listing_published(
+                    entry["slug"], str(entry["readback"].get("item_id") or ""), False,
+                    confirmation=wix_service.confirmation_token(entry["slug"]))
+                entry["readback"]["published"] = False
+            except Exception as exc:  # noqa: BLE001
+                entry["live_check"] += f"; hiding again failed: {exc}"
+            entry["outcome"] = "held_live_check"
+            entry["held_reason"] = f"live page check failed: {entry['live_check']}"
+            entry["accepted"] = False
 
     for entry in report_items:
         outcome = entry.get("outcome")
@@ -1199,6 +1346,9 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
             "sent": bool(entry.get("sent")),
             "accepted": bool(entry.get("accepted")),
             "readback": entry.get("readback"),
+            "validation": entry.get("validation"),
+            "published_now": bool(entry.get("published_now")),
+            "live_check": entry.get("live_check"),
         })
 
     usage = _site_text_usage(conn, day)

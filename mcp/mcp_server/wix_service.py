@@ -2348,6 +2348,54 @@ def resolve_update(item, fields, payload, dev, stored, subject_kind,
     return resolved_fields, identity
 
 
+def set_listing_published(dev_slug: str, item_id: str, published: bool, *,
+                          confirmation: str) -> dict:
+    """Show or hide one linked Susi row, changing nothing else on it.
+
+    `published` is the row's own visibility flag (the site renders a row unless
+    it is `false`). A create writes it `false` and an update keeps whatever the
+    live row says, so this is the only path that changes it: the Susi drip calls
+    it after the row has been read back and validated against the record
+    (`susi_validate`). The item must be the one the local link pins; the write
+    is the live data with only the flag changed, and the readback must show it.
+    """
+    if confirmation != confirmation_token(dev_slug):
+        raise WixSyncError("confirmation token does not match the development")
+    link = db.get_wix_link(dev_slug) or {}
+    if str(link.get("item_id") or "") != str(item_id or "") or not item_id:
+        raise WixSyncError(
+            "the local Wix link does not pin this item; refusing to change its visibility")
+    headers = _headers()
+    item = _read_linked_item(item_id, headers, require_identity=True)
+    data = dict(_item_data(item))
+    if data.get("published") is bool(published):
+        return {"status": "unchanged", "item_id": item_id, "published": bool(published)}
+    for system_key in ("_id", "_createdDate", "_updatedDate", "_owner",
+                       "_publishStatus", "_draftDate"):
+        data.pop(system_key, None)
+    data["published"] = bool(published)
+    _request(
+        requests.put,
+        f"{config.WIX_API_BASE}/wix-data/v2/items/{quote(item_id, safe='')}",
+        headers=headers,
+        json={"dataCollectionId": config.WIX_LISTINGS_COLLECTION,
+              "dataItem": {"id": item_id, "data": data},
+              "publishPluginOptions": {"includeDraftItems": True}},
+    )
+    after = _item_data(_read_linked_item(item_id, headers, require_identity=True))
+    if after.get("published") is not bool(published):
+        raise WixSyncError(
+            f"Wix did not store published={bool(published)} for {dev_slug}")
+    changed = sorted(
+        key for key in data
+        if key != "published" and after.get(key) != data.get(key)
+    )
+    if changed:
+        raise WixSyncError(
+            "changing visibility also changed " + ", ".join(changed[:5]))
+    return {"status": "succeeded", "item_id": item_id, "published": bool(published)}
+
+
 def sync_development(dev_slug: str, *, confirmation: str,
                      payload_override: dict | None = None,
                      generated_content_override: dict | None = None,
@@ -2431,7 +2479,14 @@ def sync_development(dev_slug: str, *, confirmation: str,
             expected_item_id, _headers(), require_identity=True,
         )
         _require_pinned_remote_item(pinned_item, expected_item_id)
-    payload = payload_override if isinstance(payload_override, dict) else catalog.build_payload(dev)
+    if isinstance(payload_override, dict):
+        # A caller's payload (the publication job's freshly approved record)
+        # already carries the price it was composed with today.
+        payload = payload_override
+    else:
+        # The stored publication freezes its price; the row states today's
+        # (`catalog.with_current_price`, the same price the preview checks).
+        payload = catalog.with_current_price(dev, catalog.build_payload(dev))
     payload = _rental_payload(dev, payload)
     generated_content = (
         generated_content_override if isinstance(generated_content_override, dict)

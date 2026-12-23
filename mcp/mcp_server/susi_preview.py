@@ -379,7 +379,9 @@ def _preview_one(
     item = remote["item"] if remote else None
     live_data = wix_service._item_data(item or {})
 
-    payload = catalog.build_payload(dev)
+    # The write states today's price, not the one the publication froze
+    # (`catalog.with_current_price`); the preview must check the same row.
+    payload = catalog.with_current_price(dev, catalog.build_payload(dev))
     name = str(dev.get("name") or slug).strip()
     facts = _site_facts(dev, payload)
     frozen = site_text.frozen_site_text(
@@ -448,6 +450,10 @@ def _preview_one(
     # Per-site frozen text only: summary -> summary/summaryEs,
     # brief -> metaDescription/metaDescriptionEs.
     text_proposed = False
+    # Existing prose that states a price, a year, availability or a yield is
+    # replaced as a set, exactly as the drip writes it (`drip_job._susi_text_view`).
+    from . import susi_validate
+    replace_prose = action == "update" and bool(susi_validate.prose_findings(current))
     if isinstance(frozen, dict):
         english = frozen.get("en") if isinstance(frozen.get("en"), dict) else {}
         spanish = frozen.get("es") if isinstance(frozen.get("es"), dict) else {}
@@ -460,7 +466,8 @@ def _preview_one(
         for field, value in values.items():
             if not isinstance(value, str) or not value.strip():
                 continue
-            if action == "update" and not _is_empty(current.get(field)):
+            if (action == "update" and not replace_prose
+                    and not _is_empty(current.get(field))):
                 continue
             proposed_fields[field] = value
             text_proposed = True

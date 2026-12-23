@@ -96,6 +96,13 @@ then fixes the cause.
   published rows get fact updates once the write preview shows zero defects. New
   Susi rows go in as `published:false` until go-live. Existing Susi text is
   kept, and new text fills only empty rows (§8).
+  - **Go-live (owner, 2026-12-23).** The hold is lifted: the Susi drip shows a
+    row once its readback passes `susi_validate.check_row`, and checks the live
+    EN/ES pages (ARCHITECTURE §5.3). Existing prose that states a price, a
+    currency, a year, availability, delivery or a yield is replaced by the
+    checked per-site text. Catch-up cadence: 30 changes a day until every
+    linked row passes, then back to 5/3/2. Susi's price is today's record price
+    (`catalog.with_current_price`), not the publication's frozen figure.
 - **D4 A Drive folder that 404s means the listing is expired** (owner,
   2026-12-22). When the developer takes a folder down, they have stopped
   sharing it. Once the scan's failure threshold is passed
@@ -623,7 +630,7 @@ Websites:
 - Listing copy is written from the record, not by re-reading documents.
 - Wix, Atlas and Casamigo deliveries resume once the checks have held for 7 days
   and the owner releases them. D3 (2026-12-22) released the Atlas staging drip
-  and Susi fact updates; go-live of hidden rows still waits for the owner.
+  and Susi fact updates; the owner released Susi go-live on 2026-12-23.
 - **Change feed (Susi SEO lead, 2026-12-21).** Consumers (town pages,
   collections, CrawlSEO) need new-listing, price-change, status-change and
   withdrawal signals. Reuse the existing per-slug revision ledger
@@ -643,7 +650,7 @@ is kept, or null, so the site renders no block. Nothing is padded.
 | --- | --- | --- | --- |
 | name, `copy.*.title` | title | `title`, `titleEs` | create only |
 | — | — | `slug`, `city`, `saleStatus`, `currency` | create only, never on update (ARCHITECTURE.md §5.3) |
-| `copy.*.summary` (per site) | Overview | `summary`, `summaryEs` | brief `site_briefs/susimacdonald.json`; written for new rows and empty rows; existing rows only after the owner approves the brief |
+| `copy.*.summary` (per site) | Overview | `summary`, `summaryEs` | brief `site_briefs/susimacdonald.json`; written for new and empty rows, and over existing prose that fails `susi_validate.prose_findings` (owner, 2026-12-23) |
 | `copy.*.brief` (per site) | In brief | `metaDescription`, `metaDescriptionEs` | same as summary |
 | long description | — | `description`, `descriptionEs` | unchanged (existing frozen bundle) |
 | `facts.price` | price | `priceFrom`, `priceTo`, `priceShape`, `priceOnRequest`, `priceNote` | converted to the row's pinned currency |
@@ -654,7 +661,7 @@ is kept, or null, so the site renders no block. Nothing is padded.
 | `neighbourhoodSlug` | neighbourhood | `neighbourhood` (name) | only when resolved |
 | `media`, `coverIndex` | media, cover | `heroImage`, `gallery` (media objects) | cover first |
 | — | — | `warning`, `warningEs` | editorial; the drip never writes them |
-| new item | — | `published: false` | hidden until go-live |
+| new item | — | `published: false` | shown only after `susi_validate.check_row` passes |
 
 Later slots (null now, filled by an ordinary revision): operating costs, area
 split, private/shared feature, waterfront kind, finishes.

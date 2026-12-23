@@ -107,7 +107,10 @@ def check_text(copy: dict, facts_subset: dict, name: str | None = None) -> list[
                     number = _numeric_value(match.group())
                     if number is not None and number not in allowed:
                         findings.append(f"{label}: unsupported number {match.group()}")
-                if re.search(r"\b(?:19|20)\d{2}\b", value):
+                # A year in the listing's own name ("Spirit 1978") is the name,
+                # not a date claim.
+                unnamed = value.replace(name, " ") if name else value
+                if re.search(r"\b(?:19|20)\d{2}\b", unnamed):
                     findings.append(f"{label}: year")
                 if _MARKER.search(value):
                     findings.append(f"{label}: price or currency marker {_MARKER.search(value).group()!r}")

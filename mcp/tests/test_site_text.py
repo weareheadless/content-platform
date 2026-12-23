@@ -57,6 +57,14 @@ class SiteTextTests(unittest.TestCase):
             self.assertTrue(site_text.check_text(value, facts), bad)
         self.assertTrue(any("word count" in x for x in site_text.check_text(copy(brief_words=2), facts)))
 
+    def test_a_year_in_the_listing_name_is_not_a_date(self):
+        facts = site_text.text_facts(self.facts)
+        value = copy()
+        value["en"]["summary"] = " ".join(["Property"] * 50) + " Spirit 1978"
+        self.assertEqual(site_text.check_text(value, facts, "Spirit 1978"), [])
+        value["en"]["summary"] += " since 1978"
+        self.assertIn("en.summary: year", site_text.check_text(value, facts, "Spirit 1978"))
+
     def test_write_reuse_retry_fail_and_changed_facts(self):
         calls = []
         good = copy()
