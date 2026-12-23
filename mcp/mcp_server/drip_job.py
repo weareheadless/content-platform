@@ -1161,10 +1161,15 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         remote_data = _susi_text_view(
             remote_view.get("current") if remote_view else {})
 
-        if _susi_remote_text_complete(remote_data):
+        expiry_only = bool(
+            remote_view
+            and db.get_latest_publication_revision(slug, "mcp") is None
+            and wix_service.expired_source_update(slug))
+        if expiry_only or _susi_remote_text_complete(remote_data):
             # New text only fills empty fields (D3), so a row whose text is all
             # there needs none: no model call, and a fact update (an expired
-            # source above all) is not held behind a text writer.
+            # source above all) is not held behind a text writer. A row written
+            # expiry-only (D4, no publication) takes no text at all.
             frozen = {}
             name = str((db.get_development(slug) or {}).get("name") or slug).strip()
         else:

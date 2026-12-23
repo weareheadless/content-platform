@@ -850,6 +850,21 @@ class SusiDripLaneTests(unittest.TestCase):
         self.assertEqual(es["seo_title"], "Título existente")
         self.assertEqual(report["items"][0]["outcome"], "clean")
 
+    def test_an_expiry_only_row_is_not_held_for_text(self):
+        # No publication and an expired source: the write carries only the
+        # expiry fields (D4), so a missing text must not hold it.
+        self.add_dev("gone")
+        self.add_link("gone", "item-gone")
+        self.frozen_result = (None, "Gone")
+        remote = {"id": "item-gone", "data": {"slug": "gone---tulum", "published": True}}
+        with mock.patch.object(db, "get_latest_publication_revision", return_value=None), \
+             mock.patch("mcp_server.wix_service.expired_source_update",
+                               return_value=True):
+            report = self.run_lane(limits={"change": 1, "new": 0, "recovery": 0},
+                                   remote_items=[remote])
+        self.assertEqual(len(self.sync_calls), 1)
+        self.assertNotEqual(report["items"][0]["outcome"], "held_incomplete")
+
     def test_missing_site_text_holds_the_slug_incomplete(self):
         self.add_dev("no-text")
         self.frozen_result = (None, "Test Dev")
