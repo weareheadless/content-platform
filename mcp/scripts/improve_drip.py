@@ -29,8 +29,12 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
-    report = improve_drip.run(budget=args.budget, dry_run=args.dry_run,
-                              limit=args.limit)
+    try:
+        report = improve_drip.run(budget=args.budget, dry_run=args.dry_run,
+                                  limit=args.limit)
+    except RuntimeError as exc:  # another run or a price backfill holds the lock
+        print(f"skipped: {exc}")
+        return 0
     if args.dry_run:
         print(json.dumps(report, indent=1, default=str))
     else:
