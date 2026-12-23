@@ -109,6 +109,11 @@ committed locally, not pushed. Twelve other local branches exist.
    (`--max-cost`), run once, resumable, and never repeated after a later
    reader change. A changed interpretation can make a reading stale; it never
    authorizes a re-read.
+   *Standing exception (owner, 2026-12-23): the improvement drip* (§7 Phase 1)
+   may ask a stored document once for the fields the record now needs, when
+   its reading predates them or it was never read, within
+   `IMPROVE_DAILY_BUDGET_USD` ($2 a day). The ask is recorded per content
+   hash and never repeated for the same content.
 2. **No output cap is ever sent to a provider** (`max_tokens`,
    `max_completion_tokens`, `max_output_tokens`). `llm_chain.chat` strips them.
    An empty answer moves the chain to the next provider; it is never retried
@@ -343,12 +348,37 @@ per-file read (`sync.sync_development(changed_only=True)`) stays the only
 steady-state path.
 *Done when:* `backfill_price_sqm.py --all --estimate` lists only documents with
 no repaired reading, and a test proves a version bump selects nothing.
+*Status 2026-12-23:* done (`test_a_reader_version_bump_selects_nothing`,
+`test_a_changed_file_is_read_again`).
 
-**Phase 1 — Read the unread price lists, once.** `backfill_price_sqm.py --all
---max-cost 4` over the ~514 documents with no repaired reading. Resumable;
-each failed document retried once, then recorded with its reason.
-*Done when:* no active development has a current list without a repaired
-reading or a recorded failure reason, and spend is under $4.
+**Phase 1 — The improvement drip (owner, 2026-12-23).** Replaces the one-off
+bulk read. `scripts/improve_drip.py` (`mcp_server/improve_drip.py`) runs daily
+within `IMPROVE_DAILY_BUDGET_USD` ($2) and reads the stored documents the
+record still needs, highest value first:
+
+1. listings linked to a site: the newest price list of each development, then
+   brochures and specs, then older price lists;
+2. the same order for every other active development.
+
+Within a tier, the development whose documents changed most recently goes
+first, so a document the scanner just detected moves its gaps forward.
+*Price* work is a price list or availability map with no repaired reading for
+its current content, read and stored through the backfill's own path. *Facts*
+work is a brochure or spec whose reading predates the fact fields (no
+`total_units` key) or that was never read, asked with the current
+`extract_info` prompt, which asks every field at once (unit types, bedrooms,
+bathrooms, total units, sizes, amenities, delivery, developer, financing).
+Each content version is asked once: a stored reading is the record, a
+document that answered nothing is in the ledger (`data/improve/ledger.json`)
+with its md5, and only a provider failure is retried, on a later run, at most
+3 times. The run holds `/tmp/price-reread.lock`, so it never overlaps a
+backfill; each run writes `data/improve/reports/<day>-<time>.{json,md}`.
+Backlog at the start: 1,167 documents, about $3.70 (Susi-linked tiers about
+$0.86, done on day 1). The `backfill_price_sqm.py --all --max-cost 3` run
+started 2026-12-23 07:14 covers part of the price tiers; the drip skips what
+it stored.
+*Done when:* the queue is empty or every remaining document has a recorded
+outcome, and no day spent more than its budget.
 
 **Phase 2 — Dry-run gate on every linked Susi row.** Build every linked row
 from the record without writing, compare with the snapshot taken before the
@@ -379,6 +409,7 @@ readback check covers the new columns.
 **Phase 4 — Clean up** (§8), one commit per item, full suite green.
 
 **Steady state.** The scanner reads each new or changed document once; the
+improvement drip asks what is still missing within its daily budget; the
 record is rebuilt; each site's drip delivers changed listings at its cadence
 with readback; the daily report shows sent, held with reason, confidence mix,
 coverage and spend. Nothing is re-read, patched or pinned by hand.

@@ -177,10 +177,21 @@ def _stored_reader(row: dict | None) -> str | None:
 
 
 def _is_already_read(doc: dict, reader: str, force: bool) -> bool:
+    """True when this content version already has a repaired reading.
+
+    Rule 4.1: a document is read once per content version. Any reader stamp
+    counts, whatever its version or reader kind; a bumped
+    ``PRICE_READER_VERSION`` never selects a document again. Only a changed
+    file (its md5 differs from the one the reading was taken from) does.
+    """
     if force:
         return False
     existing = db.get_price_sqm(doc["dev_slug"], doc["drive_file_id"])
-    return _stored_reader(existing) == reader_label(reader)
+    if not _stored_reader(existing):
+        return False
+    stored_md5 = (existing or {}).get("source_md5")
+    doc_md5 = doc.get("md5")
+    return not (stored_md5 and doc_md5 and stored_md5 != doc_md5)
 
 
 def read_document(doc: dict, reader: str,

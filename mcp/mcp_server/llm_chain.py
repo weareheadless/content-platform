@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,18 @@ from typing import Iterable
 import requests
 
 log = logging.getLogger(__name__)
+
+# Running list cost of every call this process logged. A capped run reads the
+# difference before and after its own work, so concurrent jobs in other
+# processes never count against its budget.
+_PROCESS_SPEND = {"cost": 0.0, "calls": 0}
+_PROCESS_SPEND_LOCK = threading.Lock()
+
+
+def process_spend() -> float:
+    """List cost of every model call this process has logged so far."""
+    with _PROCESS_SPEND_LOCK:
+        return float(_PROCESS_SPEND["cost"])
 
 DEFAULT_KEYS_FILE = "/SOCIAL/configs/llm.env"
 
@@ -232,6 +245,9 @@ def _log_model_call(*, provider: Provider, purpose: str | None,
     try:
         from . import db
         prompt_tokens, completion_tokens, list_cost = _usage_fields(response)
+        with _PROCESS_SPEND_LOCK:
+            _PROCESS_SPEND["cost"] += float(list_cost or 0.0)
+            _PROCESS_SPEND["calls"] += 1
         db.record_model_call(
             provider=provider.name,
             model=provider.model,

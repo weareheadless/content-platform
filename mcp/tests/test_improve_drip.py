@@ -1,0 +1,115 @@
+# -*- coding: utf-8 -*-
+"""Improvement drip: priority, ask-once and the daily budget.
+
+Isolated temporary SQLite only; readers are mocked, no model calls.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mcp_server import db, improve_drip
+
+
+class ImproveDripTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        self._conn = sqlite3.connect(tmp.name)
+        self._conn.row_factory = sqlite3.Row
+        patcher = mock.patch.object(db, "get_conn", return_value=self._conn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db.init_db()
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        root = Path(self._dir.name)
+        for name, value in (("STATE_DIR", root / "state"),
+                            ("LOCK_PATH", root / "lock"),
+                            ("PRICE_REREAD_LOCK", root / "price-lock"),
+                            ("CALL_DELAY", 0)):
+            p = mock.patch.object(improve_drip, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.file = root / "doc.pdf"
+        self.file.write_bytes(b"%PDF fake")
+        for slug in ("linked", "other"):
+            self._conn.execute(
+                "INSERT INTO developments (slug, name, created_at, updated_at)"
+                " VALUES (?, ?, '2026-01-01', '2026-01-01')", (slug, slug))
+        self._conn.execute(
+            "INSERT INTO wix_links (dev_slug, site_id, collection_id, item_id,"
+            " link_state, created_at, updated_at) VALUES ('linked', 's', 'Listings',"
+            " 'i', 'linked', '2026-01-01', '2026-01-01')")
+        self._add("other", "o-price", "price_list", "2026-06-01")
+        self._add("linked", "l-old", "price_list", "2026-01-01")
+        self._add("linked", "l-new", "price_list", "2026-05-01")
+        self._add("linked", "l-bro", "brochure", "2026-02-01")
+        self._conn.commit()
+
+    def _add(self, slug, fid, doc_type, modified):
+        self._conn.execute(
+            "INSERT INTO documents (dev_slug, drive_file_id, drive_name, doc_type,"
+            " md5, modified_time, local_path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (slug, fid, fid, doc_type, f"md5-{fid}", modified, str(self.file),
+             "2026-01-01"))
+
+    def test_linked_newest_price_list_first_then_facts_then_older(self):
+        queue = improve_drip.build_queue(ledger={})
+        self.assertEqual([i["doc"]["drive_file_id"] for i in queue],
+                         ["l-new", "l-bro", "l-old", "o-price"])
+
+    def test_a_document_that_answered_nothing_is_not_asked_again(self):
+        with mock.patch.object(improve_drip, "_read_price", return_value="no_result"), \
+             mock.patch.object(improve_drip, "_read_facts", return_value="no_result"), \
+             mock.patch.object(improve_drip, "_process_spend", return_value=0.0):
+            first = improve_drip.run(budget=2, today="2026-12-23")
+            second = improve_drip.run(budget=2, today="2026-12-24")
+        self.assertEqual(len(first["items"]), 4)
+        self.assertEqual(second["items"], [])
+        # A changed file is asked again.
+        self._conn.execute("UPDATE documents SET md5='changed' WHERE drive_file_id='l-bro'")
+        self._conn.commit()
+        queue = improve_drip.build_queue()
+        self.assertEqual([i["doc"]["drive_file_id"] for i in queue], ["l-bro"])
+
+    def test_provider_failure_is_retried_on_a_later_run_up_to_the_limit(self):
+        with mock.patch.object(improve_drip, "_read_price", return_value="provider_failure"), \
+             mock.patch.object(improve_drip, "_read_facts", return_value="provider_failure"), \
+             mock.patch.object(improve_drip, "_process_spend", return_value=0.0):
+            for day in range(improve_drip.MAX_ATTEMPTS):
+                improve_drip.run(budget=2, today=f"2026-12-2{day}")
+        self.assertEqual(improve_drip.build_queue(), [])
+
+    def test_budget_stops_the_day_and_counts_earlier_runs(self):
+        with mock.patch.object(improve_drip, "_read_price", return_value="stored_no_prices"), \
+             mock.patch.object(improve_drip, "_read_facts", return_value="stored"), \
+             mock.patch.object(improve_drip, "_process_spend", side_effect=[0.0, 0.009, 0.009, 0.018]):
+            first = improve_drip.run(budget=0.01, today="2026-12-23")
+            second = improve_drip.run(budget=0.01, today="2026-12-23")
+        self.assertEqual(len(first["items"]), 1)
+        self.assertEqual(first["stopped"], "budget")
+        self.assertEqual(second["items"], [])
+        ledger = json.loads((improve_drip.STATE_DIR / "ledger.json").read_text())
+        self.assertEqual(len(ledger), 1)
+
+
+class ProcessSpendTest(unittest.TestCase):
+    def test_each_logged_call_adds_its_cost_to_this_process(self):
+        from mcp_server import llm_chain
+        before = llm_chain.process_spend()
+        with mock.patch.object(llm_chain, "_usage_fields", return_value=(10, 5, 0.25)), \
+             mock.patch.object(db, "record_model_call", return_value=1):
+            fake = mock.Mock(name="provider")
+            fake.name, fake.model = "p", "m"
+            llm_chain._log_model_call(provider=fake, purpose=None, dev_slug=None,
+                                      ref=None, ok=True, response={})
+        self.assertAlmostEqual(llm_chain.process_spend() - before, 0.25)
+
+
+if __name__ == "__main__":
+    unittest.main()

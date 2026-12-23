@@ -161,6 +161,38 @@ class BackfillRunnerTest(unittest.TestCase):
         self.assertEqual(second["skipped_resume"], 1)
         self.assertEqual(second["read"], 0)
 
+    def test_a_reader_version_bump_selects_nothing(self):
+        pdf = self._root / "lista.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("p1", str(pdf))
+        with mock.patch.object(
+                price_sqm, "_extract_price_sqm_with_fallback",
+                return_value=self._result()) as reader:
+            self.runner.run_backfill(dev_slug="dev", reader="text")
+            with mock.patch.object(price_sqm, "PRICE_READER_VERSION", "2099-01-01"):
+                second = self.runner.run_backfill(dev_slug="dev", reader="text")
+                third = self.runner.run_backfill(
+                    dev_slug="dev", reader="image_checked")
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(second["selected"], 0)
+        self.assertEqual(third["selected"], 0)
+
+    def test_a_changed_file_is_read_again(self):
+        pdf = self._root / "lista.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("p1", str(pdf))
+        self._conn.execute("UPDATE documents SET md5='old' WHERE drive_file_id='p1'")
+        self._conn.commit()
+        with mock.patch.object(
+                price_sqm, "_extract_price_sqm_with_fallback",
+                return_value=self._result()) as reader:
+            self.runner.run_backfill(dev_slug="dev", reader="text")
+            self._conn.execute("UPDATE documents SET md5='new' WHERE drive_file_id='p1'")
+            self._conn.commit()
+            second = self.runner.run_backfill(dev_slug="dev", reader="text")
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(second["stored"], 1)
+
     def test_provider_unavailable_stores_nothing_and_continues(self):
         for fid in ("bad", "good"):
             pdf = self._root / f"{fid}.pdf"
