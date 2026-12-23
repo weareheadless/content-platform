@@ -47,7 +47,7 @@ DAILY_BUDGET_USD = float(os.environ.get("IMPROVE_DAILY_BUDGET_USD", "2"))
 MAX_ATTEMPTS = 3
 MAX_CONSECUTIVE_PROVIDER_FAILURES = 5
 # Planning estimates, from logged averages; the budget check uses real spend.
-EST_COST = {"price": 0.005, "facts": 0.002}
+EST_COST = {"price": 0.015, "facts": 0.002}
 PRICE_TYPES = ("price_list", "availability_map")
 FACT_TYPES = ("brochure", "technical_specs")
 CALL_DELAY = float(os.environ.get("IMPROVE_CALL_DELAY", "0.5"))

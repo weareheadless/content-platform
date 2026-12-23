@@ -88,9 +88,9 @@ class ImproveDripTest(unittest.TestCase):
     def test_budget_stops_the_day_and_counts_earlier_runs(self):
         with mock.patch.object(improve_drip, "_read_price", return_value="stored_no_prices"), \
              mock.patch.object(improve_drip, "_read_facts", return_value="stored"), \
-             mock.patch.object(improve_drip, "_process_spend", side_effect=[0.0, 0.009, 0.009, 0.018]):
-            first = improve_drip.run(budget=0.01, today="2026-12-23")
-            second = improve_drip.run(budget=0.01, today="2026-12-23")
+             mock.patch.object(improve_drip, "_process_spend", side_effect=[0.0, 0.019, 0.019, 0.038]):
+            first = improve_drip.run(budget=0.02, today="2026-12-23")
+            second = improve_drip.run(budget=0.02, today="2026-12-23")
         self.assertEqual(len(first["items"]), 1)
         self.assertEqual(first["stopped"], "budget")
         self.assertEqual(second["items"], [])

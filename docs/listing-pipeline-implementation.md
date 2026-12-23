@@ -373,8 +373,9 @@ document that answered nothing is in the ledger (`data/improve/ledger.json`)
 with its md5, and only a provider failure is retried, on a later run, at most
 3 times. The run holds `/tmp/price-reread.lock`, so it never overlaps a
 backfill; each run writes `data/improve/reports/<day>-<time>.{json,md}`.
-Backlog at the start: 1,167 documents, about $3.70 (Susi-linked tiers about
-$0.86, done on day 1). The `backfill_price_sqm.py --all --max-cost 3` run
+Backlog at the start: 1,155 documents, about $8 at the measured $0.01–0.024
+per price list with page images and $0.002 per brochure (Susi-linked tiers
+about $1.80, done on day 1; the rest in about four more days). The `backfill_price_sqm.py --all --max-cost 3` run
 started 2026-12-23 07:14 covers part of the price tiers; the drip skips what
 it stored.
 *Done when:* the queue is empty or every remaining document has a recorded
