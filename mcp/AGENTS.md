@@ -173,9 +173,12 @@ The rules are in `../docs/ARCHITECTURE.md` §5.3. The operator-facing points:
 
 - The target is the Headless project's typed `Listings` collection
   (`wix_service.listing_field_map()`), never the Editor project's `Recipes`.
-- **Four fields an update never writes:** `slug`, `city`, `saleStatus`,
-  `currency`. They are written once on create and read from the remote item on
-  update.
+- **A row is written whole from the record** (owner, 2026-12-23): only `slug`
+  (the URL), `published`, `featured`, `publishedAt`, `payloadId` and
+  `warning`/`warningEs` are kept from the live row
+  (`wix_service.SITE_OWNED_FIELDS`). Every other field is the record's, and a
+  field the record does not state is removed. A wrong value on the site is
+  fixed in the record, never pinned.
 - Spanish is written to row columns (`titleEs`, `summaryEs`, `descriptionEs`,
   `metaDescriptionEs`, `noticeEs`, `warningEs`) from the frozen bundle; the
   Translation Manager is not used. Do not create a second CMS item per locale.

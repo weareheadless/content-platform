@@ -26,8 +26,9 @@ def _row(**extra):
     return row
 
 
-EXPECTED = {"city": "playa-del-carmen", "priceOnRequest": False, "priceFrom": 153000.0,
-            "priceTo": 530000.0, "priceShape": "range", "currency": "USD", "notice": ""}
+EXPECTED = {"city": "playa-del-carmen", "title": "Kolmena", "priceOnRequest": False,
+            "priceFrom": 153000.0, "priceTo": 530000.0, "priceShape": "range",
+            "currency": "USD", "notice": "", "noticeEs": "", "confidence": "medium"}
 
 
 class CheckRowTest(unittest.TestCase):
@@ -47,12 +48,31 @@ class CheckRowTest(unittest.TestCase):
         findings = self.check(_row(priceFrom=319000.0))
         self.assertTrue(any(f.startswith("priceFrom: row 319,000 USD") for f in findings))
 
-    def test_the_record_currency_is_converted_to_the_row_currency(self):
+    def test_a_row_in_another_currency_is_a_finding(self):
+        # The row is written whole from the record: its currency is the record's.
         expected = {**EXPECTED, "currency": "MXN", "priceFrom": 3000000.0, "priceTo": None}
         with mock.patch.object(susi_validate.currency, "convert",
                                side_effect=lambda amount, a, b: amount / 20 if a != b else amount):
             findings = self.check(_row(priceFrom=150000.0, priceTo=None), expected)
-        self.assertEqual(findings, [])
+        self.assertEqual(findings, ["currency: row 'USD', record 'MXN'"])
+
+    def test_a_field_the_record_no_longer_states_is_a_finding(self):
+        findings = self.check(_row(availability="Sold out", bedsFrom=2))
+        self.assertIn("availability: row states 'Sold out', the record states nothing",
+                      findings)
+        self.assertIn("bedsFrom: row states 2, the record states nothing", findings)
+
+    def test_a_withdrawn_row_carries_no_prose(self):
+        expected = {**EXPECTED, "_withdrawn": True}
+        findings = self.check(_row(), expected)
+        self.assertIn("summary: row carries text; a withdrawn row has none", findings)
+        self.assertIn("descriptionEs: row carries text; a withdrawn row has none", findings)
+
+    def test_a_record_without_photos_wants_none_on_the_row(self):
+        expected = {**EXPECTED, "_photos": 0}
+        self.assertIn("gallery: row shows photos the record does not have",
+                      self.check(_row(), expected))
+        self.assertEqual(self.check(_row(heroImage=None, gallery=[]), expected), [])
 
     def test_prose_that_states_a_price_year_or_yield_is_a_finding(self):
         findings = self.check(_row(
@@ -66,7 +86,8 @@ class CheckRowTest(unittest.TestCase):
 
     def test_a_year_in_the_listing_name_is_not_a_date(self):
         findings = self.check(_row(title="Spirit 1978", titleEs="Spirit 1978",
-                                   summary="Spirit 1978 is a condominium development."))
+                                   summary="Spirit 1978 is a condominium development."),
+                              {**EXPECTED, "title": "Spirit 1978"})
         self.assertEqual(findings, [])
 
     def test_missing_spanish_and_copied_spanish_are_findings(self):
@@ -81,10 +102,12 @@ class CheckRowTest(unittest.TestCase):
         self.assertIn("city: row 'tulum', record 'playa-del-carmen'", findings)
 
     def test_an_old_source_needs_the_notice_in_both_languages(self):
-        expected = {**EXPECTED, "notice": "No recent information."}
+        expected = {**EXPECTED, "notice": "No recent information.",
+                    "noticeEs": "Sin información reciente."}
         findings = self.check(_row(), expected)
-        self.assertIn("notice: missing; the record's price source is old", findings)
-        self.assertIn("noticeEs: empty", findings)
+        self.assertIn("notice: empty, the record states 'No recent information.'", findings)
+        self.assertIn("noticeEs: empty, the record states 'Sin información reciente.'",
+                      findings)
 
 
 class _Response:

@@ -94,8 +94,9 @@ then fixes the cause.
 - **D3 Sites update now.** Atlas staging (noindex) runs the live drip from the
   next daily run, and the Atlas lead is informed, not asked. Susi's existing
   published rows get fact updates once the write preview shows zero defects. New
-  Susi rows go in as `published:false` until go-live. Existing Susi text is
-  kept, and new text fills only empty rows (§8).
+  Susi rows go in as `published:false` until go-live. Superseded 2026-12-23:
+  a Susi row is written whole from the record, text included (ARCHITECTURE
+  §5.3).
   - **Go-live (owner, 2026-12-23).** The hold is lifted: the Susi drip shows a
     row once its readback passes `susi_validate.check_row`, and checks the live
     EN/ES pages (ARCHITECTURE §5.3). Existing prose that states a price, a
@@ -117,11 +118,10 @@ then fixes the cause.
     "source no longer shared".
   - Descriptive facts stay. The listing is not withdrawn or deleted.
   - A live Susi row whose source expired is updated even without a current
-    mapping or an approved MCP publication. Without a publication, the write is
-    limited to `wix_service.EXPIRY_FIELDS` (price, notice, confidence), merged
-    over the live row. No gallery import and no text. A create stays blocked.
-  - The Susi drip skips the text writer for a row whose text fields are all
-    filled. New text only fills empty fields, so no model call is needed.
+    mapping or an approved MCP publication. Without a publication the row is
+    withdrawn (`wix_service.withdrawn_row`, owner 2026-12-23): name, location,
+    classification, the record's photos, the expired notice, price on request
+    and confidence; no prose and no other fact. A create stays blocked.
   - The drip sends expired live rows first as changes and expired new rows last.
   - The first complete scan reverses the expiry by itself.
   - **Documents unavailable in Drive mean expired too** (owner, 2026-12-23).
@@ -659,12 +659,12 @@ is kept, or null, so the site renders no block. Nothing is padded.
 
 | Record (item) | Atlas | Susi `Listings` column | Susi rule |
 | --- | --- | --- | --- |
-| name, `copy.*.title` | title | `title`, `titleEs` | create only |
-| — | — | `slug`, `city`, `saleStatus`, `currency` | create only, never on update (ARCHITECTURE.md §5.3) |
-| `copy.*.summary` (per site) | Overview | `summary`, `summaryEs` | brief `site_briefs/susimacdonald.json`; written for new and empty rows, and over existing prose that fails `susi_validate.prose_findings` (owner, 2026-12-23) |
+| name, `copy.*.title` | title | `title`, `titleEs` | every write |
+| — | — | `slug` | create only (the URL); every other column is the record's on every write (owner, 2026-12-23; ARCHITECTURE.md §5.3) |
+| `copy.*.summary` (per site) | Overview | `summary`, `summaryEs` | brief `site_briefs/susimacdonald.json`; written on every write |
 | `copy.*.brief` (per site) | In brief | `metaDescription`, `metaDescriptionEs` | same as summary |
-| long description | — | `description`, `descriptionEs` | unchanged (existing frozen bundle) |
-| `facts.price` | price | `priceFrom`, `priceTo`, `priceShape`, `priceOnRequest`, `priceNote` | converted to the row's pinned currency |
+| `copy.*.summary` (per site) | — | `description`, `descriptionEs` | the summary as paragraphs |
+| `facts.price` | price | `priceFrom`, `priceTo`, `priceShape`, `priceOnRequest`, `priceNote` | today's record price in USD |
 | `copy.*.notices` | notices | `notice`, `noticeEs` | always |
 | per-m² history | `pricePerSqm`, `priceHistory` | `priceHistory` (per-m² JSON, `price-history.mjs`) | existing `_price_history_field`, unchanged |
 | `propertyTypes`, `bedroomsMin/Max`, `bathrooms` | facts | `propertyTypes`, `bedsFrom`, `bedsTo`, `baths` | omitted when null |

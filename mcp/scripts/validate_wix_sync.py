@@ -125,24 +125,16 @@ def validate_one(dev: dict, by_slug: dict[str, dict], by_name: dict[str, list[st
             else:
                 same = str(want).strip() == str(have).strip()
             if not same:
-                # Not a planned change. On update the adapter keeps what the
-                # target holds for these fields, so this is the catalog and the
-                # live page disagreeing — worth knowing, and fixed in the
-                # catalog if the catalog is wrong, never by a sync.
+                # The row is written whole from the record, so the next sync
+                # changes this field to the catalog's value; check the catalog
+                # is right before it does.
                 result["warnings"].append({
                     "code": "catalog_disagrees", "field": field,
                     "live": have, "catalog": want,
                 })
-        # A price that moved without the source range moving.
+        # The next sync writes today's record price.
         live_price, want_price = live.get("priceFrom"), fields.get("priceFrom")
-        frozen = wix_service._price_is_frozen(
-            live, str(link.get("pinned_price_source") or "")
-            if link else "", wix_service._price_source_range(
-                payload.get("structured") or {}, dev),
-        )
-        if frozen:
-            result["warnings"].append({"code": "price_frozen", "live": live_price})
-        elif isinstance(live_price, (int, float)) and isinstance(want_price, (int, float)) and live_price:
+        if isinstance(live_price, (int, float)) and isinstance(want_price, (int, float)) and live_price:
             drift = (float(want_price) - float(live_price)) / float(live_price)
             if abs(drift) > 0.001:
                 result["warnings"].append({

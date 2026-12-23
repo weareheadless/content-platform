@@ -1080,8 +1080,8 @@ class AutomaticWixUpdateTest(unittest.TestCase):
         self.assertEqual(self.save_link.call_args.kwargs["item_id"], "item-1")
         self.assertEqual(self.save_link.call_args.kwargs["link_state"], "linked")
 
-    def test_an_expired_source_without_a_publication_writes_only_the_expiry(self):
-        """D4: price, notice and confidence change; every other live field stays."""
+    def test_an_expired_source_without_a_publication_is_withdrawn(self):
+        """D4: the row says it expired and keeps no old fact or prose."""
         expired = {"state": wix_service.freshness_module.EXPIRED, "as_of": "2026-12-05",
                    "source_state": "unreachable", "verdict_allowed": False,
                    "text": "x", "text_es": "y"}
@@ -1098,20 +1098,23 @@ class AutomaticWixUpdateTest(unittest.TestCase):
              mock.patch.object(wix_service, "_listing_confidence_fields",
                                return_value={"confidence": "low"}), \
              mock.patch.object(wix_service, "_request", side_effect=[
-                 live, live, {"dataItems": [live["dataItem"]]},
-             ]) as request:
+                 live, live,
+             ]) as request, \
+             mock.patch.object(wix_service, "_query_dev_candidates",
+                               side_effect=lambda *a: [{"id": "item-1", "data": dict(
+                                   request.call_args_list[-1].kwargs["json"]["dataItem"]["data"])}]):
             self.assertEqual(wix_service.sync_blockers(self.DEV["slug"]), [])
             self.sync()
         self.generate.assert_not_called()
-        self.gallery_items.assert_not_called()
         puts = [call for call in request.call_args_list
                 if call.args[0] is wix_service.requests.put]
         self.assertEqual(len(puts), 1)
         data = puts[0].kwargs["json"]["dataItem"]["data"]
-        self.assertEqual(data["description"], "<p>Live text</p>")
-        self.assertEqual(data["bedsFrom"], 2)
-        self.assertEqual(data["summaryEs"], "<p>ES</p>")
-        self.assertIsNone(data["priceFrom"])
+        for gone in ("description", "bedsFrom", "summaryEs"):
+            self.assertNotIn(gone, data)
+        self.assertIsNone(data.get("priceFrom"))
+        self.assertTrue(data["priceOnRequest"])
+        self.assertEqual(data["title"], "Manual Villas")
         self.assertEqual(data["confidence"], "low")
 
     def test_a_missing_link_is_blocked_without_a_lookup_or_a_create(self):
@@ -1401,6 +1404,12 @@ class OmittedFactDeliverySyncTest(unittest.TestCase):
                           "document": "Prices.pdf", "doc_type": "price_list",
                           "reason": "", "verdict_allowed": True, "text": "x"}))
 
+    def store(self, *args, **kwargs):
+        # Wix stores what it was sent; the verification query reads it back.
+        self.created["data"] = {**kwargs["json"]["dataItem"]["data"],
+                                "_publishStatus": "PUBLISHED"}
+        return {"dataItem": self.created}
+
     def revision(self, omitted):
         return {
             "id": 7, "status": "succeeded", "payload": dict(self.PAYLOAD),
@@ -1411,9 +1420,8 @@ class OmittedFactDeliverySyncTest(unittest.TestCase):
         with mock.patch.object(
                 wix_service.db, "get_latest_publication_revision",
                 return_value=revision), \
-             mock.patch.object(wix_service, "_request", side_effect=[
-                 {"dataItem": dict(self.created)},
-             ]) as request:
+             mock.patch.object(wix_service, "_request",
+                               side_effect=self.store) as request:
             result = wix_service.sync_development(
                 self.DEV["slug"],
                 confirmation=wix_service.confirmation_token(self.DEV["slug"]),
@@ -1444,31 +1452,3 @@ class OmittedFactDeliverySyncTest(unittest.TestCase):
         )
         self.assertIsNone(submitted.get("bedsFrom"))
         self.assertIsNone(submitted.get("bedsTo"))
-
-
-class PriceFreezeTest(unittest.TestCase):
-    """The freeze absorbs exchange-rate drift, never a price that is wrong."""
-
-    LIVE = {"priceFrom": 94909.0, "priceTo": 162948.0, "currency": "USD"}
-
-    def test_drift_within_tolerance_keeps_the_live_price(self):
-        self.assertTrue(wix_service._price_is_frozen(
-            self.LIVE, "MXN 1,600,000", "MXN 1,600,000",
-            {"priceFrom": 92000.0, "priceTo": 158000.0, "currency": "USD"}))
-
-    def test_a_figure_beyond_tolerance_is_rewritten(self):
-        # Measured lik-xelba 2026-12-23: live 94,909 against today's 85,326.
-        self.assertFalse(wix_service._price_is_frozen(
-            self.LIVE, "MXN 1,600,000", "MXN 1,600,000",
-            {"priceFrom": 85326.0, "priceTo": 146496.0, "currency": "USD"}))
-
-    def test_a_new_upper_bound_is_rewritten(self):
-        # marina-aqua: a new sheet added a range the frozen row did not have.
-        self.assertFalse(wix_service._price_is_frozen(
-            {"priceFrom": 600000.0, "currency": "USD"}, "USD 600,000", "USD 600,000",
-            {"priceFrom": 600000.0, "priceTo": 749730.0, "currency": "USD"}))
-
-    def test_a_changed_source_range_is_rewritten(self):
-        self.assertFalse(wix_service._price_is_frozen(
-            self.LIVE, "MXN 1,600,000", "MXN 1,500,000",
-            {"priceFrom": 94909.0, "priceTo": 162948.0, "currency": "USD"}))

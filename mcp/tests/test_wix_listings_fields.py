@@ -195,8 +195,9 @@ class ConfidenceFieldsTest(unittest.TestCase):
                                          "currency": "USD", "published": True}}
         resolved, identity = wix_service.resolve_update(
             live, fields, _payload(), _dev(), None, "development")
-        self.assertIs(resolved["published"], False)
+        self.assertNotIn("published", resolved)
         self.assertIs(identity["published"], True)
+        self.assertIs(wix_service.row_body(resolved, identity)["published"], True)
         # A create has no remote state to pin and writes its hidden default.
         resolved_new, identity_new = wix_service.resolve_update(
             None, fields, _payload(), _dev(), None, "development")
@@ -311,8 +312,13 @@ class PriceHistoryFieldTest(unittest.TestCase):
         expired = {"state": "expired", "as_of": None, "text": "", "verdict_allowed": False}
         self.assertNotIn("priceHistory", self.build(self._history(), freshness=expired))
 
-    def test_the_field_is_cleared_when_the_facts_lose_it(self):
-        self.assertIn("priceHistory", wix_service._FACT_OWNED_CLEARABLE)
+    def test_the_whole_row_write_drops_a_field_the_facts_lost(self):
+        # A PUT replaces the item: a field absent from the body is removed.
+        live = {"id": "item-1", "data": {"slug": "live---tulum", "priceHistory": "{}",
+                                         "published": True, "bedsFrom": 3}}
+        resolved, kept = wix_service.resolve_update(live, {"title": "Test Dev"})
+        self.assertEqual(wix_service.row_body(resolved, kept),
+                         {"title": "Test Dev", "slug": "live---tulum", "published": True})
 
 
 class InformationNoticeTest(unittest.TestCase):
@@ -328,9 +334,6 @@ class InformationNoticeTest(unittest.TestCase):
         fields = self.build("fresh")
         self.assertFalse(fields.get("notice"))
         self.assertFalse(fields.get("noticeEs"))
-        # Absent from the facts means cleared on the live item, not kept.
-        self.assertIn("notice", wix_service._FACT_OWNED_CLEARABLE)
-        self.assertIn("priceFrom", wix_service._FACT_OWNED_CLEARABLE)
 
     def test_stale_keeps_the_price_and_dates_it_in_both_languages(self):
         fields = self.build("stale")
@@ -465,11 +468,6 @@ class TypedPriceDeliveryTest(unittest.TestCase):
         )
         self.assertNotIn("priceFrom", fields)
         self.assertEqual(fields["priceShape"], "on_request")
-
-    def test_the_shape_is_cleared_when_the_facts_lose_it(self):
-        # The write is a merge over the live item: a shape the facts no longer
-        # carry must not survive on the page as a qualifier for no amount.
-        self.assertIn("priceShape", wix_service._FACT_OWNED_CLEARABLE)
 
     def test_a_unit_price_is_converted_to_usd(self):
         # Owner D1 (2026-12-22): currency is never a blocker; a unit is shown
@@ -689,43 +687,6 @@ class OmittedFactDeliveryTest(unittest.TestCase):
         )
 
 
-class FrozenCopyOwnershipTest(unittest.TestCase):
-    """Approved copy is written; a facts refresh may not replace it.
-
-    `_pinned_copy` protects live prose from being replaced by a catalog fallback.
-    It must not protect it from the bundle the copy gate approved for this
-    revision — that was the whole point of freezing it.
-    """
-
-    PIN = {"summary": "live intro", "description": "live body",
-           "metaDescription": "live meta"}
-
-    def test_a_bundle_supplying_a_field_owns_it(self):
-        # The summary is derived from intro_html or description_html, so a body
-        # owns both; only the SEO string is left to the bundle as well.
-        bundle = {"description_html": "<p>approved body</p>",
-                  "meta_description": "approved meta"}
-        self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), {})
-
-    def test_a_bundle_with_only_the_seo_string_leaves_the_prose_pinned(self):
-        bundle = {"meta_description": "approved meta"}
-        owned = wix_service._content_owned(dict(self.PIN), bundle)
-        self.assertEqual(sorted(owned), ["description", "summary"])
-
-    def test_a_bundle_supplying_every_copy_field_owns_all_of_them(self):
-        bundle = {"intro_html": "<p>intro</p>", "description_html": "<p>body</p>",
-                  "meta_description": "meta"}
-        self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), {})
-
-    def test_no_bundle_keeps_every_pinned_field(self):
-        self.assertEqual(wix_service._content_owned(dict(self.PIN), None), self.PIN)
-        self.assertEqual(wix_service._content_owned(dict(self.PIN), {}), self.PIN)
-
-    def test_an_empty_block_does_not_claim_the_field(self):
-        bundle = {"description_html": "   ", "meta_description": ""}
-        self.assertEqual(wix_service._content_owned(dict(self.PIN), bundle), self.PIN)
-
-
 class SpanishRowFieldsTest(unittest.TestCase):
     """The approved Spanish copy is written onto the row's `*Es` columns.
 
@@ -841,10 +802,6 @@ class SpanishRowFieldsTest(unittest.TestCase):
                    if key != "description_html"}
         fields = self.build({**self.ENGLISH, "es": spanish})
         self.assertNotIn("descriptionEs", fields)
-        # The live item's previous Spanish body is cleared, never kept beside the
-        # revision that no longer carries it.
-        self.assertIn("descriptionEs", wix_service._FACT_OWNED_CLEARABLE)
-        self.assertIn("descriptionEs", wix_service._fact_owned_clearable())
         self.assertNotIn("Cuerpo en español", json.dumps(fields))
 
     def test_a_withheld_spanish_intro_or_meta_is_not_filled_from_english(self):
@@ -855,10 +812,6 @@ class SpanishRowFieldsTest(unittest.TestCase):
         self.assertNotIn("metaDescriptionEs", fields)
         # The title still has an honest Spanish source: the listing name.
         self.assertEqual(fields["titleEs"], "Test Dev")
-
-    def test_every_twin_is_cleared_when_the_copy_no_longer_carries_it(self):
-        for key in ("titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"):
-            self.assertIn(key, wix_service._FACT_OWNED_CLEARABLE)
 
     def test_the_notice_pair_is_never_duplicated_from_the_bundle(self):
         spanish = dict(self.SPANISH, notice="Aviso del paquete")
@@ -889,13 +842,6 @@ class SpanishRowFieldsTest(unittest.TestCase):
                                    "metaDescriptionEs"}),
             [],
         )
-
-    def test_the_editor_target_does_not_clear_the_twins(self):
-        with mock.patch.object(wix_service.config, "WIX_HEADLESS_ENABLED", False):
-            clearable = wix_service._fact_owned_clearable()
-        self.assertNotIn("titleEs", clearable)
-        self.assertIn("notice", clearable)
-
 
 class SpanishDryRunReportTest(unittest.TestCase):
     """The dry run must show the Spanish fields as changes like any other."""
@@ -1014,10 +960,9 @@ class SpanishDryRunReportTest(unittest.TestCase):
                                 "descriptionEs": "<h2>Descripción anterior</h2>",
                                 "metaDescriptionEs": "Meta anterior"})
         data = self.written_data()
-        # Written as an explicit clear, not left from the older revision.
-        self.assertIsNone(data["titleEs"])
-        self.assertIsNone(data["descriptionEs"])
-        self.assertIsNone(data["metaDescriptionEs"])
+        # Absent from the whole-row write, so not left from the older revision.
+        self.assertNotIn("descriptionEs", data)
+        self.assertNotIn("metaDescriptionEs", data)
         self.assertNotIn("Título anterior", json.dumps(data))
 
     def test_a_create_does_not_send_a_null_for_an_unwritten_twin(self):

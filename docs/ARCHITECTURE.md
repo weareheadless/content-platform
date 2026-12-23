@@ -164,7 +164,8 @@ An adapter maps a frozen revision to one destination.
 4. **Stable identity.** Upsert by a stable id or slug, never by title.
 5. **Fail closed.** A missing required field is an error or an omitted field
    with a designed empty state, never a guessed value.
-6. **Identity and classification are write-once** (§5.3).
+6. **A row is the record, written whole** (§5.3). Only what the site owns
+   (its URL, visibility and editorial flags) survives a write.
 7. **A receipt for every write**: target, base revision, content hash, remote
    id, status, answerable from the store without asking the destination.
 
@@ -190,39 +191,44 @@ www.susimacdonald.com renders the Headless project (`WIX_CMS_SITE_ID`) and its
 typed `Listings` collection. The legacy Editor project's `Recipes` collection
 renders nothing and is not a target.
 
-- **Four fields an update never writes:** `slug`, `city`, `saleStatus`,
-  `currency`. Deriving them once produced 9 duplicate pages, 13 flipped
-  categories, 28 blanked cities and 128 moved prices across 214 live items.
-  They are written on create and read from the remote item on update
-  (`wix_links.pinned_*`).
+- **A row is written whole from the record** (owner, 2026-12-23). A Data v2
+  `PUT` replaces the item, and the body is `wix_service.row_body`: the
+  record's fields plus `SITE_OWNED_FIELDS` read from the live row (`slug`, the
+  URL; `published`; `featured`; `publishedAt`; `payloadId`; `warning`,
+  `warningEs`). A field the record does not state is absent from the body, so
+  the write removes it: no old price, prose, city or classification survives
+  on a row. The 2026-12 write-once identity, price freeze and prose pins are
+  gone; a wrong value is fixed in the record.
 - **Price:** today's record price (`catalog.with_current_price`: the newest
   current price list, as `price_sqm.current_prices` serves it to Atlas), not
   the figure the publication froze; no current list is "Price on request".
-  It is converted into the row's pinned currency with the daily rate
-  (D1, `currency.convert`). A rate move alone does not rewrite a live price:
-  the published figure is frozen until the source range changes
-  (`pinned_price_source`). Freshness can still withdraw it.
+  Sale prices are shown in USD at the day's rate (D1, `currency.convert`);
+  a rate move beyond 1% rewrites the row. Freshness can withdraw the price.
 - **Spanish** is written to row columns (`titleEs`, `summaryEs`,
   `descriptionEs`, `metaDescriptionEs`, `noticeEs`, `warningEs`) by
   `wix_service.build_listings_fields`. Wix Translation Manager is not used.
 - **Media:** one `heroImage` and one `gallery` of media objects
-  (`_media_descriptor`); bare URLs render nothing.
-- **Text:** from the frozen per-site text (`site_text`, brief
-  `mcp/site_briefs/susimacdonald.json`). It fills empty fields, and it replaces
-  existing prose as a set when that prose states a price, a currency, a year,
-  availability, delivery or a yield, or its Spanish twin is the English text
-  (`susi_validate.prose_findings`; owner, 2026-12-23). Other prose is kept.
-- **Expired source** (D4): any expired live row is updated even without a
-  mapping or a publication, limited to `wix_service.EXPIRY_FIELDS` (price,
-  notice, confidence) when it has no publication.
+  (`_media_descriptor`); bare URLs render nothing. They are imported from the
+  record's photos on every write; a record without photos clears them, and a
+  record whose photos all fail to import fails the write instead.
+- **Text:** only the frozen per-site text (`site_text`, brief
+  `mcp/site_briefs/susimacdonald.json`), all of it, on every write. A row with
+  a publication and no frozen text is held (`site_text_missing`); the
+  developer's raw description is never listing prose.
+- **No publication:** a current source is not written; it needs
+  `publish_listing`. An expired one (D4) is *withdrawn*
+  (`wix_service.withdrawn_row`): name, location, classification, photos, the
+  expired notice, price on request and confidence, and no prose.
 - **Go-live** (owner, 2026-12-23): a new row is created `published: false`.
   After the write the drip reads it back and checks it against the record
-  (`susi_validate.check_row`: price, notice, city, both languages, prose rules,
-  media objects, confidence). Only a row with no findings is shown
+  (`susi_validate.check_row`: every record-owned field equals the record's
+  value or is empty when the record states none, plus both languages, prose
+  rules, media objects, confidence). Only a row with no findings is shown
   (`wix_service.set_listing_published`); then both live pages must show its
   title, price and hero within `SUSI_LIVE_WAIT_SECONDS`, or it is hidden again.
   A hidden linked row is the drip's recovery class; a live row with findings
-  is a change candidate. A live row is never hidden by the drip.
+  is a change candidate. A live row is never hidden by the drip; one whose
+  readback still has findings is reported `accepted_with_findings`.
   `warning`/`warningEs` are editorial; the drip never writes them.
 - `scripts/susi_preview.py` must show zero defects before a write.
 

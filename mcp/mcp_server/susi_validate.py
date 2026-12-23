@@ -2,17 +2,16 @@
 
 The drip writes a row hidden (`published: false`), reads it back, and shows it
 only when this module finds nothing wrong with it; after publishing it checks
-the live English and Spanish pages. Every check compares the stored row with
-the record it was written from, never with itself:
+the live English and Spanish pages. The row is written whole from the record
+(`wix_service.row_body`), so the check is one comparison: every field the
+record owns must hold the record's value today, and a field the record does not
+state must be empty (owner, 2026-12-23). On top of that:
 
-- the price is the record's current price (`catalog.with_current_price`,
-  projected by `wix_service.build_fields`), converted into the row's pinned
-  currency: an amount where the record has one, "on request" where it has none
-  (plan §3, D1), and the freshness notice when the record's source is old;
-- the row is in the record's city;
 - every English text field has a Spanish twin, and no listing prose states a
-  price, a currency, a year, availability, delivery or a yield;
-- the hero and gallery are media objects served from Wix Media.
+  price, a currency, a year, availability, delivery or a yield; a withdrawn row
+  (`wix_service.is_withdrawn`) carries no prose at all;
+- the hero and gallery are media objects served from Wix Media when the record
+  has photos, and absent when it has none.
 
 A finding is a string naming the field and what is wrong with it. An empty list
 means the row may be shown.
@@ -28,10 +27,12 @@ from . import catalog, currency, site_text
 
 SITE_BASE_URL = "https://www.susimacdonald.com"
 USER_AGENT = "srv-content-platform/1.0 (listing check)"
-# The row's amount is converted when it is written and frozen while its source
-# range is unchanged (`wix_service._price_source_range`), so today's rate may
-# differ a little from the one it was written with.
-PRICE_TOLERANCE = 0.05
+# A row's amount is converted at the rate of the day it was written; within this
+# it is the same price, beyond it the row is rewritten.
+PRICE_TOLERANCE = 0.01
+# Compared by presence only: derived from the amounts, worded at the day's rate.
+_PRESENCE_ONLY = frozenset({"priceNote", "priceHistory"})
+_MEDIA_FIELDS = frozenset({"heroImage", "gallery"})
 
 _TEXT_PAIRS = (
     ("title", "titleEs"),
@@ -74,15 +75,75 @@ def _amount(value) -> float | None:
 
 
 def expected_fields(dev: dict) -> dict:
-    """The fields the record says the row should carry today."""
+    """The fields the record says the row should carry today.
+
+    Prose and photos are not projected here (they come from the checked text
+    and the media import); `_photos` is how many photos the record has.
+    """
     from . import wix_service
 
     payload = catalog.with_current_price(dev, catalog.build_payload(dev))
-    return wix_service.build_listings_fields(dev, payload)
+    fields = wix_service.build_listings_fields(dev, payload)
+    withdrawn = wix_service.is_withdrawn(str(dev.get("slug") or ""))
+    if withdrawn:
+        fields = wix_service.withdrawn_row(fields)
+    fields["_photos"] = len(payload.get("gallery") or [])
+    fields["_withdrawn"] = withdrawn
+    return fields
 
 
-def _media_findings(remote: dict) -> list[str]:
+def _same(key: str, have, want) -> bool:
+    if isinstance(want, bool) or isinstance(have, bool):
+        return bool(have) == bool(want)
+    if isinstance(want, (int, float)) and not isinstance(want, bool):
+        try:
+            return abs(float(have) - float(want)) <= 1e-4 * max(1.0, abs(float(want)))
+        except (TypeError, ValueError):
+            return False
+    if isinstance(want, (list, tuple)) or isinstance(have, (list, tuple)):
+        return sorted(map(str, want or [])) == sorted(map(str, have or []))
+    return plain(have) == plain(want)
+
+
+def _empty(value) -> bool:
+    return value in (None, "", [], {}) or (isinstance(value, str) and not plain(value))
+
+
+def record_findings(remote: dict, expected: dict) -> list[str]:
+    """Every record-owned field whose row value is not the record's."""
+    from . import wix_service
+
+    skip = (set(wix_service.SITE_OWNED_FIELDS) | set(_PROSE_FIELDS) | _MEDIA_FIELDS
+            | {"titleEs", "priceFrom", "priceTo", "priceOnRequest", "priceShape"})
     findings = []
+    keys = {key for key in set(expected) | set(remote)
+            if not key.startswith("_") and not key.startswith("link-") and key not in skip}
+    for key in sorted(keys):
+        want, have = expected.get(key), remote.get(key)
+        if _empty(want) and _empty(have):
+            continue
+        if _empty(want):
+            findings.append(f"{key}: row states {_short(have)}, the record states nothing")
+        elif _empty(have):
+            findings.append(f"{key}: empty, the record states {_short(want)}")
+        elif key in _PRESENCE_ONLY:
+            continue
+        elif not _same(key, have, want):
+            findings.append(f"{key}: row {_short(have)}, record {_short(want)}")
+    return findings
+
+
+def _short(value) -> str:
+    text = repr(value) if not isinstance(value, str) else repr(plain(value))
+    return text if len(text) <= 60 else text[:57] + "..."
+
+
+def _media_findings(remote: dict, photos: int | None = None) -> list[str]:
+    findings = []
+    if photos == 0:
+        if not _empty(remote.get("heroImage")) or not _empty(remote.get("gallery")):
+            findings.append("gallery: row shows photos the record does not have")
+        return findings
     hero = remote.get("heroImage")
     if not isinstance(hero, dict) or not str(hero.get("url") or "").startswith("https://"):
         findings.append("heroImage: not a media object with an https url")
@@ -184,25 +245,22 @@ def check_row(dev: dict, remote: dict, *, expected: dict | None = None) -> list[
         return ["row: empty readback"]
     expected = expected if isinstance(expected, dict) else expected_fields(dev)
     findings = []
-    slug = str(remote.get("slug") or "")
-    if not slug:
+    if not str(remote.get("slug") or ""):
         findings.append("slug: empty")
-    city = str(remote.get("city") or "")
-    want_city = str(expected.get("city") or "")
-    if not city:
-        findings.append("city: empty")
-    elif want_city and city != want_city:
-        findings.append(f"city: row {city!r}, record {want_city!r}")
+    findings += record_findings(remote, expected)
     findings += _price_findings(remote, expected)
-    want_notice = bool(plain(expected.get("notice")))
-    if want_notice != bool(plain(remote.get("notice"))):
-        findings.append(
-            "notice: " + ("missing; the record's price source is old"
-                          if want_notice else "row states a notice the record does not"))
-    if want_notice and not plain(remote.get("noticeEs")):
-        findings.append("noticeEs: empty")
-    findings += _text_findings(remote)
-    findings += _media_findings(remote)
+    if expected.get("_withdrawn"):
+        # No approved publication and an expired source: the row says so and
+        # states nothing else, so any prose on it is old prose.
+        for field in _PROSE_FIELDS:
+            if plain(remote.get(field)):
+                findings.append(f"{field}: row carries text; a withdrawn row has none")
+        for field in ("title", "titleEs"):
+            if not plain(remote.get(field)):
+                findings.append(f"{field}: empty")
+    else:
+        findings += _text_findings(remote)
+    findings += _media_findings(remote, expected.get("_photos"))
     if not str(remote.get("confidence") or ""):
         findings.append("confidence: empty")
     return findings
@@ -263,4 +321,4 @@ def check_live(remote: dict, *, base_url: str = SITE_BASE_URL, get=None) -> list
 
 
 __all__ = ["SITE_BASE_URL", "check_live", "check_row", "expected_fields", "plain",
-           "prose_findings"]
+           "prose_findings", "record_findings"]

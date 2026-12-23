@@ -816,60 +816,52 @@ def _susi_text_complete(frozen):
     return True
 
 
-_SUSI_TEXT_FIELDS = ("summary", "description", "metaDescription",
-                     "summaryEs", "descriptionEs", "metaDescriptionEs")
+def _susi_row_findings(slug, remote_data, conn=None):
+    """What a write would change on a live row: `susi_validate.check_row`, and
+    prose that is not the record's checked text. A row that cannot be checked
+    counts as one with findings.
 
-
-def _susi_row_findings(slug, remote_data):
-    """`susi_validate.check_row` for a live row; a row that cannot be checked
-    counts as one with findings."""
+    A row with no approved publication and a current source cannot be written
+    (it needs `publish_listing`), so it has no findings a write could fix.
+    """
     from . import susi_validate, wix_service
 
     dev = db.get_development(slug)
     if not dev:
         return ["no development"]
+    if (db.get_latest_publication_revision(slug, "mcp") is None
+            and not wix_service.is_withdrawn(slug)):
+        return []
     try:
         findings = susi_validate.check_row(dev, remote_data)
     except Exception as exc:  # noqa: BLE001
         return [f"validation failed: {exc.__class__.__name__}: {exc}"]
-    # `city` is written once on create and never by an update, so a write
-    # cannot fix it; it alone must not pick the row every day.
-    findings = [f for f in findings if not f.startswith("city:")]
-    if db.get_latest_publication_revision(slug, "mcp") is None:
-        # With no approved publication the write is limited to the fields an
-        # expired source owns (`wix_service.EXPIRY_FIELDS`, D4): prose and
-        # other facts cannot change, so only those findings select the row.
-        findings = [f for f in findings
-                    if f.split(":", 1)[0] in wix_service.EXPIRY_FIELDS]
+    if not wix_service.is_withdrawn(slug):
+        findings += _susi_text_drift(slug, remote_data, conn)
     return findings
 
 
-def _susi_text_view(remote_data):
-    """The live row as the text writer sees it: failing prose counts as empty.
-
-    Existing Susi prose is kept unless it states what listing prose never may
-    (a price, a currency, a year, availability, delivery, a yield) or its
-    Spanish twin is the English text (`susi_validate.prose_findings`). Then all
-    of it is replaced by the checked per-site text, so English and Spanish stay
-    one consistent set (owner, 2026-12-23).
-    """
+def _susi_text_drift(slug, remote_data, conn=None):
+    """Prose on the row that is not the record's frozen per-site text."""
+    try:
+        frozen, _name = _susi_text_for(slug, conn, False)
+    except Exception as exc:  # noqa: BLE001
+        return [f"site_text: unreadable ({exc.__class__.__name__})"]
+    if not _susi_text_complete(frozen):
+        return ["summary: no checked text written yet"]
+    want = _susi_generated_content(frozen, "")
     from . import susi_validate
-
-    if not isinstance(remote_data, dict) or not remote_data:
-        return remote_data
-    if not susi_validate.prose_findings(remote_data):
-        return remote_data
-    view = dict(remote_data)
-    for key in _SUSI_TEXT_FIELDS:
-        view[key] = ""
-    return view
-
-
-def _susi_remote_text_complete(remote_data):
-    """True when the live row already has every text field filled."""
-    if not isinstance(remote_data, dict) or not remote_data:
-        return False
-    return all(not _susi_empty(remote_data.get(key)) for key in _SUSI_TEXT_FIELDS)
+    # The projection `wix_service.build_listings_fields` writes with.
+    from . import wix_service
+    spanish = want.get("es") or {}
+    pairs = (
+        ("summary", wix_service._plain_text(want.get("intro_html") or "")[:600]),
+        ("summaryEs", wix_service._plain_text(spanish.get("intro_html") or "")[:600]),
+        ("metaDescription", str(want.get("meta_description") or "")[:160]),
+        ("metaDescriptionEs", str(spanish.get("meta_description") or "")[:160]),
+    )
+    return [f"{field}: not the record's text" for field, value in pairs
+            if susi_validate.plain(remote_data.get(field)) != susi_validate.plain(value)]
 
 
 def _susi_text_for(slug, conn, write_text):
@@ -895,65 +887,34 @@ def _susi_text_for(slug, conn, write_text):
     return frozen, name
 
 
-def _susi_generated_content(frozen, name, remote_data):
-    """The frozen per-site text, filling only keys whose remote value is empty.
+def _susi_generated_content(frozen, name, remote_data=None):
+    """The row's prose: the frozen per-site text, all of it, in both languages.
 
-    `_CONTENT_OWNED_FIELDS` makes a bundle key own its public field, so the
-    bundle is built against the live row: non-empty English prose is left to
-    `_pinned_copy` (or passed through when Spanish ownership forces the public
-    field to be supplied), and non-empty Spanish twins are passed through
-    unchanged because `_FACT_OWNED_CLEARABLE` clears a twin the bundle omits.
+    The row is written whole (owner, 2026-12-23), so nothing on the live row is
+    kept; `remote_data` is accepted for older callers and ignored.
     """
     if not isinstance(frozen, dict):
         return {}
-    remote = remote_data if isinstance(remote_data, dict) else {}
     english = frozen.get("en") if isinstance(frozen.get("en"), dict) else {}
     spanish = frozen.get("es") if isinstance(frozen.get("es"), dict) else {}
     en_summary = str(english.get("summary") or "").strip()
     en_brief = str(english.get("brief") or "").strip()
-    built: dict = {}
-
-    # summary -> intro_html; description -> description_html. Supplying
-    # description_html also makes `_CONTENT_OWNED_FIELDS["summary"]` own the
-    # summary, so an existing non-empty summary is carried through when only
-    # the description is being filled.
-    existing_summary = remote.get("summary")
-    existing_description = remote.get("description")
-    fill_summary = bool(en_summary and _susi_empty(existing_summary))
-    fill_description = bool(en_summary and _susi_empty(existing_description))
-    if fill_summary:
-        built["intro_html"] = en_summary
-    if fill_description:
-        built["description_html"] = _susi_html_paragraphs(en_summary)
-        if not fill_summary and not _susi_empty(existing_summary):
-            built["intro_html"] = str(existing_summary)
-    if en_brief and _susi_empty(remote.get("metaDescription")):
-        built["meta_description"] = en_brief
-
-    # Spanish twins live on the row beside the English ones. Preserve what is
-    # there and fill only the empty keys; titleEs follows the listing name only
-    # when the row has none.
-    es: dict = {}
-    existing_es_summary = remote.get("summaryEs")
-    existing_es_description = remote.get("descriptionEs")
-    existing_es_meta = remote.get("metaDescriptionEs")
     es_summary = str(spanish.get("summary") or "").strip()
     es_brief = str(spanish.get("brief") or "").strip()
-    if not _susi_empty(existing_es_summary):
-        es["intro_html"] = str(existing_es_summary)
-    elif es_summary:
+    built: dict = {}
+    if en_summary:
+        built["intro_html"] = en_summary
+        built["description_html"] = _susi_html_paragraphs(en_summary)
+    if en_brief:
+        built["meta_description"] = en_brief
+    es: dict = {}
+    if es_summary:
         es["intro_html"] = es_summary
-    if not _susi_empty(existing_es_description):
-        es["description_html"] = str(existing_es_description)
-    elif es_summary:
         es["description_html"] = _susi_html_paragraphs(es_summary)
-    if not _susi_empty(existing_es_meta):
-        es["meta_description"] = str(existing_es_meta)
-    elif es_brief:
+    if es_brief:
         es["meta_description"] = es_brief
-    title_es = str(remote.get("titleEs") or "").strip() or name
-    if title_es:
-        es["seo_title"] = title_es
+    if name:
+        es["seo_title"] = name
     if es:
         built["es"] = es
     return built
@@ -1078,7 +1039,7 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
                 # is not skipped for being unchanged since it was written.
                 recovery_candidates.append((current, slug))
                 continue
-            if view and _susi_row_findings(slug, view.get("current") or {}):
+            if view and _susi_row_findings(slug, view.get("current") or {}, conn):
                 # The live row disagrees with its record (a withdrawn price,
                 # prose that states one): it needs a write even when the
                 # projection has not moved since the ledger last recorded it.
@@ -1158,18 +1119,9 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
         remote_view = None
         if link is not None and link.get("item_id"):
             remote_view = remote_by_id.get(str(link["item_id"]))
-        remote_data = _susi_text_view(
-            remote_view.get("current") if remote_view else {})
-
-        expiry_only = bool(
-            remote_view
-            and db.get_latest_publication_revision(slug, "mcp") is None
-            and wix_service.expired_source_update(slug))
-        if expiry_only or _susi_remote_text_complete(remote_data):
-            # New text only fills empty fields (D3), so a row whose text is all
-            # there needs none: no model call, and a fact update (an expired
-            # source above all) is not held behind a text writer. A row written
-            # expiry-only (D4, no publication) takes no text at all.
+        if remote_view and wix_service.is_withdrawn(slug):
+            # No publication and an expired source: the row is withdrawn
+            # (`wix_service.withdrawn_row`) and carries no prose.
             frozen = {}
             name = str((db.get_development(slug) or {}).get("name") or slug).strip()
         else:
@@ -1203,7 +1155,7 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
             entry["held_reason"] = defects
             continue
 
-        generated = _susi_generated_content(frozen, name, remote_data)
+        generated = _susi_generated_content(frozen, name)
 
         try:
             result = wix_service.sync_development(
@@ -1273,7 +1225,9 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
                 continue
             entry["published_now"] = True
             entry["readback"]["published"] = True
-        entry["outcome"] = "accepted"
+        # A live row is never hidden for a finding; it is reported as written
+        # but still wrong, so nobody reads it as clean.
+        entry["outcome"] = "accepted_with_findings" if findings else "accepted"
         entry["accepted"] = True
         entry["live_row"] = remote_data
         projected = _susi_projection(slug, revision, site_id, day)

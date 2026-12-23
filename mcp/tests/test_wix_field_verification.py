@@ -39,14 +39,13 @@ class FieldVerificationTest(unittest.TestCase):
             [],
         )
 
-    def test_a_frozen_price_is_not_a_delivery_gate(self):
-        # `priceFrom` stays frozen until the source price moves; a re-converted
-        # USD figure tracks FX, not the listing.
+    def test_a_price_not_stored_as_sent_is_a_failed_sync(self):
+        # The row is written whole from the record: no frozen price remains.
         self.assertEqual(
             wix_service._field_mismatches(
                 _item(priceFrom=183498.0), {"priceFrom": 182960.0},
             ),
-            [],
+            ["priceFrom"],
         )
 
     def test_a_rewritten_description_is_not_a_failed_sync(self):

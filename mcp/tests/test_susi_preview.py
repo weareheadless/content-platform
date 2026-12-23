@@ -170,16 +170,13 @@ class SusiPreviewTests(unittest.TestCase):
         row = self.row_for(result, "dev-a")
         self.assertEqual(row["action"], "update")
         changed = {change["field"] for change in row["changes"]}
-        for forbidden in ("slug", "city", "saleStatus", "currency"):
-            self.assertNotIn(forbidden, changed)
+        # Only the URL is fixed on an existing row; the rest is the record's.
+        for written in ("city", "saleStatus", "currency", "priceFrom"):
+            self.assertIn(written, changed)
         kind_a = [d for d in row["defects"] if d["kind"] == "a"]
-        self.assertEqual(
-            {d["field"] for d in kind_a},
-            {"slug", "city", "saleStatus", "currency"},
-        )
-        self.assertIn("priceFrom", changed)
+        self.assertEqual({d["field"] for d in kind_a}, {"slug"})
 
-    def test_identity_field_pinned_from_remote_is_not_a_defect(self):
+    def test_only_the_url_is_kept_from_the_remote(self):
         self.add_dev("dev-pin")
         self.add_link("dev-pin", "item-pin")
         fields = {
@@ -197,11 +194,11 @@ class SusiPreviewTests(unittest.TestCase):
         self.assertEqual(row["action"], "update")
         self.assertFalse(any(d["kind"] == "a" for d in row["defects"]))
         changed = {change["field"] for change in row["changes"]}
-        for forbidden in ("slug", "city", "saleStatus", "currency"):
-            self.assertNotIn(forbidden, changed)
-        self.assertIn("priceFrom", changed)
+        self.assertNotIn("slug", changed)
+        for written in ("city", "saleStatus", "priceFrom"):
+            self.assertIn(written, changed)
 
-    def test_defect_b_explicit_clear_of_non_empty_value(self):
+    def test_a_value_the_record_withdrew_clears_without_a_defect(self):
         self.add_dev("dev-b")
         self.add_link("dev-b", "item-b")
         fields = {"title": "Test Dev", "notice": None}
@@ -212,7 +209,7 @@ class SusiPreviewTests(unittest.TestCase):
         row = self.row_for(result, "dev-b")
         clear = [c for c in row["changes"] if c["field"] == "notice"]
         self.assertEqual(clear[0]["kind"], "clear")
-        self.assertTrue(any(d["kind"] == "b" for d in row["defects"]))
+        self.assertFalse(any(d["kind"] == "b" for d in row["defects"]))
 
     def test_defect_c_bare_string_media_entry(self):
         self.add_dev("dev-c")
@@ -326,7 +323,7 @@ class SusiPreviewTests(unittest.TestCase):
 
     # -- rules ------------------------------------------------------------
 
-    def test_text_only_if_empty(self):
+    def test_the_checked_text_replaces_existing_text(self):
         self.add_dev("dev-text")
         self.add_link("dev-text", "item-text")
         payload = _payload()
@@ -342,13 +339,13 @@ class SusiPreviewTests(unittest.TestCase):
         result = self.run_preview([remote], fields=fields, payload=payload)
         row = self.row_for(result, "dev-text")
         changed = {c["field"] for c in row["changes"]}
-        self.assertNotIn("summary", changed)
-        self.assertNotIn("metaDescription", changed)
+        self.assertIn("summary", changed)
+        self.assertIn("metaDescription", changed)
         self.assertIn("summaryEs", changed)
         self.assertIn("metaDescriptionEs", changed)
         self.assertFalse(any(d["kind"] == "b" for d in row["defects"]))
 
-    def test_omitted_fact_does_not_clear_current_value(self):
+    def test_a_fact_the_record_omits_clears_the_current_value(self):
         self.add_dev("dev-omit")
         self.add_link("dev-omit", "item-omit")
         fields = {"title": "Test Dev"}
@@ -359,7 +356,10 @@ class SusiPreviewTests(unittest.TestCase):
         }}
         result = self.run_preview([remote], fields=fields)
         row = self.row_for(result, "dev-omit")
-        self.assertEqual(row["changes"], [])
+        self.assertEqual(
+            {c["field"]: c["kind"] for c in row["changes"]},
+            {"notice": "clear", "summary": "clear", "bedsFrom": "clear",
+             "bedsTo": "clear", "currency": "clear"})
         self.assertFalse(any(d["kind"] == "b" for d in row["defects"]))
 
     def test_unmatched_remote_and_missing_from_snapshot(self):

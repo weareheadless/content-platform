@@ -20,7 +20,9 @@ from pathlib import Path
 from . import catalog, config, db, places, site_text, wix_service
 
 SITE_ID = "susimacdonald"
-IDENTITY_FIELDS = ("slug", "city", "saleStatus", "currency")
+# The row is written whole from the record (`wix_service.row_body`); only its
+# URL is fixed once it exists.
+IDENTITY_FIELDS = ("slug",)
 _ALL_TEXT_FIELDS = (
     "summary", "summaryEs", "metaDescription", "metaDescriptionEs",
     "description", "descriptionEs", "titleEs",
@@ -448,13 +450,14 @@ def _preview_one(
         proposed_fields["published"] = False
 
     # Per-site frozen text only: summary -> summary/summaryEs,
-    # brief -> metaDescription/metaDescriptionEs.
+    # brief -> metaDescription/metaDescriptionEs. The row is written whole, so
+    # the text is all of it, never a fill of empty fields. A withdrawn row
+    # (no publication, expired source) carries none.
     text_proposed = False
-    # Existing prose that states a price, a year, availability or a yield is
-    # replaced as a set, exactly as the drip writes it (`drip_job._susi_text_view`).
-    from . import susi_validate
-    replace_prose = action == "update" and bool(susi_validate.prose_findings(current))
-    if isinstance(frozen, dict):
+    withdrawn = action == "update" and wix_service.is_withdrawn(slug)
+    if withdrawn:
+        proposed_fields = wix_service.withdrawn_row(proposed_fields)
+    if isinstance(frozen, dict) and not withdrawn:
         english = frozen.get("en") if isinstance(frozen.get("en"), dict) else {}
         spanish = frozen.get("es") if isinstance(frozen.get("es"), dict) else {}
         values = {
@@ -465,9 +468,6 @@ def _preview_one(
         }
         for field, value in values.items():
             if not isinstance(value, str) or not value.strip():
-                continue
-            if (action == "update" and not replace_prose
-                    and not _is_empty(current.get(field))):
                 continue
             proposed_fields[field] = value
             text_proposed = True
@@ -524,43 +524,27 @@ def _preview_one(
     # (a) an identity field whose final written value differs from remote.
     if action == "update":
         for field in IDENTITY_FIELDS:
-            if field not in identity:
-                continue
-            if wix_service._differs(live_data.get(field), identity[field]):
+            written = identity.get(field, resolved_fields.get(field))
+            if wix_service._differs(live_data.get(field), written):
                 defects.append(_defect(
                     "a",
                     f"identity field {field!r} would change from "
-                    f"{live_data.get(field)!r} to {identity[field]!r} on update",
+                    f"{live_data.get(field)!r} to {written!r} on update",
                     field=field,
                 ))
 
-    # (b) explicit clears on raw or resolved proposal.
-    for source_fields in (raw_fields, resolved_fields):
-        for field, value in source_fields.items():
-            if _is_empty(live_data.get(field)):
-                continue
-            if value is None or (
-                isinstance(value, str) and not value.strip()
-            ) or (
-                isinstance(value, (list, dict, tuple)) and not value
-            ):
-                if not any(
-                    d["kind"] == "b" and d.get("field") == field
-                    for d in defects
-                ):
-                    defects.append(_defect(
-                        "b",
-                        f"explicit clear of non-empty {field!r}",
-                        field=field,
-                    ))
-
-    # The preview's changes are exactly the sync dry-run formula.
+    # The preview's changes are exactly what the write sends: the whole row
+    # (`wix_service.row_body`), so a field the record no longer states clears.
+    body = wix_service.row_body(resolved_fields, identity)
+    live_keys = {key for key in live_data if not key.startswith("_")}
+    if item is not None and isinstance(live_data.get("gallery"), list):
+        # Photos are imported by the write, not projected here.
+        for key in ("heroImage", "gallery"):
+            if key in live_data:
+                body.setdefault(key, live_data[key])
     changes = []
-    for field, value in resolved_fields.items():
-        if field in identity:
-            continue
-        if action == "update" and field in IDENTITY_FIELDS:
-            continue
+    for field in sorted(live_keys | set(body)):
+        value = body.get(field)
         live_value = live_data.get(field)
         if not wix_service._differs(live_value, value):
             continue

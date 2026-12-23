@@ -510,27 +510,6 @@ class DripJobTests(unittest.TestCase):
         self.assertEqual(report["report_paths"]["md"], str(md_path))
 
 
-class SusiRemoteTextTests(unittest.TestCase):
-    """A live row with all its text needs no new text (D3 fills only empties)."""
-
-    FULL = {"summary": "<p>S</p>", "description": "<p>D</p>", "metaDescription": "M",
-            "summaryEs": "<p>R</p>", "descriptionEs": "<p>Desc</p>",
-            "metaDescriptionEs": "Meta", "titleEs": "T"}
-
-    def test_complete_row_needs_no_text_and_keeps_its_own(self):
-        self.assertTrue(drip_job._susi_remote_text_complete(self.FULL))
-        built = drip_job._susi_generated_content({}, "Name", self.FULL)
-        self.assertNotIn("intro_html", built)
-        self.assertNotIn("description_html", built)
-        self.assertEqual(built["es"]["intro_html"], "<p>R</p>")
-        self.assertEqual(built["es"]["meta_description"], "Meta")
-
-    def test_a_missing_field_still_needs_text(self):
-        self.assertFalse(drip_job._susi_remote_text_complete({**self.FULL, "descriptionEs": ""}))
-        self.assertFalse(drip_job._susi_remote_text_complete({}))
-        self.assertFalse(drip_job._susi_remote_text_complete(None))
-
-
 class SusiDripLaneTests(unittest.TestCase):
     """The Wix lane: same cadence, no ingestion client, preview-gated writes."""
 
@@ -723,20 +702,20 @@ class SusiDripLaneTests(unittest.TestCase):
         self.assertEqual([(i["slug"], i["class"]) for i in report["items"]],
                          [("stale", "change")])
 
-    def test_without_a_publication_only_expiry_findings_select_a_row(self):
-        # The write is then limited to EXPIRY_FIELDS (D4): prose it cannot
-        # change must not pick the row every day.
+    def test_without_a_publication_only_a_withdrawn_row_is_selected(self):
+        # A current source with no publication cannot be written (it needs
+        # `publish_listing`); an expired one is withdrawn (D4) and can.
         self.add_dev("legacy")
         self.add_link("legacy", "item-legacy")
-        remote = {"id": "item-legacy", "data": {"slug": "legacy---tulum", "published": True}}
-        self.row_findings = {"legacy": ["description: states a year ('2026')",
+        self.row_findings = {"legacy": ["description: row carries text; a withdrawn row has none",
                                         "city: row 'tulum', record 'tankah'"]}
-        with mock.patch.object(db, "get_latest_publication_revision", return_value=None):
+        with mock.patch.object(db, "get_latest_publication_revision", return_value=None), \
+             mock.patch("mcp_server.wix_service.is_withdrawn", return_value=False):
             self.assertEqual(drip_job._susi_row_findings("legacy", {}), [])
-            self.row_findings["legacy"].append(
-                "priceOnRequest: row says False, record says True")
+        with mock.patch.object(db, "get_latest_publication_revision", return_value=None), \
+             mock.patch("mcp_server.wix_service.is_withdrawn", return_value=True):
             self.assertEqual(drip_job._susi_row_findings("legacy", {}),
-                             ["priceOnRequest: row says False, record says True"])
+                             self.row_findings["legacy"])
 
     def test_failing_prose_is_replaced_as_a_set(self):
         self.add_dev("legacy")
@@ -756,7 +735,7 @@ class SusiDripLaneTests(unittest.TestCase):
         self.assertEqual(generated["meta_description"], self.frozen["en"]["brief"])
         self.assertEqual(generated["es"]["intro_html"], self.frozen["es"]["summary"])
         self.assertEqual(generated["es"]["meta_description"], self.frozen["es"]["brief"])
-        self.assertEqual(generated["es"]["seo_title"], "Legado")
+        self.assertEqual(generated["es"]["seo_title"], "Test Dev")
 
     def test_dry_run_writes_nothing(self):
         self.add_dev("new-one")
@@ -821,7 +800,7 @@ class SusiDripLaneTests(unittest.TestCase):
         self.assertTrue((self.tmp_path / "data" / "reports"
                          / "drip-susimacdonald-2026-12-22.md").is_file())
 
-    def test_text_is_not_proposed_for_a_row_with_existing_summary(self):
+    def test_the_checked_text_replaces_a_rows_existing_text(self):
         self.add_dev("existing")
         self.add_link("existing", "item-existing")
         remote = {"id": "item-existing", "data": {
@@ -838,16 +817,14 @@ class SusiDripLaneTests(unittest.TestCase):
             limits={"change": 1, "new": 0, "recovery": 0},
             remote_items=[remote])
         self.assertEqual(len(self.sync_calls), 1)
+        # Written whole (owner, 2026-12-23): nothing on the live row is kept.
         generated = self.sync_calls[0]["generated_content_override"]
-        for key in ("intro_html", "description_html", "meta_description"):
-            self.assertNotIn(key, generated)
-        self.assertNotIn(self.frozen["en"]["summary"],
-                         json.dumps(generated, ensure_ascii=False))
+        self.assertEqual(generated["intro_html"], self.frozen["en"]["summary"])
+        self.assertEqual(generated["meta_description"], self.frozen["en"]["brief"])
         es = generated["es"]
-        self.assertEqual(es["intro_html"], "Resumen existente")
-        self.assertEqual(es["description_html"], "Descripción existente")
-        self.assertEqual(es["meta_description"], "Meta existente")
-        self.assertEqual(es["seo_title"], "Título existente")
+        self.assertEqual(es["intro_html"], self.frozen["es"]["summary"])
+        self.assertEqual(es["meta_description"], self.frozen["es"]["brief"])
+        self.assertNotIn("existente", json.dumps(generated, ensure_ascii=False))
         self.assertEqual(report["items"][0]["outcome"], "clean")
 
     def test_an_expiry_only_row_is_not_held_for_text(self):

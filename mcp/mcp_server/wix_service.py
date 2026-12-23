@@ -781,19 +781,6 @@ def _payload_subject_kind(payload: dict) -> str:
     return kind if kind in {"development", "unit"} else "development"
 
 
-def _price_currency_pin(payload: dict, fields: dict) -> dict:
-    """The currency a unit's asking price states, which the pin must follow.
-
-    Identity pinning deliberately keeps the currency a live item already has
-    (`_pinned_identity`), because deriving it from a *converted* catalogue value
-    rewrote 128 prices (§5.6). A unit's price is not converted: it is the amount
-    its operator stated, in the currency they stated, so the pin follows it.
-    """
-    # Owner D1 (2026-12-22): a unit's price is converted like any other, so
-    # the row's pinned currency never moves.
-    return {}
-
-
 def _freshness_for(slug: str, price: dict, *, subject_kind: str) -> dict:
     """The freshness state, dated by the fact the page states.
 
@@ -871,8 +858,9 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     documented helpers (`usd_price` for the number, `usd_price_display` for the
     display form). Nothing is re-derived here.
 
-    Missing facts are omitted rather than guessed, so an update preserves Wix-only
-    content and a thin listing renders an empty state instead of a wrong value.
+    Missing facts are omitted rather than guessed. The update writes the row
+    whole (`row_body`), so an omitted field is removed from the live row: a thin
+    listing renders an empty state instead of an old value.
     """
     payload = payload if isinstance(payload, dict) else catalog.build_payload(dev)
     structured = payload.get("structured") or {}
@@ -901,9 +889,9 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         "slug": wix_slug,
         "city": _city_slug(location),
         # Owner D3 (2026-12-22): a row created by the drip stays hidden until
-        # go-live. An update keeps the live row's own publish state, pinned in
-        # `resolve_update`, so this default never publishes an existing draft
-        # and never hides a live row.
+        # go-live. An update keeps the live row's own publish state (a
+        # `SITE_OWNED_FIELDS` key), so this default never publishes an existing
+        # draft and never hides a live row.
         "published": False,
     }
     if dev.get("zone") or development.get("zone"):
@@ -1079,17 +1067,14 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         fields["builtArea"] = float(built_area)
 
     # ── copy ─────────────────────────────────────────────────────────────────
-    summary = str(structured.get("description") or development.get("summary") or "").strip()
+    # Prose is the checked text only (`generated_content`). The developer's raw
+    # description is not listing prose: it states prices, dates and yields, and
+    # the whole-row write would publish it.
     intro_html = generated_content.get("intro_html") or ""
     if intro_html:
         fields["summary"] = _plain_text(intro_html)[:600]
-    elif summary:
-        fields["summary"] = summary[:600]
 
-    description_html = generated_content.get("description_html") or (
-        f"<h2>{html.escape(name)} Property Overview</h2><p>{html.escape(summary)}</p>"
-        if summary else ""
-    )
+    description_html = generated_content.get("description_html") or ""
     amenities = structured.get("amenities") or []
     if isinstance(amenities, str):
         amenities = [item.strip() for item in amenities.split(",") if item.strip()]
@@ -1098,12 +1083,11 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         amenities_html = "<h2>Amenities</h2><ul>" + "".join(
             f"<li>{html.escape(str(item))}</li>" for item in amenities if str(item).strip()
         ) + "</ul>"
+    # An amenities list alone is not the overview: no description, no body.
     body = "".join(part for part in (description_html, amenities_html) if part)
-    if body:
+    if description_html:
         fields["description"] = body
-    meta = generated_content.get("meta_description") or wix_content._seo_meta(
-        dev, wix_content.legacy_source_payload(dev, payload),
-    )
+    meta = generated_content.get("meta_description") or ""
     if meta:
         fields["metaDescription"] = str(meta)[:160]
 
@@ -1210,15 +1194,15 @@ def _field_mismatches(remote_item: dict, fields: dict) -> list[str]:
     """
     data = _item_data(remote_item or {})
     mismatched = []
-    for key in ("title",):
+    for key in ("title", "city", "currency"):
         if key not in fields:
             continue
         if str(data.get(key) or "").strip() != str(fields[key] or "").strip():
             mismatched.append(key)
-    # `builtArea` is a stable fact. `priceFrom`/`priceTo` are deliberately
-    # frozen until the source price moves, and `metaDescription` is an SEO field
-    # Wix does not always store on update; neither is a delivery gate.
-    for key in ("builtArea", "bedrooms", "bathrooms"):
+    # The row is written whole, so the numbers a buyer reads must be stored as
+    # sent. `metaDescription` is an SEO field Wix does not always store on
+    # update; it is not a delivery gate.
+    for key in ("priceFrom", "priceTo", "builtArea", "bedsFrom", "bedsTo", "baths"):
         if key not in fields:
             continue
         try:
@@ -2040,7 +2024,12 @@ def _read_linked_item(item_id: str, headers: dict, *,
     return item
 
 
-IDENTITY_FIELDS = ("slug", "city", "saleStatus", "currency")
+# What the site owns on a row: its address, its visibility and its editorial
+# flags. Everything else on a row is the record's, written whole from the
+# database on every update (owner, 2026-12-23: a row never keeps an old value
+# the record no longer states). `slug` is the URL, set once on create.
+SITE_OWNED_FIELDS = ("slug", "published", "featured", "publishedAt", "payloadId",
+                     "warning", "warningEs")
 
 
 def _fields_hash(fields: dict) -> str:
@@ -2049,161 +2038,45 @@ def _fields_hash(fields: dict) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-# Which public field a frozen content bundle owns. `_pinned_copy` protects prose
-# a writer produced for the live item from being replaced by a facts refresh; it
-# must not protect it from the copy that was explicitly reviewed and approved for
-# this revision. A key the bundle supplies is written; a key it does not supply
-# stays pinned.
-_CONTENT_OWNED_FIELDS = {
-    "summary": ("intro_html", "description_html"),
-    "description": ("description_html",),
-    "metaDescription": ("meta_description",),
-}
-
-
-def _content_owned(pin: dict, generated_content: dict | None) -> dict:
-    if not isinstance(generated_content, dict):
-        return pin
-    owned = set()
-    for field, keys in _CONTENT_OWNED_FIELDS.items():
-        if any(str(generated_content.get(key) or "").strip() for key in keys):
-            owned.add(field)
-    if not owned:
-        return pin
-    return {key: value for key, value in pin.items() if key not in owned}
-
-
-def _pinned_copy(live_data: dict, fields: dict) -> dict:
-    """Copy that is written by a writer, not by the facts.
-
-    `summary`, `description` and `metaDescription` are sentences. The live item
-    holds prose a writer produced for this listing; the catalog holds the
-    developer's raw description and a generated fallback. Measured 2026-12-02:
-    writing the catalog's version would replace the copy on 89 of the 138 live
-    items a sync can match. So on update the live prose stands, exactly as it does
-    for identity — a refresh may not silently rewrite what a reader is reading.
-    """
-    kept: dict = {}
-    for key in ("summary", "description", "metaDescription"):
-        live_value = live_data.get(key)
-        if isinstance(live_value, str) and live_value.strip():
-            kept[key] = live_value
-    return kept
-
-
-def _pinned_classification(live_data: dict) -> dict:
-    """Which property-type pages the listing belongs to.
-
-    `propertyTypes` is navigation, not a measurement: it decides which filters a
-    listing appears in. The collection has its own vocabulary (condo, penthouse,
-    beachfront, villa, house, studio, loft, commercial, land, townhouse) and the
-    CRM speaks another ("Casas", "Town", "Apartment"). Aliasing across the two is a
-    guess, and measured 2026-12-02 it would have moved 66 live items between
-    filters — Akasha's live `condo` would have become `house` although its own
-    summary calls it a condo development.
-    """
-    live_types = live_data.get("propertyTypes")
-    if isinstance(live_types, list) and live_types:
-        return {"propertyTypes": live_types}
-    return {}
-
-
-def _price_source_range(structured: dict, dev: dict) -> str:
-    """The source-stated range a published USD price was derived from.
-
-    Not the converted figure: that moves with the exchange rate. This is the
-    developer's own words, so it only changes when the sheet changes.
-    """
-    return " ".join(str(
-        structured.get("price_range") or dev.get("price_range") or ""
-    ).split())
-
-
-# Fields the catalogue facts own outright. When the facts omit one, the live
-# value is cleared rather than kept (see the merge in `sync_development`).
-# What an expired source's update writes when it has no approved publication
-# (D4): the price it can no longer stand behind, the notice and the confidence.
-EXPIRY_FIELDS = frozenset({
-    "notice", "noticeEs", "priceOnRequest", "priceShape", "priceFrom", "priceTo",
-    "priceNote", "priceHistory", "confidence", "confidenceReasons",
-    "confidenceReasonsEs",
+# What a live row whose source expired carries when it has no approved MCP
+# publication (D4): who and where it is, its photos, and the statement that it
+# expired. No unapproved fact and no prose reach the site, and nothing the
+# record no longer stands behind stays on it.
+WITHDRAWN_FIELDS = frozenset({
+    "title", "titleEs", "slug", "city", "neighbourhood", "saleStatus",
+    "propertyTypes", "currency", "pricePeriod", "address", "latitude",
+    "longitude", "heroImage", "gallery", "published",
+    "notice", "noticeEs", "priceOnRequest", "priceShape", "confidence",
+    "confidenceReasons", "confidenceReasonsEs",
 })
 
-_FACT_OWNED_CLEARABLE = (
-    "notice", "noticeEs", "priceNote", "priceFrom", "priceTo", "priceHistory",
-    "priceShape",
-    # A range that collapses to one value must clear its old upper bound;
-    # otherwise a live item keeps `bedsTo=3` beside `bedsFrom=5` and the page
-    # title reads "5-3 BR" (measured `baay`, `singular-dream`).
-    "bedsFrom", "bedsTo", "baths",
-    # The Spanish twins are written from the approved `es` bundle, so a revision
-    # whose copy gate withheld a Spanish block must clear the value the previous
-    # one wrote: a stale approved sentence is still not the current one.
-    "titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs",
-)
 
-# The Spanish twins exist on the Headless `Listings` collection only. The legacy
-# Editor map keeps its own field names, so clearing by these would name a column
-# the Editor collection may not have.
-_SPANISH_TWIN_FIELDS = frozenset(
-    {"titleEs", "summaryEs", "descriptionEs", "metaDescriptionEs"})
+def withdrawn_row(fields: dict) -> dict:
+    """The record's fields reduced to what a withdrawn row states."""
+    row = {key: value for key, value in fields.items() if key in WITHDRAWN_FIELDS}
+    if row.get("title") and not row.get("titleEs"):
+        # The listing name is the same noun in both languages.
+        row["titleEs"] = row["title"]
+    return row
 
 
-def _fact_owned_clearable() -> tuple:
-    """The fields this target's write clears when the facts no longer carry them."""
-    if config.WIX_HEADLESS_ENABLED:
-        return _FACT_OWNED_CLEARABLE
-    return tuple(key for key in _FACT_OWNED_CLEARABLE
-                 if key not in _SPANISH_TWIN_FIELDS)
-
-
-# How far a frozen live price may sit from today's figure before it is
-# rewritten; the same tolerance `susi_validate` checks a row against.
-PRICE_FREEZE_TOLERANCE = 0.05
-
-
-def _price_is_frozen(live_data: dict, pinned_source: str, source_range: str,
-                     resolved: dict | None = None) -> bool:
-    """Whether the live price must be kept rather than recomputed.
-
-    A price follows its source sheet, not the currency market. While the source
-    range is the one that produced the published figure, the published figure
-    stands — otherwise every sync rewrites 128 live prices as the rate drifts
-    (`docs/ARCHITECTURE.md` §5.3). The freeze absorbs drift, not error: a live
-    figure further than `PRICE_FREEZE_TOLERANCE` from today's price (a large
-    rate move, or a new sheet the range text does not show) is rewritten.
-    """
-    if live_data.get("priceFrom") in (None, ""):
-        return False
-    if not (bool(pinned_source) and pinned_source == source_range):
-        return False
-    if resolved is None:
-        return True
-    if str(live_data.get("currency") or "USD").upper() != str(
-            resolved.get("currency") or "USD").upper():
-        return False
-    for key in ("priceFrom", "priceTo"):
-        live, want = live_data.get(key), resolved.get(key)
-        if live in (None, "") and want in (None, ""):
-            continue
-        try:
-            live, want = float(live), float(want)
-        except (TypeError, ValueError):
-            return False
-        if want <= 0 or abs(live - want) > PRICE_FREEZE_TOLERANCE * want:
-            return False
-    return True
+def is_withdrawn(dev_slug: str) -> bool:
+    """A linked row with no approved publication whose source expired."""
+    return (db.get_latest_publication_revision(dev_slug, "mcp") is None
+            and expired_source_update(dev_slug))
 
 
 def _differs(live: object, candidate: object) -> bool:
     """Whether writing ``candidate`` would visibly change ``live``.
 
-    Numbers are compared with a tolerance so a stored 168644.05 is not a change
+    Numbers are compared with a relative tolerance so a stored 168644.05 is not a change
     against a recomputed 168644.0499; media objects and lists are compared by
     content, not identity, because the API returns fresh dicts on every read.
     """
     if isinstance(live, (int, float)) and isinstance(candidate, (int, float)):
-        return abs(float(live) - float(candidate)) > 0.5
+        # Relative, so a coordinate's fourth decimal is a change and a price's
+        # cents are not.
+        return abs(float(live) - float(candidate)) > 1e-4 * max(1.0, abs(float(candidate)))
     if isinstance(live, (dict, list)) or isinstance(candidate, (dict, list)):
         return _slim(live) != _slim(candidate)
     return live != candidate
@@ -2218,39 +2091,6 @@ def _slim(value: object) -> object:
         # derivable, and the API fills them in, so they are not a content change.
         return {key: value.get(key) for key in ("uri", "altText", "url") if value.get(key)}
     return value
-
-
-def _pinned_identity(item: dict | None, fields: dict, *,
-                     pinned: dict | None = None) -> dict:
-    """The identity/classification values an update must not recompute.
-
-    Measured 2026-12-02, against the 214 live Susi items: deriving these from the
-    catalog would have moved 9 URLs, flipped 13 categories, blanked 28 cities and
-    rewritten the price currency on every run (`docs/ARCHITECTURE.md`
-    §5.3). They are the target's decisions, not the catalog's facts, so an update
-    reads them from the remote item and a create writes them once.
-
-    Precedence: what the remote item already holds, then the pin recorded when the
-    link was created, then the catalog's value. A pin outranks the catalog so a
-    catalog edit cannot move a live URL; the remote item outranks both because it
-    is what the page is actually serving.
-    """
-    pinned = pinned or {}
-    remote = _item_data(item or {})
-    resolved: dict = {}
-    for field in IDENTITY_FIELDS:
-        remote_value = remote.get(field)
-        if remote_value not in (None, "", []):
-            resolved[field] = remote_value
-            continue
-        key = "sale_status" if field == "saleStatus" else field
-        pin = pinned.get(key) or pinned.get(field)
-        if pin not in (None, "", []):
-            resolved[field] = pin
-            continue
-        if fields.get(field) not in (None, "", []):
-            resolved[field] = fields[field]
-    return resolved
 
 
 def _pin_link_values(resolved: dict) -> dict:
@@ -2320,62 +2160,32 @@ def _require_pinned_remote_item(item: dict, expected_item_id: str) -> None:
         )
 
 
-def resolve_update(item, fields, payload, dev, stored, subject_kind,
-                   generated_content_override=None):
-    """Apply the non-catalog overrides to a proposed update and return the pair.
+def resolve_update(item, fields, payload=None, dev=None, stored=None,
+                   subject_kind=None, generated_content_override=None):
+    """The row an update writes: the record's fields, plus what the site owns.
 
-    Identity and classification are the target's decisions, not the catalog's:
-    the live item's values outrank the stored link pin, which outranks the
-    catalog. A unit's currency follows its own asking price, the live title and
-    protected copy are kept, and a frozen price is kept only while its source
-    range is unchanged. This is the exact resolution ``sync_development`` uses
-    on update, shared with the read-only Susi preview.
+    Returns ``(fields, kept)``: ``kept`` is the live row's own value of each
+    `SITE_OWNED_FIELDS` key. Nothing else on the live row survives the write.
+    The other arguments are accepted for the callers that still pass them.
     """
-    resolved_fields = dict(fields)
-    identity = _pinned_identity(item, resolved_fields, pinned=stored or {})
-    # A unit's asking price is a statement in the currency it names, not a
-    # converted catalogue figure: the price is the contract, so the pinned
-    # currency follows the price the row states.
-    identity.update(_price_currency_pin(payload, resolved_fields))
-    if item is not None:
-        remote_title = str(_item_data(item).get("title") or "").strip()
-        if remote_title:
-            identity["title"] = remote_title
-            # The live title is authoritative for a linked item (a legacy
-            # display name like "Namaste Bacalar" vs the catalog's "Namaste").
-            resolved_fields["title"] = remote_title
+    resolved = dict(fields)
+    kept: dict = {}
+    if item is None:
+        return resolved, kept
+    live = _item_data(item)
+    # `published: false` is a create default; an update keeps the live state.
+    resolved.pop("published", None)
+    for key in SITE_OWNED_FIELDS:
+        if key in live and live[key] not in (None, ""):
+            kept[key] = live[key]
+    return resolved, kept
 
-    live_data = _item_data(item or {})
-    # The publish state is the target's decision: an update must not publish a
-    # draft row the catalogue map defaults to hidden.
-    if item is not None and isinstance(live_data.get("published"), bool):
-        identity["published"] = live_data["published"]
-    elif item is not None:
-        # `published: false` is a create-only default; an update never hides
-        # a row whose publish state it cannot read.
-        resolved_fields.pop("published", None)
-    source_range = _price_source_range(payload.get("structured") or {}, dev)
-    # A freeze protects a price from exchange-rate drift; it never protects a
-    # price that freshness has withdrawn. Expired removes `priceFrom` from the
-    # fields, and an expired listing must not get its old figure back from the
-    # live item. A unit states its price in its own currency, so there is no
-    # rate to drift and nothing to freeze.
-    frozen = (subject_kind != "unit" and "priceFrom" in resolved_fields
-              and _price_is_frozen(
-                  live_data, str((stored or {}).get("pinned_price_source") or ""),
-                  source_range, resolved_fields,
-              ))
-    if frozen:
-        for key in ("priceFrom", "priceTo", "priceNote", "priceOnRequest"):
-            if key in live_data:
-                identity[key] = live_data[key]
-            else:
-                resolved_fields.pop(key, None)
-    if item is not None:
-        identity.update(_content_owned(_pinned_copy(live_data, resolved_fields),
-                                      generated_content_override))
-        identity.update(_pinned_classification(live_data))
-    return resolved_fields, identity
+
+def row_body(fields: dict, kept: dict) -> dict:
+    """The complete data an update sends: nothing is merged from the live row."""
+    body = dict(fields)
+    body.update(kept)
+    return body
 
 
 def set_listing_published(dev_slug: str, item_id: str, published: bool, *,
@@ -2480,13 +2290,12 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # (§5.7). The exception names the development so the caller publishes it from
     # ingestion instead of guessing.
     # An expired source with no approved publication can still say it expired
-    # (D4): the write is then limited to the fields the expiry owns, merged over
-    # the live row, so no unapproved fact reaches the site.
-    expiry_only = False
+    # (D4): its row is withdrawn (`withdrawn_row`), so no unapproved fact and no
+    # old prose stays on the site.
+    withdrawn = False
     if not payload_approved and payload_override is None:
-        if (db.get_latest_publication_revision(dev_slug, "mcp") is None
-                and expired_source_update(dev_slug)):
-            expiry_only = True
+        if is_withdrawn(dev_slug):
+            withdrawn = True
         elif db.get_latest_publication_revision(dev_slug, "mcp") is None:
             raise WixSyncError(
                 f"{dev_slug} has no approved MCP publication; publish its facts "
@@ -2520,7 +2329,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
     payload = _rental_payload(dev, payload)
     generated_content = (
         generated_content_override if isinstance(generated_content_override, dict)
-        else {} if expiry_only
+        else {} if withdrawn
         else wix_content.get_or_generate(dev, payload)
     )
     # Delivery is the projection of the payload the review authorised: a fact it
@@ -2543,10 +2352,14 @@ def sync_development(dev_slug: str, *, confirmation: str,
     # gallery instead of uploading it: the refusal must leave the held consumer
     # untouched, and a preview is still readable.
     held_dry_run = bool(hold) and dry_run
-    # An expired source cannot supply photos (its folder is gone); the write is
-    # a merge over the live item, so sending no gallery keeps the live one.
-    gallery = ([] if held_dry_run or expired_source_update(dev_slug)
-               else _gallery_items(dev, payload, headers))
+    # Photos come from the stored files, so an expired source keeps its own.
+    gallery = [] if held_dry_run else _gallery_items(dev, payload, headers)
+    if not held_dry_run and payload.get("gallery") and not gallery:
+        # The record has photos and none could be imported: an outage, not a
+        # listing without photos. The whole-row write would clear the live ones.
+        raise WixSyncError(
+            f"{dev_slug}: none of the record's photos could be imported; refusing "
+            "to write a row without them")
     if gallery:
         gallery_top, gallery_bottom = _split_wix_gallery(gallery)
         if config.WIX_HEADLESS_ENABLED:
@@ -2641,74 +2454,47 @@ def sync_development(dev_slug: str, *, confirmation: str,
             "refusing to write"
         )
     subject_kind = _payload_subject_kind(payload)
-    fields, identity = resolve_update(
-        item, fields, payload, dev, stored, subject_kind,
-        generated_content_override,
-    )
-    if expiry_only:
+    if withdrawn:
         if item is None:
             raise WixSyncError(
-                f"{dev_slug}: an expiry-only update needs the live item; refusing to create")
-        fields = {key: value for key, value in fields.items() if key in EXPIRY_FIELDS}
-        identity = {}
+                f"{dev_slug}: a withdrawn row needs the live item; refusing to create")
+        fields = withdrawn_row(fields)
+    fields, identity = resolve_update(item, fields)
     live_data = _item_data(item or {})
-    source_range = _price_source_range(payload.get("structured") or {}, dev)
+    if held_dry_run and isinstance(live_data.get("gallery"), list):
+        # A held dry run imports nothing; it reports the photos as unchanged
+        # rather than as cleared.
+        for key in ("heroImage", "gallery"):
+            if key in live_data:
+                fields.setdefault(key, live_data[key])
+    payload_source = ("withdrawn" if withdrawn else
+                      "approved_publication" if payload_approved
+                      else "extracted_on_read")
     if dry_run:
-        # Report what the facts would write, and separately what identity is
-        # deliberately kept, so neither hides the other.
+        body_data = row_body(fields, identity)
+        live_keys = {key for key in live_data if not key.startswith("_")}
         changes = {
-            key: {"live": live_data.get(key), "would_write": value}
-            for key, value in fields.items()
-            if key not in identity and _differs(live_data.get(key), value)
-        }
-        kept = {
-            key: {"live": live_data.get(key), "kept": value}
-            for key, value in identity.items()
-            if _differs(live_data.get(key), value)
+            key: {"live": live_data.get(key), "would_write": body_data.get(key)}
+            for key in sorted(live_keys | set(body_data))
+            if _differs(live_data.get(key), body_data.get(key))
         }
         return {
             "status": "dry_run",
             "action": "update" if item is not None else "create",
             "item_id": _item_id(item or {}),
             "changes": changes,
-            "kept": kept,
+            "cleared": sorted(key for key in live_keys - set(body_data)
+                              if live_data.get(key) not in (None, "", [], {})),
             "fields_written": len(fields),
             "identity_pinned": identity,
             "images_available": (len(payload.get("gallery") or [])
                                  if held_dry_run else len(gallery)),
-            "payload_source": ("expiry_only" if expiry_only else
-                               "approved_publication" if payload_approved
-                               else "extracted_on_read"),
+            "payload_source": payload_source,
         }
 
-    merged_fields = dict(live_data)
-    for system_key in ("_id", "_createdDate", "_updatedDate", "_owner", "_publishStatus", "_draftDate"):
-        merged_fields.pop(system_key, None)
-    merged_fields.update(fields)
-    # The write is a merge over the live item, so a field the facts no longer
-    # carry would keep its old value: a listing back to fresh would keep its
-    # notice, and an expired one its old `priceFrom` — which the site's price
-    # filters read. These are owned by the facts; absent means empty.
-    #
-    # A Spanish twin is cleared only when the live item actually carries one.
-    # There is nothing to clear otherwise, and a create must not send a null for
-    # a column it has no value for: `descriptionEs` is rich text, unlike the
-    # nullable English fields this loop already writes that way.
-    for owned in _fact_owned_clearable():
-        if owned in fields or (expiry_only and owned not in EXPIRY_FIELDS):
-            continue
-        if owned in _SPANISH_TWIN_FIELDS and not str(live_data.get(owned) or "").strip():
-            continue
-        merged_fields[owned] = None
-    # A field the review withheld is cleared like any other fact-owned field, even
-    # where it is not in the list above: a suppressed `builtArea` must not survive
-    # from the previous write because the map simply stopped emitting it.
-    for owned in _omitted_wix_fields(
-        omitted_fields, legacy=not config.WIX_HEADLESS_ENABLED,
-    ):
-        if owned not in fields and not expiry_only:
-            merged_fields[owned] = None
-    merged_fields.update(identity)
+    # The whole row: the record's fields and what the site owns. A field the
+    # record no longer states is absent, so the write removes it.
+    merged_fields = row_body(fields, identity)
     body = {"dataCollectionId": config.WIX_LISTINGS_COLLECTION, "dataItem": {"data": merged_fields}}
 
     if expected_item_id:
@@ -2803,7 +2589,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
         link_state="draft" if is_draft else "linked",
         last_sync_status="draft_saved" if is_draft else "succeeded",
         last_sync_error=None, last_synced_at=now,
-        pinned={**_pin_link_values(identity), "price_source": source_range},
+        pinned=_pin_link_values({**fields, **identity}),
     )
     # The receipt is what makes "what is Susi serving, and from which facts"
     # answerable without asking Wix (docs/ARCHITECTURE.md §5.1).
@@ -2824,4 +2610,4 @@ def sync_development(dev_slug: str, *, confirmation: str,
             "fields_written": len(fields), "images_imported_or_reused": len(gallery),
             "identity_pinned": _pin_link_values(identity),
             "receipt_id": (receipt or {}).get("id"),
-            "payload_source": "approved_publication" if payload_approved else "extracted_on_read"}
+            "payload_source": payload_source}
