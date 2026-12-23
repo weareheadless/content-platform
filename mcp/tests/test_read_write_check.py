@@ -191,8 +191,7 @@ class _ChatMock:
 
 class ReadWriteCheckTests(unittest.TestCase):
     def _run(self, mock_chat, inputs=None, ceiling=4000):
-        with patch.object(rwc.llm_chain, "chat", side_effect=mock_chat), \
-                patch.object(rwc.llm_chain, "output_ceiling", return_value=ceiling):
+        with patch.object(rwc.llm_chain, "chat", side_effect=mock_chat):
             return rwc.run("via-55", _inputs=inputs or make_inputs())
 
     def test_wrapped_decimal_quote_verifies_and_bad_quotes_drop(self):
@@ -462,7 +461,6 @@ class ReadWriteCheckTests(unittest.TestCase):
 
         mock = _ChatMock()
         with patch.object(rwc.llm_chain, "chat", side_effect=mock), \
-                patch.object(rwc.llm_chain, "output_ceiling", return_value=4000), \
                 patch.object(builtins, "open", side_effect=guarded_open), \
                 patch.object(io, "open", side_effect=guarded_io_open), \
                 patch.object(sqlite3, "connect", side_effect=forbidden_connect):
@@ -948,8 +946,7 @@ class ReadWriteCheckTests(unittest.TestCase):
             seen_payloads.append((dict(payload or {}), timeout))
             return original(messages=messages, payload=payload, timeout=timeout, **kwargs)
 
-        with patch.object(rwc.llm_chain, "chat", side_effect=capture), \
-                patch.object(rwc.llm_chain, "output_ceiling", return_value=1000):
+        with patch.object(rwc.llm_chain, "chat", side_effect=capture):
             result = rwc.run("via-55", _inputs=make_inputs())
         self.assertEqual(result["status"], "ok", result["errors"])
         self.assertGreaterEqual(len(seen_payloads), 3)

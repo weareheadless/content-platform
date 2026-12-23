@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""The provider chain falls back on budget, not on the provider."""
+"""The provider chain sends no output cap and moves on when a provider fails."""
 from __future__ import annotations
 
 import unittest
@@ -17,64 +17,51 @@ def _response(content: str):
     return response
 
 
-class OutputCeilingTest(unittest.TestCase):
+class ProviderChainTest(unittest.TestCase):
     def providers(self):
         return [llm_chain.Provider(
             name="gateway", base_url="https://gateway.test/v1",
             api_key="k", model="deepseek-v4.1-flash")]
 
-    def test_other_providers_are_not_retried_at_the_ceiling(self):
-        # 2026-12-20: on open-design the ceiling retry was a second billed empty
-        # answer; only opencode answers at a smaller budget.
-        calls = []
+    def test_no_output_cap_is_ever_sent(self):
+        # Owner decision 2026-12-23: reasoning counts against the cap, so a cap
+        # produced `finish: length` with no content. A caller's cap is dropped.
+        sent = []
 
         def post(url, json=None, **kwargs):
-            calls.append(json["max_tokens"])
-            return _response("")
+            sent.append(json)
+            return _response("ok")
 
-        provider = llm_chain.Provider(
-            name="open-design", base_url="https://gateway.test/v1",
-            api_key="k", model="deepseek-v4.1-flash")
         with mock.patch.object(llm_chain.requests, "post", side_effect=post):
-            with self.assertRaises(llm_chain.LLMUnavailable):
-                llm_chain.chat(messages=[{"role": "user", "content": "hi"}],
-                               payload={"max_tokens": 32000}, providers=[provider])
-        self.assertEqual(calls, [32000])
+            llm_chain.chat(messages=[{"role": "user", "content": "hi"}],
+                           payload={"max_tokens": 2400, "max_completion_tokens": 9,
+                                    "temperature": 0.1},
+                           providers=self.providers())
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("max_tokens", sent[0])
+        self.assertNotIn("max_completion_tokens", sent[0])
+        self.assertEqual(sent[0]["temperature"], 0.1)
 
-    def test_an_empty_answer_at_a_large_budget_is_retried_at_the_ceiling(self):
-        # Measured 2026-12-14: opencode answers at 4,000 and returns an empty
-        # body at 32,000 although the model's own limit is larger.
+    def test_an_empty_answer_moves_to_the_next_provider_without_a_retry(self):
         calls = []
 
         def post(url, json=None, **kwargs):
-            calls.append(json["max_tokens"])
-            return _response("ok" if json["max_tokens"] <= llm_chain.output_ceiling()
-                             else "")
+            calls.append(url)
+            return _response("" if "first" in url else "ok")
 
+        providers = [
+            llm_chain.Provider(name="opencode", base_url="https://first.test/v1",
+                               api_key="k", model="m"),
+            llm_chain.Provider(name="commandcode", base_url="https://second.test/v1",
+                               api_key="k", model="m"),
+        ]
         with mock.patch.object(llm_chain.requests, "post", side_effect=post):
             response, provider = llm_chain.chat(
                 messages=[{"role": "user", "content": "hi"}],
-                payload={"max_tokens": 32000}, providers=[llm_chain.Provider(
-                    name="opencode", base_url="https://gateway.test/v1",
-                    api_key="k", model="deepseek-v4.1-flash")])
-
-        self.assertEqual(provider.name, "opencode")
+                payload={"max_tokens": 32000}, providers=providers)
+        self.assertEqual(provider.name, "commandcode")
         self.assertEqual(llm_chain.content_of(response), "ok")
-        self.assertEqual(calls, [32000, llm_chain.output_ceiling()])
-
-    def test_a_budget_under_the_ceiling_is_not_retried(self):
-        calls = []
-
-        def post(url, json=None, **kwargs):
-            calls.append(json["max_tokens"])
-            return _response("")
-
-        with mock.patch.object(llm_chain.requests, "post", side_effect=post):
-            with self.assertRaises(llm_chain.LLMUnavailable):
-                llm_chain.chat(messages=[{"role": "user", "content": "hi"}],
-                               payload={"max_tokens": 1000},
-                               providers=self.providers())
-        self.assertEqual(calls, [1000])
+        self.assertEqual(len(calls), 2)
 
     def test_an_exhausted_provider_still_moves_to_the_next(self):
         second = llm_chain.Provider(

@@ -94,6 +94,10 @@ _EXHAUSTED_HINTS = (
 _EXHAUSTED_STATUS = {401, 402, 403, 404, 429}
 
 
+# Never sent to a provider: see `chat`.
+OUTPUT_CAP_KEYS = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
+
+
 class LLMUnavailable(RuntimeError):
     """Every provider in the chain refused; the reasons are all in the message."""
 
@@ -188,21 +192,6 @@ def available() -> bool:
     return bool(chain())
 
 
-def output_ceiling() -> int:
-    """The largest output budget a gateway here accepts before refusing.
-
-    Measured on 2026-12-14: opencode answers `deepseek-v4.1-flash` at 4,000
-    tokens and returns an empty body at 6,000, although the model's advertised
-    limit is far larger. A caller may ask for more; the transport falls back to
-    this ceiling rather than reporting the provider as exhausted.
-    """
-    try:
-        value = int(os.getenv("LLM_OUTPUT_CEILING", "4000"))
-    except ValueError:
-        value = 4000
-    return max(512, value)
-
-
 def is_exhausted(status: int, body: str) -> bool:
     text = (body or "").casefold()
     if any(hint in text for hint in _EXHAUSTED_HINTS):
@@ -271,12 +260,13 @@ def chat(
 ) -> tuple[dict, Provider]:
     """One chat completion, from the first provider that can answer.
 
-    A gateway can refuse a large `max_tokens` while answering the same prompt at
-    a smaller one (measured 2026-12-14: opencode answers at 4,000 and returns an
-    empty body at 6,000+ regardless of the model's own limit). An empty answer is
-    therefore retried once on the same provider at `LLM_OUTPUT_CEILING` before
-    the chain moves on — otherwise a working provider looks exhausted and a
-    caller that legitimately asks for 32k gets "no provider answered".
+    No output cap is ever sent (owner decision 2026-12-23). The model reasons
+    before it answers and the reasoning counts against `max_tokens`: measured
+    the same day, commandcode and opencode at 2,400 spent all of it on ~10k
+    characters of reasoning and returned `finish: length` with no content,
+    while the same prompt without a cap answered in full (~3,400 tokens). A
+    caller's `max_tokens` / `max_completion_tokens` is therefore dropped here,
+    and an empty answer moves the chain on instead of retrying at a smaller cap.
     """
     candidates = providers if providers is not None else chain()
     if not candidates:
@@ -284,19 +274,13 @@ def chat(
             "no LLM provider is configured; put OPENCODE / COMMANDCODE / OPENROUTER "
             f"keys in {os.getenv('LLM_KEYS_FILE', DEFAULT_KEYS_FILE)}"
         )
-    ceiling = output_ceiling()
     reasons: list[str] = []
     for provider in candidates:
-        body = dict(payload or {})
+        body = {key: value for key, value in (payload or {}).items()
+                if key not in OUTPUT_CAP_KEYS}
         body["model"] = provider.model
         body["messages"] = messages
         attempted = [body]
-        requested = body.get("max_tokens")
-        # Only opencode answers at a smaller budget after an empty one; on other
-        # providers the retry was a second billed empty answer (2026-12-20).
-        if (provider.name == "opencode" and isinstance(requested, int)
-                and requested > ceiling):
-            attempted.append({**body, "max_tokens": ceiling})
         for attempt in attempted:
             try:
                 response = requests.post(
@@ -342,14 +326,10 @@ def chat(
                     provider=provider, purpose=purpose, dev_slug=dev_slug,
                     ref=ref, ok=True, response=data)
                 return data, provider
-            # A 200 with nothing in it: the budget may be the reason, so try the
-            # ceiling once before treating the provider as unusable.
-            reasons.append(
-                f"{provider.name}: empty answer at {attempt.get('max_tokens')} tokens")
+            reasons.append(f"{provider.name}: empty answer")
             _log_model_call(
                 provider=provider, purpose=purpose, dev_slug=dev_slug,
-                ref=ref, ok=False, response=data,
-                error=f"empty answer at {attempt.get('max_tokens')} tokens")
+                ref=ref, ok=False, response=data, error="empty answer")
     raise LLMUnavailable("every provider in the chain refused:\n  " + "\n  ".join(reasons))
 
 
