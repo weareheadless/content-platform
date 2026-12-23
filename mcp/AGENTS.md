@@ -69,6 +69,11 @@ evidence that they describe the same unit.
 
 ## Run extraction
 
+Documents are read once per content version (plan §4.1): the scanner reads a
+new or changed file by itself, and a reader change never re-reads stored
+documents. Force extraction re-reads a development's documents and is paid
+work; use it only when the owner asks for that development.
+
 For a requested full extraction, use MCP Operations **Source documents → Force
 extraction**. This calls `operations_service.queue_extraction(slug)` and queues a
 durable `extract` job with `force_full` and `force_price`. The job worker runs
@@ -138,7 +143,7 @@ verification change. A provider outage defers the job with backoff; a failed
 flow (invalid output twice, no readable sources, rental) fails the job with no
 revision.
 
-**Price** comes only from the newest verified price list (plan §3, D1): no
+**Price** comes only from the newest verified price list (plan §5, D1): no
 current list publishes "Price on request" / "Precio a consultar" and never
 blocks; a list older than 90 days keeps its amount with a dated notice and caps
 confidence at medium; an expired source (D4) withdraws the price. Confidence is

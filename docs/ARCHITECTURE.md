@@ -66,7 +66,11 @@ On the host, `/MCP` and `/REAIupdate` are symlinks into the checkout at
 | Mon 08:00 | `launch_weekly_report.sh` | Weekly report and blog live data |
 | Mon 09:00 | `mcp/scripts/weekly_newsletter.sh` | HubSpot newsletter draft (`mcp_server.hubspot_newsletter`) |
 
-The Susi lane of the drip (§5.3) exists in `drip_job` but has no cron entry.
+The Susi lane of the drip (§5.3) runs at 10:40 (`launch_drip_live.sh
+susimacdonald`); it is paused until the plan's Phase 3. BrokerCenter discovery
+(`launch_basetotal_sync.sh`, Mon 06:00) and the Pulse wire (`generate_wire.py`)
+are on hold since 2026-12-21. `refresh_document_presence.py --apply` runs daily
+at 05:50, before the drips.
 
 ### 2.3 Data
 
@@ -79,7 +83,7 @@ The Susi lane of the drip (§5.3) exists in `drip_job` but has no cron entry.
 
 ## 3. The record
 
-The rules for what a fact is are in the plan (§3 "Rules for the record" and the
+The rules for what a fact is are in the plan (§5 "Rules for the record" and the
 owner decisions). In short: the AI reads one document at a time; code checks
 that every number it gives appears in that document; the newest current document
 wins; a removed document's figures leave the record; anything unstated is null
@@ -149,7 +153,7 @@ fingerprint and flow version without a model call. Recording the revision
 creates delivery obligations (Wix for a linked or first-time sale listing).
 
 Listing text never states prices, dates, availability or yields; those come
-from fields (plan §8 "Listing pages").
+from fields (plan §6 "Websites").
 
 ## 5. Delivery
 
@@ -176,7 +180,7 @@ a price/m² value (never a unit price) and an idempotent re-publish.
 ### 5.2 Costa Atlas: the daily drip
 
 `ingestion_projection.project_listing(slug, rev, site_id=…)` is the one
-projection both sites receive (field table: plan §8 "Delivery spec").
+projection both sites receive (field table: plan §6 "Websites").
 `drip_job.run` selects candidates (expired changes first, then recovery,
 changes, new; expired new rows last), dry-runs them in one batch through
 `ingestion_client`, and sends live only a byte-identical, clean dry-run
@@ -271,7 +275,7 @@ evidence; never derive it in the adapter.
   Webflow mirror is retired.
 - **Market intelligence** (sales progress, price position) is computed by MCP
   (`market_position.py`, `history_trend.py`) and shown on listings as numbers
-  only; the narrative lives on town pages (plan, "Market-intelligence track").
+  only; the narrative lives on town pages (plan §6, "Market figures").
 
 ## 7. Design rules
 
@@ -280,8 +284,11 @@ evidence; never derive it in the adapter.
 3. Never invent a fact: unstated is null with a reason, and lowers confidence.
 4. No synthetic unit prices.
 5. No model call in an adapter.
-6. Identity and classification are write-once on the destination.
+6. A destination row is written whole from the record; only the URL and the
+   site's own editorial fields are kept from it.
 7. LLMs read MCP, never a website copy.
+8. A document is read once per content version; a reader change never re-reads
+   stored documents. No output cap is sent to a model.
 
 ## 8. Glossary
 
