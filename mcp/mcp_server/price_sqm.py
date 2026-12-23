@@ -23,6 +23,7 @@ import logging
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
+from collections import Counter
 from statistics import median
 
 from . import (config, currency as currency_mod, db, extract_info, extractor,
@@ -43,7 +44,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-24"
+PRICE_READER_VERSION = "2026-12-25"
 
 # Namespace in `source_suppressions` for an explicitly reviewed corrupt price
 # reading. The key binds the suppression to the document content hash so a
@@ -266,15 +267,20 @@ def _plausible_per_sqm(value: float) -> bool:
 
 # The fields of one transcribed unit row, in the order the prompt asks for
 # them. A row is an array of these values; the older object form is still read.
+# The first five are always present (padded with null); ``currency`` and
+# ``seller`` (reader 2026-12-25) only when the answer gives them.
 UNIT_ROW_FIELDS = ("unit", "type", "price", "area_m2", "status")
+UNIT_ROW_EXTRA_FIELDS = ("currency", "seller")
+UNKNOWN_UNIT_CURRENCY = "unknown"
 
 
 def normalize_unit_rows(units) -> list[dict]:
     """Return transcribed unit rows as dicts, from either answer shape.
 
     The prompt asks for the compact array form
-    ``[unit, type, price, area_m2, status]``; an answer still in the older
-    object form is accepted unchanged. Anything that is neither is dropped.
+    ``[unit, type, price, area_m2, status, currency, seller]``; a 5-item row
+    (older readers) has no currency or seller, and an answer still in the
+    older object form is accepted unchanged. Anything else is dropped.
     """
     if not isinstance(units, (list, tuple)):
         return []
@@ -283,11 +289,106 @@ def normalize_unit_rows(units) -> list[dict]:
         if isinstance(unit, dict):
             rows.append(unit)
         elif isinstance(unit, (list, tuple)):
-            rows.append({
+            row = {
                 field: (unit[index] if index < len(unit) else None)
                 for index, field in enumerate(UNIT_ROW_FIELDS)
-            })
+            }
+            for offset, field in enumerate(UNIT_ROW_EXTRA_FIELDS):
+                index = len(UNIT_ROW_FIELDS) + offset
+                if index < len(unit):
+                    row[field] = unit[index]
+            rows.append(row)
     return rows
+
+
+def _is_resale(unit: dict) -> bool:
+    return str(unit.get("seller") or "").strip().lower() == "resale"
+
+
+def pricing_rows(units) -> list[dict]:
+    """The rows a list's own price is computed from.
+
+    A unit the reader marked as a resale by an owner ("Reventa") is not the
+    developer's price: when the list also prices units of the developer (or
+    units with no stated seller), the resale rows are left out of the ranges
+    and price/m². A list where every priced unit is a resale keeps them: that
+    is the only price the document states.
+    """
+    rows = normalize_unit_rows(units)
+    if not any(_is_resale(unit) for unit in rows):
+        return rows
+    if any(not _is_resale(unit) and _unit_price(unit.get("price")) is not None
+           for unit in rows):
+        return [unit for unit in rows if not _is_resale(unit)]
+    return rows
+
+
+def _unit_currency_word(value) -> str | None:
+    """A unit's stated currency: a code, ``"unknown"``, or None (not given).
+
+    None means the row carries no currency of its own, so its price is in the
+    document's currency. Any word that is not a supported code (the reader's
+    "unknown", or anything else) is unknown, and that price is held.
+    """
+    text = str(value or "").strip()
+    if not text or text.lower() in ("null", "none"):
+        return None
+    return _reader_currency(text) or UNKNOWN_UNIT_CURRENCY
+
+
+def unify_unit_currencies(result: dict, units: list[dict]) -> list[dict]:
+    """Express every priced unit in the list's currency, or hold its price.
+
+    The reader names the currency printed for each unit (plan §9: the AI
+    reads); code only converts, with ``currency.convert``. A unit in another
+    currency keeps its printed figure in ``printed_price``/``printed_currency``
+    and its ``price`` becomes the converted amount. A unit whose currency the
+    reader could not tell, or that cannot be converted, keeps its printed
+    figure and has no price (``price_held``), so it never feeds a range. When
+    the list's currency is unknown, the currency of most priced units is used.
+    """
+    named = Counter(
+        _reader_currency(unit.get("currency")) for unit in units
+        if _unit_price(unit.get("price")) is not None
+        and _reader_currency(unit.get("currency")))
+    target = _reader_currency(result.get("currency"))
+    if target is None and named:
+        target = named.most_common(1)[0][0]
+        result["currency"] = target
+    out: list[dict] = []
+    converted = held = 0
+    for unit in units:
+        price = _unit_price(unit.get("price"))
+        word = _unit_currency_word(unit.get("currency"))
+        if price is None or word is None or word == target:
+            out.append(unit)
+            continue
+        value = None
+        if word != UNKNOWN_UNIT_CURRENCY and target is not None:
+            value = currency_mod.convert(price, word, target)
+        if value is None:
+            reason = ("currency_unknown" if word == UNKNOWN_UNIT_CURRENCY
+                      or target is None else "currency_unconvertible")
+            out.append({**unit, "price": None, "printed_price": price,
+                        "printed_currency": None if word == UNKNOWN_UNIT_CURRENCY else word,
+                        "price_held": reason})
+            held += 1
+            continue
+        out.append({**unit, "price": round(value, 2), "printed_price": price,
+                    "printed_currency": word})
+        converted += 1
+    notes = []
+    if converted:
+        result["units_converted"] = converted
+        result["units_converted_rate_as_of"] = currency_mod.rate_as_of()
+        notes.append(f"{converted} unit price(s) converted to {target}")
+    if held:
+        result["units_price_held"] = held
+        notes.append(f"{held} unit price(s) held: currency not stated")
+    if notes:
+        prior = (result.get("notes") or "").strip()
+        result["notes"] = " | ".join([prior] + notes if prior else notes)
+    return out
 
 
 def price_sqm_from_units(units) -> tuple[dict[str, float], dict[str, int]]:
@@ -301,7 +402,7 @@ def price_sqm_from_units(units) -> tuple[dict[str, float], dict[str, int]]:
     Rows may be the compact array form or the older object form.
     """
     observations: dict[str, list[float]] = {}
-    for unit in normalize_unit_rows(units):
+    for unit in pricing_rows(units):
         unit_type = _canonical_unit_type(unit.get("type"))
         if unit_type is None or _status_is_unavailable(unit.get("status")):
             continue
@@ -350,7 +451,7 @@ def type_ranges_from_units(units) -> dict[str, dict]:
     legacy objects.
     """
     groups: dict[str, list[tuple[dict, float, float | None]]] = {}
-    for unit in normalize_unit_rows(units):
+    for unit in pricing_rows(units):
         if _status_is_unavailable(unit.get("status")):
             continue
         price = _unit_price(unit.get("price"))
@@ -1223,7 +1324,7 @@ Answer exactly these questions from this document:
    is transcribed with price null and area_m2 only when an area is printed for
    it. A unit that HAS a price and is marked sold or reserved is still wanted:
    its status is what excludes it from the computation.
-   Each row is a 5-item array: [unit, type, price, area_m2, status]
+   Each row is a 7-item array: [unit, type, price, area_m2, status, currency, seller]
    - unit: the unit label exactly as printed;
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
      "unknown". Use the document's own unit names, plan names and stated bedroom
@@ -1241,8 +1342,9 @@ Answer exactly these questions from this document:
      gives the n_bed type, even for a top-floor unit, unless the row itself is
      labelled penthouse/PH. When nothing printed tells
      the type, use "unknown" (the unit is still transcribed);
-   - price: the FULL LIST PRICE for that unit as a plain number in the document's
-     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
+   - price: the FULL LIST PRICE for that unit as a plain number, exactly as printed
+     in that unit's own currency (see currency below and NUMBER FORMATS in the
+     rules); never convert it. Null when the unit prints no price.
      When the document prints both a list price ("Precio de Lista") and an offer,
      promotion or discounted price, the LIST price is the price (owner decision
      2026-12-20); record the offer in "discounts";
@@ -1265,6 +1367,18 @@ Answer exactly these questions from this document:
      text, the status is null for those units and `status_needs_image` is true. A
      legend word (such as "VENDIDO") printed in the text states no unit's status by
      itself: never infer a unit's status from text that does not state it.
+   - currency: the currency of THAT unit's price, as the document prints it for
+     the unit's row, its price column header or its table ("MXN", "USD", "CAD",
+     "EUR"; "M.N." and "pesos" are MXN, "dólares" and "US$" are USD). When the
+     whole document prices in one currency, every row carries that currency.
+     When the document prints prices in more than one currency (for example
+     some rows marked "Mxn" in a "PRECIO USD" table) each row carries the one
+     printed for it. Use "unknown" when prices appear in more than one currency
+     and nothing printed says which one this unit's price is in;
+   - seller: "developer" when the row marks the unit as offered by the developer
+     ("Desarrollador", "Developer", "Preventa directa"), "resale" when it marks
+     the unit as a resale by an owner ("Reventa", "Resale", "Owner"), null when
+     the document does not say who sells it.
    Commercial premises (local comercial, retail space, office) and parking or storage
    units are not residential units: do not transcribe them.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
@@ -1298,7 +1412,8 @@ Return ONLY JSON:
   "currency_quote": "exact printed text that states the currency" or null,
   "units": [
     ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
-     number, number, "available|sold|reserved" or null]
+     number, number, "available|sold|reserved" or null,
+     "MXN|USD|CAD|EUR|unknown", "developer|resale" or null]
   ],
   "status_needs_image": true or false,
   "size_m2_min": number or null,
@@ -1325,7 +1440,9 @@ Rules:
   or promotion in "discounts" with its text.
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
-- Currency: put in "currency_quote" the exact printed text that states it (for
+- Currency: "currency" is the currency of the list's prices; when units are
+  priced in more than one currency, the currency of most priced units, and each
+  row carries its own. Put in "currency_quote" the exact printed text that states it (for
   example "MXN", "USD", "M.N.", "pesos", "dólares", "US$", "Precio (MXN)"). A bare
   "$" states no currency. When nothing printed states it, set "currency_quote"
   to null, give the currency the prices imply for this market (whole units
@@ -1638,7 +1755,7 @@ Answer exactly these questions from the pages:
    transcribed with price null and area_m2 only when an area is printed for it.
    A unit that HAS a price and is marked sold or reserved is still wanted: its
    status is what excludes it from the computation.
-   Each row is a 5-item array: [unit, type, price, area_m2, status]
+   Each row is a 7-item array: [unit, type, price, area_m2, status, currency, seller]
    - unit: the unit label exactly as printed;
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
      "unknown". Use the pages' own unit names, plan names and stated bedroom
@@ -1656,8 +1773,9 @@ Answer exactly these questions from the pages:
      gives the n_bed type, even for a top-floor unit, unless the row itself is
      labelled penthouse/PH. When nothing printed tells
      the type, use "unknown" (the unit is still transcribed);
-   - price: the FULL LIST PRICE for that unit as a plain number in the document's
-     currency (see NUMBER FORMATS in the rules), or null when the unit prints no price.
+   - price: the FULL LIST PRICE for that unit as a plain number, exactly as printed
+     in that unit's own currency (see currency below and NUMBER FORMATS in the
+     rules); never convert it. Null when the unit prints no price.
      When the document prints both a list price ("Precio de Lista") and an offer,
      promotion or discounted price, the LIST price is the price (owner decision
      2026-12-20); record the offer in "discounts";
@@ -1678,6 +1796,18 @@ Answer exactly these questions from the pages:
      the status is null (never guessed).
      A legend word (such as "VENDIDO") printed away from a unit states no unit's
      status by itself: look at the unit's own cell or row.
+   - currency: the currency of THAT unit's price, as the document prints it for
+     the unit's row, its price column header or its table ("MXN", "USD", "CAD",
+     "EUR"; "M.N." and "pesos" are MXN, "dólares" and "US$" are USD). When the
+     whole document prices in one currency, every row carries that currency.
+     When the document prints prices in more than one currency (for example
+     some rows marked "Mxn" in a "PRECIO USD" table) each row carries the one
+     printed for it. Use "unknown" when prices appear in more than one currency
+     and nothing printed says which one this unit's price is in;
+   - seller: "developer" when the row marks the unit as offered by the developer
+     ("Desarrollador", "Developer", "Preventa directa"), "resale" when it marks
+     the unit as a resale by an owner ("Reventa", "Resale", "Owner"), null when
+     the document does not say who sells it.
    Commercial premises (local comercial, retail space, office) and parking or storage
    units are not residential units: do not transcribe them.
    Transcribe rows only: do not summarise, average, choose a typical unit, or return a
@@ -1708,7 +1838,8 @@ Return ONLY JSON:
   "currency_quote": "exact printed text that states the currency" or null,
   "units": [
     ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
-     number, number, "available|sold|reserved" or null]
+     number, number, "available|sold|reserved" or null,
+     "MXN|USD|CAD|EUR|unknown", "developer|resale" or null]
   ],
   "status_needs_image": true or false,
   "size_m2_min": number or null,
@@ -1735,7 +1866,9 @@ Rules:
   or promotion in "discounts" with its text.
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
-- Currency: put in "currency_quote" the exact printed text that states it (for
+- Currency: "currency" is the currency of the list's prices; when units are
+  priced in more than one currency, the currency of most priced units, and each
+  row carries its own. Put in "currency_quote" the exact printed text that states it (for
   example "MXN", "USD", "M.N.", "pesos", "dólares", "US$", "Precio (MXN)"). A bare
   "$" states no currency. When nothing printed states it, set "currency_quote"
   to null, give the currency the prices imply for this market (whole units
@@ -3233,6 +3366,9 @@ def encode_type_ranges(data: dict | None) -> str | None:
             envelope[key] = data[key]
     if isinstance(data.get("extras_unverified"), dict) and data["extras_unverified"]:
         envelope["extras_unverified"] = data["extras_unverified"]
+    for key in ("units_converted", "units_converted_rate_as_of", "units_price_held"):
+        if data.get(key):
+            envelope[key] = data[key]
     if data.get("status_needs_image") is True:
         # The statuses are colour-only and no image read supplied them: the
         # sold/reserved split of this list is unproven.
@@ -3269,6 +3405,9 @@ def _apply_transcribed_units(result: dict, *, source_text: str | None,
     units = normalize_unit_rows(result.get("units"))
     if source_text is not None:
         units = _units_substantiated_by_text(units, source_text)
+    # The printed figures are checked above; only then does code convert a
+    # unit priced in another currency (or hold one whose currency is unknown).
+    units = unify_unit_currencies(result, units)
     values, counts = price_sqm_from_units(units)
     result["type_ranges"] = type_ranges_from_units(units)
     # Printed extras are stored beside the rows and never feed any figure above.
@@ -3884,6 +4023,12 @@ def apply_reader_currency(result: dict, dev_slug: str,
     """
     reader = _reader_currency(result.get("currency"))
     pps = result.get("price_per_sqm") or {}
+    if reader and (result.get("units_converted") or result.get("units_price_held")):
+        # The unit prices were converted into (or held against) this currency:
+        # another document's currency cannot relabel them.
+        _, warning = resolve_currency(dev_slug, drive_file_id, reader, pps)
+        result["currency"] = reader
+        return warning
     if result.get("currency_basis") == "printed" and reader:
         _, warning = resolve_currency(dev_slug, drive_file_id, reader, pps)
         result["currency"] = reader

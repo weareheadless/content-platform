@@ -175,6 +175,17 @@ reader maps the document's own names to these types.
   figure, a preference for USD lists, or a figure stored by an earlier run.
 - Commercial units, parking, storage and land for condo use are not
   residential; the reader excludes them.
+- **Each unit has its own currency and seller** (owner 2026-12-23, reader
+  `2026-12-25`). A list can price some rows in another currency (residencia:
+  "Reventa Mxn" rows in a "PRECIO USD" table). The reader gives each row the
+  currency printed for it, and "unknown" when the list mixes currencies and
+  nothing says which one a row is in. Code converts a row in another currency
+  into the list's currency with `currency.convert` and keeps the printed figure
+  (`printed_price`, `printed_currency`); an unknown or unconvertible row keeps
+  its printed figure, has no price (`price_held`) and never feeds a range. The
+  reader also marks a row "developer" or "resale" when the list says who sells
+  it. Resale rows stay out of the list's price when the list also prices the
+  developer's own units.
 
 **D1 Currency is never a blocker** (owner 2026-12-22). The record keeps each
 price in the currency its list prints; a currency the list does not print is

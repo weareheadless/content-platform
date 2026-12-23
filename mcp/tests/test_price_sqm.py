@@ -675,7 +675,7 @@ class UnitRowShapeTest(unittest.TestCase):
 
         prompt = prompts[0]
         self.assertIn("transcribe EVERY unit that prints a list price", prompt)
-        self.assertIn("[unit, type, price, area_m2, status]", prompt)
+        self.assertIn("[unit, type, price, area_m2, status, currency, seller]", prompt)
         self.assertIn(
             '["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa"',
             prompt)
@@ -683,6 +683,79 @@ class UnitRowShapeTest(unittest.TestCase):
         # No per-row objects, and no request to transcribe unpriced units.
         self.assertNotIn('"unit":', prompt)
         self.assertNotIn("every unit row you can read", prompt)
+
+
+class UnitCurrencyAndSellerTest(unittest.TestCase):
+    """Reader 2026-12-25: each row names its own currency and seller."""
+
+    TEXT = (
+        "| No. | TIPO | TOTAL M2 | PRECIO USD | STATUS |\n"
+        "| 102 | 1 Bedroom | 48.67 | $209,088 Desarrollador | DISPONIBLE |\n"
+        "| 103 | 1 Bedroom | 50.00 | $215,000 Desarrollador | DISPONIBLE |\n"
+        "| 204 | 1 Bedroom | 48.67 | Reventa Mxn | $3,650,000 | DISPONIBLE |\n"
+        "| 301 | 2 Bedroom | 66.80 | $326,177 | DISPONIBLE |\n"
+        "| 302 | 2 Bedroom | 70.00 | $7,000,000 | DISPONIBLE |\n"
+    )
+
+    def _read(self, units, currency="USD"):
+        result = {"currency": currency, "currency_quote": "PRECIO USD",
+                  "units": units, "notes": "Mixed USD and MXN prices"}
+        with mock.patch.object(price_sqm.currency_mod, "_load_rates",
+                               return_value={"MXN": 20.0}):
+            return price_sqm._apply_transcribed_units(
+                result, source_text=self.TEXT, vision=False)
+
+    def test_a_row_in_another_currency_is_converted_and_keeps_its_printed_figure(self):
+        result = self._read([
+            ["301", "2_bed", 326177, 66.8, "available", "USD", None],
+            ["302", "2_bed", 7000000, 70.0, "available", "MXN", None],
+        ])
+        row = [u for u in result["units"] if u["unit"] == "302"][0]
+        self.assertEqual(row["price"], 350000.0)
+        self.assertEqual(row["printed_price"], 7000000)
+        self.assertEqual(row["printed_currency"], "MXN")
+        self.assertEqual(result["type_ranges"]["2_bed"]["max_price"], 350000.0)
+        self.assertEqual(result["units_converted"], 1)
+        self.assertEqual(result["currency"], "USD")
+
+    def test_a_row_whose_currency_is_unknown_never_feeds_the_range(self):
+        result = self._read([
+            ["301", "2_bed", 326177, 66.8, "available", "USD", None],
+            ["302", "2_bed", 7000000, 70.0, "available", "unknown", None],
+        ])
+        row = [u for u in result["units"] if u["unit"] == "302"][0]
+        self.assertIsNone(row["price"])
+        self.assertEqual(row["price_held"], "currency_unknown")
+        self.assertEqual(result["type_ranges"]["2_bed"]["max_price"], 326177)
+        self.assertEqual(result["type_ranges"]["2_bed"]["units_priced"], 1)
+
+    def test_resale_rows_stay_out_of_the_developer_price(self):
+        result = self._read([
+            ["102", "1_bed", 209088, 48.67, "available", "USD", "developer"],
+            ["103", "1_bed", 215000, 50.0, "available", "USD", "developer"],
+            ["204", "1_bed", 3650000, 48.67, "available", "MXN", "resale"],
+        ])
+        one_bed = result["type_ranges"]["1_bed"]
+        self.assertEqual((one_bed["min_price"], one_bed["max_price"]), (209088, 215000))
+        self.assertEqual(one_bed["units_priced"], 2)
+        self.assertTrue(4000 < result["price_per_sqm"]["1_bed"] < 4400)
+
+    def test_a_list_of_only_resales_keeps_its_prices(self):
+        rows = [{"unit": "204", "type": "1_bed", "price": 182500.0,
+                 "area_m2": 48.67, "status": "available", "seller": "resale"}]
+        self.assertEqual(price_sqm.type_ranges_from_units(rows)["1_bed"]["units_priced"], 1)
+
+    def test_a_five_item_row_still_reads_without_currency_or_seller(self):
+        row = price_sqm.normalize_unit_rows([["A1", "studio", 100000, 40, None]])[0]
+        self.assertEqual(set(row), {"unit", "type", "price", "area_m2", "status"})
+
+    def test_converted_units_keep_the_readers_currency_at_store_time(self):
+        result = {"currency": "USD", "currency_basis": "inferred",
+                  "units_converted": 1, "price_per_sqm": {"1_bed": 4300}}
+        with mock.patch.object(price_sqm.extract_info, "get_extraction",
+                               return_value={"data": {"currency": "MXN"}}):
+            price_sqm.apply_reader_currency(result, "dev", "file")
+        self.assertEqual(result["currency"], "USD")
 
 
 class ExtractPriceRangeFromPricesTest(unittest.TestCase):
