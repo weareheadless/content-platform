@@ -823,7 +823,7 @@ _SUSI_TEXT_FIELDS = ("summary", "description", "metaDescription",
 def _susi_row_findings(slug, remote_data):
     """`susi_validate.check_row` for a live row; a row that cannot be checked
     counts as one with findings."""
-    from . import susi_validate
+    from . import susi_validate, wix_service
 
     dev = db.get_development(slug)
     if not dev:
@@ -834,7 +834,14 @@ def _susi_row_findings(slug, remote_data):
         return [f"validation failed: {exc.__class__.__name__}: {exc}"]
     # `city` is written once on create and never by an update, so a write
     # cannot fix it; it alone must not pick the row every day.
-    return [f for f in findings if not f.startswith("city:")]
+    findings = [f for f in findings if not f.startswith("city:")]
+    if db.get_latest_publication_revision(slug, "mcp") is None:
+        # With no approved publication the write is limited to the fields an
+        # expired source owns (`wix_service.EXPIRY_FIELDS`, D4): prose and
+        # other facts cannot change, so only those findings select the row.
+        findings = [f for f in findings
+                    if f.split(":", 1)[0] in wix_service.EXPIRY_FIELDS]
+    return findings
 
 
 def _susi_text_view(remote_data):

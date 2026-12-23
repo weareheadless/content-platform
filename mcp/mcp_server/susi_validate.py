@@ -22,6 +22,7 @@ from __future__ import annotations
 import html
 import re
 import time
+import unicodedata
 
 from . import catalog, currency, site_text
 
@@ -244,8 +245,14 @@ def check_live(remote: dict, *, base_url: str = SITE_BASE_URL, get=None) -> list
         if response.status_code != 200:
             findings.append(f"{path}: HTTP {response.status_code}")
             continue
-        body = html.unescape(response.text or "")
-        title = plain(remote.get(title_key) or remote.get("title"))
+        # The page names no charset, so `requests` would decode it as Latin-1
+        # and no accented title ("TAO Náutico") would ever match.
+        raw = getattr(response, "content", None)
+        text = (raw.decode("utf-8", "replace") if isinstance(raw, bytes)
+                else response.text or "")
+        body = unicodedata.normalize("NFC", html.unescape(text))
+        title = unicodedata.normalize(
+            "NFC", plain(remote.get(title_key) or remote.get("title")))
         if title and title not in body:
             findings.append(f"{path}: title {title!r} not on the page")
         if price is not None and f"{int(round(price)):,}" not in body:

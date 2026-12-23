@@ -109,6 +109,17 @@ class CheckLiveTest(unittest.TestCase):
         ])
         self.assertTrue(all(redirects is False for _, redirects in calls))
 
+    def test_an_accented_title_matches_a_utf8_page_without_a_charset(self):
+        page = "<h1>TAO Náutico</h1> $153,812 c85a8a_abc~mv2.webp".encode("utf-8")
+
+        class Raw(_Response):
+            def __init__(self):
+                super().__init__(200, page.decode("latin-1"))
+                self.content = page
+
+        row = _row(title="TAO Náutico", titleEs="TAO Náutico")
+        self.assertEqual(susi_validate.check_live(row, get=lambda url, **k: Raw()), [])
+
     def test_a_redirect_or_missing_price_is_a_finding(self):
         def get(url, **kwargs):
             return _Response(301) if "/es/" in url else _Response(200, "<h1>Kolmena</h1>")

@@ -716,10 +716,27 @@ class SusiDripLaneTests(unittest.TestCase):
         self.add_link("stale", "item-stale")
         self.row_findings = {"stale": ["description: states a year ('2026')"]}
         remote = {"id": "item-stale", "data": {"slug": "stale---tulum", "published": True}}
-        report = self.run_lane(limits={"change": 1, "new": 0, "recovery": 0},
-                               remote_items=[remote])
+        with mock.patch.object(db, "get_latest_publication_revision",
+                               return_value={"revision": 1}):
+            report = self.run_lane(limits={"change": 1, "new": 0, "recovery": 0},
+                                   remote_items=[remote])
         self.assertEqual([(i["slug"], i["class"]) for i in report["items"]],
                          [("stale", "change")])
+
+    def test_without_a_publication_only_expiry_findings_select_a_row(self):
+        # The write is then limited to EXPIRY_FIELDS (D4): prose it cannot
+        # change must not pick the row every day.
+        self.add_dev("legacy")
+        self.add_link("legacy", "item-legacy")
+        remote = {"id": "item-legacy", "data": {"slug": "legacy---tulum", "published": True}}
+        self.row_findings = {"legacy": ["description: states a year ('2026')",
+                                        "city: row 'tulum', record 'tankah'"]}
+        with mock.patch.object(db, "get_latest_publication_revision", return_value=None):
+            self.assertEqual(drip_job._susi_row_findings("legacy", {}), [])
+            self.row_findings["legacy"].append(
+                "priceOnRequest: row says False, record says True")
+            self.assertEqual(drip_job._susi_row_findings("legacy", {}),
+                             ["priceOnRequest: row says False, record says True"])
 
     def test_failing_prose_is_replaced_as_a_set(self):
         self.add_dev("legacy")
