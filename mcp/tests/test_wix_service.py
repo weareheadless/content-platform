@@ -1020,6 +1020,13 @@ class AutomaticWixUpdateTest(unittest.TestCase):
             return_value={"mapping_state": "verified", "folder_kind": "development_root"}))
         self.stack.enter_context(mock.patch.object(
             wix_service.db, "get_documents", return_value=[]))
+        # A current source: these cases pin the update contract, not expiry
+        # (any expired listing takes the D4 expiry write).
+        self.stack.enter_context(mock.patch.object(
+            wix_service.freshness_module, "state_for",
+            return_value={"state": wix_service.freshness_module.FRESH, "as_of": "2026-12-01",
+                          "verdict_allowed": True, "text": "Prices current.",
+                          "text_es": "Precios vigentes."}))
         self.stack.enter_context(mock.patch.object(
             wix_service.catalog, "build_payload", return_value=dict(self.PAYLOAD)))
         self.generate = self.stack.enter_context(mock.patch.object(

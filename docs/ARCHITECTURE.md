@@ -122,7 +122,9 @@ notice and confidence follow it together:
   cambiado") and confidence is at most medium.
 - `expired`: no dated evidence, or the source is gone. A Drive folder that
   fails three consecutive scans (`drive_scan_state.source_health='unreachable'`)
-  or that left the root crawl is expired (D4). No price is asserted;
+  or that left the root crawl is expired (D4), and so is a file-imported
+  development whose every stored document Drive now refuses
+  (`scripts/refresh_document_presence.py`, daily). No price is asserted;
   descriptive facts stay. The first complete scan reverses it.
 
 With no current price list a listing publishes as "Price on request" /
@@ -210,8 +212,9 @@ renders nothing and is not a target.
   existing prose as a set when that prose states a price, a currency, a year,
   availability, delivery or a yield, or its Spanish twin is the English text
   (`susi_validate.prose_findings`; owner, 2026-12-23). Other prose is kept.
-- **Expired source** (D4): a live row is updated even without a publication,
-  limited to `wix_service.EXPIRY_FIELDS` (price, notice, confidence).
+- **Expired source** (D4): any expired live row is updated even without a
+  mapping or a publication, limited to `wix_service.EXPIRY_FIELDS` (price,
+  notice, confidence) when it has no publication.
 - **Go-live** (owner, 2026-12-23): a new row is created `published: false`.
   After the write the drip reads it back and checks it against the record
   (`susi_validate.check_row`: price, notice, city, both languages, prose rules,

@@ -1267,10 +1267,15 @@ def sync_blockers(dev_slug: str) -> list[str]:
 
 
 def expired_source_update(dev_slug: str) -> bool:
-    """An existing live listing whose source has expired (`freshness`, D4)."""
+    """An existing live listing whose source has expired (`freshness`, D4).
+
+    Any expiry counts, not only a folder that 404s: a source that no longer
+    shares its documents, or one that never gave us a dated price list, is a
+    listing the site must call expired, and that statement cannot wait for a
+    mapping or a publication that will not come (owner, 2026-12-23).
+    """
     state = freshness_module.state_for(dev_slug)
-    if not (state.get("state") == freshness_module.EXPIRED
-            and state.get("source_state") in {"stale", "unreachable"}):
+    if state.get("state") != freshness_module.EXPIRED:
         return False
     link = db.get_wix_link(dev_slug)
     return bool(link and is_listing_target(link)

@@ -6234,7 +6234,8 @@ def mark_development_source_stale(slug: str, *, reason: str, as_of: str | None,
     return {"changed": True, "data_state": "frozen", "reason": reason}
 
 
-def mark_development_source_present(slug: str) -> dict:
+def mark_development_source_present(slug: str, *,
+                                    reason: str = "shared again in the latest crawl") -> dict:
     """Record that a development's source is sharing again, and unfreeze it."""
     now = _now()
     with transaction() as conn:
@@ -6255,7 +6256,7 @@ def mark_development_source_present(slug: str) -> dict:
                ON CONFLICT(dev_slug) DO UPDATE SET
                  state=excluded.state, reason=excluded.reason, as_of=excluded.as_of,
                  updated_at=excluded.updated_at""",
-            (slug, "present", "shared again in the latest crawl", now,
+            (slug, "present", reason, now,
              str(conn.execute("SELECT COALESCE(canonical_source, source, '') FROM developments WHERE slug=?",
                               (slug,)).fetchone()[0] or ""), now),
         )

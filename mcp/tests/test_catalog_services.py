@@ -236,6 +236,77 @@ class ExpiredSourceSyncTest(_CatalogDbTest):
             self.assertFalse(wix_service.expired_source_update("gone-new"))
             self.assertTrue(wix_service.sync_blockers("gone-new"))
 
+    def test_a_linked_listing_with_no_dated_evidence_is_expired_on_the_site(self):
+        # No price list or brochure we can date is expired too (owner,
+        # 2026-12-23): the site must say so even without a mapping.
+        from mcp_server import config, wix_service
+        self.add_dev("bare", lifecycle_state="active")
+        db.save_wix_link("bare", site_id=config.WIX_LISTINGS_SITE_ID,
+                         collection_id=config.WIX_LISTINGS_COLLECTION, item_id="i3")
+        with mock.patch.object(wix_service, "missing_configuration", return_value=[]):
+            self.assertTrue(wix_service.expired_source_update("bare"))
+            self.assertEqual(wix_service.sync_blockers("bare"), [])
+
+    def _doc(self, slug, file_id, when="2026-08-22T22:10:00Z"):
+        db.get_conn().execute(
+            "INSERT INTO documents (dev_slug, drive_file_id, drive_name, doc_type, "
+            "modified_time, created_at) VALUES (?,?,'P.pdf','price_list',?,?)",
+            (slug, file_id, when, when))
+
+    def _service(self, answers):
+        class Error(Exception):
+            def __init__(self, status):
+                self.resp = type("R", (), {"status": status})()
+
+        class Files:
+            def get(self, fileId, **kwargs):
+                answer = answers[fileId]
+
+                class Call:
+                    def execute(self_inner):
+                        if isinstance(answer, int):
+                            raise Error(answer)
+                        return answer
+                return Call()
+
+        return type("S", (), {"files": lambda self: Files()})()
+
+    def test_a_file_imported_development_whose_documents_404_expires(self):
+        from mcp_server import freshness, source_presence
+        self.add_dev("filed", lifecycle_state="active")
+        self.add_dev("shared", lifecycle_state="active")
+        self.add_dev("foldered", lifecycle_state="active", drive_folder_id="folder-9")
+        self._doc("filed", "f1"); self._doc("filed", "f2")
+        self._doc("shared", "s1"); self._doc("shared", "s2")
+        self._doc("foldered", "g1")
+        service = self._service({"f1": 404, "f2": 403, "s1": 404,
+                                 "s2": {"id": "s2", "trashed": False}, "g1": 404})
+        self.assertEqual(freshness.state_for("filed")["state"], freshness.STALE)
+        result = source_presence.refresh_from_documents(service=service)
+        self.assertEqual(result["stale"], ["filed"])
+        self.assertEqual(result["present"], ["shared"])
+        state = freshness.state_for("filed")
+        self.assertEqual((state["state"], state["source_state"]),
+                         (freshness.EXPIRED, "stale"))
+        # A folder scan owns "foldered"; one document still served is presence.
+        self.assertNotEqual(freshness.state_for("shared")["state"], freshness.EXPIRED)
+        self.assertNotEqual(freshness.state_for("foldered")["state"], freshness.EXPIRED)
+
+        recovered = source_presence.refresh_from_documents(
+            service=self._service({"f1": {"id": "f1"}, "f2": 404, "s1": 404,
+                                   "s2": {"id": "s2"}, "g1": 404}))
+        self.assertEqual(recovered["recovered"], ["filed"])
+        self.assertEqual(db.get_development_source_state("filed")["state"], "present")
+
+    def test_an_unclear_drive_answer_changes_nothing(self):
+        from mcp_server import source_presence
+        self.add_dev("quiet", lifecycle_state="active")
+        self._doc("quiet", "q1"); self._doc("quiet", "q2")
+        result = source_presence.refresh_from_documents(
+            service=self._service({"q1": 404, "q2": 500}))
+        self.assertEqual(result["unknown"], ["quiet"])
+        self.assertIsNone(db.get_development_source_state("quiet"))
+
     def test_a_healthy_linked_listing_keeps_its_blockers(self):
         from mcp_server import config, wix_service
         self.add_dev("here", lifecycle_state="active")

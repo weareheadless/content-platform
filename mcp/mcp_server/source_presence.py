@@ -162,6 +162,85 @@ def refresh_from_root(root_slugs: set[str], *, as_of: str | None = None,
     }
 
 
+DOCUMENTS_GONE = "its documents are no longer shared in Drive"
+
+
+def _own_folder(development: dict) -> bool:
+    """Whether a folder scan of its own reports this development's presence."""
+    if str(development.get("drive_folder_id") or development.get("drive_url") or "").strip():
+        return True
+    return db.get_current_drive_mapping(str(development["slug"])) is not None
+
+
+def document_shared(file_id: str, *, service) -> bool | None:
+    """True when Drive still serves the file to us, False when it answers 403/404
+    or the file is trashed (the developer stopped sharing it, D4), None when the
+    answer says nothing (a network error, quota)."""
+    try:
+        meta = service.files().get(fileId=file_id, fields="id,trashed",
+                                   supportsAllDrives=True).execute()
+    except Exception as exc:  # noqa: BLE001 - the status decides, not the type
+        status = str(getattr(getattr(exc, "resp", None), "status", "") or "")
+        return False if status in {"403", "404"} else None
+    return not bool(meta.get("trashed"))
+
+
+def refresh_from_documents(*, service=None, slugs: set[str] | None = None,
+                           dry_run: bool = False) -> dict:
+    """Presence for developments no folder scan and no root crawl reaches.
+
+    A development imported file by file (`dev_data`, `sub_development`) has no
+    folder of its own, so nothing ever re-checked whether its documents are still
+    shared, and a file the developer withdrew kept counting as dated evidence.
+    Each stored document is asked for by id: when Drive refuses every one of
+    them, the source stopped sharing and the development is `stale`, the same
+    route as a folder that 404s (owner D4, 2026-12-22) — the page says so and
+    the price is withdrawn. One document still served is presence, and a stale
+    mark this check made is lifted. An answer that says nothing changes nothing.
+    """
+    if service is None:
+        from . import drive
+        service = drive.get_drive_service()
+    stale, present, recovered, unknown = [], [], [], []
+    conn = db.get_conn()
+    for row in conn.execute(
+        "SELECT slug, source, canonical_source, drive_folder_id, drive_url, lifecycle_state "
+        "FROM developments ORDER BY slug"
+    ).fetchall():
+        development = dict(row)
+        slug = str(development["slug"])
+        if slugs is not None and slug not in slugs:
+            continue
+        if (development.get("lifecycle_state") or "active") == "archived":
+            continue
+        if root_sourced(development) or _own_folder(development):
+            continue
+        file_ids = [r[0] for r in conn.execute(
+            "SELECT drive_file_id FROM documents WHERE dev_slug=? AND drive_file_id IS NOT NULL",
+            (slug,)).fetchall()]
+        if not file_ids:
+            continue
+        answers = [document_shared(file_id, service=service) for file_id in file_ids]
+        current = db.get_development_source_state(slug) or {}
+        if any(answer is True for answer in answers):
+            present.append(slug)
+            if current.get("state") == STALE and current.get("reason") == DOCUMENTS_GONE:
+                recovered.append(slug)
+                if not dry_run:
+                    db.mark_development_source_present(
+                        slug, reason="its documents are shared in Drive again")
+        elif all(answer is False for answer in answers):
+            stale.append(slug)
+            if not dry_run and current.get("state") != STALE:
+                mark_stale(slug, reason=DOCUMENTS_GONE)
+        else:
+            unknown.append(slug)
+    return {"stale": stale, "present": present, "recovered": recovered, "unknown": unknown,
+            "counts": {"stale": len(stale), "present": len(present),
+                       "recovered": len(recovered), "unknown": len(unknown)},
+            "dry_run": dry_run}
+
+
 def notice(locale: str = "en") -> str:
     """The page text for a stale listing, in the requested locale."""
     return STALE_NOTICE.get(locale, STALE_NOTICE["en"])

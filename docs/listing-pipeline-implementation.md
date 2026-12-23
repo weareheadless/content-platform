@@ -124,6 +124,17 @@ then fixes the cause.
     filled. New text only fills empty fields, so no model call is needed.
   - The drip sends expired live rows first as changes and expired new rows last.
   - The first complete scan reverses the expiry by itself.
+  - **Documents unavailable in Drive mean expired too** (owner, 2026-12-23).
+    A development imported file by file (`dev_data`, `sub_development`) has no
+    folder scan, so `source_presence.refresh_from_documents` asks Drive for each
+    stored document by id (`scripts/refresh_document_presence.py --apply`, daily
+    05:50, before the drips). Every document refused (403/404/trashed) marks it
+    `development_source_state='stale'` with "its documents are no longer shared
+    in Drive"; one document served again lifts the mark. An unclear answer
+    changes nothing.
+  - Every expired listing gets the Susi expiry write, not only a 404'd folder:
+    a listing with no dated price list or brochure is expired as well, and the
+    site says so even without a mapping or a publication.
 
 **Work, in order** (each step has a done-check):
 
