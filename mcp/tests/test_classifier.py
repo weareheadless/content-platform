@@ -579,3 +579,23 @@ class DetectImageTagTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PhotoInVideoFolderTest(unittest.TestCase):
+    """A "PHOTOS & VIDEOS" folder must not turn a still image into a video tour."""
+
+    def test_an_image_under_a_video_folder_is_a_photo(self):
+        from mcp_server import classifier
+        self.assertEqual(classifier.classify_file(
+            "aflora-tulum-1-BR-GH-9.jpg",
+            "4. PHOTOS & VIDEOS/PHOTOS/1. RESIDENCES/aflora-tulum-1-BR-GH-9.jpg",
+            "image/jpeg"), "other")
+        self.assertEqual(classifier.classify_file(
+            "tour.mp4", "4. PHOTOS & VIDEOS/tour.mp4", "video/mp4"), "video_tour")
+
+    def test_a_stored_video_tour_image_reads_as_a_photo(self):
+        from mcp_server import catalog
+        self.assertEqual(catalog.effective_document_type(
+            "x", {"doc_type": "video_tour", "mime_type": "image/jpeg"}), "other")
+        self.assertEqual(catalog.effective_document_type(
+            "x", {"doc_type": "video_tour", "mime_type": "video/mp4"}), "video_tour")

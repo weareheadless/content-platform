@@ -560,6 +560,10 @@ def effective_document_type(slug: str, doc: dict) -> str:
     if manual_type:
         return manual_type
     doc_type = doc.get("doc_type") or "other"
+    if doc_type == "video_tour" and str(doc.get("mime_type") or "").startswith("image/"):
+        # Stored by the older classifier from a "PHOTOS & VIDEOS" folder name:
+        # a still image is a photo (`classifier.classify_file`).
+        return "other"
     if doc_type != "price_list":
         return doc_type
     try:

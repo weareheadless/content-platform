@@ -269,8 +269,10 @@ def classify_file(file_name: str, folder_path: str = "", mime_type: str = "") ->
         # the keyword rules so those are captured as documents instead of
         # being dumped into "other" (where they'd be missed as price lists).
         # Generic photos (renders, unit shots) fall through to "other" and
-        # are surfaced as gallery images.
-        return _classify_name_or_path(name_norm, path_norm)
+        # are surfaced as gallery images. A folder named "PHOTOS & VIDEOS"
+        # matches the video keywords; a still image is still a photo.
+        image_type = _classify_name_or_path(name_norm, path_norm)
+        return "other" if image_type == "video_tour" else image_type
 
     return _classify_name_or_path(name_norm, path_norm)
 
