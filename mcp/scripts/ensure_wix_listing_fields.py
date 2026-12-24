@@ -28,6 +28,14 @@ from mcp_server import config, wix_service  # noqa: E402
 FIELDS = [
     {"key": "priceHistory", "displayName": "Price history", "type": "TEXT"},
     {"key": "priceShape", "displayName": "Price shape", "type": "SHORT_TEXT"},
+    # Phase 3b (plan §6 "What a listing shows").
+    {"key": "amenities", "displayName": "Amenities", "type": "ARRAY_STRING"},
+    {"key": "amenitiesEs", "displayName": "Amenities (ES)", "type": "ARRAY_STRING"},
+    {"key": "pricePerSqmFrom", "displayName": "Price per m2 from", "type": "NUMBER"},
+    {"key": "pricePerSqmTo", "displayName": "Price per m2 to", "type": "NUMBER"},
+    {"key": "priceListDate", "displayName": "Price list date", "type": "TEXT"},
+    {"key": "availableUnits", "displayName": "Available units (JSON)", "type": "TEXT"},
+    {"key": "salesProgress", "displayName": "Sales progress (JSON)", "type": "TEXT"},
 ]
 
 

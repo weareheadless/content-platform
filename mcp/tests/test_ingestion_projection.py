@@ -424,6 +424,40 @@ class IngestionProjectionTests(unittest.TestCase):
         self.assertEqual(result["item"]["media"], [])
 
 
+class SiteFactsTest(unittest.TestCase):
+    """The site cuts of the projected facts (plan §6 Phase 3b)."""
+
+    def test_price_per_sqm_range_spans_every_served_list_in_one_currency(self):
+        groups = [
+            {"types": {"1_bed": {"currency": "MXN", "price_sqm_min": 60000, "price_sqm_max": 66000},
+                       "2_bed": {"currency": "MXN", "price_sqm_min": 44000, "price_sqm_max": 50000}}},
+            {"types": {"3_bed": {"currency": "USD", "price_sqm_min": 1, "price_sqm_max": 2}}},
+        ]
+        self.assertEqual(ingestion_projection.price_per_sqm_range(groups, "MXN"),
+                         {"from": 44000, "to": 66000, "currency": "MXN"})
+        self.assertIsNone(ingestion_projection.price_per_sqm_range(groups, None))
+        self.assertIsNone(ingestion_projection.price_per_sqm_range([], "MXN"))
+
+    def test_available_units_counts_only_lists_that_mark_every_unit(self):
+        inventory = [
+            {"sheetDate": "2026-12-14", "unitType": "2_bed", "availability": "available"},
+            {"sheetDate": "2026-12-14", "unitType": "2_bed", "availability": "sold"},
+            {"sheetDate": "2026-12-14", "unitType": "1_bed", "availability": "available"},
+            {"sheetDate": "2026-11-03", "unitType": "3_bed", "availability": "reserved"},
+            {"sheetDate": "2026-11-03", "unitType": "3_bed", "availability": "available"},
+            # A list that leaves a unit unmarked says nothing about what is free.
+            {"sheetDate": "2026-10-01", "unitType": "1_bed", "availability": "available"},
+            {"sheetDate": "2026-10-01", "unitType": "1_bed", "availability": None},
+        ]
+        self.assertEqual(ingestion_projection.available_units(inventory), {
+            "available": 3, "printed": 5,
+            "byType": {"1_bed": 1, "2_bed": 1, "3_bed": 1},
+            "asOf": "2026-12-14", "asOfMin": "2026-11-03",
+        })
+        self.assertIsNone(ingestion_projection.available_units(inventory[-2:]))
+        self.assertIsNone(ingestion_projection.available_units([]))
+
+
 if __name__ == "__main__":
     unittest.main()
 

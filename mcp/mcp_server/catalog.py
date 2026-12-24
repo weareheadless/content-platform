@@ -2232,7 +2232,18 @@ def _build_structured(slug: str, documents: list[dict],
         source for source in (brochure, price_list, *secondary_amenity_sources)
         if source
     ]
-    amenities = next(
+    # Every brochure of the development counts, not only the first one that
+    # names an amenity: Aurora Towers' first brochure lists a BBQ and golf, its
+    # second the pools, gym and spa, and the listing showed only the first two.
+    brochure_amenities: list = []
+    for extraction in brochure_exts:
+        values = extraction["data"].get("amenities") or []
+        if isinstance(values, str):
+            values = [item.strip() for item in values.split(",") if item.strip()]
+        for value in values if isinstance(values, list) else []:
+            if value not in brochure_amenities:
+                brochure_amenities.append(value)
+    amenities = brochure_amenities or next(
         (source["amenities"] for source in amenity_sources if source.get("amenities")),
         [],
     )

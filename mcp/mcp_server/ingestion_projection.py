@@ -456,6 +456,64 @@ def _price_per_sqm(groups: list, currency: str | None) -> dict | None:
             "values": dict(list(sorted(values.items()))[:20])}
 
 
+def price_per_sqm_range(groups: list, currency: str | None) -> dict | None:
+    """Lowest and highest price per m² over every served list, in ``currency``.
+
+    The same code-computed per-type figures `_price_per_sqm` reads, taken at
+    both ends: a site shows the span ("from / to"), Atlas the per-type values.
+    """
+    if not currency:
+        return None
+    ends: list[float] = []
+    for group in groups or []:
+        for value in (group.get("types") or {}).values():
+            if (not isinstance(value, dict)
+                    or str(value.get("currency") or "").upper() != currency.upper()):
+                continue
+            ends.extend(v for v in (value.get("price_sqm_min"), value.get("price_sqm_max"))
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)
+    if not ends:
+        return None
+    return {"from": round(min(ends), 2), "to": round(max(ends), 2),
+            "currency": currency.upper()}
+
+
+def available_units(inventory: list[dict]) -> dict | None:
+    """Units the served lists mark available, per type, with the list dates.
+
+    A list counts only when it states a status for every unit it prints: an
+    unmarked row is not evidence that the unit is free, and a list that leaves
+    rows unmarked cannot say how many are.
+    """
+    by_sheet: dict[str | None, list[dict]] = {}
+    for row in inventory or []:
+        if isinstance(row, dict):
+            by_sheet.setdefault(row.get("sheetDate"), []).append(row)
+    per_type: dict[str, int] = {}
+    dates: list[str] = []
+    printed = 0
+    for sheet_date, rows in by_sheet.items():
+        if not sheet_date or any(
+                row.get("availability") not in {"available", "reserved", "sold"}
+                for row in rows):
+            continue
+        dates.append(sheet_date)
+        printed += len(rows)
+        for row in rows:
+            if row.get("availability") == "available":
+                kind = str(row.get("unitType") or "unknown")
+                per_type[kind] = per_type.get(kind, 0) + 1
+    if not dates:
+        return None
+    return {
+        "available": sum(per_type.values()),
+        "printed": printed,
+        "byType": dict(sorted(per_type.items())),
+        "asOf": max(dates),
+        "asOfMin": min(dates),
+    }
+
+
 def _all_price_candidates(slug: str, today: date) -> list[dict]:
     """Current price/availability rows in the same candidate shape price_sqm uses."""
     rows = db.price_sqm_candidates(slug)
@@ -981,8 +1039,18 @@ def project_listing(
         "coverIndex": cover_index,
         "constructionUpdates": construction_updates_list,
     }
+    # Site columns that are a different cut of the same facts (Susi `Listings`,
+    # plan §6 Phase 3b). Withheld with the price when the source expired.
+    site_facts = {"pricePerSqmRange": None, "availableUnits": None}
+    if not source_expired:
+        site_facts = {
+            "pricePerSqmRange": (price_per_sqm_range(groups, price_currency)
+                                 if facts["pricePerSqm"] else None),
+            "availableUnits": available_units(facts["price"]["unitInventory"]),
+        }
     return {
         "item": item,
+        "site_facts": site_facts,
         "missing_reasons": missing,
         "confidence": confidence,
         "frozen_copy": {

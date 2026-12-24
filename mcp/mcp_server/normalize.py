@@ -109,6 +109,75 @@ def normalize_amenities(amenities: list[str]) -> list[str]:
     return out
 
 
+# How a site names a canonical amenity, in English and Spanish. A fixed table,
+# not a translation: the record stores the key, every site prints the same words.
+AMENITY_LABELS: dict[str, tuple[str, str]] = {
+    "pool": ("Pool", "Alberca"),
+    "gym": ("Gym", "Gimnasio"),
+    "spa": ("Spa", "Spa"),
+    "sauna": ("Sauna / steam room", "Sauna / temazcal"),
+    "rooftop": ("Rooftop", "Rooftop"),
+    "beach_club": ("Beach club", "Club de playa"),
+    "cenote": ("Cenote", "Cenote"),
+    "parking": ("Parking", "Estacionamiento"),
+    "security": ("Security", "Seguridad"),
+    "elevator": ("Elevator", "Elevador"),
+    "jacuzzi": ("Jacuzzi", "Jacuzzi"),
+    "yoga": ("Yoga area", "Área de yoga"),
+    "restaurant": ("Restaurant / bar", "Restaurante / bar"),
+    "outdoor_kitchen": ("Outdoor kitchen", "Cocina exterior"),
+    "private_garden": ("Garden", "Jardín"),
+    "terrace": ("Terrace", "Terraza"),
+    "co_working": ("Co-working", "Coworking"),
+    "bbq": ("BBQ area", "Asadores"),
+    "kids_area": ("Kids' area", "Área infantil"),
+    "concierge": ("Concierge", "Concierge"),
+    "laundry": ("Laundry", "Lavandería"),
+    "storage": ("Storage", "Bodega"),
+    "pet_friendly": ("Pet friendly", "Pet friendly"),
+    "wifi": ("Wi-Fi", "Wi-Fi"),
+    "air_conditioning": ("Air conditioning", "Aire acondicionado"),
+    "furnished": ("Furnished", "Amueblado"),
+    "ocean_view": ("Ocean view", "Vista al mar"),
+    "jungle_view": ("Jungle view", "Vista a la selva"),
+    "golf": ("Golf", "Golf"),
+    "tennis": ("Tennis court", "Cancha de tenis"),
+    "paddle": ("Padel court", "Cancha de pádel"),
+    "cinema": ("Cinema room", "Sala de cine"),
+    "lounge": ("Lounge / lobby", "Lounge / lobby"),
+    "fire_pit": ("Fire pit", "Fogatero"),
+    "hammock": ("Hammock area", "Zona de hamacas"),
+    "bike_storage": ("Bike storage", "Biciestacionamiento"),
+    "ev_charging": ("EV charging", "Carga para autos eléctricos"),
+    "water_treatment": ("Water treatment", "Tratamiento de agua"),
+    "solar": ("Solar panels", "Paneles solares"),
+    "backup_generator": ("Backup generator", "Planta de luz"),
+    "smart_home": ("Smart home", "Casa inteligente"),
+    "security_24_7": ("24/7 security", "Seguridad 24/7"),
+}
+
+
+def amenity_labels(amenities) -> tuple[list[str], list[str]]:
+    """English and Spanish labels for amenity keys, in order, without repeats.
+
+    A value that is not a canonical key is mapped through `canonical_amenity`;
+    one that still has no category is left out rather than printed in the
+    source's own words on both pages.
+    """
+    english: list[str] = []
+    spanish: list[str] = []
+    seen: set[str] = set()
+    for value in amenities or []:
+        key = str(value or "").strip()
+        key = key if key in AMENITY_LABELS else canonical_amenity(key)
+        if not key or key in seen or key not in AMENITY_LABELS:
+            continue
+        seen.add(key)
+        english.append(AMENITY_LABELS[key][0])
+        spanish.append(AMENITY_LABELS[key][1])
+    return english, spanish
+
+
 # ── Property type ──────────────────────────────────────────────────────────
 
 # The catalogue stores property type as the source wrote it: `Condo`, `Casas`,

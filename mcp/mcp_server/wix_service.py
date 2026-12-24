@@ -527,7 +527,8 @@ def _city_slug(value: object) -> str:
 # the produced fields, not only on the payload.
 _PRICE_WIX_FIELDS = (
     "priceFrom", "priceTo", "priceNote", "priceShape", "price", "priceRange",
-    "priceHistory", "priceOnRequest",
+    "priceHistory", "priceOnRequest", "pricePerSqmFrom", "pricePerSqmTo",
+    "priceListDate",
 )
 _OMITTED_WIX_FIELDS = {
     "bedrooms_min": ("bedsFrom", "bedsTo"),
@@ -551,6 +552,9 @@ _OMITTED_WIX_FIELDS = {
     # No listing field carries the delivery state today; naming it keeps a future
     # one from delivering what the review withheld.
     "delivery": ("delivery",),
+    "amenities": ("amenities", "amenitiesEs"),
+    "availability": ("availableUnits", "salesProgress"),
+    "total_units": ("availableUnits", "salesProgress"),
     "price": _PRICE_WIX_FIELDS,
     "price_range": _PRICE_WIX_FIELDS,
     "currency": _PRICE_WIX_FIELDS,
@@ -804,7 +808,83 @@ def _freshness_for(slug: str, price: dict, *, subject_kind: str) -> dict:
 _NOT_GIVEN = object()
 
 
-def _listing_confidence_fields(slug: str, *, today=None, shown_price=_NOT_GIVEN) -> dict:
+def _listing_projection(slug: str, *, today=None) -> dict | None:
+    """The Atlas projection of one listing, or None when it cannot be built."""
+    from . import ingestion_projection
+
+    try:
+        return ingestion_projection.project_listing(slug, 1, today=today)
+    except Exception:  # noqa: BLE001 - a failure here must not break the map
+        log.debug("listing projection unavailable for %s", slug, exc_info=True)
+        return None
+
+
+def _converted(amount, from_currency, to_currency) -> float | None:
+    try:
+        value = currency_module.convert(float(amount), str(from_currency), str(to_currency))
+    except (TypeError, ValueError):
+        return None
+    return round(float(value), 2) if value else None
+
+
+def _listing_fact_fields(projected: dict | None, *, row_currency: str,
+                         price_shown: bool, rental: bool) -> dict:
+    """The Phase 3b columns (plan §6 "What a listing shows"), from the projection.
+
+    - `amenities` / `amenitiesEs`: the record's amenity keys, as fixed labels.
+    - `pricePerSqmFrom` / `pricePerSqmTo`: the code-computed span over the
+      served lists, in the row's currency (`currency.convert`), only beside a
+      shown price.
+    - `priceListDate`: the newest served list's date, beside a shown price.
+    - `availableUnits`: units the lists mark available, per type, with the list
+      dates (JSON text), only from lists that state a status for every unit.
+    - `salesProgress`: share sold, units printed and as-of date (JSON text),
+      only when `market_position` sends it.
+
+    A value the record does not have is absent, so the whole-row write clears
+    it. The projection already withholds the priced ones when a source expired.
+    """
+    item = projected.get("item") if isinstance(projected, dict) else {}
+    facts = item.get("facts") if isinstance(item, dict) else {}
+    if not isinstance(facts, dict) or not facts:
+        return {}
+    out: dict = {}
+    english, spanish = normalize.amenity_labels(facts.get("amenities"))
+    if english:
+        out["amenities"] = english
+        out["amenitiesEs"] = spanish
+    if rental:
+        return out
+    site = projected.get("site_facts") or {}
+    price = facts.get("price") or {}
+    if price_shown:
+        span = site.get("pricePerSqmRange") or {}
+        low = _converted(span.get("from"), span.get("currency"), row_currency)
+        high = _converted(span.get("to"), span.get("currency"), row_currency)
+        if low:
+            out["pricePerSqmFrom"] = low
+            if high and abs(high - low) > 0.005:
+                out["pricePerSqmTo"] = high
+        if price.get("sheetDateMax"):
+            out["priceListDate"] = str(price["sheetDateMax"])[:10]
+    if not price_shown:
+        # A list too old (or too unclear) to state a price is too old to say
+        # what is still for sale.
+        return out
+    available = site.get("availableUnits")
+    if isinstance(available, dict):
+        out["availableUnits"] = json.dumps(available, sort_keys=True,
+                                           separators=(",", ":"))
+    progress = facts.get("salesProgress")
+    if isinstance(progress, dict) and progress.get("soldShare") is not None:
+        out["salesProgress"] = json.dumps(
+            {key: progress.get(key) for key in ("soldShare", "unitsPrinted", "sold", "asOf")},
+            sort_keys=True, separators=(",", ":"))
+    return out
+
+
+def _listing_confidence_fields(slug: str, *, today=None, shown_price=_NOT_GIVEN,
+                               projected=_NOT_GIVEN) -> dict:
     """The code-computed confidence columns for one listing row.
 
     The facts are the projection's (`ingestion_projection.project_listing`), so
@@ -814,10 +894,9 @@ def _listing_confidence_fields(slug: str, *, today=None, shown_price=_NOT_GIVEN)
     """
     from . import ingestion_projection
 
-    try:
-        projected = ingestion_projection.project_listing(slug, 1, today=today)
-    except Exception:  # noqa: BLE001 - a failure here must not break the map
-        log.debug("listing confidence unavailable for %s", slug, exc_info=True)
+    if projected is _NOT_GIVEN:
+        projected = _listing_projection(slug, today=today)
+    if not isinstance(projected, dict):
         return {}
     item = projected.get("item") if isinstance(projected, dict) else {}
     facts = item.get("facts") if isinstance(item, dict) else {}
@@ -1169,8 +1248,14 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         if delivery:
             fields["delivery"] = delivery
 
+    projected = _listing_projection(slug)
+    fields.update(_listing_fact_fields(
+        projected, row_currency=fields.get("currency") or "USD",
+        price_shown=bool(not fields.get("priceOnRequest") and fields.get("priceFrom")),
+        rental=rental))
     confidence_fields = _listing_confidence_fields(
-        slug, shown_price=None if fields.get("priceOnRequest") else fields.get("priceFrom"))
+        slug, shown_price=None if fields.get("priceOnRequest") else fields.get("priceFrom"),
+        projected=projected)
     if confidence_fields:
         fields.update(confidence_fields)
 
@@ -2047,7 +2132,7 @@ WITHDRAWN_FIELDS = frozenset({
     "propertyTypes", "currency", "pricePeriod", "address", "latitude",
     "longitude", "heroImage", "gallery", "published",
     "notice", "noticeEs", "priceOnRequest", "priceShape", "confidence",
-    "confidenceReasons", "confidenceReasonsEs",
+    "confidenceReasons", "confidenceReasonsEs", "amenities", "amenitiesEs",
 })
 
 

@@ -246,5 +246,14 @@ class ParsePriceRangeTest(unittest.TestCase):
         self.assertFalse(p["currency_explicit"])
 
 
+class AmenityLabelsTest(unittest.TestCase):
+    def test_keys_become_fixed_labels_in_both_languages(self):
+        self.assertEqual(normalize.amenity_labels(["pool", "Swimming pool", "gym", "nope"]),
+                         (["Pool", "Gym"], ["Alberca", "Gimnasio"]))
+
+    def test_every_canonical_amenity_has_a_label(self):
+        self.assertEqual(set(normalize.AMENITY_SYNONYMS) - set(normalize.AMENITY_LABELS), set())
+
+
 if __name__ == "__main__":
     unittest.main()

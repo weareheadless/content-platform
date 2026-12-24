@@ -205,6 +205,81 @@ class ConfidenceFieldsTest(unittest.TestCase):
         self.assertNotIn("published", identity_new)
 
 
+class ListingFactColumnsTest(unittest.TestCase):
+    """Phase 3b: amenities, price per m², list date, available units, sold share."""
+
+    FACTS = {
+        "price": {"from": 4_000_000, "to": 6_000_000, "currency": "MXN",
+                  "sheetDateMax": "2026-12-14", "unitInventory": []},
+        "amenities": ["pool", "gym", "not-a-category"],
+        "pricePerSqm": {"currency": "MXN", "values": {"2_bed": 50_000}},
+        "salesProgress": {"soldShare": 0.825, "unitsPrinted": 40, "sold": 33,
+                          "asOf": "2026-11-09", "stale": False},
+        "updatedFromSourceAt": "2026-12-14T00:00:00Z",
+    }
+    SITE = {
+        "pricePerSqmRange": {"from": 40_000, "to": 60_000, "currency": "MXN"},
+        "availableUnits": {"available": 7, "printed": 40, "byType": {"2_bed": 7},
+                           "asOf": "2026-12-14", "asOfMin": "2026-12-14"},
+    }
+
+    def build(self, payload=None, freshness=None, facts=None, site=None):
+        from mcp_server import ingestion_projection
+
+        projected = {"item": {"facts": facts or self.FACTS},
+                     "site_facts": self.SITE if site is None else site}
+        with mock.patch.object(wix_service.freshness_module, "state_for",
+                               return_value=freshness or _fresh()), \
+                mock.patch.object(ingestion_projection, "project_listing",
+                                  return_value=projected), \
+                mock.patch.object(wix_service.currency_module, "convert",
+                                  side_effect=lambda amount, a, b: amount / 20 if a != b else amount):
+            return wix_service.build_listings_fields(
+                _dev(), payload or _payload(), generated_content={})
+
+    def test_every_fact_the_record_has_is_a_column(self):
+        fields = self.build()
+        self.assertEqual(fields["amenities"], ["Pool", "Gym"])
+        self.assertEqual(fields["amenitiesEs"], ["Alberca", "Gimnasio"])
+        self.assertEqual(fields["pricePerSqmFrom"], 2000.0)
+        self.assertEqual(fields["pricePerSqmTo"], 3000.0)
+        self.assertEqual(fields["priceListDate"], "2026-12-14")
+        self.assertEqual(json.loads(fields["availableUnits"])["byType"], {"2_bed": 7})
+        self.assertEqual(json.loads(fields["salesProgress"]),
+                         {"asOf": "2026-11-09", "sold": 33, "soldShare": 0.825,
+                          "unitsPrinted": 40})
+
+    def test_a_missing_fact_writes_no_column(self):
+        facts = dict(self.FACTS, amenities=None, salesProgress=None)
+        fields = self.build(facts=facts, site={})
+        for key in ("amenities", "amenitiesEs", "pricePerSqmFrom", "pricePerSqmTo",
+                    "availableUnits", "salesProgress"):
+            self.assertNotIn(key, fields)
+
+    def test_no_shown_price_shows_no_priced_figure(self):
+        payload = _payload()
+        payload["structured"].pop("price_range")
+        fields = self.build(payload=payload)
+        self.assertTrue(fields["priceOnRequest"])
+        for key in ("pricePerSqmFrom", "pricePerSqmTo", "priceListDate",
+                    "availableUnits", "salesProgress"):
+            self.assertNotIn(key, fields)
+        self.assertEqual(fields["amenities"], ["Pool", "Gym"])
+
+    def test_a_withdrawn_row_keeps_amenities_and_no_priced_figure(self):
+        row = wix_service.withdrawn_row(self.build())
+        self.assertEqual(row["amenities"], ["Pool", "Gym"])
+        for key in ("pricePerSqmFrom", "priceListDate", "availableUnits", "salesProgress"):
+            self.assertNotIn(key, row)
+
+    def test_a_review_that_withheld_the_price_withholds_the_per_m2_figures(self):
+        payload = _payload()
+        payload["_review_omitted_fields"] = ["price"]
+        fields = self.build(payload=payload)
+        for key in ("pricePerSqmFrom", "pricePerSqmTo", "priceListDate"):
+            self.assertNotIn(key, fields)
+
+
 class PriceHistoryFieldTest(unittest.TestCase):
     """The page's price evolution, as compact JSON for the `priceHistory` field."""
 
