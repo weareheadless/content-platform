@@ -185,7 +185,9 @@ reader maps the document's own names to these types.
   its printed figure, has no price (`price_held`) and never feeds a range. The
   reader also marks a row "developer" or "resale" when the list says who sells
   it. Resale rows stay out of the list's price when the list also prices the
-  developer's own units.
+  developer's own units. When every priced row names the reader's currency,
+  an older extraction of the same file cannot relabel the list (marina-aqua,
+  2026-12-24: USD rows stored as MXN).
 
 **D1 Currency is never a blocker** (owner 2026-12-22). The record keeps each
 price in the currency its list prints; a currency the list does not print is

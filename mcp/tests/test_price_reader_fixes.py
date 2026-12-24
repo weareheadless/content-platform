@@ -60,6 +60,26 @@ class CurrencyAuthorityTest(_WithTempDb):
         self.assertEqual(result["currency"], "MXN")
         self.assertEqual(result["currency_basis"], "inferred")
 
+    def test_rows_that_name_the_reader_currency_are_not_relabelled(self):
+        # marina-aqua 2026-12-24: every row read as USD, the old extraction of
+        # the file said MXN; the rows stay USD.
+        self._extracted("dev", "f5", "MXN")
+        result = {"currency": "USD", "currency_basis": "inferred",
+                  "price_per_sqm": {},
+                  "units": [{"unit": "A-101", "price": 618920, "currency": "USD"},
+                            {"unit": "A-103", "price": None, "currency": "USD"}]}
+        price_sqm.apply_reader_currency(result, "dev", "f5")
+        self.assertEqual(result["currency"], "USD")
+
+    def test_rows_in_mixed_currencies_still_take_the_old_extraction(self):
+        self._extracted("dev", "f6", "MXN")
+        result = {"currency": "USD", "currency_basis": "inferred",
+                  "price_per_sqm": {},
+                  "units": [{"unit": "A", "price": 618920, "currency": "USD"},
+                            {"unit": "B", "price": 9000000, "currency": None}]}
+        price_sqm.apply_reader_currency(result, "dev", "f6")
+        self.assertEqual(result["currency"], "MXN")
+
     def test_old_extraction_fills_in_an_unknown_reader_currency(self):
         self._extracted("dev", "f3", "USD")
         result = {"currency": "unknown", "currency_basis": "inferred",

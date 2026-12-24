@@ -4026,16 +4026,24 @@ def apply_reader_currency(result: dict, dev_slug: str,
     the envelope and the history row all carry the same code:
 
     - a currency the reader quoted from the document (``currency_basis``
-      "printed" with a named currency) always wins;
+      "printed" with a named currency) always wins, and so does the reader's
+      currency when its unit prices were converted into it or every priced
+      unit row names it;
     - when the reader's currency is only inferred or unknown, the older
       `extract_info` currency for the same file may fill in (`resolve_currency`)
       and the basis stays "inferred".
     """
     reader = _reader_currency(result.get("currency"))
     pps = result.get("price_per_sqm") or {}
-    if reader and (result.get("units_converted") or result.get("units_price_held")):
-        # The unit prices were converted into (or held against) this currency:
-        # another document's currency cannot relabel them.
+    unit_currencies = {
+        _reader_currency(unit.get("currency"))
+        for unit in (result.get("units") or [])
+        if isinstance(unit, dict) and _unit_price(unit.get("price")) is not None}
+    if reader and (result.get("units_converted") or result.get("units_price_held")
+                   or unit_currencies == {reader}):
+        # The unit prices were converted into (or held against) this currency,
+        # or the reader named it on every priced row: another document's
+        # currency cannot relabel them.
         _, warning = resolve_currency(dev_slug, drive_file_id, reader, pps)
         result["currency"] = reader
         return warning
