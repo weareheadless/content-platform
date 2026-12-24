@@ -9,7 +9,7 @@ state must be empty (owner, 2026-12-23). On top of that:
 
 - every English text field has a Spanish twin, and no listing prose states a
   price, a currency, a year, availability, delivery or a yield; a withdrawn row
-  (`wix_service.is_withdrawn`) carries no prose at all;
+  (`wix_service.is_withdrawn`) keeps only the old prose that passes that rule;
 - the hero and gallery are media objects served from Wix Media when the record
   has photos, and absent when it has none.
 
@@ -243,24 +243,32 @@ def check_row(dev: dict, remote: dict, *, expected: dict | None = None) -> list[
     """Everything wrong with a stored row, compared with its record."""
     if not isinstance(remote, dict) or not remote:
         return ["row: empty readback"]
+    from . import wix_service
+
     expected = expected if isinstance(expected, dict) else expected_fields(dev)
+    withdrawn = bool(expected.get("_withdrawn"))
+    if withdrawn:
+        # No approved publication and an expired source: the row keeps what it
+        # already showed where the record is silent (`withdrawn_row`).
+        expected = {**wix_service.withdrawn_row(expected, remote),
+                    **{key: value for key, value in expected.items()
+                       if key.startswith("_")}}
     findings = []
     if not str(remote.get("slug") or ""):
         findings.append("slug: empty")
     findings += record_findings(remote, expected)
     findings += _price_findings(remote, expected)
-    if expected.get("_withdrawn"):
-        # No approved publication and an expired source: the row says so and
-        # states nothing else, so any prose on it is old prose.
-        for field in _PROSE_FIELDS:
-            if plain(remote.get(field)):
-                findings.append(f"{field}: row carries text; a withdrawn row has none")
+    if withdrawn:
+        findings += prose_findings(remote)
         for field in ("title", "titleEs"):
             if not plain(remote.get(field)):
                 findings.append(f"{field}: empty")
+        if not _empty(remote.get("heroImage")) or not _empty(remote.get("gallery")):
+            # Its photos are the live row's own, kept: they must be media objects.
+            findings += _media_findings(remote, None)
     else:
         findings += _text_findings(remote)
-    findings += _media_findings(remote, expected.get("_photos"))
+        findings += _media_findings(remote, expected.get("_photos"))
     if not str(remote.get("confidence") or ""):
         findings.append("confidence: empty")
     return findings

@@ -456,7 +456,7 @@ def _preview_one(
     text_proposed = False
     withdrawn = action == "update" and wix_service.is_withdrawn(slug)
     if withdrawn:
-        proposed_fields = wix_service.withdrawn_row(proposed_fields)
+        proposed_fields = wix_service.withdrawn_row(proposed_fields, live_data)
     if isinstance(frozen, dict) and not withdrawn:
         english = frozen.get("en") if isinstance(frozen.get("en"), dict) else {}
         spanish = frozen.get("es") if isinstance(frozen.get("es"), dict) else {}

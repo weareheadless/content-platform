@@ -221,8 +221,10 @@ renders nothing and is not a target.
   developer's raw description is never listing prose.
 - **No publication:** a current source is not written; it needs
   `publish_listing`. An expired one (D4) is *withdrawn*
-  (`wix_service.withdrawn_row`): name, location, classification, photos, the
-  expired notice, price on request and confidence, and no prose.
+  (`wix_service.withdrawn_row`): name, location, classification, the expired
+  notice, price on request and confidence; where the record is silent it keeps
+  the live row's photos, specs and the prose that passes the prose rules
+  (`WITHDRAWN_KEEPS`), never a price, availability or delivery.
 - **Go-live** (owner, 2026-12-23): a new row is created `published: false`.
   After the write the drip reads it back and checks it against the record
   (`susi_validate.check_row`: every record-owned field equals the record's

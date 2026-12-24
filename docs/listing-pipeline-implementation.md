@@ -71,8 +71,8 @@ listings current on the site; batches are held on `field_cleared_on_adopt`
 are written whole from the record (commit `5cd5f53`). The daily Susi drip is
 **paused**. It wrote 25 rows before it was stopped; 17 of them now show "Price
 on request" because their price lists were never read by the repaired reader.
-38 rows of expired listings are withdrawn rows waiting for the owner's answer
-on photos (§7). Blocked from publication: buluc (no images), singular-joy (1
+38 rows of expired listings are withdrawn rows; they keep their live photos
+and clean prose (owner 2026-12-24). Blocked from publication: buluc (no images), singular-joy (1
 photo), ikebana-boulevard-luxury-villa and nativo (no description), duna
 (source unavailable), constelada and xeiba (mapping required),
 costalina-residences, casa-dragonfly and kaahal (verify, promote, ingest).
@@ -224,9 +224,12 @@ price list or brochure.
 
 - Susi: price on request and the expired notice in both languages. A live row
   with no publication is written as a withdrawn row
-  (`wix_service.withdrawn_row`): name, location, classification, the record's
-  photos, the notice, price on request and confidence, no prose. A create stays
-  blocked.
+  (`wix_service.withdrawn_row`): name, location, classification, the notice,
+  price on request and confidence from the record. Like a stale listing it
+  stays readable (owner, 2026-12-24): where the record is silent it keeps the
+  live row's photos, specs, location and prose (`WITHDRAWN_KEEPS`), except
+  prose that states a price, a year, availability, delivery or a yield, and
+  never a price, availability or delivery. A create stays blocked.
 - Atlas: price, inventory, availability, price history, price per m², sales
   progress and price position are null with reason `source_expired_not_shared`;
   confidence low, first reason "source no longer shared".

@@ -2040,8 +2040,8 @@ def _fields_hash(fields: dict) -> str:
 
 # What a live row whose source expired carries when it has no approved MCP
 # publication (D4): who and where it is, its photos, and the statement that it
-# expired. No unapproved fact and no prose reach the site, and nothing the
-# record no longer stands behind stays on it.
+# expired. No unapproved fact from the record reaches the site; what the live
+# row already showed is kept by `WITHDRAWN_KEEPS`.
 WITHDRAWN_FIELDS = frozenset({
     "title", "titleEs", "slug", "city", "neighbourhood", "saleStatus",
     "propertyTypes", "currency", "pricePeriod", "address", "latitude",
@@ -2051,12 +2051,49 @@ WITHDRAWN_FIELDS = frozenset({
 })
 
 
-def withdrawn_row(fields: dict) -> dict:
-    """The record's fields reduced to what a withdrawn row states."""
+# What such a row keeps from its live row where the record states nothing
+# (owner, 2026-12-24): the listing stays readable, like a stale listing, and
+# only its notice says that the information is not current. Never a price,
+# availability or delivery; old prose only when it passes the prose rules.
+WITHDRAWN_KEEPS = frozenset({
+    "summary", "summaryEs", "description", "descriptionEs",
+    "metaDescription", "metaDescriptionEs", "heroImage", "gallery", "videoUrl",
+    "bedsFrom", "bedsTo", "baths", "builtArea", "lotArea", "city",
+    "neighbourhood", "propertyTypes", "address", "latitude", "longitude",
+    "developer", "developerSlug",
+})
+_PROSE_PAIRS = (("summary", "summaryEs"), ("description", "descriptionEs"),
+                ("metaDescription", "metaDescriptionEs"))
+
+
+def _blank(value) -> bool:
+    return value in (None, "", [], {}) or (isinstance(value, str) and not value.strip())
+
+
+def withdrawn_row(fields: dict, live: dict | None = None) -> dict:
+    """The record's fields reduced to what a withdrawn row states.
+
+    With ``live`` (the row on the site), a `WITHDRAWN_KEEPS` field the record
+    leaves empty keeps its live value. A prose pair whose live text states a
+    price, a year, availability, delivery or a yield is not kept.
+    """
+    from . import susi_validate
+
     row = {key: value for key, value in fields.items() if key in WITHDRAWN_FIELDS}
     if row.get("title") and not row.get("titleEs"):
         # The listing name is the same noun in both languages.
         row["titleEs"] = row["title"]
+    if not isinstance(live, dict):
+        return row
+    for key in WITHDRAWN_KEEPS:
+        if _blank(row.get(key)) and not _blank(live.get(key)):
+            row[key] = live[key]
+    flagged = {finding.split(":", 1)[0]
+               for finding in susi_validate.prose_findings(row)}
+    for pair in _PROSE_PAIRS:
+        if flagged & set(pair):
+            for key in pair:
+                row.pop(key, None)
     return row
 
 
@@ -2458,7 +2495,7 @@ def sync_development(dev_slug: str, *, confirmation: str,
         if item is None:
             raise WixSyncError(
                 f"{dev_slug}: a withdrawn row needs the live item; refusing to create")
-        fields = withdrawn_row(fields)
+        fields = withdrawn_row(fields, _item_data(item))
     fields, identity = resolve_update(item, fields)
     live_data = _item_data(item or {})
     if held_dry_run and isinstance(live_data.get("gallery"), list):

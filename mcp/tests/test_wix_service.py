@@ -1081,12 +1081,15 @@ class AutomaticWixUpdateTest(unittest.TestCase):
         self.assertEqual(self.save_link.call_args.kwargs["link_state"], "linked")
 
     def test_an_expired_source_without_a_publication_is_withdrawn(self):
-        """D4: the row says it expired and keeps no old fact or prose."""
+        """D4: the row says it expired and loses its price; it keeps what it
+        showed where the record is silent, except prose that states a price
+        (owner 2026-12-24)."""
         expired = {"state": wix_service.freshness_module.EXPIRED, "as_of": "2026-12-05",
                    "source_state": "unreachable", "verdict_allowed": False,
                    "text": "x", "text_es": "y"}
         live = self.remote_item(description="<p>Live text</p>", priceFrom=250000,
-                                priceOnRequest=False, bedsFrom=2, summaryEs="<p>ES</p>")
+                                priceOnRequest=False, bedsFrom=2,
+                                summaryEs="<p>Desde $250,000 USD</p>")
         with mock.patch.object(wix_service.config, "WIX_HEADLESS_ENABLED", True), \
              mock.patch.object(wix_service.db, "get_wix_link", return_value=self.link()), \
              mock.patch.object(wix_service.db, "get_latest_publication_revision",
@@ -1110,8 +1113,9 @@ class AutomaticWixUpdateTest(unittest.TestCase):
                 if call.args[0] is wix_service.requests.put]
         self.assertEqual(len(puts), 1)
         data = puts[0].kwargs["json"]["dataItem"]["data"]
-        for gone in ("description", "bedsFrom", "summaryEs"):
-            self.assertNotIn(gone, data)
+        self.assertEqual(data["description"], "<p>Live text</p>")
+        self.assertEqual(data["bedsFrom"], 2)
+        self.assertNotIn("summaryEs", data)
         self.assertIsNone(data.get("priceFrom"))
         self.assertTrue(data["priceOnRequest"])
         self.assertEqual(data["title"], "Manual Villas")

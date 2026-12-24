@@ -62,11 +62,15 @@ class CheckRowTest(unittest.TestCase):
                       findings)
         self.assertIn("bedsFrom: row states 2, the record states nothing", findings)
 
-    def test_a_withdrawn_row_carries_no_prose(self):
-        expected = {**EXPECTED, "_withdrawn": True}
-        findings = self.check(_row(), expected)
-        self.assertIn("summary: row carries text; a withdrawn row has none", findings)
-        self.assertIn("descriptionEs: row carries text; a withdrawn row has none", findings)
+    def test_a_withdrawn_row_keeps_its_clean_prose_and_photos(self):
+        expected = {**EXPECTED, "_withdrawn": True, "_photos": 0}
+        self.assertEqual(self.check(_row(priceFrom=None, priceTo=None), expected), [])
+
+    def test_a_withdrawn_row_with_priced_prose_is_a_finding(self):
+        expected = {**EXPECTED, "_withdrawn": True, "_photos": 0}
+        findings = self.check(_row(description="<p>From $250,000 USD.</p>",
+                                   priceFrom=None, priceTo=None), expected)
+        self.assertIn("description: states a price or currency", " | ".join(findings))
 
     def test_a_record_without_photos_wants_none_on_the_row(self):
         expected = {**EXPECTED, "_photos": 0}
