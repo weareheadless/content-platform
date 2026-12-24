@@ -225,6 +225,14 @@ renders nothing and is not a target.
   notice, price on request and confidence; where the record is silent it keeps
   the live row's photos, specs and the prose that passes the prose rules
   (`WITHDRAWN_KEEPS`), never a price, availability or delivery.
+- **Rows the catalogue does not feed** (owner, 2026-12-24): a sale/presale row
+  with no catalogue link, or linked to a development with no Drive source, is
+  not kept. It is hidden (`published: false`, so the site answers 301 to its
+  city page, or to the catalogue's own row for a known duplicate in Susi's
+  `src/lib/redirects.ts`); a sourceless development is archived (source
+  suppressed) and its link retired, so nothing writes or recreates it. Resale
+  and rental rows are the owner's own and stay. Done once for 54 rows; the
+  pre-change rows are in the opencode-tmp `susi-val/dropped-rows-snapshot-*`.
 - **Go-live** (owner, 2026-12-23): a new row is created `published: false`.
   After the write the drip reads it back and checks it against the record
   (`susi_validate.check_row`: every record-owned field equals the record's
