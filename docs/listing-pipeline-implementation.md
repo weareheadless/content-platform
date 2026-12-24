@@ -443,8 +443,13 @@ amenity list the page shows; `site_text` writes from the projection's facts
 story's sticky photograph follows reading progress (five frames however short
 the copy) and each desktop chapter holds a minimum height, so short text still
 moves the photographs. All 111 linked rows rewritten the same day; rows held
-for a paid publication keep their legacy text. Open: the Specifications
-section of the body still repeats beds and size from the facts panel.
+for a paid publication keep their legacy text. On 2026-12-24 twelve of the
+excluded rows were published with a fresh READ/WRITE/CHECK bundle, given new
+site text and rolled out through the same row path; the-fives-downtown and
+vibbe stay held on content blockers (price confirmation; images and price
+review) and ten more are held with publication blockers. Open: the
+Specifications section of the body still repeats beds and size from the facts
+panel.
 
 **Phase 4 — Clean up** (§8), one commit per item, full suite green.
 
