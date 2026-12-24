@@ -927,6 +927,15 @@ def _listing_confidence_fields(slug: str, *, today=None, shown_price=_NOT_GIVEN,
     return out
 
 
+_AMENITIES_SECTION = re.compile(
+    r"<h2>\s*(?:Amenities|Amenidades)\s*</h2>\s*<ul>.*?</ul>", re.S | re.I)
+
+
+def _without_amenities_section(value) -> str:
+    """The code-rendered body sections minus the amenities list."""
+    return _AMENITIES_SECTION.sub("", str(value or "")).strip()
+
+
 def build_listings_fields(dev: dict, payload: dict | None = None, *,
                  generated_content: dict | None = None,
                  omitted=None) -> dict:
@@ -1158,14 +1167,10 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
         fields["summary"] = _plain_text(intro_html)[:600]
 
     description_html = generated_content.get("description_html") or ""
-    amenities = structured.get("amenities") or []
-    if isinstance(amenities, str):
-        amenities = [item.strip() for item in amenities.split(",") if item.strip()]
-    amenities_html = generated_content.get("amenities_html") or ""
-    if not amenities_html and isinstance(amenities, list) and amenities:
-        amenities_html = "<h2>Amenities</h2><ul>" + "".join(
-            f"<li>{html.escape(str(item))}</li>" for item in amenities if str(item).strip()
-        ) + "</ul>"
+    # Amenities have one home on the row: the `amenities` columns, which the
+    # site draws as their own block. The body keeps the other code-rendered
+    # sections (specifications, rental terms) but never lists amenities again.
+    amenities_html = _without_amenities_section(generated_content.get("amenities_html"))
     # An amenities list alone is not the overview: no description, no body.
     body = "".join(part for part in (description_html, amenities_html) if part)
     if description_html:
@@ -1208,7 +1213,7 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
             # a withheld description is omitted rather than half-written.
             fields["descriptionEs"] = "".join(
                 part for part in (spanish_description,
-                                  spanish.get("amenities_html") or "")
+                                  _without_amenities_section(spanish.get("amenities_html")))
                 if part
             )
         spanish_meta = spanish.get("meta_description") or ""

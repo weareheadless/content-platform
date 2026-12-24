@@ -119,7 +119,7 @@ class ListingsFieldMapTest(unittest.TestCase):
             "intro_html": "<p>Short intro.</p>",
         })
         self.assertIn("Written copy.", fields["description"])
-        self.assertIn("Pool", fields["description"])
+        self.assertNotIn("Pool", fields["description"])
         self.assertEqual(fields["metaDescription"], "Written meta.")
         self.assertEqual(fields["summary"], "Short intro.")
 
@@ -779,12 +779,14 @@ class SpanishRowFieldsTest(unittest.TestCase):
     this project, so a frozen `es` bundle that only went there reached nothing.
     """
 
+    SPANISH_SPECS = "<h2>Especificaciones del inmueble</h2><ul><li>Recámaras: 2</li></ul>"
+    ENGLISH_SPECS = "<h2>Property Specifications</h2><ul><li>Bedrooms: 2</li></ul>"
     SPANISH = {
         "seo_title": "Test Dev | Departamento en Playa del Carmen",
         "intro_html": '<div style="text-align: center;"><h2>Test Dev</h2>'
                       "<p>Introducción en español.</p></div>",
         "description_html": "<h2>Descripción</h2><p>Cuerpo en español.</p>",
-        "amenities_html": "<h2>Amenidades</h2><ul><li>Alberca</li></ul>",
+        "amenities_html": "<h2>Amenidades</h2><ul><li>Alberca</li></ul>" + SPANISH_SPECS,
         "meta_description": "Test Dev, departamento en preventa en Playa del Carmen.",
         # Writer metadata that is not copy: it must not be mistaken for text.
         "price_display": "Desde $300,000 USD",
@@ -796,7 +798,7 @@ class SpanishRowFieldsTest(unittest.TestCase):
         "seo_title": "English marketing title",
         "intro_html": "<p>English intro.</p>",
         "description_html": "<h2>English</h2><p>English body.</p>",
-        "amenities_html": "<h2>Amenities</h2><ul><li>Pool</li></ul>",
+        "amenities_html": "<h2>Amenities</h2><ul><li>Pool</li></ul>" + ENGLISH_SPECS,
         "meta_description": "English meta.",
     }
 
@@ -818,7 +820,7 @@ class SpanishRowFieldsTest(unittest.TestCase):
         self.assertEqual(fields["summaryEs"], "Test Dev Introducción en español.")
         self.assertEqual(
             fields["descriptionEs"],
-            self.SPANISH["description_html"] + self.SPANISH["amenities_html"],
+            self.SPANISH["description_html"] + self.SPANISH_SPECS,
         )
         self.assertEqual(fields["metaDescriptionEs"],
                          self.SPANISH["meta_description"])
@@ -841,11 +843,12 @@ class SpanishRowFieldsTest(unittest.TestCase):
     def test_the_rich_text_description_follows_the_english_composition(self):
         fields = self.spanish_build()
         self.assertEqual(fields["descriptionEs"],
-                         self.SPANISH["description_html"]
-                         + self.SPANISH["amenities_html"])
+                         self.SPANISH["description_html"] + self.SPANISH_SPECS)
         self.assertEqual(fields["description"],
-                         self.ENGLISH["description_html"]
-                         + self.ENGLISH["amenities_html"])
+                         self.ENGLISH["description_html"] + self.ENGLISH_SPECS)
+        # Amenities are the `amenities` columns' block, never the body's.
+        self.assertNotIn("Alberca", fields["descriptionEs"])
+        self.assertNotIn("Pool", fields["description"])
 
     def test_the_title_falls_back_to_the_listing_name_not_the_english_title(self):
         spanish = {key: value for key, value in self.SPANISH.items()
