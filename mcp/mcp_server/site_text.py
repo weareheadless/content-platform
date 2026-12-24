@@ -170,7 +170,7 @@ def write_site_text(slug: str, name: str, facts: dict, site_id: str, *, conn=Non
         if chat is not None:
             result_text = chat(messages)
         else:
-            providers = llm_chain.chain(order=["opencode"])
+            providers = llm_chain.chain()
             result, _ = llm_chain.chat(
                 messages=messages,
                 payload={"temperature": 0.3, "max_tokens": 3000, "thinking": {"type": "disabled"},

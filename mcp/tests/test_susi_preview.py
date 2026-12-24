@@ -116,7 +116,11 @@ class SusiPreviewTests(unittest.TestCase):
 
     def add_site_text(self, slug, name, payload, copy):
         dev = db.get_development(slug)
-        facts = susi_preview._site_facts(dev, payload)
+        # The facts are the projection's, which reads the same payload the
+        # preview run is given.
+        with mock.patch.object(susi_preview.catalog, "build_payload",
+                               return_value=payload):
+            facts = susi_preview._site_facts(dev, payload)
         subset = site_text.text_facts(facts)
         digest = site_text.input_hash(
             name, subset, site_text.load_brief("susimacdonald"),

@@ -224,8 +224,22 @@ def _remote_row(row: dict) -> dict:
 
 
 def _site_facts(dev: dict, payload: dict) -> dict:
-    """The fact subset ``site_text`` hashes, matching ``ingestion_projection``."""
+    """The facts ``site_text`` writes from: the projection's, as every writer.
+
+    The projection reads the current sources (``include_published=False``), the
+    same facts the row's labels and figures come from, so the text never names
+    an amenity or layout the page does not show. ``payload`` is only the
+    fallback for a listing the projection refuses (a rental).
+    """
     from . import ingestion_projection
+
+    try:
+        projected = ingestion_projection.project_listing(dev["slug"], 1)
+        facts = (projected.get("item") or {}).get("facts")
+        if isinstance(facts, dict):
+            return facts
+    except ValueError:
+        pass
 
     structured = payload.get("structured") or {}
     development = payload.get("development") or {}
