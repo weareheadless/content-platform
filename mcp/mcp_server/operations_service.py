@@ -1131,8 +1131,7 @@ def description_gap(description: str) -> str | None:
 
 # A sale price below these is almost always a misread (a parking space, a
 # deposit, a per-m² figure, USD labelled MXN), and a range wider than this
-# usually mixes products or currencies. Neither is rejected: publication waits
-# for a person, and the price already live stays live until then.
+# usually mixes products or currencies. Either is reported as a warning only.
 _SALE_PRICE_FLOOR = {"USD": 40_000, "MXN": 700_000}
 _MAX_PRICE_SPREAD = 6
 
@@ -1219,8 +1218,13 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
                 structured.get("listing_type") or dev.get("listing_type"),
             )
             if reason:
-                blocker("price_review", "structured.price_range",
-                        f"The price needs a person to confirm it before publication: {reason}")
+                # Reported, never a hold: the shown price comes from the newest
+                # verified price list and its confidence is computed (plan §5,
+                # D1). Publication never waits for a person.
+                warnings.append({
+                    "code": "price_unusual", "field": "structured.price_range",
+                    "message": f"Unusual price: {reason}",
+                })
     description = structured.get("description") or development.get("summary") or dev.get("summary")
     if not str(description or "").strip():
         blocker("description_required", "structured.description", "A meaningful description is required")
