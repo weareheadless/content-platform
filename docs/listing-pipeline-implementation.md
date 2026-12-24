@@ -279,7 +279,7 @@ shown, and its missing reason lowers confidence. Nothing is padded or guessed.
 An expired listing (D4) shows none of the price, per-m², availability or sold
 figures; it shows the expired notice and keeps its descriptive facts.
 
-**Where each site stands (2026-12-23).** The Atlas projection already carries
+**Where each site stands (2026-12-23; Susi columns added 2026-12-24, Phase 3b).** The Atlas projection already carries
 all of them (`price`, `pricePerSqm`, `availability` and `unitInventory`,
 `salesProgress`, `amenities`, `deliveryDate`, `developer`). Susi's `Listings`
 collection carries price, description, delivery (65 rows), developer name (64)
@@ -422,6 +422,17 @@ shown unlinked.
 *Done when:* a test listing that has every fact shows all of them on both
 language pages, a listing missing a fact shows no empty block, and the
 readback check covers the new columns.
+*Status (2026-12-24): built, rolling out.* MCP `b9c1785`, Susi `2cf9776`.
+The row also carries `priceListDate` and `builtAreaFrom` (`builtArea` alone is
+the largest unit). Amenities are the union of every brochure's, as fixed EN/ES
+labels (`normalize.AMENITY_LABELS`). Available units count only lists that mark
+every unit (Central Condo Living's leaves 7 unmarked, so it shows none). Price
+per m², units, sold share and list date are absent without a shown price and
+on a withdrawn row. The page no longer prints the price note when it repeats
+the price. Verified live on Aurora Towers (all but sold share) and Central
+Condo Living (sold share, no units), EN and ES, desktop and 390px. A live row
+without the columns reads as a finding, so the Susi drip rewrites every linked
+row at its change cadence; no backfill step.
 
 **Phase 4 — Clean up** (§8), one commit per item, full suite green.
 
