@@ -249,6 +249,15 @@ class ListingFactColumnsTest(unittest.TestCase):
                          {"asOf": "2026-11-09", "sold": 33, "soldShare": 0.825,
                           "unitsPrinted": 40})
 
+    def test_a_size_span_keeps_both_ends(self):
+        fields = self.build()
+        self.assertEqual((fields["builtAreaFrom"], fields["builtArea"]), (80.0, 120.0))
+        single = _payload(size_m2_min=95, size_m2_max=95)
+        single["size_m2_min"] = single["size_m2_max"] = 95
+        fields = self.build(payload=single)
+        self.assertEqual(fields["builtArea"], 95.0)
+        self.assertNotIn("builtAreaFrom", fields)
+
     def test_a_missing_fact_writes_no_column(self):
         facts = dict(self.FACTS, amenities=None, salesProgress=None)
         fields = self.build(facts=facts, site={})

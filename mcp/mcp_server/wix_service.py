@@ -534,15 +534,15 @@ _OMITTED_WIX_FIELDS = {
     "bedrooms_min": ("bedsFrom", "bedsTo"),
     "bedrooms_max": ("bedsFrom", "bedsTo"),
     "bathrooms": ("baths",),
-    "size_m2_min": ("builtArea",),
-    "size_m2_max": ("builtArea",),
+    "size_m2_min": ("builtArea", "builtAreaFrom"),
+    "size_m2_max": ("builtArea", "builtAreaFrom"),
     "lot_area_m2_min": ("lotArea",),
     "lot_area_m2_max": ("lotArea",),
     # The reviewer's own names for a range it cannot address bound by bound. The
     # review expands them before it records an omission; a caller that passes the
     # decision's spelling straight through is answered the same way here.
-    "area": ("builtArea", "lotArea"),
-    "areas": ("builtArea", "lotArea"),
+    "area": ("builtArea", "builtAreaFrom", "lotArea"),
+    "areas": ("builtArea", "builtAreaFrom", "lotArea"),
     "lot_area": ("lotArea",),
     "lot_area_m2": ("lotArea",),
     "zone": ("neighbourhood",),
@@ -1144,6 +1144,10 @@ def build_listings_fields(dev: dict, payload: dict | None = None, *,
     built_area = max_size if max_size is not None else min_size
     if built_area is not None:
         fields["builtArea"] = float(built_area)
+        # `builtArea` is the largest unit; with a smaller one the site shows the
+        # span, never the largest unit as the development's size.
+        if min_size is not None and max_size is not None and float(min_size) < float(max_size):
+            fields["builtAreaFrom"] = float(min_size)
 
     # ── copy ─────────────────────────────────────────────────────────────────
     # Prose is the checked text only (`generated_content`). The developer's raw
@@ -1287,7 +1291,7 @@ def _field_mismatches(remote_item: dict, fields: dict) -> list[str]:
     # The row is written whole, so the numbers a buyer reads must be stored as
     # sent. `metaDescription` is an SEO field Wix does not always store on
     # update; it is not a delivery gate.
-    for key in ("priceFrom", "priceTo", "builtArea", "bedsFrom", "bedsTo", "baths"):
+    for key in ("priceFrom", "priceTo", "builtArea", "builtAreaFrom", "bedsFrom", "bedsTo", "baths"):
         if key not in fields:
             continue
         try:
@@ -2143,7 +2147,7 @@ WITHDRAWN_FIELDS = frozenset({
 WITHDRAWN_KEEPS = frozenset({
     "summary", "summaryEs", "description", "descriptionEs",
     "metaDescription", "metaDescriptionEs", "heroImage", "gallery", "videoUrl",
-    "bedsFrom", "bedsTo", "baths", "builtArea", "lotArea", "city",
+    "bedsFrom", "bedsTo", "baths", "builtArea", "builtAreaFrom", "lotArea", "city",
     "neighbourhood", "propertyTypes", "address", "latitude", "longitude",
     "developer", "developerSlug",
 })

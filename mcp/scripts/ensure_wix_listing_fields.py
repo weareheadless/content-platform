@@ -36,6 +36,7 @@ FIELDS = [
     {"key": "priceListDate", "displayName": "Price list date", "type": "TEXT"},
     {"key": "availableUnits", "displayName": "Available units (JSON)", "type": "TEXT"},
     {"key": "salesProgress", "displayName": "Sales progress (JSON)", "type": "TEXT"},
+    {"key": "builtAreaFrom", "displayName": "Built area from", "type": "NUMBER"},
 ]
 
 
