@@ -63,6 +63,19 @@ class ImproveDripTest(unittest.TestCase):
         self.assertEqual([i["doc"]["drive_file_id"] for i in queue],
                          ["l-new", "l-bro", "l-old", "o-price"])
 
+    def test_a_failed_ask_waits_behind_every_fresh_document(self):
+        ledger = {"price|linked|l-new": {"md5": "md5-l-new", "outcome": "provider_failure",
+                                         "attempts": 1, "cost": 0.0, "day": "2026-12-23"}}
+        queue = improve_drip.build_queue(ledger=ledger)
+        self.assertEqual([i["doc"]["drive_file_id"] for i in queue],
+                         ["l-bro", "l-old", "o-price", "l-new"])
+
+    def test_macos_metadata_files_are_not_documents(self):
+        self._add("linked", "._junk", "brochure", "2026-07-01")
+        self._conn.commit()
+        queue = improve_drip.build_queue(ledger={})
+        self.assertNotIn("._junk", [i["doc"]["drive_file_id"] for i in queue])
+
     def test_a_document_that_answered_nothing_is_not_asked_again(self):
         with mock.patch.object(improve_drip, "_read_price", return_value="no_result"), \
              mock.patch.object(improve_drip, "_read_facts", return_value="no_result"), \
@@ -96,6 +109,30 @@ class ImproveDripTest(unittest.TestCase):
         self.assertEqual(second["items"], [])
         ledger = json.loads((improve_drip.STATE_DIR / "ledger.json").read_text())
         self.assertEqual(len(ledger), 1)
+
+
+class CommandCodeSessionTest(unittest.TestCase):
+    def test_every_commandcode_request_carries_one_session_id_per_call(self):
+        from mcp_server import llm_chain
+        seen = []
+
+        def fake_post(url, json=None, timeout=None, headers=None):
+            seen.append(headers.get("CommandCode-Session-Id"))
+            response = mock.Mock(status_code=200)
+            response.json.return_value = {"choices": [{"message": {"content": "ok"},
+                                                       "finish_reason": "stop"}]}
+            return response
+
+        provider = llm_chain.Provider(name="commandcode", base_url="https://x",
+                                      api_key="k", model="m")
+        with mock.patch.object(llm_chain.requests, "post", side_effect=fake_post), \
+             mock.patch.object(llm_chain, "_log_model_call"):
+            for _ in range(2):
+                llm_chain.chat(messages=[{"role": "user", "content": "hi"}],
+                               providers=[provider])
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(seen))
+        self.assertNotEqual(seen[0], seen[1])
 
 
 class ProcessSpendTest(unittest.TestCase):

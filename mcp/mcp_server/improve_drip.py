@@ -170,6 +170,10 @@ def _facts_asked(conn, doc: dict) -> bool:
 
 
 def _readable(doc: dict) -> bool:
+    # "._name" files are macOS AppleDouble metadata copied beside a real file
+    # into Drive; they hold no document.
+    if Path(str(doc.get("drive_name") or doc.get("local_path") or "")).name.startswith("._"):
+        return False
     for key in ("text_path", "local_path"):
         value = doc.get(key)
         if value and Path(value).exists():
@@ -213,13 +217,17 @@ def build_queue(conn=None, ledger: dict | None = None, runner=None) -> list[dict
             tier = 1
         if slug not in linked:
             tier += 3
+        entry = ledger.get(_key(kind, doc)) or {}
         queue.append({"tier": tier, "kind": kind, "doc": doc,
-                      "activity": dev_activity.get(slug, "")})
+                      "activity": dev_activity.get(slug, ""),
+                      "retry": entry.get("outcome") == "provider_failure"})
 
     # Tier first; then the most recently active development; then newest doc.
+    # A document whose last ask failed waits behind every fresh one, so a
+    # document the providers reject (too large, malformed) cannot stall a run.
     queue.sort(key=lambda item: (item["doc"]["doc_date"] or ""), reverse=True)
     queue.sort(key=lambda item: item["activity"], reverse=True)
-    queue.sort(key=lambda item: item["tier"])
+    queue.sort(key=lambda item: (item["retry"], item["tier"]))
     return queue
 
 

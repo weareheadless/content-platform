@@ -291,6 +291,10 @@ def chat(
             f"keys in {os.getenv('LLM_KEYS_FILE', DEFAULT_KEYS_FILE)}"
         )
     reasons: list[str] = []
+    # Command Code requires one session id per conversation (from 2026-12-23
+    # 23:59 UTC a request without one fails 400 session_id_required). Each
+    # chat() call is its own conversation.
+    conversation_id = "conv_" + uuid.uuid4().hex
     for provider in candidates:
         body = {key: value for key, value in (payload or {}).items()
                 if key not in OUTPUT_CAP_KEYS}
@@ -308,6 +312,8 @@ def chat(
                            if provider.api_key else {}),
                         "Content-Type": "application/json",
                         "User-Agent": USER_AGENT,
+                        **({"CommandCode-Session-Id": conversation_id}
+                           if provider.name == "commandcode" else {}),
                         **(provider.headers or {}),
                     },
                 )
