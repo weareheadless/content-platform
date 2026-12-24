@@ -433,6 +433,18 @@ the price. Verified live on Aurora Towers (all but sold share) and Central
 Condo Living (sold share, no units), EN and ES, desktop and 390px. A live row
 without the columns reads as a finding, so the Susi drip rewrites every linked
 row at its change cadence; no backfill step.
+*One home per fact (2026-12-24, MCP `1eb8164`, `4b3cac1`; Susi `e66cca9`,
+`a922e15`).* Amenities live only in the `amenities` columns: the body no
+longer ends with an Amenities list, and the page draws the chips as a chapter
+of the story beside the photographs. The site brief (`2026-12-24.1`) says the
+text describes what the place is and how it lives, never the figures or the
+amenity list the page shows; `site_text` writes from the projection's facts
+(current sources, as the chips) through the shared provider order. The
+story's sticky photograph follows reading progress (five frames however short
+the copy) and each desktop chapter holds a minimum height, so short text still
+moves the photographs. All 111 linked rows rewritten the same day; rows held
+for a paid publication keep their legacy text. Open: the Specifications
+section of the body still repeats beds and size from the facts panel.
 
 **Phase 4 — Clean up** (§8), one commit per item, full suite green.
 
