@@ -321,7 +321,10 @@ def _unit_inventory(candidates: list[dict], miss_reason: str | None,
                     miss) -> list[dict]:
     inventory: list[dict] = []
     for candidate in candidates:
+        # A list with no stated currency (the reader's "UNKNOWN") has none on
+        # the wire: Atlas rejects any value outside its currency set.
         currency = _clean_text(candidate.get("currency"))
+        currency = currency.upper() if currency and currency.upper() in _WIRE_CURRENCIES else None
         sheet_date = _date_text(candidate.get("as_of")) or _date_text(
             candidate.get("list_date"))
         sheet_basis = _clean_text(candidate.get("date_basis"))
