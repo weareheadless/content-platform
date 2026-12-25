@@ -366,7 +366,7 @@ class DripJobTests(unittest.TestCase):
         self.patch_preview()
         client = FakeClient(self.ledger, overrides={
             "agreed": {"warnings": ["field_cleared_on_adopt:freshness,freshness_as_of,memo,town"]},
-            "beyond": {"warnings": ["field_cleared_on_adopt:freshness,size_m2_min"]},
+            "beyond": {"warnings": ["field_cleared_on_adopt:freshness,size_m2_min", "location_downgrade"]},
         })
         report = drip_job.run(
             SITE, client=client, live=False, today="2026-12-22",
@@ -384,7 +384,7 @@ class DripJobTests(unittest.TestCase):
             self.add_dev(slug)
         self.patch_preview()
         client = FakeClient(self.ledger, overrides={
-            "a-held": {"warnings": ["field_cleared_on_adopt:size_m2_min"]}})
+            "a-held": {"warnings": ["location_downgrade"]}})
         first = drip_job.run(SITE, client=client, live=False, today="2026-12-21",
                              limits={"recovery": 0, "change": 0, "new": 1})
         self.assertEqual([i["slug"] for i in first["items"]], ["a-held"])

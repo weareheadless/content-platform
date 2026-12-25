@@ -556,10 +556,13 @@ class ExplainedAdoptClearTest(unittest.TestCase):
         self.assertTrue(warnings_acceptable(
             ["field_cleared_on_adopt:freshness,size_m2_min,size_m2_max,town"], missing))
 
-    def test_clear_without_reason_holds(self):
+    def test_clear_without_reason_is_acceptable(self):
+        # Atlas ruling 2026-12-25: a clear on adopt is never a hold.
         from mcp_server.ingestion_client import warnings_acceptable
-        self.assertFalse(warnings_acceptable(
+        self.assertTrue(warnings_acceptable(
             ["field_cleared_on_adopt:size_m2_min"], []))
+        self.assertFalse(warnings_acceptable(
+            ["field_cleared_on_adopt:size_m2_min", "location_downgrade"], []))
 
     def test_an_unconfirmed_delivery_status_clear_is_explained(self):
         from mcp_server.ingestion_client import warnings_acceptable
@@ -567,18 +570,18 @@ class ExplainedAdoptClearTest(unittest.TestCase):
                     "reason": "planned_date_passed_delivery_unconfirmed"}]
         warning = ["field_cleared_on_adopt:delivery_status,town"]
         self.assertTrue(warnings_acceptable(warning, missing))
-        self.assertFalse(warnings_acceptable(warning, []))
+        self.assertTrue(warnings_acceptable(warning, []))
 
     def test_price_sheet_date_needs_both_bounds_missing(self):
         from mcp_server.ingestion_client import warnings_acceptable
         one = [{"field": "facts.price.sheetDateMin", "reason": "no current price list"}]
         both = one + [{"field": "facts.price.sheetDateMax", "reason": "no current price list"}]
         warning = ["field_cleared_on_adopt:price_sheet_date"]
-        self.assertFalse(warnings_acceptable(warning, one))
+        self.assertTrue(warnings_acceptable(warning, one))
         self.assertTrue(warnings_acceptable(warning, both))
 
     def test_unknown_column_and_other_warnings_hold(self):
         from mcp_server.ingestion_client import warnings_acceptable
         missing = [{"field": "facts.lat", "reason": "x"}]
-        self.assertFalse(warnings_acceptable(["field_cleared_on_adopt:latitude"], missing))
+        self.assertTrue(warnings_acceptable(["field_cleared_on_adopt:latitude"], missing))
         self.assertFalse(warnings_acceptable(["location_downgrade:exact->place"], missing))

@@ -415,6 +415,27 @@ def geography(dev: dict, structured: dict | None = None, *,
                 region = vocab.resolve_area(raw_region, city_id)
                 break
 
+    # Owner 2026-12-25: with no stated location, take the town from the Google
+    # formatted address, only when exactly one part names a vocabulary town.
+    # Marked inferred; a stated location is never overwritten.
+    if city_id is None and not raw_location:
+        address = _clean(dev.get("gmaps_formatted_address"))
+        found = {}
+        for part in (address or "").split(","):
+            part = re.sub(r"^\s*\d{5}\s+", "", part).strip()
+            hit = vocab.resolve(part, CITY) if part else None
+            if hit is not None and hit.status == RESOLVED and hit.place:
+                found[hit.place.id] = hit.place
+        if len(found) == 1:
+            inferred = next(iter(found.values()))
+            city = Resolution(raw=address, status=RESOLVED, place=inferred,
+                              method="inferred_from_address")
+            issues = [i for i in issues if i != "city_missing"]
+            issues.append("city_inferred_from_address")
+            city_id = inferred.id
+            zone = vocab.resolve_area(raw_zone, city_id)
+            region = vocab.resolve_area(raw_region, city_id)
+
     for name, result in (("zone", zone), ("region", region)):
         if result.status == CITY_VALUE:
             issues.append(f"{name}_is_city")

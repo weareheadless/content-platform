@@ -317,25 +317,18 @@ def _missing_fields(missing_reasons: Any) -> set[str]:
 
 
 def warnings_acceptable(warnings: Any, missing_reasons: Any = ()) -> bool:
-    """True for no warnings, or only adopt-clears that are explained.
+    """True for no warnings, or only ``field_cleared_on_adopt`` warnings.
 
-    A clear is explained when the field is one of the agreed legacy fields, or
-    when the item deliberately sends it as null with a recorded missing reason
-    (owner D2). Any other warning, or a clear of a field we did not mean to
-    leave empty, is an unexplained loss and holds the item.
+    Atlas ruling (2026-12-25): a clear on adopt is not a hold. We send every
+    value we have; a field we do not send is cleared, and the receipt warning
+    is the record. Any other warning holds the item.
     """
     if not isinstance(warnings, list):
         return False
-    missing = _missing_fields(missing_reasons)
     for warning in warnings:
         code, _, fields = str(warning).partition(":")
-        names = {name.strip() for name in fields.split(",") if name.strip()}
-        if code != "field_cleared_on_adopt" or not names:
+        if code != "field_cleared_on_adopt" or not fields.strip():
             return False
-        for name in names - ADOPT_CLEARABLE:
-            explained_by = CLEAR_EXPLAINED_BY.get(name)
-            if not explained_by or not all(f in missing for f in explained_by):
-                return False
     return True
 
 

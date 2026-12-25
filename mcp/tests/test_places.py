@@ -270,3 +270,23 @@ class AssignmentStorageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TownFromAddressTest(unittest.TestCase):
+    """Owner 2026-12-25: town from the Google address only when location is empty."""
+
+    def test_empty_location_takes_town_from_address(self):
+        geo = places.geography({"location": None, "gmaps_formatted_address":
+                                "Calle 28 Nte 267, Gonzalo Guerrero, 77720 Playa del Carmen, Q.R., México"})
+        self.assertEqual(geo["city"]["status"], "resolved")
+        self.assertEqual(geo["city"]["method"], "inferred_from_address")
+        self.assertIn("city_inferred_from_address", geo["issues"])
+
+    def test_unknown_town_stays_null(self):
+        geo = places.geography({"location": None, "gmaps_formatted_address": "Main St, Nowhere, Mexico"})
+        self.assertNotEqual(geo["city"]["status"], "resolved")
+
+    def test_stated_location_wins(self):
+        geo = places.geography({"location": "Tulum", "gmaps_formatted_address":
+                                "77720 Playa del Carmen, Q.R., México"})
+        self.assertNotEqual(geo["city"].get("method"), "inferred_from_address")
