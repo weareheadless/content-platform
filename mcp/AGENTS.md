@@ -24,9 +24,11 @@ Drive folders or locations. Verify the exact Drive folder and map before
 promotion; a unit must not overwrite or repurpose its parent listing.
 
 Use `development_service.create_candidate`, not the deprecated
-`db.upsert_development`. It queues `verify_mapping`. Promote only after that job
-confirms a complete, unique `development_root`, then queue `initial_ingest` and
-wait for success before extracting:
+`db.upsert_development`. It queues `verify_mapping`; when that job confirms a
+complete, unique `development_root` the worker promotes the mapping, queues
+`initial_ingest`, and after a successful ingest queues `extract`, with no
+operator step. Daily BrokerCenter discovery does the same for new rows. The
+manual equivalent, for reference:
 
 ```python
 from mcp_server import development_service, job_service, mapping_service

@@ -98,6 +98,12 @@ def main() -> int:
     print(f"\nrecorded: {result['counts']['present']} present, "
           f"{result['counts']['stale']} stale, {result['counts']['untouched']} untouched "
           f"({result['coverage']:.0%} coverage)")
+    admitted = bc.admit_new(report)
+    print(f"new candidates: {len(admitted['admitted'])} queued for verification, "
+          f"{len(admitted['skipped'])} without an own folder, "
+          f"{len(admitted['failed'])} refused")
+    for item in admitted["failed"]:
+        print(f"  {item['name']}: {item['error']}")
     return 0
 
 

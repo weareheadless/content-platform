@@ -81,9 +81,12 @@ costalina-residences, casa-dragonfly and kaahal (verify, promote, ingest).
 brief failed for the-leaf, tankah-52 and tringulo (output caps and unfunded
 providers); rerun after Phase 1.
 
-**Paused schedules.** Susi drip (10:40), BrokerCenter discovery
-(`launch_basetotal_sync.sh`, catalog hold since 2026-12-21) and the Pulse wire
-(`generate_wire.py`, same hold). The scanner (`mcp_scanner`, hourly), the Atlas
+**Paused schedules.** Susi drip (10:40) and the Pulse wire (`generate_wire.py`,
+catalog hold since 2026-12-21). BrokerCenter discovery runs daily at 06:00
+again (2026-12-24): new rows become candidates and are verified, ingested and
+extracted automatically. Of 634 BrokerCenter rows, 408 were watched; a check of
+the 207 never-verified mappings found 34 clean folders (now ingested), 163 Drive
+404s (never shared or deleted) and 10 duplicates or shared parents. The scanner (`mcp_scanner`, hourly), the Atlas
 drip and the document-presence check (05:50) run.
 
 **Code.** Branch `p4-city-guides-editorial` is 250 commits ahead of `main`,

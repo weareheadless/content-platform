@@ -215,7 +215,8 @@ def reconcile(crawl: Crawl) -> dict:
             })
 
     catalogued = {normalise_name(d.get("name")) for d in db.list_developments(limit=100_000)}
-    new = [{"name": row.name, "drive_url": row.drive_url}
+    new = [{"name": row.name, "drive_url": row.drive_url, "zone": row.zone,
+            "shared": len(owners.get(row.folder_id, [])) > 1}
            for key, row in rows.items() if key not in catalogued]
 
     return {
@@ -265,6 +266,34 @@ def apply(report: dict, *, as_of: str | None = None,
     )
     return {**result, "coverage": coverage, "applied_moves": 0,
             "reported_moves": len(report.get("moved") or [])}
+
+
+def admit_new(report: dict) -> dict:
+    """Create a candidate for each new BrokerCenter row that has its own folder.
+
+    `create_candidate` queues `verify_mapping`; the worker then promotes,
+    ingests and extracts a clean development root by itself. A row without a
+    Drive link, or whose folder is a drive shared with other rows, is skipped:
+    four listings must not read one source.
+    """
+    from . import development_service
+
+    admitted, skipped, failed = [], [], []
+    for item in report.get("new") or []:
+        if not FOLDER_RE.search(item.get("drive_url") or "") or item.get("shared"):
+            skipped.append(item["name"])
+            continue
+        try:
+            result = development_service.create_candidate(
+                item["name"], item["drive_url"], source="basetotal",
+                metadata={"zone": item.get("zone")} if item.get("zone") else None,
+                actor="brokercenter-discovery",
+            )
+        except ValueError as exc:
+            failed.append({"name": item["name"], "error": str(exc)[:200]})
+            continue
+        admitted.append(result["development"]["slug"])
+    return {"admitted": admitted, "skipped": skipped, "failed": failed}
 
 
 def summary_text(report: dict) -> str:

@@ -68,8 +68,10 @@ On the host, `/MCP` and `/REAIupdate` are symlinks into the checkout at
 
 The Susi lane of the drip (§5.3) runs at 10:40 (`launch_drip_live.sh
 susimacdonald`); it is paused until the plan's Phase 3. BrokerCenter discovery
-(`launch_basetotal_sync.sh`, Mon 06:00) and the Pulse wire (`generate_wire.py`)
-are on hold since 2026-12-21. `refresh_document_presence.py --apply` runs daily
+(`launch_basetotal_sync.sh`) runs daily at 06:00: a new row with its own Drive
+folder becomes a candidate (`brokercenter_root.admit_new`), and the worker
+verifies, promotes, ingests and extracts it with no person in the loop. The
+Pulse wire (`generate_wire.py`) is on hold since 2026-12-21. `refresh_document_presence.py --apply` runs daily
 at 05:50, before the drips.
 
 ### 2.3 Data

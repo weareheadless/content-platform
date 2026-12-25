@@ -189,6 +189,13 @@ def _run_initial_ingest(job: dict, *, remap: bool = False) -> dict:
         "data_current": current,
         "remap": remap,
     })
+    # The scanner only reads files that change after this point, so the
+    # ingested files are read here, once (plan §4.1).
+    extract = job_service.enqueue(
+        "extract", dev["slug"], requested_by=job.get("requested_by") or "worker",
+        idempotency_key=f"auto-extract:{dev['slug']}:{mapping['id']}:{mapping['revision']}",
+    )
+    progress["extract_job_id"] = (extract or {}).get("id")
     return progress
 
 
@@ -236,10 +243,18 @@ def _run_verify_mapping(job: dict) -> dict:
     mapping_id = progress.get("mapping_id")
     if mapping_id is None:
         raise JobExecutionError("verify_mapping requires progress.mapping_id")
-    mapping = mapping_service.verify_mapping(
-        int(mapping_id), actor=job.get("requested_by") or "worker",
+    actor = job.get("requested_by") or "worker"
+    mapping = mapping_service.verify_mapping(int(mapping_id), actor=actor)
+    # A verified development root goes on by itself: promote, then ingest.
+    # verify_mapping only succeeds for a unique, complete development root, so
+    # nothing here waits for a person.
+    mapping = mapping_service.promote_mapping(int(mapping_id), actor=actor)
+    ingest = job_service.enqueue(
+        "initial_ingest", job["dev_slug"], requested_by=actor,
+        idempotency_key=f"auto-ingest:{job['dev_slug']}:{mapping_id}:{mapping.get('revision')}",
     )
-    return _with_progress(job, stage="mapping_verified", mapping=mapping)
+    return _with_progress(job, stage="mapping_verified", mapping=mapping,
+                          ingest_job_id=(ingest or {}).get("id"))
 
 
 def _run_archive(job: dict) -> dict:
