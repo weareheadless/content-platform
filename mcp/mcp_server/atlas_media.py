@@ -19,6 +19,7 @@ _MARKETING_CATEGORIES = (
     "showroom", "render", "interior", "exterior", "amenity",
 )
 _COVER_CATEGORIES = {"showroom", "render", "exterior"}
+_FALLBACK_COVER_CATEGORIES = {"interior", "amenity"}
 _NON_REAL_ESTATE_CATEGORIES = {
     "document", "other", "other_non_real_estate", "unknown",
 }
@@ -334,7 +335,8 @@ def build_media(rows) -> dict:
         {"media": [...], "cover_index": int | None, "constructionUpdates": [...]}
         with marketing gallery entries first, typed floor plans after them,
         construction updates in their separate ordered array, and the cover
-        pointing only at a showroom/render/exterior entry (or null).
+        pointing at a showroom/render/exterior entry, else an interior or
+        amenity entry, never a floor plan or construction (or null).
     """
     selected = []
     for index, row in enumerate(rows or []):
@@ -365,10 +367,17 @@ def build_media(rows) -> dict:
     )[-MAX_CONSTRUCTION:]
 
     media = [_entry(item, order) for order, item in enumerate(media_items)]
+    # Owner 2026-12-25: with no showroom/render/exterior, the best interior
+    # or amenity photo is the cover. Floor plans, logos and construction never.
     cover_index = next((
         order for order, item in enumerate(media_items)
         if item["category"] in _COVER_CATEGORIES
     ), None)
+    if cover_index is None:
+        cover_index = next((
+            order for order, item in enumerate(media_items)
+            if item["category"] in _FALLBACK_COVER_CATEGORIES
+        ), None)
     construction_updates = [
         _entry(item, order) for order, item in enumerate(construction_items)
     ]

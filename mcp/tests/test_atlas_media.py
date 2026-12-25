@@ -223,7 +223,15 @@ class BuildMediaTest(unittest.TestCase):
             _row(sha256=_sha(7), category="interior"),
             _row(sha256=_sha(8), category="floor_plan", kind="floor_plan"),
         ])
-        self.assertIsNone(no_cover["cover_index"])
+        # Fallback: the best interior/amenity photo, never the floor plan.
+        self.assertEqual(no_cover["media"][no_cover["cover_index"]]["category"]
+                         in {"interior", "amenity"}, True)
+
+        plans_only = atlas_media.build_media([
+            _row(sha256=_sha(9), category="floor_plan", kind="floor_plan"),
+            _row(sha256=_sha(10), category="construction"),
+        ])
+        self.assertIsNone(plans_only["cover_index"])
 
     def test_floor_plans_are_typed_media_outside_marketing_gallery_and_cover(self):
         rows = [

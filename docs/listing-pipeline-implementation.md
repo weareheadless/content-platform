@@ -255,7 +255,8 @@ image is classified by vision within the drip budget, EN and ES alt and caption
 from the same review; never substitute filename tags or an old reading. Only
 confirmed real-estate images are sent (showroom, render, interior, exterior,
 amenity), ranked by score; the cover is the highest-ranked showroom, render or
-exterior. Floor plans stay typed and out of the gallery; construction photos go
+exterior, else (owner 2026-12-25) the highest-ranked interior or amenity; a
+floor plan, logo or construction photo is never the cover. Floor plans stay typed and out of the gallery; construction photos go
 only to `construction_updates[]` with an evidenced `captured_at`. A changed
 image hash advances the listing revision.
 
