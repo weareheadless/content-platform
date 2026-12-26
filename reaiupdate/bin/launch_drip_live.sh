@@ -14,7 +14,7 @@ mkdir -p logs
 LOG="logs/drip-live-$(date +%Y%m%d).log"
 LIVE_VAR="DRIP_LIVE_$(echo "$SITE" | tr -c 'A-Za-z0-9\n' '_' | tr 'a-z' 'A-Z')"
 exec /usr/bin/flock -n "/tmp/drip-${SITE}.lock" \
-  /usr/bin/timeout 5400 env PYTHONPATH=/MCP "${LIVE_VAR}=1" \
+  /usr/bin/timeout 5400 env PYTHONUNBUFFERED=1 PYTHONPATH=/MCP "${LIVE_VAR}=1" \
   /REAIupdate/reai-venv/bin/python scripts/drip.py --site "$SITE" --live \
   --limit-recovery "${DRIP_LIMIT_RECOVERY:-5}" \
   --limit-change "${DRIP_LIMIT_CHANGE:-3}" \

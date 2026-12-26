@@ -434,8 +434,8 @@ def _running_under_tests() -> bool:
         return True
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return True
-    if "unittest" in sys.modules:
-        return True
+    # Not "unittest" in sys.modules: Drive's libraries import unittest.mock in
+    # production, which once locked the scanner and drip out of the catalog.
     argv = getattr(sys, "orig_argv", None) or sys.argv
     for argument in argv:
         name = Path(str(argument)).name
