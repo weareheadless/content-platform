@@ -466,7 +466,18 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
     preview_cache = {}
 
     preview_held = []
+    # Selection budget from the start of the run: checking sent rows for
+    # changes (new photos get reviewed then) and writing text for new rows can
+    # outlast the launcher's 90-minute timeout, and a killed run sends nothing.
+    # Past the budget a run stops looking and sends what it has; the next run
+    # continues where the work is now cached.
+    budget = float(os.environ.get("DRIP_SELECT_BUDGET_SECONDS", "2700"))
+    started = time.monotonic()
+    budget_spent_early = False
     for slug in active:
+        if time.monotonic() - started > budget:
+            budget_spent_early = True
+            break
         current = ledger.current(slug)
         if current is None:
             new_slugs.append(slug)
@@ -526,9 +537,7 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
     # A run stops picking new items once its selection budget is spent and
     # sends what it has; the next run continues. Writing text for a large day
     # otherwise outlasts the launcher's timeout and nothing is sent.
-    budget = float(os.environ.get("DRIP_SELECT_BUDGET_SECONDS", "2700"))
-    started = time.monotonic()
-    budget_spent = False
+    budget_spent = budget_spent_early
     for slug in ranked_new_slugs:
         if len([e for e in selected if e["class"] == "new"]) >= delta_new:
             break
