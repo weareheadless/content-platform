@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import tempfile
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -378,6 +379,17 @@ class DripJobTests(unittest.TestCase):
         self.assertFalse(ingestion_client.warnings_acceptable(["field_cleared_on_adopt"]))
         self.assertFalse(ingestion_client.warnings_acceptable(None))
         self.assertTrue(ingestion_client.warnings_acceptable([]))
+
+    def test_spent_selection_budget_stops_picking_and_reports_it(self):
+        for slug in ("a-one", "b-two"):
+            self.add_dev(slug)
+        self.patch_preview()
+        with mock.patch.dict(os.environ, {"DRIP_SELECT_BUDGET_SECONDS": "-1"}):
+            report = drip_job.run(SITE, client=FakeClient(self.ledger), live=False,
+                                  today="2026-12-21",
+                                  limits={"recovery": 0, "change": 0, "new": 2})
+        self.assertEqual(report["items"], [])
+        self.assertTrue(report["selection_budget_spent"])
 
     def test_new_item_held_yesterday_and_unchanged_is_skipped(self):
         for slug in ("a-held", "b-next", "c-last"):

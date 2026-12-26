@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -521,8 +523,17 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
     # text is already frozen, so checking it again costs no model call.
     previously_held = _previously_held(site_id, day)
     skipped_held = []
+    # A run stops picking new items once its selection budget is spent and
+    # sends what it has; the next run continues. Writing text for a large day
+    # otherwise outlasts the launcher's timeout and nothing is sent.
+    budget = float(os.environ.get("DRIP_SELECT_BUDGET_SECONDS", "2700"))
+    started = time.monotonic()
+    budget_spent = False
     for slug in ranked_new_slugs:
         if len([e for e in selected if e["class"] == "new"]) >= delta_new:
+            break
+        if time.monotonic() - started > budget:
+            budget_spent = True
             break
         try:
             result = drip_preview.preview(
@@ -705,6 +716,7 @@ def run(site_id, *, client, live=False, today=None, limits=DEFAULT_LIMITS,
         "limits": effective_limits,
         "recovery_note": _RECOVERY_NOTE,
         "skipped_held": skipped_held,
+        "selection_budget_spent": budget_spent,
         "preview_held": preview_held,
         "counts": counts,
         "sent_earlier_today": sent_today,
