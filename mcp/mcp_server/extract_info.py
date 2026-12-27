@@ -905,16 +905,13 @@ _BEDROOM_TOKEN_RE = re.compile(
     r"(?i)(\d+)\s*[- ]?\s*(?:bedrooms?|bed|rec[aá]maras?|dormitorios?)\b"
 )
 _BATHROOM_COUNT_RE = re.compile(
-    # Same fix as _GARAGE_COUNT_RE: anchor and bound the leading digit run so
-    # the engine cannot backtrack across every digit position in a long doc.
-    r"(?i)\b(\d{1,2}(?:[.,]\d+)?)\s*[- ]?\s*(?:full\s*)?bathrooms?\b"
+    r"(?i)\b(\d{1,2}(?:[.,]\d+)?)\s*(?:-\s*)?(?:full\s*)?bathrooms?\b"
 )
 _BATHROOM_LABEL_RE = re.compile(r"(?i)\bbathrooms?\s*[:\-]\s*(\d+(?:[.,]\d+)?)\b")
 _GARAGE_COUNT_RE = re.compile(
-    # Anchor the digit run and cap it at two digits. The previous `(\d+)`
-    # with floating `\s*` groups backtracked catastrophically on long
-    # brochures (31s on a single 97KB PDF), stalling the operations rebuild.
-    r"(?i)\b(\d{1,2})\s*[- ]?\s*(?:car|vehicle)?\s*(?:garage|garages|cochera|cocheras)\b"
+    # Each optional token owns its trailing whitespace. Three adjacent \s*
+    # otherwise try every split of a wide blank column in extracted tables.
+    r"(?i)\b(\d{1,2})\s*(?:-\s*)?(?:(?:car|vehicle)\s*)?(?:garage|garages|cochera|cocheras)\b"
 )
 _GARAGE_LABEL_RE = re.compile(
     r"(?i)(?:garage|cochera)\s*[:\-]\s*(\d+)\s*(?:cars?|coches?|autos?)?\b"

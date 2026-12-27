@@ -89,6 +89,18 @@ class LooksLikeRealTextTest(unittest.TestCase):
 
 
 class SourceFactsTest(unittest.TestCase):
+    def test_wide_blank_columns_preserve_dimension_matches_and_quotes(self):
+        blank = " " * 256
+        text = f"1{blank}column\n2\t-  car{blank}garages\n1,5 - full bathrooms"
+        facts = extract_info._document_dimension_facts(text)
+        self.assertEqual(facts["garage_spaces"], 2)
+        self.assertEqual(facts["garage_spaces_source_quote"], "2 - car garages")
+        self.assertEqual(facts["bathrooms"], 1.5)
+        self.assertEqual(facts["bathrooms_source_quote"], "1,5 - full bathrooms")
+        for phrase in ("3 vehicle garage", "3-cocheras", "3cochera", "3  garage"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(extract_info._GARAGE_COUNT_RE.fullmatch(phrase)[1], "3")
+
     def test_interior_area_extracts_misspelled_square_meters_source_label(self):
         text = "Squre Meters: 68 m2\nUnit Type: 1BR 1 BA"
 
