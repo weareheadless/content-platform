@@ -12,9 +12,11 @@ worse than no dashboard:
 """
 from __future__ import annotations
 
+import sqlite3
 import unittest
+from unittest import mock
 
-from mcp_server import pipeline_funnel
+from mcp_server import db, pipeline_funnel
 
 
 class StructureTest(unittest.TestCase):
@@ -41,7 +43,49 @@ class StructureTest(unittest.TestCase):
 
 
 class LiveFunnelTest(unittest.TestCase):
-    """Runs against the catalog; the invariants are structural, not numeric."""
+    """Exercise the real schema with a mix of scanned and imported data."""
+
+    def setUp(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        patcher = mock.patch.object(db, "get_conn", return_value=conn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db.init_db()
+        for slug in ("archived", "unmapped", "imported", "empty", "complete"):
+            conn.execute(
+                """INSERT INTO developments (slug, name, lifecycle_state, created_at, updated_at)
+                   VALUES (?, ?, ?, 'now', 'now')""",
+                (slug, slug, "archived" if slug == "archived" else "active"))
+            if slug != "unmapped":
+                conn.execute(
+                    """INSERT INTO development_drive_mappings
+                       (dev_slug, folder_id, folder_url, mapping_state, source, revision,
+                        is_current, created_at, updated_at)
+                       VALUES (?, ?, ?, 'verified', 'test', 1, 1, 'now', 'now')""",
+                    (slug, slug, slug))
+            if slug in {"empty", "complete"}:
+                conn.execute(
+                    """INSERT INTO drive_scan_attempts (dev_slug, snapshot_status, attempted_at)
+                       VALUES (?, 'complete', 'now')""", (slug,))
+            if slug != "empty":
+                conn.execute(
+                    """INSERT INTO documents (dev_slug, drive_file_id, doc_type, created_at)
+                       VALUES (?, 'f', 'price_list', 'now')""", (slug,))
+                conn.execute(
+                    """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, created_at)
+                       VALUES (?, 'f', 'price_list', '{}', 'now')""", (slug,))
+                conn.execute(
+                    """INSERT INTO price_sqm (dev_slug, drive_file_id, created_at, updated_at)
+                       VALUES (?, 'f', 'now', 'now')""", (slug,))
+
+    def test_imports_do_not_skip_stages_or_inflate_consumer_denominators(self):
+        result = pipeline_funnel.funnel()
+        self.assertEqual([s["count"] for s in result["steps"]], [5, 4, 3, 2, 1, 1, 1])
+        self.assertEqual([d["reasons"][0]["key"] for d in result["drops"] if d["lost"]],
+                         ["archived", "no_mapping", "never_scanned", "no_files"])
+        self.assertTrue(all(leg["of"] == 1 for leg in result["consumers"]))
 
     def test_every_step_is_monotonic(self):
         self.assertEqual(pipeline_funnel.monotonic_problems(), [])

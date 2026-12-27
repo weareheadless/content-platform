@@ -126,8 +126,10 @@ def funnel() -> dict:
     """Count the trunk and the consumer legs, attributing every drop."""
     conn = db.get_conn()
     steps = [{"key": key, "label": label,
-              "count": conn.execute(f"SELECT COUNT(*) FROM developments d WHERE {predicate}").fetchone()[0]}
-             for key, label, predicate in TRUNK]
+              "count": conn.execute(
+                  f"SELECT COUNT(*) FROM developments d WHERE {_predicate(key)}"
+              ).fetchone()[0]}
+             for key, label, _ in TRUNK]
 
     drops = []
     for previous, current in zip(steps, steps[1:]):
@@ -160,9 +162,13 @@ def funnel() -> dict:
 
 
 def _predicate(stage: str) -> str:
+    # Imported documents and old readings can outlive a mapping or predate
+    # complete scans. Count a row only if it reached every preceding step.
+    conditions = []
     for key, _label, predicate in TRUNK:
+        conditions.append(f"({predicate})")
         if key == stage:
-            return predicate
+            return " AND ".join(conditions)
     for key, _label, predicate in LEGS:
         if key == stage:
             return predicate
@@ -194,22 +200,20 @@ def _attribute(stage: str, next_stage: str, limit: int) -> list[dict]:
     conn = db.get_conn()
     stage_predicate = _predicate(stage)
     next_predicate = _predicate(next_stage)
-    remaining = limit
-    reasons = []
-    for key, label, predicate in DROP_REASONS.get((stage, next_stage), []):
-        if remaining <= 0:
-            break
-        rows = conn.execute(
-            f"""SELECT COUNT(*) FROM developments d
-                 WHERE ({predicate}) AND ({stage_predicate}) AND NOT ({next_predicate})"""
-        ).fetchone()[0]
-        taken = min(rows, remaining)
-        if taken:
-            reasons.append({"key": key, "label": label, "count": taken})
-            remaining -= taken
-    if remaining > 0:
-        reasons.append({"key": "other", "label": "Other", "count": remaining})
-    return reasons
+    rules = DROP_REASONS[stage, next_stage]
+    # Count each development under its first matching reason, even if
+    # multiple predicates apply to it.
+    cases = " ".join(f"WHEN ({predicate}) THEN {i}"
+                     for i, (_, _, predicate) in enumerate(rules))
+    rows = conn.execute(
+        f"""SELECT CASE {cases} ELSE {len(rules)} END, COUNT(*)
+              FROM developments d
+             WHERE ({stage_predicate}) AND ({next_predicate}) IS NOT TRUE
+             GROUP BY 1 ORDER BY 1"""
+    )
+    labels = [(key, label) for key, label, _ in rules] + [("other", "Other")]
+    return [{"key": labels[i][0], "label": labels[i][1], "count": count}
+            for i, count in rows]
 
 
 def monotonic_problems() -> list[str]:
