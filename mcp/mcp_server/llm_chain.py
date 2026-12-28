@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import uuid
 from dataclasses import dataclass
@@ -212,6 +213,30 @@ def is_exhausted(status: int, body: str) -> bool:
     return status in _EXHAUSTED_STATUS or 500 <= status <= 599
 
 
+_CREDIT_ERROR = re.compile(
+    r"\b(?:insufficient (?:funds|balance|credits?|quota)|out of credits?|"
+    r"no (?:remaining )?credits?(?: left| remaining)?|"
+    r"(?:credits?|balance|credit balance|spending limit|billing hard limit) "
+    r"(?:(?:is|has been) )?(?:exhausted|depleted|exceeded|reached|too low)|"
+    r"weekly (?:usage )?(?:limit|quota) (?:reached|exceeded|exhausted)|"
+    r"(?:reached|exceeded) (?:your |the )?weekly (?:usage )?(?:limit|quota)|"
+    r"not enough credits?|credits? (?:limit exceeded|used up))\b"
+)
+
+
+def _credit_fallback(provider: Provider, status: int, text: str) -> Provider | None:
+    """Only gateway BYOK requests can use the shared OpenKodo account."""
+    auth = (provider.headers or {}).get("cf-aig-authorization")
+    if provider.name not in {"commandcode", "opencode"} or provider.api_key or not auth:
+        return None
+    normalized = re.sub(r"[_\s-]+", " ", text.casefold())
+    if status != 402 and not _CREDIT_ERROR.search(normalized):
+        return None
+    return Provider("openkodo", provider.base_url, "",
+                    "custom-openkodo/deepseek-v4.1-flash-1214",
+                    {"cf-aig-authorization": auth})
+
+
 def _usage_fields(response: dict | None) -> tuple[int | None, int | None, float | None]:
     """Pull token counts and list cost from an OpenAI-shaped response."""
     if not isinstance(response, dict):
@@ -284,7 +309,12 @@ def chat(
     caller's `max_tokens` / `max_completion_tokens` is therefore dropped here,
     and an empty answer moves the chain on instead of retrying at a smaller cap.
     """
-    candidates = providers if providers is not None else chain()
+    candidates = list(providers) if providers is not None else chain()
+    text_only = all(
+        part.get("type") == "text"
+        for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"] if isinstance(part, dict)
+    )
     if not candidates:
         raise LLMUnavailable(
             "no LLM provider is configured; put OPENCODE / COMMANDCODE / OPENROUTER "
@@ -329,7 +359,13 @@ def chat(
                     provider=provider, purpose=purpose, dev_slug=dev_slug,
                     ref=ref, ok=False,
                     error=f"HTTP {response.status_code}: {text}")
-                if not is_exhausted(response.status_code, text):
+                fallback = (_credit_fallback(provider, response.status_code, response.text)
+                            if text_only and purpose != "drip_vision" else None)
+                # Append once, after every existing candidate, even if both
+                # eligible providers report an empty balance in the same call.
+                if fallback and not any(p.name == "openkodo" for p in candidates):
+                    candidates.append(fallback)
+                if not fallback and not is_exhausted(response.status_code, text):
                     raise LLMUnavailable(
                         f"{provider.name} rejected the request ({response.status_code}): {text}"
                     )

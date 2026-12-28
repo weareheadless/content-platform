@@ -90,6 +90,51 @@ if __name__ == "__main__":
 class GatewayChainTest(unittest.TestCase):
     """Owner decision 2026-12-17: calls go through the Cloudflare AI Gateway."""
 
+    @mock.patch.object(llm_chain, "_log_model_call")
+    @mock.patch.object(llm_chain.requests, "post")
+    def test_gateway_credit_reserve(self, post, ledger):
+        gateway = self._files("AI_GATEWAY_URL=https://gateway.test/v1/shared\nAI_GATEWAY_TOKEN=test\n")
+        for names, error in [(["commandcode"], (402, "Payment required")),
+                             (["opencode"], (429, "insufficient_quota")),
+                             (["opencode"], (429, "GoUsageLimitError: reached your weekly usage limit")),
+                             (["commandcode", "opencode"], (400, "insufficient_balance"))]:
+            with self.subTest(names=names):
+                post.reset_mock()
+                providers = llm_chain.gateway_chain(names, gateway_file=gateway)
+                post.side_effect = [mock.Mock(status_code=error[0], text=error[1])
+                                    for _ in names] + [_response("ok")]
+                _, used = llm_chain.chat(messages=[], providers=providers, payload={"max_tokens": 1})
+                self.assertEqual(used.name, "openkodo")
+                self.assertEqual(len(providers), len(names))
+                self.assertEqual([c.kwargs["json"]["model"] for c in post.call_args_list],
+                                 [p.model for p in providers] + ["custom-openkodo/deepseek-v4.1-flash-1214"])
+                call = post.call_args
+                self.assertEqual(call.args[0], "https://gateway.test/v1/shared/compat/chat/completions")
+                self.assertNotIn("max_tokens", call.kwargs["json"])
+                self.assertEqual(call.kwargs["headers"]["cf-aig-authorization"], "Bearer test")
+                for key in ("Authorization", "x-opencode-session", "CommandCode-Session-Id"):
+                    self.assertNotIn(key, call.kwargs["headers"])
+
+    @mock.patch.object(llm_chain, "_log_model_call")
+    @mock.patch.object(llm_chain.requests, "post")
+    def test_credit_reserve_preserves_priority_and_error_paths(self, post, ledger):
+        gateway = self._files("AI_GATEWAY_URL=https://gateway.test/v1/shared\nAI_GATEWAY_TOKEN=test\n")
+        providers = llm_chain.gateway_chain(["commandcode", "openrouter"], gateway_file=gateway)
+        post.side_effect = [mock.Mock(status_code=402, text=""), _response("ok")]
+        self.assertEqual(llm_chain.chat(messages=[], providers=providers)[1].name, "openrouter")
+        direct = llm_chain.Provider("opencode", "https://direct.test", "test", "m")
+        for provider, status, text, messages in [
+            (providers[0], 429, "rate_limit", []), (providers[0], 401, "unauthorized", []),
+            (providers[0], 500, "unavailable", []), (providers[0], 400, "bad request", []),
+            (providers[1], 402, "out of credits", []), (direct, 402, "", []),
+            (providers[0], 402, "", [{"content": [{"type": "image_url"}]}]),
+        ]:
+            post.reset_mock()
+            post.side_effect = [mock.Mock(status_code=status, text=text)]
+            with self.assertRaises(llm_chain.LLMUnavailable):
+                llm_chain.chat(messages=messages, providers=[provider])
+            self.assertEqual(post.call_count, 1)
+
     def _files(self, gateway_text: str):
         import tempfile, os
         folder = tempfile.mkdtemp()
