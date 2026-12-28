@@ -325,7 +325,7 @@ def chat(
     # 23:59 UTC a request without one fails 400 session_id_required). Each
     # chat() call is its own conversation.
     conversation_id = "conv_" + uuid.uuid4().hex
-    for provider in candidates:
+    for index, provider in enumerate(candidates):
         body = {key: value for key, value in (payload or {}).items()
                 if key not in OUTPUT_CAP_KEYS}
         body["model"] = provider.model
@@ -361,10 +361,12 @@ def chat(
                     error=f"HTTP {response.status_code}: {text}")
                 fallback = (_credit_fallback(provider, response.status_code, response.text)
                             if text_only and purpose != "drip_vision" else None)
-                # Append once, after every existing candidate, even if both
-                # eligible providers report an empty balance in the same call.
+                # Keep earlier providers in place. If OpenRouter already ran
+                # (or is absent), use the reserve last without replaying it.
                 if fallback and not any(p.name == "openkodo" for p in candidates):
-                    candidates.append(fallback)
+                    slot = next((i for i in range(index + 1, len(candidates))
+                                 if candidates[i].name == "openrouter"), len(candidates))
+                    candidates.insert(slot, fallback)
                 if not fallback and not is_exhausted(response.status_code, text):
                     raise LLMUnavailable(
                         f"{provider.name} rejected the request ({response.status_code}): {text}"

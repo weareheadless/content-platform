@@ -121,7 +121,7 @@ class GatewayChainTest(unittest.TestCase):
         gateway = self._files("AI_GATEWAY_URL=https://gateway.test/v1/shared\nAI_GATEWAY_TOKEN=test\n")
         providers = llm_chain.gateway_chain(["commandcode", "openrouter"], gateway_file=gateway)
         post.side_effect = [mock.Mock(status_code=402, text=""), _response("ok")]
-        self.assertEqual(llm_chain.chat(messages=[], providers=providers)[1].name, "openrouter")
+        self.assertEqual(llm_chain.chat(messages=[], providers=providers)[1].name, "openkodo")
         direct = llm_chain.Provider("opencode", "https://direct.test", "test", "m")
         for provider, status, text, messages in [
             (providers[0], 429, "rate_limit", []), (providers[0], 401, "unauthorized", []),
@@ -134,6 +134,34 @@ class GatewayChainTest(unittest.TestCase):
             with self.assertRaises(llm_chain.LLMUnavailable):
                 llm_chain.chat(messages=messages, providers=[provider])
             self.assertEqual(post.call_count, 1)
+
+    @mock.patch.object(llm_chain, "_log_model_call")
+    @mock.patch.object(llm_chain.requests, "post")
+    def test_reserve_once_before_router_without_reordering_other_providers(self, post, ledger):
+        gateway = self._files("AI_GATEWAY_URL=https://gateway.test/v1/shared\nAI_GATEWAY_TOKEN=test\n")
+        for order, statuses, expected in [
+            (llm_chain.DEFAULT_ORDER, [402, 503, 503, 429, 402],
+             ["commandcode", "open-design", "openkodo", "openrouter", "opencode"]),
+            (["opencode", "commandcode", "openrouter"], [402, 402, 503, 200],
+             ["opencode", "commandcode", "openkodo", "openrouter"]),
+            (llm_chain.DEFAULT_ORDER, [402, 200], ["commandcode", "open-design"]),
+            (llm_chain.DEFAULT_ORDER, [429, 503, 200], ["commandcode", "open-design", "openrouter"]),
+            (llm_chain.DEFAULT_ORDER, [429, 503, 503, 402, 200],
+             ["commandcode", "open-design", "openrouter", "opencode", "openkodo"]),
+        ]:
+            with self.subTest(statuses=statuses):
+                ledger.reset_mock()
+                providers = llm_chain.gateway_chain(order, gateway_file=gateway)
+                post.side_effect = [_response("OK") if code == 200 else
+                                    mock.Mock(status_code=code, text="") for code in statuses]
+                if statuses[-1] == 200:
+                    _, winner = llm_chain.chat(messages=[], providers=providers)
+                    self.assertEqual(winner.name, expected[-1])
+                else:
+                    with self.assertRaises(llm_chain.LLMUnavailable):
+                        llm_chain.chat(messages=[], providers=providers)
+                self.assertEqual([c.kwargs["provider"].name for c in ledger.call_args_list], expected)
+                self.assertEqual([p.name for p in providers], list(order))
 
     def _files(self, gateway_text: str):
         import tempfile, os
