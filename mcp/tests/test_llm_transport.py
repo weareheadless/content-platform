@@ -18,6 +18,29 @@ def _response(content: str):
 
 
 class ProviderChainTest(unittest.TestCase):
+    def test_commandcode_stream(self):
+        provider = llm_chain.Provider("commandcode", "https://test", "", "deepseek",
+                                      {"cf-aig-authorization": "Bearer test"})
+        response = mock.Mock(status_code=200, headers={"Content-Type": "text/event-stream"})
+        response.iter_lines.return_value = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"ignore"}}]}',
+            b'data: {"choices":[{"delta":{"content":"o"}}]}',
+            b'data: {"choices":[{"delta":{"content":"k"},"finish_reason":"stop"}]}',
+            b'data: {"choices":[],"usage":{"completion_tokens":45000}}', b'data: [DONE]']
+        with mock.patch.object(llm_chain.requests, "post", return_value=response) as post:
+            data, _ = llm_chain.chat(messages=[], providers=[provider],
+                payload={"thinking": {"type": "disabled"}, "max_tokens": 2, "reasoning_effort": "low"})
+        request = post.call_args.kwargs
+        self.assertTrue(request["headers"]["CommandCode-Session-Id"])
+        self.assertTrue(request["stream"])
+        self.assertEqual(request["json"], {"model": "deepseek", "messages": [], "stream": True,
+                                            "stream_options": {"include_usage": True}})
+        self.assertEqual(llm_chain.content_of(data), "ok")
+        self.assertEqual(data["usage"]["completion_tokens"], 45000)
+        response.iter_lines.return_value = [b'data: {"choices":[{"delta":{"content":"part"}}]}']
+        with self.assertRaises(ValueError):
+            llm_chain._completion(response)
+
     def providers(self):
         return [llm_chain.Provider(
             name="gateway", base_url="https://gateway.test/v1",

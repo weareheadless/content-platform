@@ -29,7 +29,8 @@ class EmptyAnswer(Exception):
 def empty_answer(conn, key):
     return conn.execute(
         """SELECT 1 FROM model_calls WHERE ref=? AND ok=0
-           AND error='empty answer' AND completion_tokens>0 LIMIT 1""", (key,)
+           AND error IN ('empty answer','provider truncated completion')
+           AND completion_tokens>0 LIMIT 1""", (key,)
     ).fetchone() is not None
 
 
@@ -54,7 +55,7 @@ def completion(root, conn, slug, purpose, messages, version=None):
     try:
         result, provider = llm_chain.chat(
             messages=messages, purpose=purpose, dev_slug=slug, ref=key,
-            payload={"temperature": 0, "thinking": {"type": "disabled"},
+            payload={"temperature": 0,
                      "response_format": {"type": "json_object"}})
     except llm_chain.LLMUnavailable as exc:
         if empty_answer(conn, key):

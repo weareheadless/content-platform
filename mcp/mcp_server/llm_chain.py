@@ -20,6 +20,7 @@ moves to the next one.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -290,6 +291,36 @@ def _log_model_call(*, provider: Provider, purpose: str | None,
         log.warning("model call log write failed: %s", exc)
 
 
+def _completion(response):
+    """Keep answer deltas only; usage may arrive after the finish event."""
+    if "text/event-stream" not in str(response.headers.get("Content-Type", "")).lower():
+        return response.json()
+    parts, usage, finish = [], {}, None
+    for line in response.iter_lines():
+        if not line.startswith(b"data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == b"[DONE]":
+            break
+        if not raw:
+            continue
+        event = json.loads(raw)
+        if event.get("error"):
+            raise ValueError("provider stream error")
+        usage.update(event.get("usage") or {})
+        for choice in event.get("choices") or []:
+            if choice.get("index", 0) != 0:
+                continue
+            delta = choice.get("delta") or choice.get("message") or {}
+            if delta.get("content"):
+                parts.append(delta["content"])
+            finish = choice.get("finish_reason") or finish
+    if not finish:
+        raise ValueError("stream ended before finish event")
+    return {"choices": [{"message": {"role": "assistant", "content": "".join(parts)},
+                         "finish_reason": finish}], "usage": usage}
+
+
 def chat(
     *,
     messages: list[dict],
@@ -331,18 +362,27 @@ def chat(
                 if key not in OUTPUT_CAP_KEYS}
         body["model"] = provider.model
         body["messages"] = messages
+        streaming = provider.name == "commandcode" and text_only
+        if streaming:
+            for key in ("thinking", "reasoning", "reasoning_effort"):
+                body.pop(key, None)
+            body.update(stream=True, stream_options={"include_usage": True})
         attempted = [body]
         for attempt in attempted:
             try:
                 response = requests.post(
                     f"{provider.base_url}/chat/completions",
                     json=attempt,
+                    **({"stream": True} if streaming else {}),
                     timeout=timeout,
                     headers={
                         **({"Authorization": f"Bearer {provider.api_key}"}
                            if provider.api_key else {}),
                         "Content-Type": "application/json",
                         "User-Agent": USER_AGENT,
+                        **({"Accept": "text/event-stream"} if streaming else {}),
+                        **({"cf-aig-collect-log": "false", "cf-aig-request-timeout": "1800000"}
+                           if streaming and (provider.headers or {}).get("cf-aig-authorization") else {}),
                         **({"CommandCode-Session-Id": conversation_id}
                            if provider.name == "commandcode" else {}),
                         **(provider.headers or {}),
@@ -375,12 +415,20 @@ def chat(
                 reasons.append(f"{provider.name}: {response.status_code} {text}")
                 break
             try:
-                data = response.json()
-            except ValueError as exc:
+                data = _completion(response) if streaming else response.json()
+            except (ValueError, requests.RequestException) as exc:
                 reasons.append(f"{provider.name}: unreadable JSON: {exc}")
                 _log_model_call(
                     provider=provider, purpose=purpose, dev_slug=dev_slug,
                     ref=ref, ok=False, error=f"unreadable JSON: {exc}")
+                break
+            finally:
+                if streaming:
+                    response.close()
+            if (data.get("choices") or [{}])[0].get("finish_reason") == "length":
+                reasons.append(f"{provider.name}: provider truncated completion")
+                _log_model_call(provider=provider, purpose=purpose, dev_slug=dev_slug,
+                                ref=ref, ok=False, response=data, error="provider truncated completion")
                 break
             if content_of(data).strip():
                 _log_model_call(
