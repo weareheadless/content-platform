@@ -218,7 +218,8 @@ _CREDIT_ERROR = re.compile(
     r"no (?:remaining )?credits?(?: left| remaining)?|"
     r"(?:credits?|balance|credit balance|spending limit|billing hard limit) "
     r"(?:(?:is|has been) )?(?:exhausted|depleted|exceeded|reached|too low)|"
-    r"weekly (?:usage )?(?:limit|quota) (?:reached|exceeded|exhausted)|"
+    r"(?:weekly|monthly) (?:usage )?(?:limit|quota) (?:reached|exceeded|exhausted)|"
+    r"usage limit reached \(monthly, resets in |"
     r"(?:reached|exceeded) (?:your |the )?weekly (?:usage )?(?:limit|quota)|"
     r"not enough credits?|credits? (?:limit exceeded|used up))\b"
 )

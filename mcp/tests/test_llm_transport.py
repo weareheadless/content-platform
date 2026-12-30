@@ -97,6 +97,7 @@ class GatewayChainTest(unittest.TestCase):
         for names, error in [(["commandcode"], (402, "Payment required")),
                              (["opencode"], (429, "insufficient_quota")),
                              (["opencode"], (429, "GoUsageLimitError: reached your weekly usage limit")),
+                             (["opencode"], (429, "OpenCode Go usage limit reached (monthly, resets in 17d 4h).")),
                              (["commandcode", "opencode"], (400, "insufficient_balance"))]:
             with self.subTest(names=names):
                 post.reset_mock()
