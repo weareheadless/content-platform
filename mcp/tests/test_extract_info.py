@@ -6,8 +6,7 @@ Guards against the "files rejected" regression:
   (config.LLM_MAX_INPUT_CHARS). Feeding whole 10MB OCR docs made
   deepseek burn its budget on reasoning -> finish_reason='length'
   -> empty output -> extractions rejected.
-- `_call_llm_json` must derive its output budget from
-  config.LLM_MAX_TOKENS and escalate on truncation.
+- The chain controls output length.
 """
 import sys
 import tempfile
@@ -365,48 +364,38 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
             "test reached requests.post; mock mcp_server.llm_chain.chat instead",
         )
 
-    def test_uses_config_budget_and_escalates_on_length(self):
-        """On finish_reason='length' the budget must double, up to 4x."""
-        attempts = {"budgets": []}
+    def test_one_uncapped_read(self):
+        response = {"choices": [{"message": {"content": '{}'}}]}
+        with mock.patch("mcp_server.llm_chain.chat", return_value=(response, mock.Mock(model="deepseek"))) as chat:
+            result = extract_info._call_llm_json("prompt", dev_slug="example")
+        self.assertEqual(result["_reader_model"], "deepseek")
+        chat.assert_called_once()
+        self.assertNotIn("max_tokens", chat.call_args.kwargs["payload"])
+        self.assertEqual(chat.call_args.kwargs["dev_slug"], "example")
 
-        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
-
-        def fake_chat(*, messages, payload, timeout):
-            attempts["budgets"].append(payload["max_tokens"])
-            # First two attempts truncate; third succeeds.
-            if len(attempts["budgets"]) < 3:
-                return ({"choices": [{"message": {"content": '{"price_range": "x'},
-                                      "finish_reason": "length"}]}, provider)
-            return ({"choices": [{"message": {"content": '{"price_range": "from 2M MXN"}'},
-                                  "finish_reason": "stop"}]}, provider)
-
-        with mock.patch.object(config, "LLM_MAX_TOKENS", 1500), \
-             mock.patch.object(config, "TEXT_API_KEY", "llm.env"), \
-             mock.patch("mcp_server.llm_chain.chat", side_effect=fake_chat):
-            result = extract_info._call_llm_json("prompt")
-
-        self.assertEqual(attempts["budgets"], [1500, 3000, 6000])
-        self.assertEqual(result, {"price_range": "from 2M MXN"})
-
-    def test_returns_none_when_always_length(self):
-        """Repeated truncation must not return a repaired-but-garbage dict."""
-        provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
-
-        def always_truncated(*, messages, payload, timeout):
-            return ({"choices": [{"message": {"content": '{"price_range": "x'},
-                                  "finish_reason": "length"}]}, provider)
-
-        with mock.patch.object(config, "LLM_MAX_TOKENS", 1000), \
-             mock.patch.object(config, "TEXT_API_KEY", "llm.env"), \
-             mock.patch("mcp_server.llm_chain.chat", side_effect=always_truncated) as chat:
-            result = extract_info._call_llm_json("prompt")
-        self.assertIsNone(result)
-        # All three escalating budgets were tried before giving up.
-        self.assertEqual(chat.call_count, 3)
-
-    def test_skips_when_no_key(self):
-        with mock.patch.object(config, "TEXT_API_KEY", ""):
-            self.assertIsNone(extract_info._call_llm_json("prompt"))
+    def test_brochure_evidence(self):
+        from mcp_server import catalog
+        quote = "Price: $310,000 USD"
+        data = {"resale_ask": {"amount": 310000, "currency": "USD", "source_quote": quote},
+                "property_details": [{"kind":"private", "en":"12 m² terrace", "es":"terraza de 12 m²", "source_quote":"terrace"}]}
+        extract_info._verified_details(data, quote + " terrace and 12 m² storage")
+        self.assertEqual(data["property_details"], [])
+        doc = dict(drive_file_id="file", md5="a", modified_time="2026-12-01", doc_type="brochure")
+        row = dict(drive_file_id="file", document_hash="a", data=data)
+        self.assertEqual(catalog._current_brochure([doc], [row])["data"]["resale_ask"]["amount"], 310000)
+        self.assertFalse(catalog._current_brochure([dict(doc, md5="b")], [row]))
+        self.assertFalse(catalog._current_brochure([doc, dict(doc, drive_file_id="new", modified_time="2026-12-02")], [row]))
+        other = dict(doc, drive_file_id="other", md5="b")
+        conflicting = dict(drive_file_id="other", document_hash="b",
+                           data={"resale_ask": {"amount": 320000, "currency": "USD"}})
+        self.assertFalse(catalog._current_brochure([doc, other], [row, conflicting]))
+        data["resale_ask"]["amount"] = 999999
+        extract_info._verified_details(data, quote)
+        self.assertNotIn("resale_ask", data)
+        for line in ("$310,000", "$310,000 MXN"):
+            data = {"resale_ask": {"amount": 310000, "currency": "USD", "source_quote": line}}
+            extract_info._verified_details(data, line)
+            self.assertNotIn("resale_ask", data)
 
 
 class SingleProviderPathTest(unittest.TestCase):

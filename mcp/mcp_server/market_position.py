@@ -12,7 +12,7 @@ import json
 from datetime import date, timedelta
 from statistics import median
 
-from . import history_trend, ingestion_projection, places, price_sqm, wix_content
+from . import db, freshness, history_trend, ingestion_projection, places, price_sqm, wix_content
 
 # A sales change is published only when both are true: at least 3 units sold
 # more and at least 5 share points higher. Below that a reading difference is
@@ -115,11 +115,12 @@ def _int(value) -> int:
 def _points(conn, slug: str, identity, today: date) -> list[dict]:
     """Whole-development readings from history_readings, one point per md5."""
     points = []
+    current = db.price_document_hashes(slug, conn)
     for row in _rows(conn,
                      "SELECT md5, detected, is_current, reading_json"
                      " FROM history_readings WHERE dev_slug = ?", (slug,)):
         detected = row.get("detected")
-        if not detected:
+        if not detected or row.get("md5") not in current:
             continue
         day = str(detected)[:10]
         try:
@@ -129,7 +130,7 @@ def _points(conn, slug: str, identity, today: date) -> list[dict]:
         if today is not None and when > today:
             continue
         reading = history_trend.parse_reading(row.get("reading_json"))
-        if not isinstance(reading, dict):
+        if not isinstance(reading, dict) or reading.get("unverified_image"):
             continue
         if not history_trend.covers_whole(reading.get("scope"), identity):
             continue
@@ -154,6 +155,9 @@ def _points(conn, slug: str, identity, today: date) -> list[dict]:
 
 def sales_progress(conn, slug: str, *, today: date) -> dict | None:
     """Sales share and a dated, noise-gated change from whole-project lists."""
+    if (freshness.state_for(slug, conn=conn)["state"] == freshness.EXPIRED
+            or price_sqm.history_withheld(slug, conn)):
+        return None
     identity, _town = _identity(conn, slug)
     points = _points(conn, slug, identity, today)
     counted_points = [
@@ -338,7 +342,8 @@ def build_cohort(conn, *, today: date) -> dict[str, dict]:
     cohort: dict[str, dict] = {}
     for dev in developments:
         slug = dev.get("slug")
-        if not slug or wix_content.is_rental_listing(dev, {}):
+        if (not slug or wix_content.is_rental_listing(dev, {})
+                or freshness.state_for(slug, conn=conn)["state"] == freshness.EXPIRED):
             continue
         cohort[slug] = {
             "slug": slug,
@@ -349,15 +354,16 @@ def build_cohort(conn, *, today: date) -> dict[str, dict]:
     return cohort
 
 
-_COHORT_CACHE: dict[date, dict] = {}
+_COHORT_CACHE: dict[tuple, dict] = {}
 
 
 def cohort_for(conn, *, today: date) -> dict[str, dict]:
-    """The day's cohort, built once per process (a drip previews ~725 items)."""
-    if today not in _COHORT_CACHE:
+    """Reuse a cohort only for the same catalog snapshot and rate day."""
+    key = (conn, today, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
+    if key not in _COHORT_CACHE:
         _COHORT_CACHE.clear()
-        _COHORT_CACHE[today] = build_cohort(conn, today=today)
-    return _COHORT_CACHE[today]
+        _COHORT_CACHE[key] = build_cohort(conn, today=today)
+    return _COHORT_CACHE[key]
 
 
 def wire_sales_progress(progress: dict | None) -> dict | None:

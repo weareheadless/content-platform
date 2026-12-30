@@ -54,7 +54,7 @@ class _WithDb(unittest.TestCase):
 
         # A deterministic rate cache: one file for every test, so a converted
         # figure never depends on the host's live rates.
-        self.rates = Path(self._path).with_name("rates.json")
+        self.rates = self._path.with_suffix(".rates.json")
         self.rates.write_text(json.dumps({
             "base": "USD", "last_updated": "2026-12-01T00:00:00",
             "rates": {"MXN": 20.0, "USD": 1.0},
@@ -412,15 +412,21 @@ class ReviewedReadingSuppressionTest(_WithDb):
             "dev", "bad", "md5-bad", reason="reviewed corrupt")
         self.assertIsNone(self._served()["price"])
 
-        # A changed document/source hash stops matching the suppression.
+        # The corrected reading is eligible only for the matching document.
         self._conn.execute(
             "UPDATE price_sqm SET source_md5 = ? WHERE dev_slug = 'dev' AND drive_file_id = 'bad'",
+            ("md5-corrected",),
+        )
+        self.assertIsNone(self._served()["price"])
+        self._conn.execute(
+            "UPDATE documents SET md5 = ? WHERE dev_slug = 'dev' AND drive_file_id = 'bad'",
             ("md5-corrected",),
         )
         self._conn.commit()
         corrected = self._served()
         self.assertEqual(corrected["price"]["min_price"], 2_735_000)
         self.assertEqual(corrected["blocked"], [])
+        self.assertTrue(price_sqm.history_withheld("dev"))
 
         self.assertTrue(price_sqm.release_price_reading_suppression(
             "dev", "bad", "md5-bad"))
@@ -429,6 +435,35 @@ class ReviewedReadingSuppressionTest(_WithDb):
         restored = self._served()
         self.assertEqual(restored["price"]["min_price"], 2_735_000)
         self.assertEqual(restored["blocked"], [])
+        self.assertFalse(price_sqm.history_withheld("dev"))
+
+    def test_clean_tower_remains_servable_beside_a_suppressed_tower(self):
+        for tower in ("east", "west"):
+            self._row(tower, self._envelope(scope=tower),
+                      units=[[tower, "2_bed", 500_000, 100, "available"]])
+        price_sqm.suppress_price_reading("dev", "east", "md5-east", reason="bad")
+        prices, sources = price_sqm.listing_prices("dev", today=TODAY)
+        self.assertEqual(prices, self._served())
+        self.assertEqual([g["scope"] for g in prices["groups"]], ["west"])
+        self.assertEqual([g["scope"] for g in sources], ["west"])
+        self.assertTrue(price_sqm.history_withheld("dev"))
+
+    def test_suppression_blocks_older_status_maps_but_allows_new_evidence(self):
+        self._row("bad", self._envelope(as_of="2026-11-10"),
+                  units=[["101", "2_bed", 500_000, 100, "available"]])
+        price_sqm.suppress_price_reading("dev", "bad", "md5-bad", reason="bad")
+        self._row("old", self._envelope(as_of="2026-11-01", types={}),
+                  doc_type="availability_map",
+                  units=[["101", "2_bed", None, 100, "available"]])
+        self.assertEqual(price_sqm.listing_prices("dev", today=TODAY)[1], [])
+        self._row("new", self._envelope(as_of="2026-11-15", types={}),
+                  doc_type="availability_map",
+                  units=[["101", "2_bed", 500_000, 100, "reserved"]])
+        prices, sources = price_sqm.listing_prices("dev", today=TODAY)
+        self.assertIsNone(prices["price"])
+        self.assertEqual(sources[0]["units"][0]["status"], "reserved")
+        self.assertIsNone(sources[0]["units"][0]["price"])
+        self.assertIsNone(sources[0]["currency"])
 
     def test_suppression_does_not_affect_unrelated_development(self):
         self._row("bad", self._envelope(
@@ -631,7 +666,8 @@ class ConversionTest(_WithDb):
             types={"2_bed": self._type(2_000_000, 4_000_000, 100, 200)}),
             created_at="2026-11-10 00:00:00")
 
-        served = self._served()
+        with self.assertLogs(currency.log, level="WARNING"):
+            served = self._served()
         entry = served["groups"][0]["types"]["2_bed"]
         self.assertEqual(entry["min_price"], 2_000_000)
         self.assertIsNone(served["groups"][0]["fx_rate"])
@@ -683,7 +719,8 @@ class NoMixingTest(_WithDb):
             created_at="2026-11-12 00:00:00")
 
         self.rates.unlink()
-        served = self._served()
+        with self.assertLogs(currency.log, level="WARNING"):
+            served = self._served()
         # The newest group (USD) names the range; the MXN scope cannot be
         # converted, so it is named as omitted rather than guessed.
         self.assertEqual(served["currency"], "USD")

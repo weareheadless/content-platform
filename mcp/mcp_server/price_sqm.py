@@ -660,13 +660,11 @@ def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
     serving and blocks fallback in its coverage group; the row and history stay
     stored, and the blocked reason is distinct from having no current list.
     """
-    if str(row.get("source_relevance") or "").strip().lower() == "mismatch":
+    if not db.is_price_document(row):
         return None
     doc_type = str(
         row.get("source_doc_type_override") or row.get("source_doc_type") or ""
     ).strip()
-    if doc_type not in ("price_list", "availability_map"):
-        return None
     envelope = decode_type_ranges(row.get("type_ranges_json"))
     if not envelope or not envelope.get("reader"):
         return None
@@ -936,8 +934,46 @@ def _apply_availability_overlay(source: dict, candidates: list[dict]) -> None:
     source["availability_from"] = used
 
 
+def history_withheld(dev_slug: str, conn=None) -> bool:
+    """Can an unkeyed aggregate contain a rejected reading?
+
+    Approval history names files, and trends have independent version hashes.
+    Neither can exclude a specific Drive file/version reliably. Keep these
+    aggregates stored but off the wire while a suppression exists. This does
+    not block a clean new version or another tower's current prices.
+    """
+    conn = conn or db.get_conn()
+    prefix = f"{dev_slug}:"
+    if conn.execute(
+        """SELECT 1 FROM source_suppressions
+           WHERE source=? AND substr(source_key, 1, ?)=? LIMIT 1""",
+        (PRICE_READING_SUPPRESSION_SOURCE, len(prefix), prefix),
+    ).fetchone():
+        return True
+    for currency, raw in conn.execute(
+        """SELECT currency, type_ranges_json FROM price_sqm WHERE dev_slug=?
+           UNION ALL
+           SELECT currency, type_ranges_json FROM price_sqm_history WHERE dev_slug=?""",
+        (dev_slug, dev_slug),
+    ):
+        envelope = decode_type_ranges(raw) or {}
+        if _currency_contradiction(envelope.get("currency_quote"),
+                                   str(envelope.get("currency") or currency or "").upper()):
+            return True
+    return False
+
+
+def _price_candidates(dev_slug: str, today: date, conn=None) -> list[dict]:
+    rows = db.price_sqm_candidates(dev_slug, conn)
+    return [c for c in (_candidate_from_row(row, today, conn) for row in rows) if c]
+
+
 def _served_candidates(dev_slug: str, today: date,
                        conn=None) -> tuple[list[dict], list[dict], list[dict]]:
+    return _resolve_candidates(_price_candidates(dev_slug, today, conn))
+
+
+def _resolve_candidates(candidates: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
     """The servable groups of one development, newest coverage group first.
 
     ``(ordered, superseded, blocked)``: `ordered` holds one price source per
@@ -948,11 +984,6 @@ def _served_candidates(dev_slug: str, today: date,
     is suppressed (no fallback to older data). A group whose last priced unit a
     newer document marked sold states no current price and is left out.
     """
-    rows = db.price_sqm_candidates(dev_slug, conn)
-    candidates = [
-        c for c in (_candidate_from_row(row, today, conn) for row in rows) if c
-    ]
-
     # The price source of a coverage group is its newest candidate that prices
     # at least one available unit, or a reviewed-suppressed candidate (which
     # blocks the group rather than letting an older list serve in its place).
@@ -1000,6 +1031,33 @@ def _served_candidates(dev_slug: str, today: date,
         if candidate["priced"]:
             served.append(candidate)
     return served, superseded, blocked
+
+
+def listing_prices(dev_slug: str, *, today: date, conn=None) -> tuple[dict, list[dict]]:
+    """Resolve the headline and inventory together from one set of readings.
+
+    When no group states a price, only status evidence can be used. Never
+    fall back through a suppression to an older map of the same units. A
+    whole-project map overlaps every tower, and vice versa.
+    """
+    candidates = _price_candidates(dev_slug, today, conn)
+    served, superseded, blocked = _resolve_candidates(candidates)
+    prices = _prices_from_selection(dev_slug, served, superseded, blocked)
+    if served:
+        return prices, served
+
+    rejected = [c for c in candidates if c.get("suppressed")]
+    for candidate in sorted(candidates, key=lambda c: c["sort_key"], reverse=True):
+        if candidate.get("suppressed") or candidate["priced"] or not candidate["units"]:
+            continue
+        key = candidate["scope_key"]
+        if any((not key or not bad["scope_key"] or key == bad["scope_key"])
+               and candidate["sort_key"] <= bad["sort_key"] for bad in rejected):
+            continue
+        # An amount beside a reserved/sold unit is not a current asking price.
+        return prices, [{**candidate, "currency": None,
+                         "units": [{**u, "price": None} for u in candidate["units"]]}]
+    return prices, []
 
 
 def _empty_prices(dev_slug: str, blocked: list[dict] | None = None) -> dict:
@@ -1071,7 +1129,11 @@ def current_prices(dev_slug: str, *, today: date | None = None,
     catalog checks) instead of the thread-local catalog connection.
     """
     today = today or datetime.now(timezone.utc).date()
-    ordered, superseded, blocked = _served_candidates(dev_slug, today, conn)
+    return _prices_from_selection(dev_slug, *_served_candidates(dev_slug, today, conn))
+
+
+def _prices_from_selection(dev_slug: str, ordered: list[dict], superseded: list[dict],
+                           blocked: list[dict]) -> dict:
     if not ordered:
         return _empty_prices(dev_slug, blocked)
 

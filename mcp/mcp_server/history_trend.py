@@ -174,7 +174,7 @@ def covers_whole(scope, identity=()) -> bool:
     return bool(known) and set(key.split()) <= known
 
 
-def price_points(conn, slug: str, exclude_md5=(), identity=()) -> list[dict]:
+def price_points(conn, slug: str, exclude_md5=(), identity=(), *, allowed_md5=None) -> list[dict]:
     """Dated from-prices from history reads, for `facts.priceHistory`.
 
     Only checked numbers (text-verified; image-only reads are skipped), only
@@ -188,7 +188,7 @@ def price_points(conn, slug: str, exclude_md5=(), identity=()) -> list[dict]:
     for md5, detected, raw in conn.execute(
             "SELECT md5, detected, reading_json FROM history_readings"
             " WHERE dev_slug=? AND is_current=0", (slug,)):
-        if md5 in excluded or not detected:
+        if md5 in excluded or not detected or (allowed_md5 is not None and md5 not in allowed_md5):
             continue
         reading = parse_reading(raw)
         currency = str(reading.get("currency") or "").upper()

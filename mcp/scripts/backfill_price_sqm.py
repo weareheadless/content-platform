@@ -190,7 +190,7 @@ def _is_already_read(doc: dict, reader: str, force: bool) -> bool:
     if not _stored_reader(existing):
         return False
     stored_md5 = (existing or {}).get("source_md5")
-    doc_md5 = doc.get("md5")
+    doc_md5 = doc.get("md5") or doc.get("modified_time")
     return not (stored_md5 and doc_md5 and stored_md5 != doc_md5)
 
 
@@ -250,13 +250,13 @@ def _store_result(dev: dict, doc: dict, result: dict, reader: str) -> None:
     if warning:
         log.warning(f"[{slug}] {warning}")
     price_sqm.store_price_sqm(
-        slug, drive_file_id, result, source_md5=doc.get("md5"),
+        slug, drive_file_id, result, source_md5=doc.get("md5") or doc.get("modified_time"),
     )
     price_sqm.capture_history(
         slug, dev.get("name"), drive_file_id,
         zone=dev.get("zone"), location=dev.get("location"),
         currency=currency, pps=result.get("price_per_sqm") or {},
-        notes=result.get("notes"), source_md5=doc.get("md5"),
+        notes=result.get("notes"), source_md5=doc.get("md5") or doc.get("modified_time"),
         size_m2_min=result.get("size_m2_min"),
         size_m2_max=result.get("size_m2_max"),
         type_ranges_json=price_sqm.encode_type_ranges(result),
@@ -513,13 +513,13 @@ def backfill_sizes_dev(dev: dict, force: bool = False) -> int:
             "size_m2_max": result["size_m2_max"],
         }
         price_sqm.store_price_sqm(
-            slug, doc["drive_file_id"], data, source_md5=doc.get("md5"),
+            slug, doc["drive_file_id"], data, source_md5=doc.get("md5") or doc.get("modified_time"),
         )
         price_sqm.capture_history(
             slug, dev.get("name"), doc["drive_file_id"],
             zone=dev.get("zone"), location=dev.get("location"),
             currency=data.get("currency"), pps=values, notes=notes,
-            source_md5=doc.get("md5"),
+            source_md5=doc.get("md5") or doc.get("modified_time"),
             size_m2_min=data["size_m2_min"], size_m2_max=data["size_m2_max"],
             type_ranges_json=price_sqm.encode_type_ranges(data),
             units_json=price_sqm.encode_units(data),

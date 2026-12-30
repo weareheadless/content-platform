@@ -48,6 +48,20 @@ class SiteTextTests(unittest.TestCase):
         self.assertNotIn("lat", out)
         self.assertEqual(out["totalUnits"], 40)
 
+    def test_detail_coverage_required_in_both_languages(self):
+        self.facts["propertyDetails"] = [
+            {"kind": "private", "en": "9.8 m² balcony", "es": "balcón de 9.8 m²"}]
+        value = copy()
+        for loc in ("en", "es"):
+            value[loc]["summary"] += " " + self.facts["propertyDetails"][0][loc]
+        value["en"]["coverage"] = ["9.8 m² balcony"]
+        def write():
+            return site_text.write_site_text("x", "Name", self.facts, "susimacdonald",
+                                             conn=self.conn, chat=lambda _: json.dumps(value))
+        self.assertIsNone(write()["copy"])
+        value["es"]["coverage"] = ["balcón de 9.8 m²"]
+        self.assertIsNotNone(write()["copy"])
+
     def test_check_text(self):
         facts = site_text.text_facts(self.facts)
         self.assertEqual(site_text.check_text(copy(), facts), [])

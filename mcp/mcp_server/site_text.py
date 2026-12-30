@@ -11,7 +11,7 @@ from . import db, llm_chain
 
 WRITER_VERSION = "2026-12-22"
 _FACT_KEYS = (
-    "developer", "propertyTypes", "townSlug", "neighbourhoodSlug",
+    "developer", "propertyTypes", "townSlug", "neighbourhoodSlug", "propertyDetails",
     "bedroomsMin", "bedroomsMax", "bathrooms", "sizeM2Min", "sizeM2Max",
     "lotAreaM2Min", "lotAreaM2Max", "totalUnits", "unitTypes", "amenities",
 )
@@ -53,6 +53,8 @@ def text_facts(facts: dict) -> dict:
 
 def input_hash(name: str, facts_subset: dict, brief: dict) -> str:
     value = {"name": name, "facts": facts_subset, "brief": brief, "writer": WRITER_VERSION}
+    if facts_subset.get("propertyDetails"):
+        value["detail_writer"] = 3
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -94,6 +96,9 @@ def check_text(copy: dict, facts_subset: dict, name: str | None = None) -> list[
         elif isinstance(value, dict):
             for item in value.values(): add_numbers(item)
     add_numbers(facts_subset)
+    for detail in facts_subset.get("propertyDetails", []):
+        for locale in ("en", "es"):
+            allowed.update(_numeric_value(n) for n in _NUMBER.findall(detail[locale]))
     if isinstance(copy, dict):
         for locale in ("en", "es"):
             block = copy.get(locale)
@@ -117,7 +122,7 @@ def check_text(copy: dict, facts_subset: dict, name: str | None = None) -> list[
                 for word in sorted({m.group() for m in _BANNED.finditer(value)}):
                     findings.append(f"{label}: banned word {word!r} (rephrase without it)")
                 count = len(re.findall(r"\b[\wáéíóúüñ]+\b", value, re.IGNORECASE))
-                low, high = (25, 180) if field == "summary" else (10, 80)
+                low, high = (25, 180 + 20 * len(facts_subset.get("propertyDetails", []))) if field == "summary" else (10, 80)
                 if not low <= count <= high:
                     findings.append(f"{label}: word count outside {low}-{high}")
     else:
@@ -162,6 +167,22 @@ def write_site_text(slug: str, name: str, facts: dict, site_id: str, *, conn=Non
         'Return ONLY JSON {"en":{"summary":"...","brief":"..."},"es":{"summary":"...","brief":"..."}}.\n'
         f"Brief JSON:\n{json.dumps(brief, ensure_ascii=False)}\nFacts JSON:\n{json.dumps(facts_json, ensure_ascii=False)}"
     )
+    details = subset.get("propertyDetails", [])
+    if details:
+        instruction += (
+            "\nFor this detailed record, override summary length and figure restrictions. "
+            "Use as many short paragraphs as necessary. Convey every propertyDetails entry "
+            "in BOTH summaries, merging overlaps without repetition. Keep dimensions, counts, "
+            "connections, assignments, services and qualifiers. Distinguish present layout "
+            "from possible changes. Lead with the home type, built area and location. "
+            "Use complete sentences with subjects and finite verbs; no fragments. "
+            "Use the property name and put its area before its type in English. "
+            "State conversion potential once using can or puede and naming the room "
+            "and what it can become. Prefer concrete verbs like opens onto or da a; drop "
+            "promotional adverbs such as fluidly or easily. No filler or invented uses. "
+            "For each locale include a "
+            "coverage array alongside summary and brief: one exact contiguous excerpt from "
+            "that summary per propertyDetails entry, in input order, proving it is covered.")
     messages = [{"role": "user", "content": instruction}]
     model = None
     result_text = None
@@ -173,7 +194,7 @@ def write_site_text(slug: str, name: str, facts: dict, site_id: str, *, conn=Non
             providers = llm_chain.chain()
             result, _ = llm_chain.chat(
                 messages=messages,
-                payload={"temperature": 0.3, "max_tokens": 3000, "thinking": {"type": "disabled"},
+                payload={"temperature": 0.3, "thinking": {"type": "disabled"},
                          "response_format": {"type": "json_object"}},
                 providers=providers, purpose="site_text", ref=f"{site_id}:{digest[:12]}", dev_slug=slug)
             result_text = llm_chain.content_of(result)
@@ -185,6 +206,13 @@ def write_site_text(slug: str, name: str, facts: dict, site_id: str, *, conn=Non
             parsed = {loc: {field: (raw.get(loc) or {}).get(field) for field in _TEXT_FIELDS}
                       for loc in ("en", "es")} if isinstance(raw, dict) else None
             findings = check_text(parsed, subset, name) if parsed else ["copy: invalid object"]
+            if details and not findings:
+                for loc in ("en", "es"):
+                    coverage = raw[loc].get("coverage")
+                    if (not isinstance(coverage, list) or len(coverage) != len(details)
+                            or any(not isinstance(q, str) or not q.strip()
+                                   or q not in parsed[loc]["summary"] for q in coverage)):
+                        findings.append(f"{loc}: provide one verbatim summary excerpt per detail")
         except (ValueError, TypeError, AttributeError):
             parsed = None
             findings = ["copy: invalid JSON"]

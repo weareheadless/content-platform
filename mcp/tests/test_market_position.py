@@ -4,29 +4,34 @@ import unittest
 from unittest import mock
 from datetime import date
 
+from mcp_server import db, market_position, price_sqm
 from mcp_server.market_position import price_position, sales_progress
 
 
 def make_conn(slug="dev", name="Casa Test", location="Tulum", status="Presale"):
     conn = sqlite3.connect(":memory:")
-    conn.execute("""CREATE TABLE developments (
-        slug TEXT PRIMARY KEY, name TEXT, location TEXT, zone TEXT,
-        status TEXT, lifecycle_state TEXT)""")
-    conn.execute("""CREATE TABLE history_readings (
-        md5 TEXT, dev_slug TEXT, detected TEXT, is_current INTEGER,
-        reading_json TEXT, reader TEXT, created_at TEXT, PRIMARY KEY(dev_slug, md5))""")
-    conn.execute("""CREATE TABLE extracted (
-        dev_slug TEXT, doc_type TEXT, data TEXT)""")
-    conn.execute(
-        "INSERT INTO developments (slug,name,location,zone,status,lifecycle_state)"
-        " VALUES (?,?,?,?,?,?)",
-        (slug, name, location, "", status, "active"),
-    )
+    conn.row_factory = sqlite3.Row
+    with mock.patch.object(db, "get_conn", return_value=conn):
+        db.init_db()
+        db.insert_development(
+            {"slug": slug, "name": name, "location": location, "status": status},
+            lifecycle_state="active", canonical_source="test")
+        db.upsert_document({
+            "dev_slug": slug, "drive_file_id": "current", "drive_name": "Current.pdf",
+            "doc_type": "price_list", "modified_time": "2025-01-01T00:00:00Z",
+            "md5": "current", "local_path": "",
+        })
     return conn
 
 
 def add_point(conn, md5, detected, *, slug="dev", sold=10, units=100,
               scope="whole project", status_basis="stated", **kw):
+    with mock.patch.object(db, "get_conn", return_value=conn):
+        db.upsert_document({
+            "dev_slug": slug, "drive_file_id": md5, "drive_name": f"{md5}.pdf",
+            "doc_type": "price_list", "modified_time": detected, "md5": md5,
+            "local_path": "",
+        })
     reading = {
         "scope": scope,
         "currency": kw.get("currency", "USD"),
@@ -36,6 +41,7 @@ def add_point(conn, md5, detected, *, slug="dev", sold=10, units=100,
         "reserved": kw.get("reserved"),
         "available": kw.get("available"),
         "status_basis": status_basis,
+        "unverified_image": kw.get("unverified_image", False),
     }
     conn.execute(
         """INSERT INTO history_readings
@@ -47,6 +53,54 @@ def add_point(conn, md5, detected, *, slug="dev", sold=10, units=100,
 
 
 class SalesProgressTests(unittest.TestCase):
+    def test_only_verified_readings_matching_eligible_current_documents_count(self):
+        conn = make_conn()
+        add_point(conn, "valid", "2025-12-01", sold=3)
+        for key in ("removed", "replaced", "reclassified", "mismatch", "image"):
+            add_point(conn, key, "2026-01-01", sold=99, unverified_image=key == "image")
+        conn.execute("DELETE FROM documents WHERE md5='removed'")
+        conn.execute("UPDATE documents SET md5='new' WHERE md5='replaced'")
+        conn.execute("UPDATE documents SET doc_type_override='brochure' WHERE md5='reclassified'")
+        conn.execute("UPDATE documents SET relevance='mismatch' WHERE md5='mismatch'")
+        self.assertEqual(sales_progress(conn, "dev", today=date(2026, 1, 2))["sold"], 3)
+        conn.execute("DELETE FROM documents WHERE md5='valid'")
+        self.assertIsNone(sales_progress(conn, "dev", today=date(2026, 1, 2)))
+
+    def test_withdrawal_invalidates_the_cohort_and_sold_share(self):
+        conn = make_conn()
+        today = date(2026, 1, 2)
+        add_point(conn, "a", "2026-01-01")
+        self.assertIsNotNone(sales_progress(conn, "dev", today=today))
+        self.assertIn("dev", market_position.cohort_for(conn, today=today))
+        conn.execute("DELETE FROM documents WHERE dev_slug='dev'")
+        self.assertIsNone(sales_progress(conn, "dev", today=today))
+        self.assertNotIn("dev", market_position.cohort_for(conn, today=today))
+
+    def test_other_connection_commit_invalidates_the_cohort(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "isolated.db"
+            conn, writer = sqlite3.connect(path), sqlite3.connect(path)
+            try:
+                make_conn().backup(conn)
+                today = date(2026, 1, 2)
+                self.assertIn("dev", market_position.cohort_for(conn, today=today))
+                with writer:
+                    writer.execute("DELETE FROM documents")
+                self.assertNotIn("dev", market_position.cohort_for(conn, today=today))
+            finally:
+                conn.close()
+                writer.close()
+
+    def test_suppression_with_a_different_trend_hash_blocks_sales(self):
+        conn = make_conn()
+        add_point(conn, "different-trend-hash", "2026-01-01")
+        with mock.patch.object(db, "get_conn", return_value=conn):
+            db.upsert_price_sqm("dev", "current", "USD", {}, source_md5="current")
+            price_sqm.suppress_price_reading("dev", "current", "current", reason="bad")
+        self.assertIsNone(sales_progress(conn, "dev", today=date(2026, 1, 2)))
+
     def test_change_published_above_both_thresholds(self):
         conn = make_conn()
         add_point(conn, "a", "2025-01-01", sold=10, units=100)

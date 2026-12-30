@@ -108,7 +108,7 @@ def _parse(value: str | None) -> datetime | None:
     return None
 
 
-def newest_evidence(slug: str) -> dict:
+def newest_evidence(slug: str, *, conn=None) -> dict:
     """The most recent dated evidence for a development, and what kind it is.
 
     A `modified_time` is the file's own date in the source drive, which is the
@@ -116,22 +116,25 @@ def newest_evidence(slug: str) -> dict:
     is deliberately not used: when we read a document says nothing about how old
     its contents are.
     """
-    rows = db.get_conn().execute(
-        f"""SELECT doc_type, drive_name, modified_time FROM documents
-            WHERE dev_slug=? AND doc_type IN ({",".join("?" * len(EVIDENCE_TYPES))})
+    rows = (conn or db.get_conn()).execute(
+        f"""SELECT COALESCE(NULLIF(doc_type_override, ''), doc_type), drive_name, modified_time
+            FROM documents
+            WHERE dev_slug=? AND COALESCE(NULLIF(doc_type_override, ''), doc_type)
+                  IN ({",".join("?" * len(EVIDENCE_TYPES))})
+              AND lower(trim(COALESCE(relevance, ''))) <> 'mismatch'
               AND modified_time IS NOT NULL AND modified_time <> ''
             ORDER BY modified_time DESC""",
         (slug, *EVIDENCE_TYPES),
     ).fetchall()
-    for row in rows:
-        when = _parse(row["modified_time"])
+    for doc_type, drive_name, modified_time in rows:
+        when = _parse(modified_time)
         if when:
-            return {"document": row["drive_name"], "doc_type": row["doc_type"],
+            return {"document": drive_name, "doc_type": doc_type,
                     "as_of": when.date().isoformat(), "when": when}
     return {}
 
 
-def state_for(slug: str, *, now: datetime | None = None) -> dict:
+def state_for(slug: str, *, now: datetime | None = None, conn=None) -> dict:
     """The freshness state of one development, with the date it rests on.
 
     A development whose source stopped sharing is expired regardless of the age of
@@ -139,7 +142,7 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
     a recent-looking file is current is the failure this gate exists to prevent.
     """
     now = now or datetime.now(timezone.utc)
-    source = db.get_development_source_state(slug) or {}
+    source = db.get_development_source_state(slug, conn=conn) or {}
     if source.get("state") == "stale":
         return {
             "state": EXPIRED,
@@ -157,7 +160,7 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
     # failure threshold, `drive_scan_state.source_health='unreachable'`) is the
     # developer no longer sharing it (owner, 2026-12-22): the listing expires
     # the same way. It recovers by itself on the first complete scan.
-    scan = db.get_drive_scan_state(slug) or {}
+    scan = db.get_drive_scan_state(slug, conn=conn) or {}
     if scan.get("source_health") == "unreachable":
         since = str(scan.get("first_failure_at") or "")[:10] or None
         return {
@@ -172,7 +175,7 @@ def state_for(slug: str, *, now: datetime | None = None) -> dict:
             "text": STATE_TEXT[EXPIRED].format(as_of=since or ""),
             "text_es": STATE_TEXT_ES[EXPIRED].format(as_of=since or ""),
         }
-    evidence = newest_evidence(slug)
+    evidence = newest_evidence(slug, conn=conn)
     if not evidence:
         return {"state": EXPIRED, "as_of": None, "age_days": None,
                 "document": None, "reason": "no dated price list or brochure",

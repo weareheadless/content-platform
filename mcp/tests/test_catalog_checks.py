@@ -241,7 +241,7 @@ class PricesCheckTest(IsolatedDBCase):
         self.conn.execute(
             """INSERT INTO price_sqm
                (dev_slug, drive_file_id, currency, type_ranges_json,
-                created_at, updated_at) VALUES (?,?,?,?,?,?)""",
+                created_at, updated_at, source_md5) VALUES (?,?,?,?,?,?,'md5-1')""",
             (slug, file_id, "MXN", json.dumps(envelope),
              "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
 

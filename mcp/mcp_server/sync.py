@@ -343,7 +343,7 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
             zone=dev.get("zone"), location=dev.get("location"),
             currency=currency,
             pps=effective_pps,
-            notes=normalized.get("notes"), source_md5=doc.get("md5"),
+            notes=normalized.get("notes"), source_md5=doc.get("md5") or doc.get("modified_time"),
             size_m2_min=effective_size_min, size_m2_max=effective_size_max,
             type_ranges_json=price_sqm.encode_type_ranges(normalized),
             units_json=price_sqm.encode_units(normalized),
@@ -581,7 +581,7 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
         result.setdefault("reader", price_sqm.reader_stamp(result.get("input")))
         price_sqm.store_price_sqm(
             slug, doc["drive_file_id"], result,
-            source_md5=doc.get("md5"),
+            source_md5=doc.get("md5") or doc.get("modified_time"),
         )
         log.info(f"[{slug}] price/sqm: {pps}")
     if used_vision:
@@ -604,6 +604,7 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
     if not has_text and not (local_path and Path(local_path).exists()):
         return None
     doc_dict = {
+        "dev_slug": slug,
         "doc_type": doc.get("doc_type"),
         "text_path": text_path,
         "local_path": local_path,
@@ -647,7 +648,7 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
                 result["vision_tried"] = True
         extract_info.store_extraction(
             slug, doc["drive_file_id"], doc.get("doc_type"),
-            result, config.LLM_TEXT_MODEL,
+            result, result.pop("_reader_model", None) or config.LLM_TEXT_MODEL,
         )
     return result
 

@@ -115,6 +115,7 @@ class _Base(unittest.TestCase):
             }},
         }
         db.upsert_price_sqm(self.slug, drive_file_id, currency, {},
+                            source_md5=db.get_document_by_drive_id(self.slug, drive_file_id)["md5"],
                             type_ranges_json=json.dumps(envelope))
 
     def _approve(self, payload):

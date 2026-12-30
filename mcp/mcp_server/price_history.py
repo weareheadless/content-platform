@@ -568,13 +568,46 @@ def record(dev_slug: str, payload: dict, *, approved_at: str,
             "unit_counts": unit_counts}
 
 
+def _current_sheet(item: dict, documents: list[dict]) -> bool:
+    """Legacy approvals identify a sheet by name/day, without a content hash.
+
+    Require one surviving version already exported at approval. A same-day
+    replacement or a newer local export cannot stand in for that reading.
+    """
+    from . import freshness
+
+    sources = item["source_documents"]
+    if not isinstance(sources, list) or len(sources) != 1:
+        return False
+    name, day = split_source(sources[0])
+    if not name or (item.get("sheet_date") and item["sheet_date"] != day):
+        return False
+    doc, _reason = document_for(documents, name, day)
+    if not doc or not db.is_price_document(doc):
+        return False
+    if not doc.get("md5") and not str(doc.get("mime_type") or "").startswith(
+            "application/vnd.google-apps."):
+        return False
+    approved = freshness._parse(item["approved_at"])
+    modified = freshness._parse(doc["modified_time"])
+    exported = freshness._parse(doc["extracted_at"])
+    return bool(approved and modified and exported and max(modified, exported) <= approved)
+
+
 def history(dev_slug: str) -> list[dict]:
-    """Every recorded price for a development, oldest first by price-list date."""
+    """Surviving approved readings, oldest first. The audit table stays intact."""
+    from . import freshness, price_sqm
+
+    if (freshness.state_for(dev_slug)["state"] == freshness.EXPIRED
+            or price_sqm.history_withheld(dev_slug)):
+        return []
     rows = db.get_conn().execute(
         f"SELECT * FROM {TABLE} WHERE dev_slug=? "
         f"ORDER BY {_EFFECTIVE_DATE}, approved_at, id", (dev_slug,)
     ).fetchall()
+    documents = db.price_documents(dev_slug) if rows else []
     out = []
+    previous = None
     for row in rows:
         item = dict(row)
         for key, default in (("price_per_sqm", {}), ("suspect_typologies", []),
@@ -583,6 +616,18 @@ def history(dev_slug: str) -> list[dict]:
                 item[key] = json.loads(item.get(key) or json.dumps(default))
             except ValueError:
                 item[key] = default
+        if not _current_sheet(item, documents):
+            continue
+        # Stored changes may compare against a since-withdrawn point.
+        if item["method"] == "computed":
+            change = per_sqm_change(
+                previous["price_per_sqm"] if previous else {}, item["price_per_sqm"],
+                before_counts=previous.get("unit_counts") if previous else None,
+                now_counts=item["unit_counts"])
+            item.update(change_pct=change["native"], change_pct_usd=change["usd"],
+                        compared_typologies=change["compared"],
+                        suspect_typologies=change["suspect"])
+            previous = item
         out.append(item)
     return out
 

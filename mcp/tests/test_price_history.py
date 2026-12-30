@@ -17,8 +17,9 @@ from mcp_server import db, price_history
 
 
 def _payload(price_range="3,150,000 - 4,300,000 MXN", *, currency="MXN",
-             per_sqm=None, size=(80, 120)):
+             per_sqm=None, size=(80, 120), sheet=None):
     return {
+        **(_sheet("Sheet", sheet) if sheet else {}),
         "structured": {"price_range": price_range, "currency": currency,
                        "size_m2_min": size[0], "size_m2_max": size[1]},
         "price_per_sqm": per_sqm if per_sqm is not None else {"values": {"price_2_bed": 78_467.15},
@@ -26,7 +27,12 @@ def _payload(price_range="3,150,000 - 4,300,000 MXN", *, currency="MXN",
     }
 
 
-def _sheet(name, date):
+def _sheet(name, date, *, slug="d", fid=None):
+    db.upsert_document({
+        "dev_slug": slug, "drive_file_id": fid or f"{name}-{date}",
+        "drive_name": name, "doc_type": "price_list", "md5": f"hash-{name}-{date}",
+        "modified_time": date, "extracted_at": date, "mime_type": "application/pdf",
+    })
     return {"documents": {"primary": [{"type": "price_list", "name": name, "modified": date}]}}
 
 
@@ -134,14 +140,14 @@ class ChangeTest(unittest.TestCase):
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
             _seed_computed("d", {"2_bed": 80_000})
-            self.assertIsNotNone(price_history.record("d", _payload(per_sqm=per(80_000)),
+            self.assertIsNotNone(price_history.record("d", _payload(per_sqm=per(80_000), sheet="2026-01-01"),
                                                       approved_at="2026-01-01"))
             # The range moved (units sold) but price per m² did not: no point.
             self.assertIsNone(price_history.record(
-                "d", _payload("3,600,000 - 4,300,000 MXN", per_sqm=per(80_000)),
+                "d", _payload("3,600,000 - 4,300,000 MXN", per_sqm=per(80_000), sheet="2026-02-01"),
                 approved_at="2026-02-01"))
             _seed_computed("d", {"2_bed": 86_000})
-            moved = price_history.record("d", _payload(per_sqm=per(86_000)),
+            moved = price_history.record("d", _payload(per_sqm=per(86_000), sheet="2026-03-01"),
                                          approved_at="2026-03-01")
         self.assertIsNotNone(moved)
         self.assertEqual(moved["change_pct"], 7.5)
@@ -159,11 +165,11 @@ class ChangeTest(unittest.TestCase):
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
             _seed_computed("d", {"2_bed": 80_000, "3_bed": 70_000})
-            price_history.record("d", _payload(per_sqm={"values": {"price_2_bed": 80_000,
+            price_history.record("d", _payload(sheet="2026-01-01", per_sqm={"values": {"price_2_bed": 80_000,
                                                                    "price_3_bed": 70_000}}),
                                  approved_at="2026-01-01")
             _seed_computed("d", {"2_bed": 160_000, "3_bed": 73_500})
-            moved = price_history.record("d", _payload(per_sqm={"values": {"price_2_bed": 160_000,
+            moved = price_history.record("d", _payload(sheet="2026-02-01", per_sqm={"values": {"price_2_bed": 160_000,
                                                                            "price_3_bed": 73_500}}),
                                          approved_at="2026-02-01")
         self.assertEqual(moved["suspect_typologies"], ["price_2_bed"])
@@ -180,7 +186,7 @@ class ChangeTest(unittest.TestCase):
         self.assertEqual(price_history.history("d"), [])
 
     def test_the_backfill_comes_from_the_revisions(self):
-        payload = _payload()
+        payload = _payload(sheet="2026-01-01")
         db.get_conn().execute(
             "INSERT INTO publication_drafts (dev_slug, target, generated_payload_json,"
             " overrides_json, effective_payload_json, validation_json, content_hash, revision,"
@@ -202,7 +208,8 @@ class ChangeTest(unittest.TestCase):
                  (dev_slug, target, draft_id, draft_revision, content_hash, payload_json,
                   status, created_at)
                VALUES ('d','mcp',2,2,'h2',?,'succeeded','2026-02-01')""",
-            (json.dumps(_payload(per_sqm={"values": {"price_2_bed": 84_000}, "currency": "MXN"})),))
+            (json.dumps(_payload(sheet="2026-02-01", per_sqm={
+                "values": {"price_2_bed": 84_000}, "currency": "MXN"})),))
         db.get_conn().commit()
         # Only the first revision's figure can be attributed to a computed
         # price_sqm row; the second stays an estimate and is not displayed.
@@ -237,7 +244,7 @@ class _TempDbCase(unittest.TestCase):
                                  side_effect=lambda a, f, t: a / 20.0)
         with mock.patch.object(price_history.currency, "get_rate", return_value=20.0), conv:
             return price_history.record(
-                "d", _payload(per_sqm=per_sqm if per_sqm is not None
+                "d", _payload(sheet=approved_at, per_sqm=per_sqm if per_sqm is not None
                               else {"values": {"price_2_bed": value}, "currency": "MXN"}),
                 approved_at=approved_at)
 
@@ -374,6 +381,7 @@ class OverlayTest(_TempDbCase):
     """Consumers read the current history, not the one pinned at approval."""
 
     def _point(self, approved_at, value, *, revision_id):
+        _sheet("Sheet", approved_at)
         db.get_conn().execute(
             "INSERT INTO listing_price_history"
             " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents,"
@@ -446,6 +454,7 @@ class HeadlineTest(_TempDbCase):
     """
 
     def _point(self, approved_at, values, *, revision_id):
+        _sheet("Sheet", approved_at)
         db.get_conn().execute(
             "INSERT INTO listing_price_history"
             " (dev_slug, approved_at, revision_id, price_per_sqm, source_documents,"
@@ -512,6 +521,7 @@ class SheetDateTest(_TempDbCase):
 
     def test_a_point_records_the_one_sheet_it_stands_for(self):
         _seed_computed("d", {"2_bed": 78_467.15})
+        _sheet("Sheet Nov", "2025-11-13")
         payload = {**_payload(), "documents": {"primary": [
             {"type": "price_list", "name": "Sheet Aug", "modified": "2025-08-01"},
             {"type": "price_list", "name": "Sheet Nov", "modified": "2025-11-13"},
@@ -529,15 +539,17 @@ class SheetDateTest(_TempDbCase):
 
     def test_a_row_without_a_sheet_falls_back_to_its_approval_date(self):
         _seed_computed("d", {"2_bed": 78_467.15})
-        self._record(78_467.15, approved_at="2026-12-05")
-        row = price_history.history("d")[0]
+        row = price_history.record("d", _payload(), approved_at="2026-12-05")
         self.assertIsNone(row["sheet_date"])
         self.assertEqual(price_history.point_date(row), "2026-12-05")
+        self.assertEqual(price_history.history("d"), [])
 
 
 def _computed_row(dev_slug, *, sheet_date, approved_at, values, counts,
                   revision_id, source=None):
     """Store one computed point, with the sheet date it is dated by."""
+    if sheet_date and not source:
+        _sheet("Sheet", sheet_date, slug=dev_slug)
     conn = db.get_conn()
     conn.execute(
         "INSERT INTO listing_price_history"
@@ -547,7 +559,7 @@ def _computed_row(dev_slug, *, sheet_date, approved_at, values, counts,
         (dev_slug, approved_at, revision_id,
          json.dumps({key: {"value": value, "currency": "USD", "usd": value}
                      for key, value in values.items()}),
-         json.dumps([source or f"Sheet | {sheet_date}"]),
+          json.dumps([source or f"Sheet | {sheet_date}"] if source or sheet_date else []),
          json.dumps(counts) if counts is not None else None,
          sheet_date),
     )
@@ -648,17 +660,17 @@ class OwnerCaseTest(_TempDbCase):
         self.assertEqual(payload["first_at"], "2025-01-02")
         self.assertEqual(payload["last_at"], "2025-01-30")
 
-    def test_a_row_without_a_sheet_is_dated_by_its_approval(self):
+    def test_a_row_without_a_sheet_is_withheld_from_consumers(self):
         from mcp_server import catalog
 
         _computed_row("d", sheet_date=None, approved_at="2026-09-15",
                       values={"price_2_bed": 80_000}, counts={"price_2_bed": 3},
                       revision_id=1)
 
-        point = catalog._price_history("d")["history"][0]
-
-        self.assertEqual(point["date"], "2026-09-15")
-        self.assertIsNone(point["sheet_date"])
+        _sheet("Other", "2026-09-15")
+        self.assertEqual(catalog._price_history("d"), {})
+        self.assertEqual(db.get_conn().execute(
+            "SELECT COUNT(*) FROM listing_price_history").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

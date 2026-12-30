@@ -650,13 +650,20 @@ class SusiDripLaneTests(unittest.TestCase):
             "confidence": "high",
         }}
 
-    def run_lane(self, *, live=False, limits=None, remote_items=None):
+    def run_lane(self, *, live=False, limits=None, remote_items=None, only_slug=None):
         return drip_job.run_susi(
             self.SITE, live=live, today="2026-12-22",
             limits=limits or {"change": 3, "new": 2, "recovery": 0},
             write_text=True, remote_items=remote_items or [],
-            live_wait=0, sleep=lambda seconds: None,
+            live_wait=0, sleep=lambda seconds: None, only_slug=only_slug,
         )
+
+    def test_scoped_delivery_excludes_other_eligible_rows(self):
+        self.add_dev("other")
+        self.add_dev("selected")
+        report = self.run_lane(only_slug="selected")
+        self.assertEqual([item["slug"] for item in report["items"]], ["selected"])
+        self.assertEqual([call["slug"] for call in self.sync_calls], ["selected"])
 
     def test_a_validated_hidden_row_is_published_and_checked_live(self):
         self.add_dev("clean-a")
@@ -729,6 +736,17 @@ class SusiDripLaneTests(unittest.TestCase):
             self.assertEqual(drip_job._susi_row_findings("legacy", {}),
                              self.row_findings["legacy"])
 
+    def test_preview_and_delivery_split_the_same_story_once(self):
+        from mcp_server import susi_preview
+        copy = {"en": {"summary": "First.\n\nSecond & third."},
+                "es": {"summary": "Primero.\r\n\r\nSegundo."}}
+        generated = drip_job._susi_generated_content(copy, "Test")
+        self.assertEqual(generated, susi_preview._generated_content_from_frozen(copy, "Test"))
+        self.assertEqual(generated["intro_html"], "First.")
+        self.assertEqual(generated["description_html"], "<p>Second &amp; third.</p>")
+        self.assertEqual(generated["es"]["intro_html"], "Primero.")
+        self.assertEqual(generated["es"]["description_html"], "<p>Segundo.</p>")
+
     def test_failing_prose_is_replaced_as_a_set(self):
         self.add_dev("legacy")
         self.add_link("legacy", "item-legacy")
@@ -761,8 +779,8 @@ class SusiDripLaneTests(unittest.TestCase):
                          wix_service.confirmation_token("new-one"))
         generated = call["generated_content_override"]
         self.assertEqual(generated["intro_html"], self.frozen["en"]["summary"])
-        self.assertIn(self.frozen["en"]["summary"],
-                      generated["description_html"])
+        self.assertNotIn("description_html", generated)
+        self.assertNotIn("description_html", generated["es"])
         self.assertEqual(generated["meta_description"],
                          self.frozen["en"]["brief"])
         self.assertEqual(self.readback_calls, [])

@@ -309,24 +309,8 @@ def _site_facts(dev: dict, payload: dict) -> dict:
 
 
 def _generated_content_from_frozen(frozen: dict | None, name: str) -> dict:
-    if not isinstance(frozen, dict):
-        return {}
-    generated: dict = {}
-    english = frozen.get("en") if isinstance(frozen.get("en"), dict) else {}
-    spanish = frozen.get("es") if isinstance(frozen.get("es"), dict) else {}
-    if str(english.get("summary") or "").strip():
-        generated["intro_html"] = str(english["summary"])
-    if str(english.get("brief") or "").strip():
-        generated["meta_description"] = str(english["brief"])
-    es_map: dict = {}
-    if str(spanish.get("summary") or "").strip():
-        es_map["intro_html"] = str(spanish["summary"])
-        es_map["seo_title"] = name
-    if str(spanish.get("brief") or "").strip():
-        es_map["meta_description"] = str(spanish["brief"])
-    if es_map:
-        generated["es"] = es_map
-    return generated
+    from .drip_job import _susi_generated_content
+    return _susi_generated_content(frozen, name)
 
 
 def _is_empty(value: object) -> bool:

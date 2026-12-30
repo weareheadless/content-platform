@@ -129,7 +129,8 @@ class CheckLiveTest(unittest.TestCase):
             calls.append((url, kwargs["allow_redirects"]))
             return _Response(200, page)
 
-        self.assertEqual(susi_validate.check_live(_row(), get=get), [])
+        self.assertEqual(susi_validate.check_live(dict(_row(), summary="", summaryEs="",
+                                                      description="", descriptionEs=""), get=get), [])
         self.assertEqual([c[0] for c in calls], [
             "https://www.susimacdonald.com/real-estate-listings/kolmena---playa-del-carmen",
             "https://www.susimacdonald.com/es/real-estate-listings/kolmena---playa-del-carmen",
@@ -144,14 +145,15 @@ class CheckLiveTest(unittest.TestCase):
                 super().__init__(200, page.decode("latin-1"))
                 self.content = page
 
-        row = _row(title="TAO Náutico", titleEs="TAO Náutico")
+        row = _row(title="TAO Náutico", titleEs="TAO Náutico", summary="", summaryEs="",
+                   description="", descriptionEs="")
         self.assertEqual(susi_validate.check_live(row, get=lambda url, **k: Raw()), [])
 
     def test_a_redirect_or_missing_price_is_a_finding(self):
         def get(url, **kwargs):
             return _Response(301) if "/es/" in url else _Response(200, "<h1>Kolmena</h1>")
 
-        findings = susi_validate.check_live(_row(heroImage={}), get=get)
+        findings = susi_validate.check_live(_row(heroImage={}, summary="", description=""), get=get)
         self.assertEqual(findings, [
             "/real-estate-listings/kolmena---playa-del-carmen: price 153,812 not on the page",
             "/es/real-estate-listings/kolmena---playa-del-carmen: HTTP 301",

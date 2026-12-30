@@ -878,6 +878,8 @@ def _susi_text_drift(slug, remote_data, conn=None):
     pairs = (
         ("summary", wix_service._plain_text(want.get("intro_html") or "")[:600]),
         ("summaryEs", wix_service._plain_text(spanish.get("intro_html") or "")[:600]),
+        ("description", want.get("description_html", "")),
+        ("descriptionEs", spanish.get("description_html", "")),
         ("metaDescription", str(want.get("meta_description") or "")[:160]),
         ("metaDescriptionEs", str(spanish.get("meta_description") or "")[:160]),
     )
@@ -923,15 +925,18 @@ def _susi_generated_content(frozen, name, remote_data=None):
     es_summary = str(spanish.get("summary") or "").strip()
     es_brief = str(spanish.get("brief") or "").strip()
     built: dict = {}
-    if en_summary:
-        built["intro_html"] = en_summary
-        built["description_html"] = _susi_html_paragraphs(en_summary)
+    def add_story(target, summary):
+        lead, _, rest = summary.replace("\r\n", "\n").partition("\n\n")
+        if lead:
+            target["intro_html"] = lead.strip()
+        if rest.strip():
+            target["description_html"] = _susi_html_paragraphs(rest)
+
+    add_story(built, en_summary)
     if en_brief:
         built["meta_description"] = en_brief
     es: dict = {}
-    if es_summary:
-        es["intro_html"] = es_summary
-        es["description_html"] = _susi_html_paragraphs(es_summary)
+    add_story(es, es_summary)
     if es_brief:
         es["meta_description"] = es_brief
     if name:
@@ -994,7 +999,8 @@ def _susi_defect_reason(row):
 
 def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
              write_text=True, remote_items=None, publish=True,
-             live_wait=SUSI_LIVE_WAIT_SECONDS, sleep=None, get=None):
+             live_wait=SUSI_LIVE_WAIT_SECONDS, sleep=None, get=None,
+             only_slug=None):
     """Select, gate, and (when live) write, validate and show the Susi listings.
 
     A row is written hidden, read back and checked against its record
@@ -1028,6 +1034,8 @@ def run_susi(site_id, *, live=False, today=None, limits=DEFAULT_LIMITS,
     for raw in rows:
         row = _row_dict(raw)
         slug = row.get("slug")
+        if only_slug is not None and slug != only_slug:
+            continue
         if not slug or _is_rental(row):
             continue
         active.append(slug)

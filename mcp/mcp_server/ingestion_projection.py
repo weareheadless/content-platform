@@ -24,7 +24,7 @@ import re
 import unicodedata
 from datetime import date, datetime, timezone
 
-from . import catalog, db, history_trend, places, price_sqm
+from . import catalog, db, freshness, history_trend, places, price_sqm
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -333,7 +333,8 @@ def _unit_inventory(candidates: list[dict], miss_reason: str | None,
                 continue
             unit_type = _unit_type(row.get("type"))
             availability = _unit_availability(row.get("status"))
-            price = _number(price_sqm._unit_price(row.get("price")))
+            price = (None if availability in {"sold", "reserved"} else
+                     _number(price_sqm._unit_price(row.get("price"))))
             size = _number(price_sqm._unit_area(row.get("area_m2")))
             bathrooms = _number(row.get("bathrooms"))
             inventory.append({
@@ -342,7 +343,7 @@ def _unit_inventory(candidates: list[dict], miss_reason: str | None,
                 "bathrooms": bathrooms,
                 "sizeM2": size,
                 "price": price,
-                "currency": currency,
+                "currency": currency if price is not None else None,
                 "sheetDate": sheet_date,
                 "sheetDateBasis": sheet_basis,
                 "availability": availability,
@@ -375,37 +376,33 @@ def _price_history(slug: str, identity=()) -> list[dict] | None:
     highest price. Nothing is converted or computed beyond min/max.
     """
     conn = db.get_conn()
-    modified = {(r[0], r[1]): r[2] for r in conn.execute(
-        "SELECT drive_file_id, md5, modified_time FROM documents WHERE dev_slug=?", (slug,))}
+    if price_sqm.history_withheld(slug, conn):
+        return None
     readings: dict[tuple, dict] = {}
-    rows = conn.execute(
-        """SELECT drive_file_id, source_md5, currency, type_ranges_json, captured_at AS seen
-             FROM price_sqm_history WHERE dev_slug=?
-           UNION ALL
-           SELECT drive_file_id, source_md5, currency, type_ranges_json, updated_at AS seen
-             FROM price_sqm WHERE dev_slug=?""", (slug, slug)).fetchall()
+    rows = db.price_sqm_candidates(slug, conn, history=True)
+    rows.extend(db.price_sqm_candidates(slug, conn))
     first_seen: dict[tuple, str] = {}
-    for file_id, md5, currency, ranges_json, seen in rows:
-        key = (file_id, md5)
+    for row in rows:
+        if not db.is_price_document(row):
+            continue
+        key = (row["drive_file_id"], row["source_md5"] or row["source_modified_time"])
+        seen = row.get("captured_at") or row.get("updated_at")
         if seen and (key not in first_seen or str(seen) < first_seen[key]):
             first_seen[key] = str(seen)
-        try:
-            ranges = json.loads(ranges_json or "{}")
-        except ValueError:
-            continue
-        types = ranges.get("types") if isinstance(ranges, dict) else None
-        if not isinstance(types, dict) or not types:
-            continue
-        if key not in readings or str(seen or "") > readings[key]["seen"]:
-            readings[key] = {"ranges": ranges, "types": types,
-                             "currency": currency, "seen": str(seen or "")}
+        # A later status-only reading must also displace an older asking price.
+        if key not in readings or str(seen or "") >= readings[key]["seen"]:
+            readings[key] = {"ranges": price_sqm.decode_type_ranges(row["type_ranges_json"]) or {},
+                             "modified": row["source_modified_time"],
+                             "currency": row["currency"], "seen": str(seen or "")}
     points: dict[tuple, dict] = {}
     for key, reading in readings.items():
         ranges = reading["ranges"]
+        if not ranges.get("reader") or not isinstance(ranges.get("types"), dict):
+            continue
         day = (_date_text(ranges.get("as_of"))
-               or _date_text(str(modified.get(key) or "")[:10])
+               or _date_text(str(reading["modified"] or "")[:10])
                or _date_text(first_seen.get(key, "")[:10]))
-        for kind, value in reading["types"].items():
+        for value in ranges["types"].values():
             if not isinstance(value, dict):
                 continue
             currency = str(value.get("currency") or ranges.get("currency")
@@ -424,7 +421,8 @@ def _price_history(slug: str, identity=()) -> list[dict] | None:
     # of the same document version, or of the same day and currency, wins.
     granular_md5 = {key[1] for key in readings if key[1]}
     for point in history_trend.price_points(conn, slug, exclude_md5=granular_md5,
-                                            identity=identity):
+                                            identity=identity,
+                                            allowed_md5=db.price_document_hashes(slug, conn)):
         points.setdefault((point["date"], point["currency"]), point)
     ordered = sorted(points.values(), key=lambda p: (p["date"], p["currency"]))
     for point in ordered:
@@ -515,18 +513,6 @@ def available_units(inventory: list[dict]) -> dict | None:
         "asOf": max(dates),
         "asOfMin": min(dates),
     }
-
-
-def _all_price_candidates(slug: str, today: date) -> list[dict]:
-    """Current price/availability rows in the same candidate shape price_sqm uses."""
-    rows = db.price_sqm_candidates(slug)
-    candidates = [
-        candidate for candidate in (
-            price_sqm._candidate_from_row(row, today) for row in rows
-        ) if candidate
-    ]
-    candidates.sort(key=lambda item: item.get("sort_key") or (), reverse=True)
-    return candidates
 
 
 # Owner D2 (2026-12-22): every listing publishes with a code-computed confidence
@@ -743,10 +729,12 @@ def project_listing(
 
     # ── price: the existing price_sqm served price and unit rows ────────────
     today_value = today or datetime.now(timezone.utc).date()
-    psqm = price_sqm.current_prices(slug, today=today_value)
-    served, _superseded, _blocked = price_sqm._served_candidates(
-        slug, today_value)
-    all_candidates = _all_price_candidates(slug, today_value)
+    source_freshness = freshness.state_for(slug)
+    source_expired = source_freshness["state"] == freshness.EXPIRED
+    if source_expired:
+        psqm, inventory_candidates = {"reason": SOURCE_EXPIRED}, []
+    else:
+        psqm, inventory_candidates = price_sqm.listing_prices(slug, today=today_value)
     price_info = psqm.get("price") if isinstance(psqm.get("price"), dict) else {}
     groups = [group for group in (psqm.get("groups") or [])
               if isinstance(group, dict)]
@@ -754,6 +742,12 @@ def project_listing(
     price_from = _number(price_info.get("min_price"))
     price_to = _number(price_info.get("max_price"))
     price_currency = _clean_text(psqm.get("currency") or price_info.get("currency"))
+    ask = structured.get("price") or {}
+    if (not source_expired and ask.get("source_kind") == "brochure"
+            and ask.get("shape") == "exact" and ask.get("amount_min") is not None):
+        price_from = price_to = ask["amount_min"]
+        price_currency = ask["currency"]
+        groups, inventory_candidates = [], []
     price_reason = _clean_text(psqm.get("reason")) or "no_current_price_list"
     dated_groups = []
     for group in groups:
@@ -784,16 +778,8 @@ def project_listing(
     if sheet_basis is None:
         miss("facts.price.sheetDateBasis", price_reason)
 
-    inventory_candidates = served
     inventory_missing_reason = (
         price_reason if price_from is None else "no_current_unit_rows")
-    if not inventory_candidates:
-        inventory_candidates = [
-            candidate for candidate in all_candidates
-            if candidate.get("units")
-        ][:1]
-        if inventory_candidates:
-            inventory_missing_reason = None
     unit_inventory = _unit_inventory(
         inventory_candidates, inventory_missing_reason, miss)
 
@@ -848,34 +834,19 @@ def project_listing(
         item.get("availability") for item in unit_inventory
         if item.get("availability") in {"available", "reserved", "sold"}
     ]
-    if delivery_status == "delivered":
+    if source_expired:
+        listing_availability = None
+        miss("facts.availability", SOURCE_EXPIRED)
+    elif delivery_status == "delivered":
         listing_availability = "delivered"
     elif unit_availabilities and "available" in unit_availabilities:
         listing_availability = "available"
-    elif unit_availabilities and all(
+    elif unit_inventory and len(unit_availabilities) == len(unit_inventory) and all(
             value == "sold" for value in unit_availabilities):
         listing_availability = "sold_out"
     else:
-        fallback = next(
-            (candidate for candidate in all_candidates
-             if any(_unit_availability(row.get("status"))
-                    for row in candidate.get("units") or []
-                    if isinstance(row, dict))),
-            None,
-        )
-        fallback_statuses = [
-            _unit_availability(row.get("status"))
-            for row in ((fallback or {}).get("units") or [])
-            if isinstance(row, dict)
-        ]
-        fallback_statuses = [status for status in fallback_statuses if status]
-        if fallback_statuses and all(status == "sold" for status in fallback_statuses):
-            listing_availability = "sold_out"
-        elif fallback_statuses and "available" in fallback_statuses:
-            listing_availability = "available"
-        else:
-            listing_availability = None
-            miss("facts.availability", "listing_availability_not_evidenced")
+        listing_availability = None
+        miss("facts.availability", "listing_availability_not_evidenced")
 
     bedrooms_min = _positive_int(structured.get("bedrooms_min"))
     bedrooms_max = _positive_int(structured.get("bedrooms_max"))
@@ -926,6 +897,14 @@ def project_listing(
                 miss(f"copy.{locale}.{field}", copy_reason)
     copy_out = _copy_from_frozen(
         name, frozen, price_notices, miss if site_id is None else (lambda _field, _reason: None))
+    # Frozen text can predate a withdrawal, a correction or a new list.
+    # Site notices must always describe the figures in this replacement.
+    if source_expired:
+        for locale, text in freshness.notice(source_freshness).items():
+            copy_out[locale]["notices"] = [text]
+    elif site_id is not None or not price_from:
+        for locale in ("en", "es"):
+            copy_out[locale]["notices"] = price_notices[locale]
 
     if not media_list:
         miss("media", "no_media_supplied")
@@ -963,47 +942,26 @@ def project_listing(
         "unitTypes": unit_types,
         "financingPlan": financing_plan,
         "amenities": _amenities(structured),
-        "priceHistory": _price_history(slug, identity=(name, slug, town_slug)),
+        **({"propertyDetails": [
+            {key: detail[key] for key in ("kind", "en", "es")}
+            for detail in structured["property_details"]
+        ]} if structured.get("property_details") else {}),
+        "priceHistory": None if source_expired else _price_history(
+            slug, identity=(name, slug, town_slug)),
         "pricePerSqm": _price_per_sqm(groups, price_currency),
         "updatedFromSourceAt": updated_from_source_at,
     }
-    # An expired source (the developer stopped sharing: the Drive folder no
-    # longer answers, or it left the root crawl) states no current price or
-    # availability, the same rule the Susi row follows (`freshness`,
-    # owner 2026-12-22). Everything priced is withheld with the reason; the
-    # descriptive facts stay, and the confidence says why it is low.
-    from . import freshness as freshness_module
-    source_freshness = freshness_module.state_for(slug)
-    source_expired = (
-        source_freshness.get("state") == freshness_module.EXPIRED
-        and source_freshness.get("source_state") in {"stale", "unreachable"})
-    def expire(field):
-        # The expiry is the reason, even where another one was recorded first.
-        for entry in missing:
-            if entry["field"] == field:
-                entry["reason"] = SOURCE_EXPIRED
-                return
-        miss(field, SOURCE_EXPIRED)
-
-    if source_expired:
-        for key in ("from", "to", "currency", "sheetDateMin", "sheetDateMax",
-                    "sheetDateBasis"):
-            facts["price"][key] = None
-            expire(f"facts.price.{key}")
-        facts["price"]["unitInventory"] = []
-        expire("facts.price.unitInventory")
-        for key in ("availability", "priceHistory", "pricePerSqm"):
-            facts[key] = None
-            expire(f"facts.{key}")
     # Market numbers (contract 924ffbb0): sent as computed, omitted (null) when
     # stale or below threshold, with the reason recorded.
     from . import market_position
     market_conn = db.get_conn()
     if source_expired:
         facts["salesProgress"] = facts["pricePosition"] = None
-        expire("facts.salesProgress")
-        expire("facts.pricePosition")
+        for key in ("priceHistory", "pricePerSqm", "salesProgress", "pricePosition"):
+            miss(f"facts.{key}", SOURCE_EXPIRED)
     else:
+        if facts["priceHistory"] is None:
+            miss("facts.priceHistory", "no_consistent_price_history")
         facts["salesProgress"] = market_position.wire_sales_progress(
             market_position.sales_progress(market_conn, slug, today=today_value))
         if facts["salesProgress"] is None:

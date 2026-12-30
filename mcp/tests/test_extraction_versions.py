@@ -107,6 +107,7 @@ class _Base(unittest.TestCase):
             }},
         }
         db.upsert_price_sqm(self.slug, drive_file_id, currency, {},
+                            source_md5=db.get_document_by_drive_id(self.slug, drive_file_id)["md5"],
                             type_ranges_json=json.dumps(envelope))
 
     def _approve(self, payload):
@@ -185,14 +186,14 @@ class ExtractionVersionHistoryTest(_Base):
             db.record_extraction_version(
                 conn, dev_slug=self.slug, drive_file_id="d1", doc_type="price_list",
                 document_hash="hash-1", data={"price_range": "3,150,000 MXN"},
-                model="test-model", extractor_version="extract-2", now=db._now(),
+                model="test-model", extractor_version="future", now=db._now(),
             )
         data = {"price_range": "3,150,000 MXN"}
         self._extract(data)  # same hash/version as the first, appended nothing new
         versions = db.get_extraction_versions(self.slug, "d1")
         self.assertEqual(len(versions), 2)
         self.assertEqual(
-            {v["extractor_version"] for v in versions}, {"extract-1", "extract-2"})
+            {v["extractor_version"] for v in versions}, {extract_info.EXTRACTOR_VERSION, "future"})
 
 
 class EvidenceGapTest(_Base):

@@ -762,6 +762,27 @@ CURRENT_PRICE_KEYS = (
 )
 
 
+def _current_brochure(documents, extractions):
+    """Use only the latest brochure version. A tie must agree on the ask."""
+    docs = [d for d in documents if d.get("doc_type") == "brochure"]
+    if not docs:
+        return {}
+    latest = max(d.get("modified_time") or "" for d in docs)
+    readings = {e["drive_file_id"]: e for e in extractions if e.get("drive_file_id")}
+    rows = []
+    for doc in docs:
+        if (doc.get("modified_time") or "") != latest:
+            continue
+        row = readings.get(doc.get("drive_file_id"))
+        if not row or not doc.get("md5") or doc["md5"] != row.get("document_hash"):
+            return {}
+        rows.append(row)
+    asks = [(row["data"].get("resale_ask") or {}) for row in rows]
+    if len({(a.get("amount"), a.get("currency")) for a in asks}) != 1:
+        return {}
+    return rows[0]
+
+
 def with_current_price(dev: dict, payload: dict) -> dict:
     """The payload with today's price fact in place of the one it was frozen with.
 
@@ -786,7 +807,7 @@ def with_current_price(dev: dict, payload: dict) -> dict:
     subject_kind = str(structured.get("subject_kind")
                        or db.subject_identity(dev).get("subject_kind")
                        or "development")
-    if subject_kind == "unit":
+    if subject_kind == "unit" and not _operator_resale_status(dev):
         return payload
     from . import wix_content
     if wix_content.is_rental_listing(dev, structured):
@@ -2097,6 +2118,25 @@ def _build_structured(slug: str, documents: list[dict],
             scope="development",
         )
 
+    reading = _current_brochure(documents, brochure_exts)
+    read_data = reading.get("data") or {}
+    ask = read_data.get("resale_ask")
+    if (ask and _operator_resale_status(development_row) and not current.get("blocked")
+            and _modified(reading)
+            and not read_data.get("listing_type_conflict")
+            and (subject_kind == "unit" or (low is None and high is None and not current.get("groups")))):
+        from . import freshness
+        if freshness.state_for(slug)["state"] != freshness.EXPIRED:
+            file_id = reading["drive_file_id"]
+            observation = _price_observation(
+                f"{ask['amount']:,} {ask['currency']}", source_kind="brochure",
+                data={"currency": ask["currency"], "listing_type": "Resale"},
+                document_name=document_names.get(file_id), file_id=file_id,
+                observed_at=_modified(reading)[:10], scope=subject_kind)
+            if observation:
+                observation.update(source_quote=ask["source_quote"],
+                                   document_hash=reading["document_hash"])
+
     # A manual row is an operator-authored asking price. On a unit subject that
     # entry is evidence about *this unit* (`scope="unit"`), so it outranks a
     # project-level figure instead of being deleted by it; on a development it
@@ -2459,6 +2499,7 @@ def _build_structured(slug: str, documents: list[dict],
         # text (None when the subject may not state a price), never an
         # independent computation.
         "price": price_fact or None,
+        "property_details": read_data.get("property_details") or [],
         "price_range": price_range,
         "currency": currency,
         "currency_source": currency_source,

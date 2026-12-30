@@ -3568,11 +3568,12 @@ def promote_drive_mapping(mapping_id: int, *, verified_by: str,
 
 # ── Drive scan health ─────────────────────────────────────────────────────
 
-def get_drive_scan_state(dev_slug: str) -> dict | None:
-    row = get_conn().execute(
+def get_drive_scan_state(dev_slug: str, *, conn=None) -> dict | None:
+    cursor = (conn or get_conn()).execute(
         "SELECT * FROM drive_scan_state WHERE dev_slug = ?", (dev_slug,)
-    ).fetchone()
-    return dict(row) if row else None
+    )
+    row = cursor.fetchone()
+    return dict(zip((col[0] for col in cursor.description), row)) if row else None
 
 
 def update_drive_structure_state(dev_slug: str, structure_hash: str,
@@ -5155,7 +5156,7 @@ def get_price_sqm_for_dev(dev_slug: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def price_sqm_candidates(dev_slug: str, conn=None) -> list[dict]:
+def price_sqm_candidates(dev_slug: str, conn=None, *, history: bool = False) -> list[dict]:
     """Price/sqm rows whose document is still in the folder.
 
     The projection (`price_sqm.current_prices`) turns these into the served
@@ -5165,28 +5166,62 @@ def price_sqm_candidates(dev_slug: str, conn=None) -> list[dict]:
     only": a row whose `documents` row is gone is not evidence, so it can never
     be served.
 
-    The document supplies the first-appearance date (`documents.created_at`,
-    which does not move on a re-upload), the source timestamps and the audit
-    `relevance` flag.
+    The source must still match the version read. Drive-native sheets have
+    no MD5; new readings bind their modified time. For pre-binding native
+    sheets only, both the modification and the local export must predate
+    the reading. A missing hash on either side of a binary file is unsafe.
     """
-    cursor = (conn or get_conn()).execute(
-        """SELECT p.*,
+    conn = conn or get_conn()
+    table, stamp = ("price_sqm_history", "captured_at") if history else ("price_sqm", "updated_at")
+    live = history_live_clause(conn, "p") if history else "1=1"
+    cursor = conn.execute(
+        f"""SELECT p.*,
                   d.drive_name      AS source_drive_name,
                   d.doc_type        AS source_doc_type,
                   d.doc_type_override AS source_doc_type_override,
                   d.created_at      AS source_created_at,
                   d.modified_time   AS source_modified_time,
                   d.relevance       AS source_relevance
-             FROM price_sqm p
+             FROM {table} p
              JOIN documents d
                ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
-            WHERE p.dev_slug = ?
-            ORDER BY p.updated_at""",
+            WHERE p.dev_slug = ? AND {live}
+              AND (NULLIF(p.source_md5, '') = NULLIF(d.md5, '')
+                   OR (NULLIF(d.md5, '') IS NULL
+                       AND d.mime_type LIKE 'application/vnd.google-apps.%'
+                       AND (NULLIF(p.source_md5, '') = NULLIF(d.modified_time, '')
+                            OR (NULLIF(p.source_md5, '') IS NULL
+                                AND julianday(d.modified_time) <= julianday(p.{stamp})
+                                AND julianday(d.extracted_at) <= julianday(p.{stamp})))))
+            ORDER BY p.{stamp}""",
         (dev_slug,),
     )
     # A caller's own connection may not set `row_factory = sqlite3.Row`.
     names = [column[0] for column in cursor.description]
     return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def price_documents(dev_slug: str, conn=None) -> list[dict]:
+    """Current source identities for resolving historical readings."""
+    cursor = (conn or get_conn()).execute(
+        """SELECT drive_file_id, drive_name, md5, mime_type, modified_time, extracted_at, relevance,
+                  COALESCE(NULLIF(doc_type_override, ''), doc_type) AS doc_type
+             FROM documents WHERE dev_slug=?""", (dev_slug,))
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor]
+
+
+def is_price_document(doc: dict) -> bool:
+    prefix = "source_" if "source_doc_type" in doc else ""
+    kind = doc.get(prefix + "doc_type_override") or doc.get(prefix + "doc_type")
+    return (str(doc.get(prefix + "relevance") or "").strip().lower() != "mismatch"
+            and str(kind or "").strip() in ("price_list", "availability_map"))
+
+
+def price_document_hashes(dev_slug: str, conn=None) -> set[str]:
+    """Trend readings have no file IDs. Only a current content hash can identify one."""
+    return {doc["md5"] for doc in price_documents(dev_slug, conn)
+            if doc["md5"] and is_price_document(doc)}
 
 
 def history_live_clause(conn, alias: str = "") -> str:
@@ -6263,10 +6298,11 @@ def mark_development_source_present(slug: str, *,
     return {"changed": previous == "frozen", "data_state": "current" if previous == "frozen" else previous}
 
 
-def get_development_source_state(slug: str) -> dict | None:
-    row = get_conn().execute(
-        "SELECT * FROM development_source_state WHERE dev_slug=?", (slug,)).fetchone()
-    return dict(row) if row else None
+def get_development_source_state(slug: str, *, conn=None) -> dict | None:
+    cursor = (conn or get_conn()).execute(
+        "SELECT * FROM development_source_state WHERE dev_slug=?", (slug,))
+    row = cursor.fetchone()
+    return dict(zip((col[0] for col in cursor.description), row)) if row else None
 
 
 def db_development_exists(dev_slug: str) -> bool:

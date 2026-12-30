@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import unittest
 from datetime import date, datetime, timezone
 from unittest import mock
 
-from mcp_server import db, ingestion_projection, operations_service, price_sqm
+from mcp_server import db, freshness, ingestion_projection, operations_service, price_sqm
 
 
 def _make_dev(slug: str, name: str = "Jade") -> None:
@@ -112,6 +113,7 @@ def _add_price(slug: str, file_id: str = "price-1") -> None:
                 ["A-103", "2_bed", 300000, 95.0, "vendido"],
             ],
         },
+        source_md5="md5-jade-price",
     )
 
 
@@ -121,7 +123,36 @@ def _missing(result: dict) -> dict[str, str]:
 
 class IngestionProjectionTests(unittest.TestCase):
     def setUp(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        patch = mock.patch.object(db, "get_conn", return_value=conn)
+        patch.start()
+        self.addCleanup(patch.stop)
         db.init_db()
+
+    def test_individual_resale_without_parent_or_operator_price(self):
+        from mcp_server import catalog, extract_info
+        slug = "resale"
+        _make_dev(slug)
+        db.upsert_document(dict(dev_slug=slug, drive_file_id="home", drive_name="Home.pdf",
+                                doc_type="brochure", mime_type="application/pdf", md5="v1", local_path="",
+                                modified_time="2026-12-15T00:00:00Z", publicly_shareable=1))
+        extract_info.store_extraction(slug, "home", "brochure", {
+            "resale_ask": {"amount": 310000, "currency": "USD", "source_quote": "$310,000 USD"},
+            "property_details": [{"kind": "private", "en": "TV room", "es": "sala de TV",
+                                  "source_quote": "TV room"}]}, "mock")
+        def project():
+            return ingestion_projection.project_listing(slug, 1)["item"]["facts"]
+        self.assertIsNone(project()["price"]["from"])
+        db.get_conn().execute("UPDATE developments SET status='Resale' WHERE slug=?", (slug,))
+        price = catalog.build_payload(db.get_development(slug), include_published=False)["structured"]["price"]
+        self.assertEqual((price["shape"], price["source_kind"]), ("exact", "brochure"))
+        self.assertEqual(project()["price"]["from"], 310000)
+        self.assertEqual(project()["propertyDetails"][0]["es"], "sala de TV")
+        for _ in range(3):
+            db.record_drive_scan_result(slug, "unreachable", 0, mapping_revision=1, error_code="404")
+        self.assertIsNone(project()["price"]["from"])
 
     def test_only_current_operator_confirmation_is_exact(self):
         _make_dev("pin")
@@ -179,6 +210,12 @@ class IngestionProjectionTests(unittest.TestCase):
         self.assertIsNone(facts["salesProgress"])
         self.assertEqual(missing["facts.price.from"], ingestion_projection.SOURCE_EXPIRED)
         self.assertEqual(missing["facts.availability"], ingestion_projection.SOURCE_EXPIRED)
+        for key in ("priceHistory", "pricePerSqm", "salesProgress", "pricePosition"):
+            self.assertIsNone(facts[key])
+            self.assertEqual(missing[f"facts.{key}"], ingestion_projection.SOURCE_EXPIRED)
+        self.assertEqual(result["site_facts"], {"pricePerSqmRange": None, "availableUnits": None})
+        for locale, notice in freshness.notice({"state": freshness.EXPIRED}).items():
+            self.assertEqual(result["item"]["copy"][locale]["notices"], [notice])
         if facts["confidence"] is not None:
             self.assertEqual(facts["confidence"]["level"], "low")
             self.assertEqual(facts["confidence"]["reasons"][0], "source no longer shared")
@@ -275,8 +312,10 @@ class IngestionProjectionTests(unittest.TestCase):
         self.assertTrue(all(v > 0 for v in facts["pricePerSqm"]["values"].values()))
         self.assertEqual(len(price["unitInventory"]), 3)
         sold = next(unit for unit in price["unitInventory"]
-                    if unit["price"] == 300000)
-        self.assertEqual(sold["availability"], "sold")
+                    if unit["availability"] == "sold")
+        self.assertEqual(sold["sizeM2"], 95)
+        self.assertIsNone(sold["price"])
+        self.assertIsNone(sold["currency"])
         available = next(unit for unit in price["unitInventory"]
                          if unit["price"] == 250000)
         self.assertEqual(available["availability"], "available")
@@ -395,16 +434,16 @@ class IngestionProjectionTests(unittest.TestCase):
         self.assertIsNone(price["sheetDateMin"])
         self.assertEqual(price["unitInventory"], [])
         self.assertIsNone(facts["availability"])
-        self.assertEqual(item["copy"]["en"]["notices"], [])
+        for locale, notice in freshness.notice({"state": freshness.EXPIRED}).items():
+            self.assertEqual(item["copy"][locale]["notices"], [notice])
         reasons = _missing(result)
-        self.assertEqual(reasons["facts.price.from"], "no current price list")
+        self.assertEqual(reasons["facts.price.from"], ingestion_projection.SOURCE_EXPIRED)
         self.assertEqual(reasons["facts.price.unitInventory"],
-                         "no current price list")
+                         ingestion_projection.SOURCE_EXPIRED)
         self.assertEqual(reasons["media"], "no_media_supplied")
         self.assertEqual(reasons["coverIndex"], "no_cover_index_supplied")
         self.assertEqual(reasons["copy.en.summary"], "frozen_copy_missing")
-        self.assertEqual(reasons["facts.availability"],
-                         "listing_availability_not_evidenced")
+        self.assertEqual(reasons["facts.availability"], ingestion_projection.SOURCE_EXPIRED)
 
     def test_never_runs_the_content_flow_and_accepts_media_mapping(self):
         slug = "ing-proj-day-one-no-paid"

@@ -19,6 +19,7 @@ means the row may be shown.
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import re
 import time
 import unicodedata
@@ -53,6 +54,95 @@ _CLAIM = re.compile(
 )
 _YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 _TAG = re.compile(r"<[^>]+>")
+
+
+class _LiveProseParser(HTMLParser):
+    """Collect prose units from the listing's visible lede and chapter bodies."""
+
+    _BLOCKS = {"ld-story__lede", "ld-chapter__body"}
+    _IGNORED = {"script", "style", "noscript", "template", "head", "title"}
+    _LISTS = {"ul", "ol"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.block_depth = 0
+        self.ignored_depth = 0
+        self.list_depth = 0
+        self.paragraph_depth = 0
+        self.current = []
+        self.units = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        entering_block = bool(classes & self._BLOCKS)
+        self.stack.append((tag, entering_block, tag in self._IGNORED, tag in self._LISTS))
+        self.block_depth += int(entering_block)
+        self.ignored_depth += int(tag in self._IGNORED)
+        self.list_depth += int(tag in self._LISTS)
+        if tag == "p" and self.block_depth and not self.ignored_depth and not self.list_depth:
+            if self.paragraph_depth == 0:
+                prefix = " ".join("".join(self.current).split())
+                if prefix:
+                    self.units.append(prefix)
+                self.current = []
+            self.paragraph_depth += 1
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.block_depth and not self.ignored_depth and not self.list_depth:
+            self.current.append(data)
+
+    def handle_endtag(self, tag):
+        index = next((i for i in range(len(self.stack) - 1, -1, -1)
+                      if self.stack[i][0] == tag), None)
+        if index is None:
+            return
+        closing = self.stack[index:]
+        del self.stack[index:]
+        for closed_tag, entering_block, ignored, is_list in reversed(closing):
+            if closed_tag == "p" and self.paragraph_depth:
+                self.paragraph_depth -= 1
+                if not self.paragraph_depth:
+                    text = " ".join("".join(self.current).split())
+                    if text:
+                        self.units.append(text)
+                    self.current = []
+            self.block_depth -= int(entering_block)
+            self.ignored_depth -= int(ignored)
+            self.list_depth -= int(is_list)
+        if not self.block_depth and self.current:
+            text = " ".join("".join(self.current).split())
+            if text:
+                self.units.append(text)
+            self.current = []
+
+
+def _live_prose(page: str) -> list[str]:
+    parser = _LiveProseParser()
+    parser.feed(page)
+    parser.close()
+    return parser.units
+
+
+def _repeated_live_prose(units: list[str]) -> list[str]:
+    seen, repeated = set(), set()
+    for unit in units:
+        # Paragraphs are one unit; plain prose can contain multiple sentences.
+        pieces = re.split(r"(?<=[.!?])\s+", unit)
+        for piece in pieces:
+            key = unicodedata.normalize("NFC", piece).casefold()
+            key = " ".join(re.findall(r"\w+", key, flags=re.UNICODE))
+            if len(key.split()) < 4:
+                continue
+            if key in seen:
+                repeated.add(" ".join(piece.split()))
+            seen.add(key)
+    return sorted(repeated)
 
 
 def plain(value) -> str:
@@ -165,6 +255,16 @@ def prose_findings(remote: dict) -> list[str]:
     2026-12-23); an empty field is filled either way.
     """
     findings = []
+    for summary_key, description_key in (("summary", "description"),
+                                          ("summaryEs", "descriptionEs")):
+        summary = _prose_key(plain(remote.get(summary_key)))
+        description = plain(remote.get(description_key))
+        description_keyed = _prose_key(description)
+        if summary and description_keyed.startswith(summary) and (
+                len(description_keyed) == len(summary)
+                or description_keyed[len(summary)] == " "):
+            findings.append(
+                f"{description_key}: starts with the same prose as {summary_key}")
     for english, spanish in _TEXT_PAIRS[1:]:
         en, es = plain(remote.get(english)), plain(remote.get(spanish))
         if en and es and en == es:
@@ -190,9 +290,16 @@ def prose_findings(remote: dict) -> list[str]:
     return findings
 
 
+def _prose_key(text: str) -> str:
+    return " ".join(re.findall(r"\w+", unicodedata.normalize("NFC", text).casefold()))
+
+
 def _text_findings(remote: dict) -> list[str]:
     findings = []
     for english, spanish in _TEXT_PAIRS:
+        if english == "description" and not plain(remote.get(english)) and not plain(
+                remote.get(spanish)):
+            continue
         if not plain(remote.get(english)):
             findings.append(f"{english}: empty")
         if not plain(remote.get(spanish)):
@@ -325,6 +432,16 @@ def check_live(remote: dict, *, base_url: str = SITE_BASE_URL, get=None) -> list
             findings.append(f"{path}: price {price:,.0f} not on the page")
         if media and media not in body:
             findings.append(f"{path}: hero image not on the page")
+        units = _live_prose(text)
+        visible = unicodedata.normalize("NFC", " ".join(units))
+        for field in ("summary", "description"):
+            key = field + ("Es" if prefix else "")
+            expected = unicodedata.normalize("NFC", plain(remote.get(key)))
+            if expected and expected not in visible:
+                findings.append(f"{path}: current {key} missing from visible story")
+        duplicates = _repeated_live_prose(units)
+        for repeated in duplicates:
+            findings.append(f"{path}: repeated visible prose {repeated!r}")
     return findings
 
 

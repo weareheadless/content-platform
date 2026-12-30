@@ -64,6 +64,7 @@ class BackfillTest(unittest.TestCase):
         db.upsert_document({
             "dev_slug": dev, "drive_file_id": f"{dev}-{name}", "drive_name": name,
             "doc_type": "price_list", "modified_time": date,
+            "md5": f"hash-{dev}-{name}", "extracted_at": date,
             "text_path": str(text_path),
             "local_path": str(local_path) if local_path else None,
         })
