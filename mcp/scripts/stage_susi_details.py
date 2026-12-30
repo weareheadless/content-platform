@@ -22,6 +22,17 @@ class BudgetStop(Exception):
     pass
 
 
+class EmptyAnswer(Exception):
+    pass
+
+
+def empty_answer(conn, key):
+    return conn.execute(
+        """SELECT 1 FROM model_calls WHERE ref=? AND ok=0
+           AND error='empty answer' AND completion_tokens>0 LIMIT 1""", (key,)
+    ).fetchone() is not None
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -31,6 +42,8 @@ def completion(root, conn, slug, purpose, messages, version=None):
     path = root / (key + ".json")
     if path.exists():
         return json.loads(path.read_text())["answer"]
+    if empty_answer(conn, key):
+        raise EmptyAnswer(key)
     spent, unknown = conn.execute(
         """SELECT coalesce(sum(list_cost),0),count(*) FILTER (WHERE ok AND list_cost IS NULL)
            FROM model_calls WHERE date(called_at)=date('now')""").fetchone()
@@ -38,10 +51,15 @@ def completion(root, conn, slug, purpose, messages, version=None):
         raise BudgetStop
     if len(json.dumps(messages, ensure_ascii=False)) > 100000:
         raise ValueError("oversize evidence")
-    result, provider = llm_chain.chat(
-        messages=messages, purpose=purpose, dev_slug=slug, ref=key,
-        payload={"temperature": 0, "thinking": {"type": "disabled"},
-                 "response_format": {"type": "json_object"}})
+    try:
+        result, provider = llm_chain.chat(
+            messages=messages, purpose=purpose, dev_slug=slug, ref=key,
+            payload={"temperature": 0, "thinking": {"type": "disabled"},
+                     "response_format": {"type": "json_object"}})
+    except llm_chain.LLMUnavailable as exc:
+        if empty_answer(conn, key):
+            raise EmptyAnswer(key) from exc
+        raise
     answer = llm_chain.content_of(result)
     save(path, {"model": provider.model, "answer": answer})
     if not conn.execute("SELECT 1 FROM model_calls WHERE ref=? AND ok AND list_cost IS NOT NULL",
@@ -153,6 +171,7 @@ def run(root):
         rows = [susi_preview._remote_row(x)["item"] for x in susi_preview.fetch_remote_items()]
         save(inventory, [dict(x, slug=links.get(x["id"])) for x in rows])
     counts = Counter()
+    consecutive_empty = 0
     for item in json.loads(inventory.read_text()):
         old, slug = item["data"], item["slug"]
         path = root / ("result-" + digest(item["id"]) + ".json")
@@ -168,12 +187,20 @@ def run(root):
             else:
                 try:
                     result = recover(root, conn, slug, old["title"], old)
+                    if result.get("sources"):
+                        consecutive_empty = 0
+                except EmptyAnswer as exc:
+                    result = {"hold": "empty model answer", "ref": str(exc)}
+                    consecutive_empty += 1
                 except BudgetStop:
                     print("Budget stop", counts, flush=True)
                     return
                 except (ValueError, KeyError, TypeError, IndexError) as exc:
                     result = {"hold": "invalid response or input", "error": str(exc)[:120]}
             save(path, dict(result, slug=slug, item_id=item["id"], title=old.get("title")))
+            if consecutive_empty >= 2:
+                print("Stopped after consecutive empty answers", slug, flush=True)
+                return
         counts[result.get("hold", "staged")] += 1
     print(counts)
 

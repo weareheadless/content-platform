@@ -21,7 +21,7 @@ class RecoveryTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.conn = sqlite3.connect(":memory:")
         self.addCleanup(self.conn.close)
-        self.conn.execute("CREATE TABLE model_calls(called_at,ok,list_cost,ref)")
+        self.conn.execute("CREATE TABLE model_calls(called_at,ok,list_cost,ref,error,completion_tokens)")
         guard = patch.object(stage.llm_chain, "chat", side_effect=AssertionError("live call"))
         guard.start()
         self.addCleanup(guard.stop)
@@ -29,9 +29,15 @@ class RecoveryTest(unittest.TestCase):
     def test_budget_includes_other_jobs_and_fails_closed_on_unknown_cost(self):
         for cost in (1.81, None):
             self.conn.execute("DELETE FROM model_calls")
-            self.conn.execute("INSERT INTO model_calls VALUES(date('now'),1,?,NULL)", (cost,))
+            self.conn.execute("INSERT INTO model_calls VALUES(date('now'),1,?,NULL,NULL,NULL)", (cost,))
             with self.assertRaises(stage.BudgetStop):
                 stage.completion(self.root, self.conn, "example", "read", [])
+
+    def test_billed_empty_answer_is_held_without_replay(self):
+        key = stage.digest(["example", "read", "version"])
+        self.conn.execute("INSERT INTO model_calls VALUES(date('now'),0,.02,?,'empty answer',32768)", (key,))
+        with self.assertRaises(stage.EmptyAnswer):
+            stage.completion(self.root, self.conn, "example", "read", [], "version")
 
     def test_cached_reading_survives_prompt_changes(self):
         key = stage.digest(["example", "read", "version"])
