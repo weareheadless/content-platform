@@ -53,15 +53,16 @@ def completion(root, conn, slug, purpose, messages, version=None):
     if len(json.dumps(messages, ensure_ascii=False)) > 100000:
         raise ValueError("oversize evidence")
     try:
+        # Each prompt specifies its JSON schema. Use native sampling for reasoning.
         result, provider = llm_chain.chat(
-            messages=messages, purpose=purpose, dev_slug=slug, ref=key,
-            payload={"temperature": 0,
-                     "response_format": {"type": "json_object"}})
+            messages=messages, purpose=purpose, dev_slug=slug, ref=key)
     except llm_chain.LLMUnavailable as exc:
         if empty_answer(conn, key):
             raise EmptyAnswer(key) from exc
         raise
-    answer = llm_chain.content_of(result)
+    answer = llm_chain.content_of(result).strip()
+    if answer.startswith("```json") and answer.endswith("```"):
+        answer = answer[7:-3].strip()
     save(path, {"model": provider.model, "answer": answer})
     if not conn.execute("SELECT 1 FROM model_calls WHERE ref=? AND ok AND list_cost IS NOT NULL",
                         (key,)).fetchone():

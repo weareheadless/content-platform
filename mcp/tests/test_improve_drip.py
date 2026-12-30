@@ -116,7 +116,8 @@ class CommandCodeSessionTest(unittest.TestCase):
         from mcp_server import llm_chain
         seen = []
 
-        def fake_post(url, json=None, timeout=None, headers=None):
+        def fake_post(url, json=None, timeout=None, headers=None, stream=False):
+            self.assertTrue(stream)
             seen.append(headers.get("CommandCode-Session-Id"))
             response = mock.Mock(status_code=200)
             response.json.return_value = {"choices": [{"message": {"content": "ok"},
