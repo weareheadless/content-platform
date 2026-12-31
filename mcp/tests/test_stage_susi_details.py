@@ -15,6 +15,32 @@ spec.loader.exec_module(stage)
 
 
 class RecoveryTest(unittest.TestCase):
+    def test_sol_uses_cached_version_without_deepseek(self):
+        with patch.object(stage.llm_chain, "sol_text", return_value=("{}", "openai/gpt-6.2-sol")) as call:
+            for _ in range(2):
+                self.assertEqual(stage.completion(self.root, self.conn, "example", "read",
+                                                 [], "abc", sol=True), "{}")
+            call.assert_called_once()
+
+    def test_verify_original_instead_of_compressed_copy(self):
+        import sys
+        import fitz
+        reader = importlib.util.spec_from_file_location(
+            "verify_susi_sources", Path(stage.__file__).with_name("verify_susi_sources.py"))
+        verify = importlib.util.module_from_spec(reader)
+        with patch.dict(sys.modules, {"stage_susi_details": stage}):
+            reader.loader.exec_module(verify)
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((40, 40), "Original facts")
+            raw = pdf.tobytes()
+        local = self.root / "compressed.pdf"
+        local.write_bytes(b"compressed")
+        doc = dict(md5=hashlib.md5(raw).hexdigest(), local_path=str(local), drive_file_id="a")
+        self.assertEqual(verify.verify(doc, self.root, lambda _, p: p.write_bytes(b"changed")), "changed")
+        self.assertEqual(verify.verify(doc, self.root, lambda _, p: p.write_bytes(raw)), "drive")
+        self.assertIn("Original facts", (self.root / (doc["md5"] + ".json")).read_text())
+        self.assertEqual(local.read_bytes(), b"compressed")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

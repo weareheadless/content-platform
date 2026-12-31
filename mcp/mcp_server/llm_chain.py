@@ -291,6 +291,25 @@ def _log_model_call(*, provider: Provider, purpose: str | None,
         log.warning("model call log write failed: %s", exc)
 
 
+def sol_text(messages):
+    """Stateless OpenAI subscription generation for the offline recovery pass."""
+    import subprocess
+    model = "gpt-6.2-sol"
+    prompt = (messages[0]["content"] if len(messages) == 1 else
+              "Continue the following conversation, responding to the last user message only:\n"
+              + json.dumps(messages, ensure_ascii=False))
+    body = json.dumps({"model": {"providerID": "openai", "id": model},
+                       "prompt": "Respond in raw JSON only, without Markdown.\n" + prompt},
+                      ensure_ascii=False)
+    if len(body.encode()) >= 128000:
+        raise ValueError("oversize evidence")
+    result = subprocess.run(["opencode", "api", "post", "/api/experimental/generate/text",
+                             "--data", body], capture_output=True, timeout=900)
+    if result.returncode:
+        raise LLMUnavailable("OpenAI Sol generation failed; no fallback")
+    return json.loads(result.stdout)["data"]["text"], "openai/" + model
+
+
 def _completion(response):
     """Keep answer deltas only; usage may arrive after the finish event."""
     if "text/event-stream" not in str(response.headers.get("Content-Type", "")).lower():
