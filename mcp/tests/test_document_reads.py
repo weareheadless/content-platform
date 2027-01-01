@@ -1002,6 +1002,52 @@ class DocumentReadTests(unittest.TestCase):
         self.assertFalse(reads.claim(another))
         self.assertIsNone(db.get_price_sqm("dev", "another"))
 
+    def test_developer_relevance_never_replays_or_reads_price_data(self):
+        path = self.root / "developer-price.txt"
+        path.write_text("Price list USD, studio 40 m2, $100,000")
+        source = dict(self.doc(role="price_list"), text_path=str(path), local_path=str(path))
+        db.upsert_document(source)
+        saved = dict(currency="USD", price_per_sqm={"studio": 2500},
+                     price_range="USD 100000", input="text")
+        self.assertTrue(reads.reserve(source))
+        db.update_document_relevance("dev", "a", "developer")
+        self.assertTrue(reads.save_pending(source, saved))
+        source = db.get_document_by_drive_id("dev", "a")
+        with patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                          side_effect=AssertionError("price provider must not run")) as call, \
+                patch.object(sync, "_do_listing_type_extraction") as listing_type:
+            self.assertEqual(sync.read_new_document(
+                {"slug": "dev", "name": "Fixture"}, source), (False, None))
+            sync.sync_development({"slug": "dev", "name": "Fixture"}, changed_only=True)
+        call.assert_not_called()
+        listing_type.assert_not_called()
+        with patch.object(sync, "store_price_reading",
+                          side_effect=AssertionError("ineligible receipt must not apply")) as apply:
+            self.assertIsNone(reads.consume_pending(source, lambda *args: apply()))
+        apply.assert_not_called()
+        self.assertIsNone(db.get_price_sqm("dev", "a"))
+        self.assertIsNone(extract_info.get_extraction("dev", "a"))
+        pending = self.conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE content_key='md5:one'"
+        ).fetchone()
+        self.assertEqual(json.loads(pending["pending_json"]), saved)
+        with self.assertRaisesRegex(RuntimeError, "Source changed"):
+            sync.store_price_reading({"slug": "dev"}, source, saved)
+        self.assertFalse(db.is_price_document(source))
+        db.update_document_relevance("dev", "a", "listing")
+        source = db.get_document_by_drive_id("dev", "a")
+        attempted, result = sync.read_new_document({"slug": "dev", "name": "Fixture"}, source)
+        self.assertFalse(attempted)
+        self.assertEqual({k: result[k] for k in saved}, saved)
+
+    def test_developer_verdict_blocks_compatible_price_donor(self):
+        donor = self.price()
+        db.update_document_relevance("dev", "a", "developer")
+        target = self.doc("target", "one", "price_list")
+        self.assertIsNone(reads.cached_price(self.conn, target))
+        reads.replay(target)
+        self.assertIsNone(db.get_price_sqm("dev", "target"))
+
     def test_review_holds_prices_and_replay_without_erasing_history(self):
         source = self.price()
         db.update_document_relevance("dev", "a", "review")

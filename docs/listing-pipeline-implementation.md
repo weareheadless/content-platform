@@ -170,10 +170,21 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   73 original revisions and five controls; latest-revision movement is not
   pinned-row drift. Grupo Miraro's developer portfolio describes a later
   Selva Escondida phase on page 16; a simulated developer verdict removed seven
-  details, but a controlled replay showed other listing fields can still
-  leak from developer-role brochures. Separate catalog composition and
-  price-source fixes are in progress; verify company evidence remains usable
-  and those sources no longer project listing facts or pricing.
+  details. A controlled replay also reproduced developer-role area and price
+  leakage. The catalog now retains only version-matched, text-backed company
+  fields from those sources. Price replay and storage reject the developer
+  verdict; a reserved result arriving after the verdict change is saved, not
+  applied. A later listing verdict can replay it without another read.
+  A clean 527-test matrix passed; the Selva draft stayed held and its company
+  name, price and accounting stayed unchanged on two isolated passes.
+- **Additional source identity checks.** The original Selva Escondida II
+  brochure matches the disputed lock (p.17), gym (p.33), and basketball
+  court (p.37, a different edit of the image). Simulated listing verdicts
+  changed evidence gaps only, not price, gallery, accounting or the hold.
+  Two Sole Blu sheets support rooftop units 601 (88.80 m²) and 604
+  (62.12 m²), not inventory bounds. Both DK-42 technical sheets name the
+  project; the Paravian amenities sheet explicitly scopes amenities by
+  building. Five simulated verdicts left both drafts and accounting stable.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.

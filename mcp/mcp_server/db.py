@@ -5378,7 +5378,8 @@ def public_source(doc: dict) -> bool:
 def is_price_document(doc: dict) -> bool:
     prefix = "source_" if "source_doc_type" in doc else ""
     kind = doc.get(prefix + "doc_type_override") or doc.get(prefix + "doc_type")
-    return (str(doc.get(prefix + "relevance") or "").strip().lower() not in ("mismatch", "review")
+    return (str(doc.get(prefix + "relevance") or "").strip().lower()
+            not in ("mismatch", "review", "developer")
             and str(kind or "").strip() in ("price_list", "availability_map"))
 
 

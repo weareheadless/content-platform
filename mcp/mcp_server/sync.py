@@ -220,7 +220,9 @@ _LISTING_TYPE_SOURCE_TYPES = {"brochure", "price_list", "availability_map"}
 def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
     """Check whether a primary source still needs a resale/presale pass."""
     for doc in docs if docs is not None else db.get_documents(dev.get("slug")):
-        if doc.get("doc_type") not in _LISTING_TYPE_SOURCE_TYPES or not _doc_readable(doc):
+        if (str(doc.get("relevance") or "").strip().lower() == "developer"
+                or doc.get("doc_type") not in _LISTING_TYPE_SOURCE_TYPES
+                or not _doc_readable(doc)):
             continue
         extraction = document_reads.matching_extraction(doc)
         data = (extraction or {}).get("data") or {}
@@ -595,6 +597,8 @@ def read_new_document(dev: dict, doc: dict, *, force_id=None) -> tuple[bool, dic
         doc = dict(doc, doc_type=role)
     if role not in extract_info.EXTRACT_TYPES:
         return False, None
+    if role in document_reads.PRICE_TYPES and not db.is_price_document(doc):
+        return False, None
     if not _doc_readable(doc):
         if document_reads.known(db.get_conn(), doc):
             return False, _replay_document(dev, doc, force_id=force_id)
@@ -666,6 +670,9 @@ def sync_development(dev: dict, dry_run: bool = False,
     financing_tried = False
 
     for doc in docs:
+        # Company evidence is handled separately from property maintenance.
+        if str(doc.get("relevance") or "").strip().lower() == "developer":
+            continue
         doc_type = doc.get("doc_type", "")
         pricing = doc_type in document_reads.PRICE_TYPES
         request = force_id if (force_price if pricing else force_full) else None

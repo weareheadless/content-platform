@@ -11,7 +11,7 @@ import tempfile
 from unittest import mock
 from pathlib import Path
 
-from mcp_server import catalog, config, db, facts, price_sqm
+from mcp_server import catalog, config, db, extract_info, facts, price_sqm
 
 
 def _doc(doc_type, name, local_path):
@@ -1014,3 +1014,132 @@ class VisionOnlyPropertyDetailsTest(unittest.TestCase):
              "detail": "the image reading needs independent source evidence"},
             structured["evidence_gaps"],
         )
+
+
+class DeveloperRoleCandidateEvidenceTest(unittest.TestCase):
+    """Developer-role portfolio material cannot become facts about this listing."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        patch_db = mock.patch.object(
+            config, "CATALOG_DB", Path(self.dir.name) / "catalog.db")
+        patch_db.start()
+        self.addCleanup(patch_db.stop)
+        patch_data = mock.patch.object(config, "DATA_DIR", Path(self.dir.name))
+        patch_data.start()
+        self.addCleanup(patch_data.stop)
+        db._local.conn = None
+        self.addCleanup(setattr, db._local, "conn", None)
+        db.init_db()
+        self.slug = "developer-role-candidate"
+        db.insert_development(
+            {"slug": self.slug, "name": "Developer Role Candidate",
+             "location": "Tulum", "zone": "Region 15"},
+            lifecycle_state="active", canonical_source="test",
+        )
+        db.update_development_fields(self.slug, {"data_state": "current"})
+
+    def _source(self, file_id, relevance, text, data):
+        text_path = Path(self.dir.name) / f"{file_id}.txt"
+        text_path.write_text(text, encoding="utf-8")
+        db.upsert_document({
+            "dev_slug": self.slug, "drive_file_id": file_id,
+            "drive_name": f"{file_id}.pdf", "doc_type": "brochure",
+            "md5": f"hash-{file_id}", "modified_time": f"2027-01-0{file_id[-1]}",
+            "local_path": f"docs/{file_id}.pdf", "text_path": str(text_path),
+            "text_chars": len(text),
+        })
+        db.get_conn().execute(
+            "UPDATE documents SET relevance=? WHERE dev_slug=? AND drive_file_id=?",
+            (relevance, self.slug, file_id),
+        )
+        db.get_conn().commit()
+        extract_info.store_extraction(
+            self.slug, file_id, "brochure", data, "fake-catalog-test")
+
+    def test_candidate_excludes_developer_portfolio_listing_facts_but_keeps_company_facts(self):
+        developer_details = {
+            "kind": "amenity", "en": "Portfolio Pool", "es": "Alberca de portafolio",
+            "source_quote": "Portfolio property has a pool.",
+        }
+        self._source(
+            "d1", "developer",
+            "Portfolio property has 120 units, 85 m2, 2 bedrooms, 2 bathrooms, "
+            "1 garage, pool, and starts at MXN 3,000,000.",
+            {
+                "description": "Portfolio property narrative.",
+                "price_range": "MXN 3,000,000",
+                "currency": "MXN",
+                "unit_types": "2 Bedroom",
+                "total_units": 120,
+                "developer_name": "Sample Development Co.",
+                "developer_experience_years": 25,
+                "completed_projects": ["Portfolio Property"],
+                "amenities": ["Portfolio Pool"],
+                "size_m2_min": 85,
+                "size_m2_max": 85,
+                "bedrooms_min": 2,
+                "bedrooms_max": 2,
+                "bathrooms": 2,
+                "garage_spaces": 1,
+                "property_details": [developer_details],
+            },
+        )
+        self._source(
+            "l2", "listing",
+            "Current listing has 3 bedrooms, 3 bathrooms, 2 garages, and 140 m2.",
+            {
+                "description": "Current listing narrative.",
+                "unit_types": "3 Bedroom",
+                "amenities": ["Listing Garden"],
+                "size_m2_min": 140,
+                "size_m2_max": 140,
+                "bedrooms_min": 3,
+                "bedrooms_max": 3,
+                "bathrooms": 3,
+                "garage_spaces": 2,
+                "property_details": [{
+                    "kind": "amenity", "en": "Listing Garden", "es": "Jardín",
+                    "source_quote": "The current listing includes a garden.",
+                }],
+            },
+        )
+        listing_details = {
+            "kind": "amenity", "en": "Listing Garden", "es": "Jardín",
+            "source_quote": "The current listing includes a garden.",
+        }
+
+        payload = catalog.build_candidate_payload(self.slug)
+        structured = payload["structured"]
+
+        self.assertEqual(structured["size_m2_min"], 140)
+        self.assertEqual(structured["bedrooms_min"], 3)
+        self.assertEqual(structured["bathrooms"], 3)
+        self.assertEqual(structured["garage_spaces"], 2)
+        self.assertEqual(structured["unit_types"], "3 Bedroom")
+        self.assertEqual(structured["description"], "Current listing narrative.")
+        self.assertEqual(structured["amenities"], ["Listing Garden"])
+        self.assertIsNone(structured["total_units"])
+        self.assertIsNone(structured["price_range"])
+        self.assertEqual(structured["property_details"], [dict(
+            listing_details, source_id="l2", document_hash="hash-l2",
+            source_kind="brochure",
+        )])
+        self.assertNotIn("d1", {
+            item.get("source_id") for item in structured["fact_evidence"]
+        })
+        self.assertEqual(structured["developer_name"], "Sample Development Co.")
+        self.assertEqual(structured["developer_experience_years"], 25)
+        self.assertEqual(structured["completed_projects"], ["Portfolio Property"])
+        self.assertEqual(structured["sources"], ["brochure"])
+
+        extract_info.store_extraction(
+            self.slug, "d1", "brochure",
+            {"developer_name": "Unverified Co.", "completed_projects": ["Unverified Project"],
+             "listing_type_basis": "unverified_vision_only"},
+            "fake-catalog-test",
+        )
+        structured = catalog.build_candidate_payload(self.slug)["structured"]
+        self.assertNotEqual(structured["developer_name"], "Unverified Co.")
+        self.assertNotIn("Unverified Project", structured["completed_projects"])

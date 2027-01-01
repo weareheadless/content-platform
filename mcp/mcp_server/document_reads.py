@@ -165,14 +165,19 @@ def _write():
         yield conn
 
 
-def current(doc):
+def current(doc, *, saving_receipt=False):
+    role = doc.get("doc_type_override") or doc["doc_type"]
     live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
-    return bool(live and key(doc) and key(live) == key(doc)
-                and not db.remap_pending(doc["dev_slug"])
-                and db.public_source(live)
-                and (live.get("is_real_estate") != 0 or db.is_price_document(live))
-                and (live.get("doc_type_override") or live["doc_type"])
-                == (doc.get("doc_type_override") or doc["doc_type"]))
+    if (not live or not key(doc) or key(live) != key(doc)
+            or db.remap_pending(doc["dev_slug"]) or not db.public_source(live)
+            or (live.get("doc_type_override") or live["doc_type"]) != role):
+        return False
+    if role in PRICE_TYPES:
+        # A verdict change must not apply a price, but can still retain the
+        # result of a request reserved before the verdict changed.
+        return db.is_price_document(live) or (
+            saving_receipt and str(live.get("relevance") or "").strip().lower() == "developer")
+    return live.get("is_real_estate") != 0
 
 
 def reserve_photo(doc, digest, *, new_folder=None):
@@ -232,11 +237,11 @@ def reserve(doc, *, force_id=None):
 def save_pending(doc, result, *, force_id=None):
     """Commit a parsed successful reader result before applying catalog views."""
     content = key(doc)
-    if not content or not current(doc):
+    if not content:
         return False
     request_key = f"force:{force_id}:{content}" if force_id else content
     with _write() as conn:
-        if not current(doc):
+        if not current(doc, saving_receipt=True):
             return False
         cursor = conn.execute(
             """UPDATE document_read_requests
@@ -328,7 +333,7 @@ def cached_price(conn, doc):
                  JOIN documents d ON d.dev_slug=p.dev_slug AND d.drive_file_id=p.drive_file_id
                  WHERE p.dev_slug=? AND p.source_md5=?
                    AND d.publicly_shareable=1
-                   AND coalesce(d.relevance,'') NOT IN ('mismatch','review')
+                   AND lower(trim(coalesce(d.relevance,''))) NOT IN ('mismatch','review','developer')
                    AND coalesce(nullif(d.doc_type_override,''),d.doc_type)=?
                    AND (d.drive_file_id=? OR (? AND d.md5=p.source_md5))
                  ORDER BY p.{order} DESC, p.drive_file_id""",

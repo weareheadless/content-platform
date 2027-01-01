@@ -1688,13 +1688,37 @@ def _build_structured(slug: str, documents: list[dict],
     # The caller already holds the row (build_payload/find/search); reuse it
     # rather than reading it again.
     development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
-    documents = [
+    public_documents = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         if doc.get("doc_type") == "price_list" else doc
         for doc in documents if db.public_source(doc)
     ]
+    # An explicit developer verdict means the document is about the company,
+    # not this development's listing. Keep it out of listing composition while
+    # retaining the narrow developer identity/track-record fields below.
+    developer_documents = [
+        doc for doc in public_documents
+        if str(doc.get("relevance") or "").strip().lower() == "developer"
+    ]
+    documents = [
+        doc for doc in public_documents
+        if str(doc.get("relevance") or "").strip().lower() != "developer"
+    ]
 
     extractions = extract_info.get_extractions_for_dev(slug)
+    developer_document_by_id = {
+        str(doc.get("drive_file_id")): doc for doc in developer_documents
+        if doc.get("drive_file_id")
+    }
+    developer_extractions = [
+        extraction for extraction in extractions
+        if str(extraction.get("drive_file_id") or "") in developer_document_by_id
+        and (extraction.get("data") or {}).get("listing_type_basis") != "unverified_vision_only"
+        and document_reads.matches(
+            developer_document_by_id[str(extraction.get("drive_file_id"))],
+            extraction,
+        )
+    ]
     visible_file_ids = {
         str(doc.get("drive_file_id")) for doc in documents if doc.get("drive_file_id")
     }
@@ -2070,7 +2094,12 @@ def _build_structured(slug: str, documents: list[dict],
             operating_cost_conflicts.append({"type": cost_type, "observations": observations})
 
     def _first_fact(field: str):
-        for extraction in extractions:
+        # A developer-role source may identify its company, but cannot supply
+        # development inventory, amenities, narrative, price, or dimensions.
+        sources = extractions
+        if field in {"developer_name", "developer_experience_years"}:
+            sources = [*extractions, *developer_extractions]
+        for extraction in sources:
             data = extraction.get("data") or {}
             value = data.get(field) if isinstance(data, dict) else None
             if value not in (None, "", "unknown", []):
@@ -2096,7 +2125,7 @@ def _build_structured(slug: str, documents: list[dict],
 
     completed_projects = []
     current_name = re.sub(r"[^a-z0-9]+", "", slug.casefold())
-    for extraction in extractions:
+    for extraction in [*extractions, *developer_extractions]:
         data = extraction.get("data") or {}
         projects = data.get("completed_projects") if isinstance(data, dict) else None
         if not isinstance(projects, list):
