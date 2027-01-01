@@ -389,7 +389,7 @@ def reading_value_error(field_name: str, scope: str, value) -> str | None:
 # `stated_in_text` and `model` are evidence-backed, `default` is the legacy
 # parser fallback (MXN) and `none` means nothing stated one.
 # `operator` is evidence-backed: the value is explicitly recorded by an operator.
-CURRENCY_SOURCES = ("stated_in_text", "model", "default", "none", "operator")
+CURRENCY_SOURCES = ("stated_in_text", "model", "inferred", "default", "none", "operator")
 
 
 @dataclass(frozen=True)
@@ -494,6 +494,9 @@ def _currency_source(value, *, text_stated: bool,
     is `none`. A parser default is never promoted to evidence.
     """
     evidence = str(value or "").strip().casefold()
+    if evidence == "inferred":
+        # A currency suffix added by the projection is not printed evidence.
+        return evidence
     if text_stated:
         if evidence in {"model", "stated_in_text", "operator"}:
             return evidence
@@ -611,7 +614,7 @@ def build_price_fact(raw, *, currency: str | None = None,
         minimum=parsed.get("min"),
         maximum=parsed.get("max"),
         currency=resolved_currency,
-        currency_explicit=bool(text_stated or explicit_currency),
+        currency_explicit=evidence != "inferred" and bool(text_stated or explicit_currency),
         currency_source=evidence,
         basis=basis,
         scope=scope,

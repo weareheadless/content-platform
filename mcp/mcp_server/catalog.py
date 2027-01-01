@@ -2152,7 +2152,9 @@ def _build_structured(slug: str, documents: list[dict],
             currency_value = None
         else:
             currency_value = data.get("currency")
-            if str(currency_value or "").upper() in {"USD", "MXN", "CAD", "EUR"}:
+            if data.get("currency_basis") == "inferred":
+                evidence = "inferred"
+            elif str(currency_value or "").upper() in {"USD", "MXN", "CAD", "EUR"}:
                 # The extractor read the whole document and decides the currency.
                 evidence = "model"
             elif stated:
@@ -2202,7 +2204,8 @@ def _build_structured(slug: str, documents: list[dict],
     if (low is not None or high is not None) and not explicit_resale_development:
         low = low if low is not None else high
         high = high if high is not None else low
-        newest_group = (current.get("groups") or [{}])[0]
+        groups = current.get("groups") or []
+        newest_group = (groups or [{}])[0]
         list_currency = current_price.get("currency") or current.get("currency")
         # The string is a rendering of the stored figures, not the source of
         # them: the resolver reads its amounts and typed shape, and the currency
@@ -2212,6 +2215,8 @@ def _build_structured(slug: str, documents: list[dict],
             raw,
             source_kind="price_list",
             data={"currency": list_currency,
+                  "currency_basis": "inferred" if any(
+                      group.get("currency_basis") == "inferred" for group in groups) else None,
                   "listing_type": development_row.get("status")},
             document_name=(newest_group.get("source") or {}).get("drive_name"),
             file_id=(newest_group.get("source") or {}).get("drive_file_id"),
