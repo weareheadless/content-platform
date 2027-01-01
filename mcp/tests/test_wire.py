@@ -68,6 +68,58 @@ class _WireDbTest(unittest.TestCase):
             canonical_source="test",
         ))
 
+    def test_gallery_categories_never_copy_nonpublic_or_developer_sources(self):
+        sources = (
+            ("developer", "developer", "construction"),
+            ("review", "review", "construction"),
+            ("mismatch", "mismatch", "showroom"),
+            ("valid", "listing", "construction"),
+            ("legacy-null", None, None),
+        )
+        for category in ("Construction", "Showroom"):
+            with self.subTest(category=category):
+                docs = []
+                for file_id, relevance, tag in sources:
+                    doc = {
+                        "dev_slug": "aldea-kalan",
+                        "drive_file_id": f"{file_id}-{category}",
+                        "drive_name": f"{file_id}.jpg",
+                        "doc_type": "other",
+                        "mime_type": "image/jpeg",
+                        "fresh_tag": tag,
+                        "local_path": f"/private/{file_id}.jpg",
+                        "relevance": relevance,
+                        "publicly_shareable": 1,
+                    }
+                    docs.append(doc)
+                changed_group = {"events": [
+                    {"event_type": "images_changed",
+                     "details": {"file_id": doc["drive_file_id"],
+                                 "mime_type": "image/jpeg"}}
+                    for doc in docs
+                ]}
+                copied_ids = []
+
+                def copy_image(_slug, document, *, dry_run=False):
+                    copied_ids.append(document["drive_file_id"])
+                    return {"url": f"mock:{document['drive_file_id']}",
+                            "alt": document["drive_name"]}
+
+                with mock.patch.object(db, "get_document_by_drive_id",
+                                       side_effect=lambda _slug, file_id:
+                                       next((d for d in docs
+                                             if d["drive_file_id"] == file_id), None)), \
+                     mock.patch.object(db, "get_documents", return_value=docs), \
+                     mock.patch.object(wire, "_copy_image", side_effect=copy_image):
+                    result = wire._copy_gallery(
+                        "aldea-kalan", changed_group, category=category,
+                        dry_run=False,
+                    )
+
+                allowed = {f"valid-{category}", f"legacy-null-{category}"}
+                self.assertEqual(set(copied_ids), allowed)
+                self.assertEqual(len(result), len(allowed))
+
     def generate(self, **kwargs):
         with mock.patch.object(wire, "_llm_items", return_value=[
             {"category": "Price", "short_title": "Aldea Kalan Price Update",

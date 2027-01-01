@@ -185,6 +185,18 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   (62.12 m²), not inventory bounds. Both DK-42 technical sheets name the
   project; the Paravian amenities sheet explicitly scopes amenities by
   building. Five simulated verdicts left both drafts and accounting stable.
+- **January 1 cohort replay.** After twelve simulated verdicts, 54/73 pins
+  and 2/5 controls passed basic preflight. Seventeen pins and the unrelated
+  Baay control remained held on relevance. Projected quoted coverage was
+  31/73 pins (870 details), and 1/5 controls (six details). These are not
+  semantic acceptance counts. Two checksum-matched NEEA plans print
+  168.44 m² for first-level apartment D-101 and 87.83 m² for rooftop D-202.
+  These are scoped plan labels, not whole-inventory bounds or evidence of
+  a standalone house. Two isolated corrected-reading replays preserved
+  both quotes and all accounting. Costa Caribe's English and Spanish finish
+  sheets use identical illustrations on p.3; the Spanish names marble
+  while the English says tile. Do not claim a separately corroborated
+  material specification from these two translations.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.

@@ -383,6 +383,10 @@ def _copy_gallery(dev_slug: str, group: dict, *, category: str | None = None,
     )
     gallery, seen_urls = [], set()
     for key, document in ordered:
+        # Changed IDs are prioritized, not exempt from source relevance.
+        if (not db.public_source(document)
+                or str(document.get("relevance") or "").strip().lower() == "developer"):
+            continue
         if not str(document.get("mime_type") or "").lower().startswith("image/"):
             continue
         if _explicit_false(document.get("is_real_estate")):
