@@ -64,3 +64,23 @@ withdrawal. `Recipes` and Translation Manager are outside this path.
 
 Trace `payload_listing` and `ops/push_listing_preview.py`. Verify product,
 localized attributes and media independently. Keep delivery disabled.
+
+### 5.5 Consumer field map
+
+`ingestion_projection.project_listing` feeds Atlas.
+`wix_service.build_listings_fields` maps the same approved record to Susi.
+The [listing contract](listing-pipeline-implementation.md#6-deliver-only-approved-changes)
+owns delivery and field ownership rules.
+
+| Record | Atlas | Susi `Listings` column |
+| --- | --- | --- |
+| name, `copy.*.title` | title | `title`, `titleEs` |
+| Site URL identity | — | `slug` |
+| Approved bilingual copy | Overview / In brief | `summary(Es)`, `description(Es)`, `metaDescription(Es)` |
+| `facts.price` | price | `priceFrom`, `priceTo`, `priceShape`, `priceOnRequest`, `priceNote` (USD at the day's rate) |
+| `copy.*.notices` | notices | `notice`, `noticeEs` |
+| Per-m² history | `pricePerSqm`, `priceHistory` | `priceHistory` |
+| Types, bedrooms, bathrooms | facts | `propertyTypes`, `bedsFrom`, `bedsTo`, `baths` |
+| `lat`, `lng` when `exact` | location | `latitude`, `longitude`, `address` |
+| `media`, `coverIndex` | media, cover | `heroImage`, `gallery` (media objects) |
+| Confidence | `facts.confidence` | `confidence`, `confidenceReasons(Es)` |
