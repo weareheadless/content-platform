@@ -5244,6 +5244,7 @@ def price_sqm_candidates(dev_slug: str, conn=None, *, history: bool = False) -> 
              JOIN documents d
                ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
             WHERE p.dev_slug = ? AND {live} AND d.publicly_shareable=1
+              AND lower(trim(coalesce(d.relevance,''))) NOT IN ('review','mismatch')
               AND (NULLIF(p.source_md5, '') = NULLIF(d.md5, '')
                    OR (NULLIF(d.md5, '') IS NULL
                        AND d.mime_type LIKE 'application/vnd.google-apps.%'
@@ -5266,10 +5267,16 @@ def price_documents(dev_slug: str, conn=None) -> list[dict]:
     return [dict(zip(names, row)) for row in cursor]
 
 
+def public_source(doc: dict) -> bool:
+    """A relevance hold excludes a source without deleting its reading."""
+    return bool(doc.get("publicly_shareable", 1)
+                and str(doc.get("relevance") or "").strip().lower() not in ("mismatch", "review"))
+
+
 def is_price_document(doc: dict) -> bool:
     prefix = "source_" if "source_doc_type" in doc else ""
     kind = doc.get(prefix + "doc_type_override") or doc.get(prefix + "doc_type")
-    return (str(doc.get(prefix + "relevance") or "").strip().lower() != "mismatch"
+    return (str(doc.get(prefix + "relevance") or "").strip().lower() not in ("mismatch", "review")
             and str(kind or "").strip() in ("price_list", "availability_map"))
 
 
@@ -6263,7 +6270,7 @@ def save_developer_cv_read(*, dev_slug: str, drive_file_id: str, document_name: 
             from . import document_reads
             conn.execute("BEGIN IMMEDIATE")
             source = get_document_by_drive_id(dev_slug, drive_file_id)
-            if (not source or not source.get("publicly_shareable") or source.get("relevance") == "mismatch"
+            if (not source or not public_source(source) or remap_pending(dev_slug, conn=conn)
                     or (source.get("doc_type_override") or source["doc_type"]) != "developer_profile"
                     or not payload["content_key"]
                     or document_reads.key(source) != payload["content_key"]):

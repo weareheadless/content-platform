@@ -140,7 +140,7 @@ def list_price_documents(dev_slug: str | None = None,
           FROM documents d
           LEFT JOIN developments dev ON dev.slug = d.dev_slug
          WHERE COALESCE(d.doc_type_override, d.doc_type) IN ({placeholders})
-           AND d.publicly_shareable=1 AND coalesce(d.relevance,'listing')!='mismatch'
+           AND d.publicly_shareable=1 AND coalesce(d.relevance,'listing') NOT IN ('mismatch','review')
            AND coalesce(dev.lifecycle_state,'active')='active'
     """
     args: list = list(types)

@@ -274,7 +274,7 @@ def _stored_rows_newest_first(dev_slug: str) -> list[dict]:
     """
     usable = [
         row for row in db.get_price_sqm_for_dev(dev_slug)
-        if str(row.get("source_relevance") or "").lower() != "mismatch"
+        if str(row.get("source_relevance") or "").strip().lower() not in ("review", "mismatch")
     ]
 
     def recency(row: dict) -> tuple[int, str, str]:

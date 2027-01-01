@@ -5,11 +5,12 @@ Document-relevance audit — find documents that DON'T belong to a development.
 Corporate portfolios, developer brochures about OTHER projects, and sold-out /
 misclassified files often get attached to the wrong development (e.g. Zonna's
 "brochure" was actually Archipelago International's corporate portfolio, which
-hallucinated a 'golf' amenity). This script runs a cheap LLM over each
-development's document manifest and flags non-matching docs.
+hallucinated a 'golf' amenity). A paid audit reserves every included source
+and prevents subsequent automatic extraction charges for those bytes.
 
 Per document it classifies:
-  keep     — belongs to this development
+  listing  — belongs to this development
+  developer — builder background
   mismatch — corporate/portfolio/other-project/misclassified doc (doesn't belong)
   review   — uncertain, needs a human
 
@@ -19,8 +20,8 @@ deleted from the catalog (documents + extractions). After cleanup, run
 developments from their remaining, correct documents.
 
 Usage:
-  python scripts/audit_document_relevance.py --dry-run            # audit all, no writes
-  python scripts/audit_document_relevance.py --dev zonna          # one dev (writes flags)
+  python scripts/audit_document_relevance.py --dry-run            # preview scope only
+  python scripts/audit_document_relevance.py --dev zonna --paid-audit
   python scripts/audit_document_relevance.py --remove             # delete mismatch docs
   python scripts/audit_document_relevance.py --dev zonna --remove
 """
@@ -37,40 +38,35 @@ load_dotenv("/MCP/.env")
 load_dotenv("/REAIupdate/.env", override=True)
 
 from mcp_server import config, db  # noqa: E402
-from mcp_server import extractor  # noqa: E402
-
-config.ensure_dirs()
-db.init_db()
+from mcp_server import document_reads, extract_info, llm_chain  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger("audit_document_relevance")
 
 
-def _llm_json(prompt: str, max_tokens: int = 2000) -> dict | None:
-    if not config.TEXT_API_KEY:
-        log.warning("TEXT_API_KEY not set — skipping audit")
+def _llm_json(prompt: str, *, slug, docs) -> dict | None:
+    def reserve():
+        with document_reads.reservation_lock(config.DATA_DIR / "reports" / "susi-readings"), \
+                document_reads._write() as conn:
+            current = {d["drive_file_id"]: d for d in _audit_documents(slug)}
+            for doc in docs:
+                key = document_reads.key(doc)
+                if (not key or current.get(doc["drive_file_id"]) != doc
+                        or document_reads.known(conn, doc)):
+                    raise llm_chain.LLMUnavailable("Document already requested or changed")
+            conn.executemany(
+                """INSERT INTO document_read_requests
+                   (content_key,dev_slug,drive_file_id,requested_at) VALUES (?,?,?,?)""",
+                [(key, slug, fid, db._now()) for key, fid in
+                 {document_reads.key(d): d["drive_file_id"] for d in docs}.items()])
+
+    try:
+        content, _model = llm_chain.luna_text(
+            [{"role": "user", "content": prompt}], purpose="document_relevance",
+            dev_slug=slug, ref=docs[0]["drive_file_id"], before_send=reserve)
+        return json.loads(content)
+    except (llm_chain.LLMUnavailable, json.JSONDecodeError):
         return None
-    for budget in (max_tokens, max_tokens * 2):
-        try:
-            content, _finish = extractor.chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                model=config.TEXT_MODEL_ACTUAL,
-                max_tokens=budget,
-                response_format={"type": "json_object"},
-                timeout=180,
-                api_key=config.TEXT_API_KEY,
-                base_url=config.TEXT_BASE_URL,
-                extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
-            )
-            if not content:
-                continue
-            return json.loads(content)
-        except json.JSONDecodeError:
-            continue
-        except Exception as e:
-            log.warning(f"LLM call failed: {e}")
-            return None
-    return None
 
 
 def _snippet(doc: dict, max_chars: int = 500) -> str:
@@ -81,7 +77,7 @@ def _snippet(doc: dict, max_chars: int = 500) -> str:
     p = Path(tp)
     if not p.exists():
         return ""
-    txt = p.read_text(errors="ignore").strip()
+    txt = extract_info.public_document_text(p.read_text(errors="ignore")).strip()
     return txt[:max_chars]
 
 
@@ -92,6 +88,70 @@ def _manifest(dev: dict, docs: list[dict]) -> str:
         lines.append(f'{i}. name="{d.get("drive_name")}" type={d.get("doc_type")} '
                      f'mime={d.get("mime_type")} snippet="{snippet[:220]}"')
     return "\n".join(lines)
+
+
+def _audit_documents(dev_slug: str) -> list[dict]:
+    """Read public audit inputs together with the mapping identity to recheck."""
+    conn = db.get_conn()
+    rows = conn.execute(
+        """SELECT d.*,
+                  m.id AS _mapping_id, m.revision AS _mapping_revision,
+                  m.folder_id AS _mapping_folder_id,
+                  m.mapping_state AS _mapping_state,
+                  s.mapping_revision AS _scan_mapping_revision,
+                  s.pending_remap AS _pending_remap
+             FROM documents d
+             LEFT JOIN development_drive_mappings m
+               ON m.dev_slug=d.dev_slug AND m.is_current=1
+             LEFT JOIN drive_scan_state s ON s.dev_slug=d.dev_slug
+            WHERE d.dev_slug=? AND d.publicly_shareable=1 AND s.pending_remap IS NULL
+            ORDER BY d.doc_type, d.drive_name""",
+        (dev_slug,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _write_verdicts(dev_slug: str, docs: list[dict],
+                    verdicts: dict[int, str]) -> set[int]:
+    """Write only verdicts whose prompt-time source and mapping are still current."""
+    written = set()
+    sql = """UPDATE documents
+                SET relevance=?
+              WHERE dev_slug=? AND drive_file_id=?
+                AND md5 IS ? AND modified_time IS ? AND size_bytes IS ?
+                AND drive_name IS ? AND mime_type IS ? AND text_path IS ?
+                AND doc_type IS ? AND doc_type_override IS ? AND relevance IS ?
+                AND COALESCE(publicly_shareable, 1)=1
+                AND (SELECT id FROM development_drive_mappings
+                      WHERE dev_slug=documents.dev_slug AND is_current=1) IS ?
+                AND (SELECT revision FROM development_drive_mappings
+                      WHERE dev_slug=documents.dev_slug AND is_current=1) IS ?
+                AND (SELECT folder_id FROM development_drive_mappings
+                      WHERE dev_slug=documents.dev_slug AND is_current=1) IS ?
+                AND (SELECT mapping_state FROM development_drive_mappings
+                      WHERE dev_slug=documents.dev_slug AND is_current=1) IS ?
+                AND (SELECT mapping_revision FROM drive_scan_state
+                      WHERE dev_slug=documents.dev_slug) IS ?
+                AND (SELECT pending_remap FROM drive_scan_state
+                      WHERE dev_slug=documents.dev_slug) IS NULL"""
+    with db.transaction() as conn:
+        for idx, doc in enumerate(docs):
+            verdict = verdicts.get(idx)
+            if verdict is None or doc.get("_pending_remap") is not None:
+                continue
+            cursor = conn.execute(
+                sql,
+                (verdict, dev_slug, doc["drive_file_id"], doc.get("md5"),
+                 doc.get("modified_time"), doc.get("size_bytes"),
+                 doc.get("drive_name"), doc.get("mime_type"), doc.get("text_path"),
+                 doc.get("doc_type"), doc.get("doc_type_override"),
+                 doc.get("relevance"), doc.get("_mapping_id"),
+                 doc.get("_mapping_revision"), doc.get("_mapping_folder_id"),
+                 doc.get("_mapping_state"), doc.get("_scan_mapping_revision")),
+            )
+            if cursor.rowcount:
+                written.add(idx)
+    return written
 
 
 PROMPT = """You are auditing a real-estate catalog. Each development (project) has a Drive
@@ -127,7 +187,9 @@ Verdict must be exactly one of listing|developer|mismatch|review.
 
 def audit_dev(dev: dict, dry_run: bool = False, resume: bool = False) -> dict:
     slug = dev["slug"]
-    docs = db.get_documents(slug)
+    # Do not expose private documents to the external model or write verdicts
+    # for them. Missing legacy visibility flags remain public as elsewhere.
+    docs = _audit_documents(slug)
     if not docs:
         return {"slug": slug, "docs": 0, "listing": 0, "developer": 0,
                 "mismatch": 0, "review": 0, "skipped": []}
@@ -153,36 +215,58 @@ def audit_dev(dev: dict, dry_run: bool = False, resume: bool = False) -> dict:
                     "review": counts["review"], "skipped": [], "resumed": True}
         audited = unresolved
 
+    if dry_run:
+        log.info("[%s] %d public audit candidates; no model request", slug, len(audited))
+        return {"slug": slug, "docs": len(audited), "listing": 0, "developer": 0,
+                "mismatch": 0, "review": 0, "skipped": []}
     prompt = PROMPT.format(dev_name=dev.get("name") or slug, dev_slug=slug,
                            location=dev.get("location") or "",
                            manifest=_manifest(dev, audited))
-    result = _llm_json(prompt)
-    if not result:
+    result = _llm_json(prompt, slug=slug, docs=audited)
+    if result is None:
         log.warning(f"[{slug}] audit LLM call failed")
         return {"slug": slug, "docs": len(audited), "listing": 0, "developer": 0,
                 "mismatch": 0, "review": 0, "skipped": []}
 
-    verdicts = result.get("docs", [])
+    verdicts = result.get("docs") if isinstance(result, dict) else None
     verdict_map = {}
-    for v in verdicts:
-        try:
-            idx = int(v.get("id"))
-            verdict_map[idx] = v.get("verdict", "review")
-        except (ValueError, TypeError):
-            continue
+    ambiguous = set()
+    if isinstance(verdicts, list):
+        for item in verdicts:
+            if not isinstance(item, dict):
+                continue
+            idx = item.get("id")
+            # JSON IDs must be actual integer indexes (not bools, strings or
+            # coercible floats). Out-of-range IDs cannot identify a manifest
+            # entry and are ignored.
+            if type(idx) is not int or not 0 <= idx < len(audited):
+                continue
+            if idx in verdict_map or idx in ambiguous:
+                verdict_map.pop(idx, None)
+                ambiguous.add(idx)
+                continue
+            verdict = item.get("verdict")
+            if not isinstance(verdict, str) or verdict not in {
+                    "listing", "developer", "mismatch", "review"}:
+                verdict = None
+            verdict_map[idx] = verdict
 
     stats = {"slug": slug, "docs": len(audited), "listing": 0, "developer": 0,
              "mismatch": 0, "review": 0, "skipped": []}
+    accepted_verdicts = {}
     for idx, doc in enumerate(audited):
-        verdict = verdict_map.get(idx, "listing")
-        if verdict not in stats:
-            verdict = "review"
+        verdict = verdict_map.get(idx)
+        if idx in ambiguous or verdict is None:
+            # Incomplete/ambiguous answers never clear an existing mismatch.
+            verdict = "mismatch" if doc.get("relevance") == "mismatch" else "review"
         stats[verdict] += 1
-        if dry_run:
-            if verdict == "mismatch":
-                stats["skipped"].append(f'{doc.get("drive_name")} [{doc.get("doc_type")}]')
-        else:
-            db.update_document_relevance(slug, doc["drive_file_id"], verdict)
+        accepted_verdicts[idx] = verdict
+    written = _write_verdicts(slug, audited, accepted_verdicts)
+    for idx, doc in enumerate(audited):
+        if idx not in written:
+            stats[accepted_verdicts[idx]] -= 1
+            stats["skipped"].append(
+                f'{doc.get("drive_name")} [{doc.get("doc_type")}] [source changed or remap pending]')
     return stats
 
 
@@ -190,7 +274,7 @@ def remove_mismatch(dev_slug: str, dry_run: bool = False) -> list[str]:
     docs = db.get_documents(dev_slug)
     removed = []
     for d in docs:
-        if d.get("relevance") == "mismatch":
+        if d.get("publicly_shareable") and d.get("relevance") == "mismatch":
             removed.append(f'{d.get("drive_name")} [{d.get("doc_type")}]')
             if not dry_run:
                 db.remove_document(dev_slug, d["drive_file_id"])
@@ -207,7 +291,14 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="Max devs to audit (0 = all)")
     parser.add_argument("--resume", action="store_true",
                         help="Skip devs whose docs are all already flagged")
+    parser.add_argument("--paid-audit", action="store_true",
+                        help="Reserve the included files for relevance only; automatic extraction will be held")
     args = parser.parse_args()
+    if not args.remove and not args.paid_audit:
+        args.dry_run = True
+    if not args.dry_run:
+        config.ensure_dirs()
+        db.init_db()
 
     if args.remove:
         wanted = set(args.dev) or None

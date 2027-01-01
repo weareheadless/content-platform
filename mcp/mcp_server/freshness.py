@@ -121,7 +121,8 @@ def newest_evidence(slug: str, *, conn=None) -> dict:
             FROM documents
             WHERE dev_slug=? AND COALESCE(NULLIF(doc_type_override, ''), doc_type)
                   IN ({",".join("?" * len(EVIDENCE_TYPES))})
-              AND lower(trim(COALESCE(relevance, ''))) <> 'mismatch'
+              AND publicly_shareable=1
+              AND lower(trim(COALESCE(relevance, ''))) NOT IN ('mismatch','review')
               AND modified_time IS NOT NULL AND modified_time <> ''
             ORDER BY modified_time DESC""",
         (slug, *EVIDENCE_TYPES),

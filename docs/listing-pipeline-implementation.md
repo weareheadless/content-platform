@@ -15,6 +15,21 @@ schema changes, consumer writes, publication, restart or merge. Wix stays held.
 
 ### Saved-evidence recovery — #27
 
+January 1 follow-up: 59f8e07 protects remaps, price donor selection and
+interrupted improvement receipts. A subsequent isolated replay of all 54
+candidates preserved 932 verified quotes over two passes without a reader,
+provider or accounting change. With one local cache deliberately removed,
+all 78 preflights completed: 54/73 pinned properties and 3/5 controls passed
+basic checks. Disputed core documents held 17 properties. For the unrelated
+control, two verified sheets supplied as simulated mismatch verdicts changed
+ready to `review_required` on both passes. The live flags remain unchanged.
+Basic checks alone cannot establish semantic approval.
+
+The standalone relevance audit previews scope by default. Its explicit
+`--paid-audit` mode reserves the whole batch before sending; a previous
+reading holds the batch and a relevance purchase prevents automatic full
+extraction. Keep it off during recovery. Use saved source evidence first.
+
 1. The 51 pinned candidates and three control candidates have been replayed
    twice in isolation through normal sync. In this candidate-only replay,
    pinned properties with quoted bilingual details went from 1/73 to 32/73,

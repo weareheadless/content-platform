@@ -165,9 +165,8 @@ def current(doc):
     live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
     return bool(live and key(doc) and key(live) == key(doc)
                 and not db.remap_pending(doc["dev_slug"])
-                and live.get("publicly_shareable", 1)
+                and db.public_source(live)
                 and (live.get("is_real_estate") != 0 or db.is_price_document(live))
-                and live.get("relevance") != "mismatch"
                 and (live.get("doc_type_override") or live["doc_type"])
                 == (doc.get("doc_type_override") or doc["doc_type"]))
 
@@ -274,8 +273,8 @@ def cached_price(conn, doc):
     from . import price_sqm
     slug, fid, digest = doc["dev_slug"], doc["drive_file_id"], version(doc)
     # Image captioning marks scans as non-gallery media, including price sheets.
-    if (not digest or not db.is_price_document(doc) or not doc.get("publicly_shareable", 1)
-            or doc.get("relevance") == "mismatch" or db.remap_pending(slug, conn=conn)):
+    if (not digest or not db.is_price_document(doc) or not db.public_source(doc)
+            or db.remap_pending(slug, conn=conn)):
         return None
     if price_sqm._price_suppression_reason(slug, fid, digest, conn,
                                            content_hash=bool(doc.get("md5"))):
@@ -287,7 +286,7 @@ def cached_price(conn, doc):
                  JOIN documents d ON d.dev_slug=p.dev_slug AND d.drive_file_id=p.drive_file_id
                  WHERE p.dev_slug=? AND p.source_md5=?
                    AND d.publicly_shareable=1
-                   AND coalesce(d.relevance,'')!='mismatch'
+                   AND coalesce(d.relevance,'') NOT IN ('mismatch','review')
                    AND coalesce(nullif(d.doc_type_override,''),d.doc_type)=?
                    AND (d.drive_file_id=? OR (? AND d.md5=p.source_md5))
                  ORDER BY p.{order} DESC, p.drive_file_id""",
@@ -361,7 +360,7 @@ def replay(doc):
                          AND coalesce(nullif(donor.doc_type_override,''), donor.doc_type)=extraction_versions.doc_type
                          AND donor.publicly_shareable=1
                          AND coalesce(donor.is_real_estate,1) != 0
-                         AND coalesce(donor.relevance,'') != 'mismatch')))
+                         AND coalesce(donor.relevance,'') NOT IN ('mismatch','review'))))
                   AND coalesce(model,'') != 'source_rules'
                ORDER BY id DESC""", (slug, digest, role, archive_id,
                                      bool(doc.get("md5")) and role not in PRICE_TYPES))

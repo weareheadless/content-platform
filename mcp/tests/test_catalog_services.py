@@ -351,6 +351,44 @@ class ExpiredSourceSyncTest(_CatalogDbTest):
 
 
 class PublicDocumentVisibilityTest(_CatalogDbTest):
+    def test_missing_media_cache_preserves_evidence_without_a_link(self):
+        dev = self.add_dev("alpha", lifecycle_state="active")
+        db.upsert_document({"dev_slug": "alpha", "drive_file_id": "missing",
+                            "drive_name": "missing.pdf", "doc_type": "brochure",
+                            "mime_type": "application/pdf", "md5": "version",
+                            "local_path": None})
+        with mock.patch.object(catalog, "_build_structured", wraps=catalog._build_structured) as build:
+            payload = catalog.build_payload(dev, include_published=False)
+        self.assertEqual(build.call_args.args[1][0]["drive_file_id"], "missing")
+        self.assertNotIn("missing.pdf", json.dumps(payload["documents"]))
+
+    def test_unresolved_and_mismatched_sources_are_not_served(self):
+        dev = self.add_dev("alpha", lifecycle_state="active")
+        for role in ("review", "mismatch"):
+            db.upsert_document({
+                "dev_slug": "alpha", "drive_file_id": role, "drive_name": role + ".pdf",
+                "doc_type": "technical_specs", "mime_type": "application/pdf",
+                "local_path": f"/tmp/{role}.pdf", "md5": role,
+            })
+            db.update_document_relevance("alpha", role, role)
+        with mock.patch("mcp_server.catalog.links.make_document_url", return_value="https://static.test/doc"):
+            payload = catalog.build_payload(dev, include_published=False)
+        self.assertNotIn("mismatch.pdf", json.dumps(payload["documents"]))
+        self.assertNotIn("review.pdf", json.dumps(payload["documents"]))
+        self.assertIsNone(catalog.freshest_document("alpha", "technical_specs"))
+        from mcp_server import operations_service
+
+        def disputed():
+            result = operations_service.listing_publication_preflight("alpha")
+            return any(b["field"] == "documents.relevance" for b in result["blockers"])
+
+        self.assertTrue(disputed())
+        db.update_document_relevance("alpha", "review", "listing")
+        self.assertTrue(disputed())
+        db.set_document_public_visibility("alpha", "mismatch", False)
+        self.assertFalse(disputed())
+        self.assertEqual(catalog.freshest_document("alpha", "technical_specs")["drive_file_id"], "review")
+
     def test_private_source_document_is_omitted_from_public_catalog_payload(self):
         dev = self.add_dev("alpha", lifecycle_state="active")
         for file_id, name in (("public", "Public brochure.pdf"), ("private", "Tax receipt.pdf")):

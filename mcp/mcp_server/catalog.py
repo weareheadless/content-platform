@@ -79,8 +79,8 @@ def _parse_price_range(price_range: str) -> tuple[float | None, float | None]:
 
 
 def _filter_private_source_files(slug: str, payload: dict) -> dict:
-    """Remove operator-marked private files from current and pinned payloads."""
-    private = [doc for doc in db.get_documents(slug) if not doc.get("publicly_shareable", 1)]
+    """Remove private and disputed files from current and pinned payloads."""
+    private = [doc for doc in db.get_documents(slug) if not db.public_source(doc)]
     if not private:
         return payload
     private_names = {d["drive_name"] for d in private if d.get("drive_name")}
@@ -607,7 +607,7 @@ def freshest_document(slug: str, doc_type: str) -> dict | None:
     """
     docs = []
     for doc in db.get_documents(slug):
-        if not doc.get("local_path") or not doc.get("publicly_shareable", 1):
+        if not doc.get("local_path") or not db.public_source(doc):
             continue
         effective_type = effective_document_type(slug, doc)
         if effective_type == doc_type:
@@ -1068,7 +1068,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     docs = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         for doc in db.get_documents(slug)
-        if doc.get("publicly_shareable", 1)
+        if db.public_source(doc)
     ]
 
     # Split documents vs images vs videos.
@@ -1081,15 +1081,17 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     # the gallery. "other" is a document only when it's a PDF (an unclassified
     # doc); "other" images are gallery photos.
     DOC_DOC_TYPES = DOC_TYPES - {"video_tour"}
-    documents = [d for d in docs if d.get("doc_type") in DOC_DOC_TYPES
+    media = [d for d in docs if d.get("local_path")]
+    evidence = [d for d in docs if d.get("doc_type") in DOC_DOC_TYPES
                  or (d.get("doc_type") == "video_tour"
-                     and not d.get("local_path", "").lower().endswith(
+                     and not (d.get("local_path") or "").lower().endswith(
                          (".mp4", ".mov", ".webm", ".avi", ".mpeg")))
                  or (d.get("doc_type") == "other"
-                     and d.get("local_path", "").lower().endswith(".pdf"))]
-    images = [d for d in docs if d not in documents
+                     and (d.get("local_path") or "").lower().endswith(".pdf"))]
+    documents = [d for d in evidence if d.get("local_path")]
+    images = [d for d in media if d not in documents
               and not d.get("local_path", "").lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
-    videos = [d for d in docs if d.get("local_path", "").lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
+    videos = [d for d in media if d["local_path"].lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mpeg"))]
 
     # Group documents by type.
     by_type: dict[str, list[dict]] = {}
@@ -1142,7 +1144,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     # Build structured source facts before gallery selection so a documented
     # resale can use the unit-listing image policy even when the canonical
     # status field is blank or a generic "Development" label.
-    structured = _build_structured(slug, documents, dev)
+    structured = _build_structured(slug, evidence, dev)
     canonical_listing_type = extract_info.normalize_listing_type(dev.get("status"))
     listing_type = (
         canonical_listing_type
@@ -1689,7 +1691,7 @@ def _build_structured(slug: str, documents: list[dict],
     documents = [
         {**doc, "doc_type": effective_document_type(slug, doc)}
         if doc.get("doc_type") == "price_list" else doc
-        for doc in documents if doc.get("publicly_shareable", 1)
+        for doc in documents if db.public_source(doc)
     ]
 
     extractions = extract_info.get_extractions_for_dev(slug)
@@ -1708,17 +1710,6 @@ def _build_structured(slug: str, documents: list[dict],
         # Deterministic facts can still be recovered from local source text;
         # keep the structured result useful even when LLM extraction failed.
         extractions = []
-
-    # Drop extractions from documents the relevance audit flagged as NOT
-    # belonging to this development (other-project/junk). Their data must never
-    # feed the listing's price/description/amenities.
-    mismatch_ids = {d.get("drive_file_id") for d in documents
-                    if d.get("relevance") == "mismatch"}
-    if mismatch_ids:
-        extractions = [e for e in extractions
-                       if e.get("drive_file_id") not in mismatch_ids]
-        if not extractions:
-            return {}
 
     # §3a 6.2 — evidence gaps are explicit. A document whose text cannot be read,
     # that has no extraction at all, or whose current extraction was produced
@@ -1858,7 +1849,7 @@ def _build_structured(slug: str, documents: list[dict],
     investment_metrics = []
     for document in documents:
         if (document.get("doc_type") not in DOC_TYPES
-                or document.get("relevance") == "mismatch"):
+                or not db.public_source(document)):
             continue
         text_path = document.get("text_path")
         if text_path and Path(text_path).exists():

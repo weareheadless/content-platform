@@ -686,6 +686,19 @@ class DocumentReadTests(unittest.TestCase):
         self.assertFalse(reads.claim(another))
         self.assertIsNone(db.get_price_sqm("dev", "another"))
 
+    def test_review_holds_prices_and_replay_without_erasing_history(self):
+        source = self.price()
+        db.update_document_relevance("dev", "a", "review")
+        self.assertFalse(reads.current(source))
+        self.assertFalse(db.price_sqm_candidates("dev"))
+        self.assertFalse(db.price_sqm_candidates("dev", history=True))
+        copy = self.doc("copy", role="price_list")
+        self.assertFalse(reads.claim(copy))
+        self.assertIsNone(db.get_price_sqm("dev", "copy"))
+        db.update_document_relevance("dev", "a", "listing")
+        self.assertFalse(reads.claim(copy))
+        self.assertEqual(db.get_price_sqm("dev", "copy")["studio"], 10)
+
     def test_private_prices_cannot_supply_current_or_historical_values(self):
         source = self.price()
         self.assertFalse(reads.claim(source))

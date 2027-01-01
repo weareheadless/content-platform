@@ -159,7 +159,7 @@ def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
     no_financing_plan marker), this returns False so smart re-extract stops
     re-sending API requests for devs that genuinely have no payment plan.
     """
-    docs = [doc for doc in db.get_documents(slug) if doc.get("publicly_shareable", 1)]
+    docs = [doc for doc in db.get_documents(slug) if db.public_source(doc)]
     for d in docs:
         if d.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
             continue
@@ -644,15 +644,9 @@ def sync_development(dev: dict, dry_run: bool = False,
     stats = {"price_range": 0, "price_sqm": 0, "amenities": 0,
              "description": 0, "delivery": 0, "listing_type": 0,
              "financing_plan": 0, "captions": 0}
-    docs = [doc for doc in db.get_documents(slug) if doc.get("publicly_shareable", 1)]
+    docs = [doc for doc in db.get_documents(slug) if db.public_source(doc)]
     if not docs:
         return stats
-
-    # Skip docs the relevance audit flagged as NOT belonging to this dev
-    # (other-project material / junk). They must never feed price, amenities,
-    # description, or delivery extraction. Developer docs (relevance
-    # 'developer') ARE kept — they feed developer credibility, not listing data.
-    docs = [d for d in docs if d.get("relevance") != "mismatch"]
 
     # Some older crawls stored payment-only sheets as price_list because their
     # folder was named "Lista de precios". Apply the content-aware refinement

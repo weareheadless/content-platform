@@ -433,11 +433,11 @@ def _priced_readings(conn: sqlite3.Connection) -> dict[str, list[dict]]:
               FROM price_sqm p
               JOIN documents d
                 ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
-             WHERE {EFFECTIVE_TYPE} IN ('price_list', 'availability_map')""",
+             WHERE d.publicly_shareable=1 AND {EFFECTIVE_TYPE} IN ('price_list', 'availability_map')""",
     )
     out: dict[str, list[dict]] = {}
     for row in rows:
-        if str(row.get("relevance") or "").strip().lower() == "mismatch":
+        if str(row.get("relevance") or "").strip().lower() in ("review", "mismatch"):
             continue
         envelope = price_sqm.decode_type_ranges(row.get("type_ranges_json"))
         if not envelope or not envelope.get("reader"):

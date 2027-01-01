@@ -1251,6 +1251,14 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
     if scan.get("pending_remap") is not None:
         blocker("remap_pending", "development.drive_folder_id",
                 "Reconcile the new Drive folder before using previous sources")
+    # A saved draft can still contain facts from a subsequently disputed sheet.
+    if any(doc.get("publicly_shareable") and not db.public_source(doc)
+           and (doc.get("doc_type_override") or doc.get("doc_type")) in {
+               "brochure", "technical_specs", "finishes_list", "master_plan",
+               "price_list", "availability_map", "financing_plan"}
+           for doc in db.get_documents(dev_slug)):
+        blocker("review_required", "documents.relevance",
+                "Resolve or hide disputed property documents before publication")
     if scan.get("source_health") != "healthy":
         blocker("source_unavailable", "source.health", "Mapped Drive source is not healthy")
     if dev.get("data_state") != "current":

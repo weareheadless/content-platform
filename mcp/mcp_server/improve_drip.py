@@ -168,7 +168,7 @@ def _candidate_docs(conn) -> list[dict]:
               JOIN developments dev ON dev.slug = d.dev_slug
              WHERE COALESCE(dev.lifecycle_state, 'active') = 'active'
                AND COALESCE(d.publicly_shareable, 1) = 1
-               AND COALESCE(d.relevance, '') != 'mismatch'
+               AND COALESCE(d.relevance, '') NOT IN ('mismatch','review')
                AND COALESCE(d.doc_type_override, d.doc_type) IN ({marks})""",
         types,
     ).fetchall()
@@ -352,7 +352,7 @@ def _recover_pending_receipts(dev_slug: str | None = None) -> int:
                 AND request.pending_force_id IS NULL
                 AND COALESCE(dev.lifecycle_state, 'active')='active'
                 AND COALESCE(d.publicly_shareable, 1)=1
-                AND COALESCE(d.relevance, '') != 'mismatch'"""
+                AND COALESCE(d.relevance, '') NOT IN ('mismatch','review')"""
     params: tuple = ()
     if dev_slug is not None:
         sql += " AND d.dev_slug=?"

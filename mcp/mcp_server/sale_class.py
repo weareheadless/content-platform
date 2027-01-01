@@ -109,7 +109,7 @@ def _documents_for_reading(slug: str) -> list[dict]:
     """The documents worth reading, with enough text to judge and not more."""
     usable = []
     for doc in db.get_documents(slug):
-        if not doc.get("publicly_shareable", 1) or doc.get("relevance") == "mismatch":
+        if not db.public_source(doc):
             continue
         path = doc.get("text_path")
         if not path:
