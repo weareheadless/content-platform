@@ -163,6 +163,17 @@ extraction. Keep it off during recovery. Use saved source evidence first.
 
 ### Independent checks to continue while any case is held
 
+- **January 1 follow-up.** `28cdd8f` caps address and relevance maintenance
+  batches; a clean 524-test matrix passed. An offline Magia replay again
+  preserved the exact ask, 13 details, ordered gallery and both accounting
+  tables. The pinned-identity verifier (local reconstruction tool) matched all
+  73 original revisions and five controls; latest-revision movement is not
+  pinned-row drift. Grupo Miraro's developer portfolio describes a later
+  Selva Escondida phase on page 16; a simulated developer verdict removed seven
+  details, but a controlled replay showed other listing fields can still
+  leak from developer-role brochures. Separate catalog composition and
+  price-source fixes are in progress; verify company evidence remains usable
+  and those sources no longer project listing facts or pricing.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.
