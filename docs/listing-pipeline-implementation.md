@@ -234,6 +234,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   lock, gym and court on pp.17, 33 and 37. Simulated role/verdict changes
   made all three developments pass basic preflight without changing their
   price or financing fields. Do not treat that change as semantic approval.
+  Six checksum-matched ICHT plan illustrations lack branded subject, unit,
+  or phase labels; keep their attribution held. The held Paravian rooftop
+  render has no visible identity either. Distrito Zen's own brochure p.3
+  places it within Zen Gardens, and p.11 prints 43 apartments and five
+  levels. Two isolated replays kept those design facts at p.11 without an
+  accounting change; the draft stayed held. The parent brochure's claims
+  cannot establish child-project features or unit availability.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.
