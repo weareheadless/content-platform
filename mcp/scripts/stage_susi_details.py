@@ -199,16 +199,25 @@ def sources(conn, slug):
             continue
         # Even a new Drive ID or a corrected folder classification may have
         # an existing reading of these exact bytes in the same role.
-        saved = conn.execute("""
-            SELECT data FROM extracted WHERE dev_slug=? AND document_hash=? AND doc_type=?
-              AND json_type(data,'$.property_details')='array'
-            ORDER BY drive_file_id=? DESC, created_at DESC LIMIT 1""",
-            (slug, doc["md5"], role, doc["drive_file_id"])).fetchone()
-        if not saved:
+        saved = None
+        for table, payload, order in (
+            ("extracted", "data", "created_at"),
+            ("extraction_versions", "data_json", "id"),
+        ):
             saved = conn.execute("""
-                SELECT data_json FROM extraction_versions WHERE dev_slug=? AND document_hash=?
-                  AND doc_type=? AND json_type(data_json,'$.property_details')='array'
-                ORDER BY id DESC LIMIT 1""", (slug, doc["md5"], role)).fetchone()
+                SELECT e.{payload} FROM {table} e
+                JOIN documents d ON d.dev_slug=e.dev_slug AND d.drive_file_id=e.drive_file_id
+                WHERE e.dev_slug=? AND e.document_hash=? AND e.doc_type=?
+                  AND d.md5=e.document_hash AND d.publicly_shareable=1
+                  AND coalesce(d.is_real_estate,1)=1 AND coalesce(d.relevance,'listing')='listing'
+                  AND (e.drive_file_id=? OR coalesce(nullif(d.doc_type_override,''),d.doc_type)=?)
+                  AND json_type(e.{payload},'$.property_details')='array'
+                ORDER BY e.drive_file_id=? DESC, e.{order} DESC LIMIT 1
+                """.format(table=table, payload=payload, order=order),
+                (slug, doc["md5"], role, doc["drive_file_id"], role, doc["drive_file_id"]),
+            ).fetchone()
+            if saved:
+                break
         docs.append(dict(doc, kind=role, data=saved[0] if saved else None))
     return docs
 

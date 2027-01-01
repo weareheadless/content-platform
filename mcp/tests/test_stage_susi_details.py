@@ -404,7 +404,7 @@ class RecoveryTest(unittest.TestCase):
                 text_path,local_path,drive_path,mime_type,doc_type_override,doc_type,
                 publicly_shareable,is_real_estate,relevance,text_chars);
             CREATE TABLE extracted(dev_slug,drive_file_id,document_hash,doc_type,data,created_at);
-            CREATE TABLE extraction_versions(id,dev_slug,document_hash,doc_type,data_json);
+            CREATE TABLE extraction_versions(id,dev_slug,drive_file_id,document_hash,doc_type,data_json);
         """)
         for fid, share, real, relevance, override in (
                 ("pdf",1,None,None,None), ("override",1,1,"listing","brochure"),
@@ -416,13 +416,16 @@ class RecoveryTest(unittest.TestCase):
         c.execute("""INSERT INTO documents VALUES ('example','work',NULL,1,'Plan','','','',
                    'application/vnd.google-apps.document',NULL,'master_plan',1,1,'listing',0)""")
         data = json.dumps({"property_details": []})
+        c.execute("""INSERT INTO documents VALUES ('example','old','pdf',1,'Copy.pdf','','',
+                   '', 'application/pdf',NULL,'technical_specs',1,1,'listing',0)""")
         c.execute("INSERT INTO extracted VALUES('example','old','pdf','technical_specs',?,1)", (data,))
-        c.execute("INSERT INTO extraction_versions VALUES(1,'example','override','brochure',?)", (data,))
+        c.execute("INSERT INTO extraction_versions VALUES(1,'example','override','override','brochure',?)",
+                  (data,))
         for slug, role in (("other","technical_specs"), ("example","price_list")):
             c.execute("INSERT INTO extracted VALUES(?,'pdf','pdf',?,'{\"property_details\":[1]}',2)",
                       (slug, role))
         docs = {d["drive_file_id"]: d for d in stage.sources(c, "example")}
-        self.assertEqual(set(docs), {"pdf", "override", "work"})
+        self.assertEqual(set(docs), {"pdf", "old", "override", "work"})
         self.assertEqual(docs["pdf"]["kind"], "technical_specs")
         self.assertEqual(docs["override"]["kind"], "brochure")
         self.assertEqual(docs["pdf"]["data"], data)
@@ -430,6 +433,11 @@ class RecoveryTest(unittest.TestCase):
         self.assertIsNone(docs["work"]["data"])
         self.assertEqual(c.execute("SELECT doc_type FROM documents WHERE drive_file_id='pdf'").fetchone()[0],
                          "other")
+        c.execute("UPDATE documents SET publicly_shareable=0 WHERE drive_file_id='old'")
+        c.execute("INSERT INTO extraction_versions VALUES(2,'example','old','pdf','technical_specs',?)",
+                  (data,))
+        docs = {d["drive_file_id"]: d for d in stage.sources(c, "example")}
+        self.assertIsNone(docs["pdf"]["data"])
 
     def test_same_bytes_in_other_role_hold_without_second_read(self):
         raw = b"same source bytes"
