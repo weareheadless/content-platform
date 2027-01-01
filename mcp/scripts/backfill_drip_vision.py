@@ -9,6 +9,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcp_server import db, drip_vision
 
 
+def _report_progress(conn, *, attempts, holds, pending):
+    usage = conn.execute("""SELECT count(*),sum(list_cost),sum(list_cost IS NULL)
+        FROM model_calls WHERE purpose='drip_vision'""").fetchone()
+    print(json.dumps(dict(processed=attempts, attempts=attempts, holds=holds,
+                          pending_at_start=pending, calls=usage[0],
+                          list_usd=usage[1], unpriced=usage[2])), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
@@ -29,12 +37,20 @@ def main():
             d.id) AS priority FROM documents d LEFT JOIN drip_image_sources s
             ON s.document_id=d.id AND s.source_md5 IS d.md5
         WHERE {eligible} AND s.document_id IS NULL)
-        SELECT * FROM pending ORDER BY priority,dev_slug LIMIT ?""",
-        (args.limit or -1,)).fetchall()
+        SELECT * FROM pending ORDER BY priority,dev_slug""").fetchall()
     failures = 0
-    for n, doc in enumerate(rows, 1):
+    attempts = holds = 0
+    last_report = (None, None)
+    for doc in rows:
+        if args.limit and attempts >= args.limit:
+            break
+        attempts += 1
         try:
-            drip_vision.process(doc)
+            result = drip_vision.process(doc)
+            if result is False:
+                holds += 1
+                attempts -= 1
+                continue
             failures = 0
         except drip_vision.InconsistentFlags:
             logging.warning("Inconsistent flags; deferred document %s", doc["id"])
@@ -44,11 +60,11 @@ def main():
             failures += 1
             if failures >= 3:
                 raise
-        if n % 25 == 0 or n == len(rows):
-            usage = conn.execute("""SELECT count(*),sum(list_cost),sum(list_cost IS NULL)
-                FROM model_calls WHERE purpose='drip_vision'""").fetchone()
-            print(json.dumps(dict(processed=n, pending_at_start=len(rows),
-                                  calls=usage[0], list_usd=usage[1], unpriced=usage[2])), flush=True)
+        if attempts and attempts % 25 == 0:
+            _report_progress(conn, attempts=attempts, holds=holds, pending=len(rows))
+            last_report = (attempts, holds)
+    if (attempts, holds) != last_report:
+        _report_progress(conn, attempts=attempts, holds=holds, pending=len(rows))
 
 
 if __name__ == "__main__":

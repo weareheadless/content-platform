@@ -246,6 +246,7 @@ def sources(conn, slug):
         # Even a new Drive ID or a corrected folder classification may have
         # an existing reading of these exact bytes in the same role.
         readings = {}
+        invalid_reading = False
         for table, payload, order in (
             ("extracted", "data", "created_at"),
             ("extraction_versions", "data_json", "id"),
@@ -257,12 +258,22 @@ def sources(conn, slug):
                   AND d.md5=e.document_hash AND d.publicly_shareable=1
                   AND coalesce(d.is_real_estate,1)=1 AND coalesce(d.relevance,'listing')='listing'
                   AND (e.drive_file_id=? OR coalesce(nullif(d.doc_type_override,''),d.doc_type)=?)
-                  AND json_type(e.{payload},'$.property_details')='array'
-                  AND json_extract(e.{payload},'$.listing_type_basis') IS NOT 'unverified_vision_only'
+                   AND CASE WHEN json_valid(e.{payload})
+                            THEN json_type(e.{payload},'$.property_details')='array'
+                             AND json_extract(e.{payload},'$.listing_type_basis')
+                                 IS NOT 'unverified_vision_only'
+                            ELSE 1 END
                 ORDER BY e.{order} DESC
                 """.format(table=table, payload=payload, order=order),
                 (slug, doc["md5"], role, doc["drive_file_id"], role))
             for fid, payload in rows:
+                try:
+                    if not isinstance(json.loads(payload), dict):
+                        invalid_reading = True
+                        continue
+                except (TypeError, ValueError):
+                    invalid_reading = True
+                    continue
                 readings.setdefault(fid, payload)
             if doc["drive_file_id"] in readings:
                 break
@@ -274,6 +285,8 @@ def sources(conn, slug):
             groups.setdefault((doc["md5"], role), set()).add(
                 digest([data["property_details"], data.get("resale_ask")]))
         docs.append(dict(doc, kind=role, data=own or next(iter(readings.values()), None)))
+        if invalid_reading:
+            docs[-1].update(data=None, reading_conflict=True)
     for doc in docs:
         if len(groups.get((doc["md5"], doc["kind"]), ())) > 1:
             doc.update(data=None, reading_conflict=True)
@@ -480,14 +493,51 @@ def review_change(conn, item, result):
     current = {d["drive_file_id"]: d for d in sources(conn, slug)}
     if any(d.get("reading_conflict") for d in current.values()):
         return "conflicting saved readings"
+    saved_sources = result.get("sources", [])
+    source_fields = ("drive_file_id", "md5", "kind", "modified_time")
+    if (not isinstance(saved_sources, list)
+            or any(not isinstance(source, dict)
+                   or any(field not in source for field in source_fields)
+                   for source in saved_sources)):
+        return "source changed"
+    for source in saved_sources:
+        if (any(not isinstance(source[field], str) or not source[field].strip()
+                for field in ("drive_file_id", "md5", "kind"))
+                or (source["modified_time"] is not None
+                    and not isinstance(source["modified_time"], str))):
+            return "source changed"
+    skipped_values = result.get("skipped", [])
+    if (not isinstance(skipped_values, list)
+            or any(not isinstance(fid, str) or not fid.strip() for fid in skipped_values)):
+        return "source changed"
     if result.get("inputs") and result["inputs"] != input_digest(item, current.values()):
         return "source set changed"
-    if "readings" in result and result["readings"] != reading_digest(current.values()):
+    try:
+        current_readings = reading_digest(current.values())
+        if "readings" in result:
+            if result["readings"] != current_readings:
+                return "saved reading changed"
+        else:
+            # Legacy reviews predate the reading fingerprint. Preserve work
+            # when no catalog reading exists, but do not let it override a
+            # saved interpretation that has since changed.
+            for source in saved_sources:
+                doc = current.get(source.get("drive_file_id"))
+                if not doc or not doc.get("data"):
+                    continue
+                data = json.loads(doc["data"])
+                if not isinstance(data, dict):
+                    return "saved reading changed"
+                if "property_details" in data and (
+                        data["property_details"] != source.get("details")
+                        or data.get("resale_ask") != source.get("ask")):
+                    return "saved reading changed"
+    except (TypeError, ValueError, AttributeError):
         return "saved reading changed"
     if any(not d.get("md5") or any(current.get(d["drive_file_id"], {}).get(k) != d[k]
-               for k in ("md5", "kind", "modified_time")) for d in result.get("sources", [])):
+               for k in ("md5", "kind", "modified_time")) for d in saved_sources):
         return "source changed"
-    skipped = set(result.get("skipped", []))
+    skipped = set(skipped_values)
     if not skipped.issubset(current):
         return "source set changed"
     # A failed read of duplicate bytes is held once. Unversioned Workspace
@@ -639,8 +689,14 @@ def _run_locked(root, conn, revise_held, *, owner_approved=False):
                 result = {"hold": "empty model answer", "ref": str(exc)}
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 result = {"hold": "invalid response or input", "error": str(exc)[:120]}
+            try:
+                readings = reading_digest(docs)
+            except (TypeError, ValueError, AttributeError):
+                # Keep this item held below; malformed catalog data must not
+                # abort recovery for the rest of the inventory.
+                readings = None
             result = dict(result, slug=slug, item_id=item["id"], title=old.get("title"),
-                          inputs=inputs, readings=reading_digest(docs))
+                          inputs=inputs, readings=readings)
             if result.get("draft"):
                 change = review_change(conn, item, result)
                 if change:

@@ -25,6 +25,74 @@ _spec = importlib.util.spec_from_file_location("scan_mcp_updates", _SCANNER_PATH
 scanner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(scanner)
 
+_BACKFILL_PATH = Path(__file__).resolve().parent.parent / "scripts" / "backfill_drip_vision.py"
+_backfill_spec = importlib.util.spec_from_file_location("backfill_drip_vision", _BACKFILL_PATH)
+backfill = importlib.util.module_from_spec(_backfill_spec)
+_backfill_spec.loader.exec_module(backfill)
+
+
+class BackfillDripVisionTest(unittest.TestCase):
+    def test_false_hold_does_not_consume_attempt_limit_or_starve_next_row(self):
+        rows = [{"id": 1, "dev_slug": "dev"}, {"id": 2, "dev_slug": "dev"},
+                {"id": 3, "dev_slug": "dev"}]
+        conn = mock.Mock()
+        conn.execute.side_effect = [
+            mock.Mock(fetchall=mock.Mock(return_value=rows)),
+            mock.Mock(fetchone=mock.Mock(return_value=(2, 0.0, 0))),
+        ]
+        process = mock.Mock(side_effect=[False, True])
+        with mock.patch.object(backfill.db, "_running_under_tests", return_value=False), \
+             mock.patch.object(backfill.db, "get_conn", return_value=conn), \
+             mock.patch.object(backfill.drip_vision, "initialize"), \
+             mock.patch.object(backfill.drip_vision, "process", process), \
+             mock.patch("sys.argv", ["backfill_drip_vision.py", "--apply", "--limit", "1"]), \
+             mock.patch("builtins.print") as output:
+            backfill.main()
+
+        self.assertEqual([call.args[0]["id"] for call in process.call_args_list], [1, 2])
+        report = json.loads(output.call_args.args[0])
+        self.assertEqual(report["processed"], 1)
+        self.assertEqual(report["attempts"], 1)
+        self.assertEqual(report["holds"], 1)
+        self.assertEqual(report["pending_at_start"], 3)
+
+    def test_holds_do_not_reset_three_consecutive_errors(self):
+        rows = [{"id": i, "dev_slug": "dev"} for i in range(1, 6)]
+        conn = mock.Mock()
+        conn.execute.side_effect = [
+            mock.Mock(fetchall=mock.Mock(return_value=rows)),
+            mock.Mock(fetchone=mock.Mock(return_value=(0, 0.0, 0))),
+        ]
+        process = mock.Mock(side_effect=[
+            RuntimeError("first"), False, RuntimeError("second"), False, RuntimeError("third"),
+        ])
+        with mock.patch.object(backfill.db, "_running_under_tests", return_value=False), \
+             mock.patch.object(backfill.db, "get_conn", return_value=conn), \
+             mock.patch.object(backfill.drip_vision, "initialize"), \
+             mock.patch.object(backfill.drip_vision, "process", process), \
+             mock.patch("sys.argv", ["backfill_drip_vision.py", "--apply"]), \
+             mock.patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "third"):
+                backfill.main()
+        self.assertEqual(process.call_count, 5)
+
+    def test_exact_progress_multiple_is_reported_once(self):
+        rows = [{"id": i, "dev_slug": "dev"} for i in range(1, 26)]
+        conn = mock.Mock()
+        conn.execute.side_effect = [
+            mock.Mock(fetchall=mock.Mock(return_value=rows)),
+            mock.Mock(fetchone=mock.Mock(return_value=(25, 0.0, 0))),
+        ]
+        with mock.patch.object(backfill.db, "_running_under_tests", return_value=False), \
+             mock.patch.object(backfill.db, "get_conn", return_value=conn), \
+             mock.patch.object(backfill.drip_vision, "initialize"), \
+             mock.patch.object(backfill.drip_vision, "process", return_value=True), \
+             mock.patch("sys.argv", ["backfill_drip_vision.py", "--apply"]), \
+             mock.patch("builtins.print") as output:
+            backfill.main()
+        self.assertEqual(output.call_count, 1)
+        self.assertEqual(json.loads(output.call_args.args[0])["processed"], 25)
+
 
 class ShouldProcessTest(unittest.TestCase):
     def test_new_file_processes(self):

@@ -405,6 +405,77 @@ class RecoveryTest(unittest.TestCase):
             stage._run_locked(self.root, self.conn, True)
             recover.assert_called_once()
 
+    def test_legacy_review_holds_changed_saved_details_but_allows_original_only(self):
+        item = self.linked_item()
+        detail = dict(en="pool", es="alberca", source_quote="pool")
+        doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now",
+                   data=json.dumps({"property_details": [detail], "resale_ask": None}))
+        legacy = dict(slug="example", item_id="i",
+                      sources=[dict(doc, details=[detail], ask=None)], skipped=[])
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[doc]):
+            self.assertIsNone(stage.review_change(self.conn, item, legacy))
+            doc["data"] = json.dumps({"property_details": [{"en": "garden"}]})
+            self.assertEqual(stage.review_change(self.conn, item, legacy), "saved reading changed")
+            doc["data"] = None
+            self.assertIsNone(stage.review_change(self.conn, item, legacy))
+
+    def test_review_change_fails_closed_on_malformed_source_shapes(self):
+        item = self.linked_item()
+        doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now", data=None)
+        source = dict(drive_file_id="d", md5="a", kind="brochure", modified_time="now",
+                      details=[], ask=None)
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[doc]):
+            for sources in ([{}], "not-a-list", {"drive_file_id": "d"}):
+                for result in (dict(sources=sources), dict(sources=sources, readings="stamp")):
+                    result.update(slug="example", item_id="i")
+                    self.assertEqual(stage.review_change(self.conn, item, result), "source changed")
+            self.assertIsNone(stage.review_change(
+                self.conn, item, dict(slug="example", item_id="i", sources=[source], skipped=[])))
+            for field, value in (("drive_file_id", ["d"]), ("md5", {"hash": "a"}),
+                                 ("kind", ""), ("modified_time", {"time": "now"})):
+                bad = dict(source, **{field: value})
+                self.assertEqual(stage.review_change(self.conn, item, dict(
+                    slug="example", item_id="i", sources=[bad], skipped=[])), "source changed")
+            for skipped in (None, [{"drive_file_id": "d"}]):
+                self.assertEqual(stage.review_change(self.conn, item, dict(
+                    slug="example", item_id="i", sources=[source], skipped=skipped)),
+                    "source changed")
+
+    def test_malformed_saved_reading_holds_batch_item_without_crashing(self):
+        item = self.linked_item()
+        doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now",
+                   data="{malformed")
+        result = dict(draft={"en": {}}, sources=[dict(
+            drive_file_id="d", kind="brochure", md5="a", modified_time="now",
+            details=[{"en": "pool"}], ask=None)])
+        stage.save(self.root / "inventory.json", [item])
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[doc]), \
+                patch.object(stage, "recover", return_value=result):
+            stage._run_locked(self.root, self.conn, False)
+        saved = json.loads(next(self.root.glob("luna-reviewed-*.json")).read_text())
+        self.assertEqual(saved["hold"], "saved reading changed")
+
+    def test_sources_marks_malformed_catalog_readings_as_conflicts(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE documents(dev_slug,drive_file_id,md5,modified_time,drive_name,
+                text_path,local_path,drive_path,mime_type,doc_type_override,doc_type,
+                publicly_shareable,is_real_estate,relevance,text_chars);
+            CREATE TABLE extracted(dev_slug,drive_file_id,document_hash,doc_type,data,created_at);
+            CREATE TABLE extraction_versions(id,dev_slug,drive_file_id,document_hash,doc_type,data_json);
+            INSERT INTO documents VALUES('example','d','hash','now','facts.pdf','','','',
+                'application/pdf',NULL,'brochure',1,1,'listing',100);
+            INSERT INTO extracted VALUES('example','d','hash','brochure','{malformed','now');
+        """)
+        source, = stage.sources(conn, "example")
+        self.assertTrue(source["reading_conflict"])
+        self.assertIsNone(source["data"])
+
     def test_legacy_writer_hold_has_one_correction_from_quotes_and_no_reread(self):
         item = self.linked_item()
         doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now")
