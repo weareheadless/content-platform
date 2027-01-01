@@ -1,6 +1,7 @@
 """Rebuild recovery text from original Drive bytes without changing the media cache."""
 import hashlib
 import json
+import math
 import os
 import subprocess
 from concurrent.futures import ProcessPoolExecutor
@@ -9,6 +10,29 @@ from tempfile import TemporaryDirectory
 
 import fitz
 from stage_susi_details import linked, sources, save, susi_preview, freshness
+
+
+def _ocr_page(page):
+    # A single long marketing sheet can be dozens of screens tall. Keep
+    # its narrow side readable without allocating a full-resolution bitmap.
+    rect = page.rect
+    long, short = sorted((rect.width, rect.height), reverse=True)
+    tiles = min(32, max(1, math.ceil(0.8 * long / short))) if long > 2 * short else 1
+    scale = min(2000 * tiles / long, 1600 / short) if tiles > 1 else 2000 / long
+    axis = 1 if rect.height >= rect.width else 0
+    parts = []
+    for index in range(tiles):
+        clip = fitz.Rect(rect)
+        clip[axis] = rect[axis] + long * index / tiles
+        clip[axis + 2] = rect[axis] + long * (index + 1) / tiles
+        image = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                                colorspace=fitz.csGRAY)
+        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "spa+eng"],
+                                input=image.tobytes("png"), capture_output=True,
+                                env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                                timeout=120, check=True)
+        parts.append(result.stdout.decode().removesuffix("\f"))
+    return "\n".join(parts)
 
 
 def verify(doc, root, fetch):
@@ -34,17 +58,7 @@ def verify(doc, root, fetch):
             text = "\f".join(page.get_text("text") for page in original)
             ocr = not text.strip()
             if ocr:
-                pages = []
-                for page in original:
-                    scale = 2000 / max(page.rect.width, page.rect.height)
-                    image = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY)
-                    result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "spa+eng"],
-                                            input=image.tobytes("png"), capture_output=True,
-                                            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-                                            timeout=120, check=True)
-                    # Tesseract terminates each page; the join supplies the boundary.
-                    pages.append(result.stdout.decode().removesuffix("\f"))
-                text = "\f".join(pages)
+                text = "\f".join(_ocr_page(page) for page in original)
         save(path, dict(md5=md5, drive_file_id=doc["drive_file_id"], origin=origin,
                         ocr=ocr, page_count=page_count,
                         text=text, sha256=hashlib.sha256(text.encode()).hexdigest()))

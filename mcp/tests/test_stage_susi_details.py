@@ -256,6 +256,47 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(saved["page_count"], 2)
         self.assertEqual(stage.original_text(saved), "\fPool\n")
 
+    def test_verify_tiles_tall_page_and_reuses_ocr_cache(self):
+        import fitz
+        import sys
+        from types import SimpleNamespace
+
+        reader = importlib.util.spec_from_file_location(
+            "verify_susi_sources", Path(stage.__file__).with_name("verify_susi_sources.py"))
+        verify = importlib.util.module_from_spec(reader)
+        with patch.dict(sys.modules, {"stage_susi_details": stage}):
+            reader.loader.exec_module(verify)
+        with fitz.open() as pdf:
+            pdf.new_page(width=1600, height=29215)
+            pdf.new_page(width=900, height=1200)
+            raw = pdf.tobytes()
+        doc = {
+            "md5": hashlib.md5(raw).hexdigest(),
+            "local_path": str(self.root / "blank.pdf"),
+            "drive_file_id": "tall-and-normal",
+        }
+        Path(doc["local_path"]).write_bytes(raw)
+        dimensions = []
+
+        def ocr(*_args, **kwargs):
+            pixmap = fitz.Pixmap(kwargs["input"])
+            dimensions.append((pixmap.width, pixmap.height))
+            return SimpleNamespace(stdout=b"Recognized words\f")
+
+        with patch.object(verify.subprocess, "run", side_effect=ocr) as calls:
+            self.assertEqual(verify.verify(doc, self.root, lambda *_: None), "local")
+            self.assertEqual(calls.call_count, 16)
+            self.assertGreater(len(dimensions[:15]), 1)
+            self.assertTrue(all(width >= 1000 and height <= 2100
+                                for width, height in dimensions))
+            # The ordinary 900x1200 page is rendered once, after tall-page tiles.
+            self.assertEqual(len(dimensions[15:]), 1)
+            saved = json.loads((self.root / (doc["md5"] + ".json")).read_text())
+            self.assertEqual(saved["page_count"], 2)
+            self.assertEqual(saved["text"].count("\f"), 1)
+            self.assertEqual(verify.verify(doc, self.root, lambda *_: None), "cached")
+            self.assertEqual(calls.call_count, 16)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
