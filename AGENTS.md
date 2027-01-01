@@ -18,6 +18,40 @@ Show the failure on a sanitized example. Fix the first failing step in place.
 Explain why a simpler change would fail and remove any path the fix replaces.
 Never add a model pass or buy another reading to work around a bad result.
 
+## Orchestrate multi-step work
+
+The lead agent owns the issue, traces the failure, sets the acceptance check,
+and delegates bounded work to subagents. Keep diagnosis of unknown failures,
+architecture decisions, integration and the final acceptance decision with
+the lead. Handle small one-step changes directly.
+
+**Trace → implement → independently verify → integrate.** Start with one
+implementation worker. Reuse a separate read-only verifier when the change
+needs independent review. Start a worker only when its first assignment is
+ready. Run independent work in parallel only when workers have disjoint
+write scopes. Dependent work waits for the previous stage's evidence.
+
+- **Reuse the worker.** Keep the returned session ID for each active role.
+  Send follow-ups to that ID, including corrections and the next related
+  task. Send only what changed and point to files, commits or prior results.
+  Start a new session only for independent review without an existing
+  verifier, genuinely separate parallel work, an unavailable session, or
+  escalation under the configured effort rules. Don't rotate workers by ticket.
+- **Give each assignment a boundary.** Include the issue, checked-out revision,
+  allowed files, expected outcome, one acceptance check and actions requiring
+  lead approval. Workers report the diff, verification evidence and blockers.
+  Workers leave commits, pushes and production actions to the lead unless
+  explicitly assigned. Use the configured model and the lowest suitable effort.
+- **Keep the handoff short.** After each stage the lead records the current
+  issue, revision, verified result, remaining blocker and next action.
+  Keep session IDs in the coordinator's working context; post only sanitized
+  progress and evidence to GitHub. If a session can't resume, seed its
+  replacement from this handoff rather than repeating the investigation.
+- **The lead signs off.** Review the integrated diff and run the acceptance
+  check through the normal entry point. A worker's passing test is evidence,
+  not acceptance. Delegation carries the same permissions and spend limits
+  as the original task.
+
 ## Operating constraints
 
 - Keep general ingestion, automatic publication and consumer writes paused until
