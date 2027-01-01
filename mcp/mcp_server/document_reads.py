@@ -324,11 +324,9 @@ def replay(doc):
                                     {k: row[col] for k, col in db.UNIT_TYPE_TO_COL.items()},
                                     row["notes"], digest, row["size_m2_min"], row["size_m2_max"],
                                     row["type_ranges_json"], row["units_json"], commit=False)
-        conn.execute(
-            """INSERT INTO extracted(dev_slug, drive_file_id, doc_type, data, model,
-                                     created_at, document_hash, extractor_version)
-               SELECT dev_slug, ?, doc_type, data_json, model, created_at,
-                      document_hash, extractor_version FROM extraction_versions
+        candidates = conn.execute(
+            """SELECT drive_file_id, data_json, model, created_at, extractor_version
+                 FROM extraction_versions
                 WHERE dev_slug=? AND document_hash=? AND doc_type=?
                   AND (drive_file_id=? OR (
                     ? AND EXISTS (
@@ -336,12 +334,36 @@ def replay(doc):
                        WHERE donor.dev_slug=extraction_versions.dev_slug
                          AND donor.drive_file_id=extraction_versions.drive_file_id
                          AND donor.md5=extraction_versions.document_hash
-                         AND coalesce(donor.doc_type_override, donor.doc_type)=extraction_versions.doc_type
+                         AND coalesce(nullif(donor.doc_type_override,''), donor.doc_type)=extraction_versions.doc_type
                          AND donor.publicly_shareable=1
                          AND coalesce(donor.is_real_estate,1) != 0
                          AND coalesce(donor.relevance,'') != 'mismatch')))
                   AND coalesce(model,'') != 'source_rules'
-               ORDER BY id DESC LIMIT 1
+               ORDER BY id DESC""", (slug, digest, role, fid, bool(doc.get("md5"))))
+        saved = candidates.fetchone()
+        if saved is None:
+            return
+        if role not in PRICE_TYPES and saved["drive_file_id"] != fid:
+            # A different file ID is only a donor when no exact archive exists.
+            # Compare the latest eligible result from each donor, even if an
+            # intervening source-rule result was written afterward.
+            latest = {saved["drive_file_id"]: saved}
+            for row in candidates:
+                if row["drive_file_id"] == fid:
+                    saved = row
+                    break
+                latest.setdefault(row["drive_file_id"], row)
+            else:
+                try:
+                    expected = json.loads(saved["data_json"])
+                    if any(json.loads(row["data_json"]) != expected for row in latest.values()):
+                        return
+                except (TypeError, ValueError):
+                    return
+        conn.execute(
+            """INSERT INTO extracted(dev_slug, drive_file_id, doc_type, data, model,
+                                     created_at, document_hash, extractor_version)
+               VALUES (?,?,?,?,?,?,?,?)
                ON CONFLICT(dev_slug,drive_file_id) DO UPDATE SET
                  doc_type=excluded.doc_type, data=excluded.data, model=excluded.model,
                  created_at=excluded.created_at, document_hash=excluded.document_hash,
@@ -349,4 +371,5 @@ def replay(doc):
                  WHERE extracted.document_hash IS NOT excluded.document_hash
                     OR extracted.doc_type IS NOT excluded.doc_type
                     OR extracted.model='source_rules'""",
-             (fid, slug, digest, role, fid, bool(doc.get("md5"))))
+             (slug, fid, role, saved["data_json"], saved["model"], saved["created_at"],
+              digest, saved["extractor_version"]))

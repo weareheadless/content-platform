@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import db, extractor, price_sqm
+from mcp_server import db, document_reads, extractor, improve_drip, price_sqm, sync
 
 
 def _load_script(name: str):
@@ -160,6 +160,54 @@ class BackfillRunnerTest(unittest.TestCase):
         self.assertEqual(second["stored"], 0)
         self.assertEqual(second["skipped_resume"], 1)
         self.assertEqual(second["read"], 0)
+
+    def test_resume_applies_saved_receipt_after_price_apply_failure(self):
+        pdf = self._root / "lista.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("pending", str(pdf))
+        result = self._result()
+        apply = sync._apply_price_result
+        calls = 0
+
+        def fail_once_then_apply(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated apply failure")
+            return apply(*args, **kwargs)
+
+        with mock.patch.object(self.runner, "read_document", return_value=result) as reader, \
+                mock.patch.object(sync, "_apply_price_result",
+                                  side_effect=fail_once_then_apply):
+            with self.assertRaisesRegex(RuntimeError, "simulated apply failure"):
+                self.runner.run_backfill(dev_slug="dev", reader="text")
+            pending = self._conn.execute(
+                "SELECT pending_json FROM document_read_requests WHERE dev_slug='dev'"
+            ).fetchone()[0]
+            self.assertTrue(pending)
+            pdf.unlink()
+            resumed = self.runner.run_backfill(dev_slug="dev", reader="text")
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(resumed["read"], 0)
+        self.assertIsNotNone(db.get_price_sqm("dev", "pending"))
+        self.assertIsNone(self._conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE dev_slug='dev'"
+        ).fetchone()[0])
+
+    def test_improve_price_path_applies_pending_receipt(self):
+        pdf = self._root / "improve.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("improve", str(pdf))
+        doc = db.get_document_by_drive_id("dev", "improve")
+        self.assertTrue(document_reads.reserve(doc))
+        result = self._result()
+        with mock.patch.object(self.runner, "read_document", return_value=result):
+            outcome = improve_drip._read_price(self.runner, doc)
+        self.assertEqual(outcome, "stored")
+        self.assertIsNotNone(db.get_price_sqm("dev", "improve"))
+        self.assertIsNone(self._conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE dev_slug='dev'"
+        ).fetchone()[0])
 
     def test_a_reader_version_bump_selects_nothing(self):
         pdf = self._root / "lista.pdf"

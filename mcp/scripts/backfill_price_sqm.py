@@ -122,9 +122,9 @@ def parse_doc_types(raw) -> tuple[str, ...]:
 
 
 def list_price_documents(dev_slug: str | None = None,
-                         doc_types: tuple[str, ...] = DEFAULT_DOC_TYPES
-                         ) -> list[dict]:
-    """Every selected pricing document with an existing local_path.
+                         doc_types: tuple[str, ...] = DEFAULT_DOC_TYPES, *,
+                         include_missing: bool = False) -> list[dict]:
+    """Eligible pricing documents, optionally including cache misses for replay.
 
     Eligibility uses ``COALESCE(doc_type_override, doc_type) IN (...)`` and does
     not require ``text_path`` (image files and scans are included). By default
@@ -157,7 +157,7 @@ def list_price_documents(dev_slug: str | None = None,
     for row in rows:
         doc = dict(row)
         local_path = doc.get("local_path")
-        if not local_path or not Path(local_path).exists():
+        if not include_missing and (not local_path or not Path(local_path).exists()):
             continue
         docs.append(doc)
     return docs
@@ -218,16 +218,22 @@ def _store_result(dev: dict, doc: dict, result: dict, reader: str) -> None:
     """Store through the normal price/sqm path (current row + history)."""
     if not document_reads.current(doc):
         raise RuntimeError("Source changed during price reading")
-    slug = doc["dev_slug"]
-    drive_file_id = doc["drive_file_id"]
     result = dict(result)
-    # A currency the reader quoted from the document wins; the older
-    # extract_info currency only fills in when the reader's is inferred/unknown.
-    warning = price_sqm.apply_reader_currency(result, slug, drive_file_id)
+    warning = price_sqm.apply_reader_currency(result, doc["dev_slug"],
+                                               doc["drive_file_id"])
     result["reader"] = reader_label(reader)
     if warning:
-        log.warning(f"[{slug}] {warning}")
+        log.warning(f"[{doc['dev_slug']}] {warning}")
     sync.store_price_reading(dev, doc, result)
+
+
+def _store_pending_result(dev: dict, doc: dict, result: dict,
+                          reader: str) -> dict | None:
+    """Persist a parsed result before atomically applying its catalog view."""
+    prepared = dict(result, reader=reader_label(reader))
+    if not document_reads.save_pending(doc, prepared):
+        raise RuntimeError("Could not persist pending price reading")
+    return sync._consume_read_receipt(dev, doc)
 
 
 def run_backfill(
@@ -239,14 +245,22 @@ def run_backfill(
     if reader not in READERS:
         raise ValueError(f"unsupported reader: {reader}")
     started_iso = datetime.now(timezone.utc).isoformat()
-    docs = list_price_documents(dev_slug, doc_types)
+    docs = list_price_documents(dev_slug, doc_types, include_missing=True)
     selected: list[dict] = []
     seen = set()
     skipped_resume = 0
     for doc in docs:
         if _is_already_read(doc, reader, force) or document_reads.key(doc) in seen:
-            document_reads.replay(doc)
+            dev = {
+                "slug": doc["dev_slug"],
+                "name": doc.get("dev_name") or doc["dev_slug"],
+                "zone": doc.get("dev_zone"),
+                "location": doc.get("dev_location"),
+            }
+            sync._replay_document(dev, doc)
             skipped_resume += 1
+            continue
+        if not doc.get("local_path") or not Path(doc["local_path"]).is_file():
             continue
         seen.add(document_reads.key(doc))
         selected.append(doc)
@@ -334,7 +348,8 @@ def run_backfill(
             "zone": doc.get("dev_zone"),
             "location": doc.get("dev_location"),
         }
-        _store_result(dev, doc, result, reader)
+        if _store_pending_result(dev, doc, result, reader) is None:
+            raise RuntimeError("Pending price reading was not applied")
         stats["stored"] += 1
         if price_sqm._has_any_value(result.get("price_per_sqm") or {}):
             stats["with_priced_units"] += 1

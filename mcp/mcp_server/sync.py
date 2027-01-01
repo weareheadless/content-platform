@@ -468,11 +468,10 @@ def _apply_price_result(dev: dict, doc: dict, result: dict, conn) -> dict | None
         return None
 
     pps = {k: v for k, v in (result.get("price_per_sqm") or {}).items() if v and v > 0}
-    if pps:
-        warning = price_sqm.apply_reader_currency(result, slug, doc["drive_file_id"])
-        if warning:
-            log.warning(f"[{slug}] {warning}")
-    else:
+    warning = price_sqm.apply_reader_currency(result, slug, doc["drive_file_id"])
+    if warning:
+        log.warning(f"[{slug}] {warning}")
+    if not pps:
         src_text = Path(text_path).read_text(encoding="utf-8", errors="ignore") if has_text else ""
         if not (price_sqm._text_has_price_markers(src_text)
                 and price_sqm._text_has_size_markers(src_text)):

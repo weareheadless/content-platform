@@ -320,7 +320,8 @@ def _read_price(runner, doc: dict) -> str:
         return "provider_failure"
     dev = {"slug": doc["dev_slug"], "name": doc.get("dev_name") or doc["dev_slug"],
            "zone": doc.get("dev_zone"), "location": doc.get("dev_location")}
-    runner._store_result(dev, doc, result, "text")
+    if runner._store_pending_result(dev, doc, result, "text") is None:
+        raise RuntimeError("Pending price reading was not applied")
     has_prices = price_sqm._has_any_value(result.get("price_per_sqm") or {})
     return "stored" if has_prices else "stored_no_prices"
 

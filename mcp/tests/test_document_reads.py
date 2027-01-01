@@ -510,6 +510,40 @@ class DocumentReadTests(unittest.TestCase):
         reads.replay(target)
         self.assertIsNone(reads.matching_extraction(target))
 
+    def test_narrative_replay_prefers_own_archive_and_holds_disagreeing_donors(self):
+        def archive(fid, facts, model="fixture", reader="v1"):
+            self.conn.execute(
+                """INSERT INTO extraction_versions
+                   (dev_slug,drive_file_id,doc_type,document_hash,data_json,model,
+                    extractor_version,created_at)
+                   VALUES('dev',?,'brochure','one',?,?,?,'now')""",
+                (fid, json.dumps({"facts": facts}), model, reader))
+            self.conn.commit()
+
+        own = self.doc("a")
+        self.doc("b")
+        target = self.doc("target")
+        exact = {"units": 4, "amenities": ["pool"]}
+        archive("a", exact, "own-model", "reader-3")
+        archive("b", {"units": 9, "amenities": ["pool"]})
+        archive("b", {"units": 4}, "source_rules", "source_rules")
+        with patch.object(sync, "_do_llm_extraction",
+                          side_effect=AssertionError("replay must not call reader")):
+            self.assertEqual(sync.read_new_document({"slug": "dev"}, own), (False, None))
+            self.assertEqual(sync.read_new_document({"slug": "dev"}, target), (False, None))
+        saved = reads.matching_extraction(own)
+        self.assertEqual(saved["data"], {"facts": exact})
+        self.assertEqual((saved["model"], saved["extractor_version"]), ("own-model", "reader-3"))
+        self.assertIsNone(reads.matching_extraction(target))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM document_read_requests").fetchone()[0], 0)
+
+        # An older conflicting reading of the same donor is history. The
+        # still-current payload can be reused independent of JSON key order.
+        archive("b", {"amenities": ["pool"], "units": 4}, reader="v2")
+        self.assertFalse(reads.claim(target))
+        self.assertEqual(reads.matching_extraction(target)["data"], {"facts": exact})
+
     def test_scoped_timestamps_and_no_identity(self):
         doc = self.doc(digest=None)
         self.assertTrue(reads.claim(doc))

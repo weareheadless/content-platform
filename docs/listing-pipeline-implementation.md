@@ -13,20 +13,20 @@ paths. Use a private database copy for replay and fake providers for tests.
 Keep the live catalog read-only. This plan authorizes no purchases, live jobs,
 schema changes, consumer writes, publication, restart or merge. Wix stays held.
 
-### Next implementation task — #27
+### Saved-evidence recovery — #27
 
-1. Start with the 51 saved recovery candidates identified on January 1.
-   Reconcile the current count against the pinned population. Trace one
-   unapplied answer saved by `scripts/stage_susi_details.py` against the
-   normal `mcp_server/sync.py` and catalog eligibility checks. Inspect saved
-   artifacts offline; `recover()` can request paid completions.
-   A candidate may already be replayed or legitimately held.
-2. For an eligible answer lost in transit, write a failing isolated regression,
-   fix the shared path and run it twice. Require identical projected facts,
-   quotes, known pages and source identity, zero reader/provider calls and
-   no new charge. Test a remap, changed bytes and private or retired evidence:
-   none may supply current facts. If the hold is correct, record its reason
-   and move to the next candidate. Never loosen a check to increase coverage.
+1. The 51 pinned candidates and three control candidates have been replayed
+   twice in isolation through normal sync. In this candidate-only replay,
+   pinned properties with quoted bilingual details went from 1/73 to 32/73,
+   and controls went from 0/5 to 2/5. No reader or provider calls and no
+   accounting changes. This is a narrower replay than the cohort measurement
+   below. Inspect saved artifacts offline; `recover()` can request paid
+   completions.
+2. Keep the same verification for new candidates: exercise the failure in
+   isolation, fix the shared path and replay twice with identical facts,
+   quotes, known pages and source identity. Test changed bytes, private and
+   retired sources, and removal after a complete scan of a new mapping.
+   Record the reason for each valid hold.
 3. Match original bytes before OCR or compression; native Workspace needs
    the same Drive ID and exact modification time. Verify public role, mapping
    revision, scope and quote support. The LLM interprets meaning; code verifies
@@ -39,6 +39,13 @@ schema changes, consumer writes, publication, restart or merge. Wix stays held.
    pinned baseline: 34/73, 1/73, 2/73; isolated replay: 54/73, 38/73, 5/73.
    Controls: 3/5 with details, 0/5 complete after replay. Check expected holds
    individually. A difference inventory alone cannot establish semantic accuracy.
+5. Of 938 cohort and control sources without indexed text, 632 have bound
+   visual reviews (photos, renders or construction), 293 are reviewed floor
+   plans without verified text, and 13 are PDFs whose verified original text
+   was recovered offline across nine properties. Use those excerpts for
+   future review; a readable original without a scoped interpretation does
+   not establish an approved fact. Keep the floor-plan and interpretation
+   gaps visible.
 
 ### Independent checks to continue while any case is held
 
@@ -62,8 +69,10 @@ schema changes, consumer writes, publication, restart or merge. Wix stays held.
   Stored baseline 64/75; isolated corrections 67/75; required 72/75.
   Three withdrawn Sonni cases and five Cocay Óox/Xacté promotional references
   remain misses. Keep all 75, references and threshold fixed. Leave #28 open
-  and continue #26/#27. Revisit misses on new evidence or explicit policy
-  direction. Never substitute an offer to pass the benchmark.
+  and continue #26/#27. Even three newly evidenced Sonni matches would reach
+  only 70/75 if the five promotional references still conflict with policy.
+  Revisit those references on new matching evidence or explicit direction
+  on the acceptance metric. Never substitute an offer to pass the benchmark.
 
 ### Verification and handoff
 
