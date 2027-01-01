@@ -218,12 +218,26 @@ def _classify_once(doc, budget, *, new_folder=None):
     result = budget.classify(path, raw)
     if not result or not path.is_file() or path.read_bytes() != raw:
         return None
-    if new_folder is None:
-        live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
-        if (not live or not db.public_source(live) or db.remap_pending(doc["dev_slug"])
-                or any(live[k] != doc[k] for k in ("id", "md5", "local_path"))):
-            return None
     return result
+
+
+def _attach_caption(doc, root, result, real_estate):
+    """Compare the source and write both classification fields under one lock."""
+    slug = doc["dev_slug"]
+    with db.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        live = db.get_document_by_drive_id(slug, doc["drive_file_id"])
+        dev = db.get_development(slug)
+        if (not dev or dev.get("drive_folder_id") != root or db.remap_pending(slug)
+                or not live or not db.public_source(live)
+                or any(live[k] != doc[k] for k in (
+                    "id", "md5", "local_path", "caption", "caption_category", "is_real_estate"))):
+            return False
+        conn.execute(
+            "UPDATE documents SET caption=?, caption_category=?, is_real_estate=? WHERE id=?",
+            (result["caption"], result["category"], int(real_estate), live["id"]),
+        )
+        return True
 
 
 def caption_development_images(slug: str, *, max_images: int | None = None) -> int:
@@ -247,6 +261,7 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
     budget = _CaptionBudget(caption_limit)
     captioned = 0
     flagged_non_re = False
+    root = (db.get_development(slug) or {}).get("drive_folder_id")
     for doc in db.get_documents(slug):
         if budget.remaining <= 0:
             break
@@ -263,7 +278,9 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
         # cleans up images captioned by older code that didn't flag them.
         if doc.get("caption") and _caption_is_non_real_estate(doc["caption"]):
             if doc.get("is_real_estate", 1) != 0:
-                db.update_document_real_estate(slug, doc["drive_file_id"], False)
+                cached = {"caption": doc["caption"], "category": doc.get("caption_category")}
+                if not _attach_caption(doc, root, cached, False):
+                    continue
                 flagged_non_re = True
                 log.info(f"[{slug}] flagged non-real-estate (caption) {doc.get('drive_name')}")
             continue
@@ -273,7 +290,9 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
                     "caption": doc.get("caption"),
                     "is_real_estate": False,
                 })):
-            db.update_document_real_estate(slug, doc["drive_file_id"], True)
+            cached = {"caption": doc["caption"], "category": doc.get("caption_category")}
+            if not _attach_caption(doc, root, cached, True):
+                continue
             log.info(
                 f"[{slug}] restored property photo from room caption "
                 f"{doc.get('drive_name')}"
@@ -283,15 +302,14 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
             continue
         result = _classify_once(doc, budget=budget)
         if result:
-            db.update_document_caption(
-                slug, doc["drive_file_id"], result["category"], result["caption"]
-            )
+            real_estate = is_real_estate_image(result)
+            if not _attach_caption(doc, root, result, real_estate):
+                continue
             captioned += 1
             log.info(f"[{slug}] captioned {doc.get('drive_name')}: {result['caption']}")
             # Flag non-real-estate images (event/person/logo) so they're
             # excluded from the gallery and trigger the better-image fallback.
-            if not is_real_estate_image(result):
-                db.update_document_real_estate(slug, doc["drive_file_id"], False)
+            if not real_estate:
                 flagged_non_re = True
                 log.info(f"[{slug}] flagged non-real-estate {doc.get('drive_name')}")
 
@@ -372,6 +390,18 @@ def _folder_of(path: str) -> str:
     if not p:
         return ""
     return p.split("/", 1)[0]
+
+
+def _attach_fallback(doc, root):
+    slug = doc["dev_slug"]
+    with db.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        dev = db.get_development(slug)
+        if (not dev or dev.get("drive_folder_id") != root or db.remap_pending(slug)
+                or db.get_document_by_drive_id(slug, doc["drive_file_id"])):
+            return False
+        db.upsert_document(doc)
+        return True
 
 
 def find_better_images(slug: str, max_to_try: int = 12) -> int:
@@ -487,12 +517,7 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
                 if not is_real_estate_image(cls):
                     log.info(f"[{slug}] fallback: rejected non-real-estate {f.get('name')} (folder '{folder}')")
                     continue
-                current_dev = db.get_development(slug)
-                if (not current_dev or current_dev.get("drive_folder_id") != root
-                        or db.remap_pending(slug)
-                        or db.get_document_by_drive_id(slug, file_id)):
-                    continue
-                db.upsert_document({
+                if not _attach_fallback({
                     "dev_slug": slug,
                     "drive_file_id": file_id,
                     "drive_name": f.get("name"),
@@ -511,7 +536,8 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
                     "caption_category": (cls or {}).get("category"),
                     "is_real_estate": 1,
                     "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                })
+                }, root):
+                    continue
                 added += 1
                 log.info(f"[{slug}] fallback: added real-estate image {f.get('name')} (folder '{folder}')")
             except Exception as e:

@@ -179,6 +179,19 @@ class CaptionFallbackTests(unittest.TestCase):
         classify.assert_called_once()
         self.assertEqual(self.conn.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
 
+    def test_fallback_holds_writer_lock_between_final_check_and_insert(self):
+        original = db.upsert_document
+        def insert(doc):
+            with sqlite3.connect(self.root / "catalog.db", timeout=0) as other:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    other.execute("UPDATE developments SET drive_folder_id='changed'")
+            original(doc)
+
+        result = {"category": "exterior", "caption": "Pool", "is_real_estate": True}
+        with mock.patch.object(db, "upsert_document", side_effect=insert):
+            self.assertEqual(self.run_fallback(lambda *a, **kw: result), 1)
+        self.assertEqual(db.get_document_by_drive_id("dev", "photo-1")["caption"], "Pool")
+
     def test_changed_root_during_classification_prevents_attachment(self):
         def classify(*_args, **_kwargs):
             self.conn.execute(
@@ -191,3 +204,45 @@ class CaptionFallbackTests(unittest.TestCase):
 
         self.assertEqual(self.run_fallback(classify), 0)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
+
+    def test_stale_cached_event_caption_does_not_flag_replacement(self):
+        image = self.root / "replacement.jpg"
+        image.write_bytes(b"new property image bytes")
+        replacement_md5 = hashlib.md5(image.read_bytes()).hexdigest()
+        db.upsert_document({
+            "dev_slug": "dev",
+            "drive_file_id": "photo-1",
+            "drive_name": "replacement.jpg",
+            "doc_type": "photo",
+            "mime_type": "image/jpeg",
+            "md5": replacement_md5,
+            "local_path": str(image),
+            "caption": "Valid property caption",
+            "caption_category": "interior",
+            "is_real_estate": True,
+        })
+        replacement = db.get_document_by_drive_id("dev", "photo-1")
+        stale = dict(
+            replacement,
+            md5=self.file["md5Checksum"],
+            local_path=str(self.root / "old-event.jpg"),
+            caption="Person speaking at an event",
+            caption_category="other",
+            is_real_estate=1,
+        )
+        classify = mock.Mock()
+        with mock.patch.object(config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(db, "get_documents", return_value=[stale]), \
+             mock.patch.object(image_caption, "classify_image", classify), \
+             mock.patch.object(image_caption, "find_better_images") as fallback:
+            count = image_caption.caption_development_images("dev")
+
+        current = db.get_document_by_drive_id("dev", "photo-1")
+        self.assertEqual(count, 0)
+        self.assertEqual(current["md5"], replacement_md5)
+        self.assertEqual(current["caption"], "Valid property caption")
+        self.assertEqual(current["caption_category"], "interior")
+        self.assertEqual(current["is_real_estate"], 1)
+        classify.assert_not_called()
+        fallback.assert_not_called()

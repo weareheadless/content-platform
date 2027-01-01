@@ -111,10 +111,6 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
     non-real-estate images so they're excluded from the gallery (Alux 33 case:
     event photos were captioned but stayed in the gallery)."""
 
-    def _img_doc(self, fid, name, caption=None):
-        return {"drive_file_id": fid, "drive_name": name,
-                "local_path": f"/tmp/{fid}.webp", "caption": caption}
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -215,6 +211,58 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
             db.get_document_by_drive_id("test-dev", "b-untouched")["caption"]
         )
 
+    def test_concurrent_caption_update_survives_non_real_estate_callback(self):
+        self._insert_local_image("concurrent-caption")
+
+        def classify(_path, **_kwargs):
+            db.update_document_caption(
+                "test-dev", "concurrent-caption", "interior", "Concurrent room caption"
+            )
+            db.update_document_real_estate("test-dev", "concurrent-caption", True)
+            return {
+                "category": "other",
+                "caption": "Unrelated event image",
+                "is_real_estate": False,
+            }
+
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", side_effect=classify):
+            count = image_caption.caption_development_images("test-dev")
+
+        current = db.get_document_by_drive_id("test-dev", "concurrent-caption")
+        self.assertEqual(count, 0)
+        self.assertEqual(current["caption"], "Concurrent room caption")
+        self.assertEqual(current["caption_category"], "interior")
+        self.assertEqual(current["is_real_estate"], 1)
+
+    def test_development_root_change_during_callback_prevents_caption_attachment(self):
+        self._insert_local_image("root-changed")
+
+        def classify(_path, **_kwargs):
+            self.conn.execute(
+                "UPDATE developments SET drive_folder_id='new-root' WHERE slug='test-dev'"
+            )
+            self.conn.commit()
+            return {
+                "category": "other",
+                "caption": "Event photo",
+                "is_real_estate": False,
+            }
+
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", side_effect=classify):
+            count = image_caption.caption_development_images("test-dev")
+
+        current = db.get_document_by_drive_id("test-dev", "root-changed")
+        self.assertEqual(count, 0)
+        self.assertIsNone(current["caption"])
+        self.assertIsNone(current["caption_category"])
+        self.assertNotEqual(current["is_real_estate"], 0)
+
     def test_successful_classification_attaches_caption(self):
         self._insert_local_image("success")
         result = {"category": "interior", "caption": "Bright living room",
@@ -281,66 +329,54 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
 
     def test_flags_non_real_estate_image(self):
         slug = "test-dev"
-        docs = [self._img_doc("e1", "DSC07617.JPG")]
+        self._insert_local_image("e1")
         with mock.patch.object(image_caption, "config") as mcfg, \
-             mock.patch.object(image_caption.db, "get_documents",
-                               return_value=docs), \
              mock.patch.object(image_caption, "_classify_once",
                                return_value={"category": "other",
                                              "caption": "Man speaking into microphone at outdoor event",
                                              "is_real_estate": True}), \
-             mock.patch.object(image_caption.db, "update_document_caption") as upcap, \
-             mock.patch.object(image_caption.db, "update_document_real_estate") as upre, \
              mock.patch.object(image_caption, "find_better_images",
                                return_value=0) as fbi:
             mcfg.IMAGE_CAPTION_ENABLED = True
             mcfg.IMAGE_CAPTION_MAX = 10
             n = image_caption.caption_development_images(slug)
         self.assertEqual(n, 1)
-        upcap.assert_called_once()
-        # The event photo must be flagged non-real-estate.
-        upre.assert_called_once_with(slug, "e1", False)
+        saved = db.get_document_by_drive_id(slug, "e1")
+        self.assertEqual(saved["caption_category"], "other")
+        self.assertEqual(saved["is_real_estate"], 0)
         fbi.assert_called_once()
 
     def test_keeps_real_estate_image(self):
         slug = "test-dev"
-        docs = [self._img_doc("p1", "pool.jpg")]
+        self._insert_local_image("p1")
         with mock.patch.object(image_caption, "config") as mcfg, \
-             mock.patch.object(image_caption.db, "get_documents",
-                               return_value=docs), \
              mock.patch.object(image_caption, "_classify_once",
                                return_value={"category": "amenity",
                                              "caption": "Rooftop pool with ocean view",
                                              "is_real_estate": True}), \
-             mock.patch.object(image_caption.db, "update_document_caption") as upcap, \
-             mock.patch.object(image_caption.db, "update_document_real_estate") as upre, \
              mock.patch.object(image_caption, "find_better_images") as fbi:
             mcfg.IMAGE_CAPTION_ENABLED = True
             mcfg.IMAGE_CAPTION_MAX = 10
             n = image_caption.caption_development_images(slug)
         self.assertEqual(n, 1)
-        upcap.assert_called_once()
-        # Real-estate image is NOT flagged.
-        upre.assert_not_called()
+        saved = db.get_document_by_drive_id(slug, "p1")
+        self.assertEqual(saved["caption"], "Rooftop pool with ocean view")
+        self.assertEqual(saved["is_real_estate"], 1)
         fbi.assert_not_called()
 
     def test_restores_a_room_photo_misflagged_non_real_estate(self):
         slug = "test-dev"
-        doc = {
-            **self._img_doc("bath-1", "IMG_9150.jpg", "Staged bathroom with black vessel sink"),
-            "caption_category": "showroom", "is_real_estate": 0,
-        }
-        updated = {**doc, "is_real_estate": 1}
+        self._insert_local_image("bath-1")
+        db.update_document_caption(slug, "bath-1", "showroom", "Staged bathroom with black vessel sink")
+        db.update_document_real_estate(slug, "bath-1", False)
         with mock.patch.object(image_caption, "config") as mcfg, \
-             mock.patch.object(image_caption.db, "get_documents", side_effect=[[doc], [updated]]), \
-             mock.patch.object(image_caption.db, "update_document_real_estate") as update_real_estate, \
              mock.patch.object(image_caption, "classify_image") as classify, \
              mock.patch.object(image_caption, "find_better_images") as fallback:
             mcfg.IMAGE_CAPTION_ENABLED = True
             mcfg.IMAGE_CAPTION_MAX = 10
             count = image_caption.caption_development_images(slug)
         self.assertEqual(count, 0)
-        update_real_estate.assert_called_once_with(slug, "bath-1", True)
+        self.assertEqual(db.get_document_by_drive_id(slug, "bath-1")["is_real_estate"], 1)
         classify.assert_not_called()
         fallback.assert_not_called()
 
@@ -389,7 +425,7 @@ class FindBetterImagesTest(unittest.TestCase):
                                side_effect=lambda p, **kw: {"category": "amenity",
                                                       "caption": "pool",
                                                       "is_real_estate": True}), \
-             mock.patch.object(image_caption.db, "upsert_document") as upsert:
+             mock.patch.object(image_caption, "_attach_fallback", return_value=True) as upsert:
             added = image_caption.find_better_images(slug)
 
         self.assertEqual(added, 2)
