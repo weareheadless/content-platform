@@ -6,6 +6,20 @@ in order. Check the branch and actual implementation before assuming a feature
 exists. Trace one property through both languages, fix the first failing step,
 then repeat the trace and expand to the fixed cohort.
 
+## Before writing listing code
+
+**Does the decision require understanding what a source says?** If yes, use
+the existing LLM reader or reviewer. Code may verify evidence and apply
+explicit policy to structured facts. Reject any change that guesses meaning
+with regexes, keyword lists, table positions or fallback parsers. See
+[the decision rule](docs/listing-pipeline-implementation.md#4-preserve-meaning-through-review).
+
+Show the failure on a sanitized example. Fix the first failing step in place.
+Explain why a simpler change would fail and remove any path the fix replaces.
+Never add a model pass or buy another reading to work around a bad result.
+
+## Operating constraints
+
 - Keep general ingestion, automatic publication and consumer writes paused until
   explicit owner release. Recovery is draft-only. A ticket, scheduled command,
   budget or passing test grants no permission to spend, restart or publish.
