@@ -284,6 +284,23 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(stage.completion(self.root, self.conn, "example", "read",
                                           [{"content": "changed"}], "version"), "saved")
 
+    def test_legacy_answer_needs_version_and_role_stamped_evidence(self):
+        purpose = "susi_detail_read"
+        key = stage.digest(["example", purpose, "version"])
+        source = dict(drive_file_id="sheet", md5="version", kind="brochure")
+        stage.save(self.root / (key + ".json"), {"answer": "{}"})
+        with self.assertRaises(stage.MissingReading):
+            stage.completion(self.root, self.conn, "example", purpose, [], "version", source=source)
+        detail = dict(en="lift", es="elevador", kind="shared", source_quote="Elevador")
+        stage.save(self.root / "result-old.json", dict(slug="example", sources=[
+            dict(source, details=[detail], ask=None)]))
+        result = stage.completion(self.root, self.conn, "example", purpose, [], "version", source=source)
+        self.assertEqual(json.loads(result)["property_details"], [detail])
+        with self.assertRaises(stage.MissingReading):
+            stage.completion(self.root, self.conn, "example", purpose, [], "version",
+                             source=dict(source, kind="technical_specs"))
+        self.client.post.assert_not_called()
+
     def linked_item(self):
         self.conn.execute("CREATE TABLE wix_links(item_id,dev_slug,collection_id,link_state,site_id)")
         self.conn.execute("INSERT INTO wix_links VALUES('i','example','Listings','linked',?)",

@@ -89,6 +89,27 @@ def check_budget(conn, *, owner_approved=False):
         raise BudgetStop("Stopped after consecutive empty or truncated Luna answers")
 
 
+def saved_document_evidence(roots, slug, source):
+    """Recover legacy detail answers only from results with an explicit source role."""
+    fields = ("drive_file_id", "md5", "kind")
+    identity = tuple(source.get(key) for key in fields)
+    candidates = set()
+    for directory in roots:
+        for path in directory.glob("result-*.json"):
+            record = json.loads(path.read_text())
+            if record.get("slug") != slug:
+                continue
+            for row in record.get("sources") or []:
+                if (tuple(row.get(key) for key in fields) == identity
+                        and isinstance(row.get("details"), list)):
+                    candidates.add(json.dumps(
+                        {"property_details": row["details"], "resale_ask": row.get("ask")},
+                        ensure_ascii=False, sort_keys=True))
+    if len(candidates) > 1:
+        raise MissingReading(f"{slug}: conflicting saved document interpretations")
+    return next(iter(candidates), None)
+
+
 def completion(root, conn, slug, purpose, messages, version=None, *, owner_approved=False,
                source=None):
     key = digest([slug, purpose, version or messages])
@@ -96,6 +117,8 @@ def completion(root, conn, slug, purpose, messages, version=None, *, owner_appro
     READ_CACHE.mkdir(parents=True, exist_ok=True)
     roots = list(dict.fromkeys([root, READ_CACHE, *sorted(READ_CACHE.parent.glob("susi-recovery-*"))]))
     prefixes = ("", "sol-", "luna-") if version else ("luna-", "sol-", "")
+    source_bound = version and source is not None
+    incompatible_cache = False
     for directory in roots:
         for prefix in prefixes:
             cached = directory / (prefix + key + ".json")
@@ -107,11 +130,24 @@ def completion(root, conn, slug, purpose, messages, version=None, *, owner_appro
                     or any(record.get(k) not in (None, v) for k, v in (
                         ("md5", version), ("slug", slug), ("purpose", purpose)))):
                 raise MissingReading(f"{slug}: cache identity mismatch for {key}")
+            if source_bound and any(record.get(k) != value for k, value in (
+                ("drive_file_id", source["drive_file_id"]), ("kind", source["kind"]),
+                ("slug", slug), ("md5", version), ("purpose", purpose),
+            )):
+                incompatible_cache = True
+                continue
             if version:
                 document_reads.recovery_marker(READ_CACHE, version).touch(exist_ok=True)
                 if directory != READ_CACHE:
                     save(READ_CACHE / (key + ".json"), record)
             return record["answer"]
+    if source_bound:
+        saved = saved_document_evidence(roots, slug, source)
+        if saved is not None:
+            document_reads.recovery_marker(READ_CACHE, version).touch(exist_ok=True)
+            return saved
+        if incompatible_cache:
+            raise MissingReading(f"{slug}: saved answer lacks matching source role for {key}")
     if empty_answer(conn, key):
         raise EmptyAnswer(key)
     if (conn.execute("SELECT 1 FROM model_calls WHERE ref=? LIMIT 1", (key,)).fetchone()
@@ -172,7 +208,10 @@ def completion(root, conn, slug, purpose, messages, version=None, *, owner_appro
         if empty_answer(conn, key):
             raise EmptyAnswer(key) from exc
         raise
-    save(path, dict(answer=answer, model=model, slug=slug, purpose=purpose, md5=version))
+    record = dict(answer=answer, model=model, slug=slug, purpose=purpose, md5=version)
+    if source_bound:
+        record.update(drive_file_id=source["drive_file_id"], kind=source["kind"])
+    save(path, record)
     if reserved:
         pending.unlink()
     check_budget(conn, owner_approved=owner_approved)
