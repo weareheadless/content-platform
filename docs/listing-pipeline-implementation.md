@@ -98,6 +98,21 @@ extraction. Keep it off during recovery. Use saved source evidence first.
 
 ### January 1 handoff
 
+- **Photo review (#26).** `088a987`, `af8ce22` and `d232f65` recheck
+  source state under a writer lock before attaching captions or exposing
+  media. A second connection corrected a caption during a simulated read.
+  The first attachment and a retry with the refreshed document both
+  preserved the correction. The saved review prevented a second call.
+- **Technical evidence (#27).** All five technical PDFs matched their
+  original checksums. Two simulated sync and draft passes preserved the
+  metric totals for Paravian A101 (43.04 m²), Namaste A101 (161.1 m²)
+  and Sole Blu B512 (121.86 m²) without changing accounting. Keep the
+  disputed conversions and Namaste's 7.77 m² component gap unresolved.
+  Aurora's two PDFs support individual layouts only. Villas Iich page 10
+  and the two separate drawings disagree on the upper floor. Simulating
+  acceptance of those drawings cleared preflight despite the conflict;
+  keep both held. Distrito Zen page 3 identifies Zen Gardens as the larger
+  development. Check scope before attributing any amenities to the project.
 - **Photo charges (#26).** `9787793` counts classifier attempts, including
   timeouts, against the same development limit across primary and fallback
   photos. On a private database copy, initialization protected 34,494

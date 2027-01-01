@@ -191,6 +191,16 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
     def output():
         return dict(stats) if return_details else stats["processed"]
 
+    def observe_image(document, file):
+        from mcp_server import drip_vision
+        try:
+            drip_vision.observe(document, file)
+        except Exception:
+            stats["failed"] += 1
+            log.exception("[%s] image review deferred: %s", slug, file["id"])
+            return False
+        return True
+
     folder_id = dev.get("drive_folder_id")
     if not folder_id:
         return output()
@@ -257,8 +267,7 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
         if not change_detection.file_needs_processing(existing, f):
             if (existing and f.get("mimeType") in drive.IMAGE_MIMES
                     and not relevance_disputed and db.public_source(existing)):
-                from mcp_server import drip_vision
-                drip_vision.observe(existing, f)
+                observe_image(existing, f)
             continue  # unchanged
 
         mime = f.get("mimeType", "")
@@ -342,13 +351,8 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
                 sync._apply_delivery(dev, answer)
                 updated_document = db.get_document_by_drive_id(slug, file_id)
         if mime in drive.IMAGE_MIMES and eligible and db.public_source(updated_document):
-            from mcp_server import drip_vision
-            try:
-                drip_vision.observe(updated_document, f)
+            if observe_image(updated_document, f):
                 updated_document = db.get_document_by_drive_id(slug, file_id)
-            except Exception:
-                stats["failed"] += 1
-                log.exception("[%s] image review deferred: %s", slug, file_id)
         elif mime not in drive.IMAGE_MIMES:
             stats["non_image_processed"] += 1
         change_events.record_ingested_file(

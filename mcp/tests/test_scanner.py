@@ -360,6 +360,54 @@ class StaleDocumentSafetyTest(unittest.TestCase):
 
 
 class ScannerIngestEventTest(unittest.TestCase):
+    def test_unchanged_photo_observation_failure_does_not_starve_next_photo(self):
+        photos = [
+            {
+                "id": "photo-1", "name": "first.jpg", "path": "first.jpg",
+                "mimeType": "image/jpeg", "md5Checksum": "hash-1",
+            },
+            {
+                "id": "photo-2", "name": "second.jpg", "path": "second.jpg",
+                "mimeType": "image/jpeg", "md5Checksum": "hash-2",
+            },
+        ]
+        existing = {
+            photo["id"]: {
+                "dev_slug": "alpha",
+                "drive_file_id": photo["id"],
+                "drive_name": photo["name"],
+                "mime_type": photo["mimeType"],
+                "md5": photo["md5Checksum"],
+                "relevance": None,
+                "publicly_shareable": 1,
+            }
+            for photo in photos
+        }
+        snapshot = SimpleNamespace(status="complete", files=photos)
+
+        with mock.patch.object(scanner, "_structure_plan",
+                              return_value={"sub_developments": []}), \
+             mock.patch.object(scanner.classifier, "classify_documents",
+                               side_effect=lambda files: files), \
+             mock.patch.object(scanner.classifier, "select_files_for_download",
+                               side_effect=lambda files, **kwargs: files), \
+             mock.patch.object(scanner.db, "get_document_by_drive_id",
+                               side_effect=lambda _slug, file_id: existing[file_id]), \
+             mock.patch("mcp_server.drip_vision.observe", side_effect=[
+                 RuntimeError("Stale photo source"), None,
+             ]) as observe:
+            stats = scanner.process_new_files(
+                {"slug": "alpha", "drive_folder_id": "folder"},
+                snapshot,
+                return_details=True,
+            )
+
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(
+            [call.args[1]["id"] for call in observe.call_args_list],
+            ["photo-1", "photo-2"],
+        )
+
     def test_parent_content_subfolder_is_ingested_and_event_emits_after_upsert(self):
         with tempfile.NamedTemporaryFile(suffix=".pdf") as source:
             file_meta = {

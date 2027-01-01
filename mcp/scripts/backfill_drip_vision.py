@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--limit", type=int)
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
     if db._running_under_tests():
         raise RuntimeError("Not available in tests")
     conn = db.get_conn()
@@ -42,7 +44,7 @@ def main():
     attempts = holds = 0
     last_report = (None, None)
     for doc in rows:
-        if args.limit and attempts >= args.limit:
+        if args.limit is not None and attempts >= args.limit:
             break
         attempts += 1
         try:
