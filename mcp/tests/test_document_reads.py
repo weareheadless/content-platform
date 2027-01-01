@@ -826,6 +826,68 @@ class DocumentReadTests(unittest.TestCase):
         reads.replay(target)
         self.assertIsNone(reads.matching_extraction(target))
 
+    def test_developer_narrative_donor_cannot_restore_listing_alias(self):
+        donor = self.doc("company-portfolio")
+        target = self.doc("listing-copy")
+        self.conn.execute(
+            "UPDATE documents SET relevance='developer' WHERE drive_file_id=?",
+            (donor["drive_file_id"],),
+        )
+        developer_data = {"company": "Developer profile", "projects": ["Other project"]}
+        self.conn.execute(
+            """INSERT INTO extraction_versions
+               (dev_slug,drive_file_id,doc_type,document_hash,data_json,model,
+                extractor_version,created_at)
+               VALUES('dev','company-portfolio','brochure','one',?,'fixture','v1','now')""",
+            (json.dumps(developer_data),),
+        )
+        self.conn.commit()
+
+        # The existing archive protects these bytes even when its scope
+        # makes it ineligible to restore this listing's brochure.
+        self.assertFalse(reads.claim(target))
+        self.assertIsNone(reads.matching_extraction(target))
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM document_read_requests").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM extraction_versions").fetchone()[0],
+            1,
+        )
+
+        # The live recipient verdict wins over the caller's stale snapshot.
+        db.update_document_relevance("dev", "listing-copy", "developer")
+        self.assertFalse(reads.claim(target))
+        self.assertEqual(reads.matching_extraction(target)["data"], developer_data)
+        self.conn.execute("DELETE FROM extracted WHERE drive_file_id='listing-copy'")
+        self.conn.commit()
+        db.update_document_relevance("dev", "listing-copy", "listing")
+
+        # A public listing-role sibling with identical bytes remains a valid
+        # donor, and replay still makes no reader reservation.
+        self.doc("listing-sibling")
+        db.update_document_relevance("dev", "listing-sibling", "listing")
+        listing_data = {"property_details": [{"en": "Pool", "es": "Alberca"}]}
+        self.conn.execute(
+            """INSERT INTO extraction_versions
+               (dev_slug,drive_file_id,doc_type,document_hash,data_json,model,
+                extractor_version,created_at)
+               VALUES('dev','listing-sibling','brochure','one',?,'fixture','v2','later')""",
+            (json.dumps(listing_data),),
+        )
+        self.conn.commit()
+        self.assertFalse(reads.claim(target))
+        self.assertEqual(reads.matching_extraction(target)["data"], listing_data)
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM document_read_requests").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM extraction_versions").fetchone()[0],
+            2,
+        )
+
     def test_narrative_replay_prefers_own_archive_and_holds_disagreeing_donors(self):
         def archive(fid, facts, model="fixture", reader="v1"):
             self.conn.execute(

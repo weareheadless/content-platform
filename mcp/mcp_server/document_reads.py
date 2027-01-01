@@ -384,6 +384,7 @@ def replay(doc):
         if not current(doc):
             return
         archive_id = fid
+        recipient_is_developer = False
         if role in PRICE_TYPES:
             row = cached_price(conn, doc)
             if not row or not row["type_ranges_json"]:
@@ -394,6 +395,11 @@ def replay(doc):
                                     {k: row[col] for k, col in db.UNIT_TYPE_TO_COL.items()},
                                     row["notes"], digest, row["size_m2_min"], row["size_m2_max"],
                                     row["type_ranges_json"], row["units_json"], commit=False)
+        else:
+            live = db.get_document_by_drive_id(slug, fid)
+            recipient_is_developer = (
+                str(live.get("relevance") or "").strip().lower() == "developer"
+            )
         candidates = conn.execute(
             """SELECT drive_file_id, data_json, model, created_at, extractor_version
                  FROM extraction_versions
@@ -407,10 +413,12 @@ def replay(doc):
                          AND coalesce(nullif(donor.doc_type_override,''), donor.doc_type)=extraction_versions.doc_type
                          AND donor.publicly_shareable=1
                          AND coalesce(donor.is_real_estate,1) != 0
-                         AND coalesce(donor.relevance,'') NOT IN ('mismatch','review'))))
+                         AND lower(trim(coalesce(donor.relevance,''))) NOT IN ('mismatch','review')
+                         AND (lower(trim(coalesce(donor.relevance,'')))='developer') = ?)))
                   AND coalesce(model,'') != 'source_rules'
                ORDER BY id DESC""", (slug, digest, role, archive_id,
-                                     bool(doc.get("md5")) and role not in PRICE_TYPES))
+                                     bool(doc.get("md5")) and role not in PRICE_TYPES,
+                                     recipient_is_developer))
         saved = candidates.fetchone()
         if saved is None:
             return
