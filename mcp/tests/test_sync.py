@@ -624,6 +624,22 @@ class DoLlmExtractionTest(_WithTempDb):
 
 
 class SyncDevelopmentTest(_WithTempDb):
+    def test_dry_run_honors_image_caption_limit(self):
+        self._insert_dev()
+        for fid in ("photo-1", "photo-2"):
+            self._insert_doc("test-dev", fid, "other", mime_type="image/jpeg")
+        dev = db.get_development("test-dev")
+
+        with mock.patch.object(config, "IMAGE_CAPTION_MAX", 5):
+            unlimited = sync.sync_development(dev, dry_run=True)
+            zero = sync.sync_development(dev, dry_run=True, image_caption_limit=0)
+            one = sync.sync_development(dev, dry_run=True, image_caption_limit=1)
+
+        self.assertEqual(unlimited["captions"], 2)
+        self.assertEqual(zero["captions"], 0)
+        self.assertEqual(one["captions"], 1)
+        self.assertEqual(db.get_documents("test-dev")[0]["caption"], None)
+
     def test_availability_map_is_processed_by_forced_extraction(self):
         slug = "test-dev"
         self._insert_dev(delivery=None)

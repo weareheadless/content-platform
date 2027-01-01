@@ -760,8 +760,10 @@ def sync_development(dev: dict, dry_run: bool = False,
             log.info(f"[{slug}] captioned {n} images")
     else:
         n = 0
+        caption_limit = (config.IMAGE_CAPTION_MAX if image_caption_limit is None
+                         else max(0, image_caption_limit))
         for idoc in docs:
-            if n >= config.IMAGE_CAPTION_MAX:
+            if n >= caption_limit:
                 break
             if needs_image_caption(idoc):
                 n += 1

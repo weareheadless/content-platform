@@ -1708,6 +1708,18 @@ def init_db() -> None:
         conn.execute("ALTER TABLE documents ADD COLUMN caption TEXT")
     if "caption_category" not in doccols:
         conn.execute("ALTER TABLE documents ADD COLUMN caption_category TEXT")
+    # Legacy captions may represent paid vision reads before reservations existed.
+    # Preserve their original byte identity so deleting/replacing the source
+    # cannot make the same bytes eligible through a copied file ID.
+    conn.execute(
+        """INSERT OR IGNORE INTO document_read_requests
+           (content_key, dev_slug, drive_file_id, requested_at)
+           SELECT 'md5:' || md5, dev_slug, drive_file_id, ?
+             FROM documents
+            WHERE caption IS NOT NULL AND trim(caption) != ''
+              AND md5 IS NOT NULL AND trim(md5) != ''""",
+        (_now(),),
+    )
     # Real-estate flag: whether a vision-classified image is actually a
     # property photo (vs. a person, logo, event, document). Non-real-estate
     # images are excluded from the gallery and trigger a fallback to find

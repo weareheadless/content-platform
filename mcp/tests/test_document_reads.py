@@ -55,6 +55,55 @@ class DocumentReadTests(unittest.TestCase):
         for hold in (dict(relevance=" Review "), dict(relevance="mismatch"), dict(publicly_shareable=0)):
             self.assertFalse(sync.needs_image_caption(dict(photo, **hold)))
 
+    def test_init_seeds_legacy_caption_receipts_idempotently(self):
+        legacy = self.doc("legacy", "shared-bytes", role="other")
+        db.update_document_caption("dev", "legacy", "exterior", "Building exterior")
+        self.doc("existing", "existing-bytes", role="other")
+        db.update_document_caption("dev", "existing", "interior", "Bedroom")
+        self.doc("hashless", None, role="other")
+        db.update_document_caption("dev", "hashless", "exterior", "Facade")
+        self.doc("blank", "blank-bytes", role="other")
+        db.update_document_caption("dev", "blank", "other", "   ")
+        self.conn.execute(
+            """INSERT INTO document_read_requests
+               (content_key, dev_slug, drive_file_id, requested_at, pending_json)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("md5:existing-bytes", "original-owner", "original-file", "fixed-time", '{"kept":1}'),
+        )
+        self.conn.commit()
+
+        db.init_db()
+        db.init_db()
+        seeded = self.conn.execute(
+            "SELECT * FROM document_read_requests WHERE content_key='md5:shared-bytes'"
+        ).fetchone()
+        self.assertEqual((seeded["dev_slug"], seeded["drive_file_id"]),
+                         (legacy["dev_slug"], legacy["drive_file_id"]))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM document_read_requests WHERE content_key='md5:shared-bytes'"
+            ).fetchone()[0],
+            1,
+        )
+        preserved = self.conn.execute(
+            "SELECT dev_slug,drive_file_id,requested_at,pending_json "
+            "FROM document_read_requests WHERE content_key='md5:existing-bytes'"
+        ).fetchone()
+        self.assertEqual(tuple(preserved), (
+            "original-owner", "original-file", "fixed-time", '{"kept":1}',
+        ))
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM document_read_requests WHERE content_key='md5:blank-bytes'"
+        ).fetchone())
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM document_read_requests WHERE content_key='drive:hashless:2026-12-12'"
+        ).fetchone())
+
+        self.conn.execute("DELETE FROM documents WHERE dev_slug='dev' AND drive_file_id='legacy'")
+        self.conn.commit()
+        copied = self.doc("copied", "shared-bytes", role="other")
+        self.assertFalse(reads.reserve(copied))
+
     def test_interrupted_photo_review_blocks_copy_and_reclassified_source(self):
         from mcp_server import drip_vision
         path = self.root / "test.jpg"

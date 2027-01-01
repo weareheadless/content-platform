@@ -170,6 +170,9 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
         self._insert_local_image("a-held", publicly_shareable=False)
         self._insert_local_image("b-fails")
         self._insert_local_image("c-untouched", color=(78, 90, 123))
+        failed = db.get_document_by_drive_id("test-dev", "b-fails")
+        untouched = db.get_document_by_drive_id("test-dev", "c-untouched")
+        self.assertNotEqual(failed["md5"], untouched["md5"])
 
         with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
              mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \

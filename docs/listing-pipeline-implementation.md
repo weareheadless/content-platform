@@ -98,6 +98,20 @@ extraction. Keep it off during recovery. Use saved source evidence first.
 
 ### January 1 handoff
 
+- **Photo charges (#26).** `9787793` counts classifier attempts, including
+  timeouts, against the same development limit across primary and fallback
+  photos. On a private database copy, initialization protected 34,494
+  distinct original hashes from 38,283 existing captions. All 213
+  uncaptioned copies sharing those hashes were covered. A second initialization
+  preserved the count. These are precautionary holds, not evidence of spend.
+  No production migration ran. All 54 recovery candidates still replayed
+  twice with unchanged accounting.
+- **Plan review (#27).** The paired Aurora drawings print 231.13 m² for
+  Type E and 233.38 m² for Type G. One OCR result misread 231.13 as 234.13.
+  Simulated transcriptions replayed twice with a single detail per type.
+  Nine originals across Costa Celeste, Gobernador 28 and Studio34 yielded
+  no reliable area or bedroom labels. Keep missing bounds open.
+
 - **#26:** `9a3b4cb` applies saved maintenance receipts after a local store
   failure even when the local source cache is gone. In isolation, one
   simulated read produced a receipt and retry applied it with no second
