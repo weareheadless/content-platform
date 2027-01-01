@@ -73,18 +73,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--pending", action="store_true", help="list them and stop")
-    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
+
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be zero or greater")
 
     rows = pending()
     print(f"trusted pins without a formatted address: {len(rows)}")
-    if args.limit:
+    if args.limit is not None:
         rows = rows[: args.limit]
 
     if args.pending:
         for row in rows[:25]:
             print(f"  {row['slug']:28s} {row.get('location') or '?':18s} "
                   f"({row['gmaps_lat']:.5f}, {row['gmaps_lng']:.5f})")
+        return 0
+
+    if args.limit == 0:
+        print("limit is zero; nothing to process")
         return 0
 
     key = api_key()

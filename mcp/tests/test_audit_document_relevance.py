@@ -15,6 +15,27 @@ SPEC.loader.exec_module(audit)
 
 
 class AuditDocumentRelevanceTest(unittest.TestCase):
+    def test_cli_limits_apply_before_audit_or_removal(self):
+        for mode in ("--remove", "--paid-audit"):
+            with mock.patch.object(audit.db, "init_db") as init, \
+                    mock.patch.object(audit.db, "list_developments") as listing:
+                with mock.patch("sys.argv", ["audit", mode, "--limit", "0"]):
+                    audit.main()
+                with mock.patch("sys.argv", ["audit", mode, "--limit", "-1"]), \
+                        self.assertRaises(SystemExit):
+                    audit.main()
+                init.assert_not_called()
+                listing.assert_not_called()
+
+    def test_removal_limit_after_slug_filter(self):
+        devs = [{"slug": slug} for slug in ("a", "b", "c")]
+        with mock.patch.object(audit.db, "list_developments", return_value=devs), \
+                mock.patch.object(audit, "remove_mismatch", return_value=[]) as remove, \
+                mock.patch("sys.argv", ["audit", "--remove", "--dry-run", "--limit", "1",
+                                        "--dev", "b", "--dev", "c"]):
+            audit.main()
+            remove.assert_called_once_with("b", True)
+
     def setUp(self):
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row

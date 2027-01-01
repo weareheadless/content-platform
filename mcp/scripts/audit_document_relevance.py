@@ -293,22 +293,26 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Report only, no writes")
     parser.add_argument("--remove", action="store_true",
                         help="Delete documents flagged mismatch (after an audit run)")
-    parser.add_argument("--limit", type=int, default=0, help="Max devs to audit (0 = all)")
+    parser.add_argument("--limit", type=int, help="Max developments to audit or remove from (omit for all, 0 for none)")
     parser.add_argument("--resume", action="store_true",
                         help="Skip devs whose docs are all already flagged")
     parser.add_argument("--paid-audit", action="store_true",
                         help="Reserve the included files for relevance only; automatic extraction will be held")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
+    if args.limit == 0:
+        return
     if not args.remove and not args.paid_audit:
         args.dry_run = True
     if not args.dry_run:
         config.ensure_dirs()
         db.init_db()
 
+    wanted = set(args.dev)
+    devs = [d for d in db.list_developments(limit=100000)
+            if not wanted or d["slug"] in wanted][:args.limit]
     if args.remove:
-        wanted = set(args.dev) or None
-        devs = [d for d in db.list_developments(limit=100000)
-                if not wanted or d["slug"] in wanted]
         removed_total = []
         for dev in devs:
             removed_total += remove_mismatch(dev["slug"], args.dry_run)
@@ -317,12 +321,6 @@ def main() -> None:
         for r in removed_total[:50]:
             log.info(f"  - {r}")
         return
-
-    wanted = set(args.dev) or None
-    devs = [d for d in db.list_developments(limit=100000)
-            if not wanted or d["slug"] in wanted]
-    if args.limit:
-        devs = devs[:args.limit]
 
     totals = {"listing": 0, "developer": 0, "mismatch": 0, "review": 0}
     flagged = []
