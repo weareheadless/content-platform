@@ -205,6 +205,36 @@ class DocumentReadTests(unittest.TestCase):
             reader.assert_called_once()
             self.assertEqual(self.conn.execute("SELECT count(*) FROM drip_image_sources").fetchone()[0], 1)
 
+    def test_photo_review_preserves_concurrent_caption_correction(self):
+        from PIL import Image
+        from mcp_server import drip_vision
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        path = self.root / "corrected.jpg"
+        Image.new("RGB", (8, 8)).save(path)
+        db.upsert_document(dict(self.doc(role="photo"), local_path=str(path),
+                                mime_type="image/jpeg", is_real_estate=0))
+        doc = db.get_document_by_drive_id("dev", "a")
+
+        def review(path, slug, *, expected_digest):
+            other = self.connect()
+            self.addCleanup(other.close)
+            with other:
+                other.execute("UPDATE documents SET caption='Corrected' WHERE id=?", (doc["id"],))
+            return dict(sha256=expected_digest, category="other", is_real_estate=False,
+                        caption={"en": "Older review"})
+
+        with patch.object(config, "STORAGE_DIR", self.root), \
+             patch.object(drip_vision, "guard_processing"), \
+             patch.object(drip_vision, "read_image", side_effect=review) as reader:
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "Stale photo source"):
+                    drip_vision.observe(doc, {})
+                doc = db.get_document_by_drive_id("dev", "a")
+            reader.assert_called_once()
+        self.assertEqual(db.get_document_by_drive_id("dev", "a")["caption"], "Corrected")
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM drip_image_sources").fetchone()[0], 0)
+
     def test_cached_photo_reuse_protects_alias_after_projection_removal(self):
         db.insert_development({"slug": "dev", "name": "Fixture"},
                               lifecycle_state="active", canonical_source="test")

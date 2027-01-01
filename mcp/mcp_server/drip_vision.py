@@ -167,9 +167,17 @@ def process(doc, captured_at=None):
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute("SELECT * FROM documents WHERE id=?", (doc["id"],)).fetchone()
             dev = db.get_development(doc["dev_slug"])
+            tag = row["category"] if row["category"] in {"construction","showroom"} else None
+            fields = ("caption", "caption_category", "is_real_estate", "fresh_tag")
+            projection = (row["caption"]["en"], row["category"], row["is_real_estate"], tag)
+            saved = tuple(current[k] for k in fields) if current else None
             if (not dev or dev.get("drive_folder_id") != root or db.remap_pending(doc["dev_slug"])
                     or not current or not db.public_source(dict(current))
                     or any(current[k] != doc[k] for k in ("dev_slug", "drive_file_id", "md5", "local_path"))
+                    # Allow an identical replay when only the source link was lost.
+                    or saved not in (tuple(doc[k] for k in fields), projection)
+                    # A fresh scanner snapshot can already include a correction.
+                    or (cached and (current["caption"] or "").strip() and saved != projection)
                     or path.read_bytes() != raw):
                 raise RuntimeError("Stale photo source")
             url = None
@@ -186,11 +194,9 @@ def process(doc, captured_at=None):
                 if target.read_bytes() != raw:
                     raise RuntimeError("Origin digest mismatch")
                 url = f"{config.WIRE_IMAGE_BASE_URL}/{target.name}"
-            tag = row["category"] if row["category"] in {"construction","showroom"} else None
             changed = conn.execute("""UPDATE documents SET caption=?,caption_category=?,
                 is_real_estate=?,fresh_tag=? WHERE id=? AND md5 IS ? AND local_path=?""",
-                (row["caption"]["en"],row["category"],row["is_real_estate"],tag,
-                 doc["id"],doc["md5"],doc["local_path"]))
+                (*projection, doc["id"],doc["md5"],doc["local_path"]))
             if not changed.rowcount:
                 raise RuntimeError("Stale document")
             conn.execute("""INSERT INTO drip_image_sources
