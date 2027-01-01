@@ -4,6 +4,10 @@ Turn a property's source documents into one accurate record and complete English
 and Spanish listings. Verify what people actually see. Repeating an unchanged
 run must cost zero in document reads.
 
+**The LLM interprets sources and reviews meaning. Code verifies evidence,
+applies explicit policy and delivers the result.** See the
+[decision rule and example](docs/listing-pipeline-implementation.md#4-preserve-meaning-through-review).
+
 Start with the [listing contract](docs/listing-pipeline-implementation.md).
 Follow [acceptance tracker #25](https://github.com/weareheadless/content-platform/issues/25)
 for work in order, measured results and blockers. The contract describes the

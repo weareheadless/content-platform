@@ -48,11 +48,42 @@ with required headers, native reasoning, no caller retries or output caps.
 
 ## 4. Preserve meaning through review
 
-AI interprets one document at a time. Code checks source identity, exact
-excerpts, numerical evidence, types and arithmetic. Never infer meaning from
-keywords, layout, filenames or generated prose. Improve reader instructions
-for future versions. After two unsuccessful rounds on the same reading error,
-report the measured limit to the owner.
+**Mandatory decision rule:** If the answer depends on what a document or
+sentence means, the LLM decides from evidence or reports uncertainty. If the
+answer follows mechanically from verified fields and an explicit rule, use code.
+
+| Decision | Responsible component |
+| --- | --- |
+| Which figure is the asking price? Which unit, currency, seller and conditions does it cover? | LLM reader, one document at a time |
+| Do two statements describe different layouts or genuinely disagree? Does Spanish preserve “optional”? | Independent LLM reviewer using saved evidence |
+| Is this version public and current? Does the quote occur there? Do the numbers match? | Code checks identity, access, excerpts, numbers and types |
+| Which approved override takes precedence? What is the range or converted price? | Code applies documented policy and arithmetic to verified fields |
+| Has this content been read or delivered? Did the remote fields match? | Code handles reservations, caching, accounting and readback |
+
+For example, a table prints a list price and a discounted price. The reader
+identifies and quotes each amount with its role. Code checks the figures and
+applies §5's list-price policy. Choosing the larger amount or the left column
+would silently invent a role. If the role is unclear, preserve the evidence,
+mark it unknown and hold the affected claim.
+
+### Fix the first failure
+
+1. Reproduce the failure with a sanitized fixture. Compare the input the
+   reader received, its saved answer, the record and the delivered fields.
+2. If input was lost, repair extraction or context assembly. If meaning was
+   misread, improve the existing prompt, context or authorized model choice
+   for future reads. If a correct answer was lost, fix storage or projection.
+3. Reject semantic regexes, keyword dictionaries, filename or layout guesses,
+   prose mining and document-specific exceptions, even inside a validator.
+   A check may reject unsupported evidence; it must never invent a replacement.
+4. Use one implementation per responsibility. Remove superseded paths and
+   update their callers together. No speculative fallbacks, extra model passes
+   or automatic rereads. The bounded review below and §3 still apply.
+5. Show the before/after result and a contrasting case. Distinguish fixture
+   checks from measured model accuracy. After two unsuccessful rounds on the
+   same reading error, stop and report the measured limit to the owner.
+
+### Evidence and approval
 
 Keep originals, mapping revision, public eligibility, locator, review inputs
 and exact excerpts seen, including page boundaries where available. Unknown
