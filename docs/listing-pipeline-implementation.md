@@ -223,6 +223,17 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   The remaining three renders lack independently verified subject identity.
   Three simulated source dispositions left Adhonai and Casa de Piedra
   held, with unchanged drafts, galleries and accounting on two passes.
+  Three checksum-matched Adhonai brochures did not corroborate Agua Santa 4
+  as an alternate name. Marina Aqua's undated Building A inventory is
+  genuine, but its pages show bare `$` amounts; keep the archived USD
+  interpretation and current availability held. Sole Blu's 2026 sheet is
+  an approximate rental ROI projection with a separate Porto Blu comparator,
+  not a financing plan. Selva Escondida II's dated map covers storage units,
+  and its Crédito Miraro sheet lists application requirements rather than
+  a buyer's loan terms. The independent brochure still corroborates the
+  lock, gym and court on pp.17, 33 and 37. Simulated role/verdict changes
+  made all three developments pass basic preflight without changing their
+  price or financing fields. Do not treat that change as semantic approval.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.
