@@ -11,10 +11,11 @@ Auth strategy (mirrors core/services.py in REAIupdate):
 Listing walks folders recursively (subfolders included), mirroring
 news_processor.list_recent_files() but without the 31-day recency filter.
 """
+import hashlib
 import io
 import logging
 import re
-import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -291,6 +292,53 @@ def download_file(file_meta: dict, local_path: Path) -> Path | None:
     Tries the Drive API first (handles Google Workspace export), then falls
     back to the public direct-download URL for files the API can't reach.
     """
+    # Validate the original, before the caller creates a compressed derivative.
+    # A Drive change between listing and download must not replace cached bytes.
+    expected = file_meta.get("md5Checksum")
+    is_workspace = file_meta.get("mimeType", "") in EXPORTABLE_MIMES
+    if is_workspace:
+        expected_version = file_meta.get("modifiedTime")
+        if not expected_version:
+            log.warning("Workspace version missing before export: %s", file_meta.get("id"))
+            return None
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        destination = local_path.with_suffix(".pdf")
+        with tempfile.TemporaryDirectory(dir=local_path.parent) as tmp:
+            path = _download(file_meta, Path(tmp) / local_path.name)
+            if path is None:
+                return None
+            try:
+                current = get_drive_service().files().get(
+                    fileId=file_meta["id"], fields="id,modifiedTime",
+                    supportsAllDrives=True,
+                ).execute()
+            except Exception as exc:
+                log.warning("Could not verify Workspace export version for %s: %s",
+                            file_meta["id"], exc)
+                return None
+            if (current.get("id") != file_meta["id"]
+                    or current.get("modifiedTime") != expected_version):
+                log.warning("Workspace file changed during export: %s", file_meta["id"])
+                return None
+            return path.replace(destination)
+    if expected:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=local_path.parent) as tmp:
+            path = _download(file_meta, Path(tmp) / local_path.name)
+            if path is None:
+                return None
+            digest = hashlib.md5()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected:
+                log.warning("Drive content changed during download: %s", file_meta["id"])
+                return None
+            return path.replace(local_path)
+    return _download(file_meta, local_path)
+
+
+def _download(file_meta: dict, local_path: Path) -> Path | None:
     service = get_drive_service()
     file_id = file_meta["id"]
     mime = file_meta.get("mimeType", "")

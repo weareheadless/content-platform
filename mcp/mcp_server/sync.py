@@ -14,25 +14,15 @@ Fields covered per development:
   - delivery                 — extracted from docs and written back to the
                                developments row (raw + derived date/status)
 
-Design notes (hard-won, do NOT regress):
-  1. NO_PRICE_SIZE_DATA marker is CONDITIONAL — only added when the source
-     text genuinely lacks price OR size markers. A doc that HAS data but got
-     an empty LLM result is a RETRYABLE failure, not no-data.
-  2. Weak vision estimates are re-extracted (is_weak_price_sqm).
-  3. Existing good values are never clobbered — only stored when needs_* was
-     True for that field. _do_llm_extraction preserves an existing
-     price_range/currency from the price path.
-  4. no_price_range marker stops repeat attempts on docs with no range.
-  5. Currency always goes through resolve_currency before storing price/sqm.
-  6. price_sqm_history is captured only when values CHANGED (or on first
-     fill = baseline), identically across every path.
+Gap checks describe coverage. Only a new source version or a named operator
+job can authorize a paid read, including after an empty or interrupted answer.
 """
 import logging
 import re
 import time
 from pathlib import Path
 
-from . import catalog, config, db, extract_info, extractor, image_caption, normalize, price_sqm
+from . import catalog, config, db, document_reads, extract_info, extractor, image_caption, normalize, price_sqm
 
 log = logging.getLogger(__name__)
 
@@ -42,57 +32,32 @@ DELAY = float(config.__dict__.get("SMART_REX_DELAY", "0.5"))
 
 # ── Gap detection ──────────────────────────────────────────────────────────
 
-def _has_local_pdf(doc: dict) -> bool:
-    """True if the doc has a local PDF the vision model can read directly."""
-    lp = doc.get("local_path")
-    return bool(lp) and Path(lp).exists() and str(lp).lower().endswith(".pdf")
-
-
 def _vision_tried_for(slug: str, doc: dict) -> bool:
     """True if the vision model already had its one direct shot at this doc."""
-    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+    ext = document_reads.matching_extraction(doc)
     return bool(ext and ext.get("data") and ext["data"].get("vision_tried"))
 
 
-def _no_price_range_marked(slug: str, doc: dict) -> bool:
-    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
-    return bool(ext and ext.get("data") and ext["data"].get("no_price_range"))
-
-
-def _no_price_size_marked(slug: str, doc: dict) -> bool:
-    sqm = db.get_price_sqm(slug, doc["drive_file_id"])
-    return bool(sqm and price_sqm.NO_PRICE_SIZE_MARKER in (sqm.get("notes") or ""))
-
-
 def _mark_vision_tried(slug: str, doc: dict) -> None:
-    """Record that the vision model got its one shot at this doc.
-
-    Set after a one-time vision override so marker-blocked docs are retried
-    exactly once via vision, then stay skipped (cost control). Preserves any
-    price_range/currency the override managed to extract.
-    """
-    existing = extract_info.get_extraction(slug, doc["drive_file_id"])
+    """Record the input used, preserving the extracted price and currency."""
+    existing = document_reads.matching_extraction(doc)
     data = dict(existing["data"]) if existing and existing.get("data") else {}
     data["vision_tried"] = True
     extract_info.store_extraction(
         slug, doc["drive_file_id"], doc.get("doc_type"),
-        data, config.LLM_TEXT_MODEL,
+        data, config.LLM_TEXT_MODEL, source=doc,
     )
 
 
 def needs_price_range(slug: str, doc: dict) -> bool:
     """True if a price_list doc is missing price_range."""
-    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+    ext = document_reads.matching_extraction(doc)
     if ext and ext.get("data"):
         if ext["data"].get("vision_tried"):
             # The vision model already had its one direct shot — no data was
             # recoverable. Skip (bounds vision spend on scanned PDFs).
             return False
         if ext["data"].get("no_price_range"):
-            # The TEXT path found nothing. A scanned PDF may still be readable
-            # to the vision model — allow ONE vision attempt, then skip.
-            if _has_local_pdf(doc):
-                return True
             return False
         pr = ext["data"].get("price_range")
         if pr and str(pr).strip() and str(pr) not in ("null", "None"):
@@ -103,12 +68,8 @@ def needs_price_range(slug: str, doc: dict) -> bool:
 def needs_price_sqm(slug: str, doc: dict) -> bool:
     """True if a price_list doc is missing price/sqm or surface values."""
     if _vision_tried_for(slug, doc):
-        # Vision already had its one direct shot. If it recovered a price
-        # range, the doc HAS price data — the price/sqm just wasn't computed
-        # (e.g. an earlier bug in the vision path). Re-attempt so the doc gets
-        # its price/sqm. Only skip when vision found NOTHING (no range, no
-        # sqm) — that's a genuinely data-less doc and re-running is wasteful.
-        ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+        # A range without a computed price/m² remains a coverage gap.
+        ext = document_reads.matching_extraction(doc)
         has_range = bool(
             ext and ext.get("data")
             and (ext["data"].get("price_range") or "").strip()
@@ -117,7 +78,7 @@ def needs_price_sqm(slug: str, doc: dict) -> bool:
         if not has_range:
             return False
     sqm = db.get_price_sqm(slug, doc["drive_file_id"])
-    if sqm:
+    if sqm and sqm.get("source_md5") == document_reads.version(doc):
         has_price = False
         for col in db.PRICE_SQM_COLUMNS:
             if sqm.get(col) is not None:
@@ -126,23 +87,15 @@ def needs_price_sqm(slug: str, doc: dict) -> bool:
         has_surface = (sqm.get("size_m2_min") is not None
                        or sqm.get("size_m2_max") is not None)
         if has_price:
-            # Has a value — but re-extract weak vision estimates (rough
-            # last-resort answers) or missing surface ranges.
             return price_sqm.is_weak_price_sqm(sqm) or not has_surface
-        # A row marked NO_PRICE_SIZE_DATA was already determined to have no
-        # prices/sizes — don't re-attempt it on every run (cost control),
-        # UNLESS a scanned PDF could still be readable to the vision model
-        # (one direct shot, then skip).
         if price_sqm.NO_PRICE_SIZE_MARKER in (sqm.get("notes") or ""):
-            if _has_local_pdf(doc):
-                return True
             return False
     return True
 
 
 def needs_amenities(slug: str, doc: dict) -> bool:
     """True if an extractable doc is missing amenities."""
-    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+    ext = document_reads.matching_extraction(doc)
     if ext and ext.get("data"):
         if ext["data"].get("no_amenities"):
             # The doc was already read in full and contained no amenities —
@@ -156,7 +109,7 @@ def needs_amenities(slug: str, doc: dict) -> bool:
 
 def needs_description(slug: str, doc: dict) -> bool:
     """True if a doc is missing description."""
-    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+    ext = document_reads.matching_extraction(doc)
     if ext and ext.get("data"):
         desc = ext["data"].get("description")
         if desc and len(desc) > 20:
@@ -184,7 +137,7 @@ def _financing_contributor(slug: str, doc: dict) -> bool:
         return False
     if not _doc_readable(doc):
         return False
-    ext = extract_info.get_extraction(slug, doc["drive_file_id"])
+    ext = document_reads.matching_extraction(doc)
     data = dict(ext["data"]) if ext and ext.get("data") else {}
     if (data.get("financing_plan") or "").strip():
         return False
@@ -210,7 +163,7 @@ def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
     for d in docs:
         if d.get("doc_type") not in ("brochure", "price_list", "financing_plan"):
             continue
-        ext = extract_info.get_extraction(slug, d.get("drive_file_id"))
+        ext = document_reads.matching_extraction(d)
         data = dict(ext["data"]) if ext and ext.get("data") else {}
         if (data.get("financing_plan") or "").strip():
             return False  # a plan exists somewhere → filled
@@ -269,7 +222,7 @@ def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
     for doc in docs if docs is not None else db.get_documents(dev.get("slug")):
         if doc.get("doc_type") not in _LISTING_TYPE_SOURCE_TYPES or not _doc_readable(doc):
             continue
-        extraction = extract_info.get_extraction(dev["slug"], doc.get("drive_file_id"))
+        extraction = document_reads.matching_extraction(doc)
         data = (extraction or {}).get("data") or {}
         fingerprint = doc.get("md5") or doc.get("modified_time")
         if (not data.get("listing_type_checked")
@@ -280,29 +233,31 @@ def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
 
 # ── Shared store helpers ───────────────────────────────────────────────────
 
-def _merge_price_range(slug: str, doc: dict, pr: str, currency: str | None) -> None:
-    """Merge a found price_range into the existing extraction record."""
-    existing = extract_info.get_extraction(slug, doc["drive_file_id"])
-    data = dict(existing["data"]) if existing and existing.get("data") else {}
-    data["price_range"] = pr
-    data.pop("no_price_range", None)
-    if currency and currency != "unknown":
-        data["currency"] = currency
-    extract_info.store_extraction(
-        slug, doc["drive_file_id"], doc.get("doc_type"),
-        data, config.LLM_TEXT_MODEL,
-    )
-
-
-def _mark_no_price_range(slug: str, doc: dict) -> None:
-    """Mark a price_list doc as having no extractable price range."""
-    existing = extract_info.get_extraction(slug, doc["drive_file_id"])
-    data = dict(existing["data"]) if existing and existing.get("data") else {}
-    data["no_price_range"] = True
-    extract_info.store_extraction(
-        slug, doc["drive_file_id"], doc.get("doc_type"),
-        data, config.LLM_TEXT_MODEL,
-    )
+def store_price_reading(dev: dict, doc: dict, result: dict) -> None:
+    """Commit the current row, unit history and range together, after the paid call."""
+    slug, fid = doc["dev_slug"], doc["drive_file_id"]
+    with db.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not document_reads.current(doc):
+            raise RuntimeError("Source changed during price reading")
+        _capture_history_if_changed(dev, doc, result)
+        price_sqm.store_price_sqm(slug, fid, result,
+                                  source_md5=document_reads.version(doc), commit=False)
+        existing = document_reads.matching_extraction(doc)
+        data = dict((existing or {}).get("data") or {})
+        pr = result.get("price_range")
+        if not result.get("status_needs_image") and pr and str(pr).strip() not in ("", "null"):
+            data["price_range"] = pr
+            data.pop("no_price_range", None)
+        else:
+            data.pop("price_range", None)
+            data["no_price_range"] = True
+        if result.get("currency") and result["currency"] != "unknown":
+            data["currency"] = result["currency"]
+        if result.get("input") == "image":
+            data["vision_tried"] = True
+        extract_info.store_extraction(slug, fid, doc["doc_type"], data,
+                                      config.LLM_TEXT_MODEL, source=doc, transaction=conn)
 
 
 def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
@@ -319,19 +274,18 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
            if v and v > 0}
     size_min = normalized.get("size_m2_min")
     size_max = normalized.get("size_m2_max")
-    if not pps and size_min is None and size_max is None:
+    if not pps and size_min is None and size_max is None and not normalized.get("units"):
         return False
-    slug = dev["slug"]
+    slug = doc["dev_slug"]
     drive_file_id = doc["drive_file_id"]
     prev = db.get_price_sqm(slug, drive_file_id)
+    if prev and prev.get("source_md5") != document_reads.version(doc):
+        prev = None
 
     effective_pps = dict(pps)
     effective_size_min = size_min
     effective_size_max = size_max
     if prev:
-        for key, col in db.UNIT_TYPE_TO_COL.items():
-            if effective_pps.get(key) is None and prev.get(col) is not None:
-                effective_pps[key] = prev[col]
         if effective_size_min is None:
             effective_size_min = prev.get("size_m2_min")
         if effective_size_max is None:
@@ -346,7 +300,7 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
             notes=normalized.get("notes"), source_md5=doc.get("md5") or doc.get("modified_time"),
             size_m2_min=effective_size_min, size_m2_max=effective_size_max,
             type_ranges_json=price_sqm.encode_type_ranges(normalized),
-            units_json=price_sqm.encode_units(normalized),
+            units_json=price_sqm.encode_units(normalized), commit=False,
         )
 
     if prev is None:
@@ -359,9 +313,12 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
     changed = changed or (
         (prev.get("size_m2_min") or None) != (effective_size_min or None)
         or (prev.get("size_m2_max") or None) != (effective_size_max or None)
+        or prev.get("currency") != normalized.get("currency")
+        or prev.get("units_json") != price_sqm.encode_units(normalized)
+        or prev.get("type_ranges_json") != price_sqm.encode_type_ranges(normalized)
     )
     if changed:
-        _snapshot(normalized.get("currency") or prev.get("currency"))
+        _snapshot(normalized.get("currency"))
     return changed
 
 
@@ -433,7 +390,7 @@ def _apply_listing_type(dev: dict, listing_type: str | None,
 def _do_listing_type_extraction(dev: dict, doc: dict) -> dict:
     """Persist source-rule listing classification without a full LLM pass."""
     slug = dev["slug"]
-    existing = extract_info.get_extraction(slug, doc.get("drive_file_id"))
+    existing = document_reads.matching_extraction(doc)
     data = dict((existing or {}).get("data") or {})
     text_path = doc.get("text_path")
     text = ""
@@ -446,27 +403,15 @@ def _do_listing_type_extraction(dev: dict, doc: dict) -> dict:
     )
     extract_info.store_extraction(
         slug, doc["drive_file_id"], doc.get("doc_type"), data,
-        (existing or {}).get("model") or "source_rules",
+        (existing or {}).get("model") or "source_rules", source=doc,
     )
     return data
 
 
 # ── Fill helpers (the actual work) ─────────────────────────────────────────
 
-def _do_price_data(dev: dict, doc: dict, force: bool = False,
-                   force_sqm: bool = False) -> dict | None:
-    """Fill missing price data with ONE LLM call (3 questions).
-
-    The LLM answers price range, price/sqm, and unit surface range in a single
-    call. Each is stored only if it was actually missing (or forced), so
-    existing good values are never overwritten. Docs with no extractable data
-    are marked so they aren't re-attempted on every run.
-
-    force: re-extract BOTH fields even when data exists (bulk --force).
-    force_sqm: re-extract price/sqm even when a value exists (scanner event
-        path on a changed price list) but keep price_range gap-only — the
-        scanner's full-doc pass owns range updates there.
-    """
+def _do_price_data(dev: dict, doc: dict, *, force_id=None) -> dict | None:
+    """Reserve this version before choosing one input for the whole reading."""
     slug = dev["slug"]
     text_path = doc.get("text_path")
     local_path = doc.get("local_path")
@@ -474,50 +419,17 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
     if not has_text and not (local_path and Path(local_path).exists()):
         # Nothing to read: no text file AND no PDF for the vision fallback.
         return None
-    # One reading per document: sibling documents are not passed to the price
-    # reader (plan §3).
-    extra_docs: list = []
-    needs_range = force or needs_price_range(slug, doc)
-    needs_sqm = force or force_sqm or needs_price_sqm(slug, doc)
-    if not (needs_range or needs_sqm):
+    if not document_reads.claim(doc, force_id=force_id):
         return None
-
-    # One-time vision override: a doc the TEXT path marked no-data (garbled /
-    # absent text), but with a local PDF the vision model can read directly.
-    # Give it ONE direct vision shot, then record vision_tried so it stays
-    # skipped (no unbounded expensive vision retries).
-    override_vision = (
-        not force and not force_sqm
-        and _has_local_pdf(doc)
-        and not _vision_tried_for(slug, doc)
-        and (_no_price_range_marked(slug, doc) or _no_price_size_marked(slug, doc))
-    )
-
     try:
-        if override_vision:
-            log.info(f"[{slug}] marker + PDF present — one-time vision price attempt: {doc.get('drive_name')}")
-            result = price_sqm._extract_price_data_via_vision(
-                dev.get("name") or slug, local_path,
-                dev_slug=slug, drive_file_id=doc.get("drive_file_id"))
-            used_vision = True
-        else:
-            result = price_sqm._extract_price_sqm_with_fallback(
-                dev.get("name") or slug, slug, text_path or "", extra_docs,
-                pdf_path=local_path,
-                drive_file_id=doc.get("drive_file_id"),
-            )
-            # The fallback goes to vision when the text file is missing OR when
-            # the text path yielded no price data but a PDF exists (image-only
-            # floormaps/scans). Detect that via the VISION_USED marker so the
-            # attempt is bounded to one shot (mark vision_tried).
-            used_vision = not has_text or (
-                result is not None
-                and price_sqm.VISION_USED_MARKER in (result.get("notes") or "")
-            )
+        result = price_sqm._extract_price_sqm_with_fallback(
+            dev.get("name") or slug, slug, text_path or "", [],
+            pdf_path=local_path, drive_file_id=doc["drive_file_id"])
+        used_vision = not has_text or (result or {}).get("input") == "image"
     except extractor.ProviderUnavailable:
-        # No model answered. Leave the document unmarked so the next run asks
-        # again; marking it would record a billing outage as "no price".
-        log.warning(f"[{slug}] no vision provider answered; {doc.get('drive_name')} left for the next run")
+        log.warning("[%s] no provider answer; reservation retained for %s", slug, doc.get("drive_name"))
+        return None
+    if not document_reads.current(doc):
         return None
     if not result:
         if used_vision:
@@ -525,67 +437,23 @@ def _do_price_data(dev: dict, doc: dict, force: bool = False,
         return None
     price_sqm.normalize_size_range(result)
     truncated = price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or "")
-    if truncated and not any(
-        value and value > 0 for value in (result.get("price_per_sqm") or {}).values()
-    ):
-        # The model never finished its answer inside the output budget: the
-        # sheet was not read. Same contract as a provider outage — store
-        # nothing (an empty row would clear a value from an earlier read) and
-        # mark nothing, so the next run asks again instead of recording this
-        # sheet as "no price".
-        log.warning(
-            f"[{slug}] price list not read (answer truncated): "
-            f"{doc.get('drive_name')} — left for the next run"
-        )
+    if truncated:
+        log.warning("[%s] truncated price reading held for %s", slug, doc.get("drive_name"))
         return None
 
-    # 1. Price range — only if missing (or forced), and only from a read that
-    #    actually finished.
-    if needs_range and not truncated:
-        pr = result.get("price_range")
-        if pr and str(pr).strip() and str(pr) != "null":
-            _merge_price_range(slug, doc, pr, result.get("currency"))
-            log.info(f"[{slug}] price_range: {pr}")
-        else:
-            _mark_no_price_range(slug, doc)
-            log.info(f"[{slug}] no price_range found — marked for skip")
-
-    # 2. Price/sqm and unit surface — only if missing/weak (or forced).
-    if needs_sqm:
-        pps = {k: v for k, v in (result.get("price_per_sqm") or {}).items()
-               if v and v > 0}
-        if pps:
-            warning = price_sqm.apply_reader_currency(
-                result, slug, doc["drive_file_id"])
-            if warning:
-                log.warning(f"[{slug}] {warning}")
-        else:
-            # Only mark as permanently-no-data when the source genuinely lacks
-            # price OR size data. If the doc HAS both but the LLM returned
-            # empty, it's a retryable failure — leave it unmarked so it is
-            # re-attempted next run instead of being skipped forever.
-            src_text = (Path(text_path).read_text(encoding="utf-8", errors="ignore")
-                        if text_path and Path(text_path).exists() else "")
-            source_texts = [src_text]
-            has_p = any(price_sqm._text_has_price_markers(value)
-                        for value in source_texts)
-            has_s = any(price_sqm._text_has_size_markers(value)
-                        for value in source_texts)
-            if not (has_p and has_s):
-                result["notes"] = (result.get("notes") or "") + f" | {price_sqm.NO_PRICE_SIZE_MARKER}"
-        if pps or result.get("size_m2_min") is not None or result.get("size_m2_max") is not None:
-            _capture_history_if_changed(dev, doc, result)
-        # Stamp the reader like scripts/backfill_price_sqm.py does: serving
-        # (`_candidate_from_row`) only trusts an envelope that names the current
-        # reader, so an unstamped scanner read silently dropped the price.
-        result.setdefault("reader", price_sqm.reader_stamp(result.get("input")))
-        price_sqm.store_price_sqm(
-            slug, doc["drive_file_id"], result,
-            source_md5=doc.get("md5") or doc.get("modified_time"),
-        )
-        log.info(f"[{slug}] price/sqm: {pps}")
-    if used_vision:
-        _mark_vision_tried(slug, doc)
+    pps = {k: v for k, v in (result.get("price_per_sqm") or {}).items() if v and v > 0}
+    if pps:
+        warning = price_sqm.apply_reader_currency(result, slug, doc["drive_file_id"])
+        if warning:
+            log.warning(f"[{slug}] {warning}")
+    else:
+        src_text = Path(text_path).read_text(encoding="utf-8", errors="ignore") if has_text else ""
+        if not (price_sqm._text_has_price_markers(src_text)
+                and price_sqm._text_has_size_markers(src_text)):
+            result["notes"] = (result.get("notes") or "") + f" | {price_sqm.NO_PRICE_SIZE_MARKER}"
+    result.setdefault("reader", price_sqm.reader_stamp(result.get("input")))
+    store_price_reading(dev, doc, result)
+    log.info(f"[{slug}] price/sqm: {pps}")
     return result
 
 
@@ -605,6 +473,7 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
         return None
     doc_dict = {
         "dev_slug": slug,
+        "drive_file_id": doc["drive_file_id"],
         "doc_type": doc.get("doc_type"),
         "text_path": text_path,
         "local_path": local_path,
@@ -614,7 +483,9 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
             dev.get("name") or slug, doc_dict,
         )
     except extractor.ProviderUnavailable:
-        log.warning(f"[{slug}] no vision provider answered; {doc.get('drive_name')} left for the next run")
+        log.warning("[%s] no provider answer; reservation retained for %s", slug, doc.get("drive_name"))
+        return None
+    if not document_reads.current(doc):
         return None
     if result:
         result["listing_type_source_fingerprint"] = (
@@ -628,7 +499,7 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
             result["no_financing_plan"] = True
         if not result.get("amenities"):
             result["no_amenities"] = True
-        existing = extract_info.get_extraction(slug, doc["drive_file_id"])
+        existing = document_reads.matching_extraction(doc)
         if existing and existing.get("data"):
             edata = existing["data"]
             if edata.get("price_range"):
@@ -648,18 +519,40 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
                 result["vision_tried"] = True
         extract_info.store_extraction(
             slug, doc["drive_file_id"], doc.get("doc_type"),
-            result, result.pop("_reader_model", None) or config.LLM_TEXT_MODEL,
+            result, result.pop("_reader_model", None) or config.LLM_TEXT_MODEL, source=doc,
         )
     return result
 
 
 # ── Orchestration ──────────────────────────────────────────────────────────
 
+def read_new_document(dev: dict, doc: dict) -> tuple[bool, dict | None]:
+    """Scanner and maintenance entry point. Return (attempted, answer)."""
+    if not _doc_readable(doc) or doc.get("doc_type") not in extract_info.EXTRACT_TYPES:
+        return False, None
+    role = catalog.effective_document_type(dev["slug"], doc)
+    if role != doc["doc_type"]:
+        if not db.update_document_type(dev["slug"], doc["drive_file_id"], role, source=doc):
+            return False, None
+        doc = dict(doc, doc_type=role)
+    if role not in extract_info.EXTRACT_TYPES:
+        return False, None
+    if role in document_reads.PRICE_TYPES:
+        if document_reads.known(db.get_conn(), doc):
+            document_reads.replay(doc)
+            return False, None
+        return True, _do_price_data(dev, doc)
+    if not document_reads.claim(doc):
+        return False, None
+    return True, _do_llm_extraction(dev, doc)
+
+
 def sync_development(dev: dict, dry_run: bool = False,
                      force_price: bool = False,
                      force_full: bool = False,
                      image_caption_limit: int | None = None,
-                     changed_only: bool = False) -> dict:
+                     changed_only: bool = False,
+                     force_id: str | None = None) -> dict:
     """Check EVERY field for one development and fill what's missing.
 
     Steps:
@@ -674,9 +567,8 @@ def sync_development(dev: dict, dry_run: bool = False,
         force_price: force re-extract price data even when present.
         force_full: force re-extract the full doc (amenities/description/
             unit_types/delivery) even when present.
-        changed_only: scanner path. The scanner already read the price lists
-            it ingested and drip_vision reviews every image, so skip the
-            whole-development price gap re-read and the legacy captioner.
+        changed_only: scanner follow-up. Ingest already handled each changed
+            document. Missing fields never authorize another model call here.
 
     Returns stats {price_range, price_sqm, amenities, description, delivery,
     captions}.
@@ -706,8 +598,9 @@ def sync_development(dev: dict, dry_run: bool = False,
     # before deciding which extraction path to run.
     for doc in docs:
         refined_type = catalog.effective_document_type(slug, doc)
-        if refined_type != doc.get("doc_type"):
-            db.update_document_type(slug, doc["drive_file_id"], refined_type)
+        if not dry_run and refined_type != doc.get("doc_type"):
+            if not db.update_document_type(slug, doc["drive_file_id"], refined_type, source=doc):
+                raise RuntimeError("Source changed during document classification")
             doc["doc_type"] = refined_type
 
     want_delivery = needs_delivery(dev)
@@ -719,12 +612,18 @@ def sync_development(dev: dict, dry_run: bool = False,
 
     for doc in docs:
         doc_type = doc.get("doc_type", "")
-        text_path = doc.get("text_path")
+        pricing = doc_type in document_reads.PRICE_TYPES
+        request = force_id if (force_price if pricing else force_full) else None
+        eligible = (not changed_only and doc_type in extract_info.EXTRACT_TYPES
+                    and _doc_readable(doc))
+        if eligible:
+            if dry_run:
+                eligible = bool(request) or not document_reads.known(db.get_conn(), doc)
+            elif not pricing:
+                eligible = document_reads.claim(doc, force_id=request)
 
         # ── Price data (range + /sqm) — ONE LLM call fills both gaps ──
-        if doc_type in ("price_list", "availability_map") and not changed_only and (
-            force_price or needs_price_range(slug, doc) or needs_price_sqm(slug, doc)
-        ):
+        if eligible and pricing:
             if dry_run:
                 if force_price or needs_price_range(slug, doc):
                     log.info(f"[{slug}] WOULD fill price_range: {doc.get('drive_name')}")
@@ -733,21 +632,14 @@ def sync_development(dev: dict, dry_run: bool = False,
                     log.info(f"[{slug}] WOULD fill price/sqm: {doc.get('drive_name')}")
                     stats["price_sqm"] += 1
             else:
-                _do_price_data(dev, doc, force=force_price)
-                if not needs_price_range(slug, doc):
-                    stats["price_range"] += 1
-                if not needs_price_sqm(slug, doc):
-                    stats["price_sqm"] += 1
+                if _do_price_data(dev, doc, force_id=request):
+                    if not needs_price_range(slug, doc):
+                        stats["price_range"] += 1
+                    if not needs_price_sqm(slug, doc):
+                        stats["price_sqm"] += 1
 
         # ── Full-doc extraction (amenities/description/unit_types/delivery) ──
-        # financing is included too: a financing_plan doc, a brochure, or a
-        # price_list can each carry the payment plan.
-        if doc_type in extract_info.EXTRACT_TYPES and (
-            force_full or needs_amenities(slug, doc) or needs_description(slug, doc)
-            or (want_delivery and not delivery_tried)
-            or (want_financing and not financing_tried
-                and _financing_contributor(slug, doc))
-        ):
+        if eligible and not pricing:
             if dry_run:
                 if needs_amenities(slug, doc):
                     log.info(f"[{slug}] WOULD fill amenities: {doc.get('drive_name')}")

@@ -31,6 +31,7 @@ class AttributionTest(unittest.TestCase):
 
     def tearDown(self):
         with db.transaction() as conn:
+            conn.execute("DELETE FROM documents WHERE dev_slug=?", (self.SLUG,))
             conn.execute("DELETE FROM development_developer WHERE dev_slug=?", (self.SLUG,))
             conn.execute("DELETE FROM developers WHERE slug=?", (self.DEV_SLUG,))
             conn.execute("DELETE FROM developments WHERE slug=?", (self.SLUG,))
@@ -43,22 +44,42 @@ class AttributionTest(unittest.TestCase):
         self.assertEqual(link["developer_slug"], self.DEV_SLUG)
         self.assertEqual(link["evidence_kind"], "developer_cv")
 
-    def test_the_payload_resolves_the_developer_from_the_link(self):
+    def current_cv(self):
+        db.upsert_document(dict(dev_slug=self.SLUG, drive_file_id="fixture-cv",
+                                drive_name="CV.pdf", doc_type="developer_profile",
+                                md5="fixture-hash", local_path=""))
         db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
-                                     evidence_kind="developer_cv")
+                                     evidence_kind="developer_cv",
+                                     evidence=dict(drive_file_id="fixture-cv", doc_type="developer_profile",
+                                                   content_key="md5:fixture-hash"))
+
+    def test_the_payload_resolves_the_developer_from_the_link(self):
+        self.current_cv()
         payload = catalog.build_payload(db.get_development(self.SLUG),
                                         include_published=False)
         self.assertEqual((payload.get("development") or {}).get("developer"),
                          "Fixture Builder")
+        db.set_document_public_visibility(self.SLUG, "fixture-cv", False)
+        payload = catalog.build_payload(db.get_development(self.SLUG), include_published=False)
+        self.assertIsNone(payload["development"]["developer"])
+        self.assertIsNotNone(db.get_development_developer(self.SLUG))
+
+    def test_legacy_link_remains_auditable_without_claiming_current_evidence(self):
+        db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
+                                     evidence_kind="developer_cv")
+        payload = catalog.build_payload(db.get_development(self.SLUG), include_published=False)
+        self.assertIsNone(payload["development"]["developer_evidence"])
+        self.assertIsNone(payload["development"]["developer"])
+        self.assertIsNotNone(db.get_development_developer(self.SLUG))
 
     def test_an_explicit_document_name_outranks_the_link(self):
         """The development's own document is the more direct evidence."""
-        db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,
-                                     evidence_kind="developer_cv")
+        self.current_cv()
         dev = dict(db.get_development(self.SLUG), developer="Stated In Brochure")
         payload = catalog.build_payload(dev, include_published=False)
         self.assertEqual((payload.get("development") or {}).get("developer"),
                          "Stated In Brochure")
+        self.assertIsNone(payload["development"]["developer_evidence"])
 
     def test_deleting_a_link_removes_the_developer_from_the_payload(self):
         db.set_development_developer(self.SLUG, developer_slug=self.DEV_SLUG,

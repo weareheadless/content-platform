@@ -444,7 +444,7 @@ class PromptAndCallLogTest(unittest.TestCase):
 
 
 class ImageFallbackByAnswerTest(unittest.TestCase):
-    def test_no_priced_rows_triggers_vision_and_marks_text_then_image(self):
+    def test_no_priced_rows_do_not_buy_a_second_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             txt = Path(tmp) / "price_list.txt"
             txt.write_text("PRICE LIST TULUM " + "x" * 60, encoding="utf-8")
@@ -464,8 +464,8 @@ class ImageFallbackByAnswerTest(unittest.TestCase):
                 result = price_sqm._extract_price_sqm_with_fallback(
                     "Dev", "dev", str(txt), [], pdf_path=str(pdf),
                     drive_file_id="fid")
-        m.assert_called_once()
-        self.assertEqual(result["input"], "text_then_image")
+        m.assert_not_called()
+        self.assertIs(result, text_result)
 
     def test_priced_rows_skip_vision(self):
         with tempfile.TemporaryDirectory() as tmp:

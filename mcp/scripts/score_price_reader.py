@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Score the repaired price-list reader on the hand-checked reference set.
-
-Reads ``tests/reference/price_lists/*.json``, finds each document in the
-catalog (read-only), obtains its layout text with ``extractor.extract_text``
-(or uses page images for image inputs) and runs the repaired reader
-(``price_sqm``). Scores per-type min/max price (1% and exact), sizes, missing
-and extra types, printed date (``as_of``), optional ``scope``, currency and
-reports cost and seconds. Writes ``data/reports/price_reader_score_<ts>.*``.
-
-``--dry-run`` prints which documents and inputs it would use and whether a
-layout text is available, without calling any model.
-"""
+"""Score stored price readings against the hand checks. Never call a reader."""
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import sqlite3
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,39 +15,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from mcp_server import config, extractor, llm_chain, price_sqm  # noqa: E402
+from mcp_server import config, document_reads, price_sqm  # noqa: E402
 
 REFERENCE_DIR = ROOT / "tests" / "reference" / "price_lists"
 PRICE_TOLERANCE = 0.01
 SIZE_ABS_TOL = 0.01
 SIZE_REL_TOL = 0.001
-
-_MODEL_OVERRIDE: dict[str, str | None] = {"model": None}
-_ORIGINAL_CHAIN = llm_chain.chain
-
-
-def _patched_chain(*args, **kwargs):
-    providers = _ORIGINAL_CHAIN(*args, **kwargs)
-    model = _MODEL_OVERRIDE.get("model")
-    if not model:
-        return providers
-    # A gateway route id (custom-opencode-go/...) is only valid on the
-    # OpenCode provider; sending it to another provider gets a 400 that stops
-    # the chain. Keep only the provider the id belongs to.
-    if model.startswith("custom-opencode-go/"):
-        providers = [p for p in providers if p.name == "opencode"] or providers
-    return [dataclasses.replace(provider, model=model) for provider in providers]
-
-
-def install_model_override() -> None:
-    """Let --model / --vision-model select the provider model in this process."""
-    if llm_chain.chain is not _patched_chain:
-        llm_chain.chain = _patched_chain
-
-
-def set_model(model: str | None) -> None:
-    _MODEL_OVERRIDE["model"] = model or None
-
 
 def _readonly_conn(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
@@ -81,78 +41,11 @@ def load_references(directory: Path = REFERENCE_DIR) -> list[dict]:
 def find_document(conn: sqlite3.Connection, dev_slug: str,
                   drive_file_id: str) -> dict | None:
     row = conn.execute(
-        """SELECT d.dev_slug, d.drive_file_id, d.drive_name, d.doc_type,
-                  d.local_path, d.text_path, d.text_chars,
-                  dev.name AS dev_name
-             FROM documents d
-             LEFT JOIN developments dev ON dev.slug = d.dev_slug
-            WHERE d.dev_slug = ? AND d.drive_file_id = ?""",
+        """SELECT * FROM documents WHERE dev_slug = ? AND drive_file_id = ?
+             AND publicly_shareable=1 AND coalesce(relevance,'')!='mismatch'""",
         (dev_slug, drive_file_id),
     ).fetchone()
     return dict(row) if row else None
-
-
-def _local_path(doc: dict) -> Path | None:
-    raw = doc.get("local_path")
-    if not raw:
-        return None
-    path = Path(raw)
-    return path if path.exists() else None
-
-
-def layout_text_for_doc(doc: dict) -> str:
-    """Layout text of the document's local PDF (or its stored text file)."""
-    path = _local_path(doc)
-    if path is not None and path.suffix.lower() == ".pdf":
-        return extractor.extract_text_layout(path)
-    text_path = doc.get("text_path")
-    if text_path and Path(text_path).exists():
-        return Path(text_path).read_text(encoding="utf-8", errors="ignore")
-    if path is not None and path.suffix.lower() in (".txt", ".md"):
-        return path.read_text(encoding="utf-8", errors="ignore")
-    return ""
-
-
-def document_text_for_reader(doc: dict) -> tuple[str, Path | None]:
-    """Text the repaired reader reads for a text-input document."""
-    path = _local_path(doc)
-    if path is not None and path.suffix.lower() == ".pdf":
-        text, _engine = extractor.extract_text(path, doc_type=doc.get("doc_type"))
-        if text and text.strip():
-            return text, path
-        return "", path
-    text = layout_text_for_doc(doc)
-    return text, path
-
-
-def _max_model_call_id(cost_db: Path) -> int:
-    try:
-        conn = _readonly_conn(cost_db)
-        try:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM model_calls"
-            ).fetchone()
-            return int(row[0] or 0)
-        finally:
-            conn.close()
-    except Exception:
-        return 0
-
-
-def _model_call_totals(cost_db: Path, after_id: int) -> tuple[int, float]:
-    try:
-        conn = _readonly_conn(cost_db)
-        try:
-            row = conn.execute(
-                """SELECT COUNT(*) AS calls, COALESCE(SUM(list_cost), 0.0) AS cost
-                     FROM model_calls WHERE id > ?""",
-                (after_id,),
-            ).fetchone()
-            return int(row["calls"] or 0), float(row["cost"] or 0.0)
-        finally:
-            conn.close()
-    except Exception:
-        return 0, 0.0
 
 
 def _number(value) -> float | None:
@@ -437,16 +330,12 @@ def score_result(ref: dict, result: dict | None) -> dict:
     return scored
 
 
-def run_document(ref: dict, doc: dict | None, *, model: str | None,
-                 vision_model: str | None, cost_db: Path,
-                 mode: str = "text") -> dict:
-    """Run the repaired reader for one reference document."""
+def run_document(ref: dict, doc: dict | None, conn: sqlite3.Connection) -> dict:
+    """Keep missing readings in the denominator, including suppressed sheets."""
     entry: dict = {
         "dev_slug": ref.get("dev_slug"),
         "drive_file_id": ref.get("drive_file_id"),
         "input": ref.get("input", "text"),
-        "model": model,
-        "vision_model": vision_model,
         "seconds": 0.0,
         "cost": 0.0,
         "calls": 0,
@@ -457,69 +346,14 @@ def run_document(ref: dict, doc: dict | None, *, model: str | None,
         entry["score"] = score_result(ref, None)
         return entry
     started = time.monotonic()
-    after_id = _max_model_call_id(cost_db)
     try:
-        local = _local_path(doc)
-        dev_name = doc.get("dev_name") or doc.get("drive_slug") or ref.get("dev_slug")
-        slug = doc["dev_slug"]
-        file_id = doc["drive_file_id"]
-        # Route the way the pipeline does: an image file goes to the vision
-        # reader; a PDF is read from its text first and falls back to page
-        # images only when the text read finds no priced unit rows. In
-        # image_checked mode every PDF is read from its page images and checked
-        # against the layout text. The reference's own "input" is what we
-        # expect, not what we choose.
-        result = None
-        if local is not None and local.suffix.lower() != ".pdf":
-            if local is None:
-                raise FileNotFoundError(f"local file missing: {doc.get('local_path')}")
-            set_model(vision_model or model)
-            result = price_sqm._extract_price_data_via_vision(
-                dev_name, str(local), dev_slug=slug, drive_file_id=file_id)
-            if result is not None and not result.get("input"):
-                result["input"] = "image"
-        elif mode == "image_checked":
-            if local is None:
-                raise FileNotFoundError(f"local file missing: {doc.get('local_path')}")
-            layout = layout_text_for_doc(doc)
-            set_model(vision_model or model)
-            result = price_sqm.extract_price_data_image_checked(
-                dev_name, str(local), source_text=layout,
-                dev_slug=slug, drive_file_id=file_id)
-        else:
-            text, pdf_path = document_text_for_reader(doc)
-            set_model(model)
-            text_path_arg = ""
-            if text.strip():
-                with tempfile.NamedTemporaryFile(
-                        "w", suffix=".txt", delete=False, encoding="utf-8"
-                ) as handle:
-                    handle.write(text)
-                    text_path_arg = handle.name
-            if text_path_arg:
-                try:
-                    result = price_sqm.extract_price_data(
-                        dev_name, text_path_arg, [],
-                        dev_slug=slug, drive_file_id=file_id)
-                finally:
-                    try:
-                        Path(text_path_arg).unlink()
-                    except OSError:
-                        pass
-            if result and price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):
-                pass
-            elif result and price_sqm._has_priced_unit_rows(result):
-                result["input"] = "text"
-            elif pdf_path is not None and pdf_path.exists():
-                set_model(vision_model or model)
-                vision = price_sqm._extract_price_data_via_vision(
-                    dev_name, str(pdf_path), dev_slug=slug,
-                    drive_file_id=file_id)
-                if vision is not None:
-                    vision["input"] = "text_then_image"
-                result = vision
-            elif result is not None:
-                result.setdefault("input", "text")
+        row = document_reads.cached_price(conn, doc)
+        result = price_sqm.decode_type_ranges(row["type_ranges_json"]) if row else None
+        if not result:
+            raise ValueError("no matching stored reading")
+        result["type_ranges"] = result.pop("types", {})
+        result["units"] = price_sqm._decode_units(row["units_json"])
+        entry["source_version"] = row["source_md5"]
         score = score_result(ref, result)
         entry["score"] = score
         entry["input_used"] = score["input_used"]
@@ -528,9 +362,6 @@ def run_document(ref: dict, doc: dict | None, *, model: str | None,
         entry["error"] = f"{type(exc).__name__}: {exc}"
         entry["score"] = score_result(ref, None)
     entry["seconds"] = round(time.monotonic() - started, 3)
-    calls, cost = _model_call_totals(cost_db, after_id)
-    entry["calls"] = calls
-    entry["cost"] = round(cost, 8)
     return entry
 
 
@@ -668,52 +499,10 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
-def dry_run(refs: list[dict], conn: sqlite3.Connection, model: str | None,
-            vision_model: str | None, mode: str = "text") -> int:
-    print(f"score_price_reader dry-run (no model calls) mode={mode}")
-    for ref in refs:
-        doc = find_document(conn, ref.get("dev_slug", ""),
-                            ref.get("drive_file_id", ""))
-        if doc is None:
-            print(f"{ref.get('dev_slug')} drive_file_id={ref.get('drive_file_id')} "
-                  f"input={ref.get('input', 'text')} DOCUMENT_MISSING")
-            continue
-        ref_input = ref.get("input", "text")
-        local = _local_path(doc)
-        if ref_input == "image":
-            kind = local.suffix.lower() if local else "missing"
-            print(f"{doc['dev_slug']} drive_file_id={doc['drive_file_id']} "
-                  f"input=image file={kind} page_images=renderable "
-                  f"model={vision_model or model or '(reader default)'}")
-        elif mode == "image_checked":
-            layout = layout_text_for_doc(doc)
-            chars = len(layout.strip())
-            print(f"{doc['dev_slug']} drive_file_id={doc['drive_file_id']} "
-                  f"input=image_checked layout_chars={chars} "
-                  f"layout_text={'non-empty' if chars else 'EMPTY'} "
-                  f"model={vision_model or model or '(reader default)'}")
-        else:
-            layout = layout_text_for_doc(doc)
-            chars = len(layout.strip())
-            shown = ref_input if ref_input == "text_then_image" else "text"
-            print(f"{doc['dev_slug']} drive_file_id={doc['drive_file_id']} "
-                  f"input={shown} layout_chars={chars} "
-                  f"layout_text={'non-empty' if chars else 'EMPTY'} "
-                  f"model={model or '(reader default)'}")
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
-                        help="print documents/inputs/layout text; no model calls")
-    parser.add_argument("--model", default=None,
-                        help="gateway model for the text reader (default: reader's)")
-    parser.add_argument("--vision-model", default=None,
-                        help="gateway model for image inputs (default: --model/reader)")
-    parser.add_argument("--mode", choices=("text", "image_checked"), default="text",
-                        help="reader mode: text (default) or image_checked "
-                             "(every PDF page image, checked against layout text)")
+                        help="show stored reading coverage without writing reports")
     parser.add_argument("--db", default=str(config.CATALOG_DB),
                         help="catalog sqlite path (opened read-only)")
     parser.add_argument("--reference-dir", default=str(REFERENCE_DIR))
@@ -723,32 +512,28 @@ def main(argv: list[str] | None = None) -> int:
     db_path = Path(args.db).resolve()
     conn = _readonly_conn(db_path)
     try:
-        if args.dry_run:
-            return dry_run(refs, conn, args.model, args.vision_model,
-                           mode=args.mode)
-        install_model_override()
-        cost_db = Path(config.CATALOG_DB)
         entries = []
         for ref in refs:
             doc = find_document(conn, ref.get("dev_slug", ""),
                                 ref.get("drive_file_id", ""))
-            entries.append(run_document(
-                ref, doc, model=args.model,
-                vision_model=args.vision_model, cost_db=cost_db,
-                mode=args.mode))
-            set_model(None)
+            entries.append(run_document(ref, doc, conn))
     finally:
         conn.close()
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report = {
         "timestamp": timestamp,
-        "model": args.model,
-        "vision_model": args.vision_model,
-        "mode": args.mode,
+        "model": "stored",
+        "vision_model": "stored",
+        "mode": "stored",
         "summary": summarize(entries),
         "documents": entries,
     }
+    if args.dry_run:
+        for entry in entries:
+            print(entry["dev_slug"], entry["drive_file_id"], entry["error"] or entry["source_version"])
+        print(json.dumps(report["summary"]))
+        return 0
     reports_dir = Path(config.DATA_DIR) / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     stem = f"price_reader_score_{timestamp}"

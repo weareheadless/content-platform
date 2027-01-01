@@ -251,6 +251,12 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             continue  # unchanged
 
         mime = f.get("mimeType", "")
+        if (mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES) and not (
+                change_detection.content_changed(existing, f)):
+            # A classifier change is metadata, never permission to buy a read.
+            if not (existing["doc_type"] == "financing_plan" and f["doc_type"] == "price_list"):
+                db.update_document_type(slug, file_id, f["doc_type"], source=existing)
+            continue
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
             subdir, ext = config.DOCS_DIR_NAME, ".pdf"
         elif mime in drive.IMAGE_MIMES:
@@ -287,7 +293,8 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
         text_chars = 0
         ocr_engine = None
         if result.suffix.lower() == ".pdf":
-            text, engine = extractor.extract_text(result, doc_type=f.get("doc_type", "other"))
+            text, engine = extractor.extract_text(result, doc_type=f.get("doc_type", "other"),
+                                                  local_only=True)
             if text:
                 text_path = config.STORAGE_DIR / slug / config.TEXT_DIR_NAME / f"{file_id}.txt"
                 extractor.save_text(text, text_path)
@@ -312,55 +319,16 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
 
-        # Phase 2: re-run structured extraction when a primary doc
-        # (price_list / brochure) is new or changed, so price ranges update
-        # automatically (e.g. cheap units sell out). Any delivery stated in
-        # the doc is also written back to the developments row via the shared
-        # sync core (fills devs whose seed delivery was empty). Runs even for
-        # image-only PDFs — extract_document_info falls back to the vision
-        # model when there's no usable text.
-        doc_type = f.get("doc_type", "other")
-        if doc_type in extract_info.EXTRACT_TYPES:
-            doc = {
-                "doc_type": doc_type,
-                "text_path": str(text_path) if text_path else None,
-                "local_path": str(result),
-            }
-            llm_result = extract_info.extract_document_info(dev.get("name") or slug, doc)
-            if llm_result:
-                extract_info.store_extraction(
-                    slug, file_id, doc_type, llm_result, config.LLM_TEXT_MODEL
-                )
-                sync._apply_delivery(dev, llm_result)
-                # store_extraction may refine a payment-only price list into a
-                # financing_plan after seeing its contents. Do not run the
-                # price/sqm path on that document below.
-                stored = db.get_document_by_drive_id(slug, file_id)
-                doc_type = (stored or {}).get("doc_type", doc_type)
-                log.info(f"[{slug}] re-extracted {doc_type} ({file_id})")
-
-        # Phase 3: price/sqm — re-extract on a changed price_list using the
-        # shared sync core (same marker/currency/history logic as the smart
-        # scan, so the event path can't drift from the gap path). Image-only
-        # price lists fall back to the vision model via the PDF path.
-        if doc_type == "price_list":
-            sync._do_price_data(
-                dev,
-                {
-                    "drive_file_id": file_id,
-                    "doc_type": "price_list",
-                    "text_path": str(text_path) if text_path else None,
-                    "local_path": str(result),
-                    "md5": f.get("md5Checksum"),
-                },
-                force_sqm=True,
-            )
-
         updated_document = db.get_document_by_drive_id(slug, file_id)
         if not updated_document:
             stats["failed"] += 1
             log.error("[%s] file %s was downloaded but not persisted in documents", slug, file_id)
             continue
+        if updated_document["doc_type"] in extract_info.EXTRACT_TYPES:
+            attempted, answer = sync.read_new_document(dev, updated_document)
+            if attempted and answer:
+                sync._apply_delivery(dev, answer)
+                updated_document = db.get_document_by_drive_id(slug, file_id)
         if mime in drive.IMAGE_MIMES:
             from mcp_server import drip_vision
             try:

@@ -1,11 +1,13 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 import importlib.util
+from contextlib import ExitStack
 
 
 spec = importlib.util.spec_from_file_location(
@@ -15,12 +17,201 @@ spec.loader.exec_module(stage)
 
 
 class RecoveryTest(unittest.TestCase):
-    def test_sol_uses_cached_version_without_deepseek(self):
-        with patch.object(stage.llm_chain, "sol_text", return_value=("{}", "openai/gpt-6.2-sol")) as call:
-            for _ in range(2):
-                self.assertEqual(stage.completion(self.root, self.conn, "example", "read",
-                                                 [], "abc", sol=True), "{}")
+    def test_editorial_cache_and_attempts_survive_provider_and_folder_changes(self):
+        prior = self.root / "susi-recovery-old"
+        prior.mkdir()
+        purpose = "susi_detail_write"
+        args = (self.root, self.conn, "example", purpose)
+        key = stage.digest(["example", purpose, []])
+        path = prior / (key + ".json")
+        stage.save(path, dict(model="commandcode", answer="original"))
+        self.assertEqual(stage.completion(*args, []), "original")
+        for bad in (dict(slug="other"), dict(purpose="read"), dict(md5="abc"), dict(answer="")):
+            stage.save(path, {"answer": "original", **bad})
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(*args, [])
+        path.unlink()
+        for name in ("sol-" + key + ".requested", key + ".editorial"):
+            marker = prior / name
+            marker.touch()
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(*args, [])
+            marker.unlink()
+        self.conn.execute("ALTER TABLE model_calls RENAME TO previous")
+        self.conn.execute("CREATE TABLE model_calls AS SELECT * FROM previous")
+        self.conn.execute("INSERT INTO model_calls(ref,provider,ok,list_cost) VALUES(?,'commandcode',0,0)", (key,))
+        with self.assertRaises(stage.MissingReading):
+            stage.completion(*args, [])
+        self.client.post.assert_not_called()
+
+    def test_pending_is_durable_before_transmission_and_survives_interruption(self):
+        pending = stage.READ_CACHE / "luna.pending"
+        key = stage.digest(["example", "susi_detail_write", []])
+        def interrupt(*args, **kwargs):
+            self.assertEqual(pending.read_text(), key)
+            self.assertEqual(sync.call_count, 2)
+            raise KeyboardInterrupt
+        self.client.post.side_effect = interrupt
+        with patch.object(os, "fsync", wraps=os.fsync) as sync, self.assertRaises(KeyboardInterrupt):
+            stage.completion(self.root, self.conn, "example", "susi_detail_write", [])
+        with self.assertRaises(stage.BudgetStop):
+            stage.completion(self.root, self.conn, "other", "susi_detail_read", [], "abc")
+        self.client.post.assert_called_once()
+
+    def test_luna_uses_cached_version_without_deepseek(self):
+        with patch.object(stage.llm_chain, "luna_text", return_value=("{}", "openai/gpt-6-luna")) as call:
+            for root in (self.root, self.root / "new"):
+                self.assertEqual(stage.completion(root, self.conn, "example", "read",
+                                                 [], "abc"), "{}")
             call.assert_called_once()
+
+    def test_missing_key_stops_before_reservation(self):
+        with patch.dict(os.environ, OPENAI_API_KEY=""):
+            with self.assertRaises(stage.llm_chain.LLMUnavailable):
+                stage.completion(self.root, self.conn, "example", "read", [], "abc")
+            self.client.post.assert_not_called()
+            self.assertFalse(list(stage.READ_CACHE.glob("*.requested")))
+
+    def test_api_accounts_for_cached_input_and_reasoning_without_caps(self):
+        def send(url, **kwargs):
+            self.assertTrue(list(stage.READ_CACHE.glob("content-*.requested")))
+            self.assertEqual(url, "https://gateway.ai.cloudflare.com/test/openai/responses")
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertFalse(self.client.trust_env)
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test")
+            self.assertEqual(kwargs["headers"]["cf-aig-authorization"], "Bearer gateway")
+            self.assertFalse(set(kwargs["json"]) & (stage.llm_chain.OUTPUT_CAP_KEYS | {"reasoning", "temperature"}))
+            return self.client.post.return_value
+        self.client.post.side_effect = send
+        self.assertEqual(stage.completion(self.root, self.conn, "example", "read", [], "abc"), "{}")
+        self.assertEqual(self.client.post.call_count, 1)
+        self.assertAlmostEqual(self.log.call_args.kwargs["list_cost"], .000141)
+        self.assertEqual(self.log.call_args.kwargs["provider"], "openai-api")
+
+    def test_unpriced_answer_is_saved_then_stops_spending(self):
+        self.reply.pop("usage")
+        self.log.side_effect = lambda **kw: self.conn.execute(
+            "INSERT INTO model_calls VALUES(date('now'),1,?,?,NULL,NULL)", (kw["list_cost"], kw["ref"]))
+        with self.assertRaises(stage.BudgetStop):
+            stage.completion(self.root, self.conn, "example", "read", [], "abc")
+        self.assertEqual(stage.completion(self.root, self.conn, "example", "read", [], "abc"), "{}")
+        with self.assertRaises(stage.BudgetStop):
+            stage.completion(self.root, self.conn, "example", "read", [], "different")
+        self.client.post.assert_called_once()
+
+    def test_cache_writes_long_context_and_inconsistent_usage(self):
+        usage = self.reply["usage"]
+        details = usage["input_tokens_details"]
+        details.update(cache_write_tokens=700,
+                       cache_write_tokens_details=dict(ttl_30m_tokens=300, ttl_12h_tokens=400))
+        for n, price in ((272000, (271200*.10 + 1 + 300*.125 + 400*.25 + 50) / 1e6),
+                         (272001, (271201*.20 + 2 + 300*.25 + 400*.50 + 75) / 1e6)):
+            usage["input_tokens"] = n
+            self.assertAlmostEqual(stage.llm_chain._luna_usage(self.reply)[2], price)
+        for bad in ([], None, dict(usage, input_tokens=700), dict(usage, input_tokens=True),
+                    dict(usage, output_tokens=-1), dict(usage, total_tokens=3),
+                    dict(usage, input_tokens_details="malformed"),
+                    dict(usage, input_tokens_details=dict(cache_write_tokens=500)),
+                    dict(usage, input_tokens_details=dict(details, cache_write_tokens=699))):
+            self.assertIsNone(stage.llm_chain._luna_usage(dict(self.reply, usage=bad))[2])
+        for bad in (dict(model="gpt-6-luna-other"), dict(service_tier="priority")):
+            self.assertIsNone(stage.llm_chain._luna_usage(dict(self.reply, **bad))[2])
+
+    def test_accounting_failure_blocks_other_work_and_editorial_repurchase(self):
+        self.log.side_effect = sqlite3.OperationalError("disk full")
+        with self.assertRaises(sqlite3.OperationalError):
+            stage.completion(self.root, self.conn, "example", "susi_detail_revise", [])
+        with self.assertRaises(stage.MissingReading):
+            stage.completion(self.root / "other", self.conn, "example", "susi_detail_revise", [])
+        with self.assertRaises(stage.BudgetStop):
+            stage.completion(self.root, self.conn, "example", "susi_detail_recheck", [])
+        self.client.post.assert_called_once()
+
+    def test_separate_reader_sees_committed_empty_answers_and_stops_mid_listing(self):
+        path = self.root / "snapshot.db"
+        writer = sqlite3.connect(path)
+        self.addCleanup(writer.close)
+        self.conn.backup(writer)
+        reader = stage.susi_preview.open_readonly_db(path)
+        self.addCleanup(reader.close)
+        def record(**kw):
+            with writer:
+                writer.execute("INSERT INTO model_calls VALUES(date('now'),0,?,?,?,?)",
+                               (kw["list_cost"], kw["ref"], kw["error"], kw["completion_tokens"]))
+        self.log.side_effect = record
+        self.reply["output"] = []
+        for version, error in (("1", stage.EmptyAnswer), ("2", stage.BudgetStop), ("3", stage.BudgetStop)):
+            with self.assertRaises(error):
+                stage.completion(self.root, reader, "example", "susi_detail_read", [], version)
+        self.assertEqual(self.client.post.call_count, 2)
+
+    def test_revision_budget_stop_does_not_mark_revision_complete(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        item = self.linked_item()
+        stage.save(self.root / "verification.json", {})
+        stage.save(self.root / "inventory.json", [item])
+        stage.save(self.root / ("sol-reviewed-" + stage.digest("i") + ".json"),
+                   dict(slug="example", item_id="i", hold="review", draft={"en": {}},
+                        review={"issues": ["omission"]}))
+        with patch.object(stage.susi_preview, "open_readonly_db", side_effect=self._snapshot), \
+                patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[]), \
+                patch.object(stage, "revise", side_effect=stage.BudgetStop("cap")):
+            self.assertFalse(stage.run(self.root, revise_held=True))
+        self.assertFalse(list(self.root.glob("*-revised-*")))
+
+    def test_incomplete_answer_is_charged_and_never_retried(self):
+        self.reply["status"] = "incomplete"
+        with self.assertRaises(stage.llm_chain.LLMUnavailable):
+            stage.completion(self.root, self.conn, "example", "read", [], "abc")
+        self.assertEqual(self.log.call_args.kwargs["ok"], 0)
+        self.assertAlmostEqual(self.log.call_args.kwargs["list_cost"], .000141)
+        with self.assertRaises(stage.MissingReading):
+            stage.completion(self.root, self.conn, "example", "read", [], "abc")
+        self.client.post.assert_called_once()
+
+    def test_lost_or_interrupted_read_never_buys_a_replacement(self):
+        key = stage.digest(["example", "read", "v1"])
+        self.conn.execute("INSERT INTO model_calls VALUES(date('now'),1,.02,?,NULL,70)", (key,))
+        self.conn.commit()
+        def timeout(*args, before_send, **kwargs):
+            before_send()
+            raise TimeoutError
+        with patch.object(stage.llm_chain, "luna_text", side_effect=timeout) as call:
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(self.root, self.conn, "example", "read", [], "v1")
+            call.assert_not_called()
+            with self.assertRaises(TimeoutError):
+                stage.completion(self.root, self.conn, "example", "read", [], "v2")
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(self.root, self.conn, "example", "read", [], "v2")
+            call.assert_called_once()
+
+    def test_unknown_charge_without_saved_reading_is_held(self):
+        key = stage.digest(["example", "read", "v1"])
+        self.conn.execute("INSERT INTO model_calls VALUES(date('now'),0,NULL,?,'timeout',NULL)", (key,))
+        with patch.object(stage.llm_chain, "luna_text") as call:
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(self.root, self.conn, "example", "read", [], "v1")
+            call.assert_not_called()
+
+    def test_accounted_429_survives_restart_and_holds_replay(self):
+        def rate_limited(messages, *, before_send, **kwargs):
+            before_send()
+            self.log(purpose=kwargs["purpose"], ref=kwargs["ref"], ok=0,
+                     provider="openai-api", error="HTTP 429", completion_tokens=None,
+                     list_cost=0)
+            raise stage.llm_chain.LLMUnavailable("HTTP 429")
+
+        with patch.object(stage.llm_chain, "luna_text", side_effect=rate_limited) as call:
+            with self.assertRaises(stage.llm_chain.LLMUnavailable):
+                stage.completion(self.root, self.conn, "example", "susi_detail_read", [], "v429")
+            self.assertEqual(self.log.call_count, 1)
+            self.assertTrue(list(stage.READ_CACHE.glob("*.requested")))
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(self.root, self.conn, "example", "susi_detail_read", [], "v429")
+            call.assert_called_once()
+            self.assertEqual(self.log.call_count, 1)
 
     def test_verify_original_instead_of_compressed_copy(self):
         import sys
@@ -45,9 +236,30 @@ class RecoveryTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        cache = patch.object(stage, "READ_CACHE", self.root / "cache")
+        cache.start()
+        self.addCleanup(cache.stop)
         self.conn = sqlite3.connect(":memory:")
         self.addCleanup(self.conn.close)
-        self.conn.execute("CREATE TABLE model_calls(called_at,ok,list_cost,ref,error,completion_tokens)")
+        self.conn.execute("CREATE TABLE model_calls(called_at,ok,list_cost,ref,error,completion_tokens,"
+                          "dev_slug AS ('example'),purpose AS ('susi_detail_read'),provider AS ('openai-api'))")
+        self.conn.execute("CREATE TABLE documents(dev_slug,md5)")
+        mocks = ExitStack()
+        self.addCleanup(mocks.close)
+        mocks.enter_context(patch.dict(os.environ, OPENAI_API_KEY="test"))
+        mocks.enter_context(patch.object(stage.llm_chain, "_read_env", return_value={
+            "AI_GATEWAY_URL": "https://gateway.ai.cloudflare.com/test", "AI_GATEWAY_TOKEN": "gateway"}))
+        mocks.enter_context(patch.dict(stage.llm_chain._PROCESS_SPEND))
+        self.log = mocks.enter_context(patch("mcp_server.db.record_model_call"))
+        session = mocks.enter_context(patch.object(stage.llm_chain.requests, "Session"))
+        self.client = session.return_value.__enter__.return_value
+        self.client.post.return_value.status_code = 200
+        self.reply = dict(model="gpt-6-luna", status="completed",
+                          usage=dict(input_tokens=1000, input_tokens_details=dict(cached_tokens=100),
+                                     output_tokens=100, output_tokens_details=dict(reasoning_tokens=90)),
+                          output=[dict(type="reasoning"), dict(type="message", role="assistant",
+                                  content=[dict(type="output_text", text="{}")])])
+        self.client.post.return_value.json.return_value = self.reply
         guard = patch.object(stage.llm_chain, "chat", side_effect=AssertionError("live call"))
         guard.start()
         self.addCleanup(guard.stop)
@@ -64,12 +276,107 @@ class RecoveryTest(unittest.TestCase):
         self.conn.execute("INSERT INTO model_calls VALUES(date('now'),0,.02,?,'empty answer',32768)", (key,))
         with self.assertRaises(stage.EmptyAnswer):
             stage.completion(self.root, self.conn, "example", "read", [], "version")
+        self.client.post.assert_not_called()
 
     def test_cached_reading_survives_prompt_changes(self):
         key = stage.digest(["example", "read", "version"])
         stage.save(self.root / (key + ".json"), {"answer": "saved"})
         self.assertEqual(stage.completion(self.root, self.conn, "example", "read",
                                           [{"content": "changed"}], "version"), "saved")
+
+    def linked_item(self):
+        self.conn.execute("CREATE TABLE wix_links(item_id,dev_slug,collection_id,link_state,site_id)")
+        self.conn.execute("INSERT INTO wix_links VALUES('i','example','Listings','linked',?)",
+                          (stage.config.WIX_LISTINGS_SITE_ID,))
+        return dict(slug="example", id="i", data=dict(published=True, title="Example", saleStatus="resale"))
+
+    def test_owner_approval_is_one_pass_and_does_not_rebuy_or_ignore_pending(self):
+        self.conn.execute("INSERT INTO model_calls VALUES(date('now'),1,NULL,'old',NULL,1)")
+        self.conn.execute("INSERT INTO model_calls VALUES(date('now'),1,2.1,'other',NULL,1)")
+        self.conn.commit()
+        for _ in range(2):
+            stage.completion(self.root, self.conn, "example", "susi_detail_read", [], "abc",
+                             owner_approved=True)
+        self.client.post.assert_called_once()
+        with self.assertRaises(stage.BudgetStop):
+            stage.check_budget(self.conn)
+        (stage.READ_CACHE / "luna.pending").touch()
+        with self.assertRaises(stage.BudgetStop):
+            stage.check_budget(self.conn, owner_approved=True)
+
+    def test_revision_uses_only_cached_quotes_and_cannot_clear_a_hold(self):
+        item = self.linked_item()
+        detail = dict(en="lift", es="elevador", source_quote="elevador", kind="shared")
+        doc = dict(drive_file_id="d", md5="hash", kind="brochure", modified_time="today")
+        result = dict(slug="example", item_id="i", sources=[dict(doc, details=[detail])],
+                      keep=[0], skipped=["missing"], draft={}, review={"issues": ["missing qualifier"]},
+                      hold="review or incomplete sources")
+        raw = {"keep": [0], **{k: dict(summary=(detail[k] + " ") * 30, brief=(detail[k] + " ") * 12,
+                                         coverage=[detail[k]]) for k in ("en", "es")}}
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[doc, dict(doc, drive_file_id="missing", md5=None)]), \
+                patch.object(stage, "completion", side_effect=[json.dumps(raw), json.dumps(
+                    dict(approved=True, issues=[], human_review=["legacy claim"]))]) as call:
+            revised = stage.revise(self.root, self.conn, item, result)
+            self.assertTrue(revised["copy_passed"])
+            self.assertEqual(revised["hold"], result["hold"])
+            self.assertEqual(revised["skipped"], ["missing"])
+            doc["md5"] = "changed"
+            self.assertEqual(stage.revise(self.root, self.conn, item, result)["hold"], "source changed")
+            self.assertEqual([c.args[3] for c in call.call_args_list],
+                             ["susi_detail_revise", "susi_detail_recheck"])
+
+    def test_first_pass_and_resume_use_same_revision_identity(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        item = self.linked_item()
+        stage.save(self.root / "inventory.json", [item])
+        stage.save(self.root / "verification.json", {})
+        held = dict(hold="review", draft={"en": {}}, review={"issues": ["omission"]})
+        with patch.object(stage.susi_preview, "open_readonly_db", side_effect=self._snapshot), \
+                patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[]), \
+                patch.object(stage, "recover", return_value=held) as recover, \
+                patch.object(stage, "revise", return_value={"hold": "review"}) as revise:
+            stage.run(self.root, revise_held=True)
+            stage.run(self.root, revise_held=True)
+        recover.assert_called_once()
+        revise.assert_called_once()
+        saved = json.loads(next(self.root.glob("luna-reviewed-*.json")).read_text())
+        self.assertEqual(revise.call_args.args[-1], saved)
+        self.assertEqual((saved["slug"], saved["item_id"]), ("example", "i"))
+
+    def test_legacy_writer_hold_has_one_correction_from_quotes_and_no_reread(self):
+        item = self.linked_item()
+        doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now")
+        detail = dict(en="garden", es="jardín", kind="private", source_quote="garden")
+        inputs = stage.input_digest(item, [doc])
+        held = dict(slug="example", item_id="i", hold="writer validation", inputs=inputs,
+                    findings=["missing coverage"], keep=[1], skipped=[],
+                    sources=[dict(doc, details=[detail, detail])])
+        path = self.root / ("luna-reviewed-" + inputs + ".json")
+        stage.save(path, held)
+        stage.save(self.root / "inventory.json", [item])
+        raw = dict(keep=[1], paragraphs=[dict(covers=[1], en="garden " * 30, es="jardín " * 30)],
+                   en=dict(brief="garden " * 12), es=dict(brief="jardín " * 12))
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[doc]), \
+                patch.object(stage, "completion", side_effect=[json.dumps(raw), json.dumps(
+                    dict(approved=True, issues=[], human_review=[]))]) as call:
+            for _ in range(2):
+                stage._run_locked(self.root, self.conn, True)
+        self.assertEqual([c.args[3] for c in call.call_args_list], ["susi_detail_revise", "susi_detail_recheck"])
+        for request in call.call_args_list:
+            self.assertNotIn("missing coverage", request.args[4][0]["content"])
+        self.assertEqual(json.loads(path.read_text()), held)
+        correction = json.loads(next(self.root.glob("luna-revised-*")).read_text())
+        self.assertTrue(correction["copy_passed"])
+        self.assertEqual(correction["hold"], held["hold"])
+
+    def _snapshot(self):
+        self.conn.commit()
+        conn = sqlite3.connect(":memory:")
+        self.conn.backup(conn)
+        return conn
 
     def test_only_public_text_of_matching_document_goes_to_reader(self):
         pdf = self.root / "home.pdf"
@@ -81,9 +388,104 @@ class RecoveryTest(unittest.TestCase):
                    kind="brochure", modified_time="2026-12-20")
         with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
                 patch.object(stage, "sources", return_value=[doc, doc, dict(doc, md5="changed")]), \
-                patch.object(stage, "completion", return_value=json.dumps({})) as ask:
+                patch.object(stage, "completion", return_value=json.dumps({"property_details": []})) as ask:
             result = stage.recover(self.root, self.conn, "example", "Example", {})
         self.assertEqual(ask.call_count, 1)
         self.assertNotIn("SECRET", ask.call_args.args[4][0]["content"])
         self.assertEqual(result["skipped"], ["a"])
         self.assertIn("hold", result)
+
+    def test_recovery_scope_and_saved_reading_identity(self):
+        c = self.conn
+        c.row_factory = sqlite3.Row
+        c.executescript("""
+            DROP TABLE documents;
+            CREATE TABLE documents(dev_slug,drive_file_id,md5,modified_time,drive_name,
+                text_path,local_path,drive_path,mime_type,doc_type_override,doc_type,
+                publicly_shareable,is_real_estate,relevance,text_chars);
+            CREATE TABLE extracted(dev_slug,drive_file_id,document_hash,doc_type,data,created_at);
+            CREATE TABLE extraction_versions(id,dev_slug,document_hash,doc_type,data_json);
+        """)
+        for fid, share, real, relevance, override in (
+                ("pdf",1,None,None,None), ("override",1,1,"listing","brochure"),
+                ("manual",1,1,"listing","other"), ("private",0,1,"listing",None),
+                ("unrelated",1,0,"listing",None), ("wrong",1,1,"mismatch",None)):
+            c.execute("""INSERT INTO documents VALUES ('example',?,?,1,'A.pdf','','',
+                       'Proyecto/Fichas Técnicas/','application/pdf',?,'other',?,?,?,0)""",
+                      (fid, fid, override, share, real, relevance))
+        c.execute("""INSERT INTO documents VALUES ('example','work',NULL,1,'Plan','','','',
+                   'application/vnd.google-apps.document',NULL,'master_plan',1,1,'listing',0)""")
+        data = json.dumps({"property_details": []})
+        c.execute("INSERT INTO extracted VALUES('example','old','pdf','technical_specs',?,1)", (data,))
+        c.execute("INSERT INTO extraction_versions VALUES(1,'example','override','brochure',?)", (data,))
+        for slug, role in (("other","technical_specs"), ("example","price_list")):
+            c.execute("INSERT INTO extracted VALUES(?,'pdf','pdf',?,'{\"property_details\":[1]}',2)",
+                      (slug, role))
+        docs = {d["drive_file_id"]: d for d in stage.sources(c, "example")}
+        self.assertEqual(set(docs), {"pdf", "override", "work"})
+        self.assertEqual(docs["pdf"]["kind"], "technical_specs")
+        self.assertEqual(docs["override"]["kind"], "brochure")
+        self.assertEqual(docs["pdf"]["data"], data)
+        self.assertEqual(docs["override"]["data"], data)
+        self.assertIsNone(docs["work"]["data"])
+        self.assertEqual(c.execute("SELECT doc_type FROM documents WHERE drive_file_id='pdf'").fetchone()[0],
+                         "other")
+
+    def test_same_bytes_in_other_role_hold_without_second_read(self):
+        raw = b"same source bytes"
+        pdf = self.root / "same.pdf"
+        pdf.write_bytes(raw)
+        text = self.root / "same.txt"
+        text.write_text("Same source bytes with public physical details.")
+        digest = hashlib.md5(raw).hexdigest()
+        docs = [
+            dict(drive_file_id="a", md5=digest, modified_time="today", kind="brochure",
+                 local_path=str(pdf), text_path=str(text), data=None),
+            dict(drive_file_id="b", md5=digest, modified_time="today", kind="technical_specs",
+                 local_path=str(pdf), text_path=str(text), data=None),
+        ]
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=docs), \
+                patch.object(stage, "completion",
+                             return_value=json.dumps({"property_details": [], "resale_ask": None})) as ask:
+            result = stage.recover(self.root, self.conn, "example", "Example", {})
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(result["skipped"], ["b"])
+        self.assertEqual(result["pending"], [
+            {"reason": "incompatible role reading", "request": digest}])
+
+    def test_held_duplicate_and_distinct_workspace_sources(self):
+        item = self.linked_item()
+        doc = dict(drive_file_id="a", md5="hash", kind="brochure", modified_time="today")
+        docs = [doc, dict(doc, drive_file_id="b"), dict(doc, drive_file_id="c", md5=None)]
+        result = dict(slug="example", item_id="i", sources=[], skipped=["a", "c"])
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=docs):
+            self.assertIsNone(stage.review_change(self.conn, item, result))
+            docs.append(dict(doc, drive_file_id="d", md5=None))
+            self.assertEqual(stage.review_change(self.conn, item, result), "source set changed")
+            docs.pop()
+            docs[1]["kind"] = "master_plan"
+            self.assertEqual(stage.review_change(self.conn, item, result), "source set changed")
+            self.conn.execute("UPDATE wix_links SET link_state='inactive'")
+            self.assertIn("mapping", stage.review_change(self.conn, item, result))
+
+    def test_original_integrity_and_bad_answers_are_held_per_document(self):
+        stage.save(self.root / "verification.json", {})
+        originals = self.root / "originals"
+        originals.mkdir()
+        docs = []
+        for fid in ("a","b","c","d","e","f"):
+            docs.append(dict(drive_file_id=fid, md5=fid, modified_time="today", kind="brochure", data=None))
+            stage.save(originals / (fid + ".json"), dict(md5="other" if fid=="a" else fid,
+                       text="changed" if fid=="b" else "original", sha256=hashlib.sha256(b"original").hexdigest()))
+        docs.append(dict(docs[0], drive_file_id="work", md5=None))
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=docs), \
+                patch.object(stage, "completion", side_effect=["{", "[]", '{"property_details":false}',
+                    '{"property_details":[]}']) as ask:
+            result = stage.recover(self.root, self.conn, "example", "Example", {})
+        self.assertEqual([call.args[5] for call in ask.call_args_list], list("cdef"))
+        self.assertEqual(result["skipped"], [*list("abcde"), "work"])
+        self.assertEqual(result["without_details"], ["f"])
+        self.assertEqual(result["hold"], "no verified public details")

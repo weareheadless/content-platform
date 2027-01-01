@@ -72,6 +72,7 @@ class _Base(unittest.TestCase):
         db.upsert_document({
             "dev_slug": self.slug, "drive_file_id": "brochure",
             "drive_name": "Brochure.pdf", "doc_type": "brochure",
+            "modified_time": "2026-12-01T00:00:00Z",
             "mime_type": "application/pdf", "local_path": str(brochure),
             "text_path": str(text_path), "text_chars": 41, "md5": "brochure-md5",
         })
@@ -334,8 +335,8 @@ class FlowFreezeAndFactsTest(_Base):
         self.assertIsNone(structured.get("price_range"))
         self.assertEqual(structured.get("price_source"), "none")
         self.assertIsNone(payload["development"].get("price_range"))
+        self.assertIsNone(structured.get("currency"))
         # Identity/policy fields stay frozen.
-        self.assertEqual(structured.get("currency"), "MXN")
         self.assertEqual(structured.get("listing_type"), "Presale")
         self.assertEqual(payload["development"].get("listing_type"), "Presale")
         self.assertEqual(payload["development"].get("location"), "Tulum")
@@ -375,7 +376,7 @@ class IdempotencyTest(_Base):
             self.assertEqual(run.call_count, 1)
             # Bumping the flow version invalidates the frozen result.
             with mock.patch.object(
-                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "4"):
+                    operations_service, "READ_WRITE_CHECK_FLOW_VERSION", "future"):
                 operations_service._read_write_check_freeze(self.slug)
             self.assertEqual(run.call_count, 2)
 

@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import change_events, config, db  # noqa: E402
+from mcp_server import change_detection, change_events, config, db  # noqa: E402
 from mcp_server import drive, classifier, extractor, compressor, seeds  # noqa: E402
 from mcp_server import image_compressor  # noqa: E402
 from mcp_server import structure_classifier, job_service  # noqa: E402
@@ -97,8 +97,10 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         existing = db.get_document_by_drive_id(slug, file_id)
         if existing and existing.get("doc_type_override"):
             doc_type = existing["doc_type_override"]
-        if (existing and existing.get("md5") == f.get("md5Checksum")
-                and existing.get("doc_type") == doc_type):
+        if not change_detection.content_changed(existing, f):
+            if existing["doc_type"] != doc_type and not (
+                    existing["doc_type"] == "financing_plan" and doc_type == "price_list"):
+                db.update_document_type(slug, file_id, doc_type, source=existing)
             continue
 
         if mime == "application/pdf" or mime in drive.EXPORTABLE_MIMES:
@@ -133,7 +135,7 @@ def _crawl_files(slug: str, files: list[dict]) -> int:
         text_chars = 0
         ocr_engine = None
         if result.suffix.lower() == ".pdf":
-            text, engine = extractor.extract_text(result, doc_type=doc_type)
+            text, engine = extractor.extract_text(result, doc_type=doc_type, local_only=True)
             if text:
                 text_path = dev_storage_dir(slug) / config.TEXT_DIR_NAME / f"{file_id}.txt"
                 extractor.save_text(text, text_path)
@@ -267,7 +269,7 @@ def process_development(
         # Skip already-processed files (md5 match) — but still propagate
         # classification improvements.
         existing = db.get_document_by_drive_id(slug, file_id)
-        if existing and existing.get("md5") == f.get("md5Checksum"):
+        if not change_detection.content_changed(existing, f):
             # Preserve a content-aware financing classification when the
             # filename/path fallback still calls the unchanged file a price_list.
             if existing.get("doc_type_override"):
@@ -276,22 +278,7 @@ def process_development(
                     and doc_type == "price_list"):
                 doc_type = existing["doc_type"]
             if existing.get("doc_type") != doc_type:
-                db.upsert_document({
-                    "dev_slug": slug,
-                    "drive_file_id": file_id,
-                    "drive_name": f.get("name"),
-                    "drive_path": f.get("path"),
-                    "doc_type": doc_type,
-                    "mime_type": mime,
-                    "size_bytes": existing.get("size_bytes"),
-                    "md5": f.get("md5Checksum"),
-                    "modified_time": f.get("modifiedTime"),
-                    "local_path": existing.get("local_path"),
-                    "text_path": existing.get("text_path"),
-                    "text_chars": existing.get("text_chars"),
-                    "ocr_engine": existing.get("ocr_engine"),
-                    "extracted_at": existing.get("extracted_at"),
-                })
+                db.update_document_type(slug, file_id, doc_type, source=existing)
             continue
 
         if existing and existing.get("doc_type_override"):
@@ -340,7 +327,7 @@ def process_development(
         text_chars = 0
         ocr_engine = None
         if result.suffix.lower() == ".pdf":
-            text, engine = extractor.extract_text(result, doc_type=doc_type)
+            text, engine = extractor.extract_text(result, doc_type=doc_type, local_only=True)
             if text:
                 text_path = dev_storage_dir(slug) / config.TEXT_DIR_NAME / f"{file_id}.txt"
                 extractor.save_text(text, text_path)

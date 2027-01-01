@@ -260,8 +260,11 @@ class ResolveCurrencyTest(_WithTempDb):
     def test_reuses_extract_info_currency(self):
         # Main extraction detected MXN for this file.
         self._conn.execute(
-            """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at)
-               VALUES (?,?,?,?,?,?)""",
+            """INSERT INTO documents (dev_slug, drive_file_id, doc_type, md5, created_at)
+               VALUES ('aak','fid1','price_list','version-a','2026-08-08')""")
+        self._conn.execute(
+            """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data, model, created_at, document_hash)
+               VALUES (?,?,?,?,?,?,'version-a')""",
             ("aak", "fid1", "price_list",
              '{"price_range": "2,000,000 MXN", "currency": "MXN"}', "test",
              "2026-08-08T00:00:00+00:00"),
@@ -272,6 +275,8 @@ class ResolveCurrencyTest(_WithTempDb):
             "aak", "fid1", "USD", {"studio": 73500},
         )
         self.assertEqual(cur, "MXN")
+        self._conn.execute("UPDATE documents SET md5='version-b'")
+        self.assertEqual(price_sqm.resolve_currency("aak", "fid1", "USD", {})[0], "USD")
 
     def test_flags_implausible_usd(self):
         # No extract_info row -> falls back to LLM guess, but flags magnitude.
@@ -802,7 +807,7 @@ class ExtractSizeRangeOnlyTest(unittest.TestCase):
             )
         self.assertEqual(result, {"size_m2_min": 68, "size_m2_max": 92})
         call.assert_called_once()
-        self.assertEqual(call.call_args.kwargs["max_tokens"], 1000)
+        self.assertNotIn("max_tokens", call.call_args.kwargs)
         self.assertIn("surface area", call.call_args.args[0])
         self.assertIn("0.092903", call.call_args.args[0])
         self.assertNotIn("price_per_sqm", call.call_args.args[0])
@@ -894,22 +899,21 @@ class ExtractSizeRangeOnlyTest(unittest.TestCase):
         call.assert_not_called()
 
 
-class CallLlmJsonEscalationTest(unittest.TestCase):
-    def test_escalates_budget_on_finish_length(self):
-        """_call_llm_json retries 1x->2x->4x on empty content (finish=length)."""
+class CallLlmJsonTest(unittest.TestCase):
+    def test_no_retry_or_output_cap_on_finish_length(self):
         calls = []
 
         provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
 
         def fake_chat(*, messages, payload, timeout):
-            calls.append(payload["max_tokens"])
+            calls.append(payload.get("max_tokens"))
             return ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}, provider)
 
         with mock.patch("mcp_server.llm_chain.chat", side_effect=fake_chat), \
              mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
-            result = price_sqm._call_llm_json("prompt", max_tokens=4000)
+            result = price_sqm._call_llm_json("prompt")
         self.assertIsNone(result)
-        self.assertEqual(calls, [4000, 8000, 16000])
+        self.assertEqual(calls, [None])
 
     def test_truncation_is_reported_to_the_caller_only_on_request(self):
         provider = mock.Mock(); provider.name = "commandcode"; provider.model = "deepseek"
@@ -921,16 +925,12 @@ class CallLlmJsonEscalationTest(unittest.TestCase):
              mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
             flag: dict = {}
             self.assertIsNone(
-                price_sqm._call_llm_json("prompt", max_tokens=1000, truncated=flag))
+                price_sqm._call_llm_json("prompt", truncated=flag))
         self.assertEqual(flag, {"truncated": True})
 
 
 class PriceDataBudgetTest(unittest.TestCase):
-    """A dense price list needs room to answer: 32000 -> 64000.
-
-    An answer that is still empty at the top budget is an UNREAD sheet, not a
-    sheet without a price: it must not be stored as "no price".
-    """
+    """Truncated readings remain unresolved."""
 
     TEXT = (
         "PRICE LIST TULUM availability\n"
@@ -947,13 +947,13 @@ class PriceDataBudgetTest(unittest.TestCase):
         provider.model = "deepseek"
 
         def fake_chat(*, messages, payload, timeout, **_metadata):
-            budgets.append(payload["max_tokens"])
+            budgets.append(payload.get("max_tokens"))
             return ({"choices": [{"message": {"content": ""},
                                   "finish_reason": "length"}]}, provider)
 
         return fake_chat
 
-    def test_price_data_budgets_escalate_and_truncation_is_unread(self):
+    def test_price_data_truncation_is_unread_without_retry(self):
         budgets: list[int] = []
         with tempfile.TemporaryDirectory() as tmp:
             pl = Path(tmp) / "price_list.txt"
@@ -963,7 +963,7 @@ class PriceDataBudgetTest(unittest.TestCase):
                  mock.patch.object(config, "TEXT_API_KEY", "llm.env"):
                 result = price_sqm.extract_price_data("Tulum Dev", str(pl), [])
 
-        self.assertEqual(budgets, [32000, 64000])
+        self.assertEqual(budgets, [None])
         self.assertIsNotNone(result)
         self.assertIn(price_sqm.UNITS_TRUNCATED_MARKER, result["notes"])
         # No per-m² figure from a partial answer, and no "no price" claim.
@@ -1032,7 +1032,7 @@ class VisionPriceDataFallbackTest(unittest.TestCase):
         """A price list WITH usable text goes through the text path only."""
         with tempfile.TemporaryDirectory() as tmp:
             txt = Path(tmp) / "price_list.txt"
-            txt.write_text("PRICE LIST 68 m2 $2,000,000 MXN with lots of data",
+            txt.write_text("PRICE LIST 68 m2 $2,000,000 MXN with lots of data and details",
                            encoding="utf-8")
             pdf = Path(tmp) / "price_list.pdf"
             pdf.write_bytes(b"%PDF-1.4 fake")
@@ -1050,10 +1050,7 @@ class VisionPriceDataFallbackTest(unittest.TestCase):
         self.assertIsNotNone(result)
         m.assert_not_called()
 
-    def test_empty_text_result_with_pdf_falls_back_to_vision(self):
-        """A text path that returns NO price data (image-only floormap) must
-        still fall through to vision when a PDF exists — the prices are drawn
-        as graphics, not text, so the vision model reads the pages directly."""
+    def test_failed_text_answer_does_not_fall_back_to_vision(self):
         with tempfile.TemporaryDirectory() as tmp:
             txt = Path(tmp) / "price_list.txt"
             txt.write_text("Disponibilidad\nMaster Plan\nFase 1 Entrega otoño 2027",
@@ -1062,20 +1059,18 @@ class VisionPriceDataFallbackTest(unittest.TestCase):
             pdf.write_bytes(b"%PDF-1.4 fake")
             with mock.patch.object(
                 price_sqm, "extract_price_data",
-                return_value={"price_range": None, "currency": "unknown",
-                              "price_per_sqm": {}, "notes": "no prices"}), \
+                return_value=None) as text, \
                  mock.patch.object(
                      price_sqm, "_extract_price_data_via_vision",
                      return_value={"price_range": "2,000,000 - 3,000,000 MXN",
                                    "currency": "MXN",
                                    "price_per_sqm": {"general": 30000},
-                                   "notes": "vision"}):
+                                   "notes": "vision"}) as vision:
                 result = price_sqm._extract_price_sqm_with_fallback(
                     "Test Dev", "dev", str(txt), [], pdf_path=str(pdf))
-        self.assertEqual(result["price_range"], "2,000,000 - 3,000,000 MXN")
-        self.assertEqual(result["price_per_sqm"], {"general": 30000})
-        # Vision result is tagged so callers can bound it to one shot.
-        self.assertIn(price_sqm.VISION_USED_MARKER, result["notes"])
+        self.assertIsNone(result)
+        text.assert_called_once()
+        vision.assert_not_called()
 
     def test_empty_text_result_no_pdf_returns_text_result(self):
         """No PDF -> no vision fallback; the (empty) text result is returned."""

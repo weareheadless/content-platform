@@ -9,6 +9,16 @@ def _file(name, mime, doc_type, path=""):
     return {"name": name, "mimeType": mime, "doc_type": doc_type, "id": name, "path": path}
 
 
+class DocumentPathTest(unittest.TestCase):
+    def test_decomposed_folder_names_and_plurals(self):
+        for folder, expected in (("Presentacio\u0301n", "brochure"),
+                                 ("Ficha te\u0301cnica", "technical_specs"),
+                                 ("Fichas técnicas", "technical_specs")):
+            self.assertEqual(classifier.classify_file("A.pdf", folder, "application/pdf"), expected)
+            self.assertEqual(classifier.classify_file("prices.pdf", folder, "application/pdf"), "price_list")
+            self.assertEqual(classifier.classify_file("WhatsApp.pdf", folder, "application/pdf"), "skip")
+
+
 class ScoreImageTest(unittest.TestCase):
     """Tests for score_image() — marketing-quality image scoring."""
 

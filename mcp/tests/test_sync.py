@@ -7,8 +7,7 @@ Covers:
     never clobbers a parseable existing value.
   - Marker logic: an empty LLM result on a doc WITH price+size is a retryable
     failure (NOT marked NO_PRICE_SIZE); a doc WITHOUT data IS marked.
-  - _do_price_data: fills only missing fields, preserves existing values,
-    re-extracts weak vision estimates, historises only on change.
+  - _do_price_data: reserves each version once, historises only on change.
   - _do_llm_extraction: preserves the price path's price_range/currency.
   - sync_development: fills delivery from a full-doc result end-to-end.
 """
@@ -235,6 +234,19 @@ class StoreExtractionClassificationTest(_WithTempDb):
 
 
 class ScannerChangedOnlyTest(_WithTempDb):
+    def test_scanner_followup_never_buys_missing_fields(self):
+        self._insert_dev("test-dev", delivery=None)
+        for kind in ("brochure", "technical_specs", "price_list", "financing_plan"):
+            self._insert_doc("test-dev", kind, kind)
+        dev = db.get_development("test-dev")
+        with mock.patch.object(sync, "_do_llm_extraction") as read, \
+                mock.patch.object(sync, "_do_price_data") as price, \
+                mock.patch.object(sync, "DELAY", 0):
+            for _ in range(2):
+                sync.sync_development(dev, changed_only=True)
+        read.assert_not_called()
+        price.assert_not_called()
+
     def test_scanner_sync_skips_price_gap_reread_and_legacy_captions(self):
         slug = "test-dev"
         self._insert_dev(slug, delivery="May 2026")
@@ -375,7 +387,10 @@ class MarkerLogicTest(_WithTempDb):
 
         self.assertIsNone(result)
         self.assertIsNone(db.get_price_sqm("test-dev", "fid1"))
-        # Nothing stored, nothing marked: the next run asks again.
+        # A visible gap cannot trigger another purchase.
+        with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback") as read:
+            sync._do_price_data(dev, doc)
+            read.assert_not_called()
         self.assertTrue(sync.needs_price_sqm("test-dev", doc))
         self.assertTrue(sync.needs_price_range("test-dev", doc))
 
@@ -395,7 +410,7 @@ class MarkerLogicTest(_WithTempDb):
             dev = db.get_development("test-dev")
             with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
                                    return_value=payload):
-                result = sync._do_price_data(dev, doc, force_sqm=True)
+                result = sync._do_price_data(dev, doc, force_id="job:1")
 
         self.assertIsNone(result)
         self.assertEqual(db.get_price_sqm("test-dev", "fid1")["studio"], 73500)
@@ -417,14 +432,14 @@ class DoPriceDataTest(_WithTempDb):
                 {"price_range": "2,000,000 MXN", "currency": "MXN"}, "test")
             db.upsert_price_sqm(
                 slug, "fid1", "MXN", {"studio": 73500},
-                size_m2_min=68, size_m2_max=68,
+                source_md5=doc["md5"], size_m2_min=68, size_m2_max=68,
             )
             with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback") as m:
                 result = sync._do_price_data(dev, doc)
             self.assertIsNone(result)
             m.assert_not_called()
 
-    def test_fills_missing_sqm_keeps_existing_range(self):
+    def test_missing_sqm_does_not_repurchase_existing_range(self):
         slug = "test-dev"
         self._insert_dev()
         with tempfile.TemporaryDirectory() as tmp:
@@ -436,19 +451,15 @@ class DoPriceDataTest(_WithTempDb):
             extract_info.store_extraction(
                 slug, "fid1", "price_list",
                 {"price_range": "2,000,000 MXN", "currency": "MXN"}, "test")
-            payload = {"price_range": "9,999,999 USD", "currency": "USD",
-                       "price_per_sqm": {"studio": 80000}, "notes": "computed"}
-            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
-                                   return_value=payload):
+            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback") as read:
                 sync._do_price_data(dev, doc)
+            read.assert_not_called()
         # Existing range preserved (needs_range was False).
         ext = extract_info.get_extraction(slug, "fid1")
         self.assertEqual(ext["data"]["price_range"], "2,000,000 MXN")
-        # Missing sqm filled.
-        row = db.get_price_sqm(slug, "fid1")
-        self.assertEqual(row["studio"], 80000)
+        self.assertIsNone(db.get_price_sqm(slug, "fid1"))
 
-    def test_weak_vision_estimate_re_extracted(self):
+    def test_weak_legacy_vision_estimate_is_held(self):
         slug = "test-dev"
         self._insert_dev()
         with tempfile.TemporaryDirectory() as tmp:
@@ -460,15 +471,12 @@ class DoPriceDataTest(_WithTempDb):
             db.upsert_price_sqm(slug, "fid1", "MXN", {"studio": 73500},
                                 notes="vision estimate")
             self.assertTrue(sync.needs_price_sqm(slug, doc))
-            payload = {"price_range": None, "currency": "MXN",
-                       "price_per_sqm": {"studio": 80000}, "notes": "computed"}
-            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
-                                   return_value=payload):
+            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback") as read:
                 sync._do_price_data(dev, doc)
+            read.assert_not_called()
         row = db.get_price_sqm(slug, "fid1")
-        self.assertEqual(row["studio"], 80000)
-        # First real fill = baseline history snapshot.
-        self.assertEqual(len(db.get_price_sqm_history(dev_slug=slug)), 1)
+        self.assertEqual(row["studio"], 73500)
+        self.assertEqual(db.get_price_sqm_history(dev_slug=slug), [])
 
     def test_history_captured_only_on_change(self):
         slug = "test-dev"
@@ -492,13 +500,13 @@ class DoPriceDataTest(_WithTempDb):
             # Unchanged re-run (forced) -> NO new snapshot.
             with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
                                    return_value=payload(73500)):
-                sync._do_price_data(dev, doc, force_sqm=True)
+                sync._do_price_data(dev, doc, force_id="job:1")
             self.assertEqual(len(db.get_price_sqm_history(dev_slug=slug)), 1)
 
             # Changed value -> new snapshot.
             with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback",
                                    return_value=payload(90000)):
-                sync._do_price_data(dev, doc, force_sqm=True)
+                sync._do_price_data(dev, doc, force_id="job:2")
             self.assertEqual(len(db.get_price_sqm_history(dev_slug=slug)), 2)
             self.assertEqual(
                 db.get_price_sqm_history(dev_slug=slug, unit_type="studio")[0]["value"],
@@ -619,15 +627,16 @@ class SyncDevelopmentTest(_WithTempDb):
             tp.write_text("Availability with unit sizes and USD prices.", encoding="utf-8")
             self._insert_doc(slug, "fid1", "availability_map", text_path=str(tp))
             dev = db.get_development(slug)
-            with mock.patch.object(sync, "_do_price_data", return_value={}) as price, \
+            with mock.patch.object(price_sqm, "_extract_price_sqm_with_fallback", return_value={}) as price, \
                  mock.patch.object(
                      sync, "_do_llm_extraction",
                      return_value={"amenities": [], "description": "", "delivery": None},
                  ) as full, \
                  mock.patch.object(sync.image_caption, "caption_development_images", return_value=0):
-                sync.sync_development(dev, force_price=True, force_full=True)
+                for _ in range(2):
+                    sync.sync_development(dev, force_price=True, force_full=True, force_id="job:1")
         price.assert_called_once()
-        full.assert_called_once()
+        full.assert_not_called()
 
     def test_technical_specs_are_processed_by_forced_full_extraction(self):
         slug = "test-dev"
@@ -710,10 +719,7 @@ class SyncDevelopmentTest(_WithTempDb):
         self.assertEqual(stats["delivery"], 0)
         m.assert_not_called()
 
-    def test_missing_financing_triggers_full_doc(self):
-        # Delivery/amenities/description are all filled, but financing_plan is
-        # missing -> the full-doc pass still runs (can't know if the doc has a
-        # payment plan until it's re-read).
+    def test_missing_financing_does_not_buy_another_read(self):
         slug = "test-dev"
         self._insert_dev(delivery="may-2026")
         with tempfile.TemporaryDirectory() as tmp:
@@ -725,26 +731,15 @@ class SyncDevelopmentTest(_WithTempDb):
                 slug, "fid1", "brochure",
                 {"amenities": ["pool"], "description": "A long enough description"},
                 "test")  # note: NO financing_plan
-            def _fake_extraction(dev_arg, doc):
-                # Actually store the extraction so post-run needs_* checks see
-                # amenities/description as filled (financing stays missing).
-                extract_info.store_extraction(
-                    slug, "fid1", "brochure",
-                    {"amenities": ["pool"], "description": "A long enough "
-                     "description", "financing_plan": None,
-                     "price_range": None, "currency": "unknown", "delivery": None},
-                    "test")
-                return {"amenities": ["pool"], "description": "A long enough "
-                        "description", "financing_plan": None,
-                        "price_range": None, "currency": "unknown", "delivery": None}
-            with mock.patch.object(sync, "_do_llm_extraction", side_effect=_fake_extraction), \
+            with mock.patch.object(sync, "_do_llm_extraction") as read, \
                  mock.patch.object(sync.image_caption, "caption_development_images",
                                    return_value=0):
                 stats = sync.sync_development(dev)
-        self.assertEqual(stats["financing_plan"], 0)  # LLM returned no plan
+        read.assert_not_called()
+        self.assertEqual(stats["financing_plan"], 0)
         self.assertEqual(stats["delivery"], 0)
-        self.assertEqual(stats["amenities"], 1)
-        self.assertEqual(stats["description"], 1)
+        self.assertEqual(stats["amenities"], 0)
+        self.assertEqual(stats["description"], 0)
 
     def test_needs_financing_plan_respects_existing_value(self):
         slug = "test-dev"
@@ -764,10 +759,8 @@ class SyncDevelopmentTest(_WithTempDb):
             self.assertFalse(sync.needs_financing_plan(slug))
 
 
-class VisionOverrideTest(_WithTempDb):
-    """Marker-blocked docs (no_price_range / NO_PRICE_SIZE) with a local PDF
-    get ONE direct vision attempt, then stay skipped — no unbounded vision
-    spend on scanned PDFs."""
+class VisionReservationTest(_WithTempDb):
+    """Vision can be the initial input. A gap cannot buy a second reading."""
 
     def _add_pdf_doc(self, slug, fid, doc_type="price_list"):
         import shutil
@@ -782,7 +775,7 @@ class VisionOverrideTest(_WithTempDb):
         self._conn.commit()
         return db.get_document_by_drive_id(slug, fid)
 
-    def test_marked_doc_gets_one_vision_attempt_then_skipped(self):
+    def test_marked_doc_cannot_trigger_vision(self):
         slug = "test-dev"
         self._insert_dev()
         doc = self._add_pdf_doc(slug, "fid1")
@@ -792,22 +785,14 @@ class VisionOverrideTest(_WithTempDb):
             slug, "fid1", "price_list",
             {"price_range": None, "currency": "unknown",
              "no_price_range": True}, "test")
-        self.assertTrue(sync.needs_price_range(slug, doc))
-
-        # Vision fails -> vision_tried recorded; no repeat on later runs.
+        self.assertFalse(sync.needs_price_range(slug, doc))
         with mock.patch.object(price_sqm, "_extract_price_data_via_vision",
                                return_value=None) as m:
             result = sync._do_price_data(dev, doc)
         self.assertIsNone(result)
-        m.assert_called_once()
-        self.assertFalse(sync.needs_price_range(slug, doc))
-        self.assertFalse(sync.needs_price_sqm(slug, doc))
+        m.assert_not_called()
 
-        with mock.patch.object(price_sqm, "_extract_price_data_via_vision") as m2:
-            sync._do_price_data(dev, doc)
-        m2.assert_not_called()
-
-    def test_vision_override_recovers_data(self):
+    def test_explicit_operator_job_can_recover_data_once(self):
         slug = "test-dev"
         self._insert_dev()
         doc = self._add_pdf_doc(slug, "fid1")
@@ -821,8 +806,10 @@ class VisionOverrideTest(_WithTempDb):
             return_value={"price_range": "2,000,000 - 3,000,000 MXN",
                           "currency": "MXN",
                           "price_per_sqm": {"studio": 80000},
-                          "notes": "from vision"}):
-            sync._do_price_data(dev, doc)
+                          "notes": "from vision"}) as vision:
+            for _ in range(2):
+                sync._do_price_data(dev, doc, force_id="job:1")
+            vision.assert_called_once()
         ext = extract_info.get_extraction(slug, "fid1")
         self.assertEqual(ext["data"]["price_range"], "2,000,000 - 3,000,000 MXN")
         self.assertFalse(ext["data"].get("no_price_range"))
@@ -846,11 +833,7 @@ class VisionOverrideTest(_WithTempDb):
             sync._do_price_data(dev, doc)
         m2.assert_not_called()
 
-    def test_vision_recovered_range_but_no_sqm_retries_sqm(self):
-        """If vision recovered a price_range but price/sqm was never computed
-        (e.g. an earlier bug in the vision path), needs_price_sqm must still be
-        True so the doc gets its price/sqm — vision_tried alone must not block
-        it when the doc demonstrably HAS price data."""
+    def test_missing_sqm_after_vision_is_only_a_coverage_gap(self):
         slug = "test-dev"
         self._insert_dev()
         doc = self._add_pdf_doc(slug, "fid1")
@@ -861,19 +844,11 @@ class VisionOverrideTest(_WithTempDb):
             {"price_range": "2,000,000 - 3,100,000 MXN", "currency": "MXN",
              "vision_tried": True}, "test")
         self.assertFalse(sync.needs_price_range(slug, doc))
-        # price/sqm is still missing -> should be re-attempted.
         self.assertTrue(sync.needs_price_sqm(slug, doc))
-
-        with mock.patch.object(
-            price_sqm, "_extract_price_data_via_vision",
-            return_value={"price_range": "2,000,000 - 3,100,000 MXN",
-                          "currency": "MXN",
-                          "price_per_sqm": {"1_bed": 30769, "2_bed": 32979},
-                          "notes": "from vision"}):
+        with mock.patch.object(price_sqm, "_extract_price_data_via_vision") as vision:
             sync._do_price_data(dev, doc)
-        sqm = db.get_price_sqm(slug, "fid1")
-        self.assertEqual(sqm["price_1_bed"], 30769)
-        self.assertEqual(sqm["price_2_bed"], 32979)
+        vision.assert_not_called()
+        self.assertIsNone(db.get_price_sqm(slug, "fid1"))
 
 
 class ListCrawlTargetsResumeTest(_WithTempDb):

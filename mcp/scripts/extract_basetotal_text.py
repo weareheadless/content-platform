@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp_server import config, db  # noqa: E402
-from mcp_server import extract_info  # noqa: E402
+from mcp_server import extract_info, sync  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -31,25 +31,23 @@ log = logging.getLogger("extract")
 
 def extract_dev(dev: dict, force: bool = False) -> dict:
     """Extract structured info for all primary docs of one development."""
+    if force:
+        raise ValueError("Use Operations force extraction for an approved development")
     slug = dev["slug"]
     docs = db.get_documents(slug)
     primary = [d for d in docs if d.get("doc_type") in extract_info.EXTRACT_TYPES]
 
     done, skipped, failed = 0, 0, 0
     for doc in primary:
-        # Skip already-extracted unless --force.
-        if not force and extract_info.get_extraction(slug, doc["drive_file_id"]):
+        attempted, result = sync.read_new_document(dev, doc)
+        if not attempted:
             skipped += 1
             continue
 
-        result = extract_info.extract_document_info(dev.get("name") or slug, doc)
         if result is None:
             failed += 1
             continue
 
-        extract_info.store_extraction(
-            slug, doc["drive_file_id"], doc["doc_type"], result, config.LLM_TEXT_MODEL
-        )
         done += 1
         log.info(f"[{slug}] {doc['doc_type']}: {_summarize(result)}")
 

@@ -139,6 +139,38 @@ class _WithDb(unittest.TestCase):
         return price_sqm.current_prices(slug, today=today)
 
 
+class WorkspacePricesTest(_WithDb):
+    def test_only_same_sheet_revision_can_supply_price_history_or_inventory(self):
+        stamp = "2026-11-01T00:00:00Z"
+        self._row("sheet", self._envelope(), units=[
+            dict(unit="101", type="2_bed", status="available", price=500000, size_m2=100)])
+        self._conn.execute("""UPDATE documents SET md5=NULL,
+            mime_type='application/vnd.google-apps.spreadsheet', extracted_at='2026-11-05'""")
+        self._conn.execute("UPDATE price_sqm SET source_md5=NULL, updated_at='2026-11-06'")
+        db.capture_price_sqm_history("dev", "Dev", "sheet", None, None, "USD", {},
+                                     captured_at="2026-11-06")
+
+        def assert_served(expected):
+            for history in (True, False):
+                self.assertEqual(bool(db.price_sqm_candidates("dev", history=history)), expected)
+            prices, inventory = price_sqm.listing_prices("dev", today=TODAY)
+            self.assertEqual(bool(prices["price"]), expected)
+            self.assertEqual(bool(inventory), expected)
+
+        assert_served(False)
+        for table in ("price_sqm", "price_sqm_history"):
+            self._conn.execute(f"UPDATE {table} SET source_md5=?", (stamp,))
+        assert_served(True)
+        self._doc("copy", modified_time=stamp)
+        self._conn.execute("""UPDATE documents SET md5=NULL,
+            mime_type='application/vnd.google-apps.spreadsheet' WHERE drive_file_id='copy'""")
+        self._conn.execute("UPDATE documents SET modified_time='2026-11-02' WHERE drive_file_id='sheet'")
+        assert_served(False)
+        self._conn.execute("UPDATE documents SET modified_time=?, publicly_shareable=0", (stamp,))
+        assert_served(False)
+        self.assertEqual(self._conn.execute("SELECT count(*) FROM price_sqm_history").fetchone()[0], 1)
+
+
 class CurrencyContradictionTest(_WithDb):
     def test_quote_naming_only_the_other_currency_withholds_the_price(self):
         envelope = self._envelope(currency_code="MXN")

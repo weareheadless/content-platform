@@ -358,6 +358,8 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_documents_dev ON documents(dev_slug);
         CREATE INDEX IF NOT EXISTS idx_documents_type ON documents(doc_type);
+        CREATE INDEX IF NOT EXISTS idx_documents_md5 ON documents(md5);
+        CREATE INDEX IF NOT EXISTS idx_documents_drive ON documents(drive_file_id);
 
         CREATE TABLE IF NOT EXISTS leads (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -407,6 +409,17 @@ def init_db() -> None:
             ON extraction_versions(dev_slug);
         CREATE INDEX IF NOT EXISTS idx_extraction_versions_doc
             ON extraction_versions(dev_slug, drive_file_id);
+        CREATE INDEX IF NOT EXISTS idx_extraction_versions_hash
+            ON extraction_versions(document_hash);
+
+        -- Commit before calling a reader. An interrupted call stays reserved:
+        -- neither a restart nor a new filename proves the call was free.
+        CREATE TABLE IF NOT EXISTS document_read_requests (
+            content_key TEXT PRIMARY KEY,
+            dev_slug TEXT NOT NULL,
+            drive_file_id TEXT NOT NULL,
+            requested_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS development_fact_overrides (
             dev_slug       TEXT NOT NULL REFERENCES developments(slug) ON DELETE CASCADE,
@@ -776,6 +789,7 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_psqmhist_dev ON price_sqm_history(dev_slug, captured_at);
         CREATE INDEX IF NOT EXISTS idx_psqmhist_zone ON price_sqm_history(zone, captured_at);
         CREATE INDEX IF NOT EXISTS idx_psqmhist_loc  ON price_sqm_history(location, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_psqmhist_hash ON price_sqm_history(source_md5);
 
         -- ── operations dashboard state ────────────────────────────────────
         -- Source memberships are keyed by the stable upstream identity rather
@@ -1221,7 +1235,7 @@ def init_db() -> None:
             canonical_source TEXT,
             updated_at       TEXT NOT NULL
         );
-        /* A developer CV, read once per prompt version. Kept separate from
+        /* A developer CV, read once per content version. Kept separate from
            `extracted` because a CV describes the company, not the development,
            and it is evidence for the developer entity rather than a listing fact. */
         CREATE TABLE IF NOT EXISTS developer_cv_reads (
@@ -1405,6 +1419,9 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_model_calls_called_at
             ON model_calls(called_at);
+        CREATE INDEX IF NOT EXISTS idx_model_calls_ref ON model_calls(ref);
+        CREATE INDEX IF NOT EXISTS idx_recovery_owners ON model_calls(dev_slug)
+            WHERE purpose='susi_detail_read';
         """
     )
     conn.commit()
@@ -1523,12 +1540,16 @@ def init_db() -> None:
     # Append-only evidence (§3a 6.1): the `extracted` current view is annotated
     # with the content hash and extractor version it was produced from, so a
     # candidate can tell whether the row still matches the current document.
-    # Additive; a pre-S6 row keeps NULL and is treated as usable.
+    # Legacy NULLs remain visible for audit without proving current facts.
     extracted_cols = {r[1] for r in conn.execute(
         "PRAGMA table_info(extracted)").fetchall()}
     for column in ("document_hash", "extractor_version"):
         if extracted_cols and column not in extracted_cols:
             conn.execute(f"ALTER TABLE extracted ADD COLUMN {column} TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_extracted_hash ON extracted(document_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_psqm_hash ON price_sqm(source_md5)")
+    for table in ("extracted", "extraction_versions", "price_sqm", "price_sqm_history"):
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_drive ON {table}(drive_file_id)")
 
     # Which review authorized a revision (§3c S8). Additive: an older revision
     # keeps NULL, which reads as "no review recorded", not "approved".
@@ -4661,13 +4682,17 @@ def get_document_by_drive_id(dev_slug: str, drive_file_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def update_document_type(dev_slug: str, drive_file_id: str, doc_type: str) -> bool:
-    """Persist a post-extraction refinement of a document's classification."""
+def update_document_type(dev_slug: str, drive_file_id: str, doc_type: str, *,
+                         source: dict) -> bool:
+    """Apply a classification only to the version and role that were inspected."""
     cur = get_conn().execute(
         """UPDATE documents
-              SET doc_type = COALESCE(doc_type_override, ?)
-            WHERE dev_slug = ? AND drive_file_id = ?""",
-        (doc_type, dev_slug, drive_file_id),
+              SET doc_type = ?
+            WHERE dev_slug = ? AND drive_file_id = ?
+              AND NULLIF(doc_type_override,'') IS NULL AND doc_type IS ?
+              AND md5 IS ? AND modified_time IS ?""",
+        (doc_type, dev_slug, drive_file_id, source.get("doc_type"),
+         source.get("md5"), source.get("modified_time")),
     )
     get_conn().commit()
     return cur.rowcount > 0
@@ -4686,18 +4711,8 @@ def set_document_public_visibility(dev_slug: str, drive_file_id: str,
     return cur.rowcount > 0
 
 
-def update_extraction_type(dev_slug: str, drive_file_id: str, doc_type: str) -> bool:
-    """Keep an extraction's source type aligned with its document row."""
-    cur = get_conn().execute(
-        "UPDATE extracted SET doc_type = ? WHERE dev_slug = ? AND drive_file_id = ?",
-        (doc_type, dev_slug, drive_file_id),
-    )
-    get_conn().commit()
-    return cur.rowcount > 0
-
-
 def set_document_type_overrides(dev_slug: str, updates: list[dict]) -> list[dict]:
-    """Apply reviewed document categories and align any stored extraction."""
+    """Change the document category; a prior reading retains its original role."""
     if not isinstance(updates, list) or not updates:
         raise ValueError("at least one document category is required")
 
@@ -4732,11 +4747,6 @@ def set_document_type_overrides(dev_slug: str, updates: list[dict]) -> list[dict
                       SET doc_type=?, doc_type_override=?
                     WHERE dev_slug=? AND drive_file_id=?""",
                 (doc_type, doc_type, dev_slug, drive_file_id),
-            )
-            conn.execute(
-                """UPDATE extracted SET doc_type=?
-                    WHERE dev_slug=? AND drive_file_id=?""",
-                (doc_type, dev_slug, drive_file_id),
             )
         rows = [
             conn.execute(
@@ -5089,7 +5099,7 @@ def upsert_price_sqm(dev_slug: str, drive_file_id: str, currency: str | None,
                      size_m2_min: float | None = None,
                      size_m2_max: float | None = None,
                      type_ranges_json: str | None = None,
-                     units_json: str | None = None) -> None:
+                     units_json: str | None = None, *, commit: bool = True) -> None:
     """Upsert the CURRENT price/sqm state for a price list.
 
     `values` maps unit-type keys (studio, 1_bed, 2_bed, 3_bed, 4_bed,
@@ -5116,15 +5126,17 @@ def upsert_price_sqm(dev_slug: str, drive_file_id: str, currency: str | None,
     updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in
                         ("dev_slug", "drive_file_id", "created_at",
                          "size_m2_min", "size_m2_max"))
-    updates += ", size_m2_min=COALESCE(excluded.size_m2_min, price_sqm.size_m2_min), " \
-               "size_m2_max=COALESCE(excluded.size_m2_max, price_sqm.size_m2_max)"
+    for col in ("size_m2_min", "size_m2_max"):
+        updates += (f", {col}=COALESCE(excluded.{col}, CASE WHEN "
+                    f"price_sqm.source_md5 IS excluded.source_md5 THEN price_sqm.{col} END)")
     conn.execute(
         f"""INSERT INTO price_sqm ({','.join(cols)}) VALUES ({placeholders})
             ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
               {updates}""",
         row,
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def get_price_sqm(dev_slug: str, drive_file_id: str) -> dict | None:
@@ -5167,9 +5179,8 @@ def price_sqm_candidates(dev_slug: str, conn=None, *, history: bool = False) -> 
     be served.
 
     The source must still match the version read. Drive-native sheets have
-    no MD5; new readings bind their modified time. For pre-binding native
-    sheets only, both the modification and the local export must predate
-    the reading. A missing hash on either side of a binary file is unsafe.
+    no MD5; readings bind their modified time on that Drive ID. An export
+    predating a reading cannot establish which revision was read.
     """
     conn = conn or get_conn()
     table, stamp = ("price_sqm_history", "captured_at") if history else ("price_sqm", "updated_at")
@@ -5177,6 +5188,7 @@ def price_sqm_candidates(dev_slug: str, conn=None, *, history: bool = False) -> 
     cursor = conn.execute(
         f"""SELECT p.*,
                   d.drive_name      AS source_drive_name,
+                  d.md5             AS document_md5,
                   d.doc_type        AS source_doc_type,
                   d.doc_type_override AS source_doc_type_override,
                   d.created_at      AS source_created_at,
@@ -5185,14 +5197,11 @@ def price_sqm_candidates(dev_slug: str, conn=None, *, history: bool = False) -> 
              FROM {table} p
              JOIN documents d
                ON d.dev_slug = p.dev_slug AND d.drive_file_id = p.drive_file_id
-            WHERE p.dev_slug = ? AND {live}
+            WHERE p.dev_slug = ? AND {live} AND d.publicly_shareable=1
               AND (NULLIF(p.source_md5, '') = NULLIF(d.md5, '')
                    OR (NULLIF(d.md5, '') IS NULL
                        AND d.mime_type LIKE 'application/vnd.google-apps.%'
-                       AND (NULLIF(p.source_md5, '') = NULLIF(d.modified_time, '')
-                            OR (NULLIF(p.source_md5, '') IS NULL
-                                AND julianday(d.modified_time) <= julianday(p.{stamp})
-                                AND julianday(d.extracted_at) <= julianday(p.{stamp})))))
+                       AND NULLIF(p.source_md5, '') = NULLIF(d.modified_time, '')))
             ORDER BY p.{stamp}""",
         (dev_slug,),
     )
@@ -5206,7 +5215,7 @@ def price_documents(dev_slug: str, conn=None) -> list[dict]:
     cursor = (conn or get_conn()).execute(
         """SELECT drive_file_id, drive_name, md5, mime_type, modified_time, extracted_at, relevance,
                   COALESCE(NULLIF(doc_type_override, ''), doc_type) AS doc_type
-             FROM documents WHERE dev_slug=?""", (dev_slug,))
+              FROM documents WHERE dev_slug=? AND publicly_shareable=1""", (dev_slug,))
     names = [column[0] for column in cursor.description]
     return [dict(zip(names, row)) for row in cursor]
 
@@ -5247,7 +5256,7 @@ def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
                               size_m2_min: float | None = None,
                               size_m2_max: float | None = None,
                               type_ranges_json: str | None = None,
-                              units_json: str | None = None) -> None:
+                              units_json: str | None = None, *, commit: bool = True) -> None:
     """Append a price/sqm snapshot to history (for charts / quant analysis).
 
     Callers decide whether a snapshot is warranted (e.g. only when the value
@@ -5273,7 +5282,8 @@ def capture_price_sqm_history(dev_slug: str, dev_name: str | None,
         f"INSERT INTO price_sqm_history ({','.join(cols)}) VALUES ({placeholders})",
         row,
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def get_price_sqm_history(dev_slug: str | None = None,
@@ -6203,6 +6213,15 @@ def save_developer_cv_read(*, dev_slug: str, drive_file_id: str, document_name: 
         raise ValueError("a CV read needs the document it came from")
     now = _now()
     with transaction() as conn:
+        if "content_key" in payload:
+            from . import document_reads
+            conn.execute("BEGIN IMMEDIATE")
+            source = get_document_by_drive_id(dev_slug, drive_file_id)
+            if (not source or not source.get("publicly_shareable") or source.get("relevance") == "mismatch"
+                    or (source.get("doc_type_override") or source["doc_type"]) != "developer_profile"
+                    or not payload["content_key"]
+                    or document_reads.key(source) != payload["content_key"]):
+                raise RuntimeError("Source changed during developer CV reading")
         conn.execute(
             """INSERT INTO developer_cv_reads
                (drive_file_id, dev_slug, document_name, payload_json, prompt_version, read_at)

@@ -1,0 +1,476 @@
+"""Reservations, interruption and replay against isolated SQLite connections."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from mcp_server import (config, db, developer_entity, document_reads as reads,
+                        extract_info, improve_drip, llm_chain, price_sqm, sync)
+
+_stage_spec = spec_from_file_location(
+    "stage_susi_details", Path(__file__).resolve().parents[1] / "scripts/stage_susi_details.py")
+stage = module_from_spec(_stage_spec)
+_stage_spec.loader.exec_module(stage)
+
+
+class DocumentReadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "catalog.db"
+        self.conn = self.connect()
+        self.addCleanup(self.conn.close)
+        self.local = threading.local()
+        self.local.conn = self.conn
+        for p in (patch.object(db, "get_conn", side_effect=lambda: self.local.conn),
+                  patch.object(config, "DATA_DIR", self.root),
+                  patch.object(improve_drip, "STATE_DIR", self.root / "improve"),
+                  patch.object(llm_chain, "chat", side_effect=AssertionError("live call"))):
+            p.start()
+            self.addCleanup(p.stop)
+        db.init_db()
+
+    def connect(self):
+        conn = sqlite3.connect(self.path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def doc(self, fid="a", digest="one", role="brochure", slug="dev"):
+        doc = dict(dev_slug=slug, drive_file_id=fid, doc_type=role, drive_name=fid,
+                   local_path="", md5=digest, modified_time="2026-12-12")
+        db.upsert_document(doc)
+        return doc
+
+    def test_committed_before_interruption_and_operator_job_idempotent(self):
+        doc = self.doc()
+        self.assertTrue(reads.reserve(doc))
+        with self.connect() as other:
+            self.addCleanup(other.close)
+            self.assertTrue(reads.requested(other, doc))
+        self.assertFalse(reads.claim(self.doc("copy", slug="elsewhere")))
+        self.assertTrue(reads.claim(doc, force_id="job:1"))
+        self.assertFalse(reads.claim(doc, force_id="job:1"))
+        self.assertTrue(reads.claim(self.doc(digest="two")))
+        self.assertFalse(reads.claim(self.doc()))
+
+    def test_replaced_or_reclassified_source_cannot_inherit_an_inflight_answer(self):
+        source = self.doc()
+        self.assertTrue(reads.claim(source))
+        for digest, role in (("two", "brochure"), ("one", "technical_specs")):
+            self.doc(digest=digest, role=role)
+            with self.assertRaisesRegex(RuntimeError, "Source changed"):
+                extract_info.store_extraction("dev", "a", "brochure", {"total_units": 7},
+                                              "test", source=source)
+            self.assertIsNone(extract_info.get_extraction("dev", "a"))
+            self.assertEqual(db.get_document_by_drive_id("dev", "a")["doc_type"], role)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM extraction_versions").fetchone()[0], 0)
+
+    def test_stale_classification_and_cv_cannot_overwrite_newer_version(self):
+        old = self.doc(role="developer_profile")
+        new = self.doc(digest="two", role="developer_profile")
+        self.assertFalse(db.update_document_type("dev", "a", "price_list", source=old))
+        for source in (new, old):
+            args = dict(dev_slug="dev", drive_file_id="a", document_name="CV.pdf",
+                        payload=dict(content_key=reads.key(source)), prompt_version="test")
+            if source == new:
+                db.save_developer_cv_read(**args)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "Source changed"):
+                    db.save_developer_cv_read(**args)
+        self.assertEqual(db.list_developer_cv_reads()[0]["payload"]["content_key"], reads.key(new))
+        self.assertTrue(db.update_document_type("dev", "a", "brochure", source=new))
+        self.assertFalse(db.update_document_type("dev", "a", "price_list", source=new))
+
+    def test_price_commit_failure_keeps_reservation_but_no_partial_rows(self):
+        source = self.doc(role="price_list", digest=None)
+        self.assertTrue(reads.claim(source))
+        result = dict(currency="USD", price_per_sqm={"studio": 2200}, price_range="USD 110000")
+        with patch.object(db, "record_extraction_version", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                sync.store_price_reading({}, source, result)
+        for table in ("extracted", "price_sqm", "price_sqm_history", "extraction_versions"):
+            self.assertEqual(self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.assertFalse(reads.claim(source))
+        changed = dict(source, modified_time="2026-12-13")
+        db.upsert_document(changed)
+        with self.assertRaisesRegex(RuntimeError, "Source changed"):
+            sync.store_price_reading({}, source, result)
+        self.assertTrue(reads.claim(changed))
+        sync.store_price_reading({}, changed, result)
+        self.assertEqual(db.get_price_sqm("dev", "a")["source_md5"], "2026-12-13")
+        self.assertEqual(reads.matching_extraction(changed)["document_hash"], "2026-12-13")
+        self.assertEqual(self.conn.execute("SELECT source_md5 FROM price_sqm_history").fetchone()[0],
+                         "2026-12-13")
+
+    def test_scanner_sync_improvement_and_maintenance_share_one_purchase_per_version(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"}, lifecycle_state="active",
+                              canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "source.txt"
+        text.write_text("Fixture property. " * 12)
+        runner = improve_drip._price_runner()
+        spec = spec_from_file_location("legacy", Path(__file__).resolve().parents[1] /
+                                       "scripts/extract_basetotal_text.py")
+        legacy = module_from_spec(spec)
+        spec.loader.exec_module(legacy)
+        improve_drip.save_ledger({"facts|old|old": dict(md5="old", day="2026-01-01",
+                                  outcome="stored", attempts=1, cost=0)})
+
+        def source(fid, role, digest):
+            doc = dict(self.doc(fid, digest, role), local_path=str(text), text_path=str(text))
+            db.upsert_document(doc)
+            return doc
+
+        def repeat():
+            sync.sync_development(dev, changed_only=True)
+            sync.sync_development(dev)
+            self.assertEqual(legacy.extract_dev(dev)["done"], 0)
+            self.assertEqual(runner.run_backfill(dev_slug="dev")["read"], 0)
+            self.assertEqual(improve_drip.run()["items"], [])
+
+        units = [["1", "studio", 100000, 40, "available"],
+                 ["2", "studio", 120000, 60, "available"]]
+        with patch.object(sync, "DELAY", 0), \
+                patch.object(sync.image_caption, "caption_development_images", return_value=0), \
+                patch.object(improve_drip, "LOCK_PATH", self.root / "improve.lock"), \
+                patch.object(improve_drip, "PRICE_REREAD_LOCK", self.root / "price.lock"), \
+                patch.object(extract_info, "extract_document_info",
+                             side_effect=lambda *_: {"total_units": None}) as facts, \
+                patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                             side_effect=lambda *_a, **_k: dict(
+                                 currency="USD", price_per_sqm={"studio": 2200}, units=units,
+                                 type_ranges=price_sqm.type_ranges_from_units(units))) as prices:
+            for fid, role in (("brochure", "brochure"), ("prices", "price_list")):
+                doc = source(fid, role, fid)
+                self.assertTrue(sync.read_new_document(dev, doc)[0])
+                copy = source(fid + "-copy", role, fid)
+                self.assertFalse(sync.read_new_document(dev, copy)[0])
+            repeat()
+            self.assertEqual((facts.call_count, prices.call_count), (1, 1))
+            self.conn.execute("UPDATE price_sqm SET size_m2_min=NULL, size_m2_max=NULL")
+            self.conn.commit()
+            self.assertEqual(runner.backfill_sizes_dev(dev), 2)
+            self.assertEqual(runner.backfill_sizes_dev(dev), 0)
+            saved = db.get_price_sqm("dev", "prices")
+            self.assertEqual((saved["size_m2_min"], saved["size_m2_max"]), (40, 60))
+            changed = source("prices", "price_list", "changed")
+            self.assertEqual(runner.backfill_sizes_dev(dev), 0)
+            self.assertEqual(runner.run_backfill(dev_slug="dev")["read"], 1)
+            self.assertFalse(sync.read_new_document(dev, changed)[0])
+            repeat()
+            self.assertEqual((facts.call_count, prices.call_count), (1, 2))
+            self.assertEqual(self.conn.execute(
+                "SELECT count(*) FROM document_read_requests").fetchone()[0], 3)
+
+    def test_no_commit_of_callers_transaction(self):
+        doc = self.doc()
+        self.conn.execute("DELETE FROM documents")
+        with self.assertRaises(RuntimeError):
+            reads.claim(doc)
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertTrue(reads.current(doc))
+        self.assertFalse(reads.requested(self.conn, doc))
+
+    def test_racing_duplicates_only_buy_one_read(self):
+        docs = [self.doc(str(i)) for i in range(4)]
+        barrier = threading.Barrier(len(docs))
+
+        def claim(doc):
+            self.local.conn = self.connect()
+            try:
+                barrier.wait(timeout=5)
+                return reads.claim(doc)
+            finally:
+                self.local.conn.close()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(claim, docs)), 1)
+
+    def test_recovery_attempts_protect_copies_without_sharing_drafts(self):
+        cache = self.root / "reports" / "susi-readings"
+        cache.mkdir(parents=True)
+        for index, digest in enumerate(("ok", "timeout", "interrupted")):
+            self.doc(str(index), digest)
+            ref = reads.recovery_ref("dev", digest)
+            if index == 2:
+                (cache / (ref + ".requested")).touch()
+            else:
+                db.record_model_call(purpose="susi_detail_read", ref=ref, dev_slug="dev", ok=int(index == 0))
+            self.assertFalse(reads.claim(self.doc(str(index + 10), digest, slug="other")))
+        with patch.object(stage, "READ_CACHE", cache):
+            for _ in range(2):
+                self.assertEqual(stage.reconcile_requests(self.conn),
+                                 dict(logged=2, interrupted=1, protected=3))
+            self.conn.execute("DELETE FROM documents WHERE dev_slug='dev'")
+            self.conn.commit()
+            with patch.object(llm_chain, "luna_text") as call:
+                for digest in ("ok", "timeout", "interrupted"):
+                    with self.assertRaises(stage.MissingReading):
+                        stage.completion(self.root, self.conn, "other", "susi_detail_read",
+                                         [], digest)
+                call.assert_not_called()
+            (cache / "unknown.requested").touch()
+            with self.assertRaises(stage.MissingReading):
+                stage.reconcile_requests(self.conn)
+
+    def test_recovery_and_scanner_cannot_both_buy_a_read(self):
+        cache = self.root / "reports" / "susi-readings"
+        doc = self.doc()
+        barrier = threading.Barrier(2)
+
+        def generate(*args, before_send, **kwargs):
+            barrier.wait(timeout=5)
+            before_send()
+            return "{}", "test"
+
+        def scanner():
+            self.local.conn = self.connect()
+            try:
+                barrier.wait(timeout=5)
+                return reads.reserve(doc)
+            finally:
+                self.local.conn.close()
+
+        with patch.object(stage, "READ_CACHE", cache), patch.object(llm_chain, "luna_text", generate), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            claimed = pool.submit(scanner)
+            try:
+                stage.completion(self.root, self.conn, "dev", "susi_detail_read", [], "one")
+                recovered = True
+            except stage.MissingReading:
+                recovered = False
+            self.assertNotEqual(recovered, claimed.result())
+            self.assertFalse(reads.reserve(doc))
+
+    def test_recovery_holds_catalog_history_without_property_details(self):
+        self.doc()
+        extract_info.store_extraction("dev", "a", "brochure", {"total_units": 7}, "original")
+        source = self.doc("copy", role="technical_specs")
+        cache = self.root / "reports" / "susi-readings"
+        with patch.object(stage, "READ_CACHE", cache), patch.object(llm_chain, "luna_text") as reader:
+            with self.assertRaises(stage.MissingReading):
+                stage.completion(self.root, self.conn, "dev", "susi_detail_read", [],
+                                 source["md5"], source=source)
+            reader.assert_not_called()
+        self.assertFalse(list(cache.glob("*.requested")))
+
+    def test_replay_keeps_version_and_role_and_never_copies_across_projects(self):
+        self.doc()
+        extract_info.store_extraction("dev", "a", "brochure", {"total_units": 7}, "original")
+        self.conn.execute("DELETE FROM extracted")
+        self.conn.commit()
+        for doc in (self.doc("copy", role="technical_specs"), self.doc("b", slug="other")):
+            self.assertFalse(reads.claim(doc))
+            self.assertIsNone(reads.matching_extraction(doc))
+        copy = self.doc("copy")
+        self.assertFalse(reads.claim(copy))
+        saved = reads.matching_extraction(copy)
+        self.assertEqual((saved["data"]["total_units"], saved["model"]), (7, "original"))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM extraction_versions").fetchone()[0], 1)
+
+    def test_sync_replay_replaces_incompatible_current_role_from_compatible_archive(self):
+        source = self.doc("source", role="technical_specs")
+        target = self.doc("target", role="technical_specs")
+        text = self.root / "readable.txt"
+        text.write_text("fixture")
+        target["text_path"] = str(text)
+        db.upsert_document(target)
+        self.conn.execute(
+            """INSERT INTO extraction_versions
+               (dev_slug,drive_file_id,doc_type,document_hash,data_json,model,extractor_version,created_at)
+               VALUES('dev','source','technical_specs','one',?,'fixture','v1','now')""",
+            (json.dumps({"property_details": [{"en": "Fact", "es": "Hecho"}]}),))
+        self.conn.execute(
+            """INSERT INTO extracted
+               (dev_slug,drive_file_id,doc_type,data,model,created_at,document_hash,extractor_version)
+               VALUES('dev','target','brochure','{}','fixture','now','one','v1')""")
+        self.conn.commit()
+        dev = {"slug": "dev"}
+        with patch.object(sync.catalog, "effective_document_type", return_value="technical_specs"), \
+                patch.object(sync, "_do_llm_extraction",
+                             side_effect=AssertionError("replay must not call reader")):
+            self.assertEqual(sync.read_new_document(dev, target), (False, None))
+        saved = reads.matching_extraction(target)
+        self.assertEqual(saved["data"]["property_details"][0]["en"], "Fact")
+        self.assertEqual(saved["doc_type"], "technical_specs")
+
+    def test_alternate_id_archive_requires_current_public_compatible_donor(self):
+        self.doc("donor", role="brochure")
+        target = self.doc("target", role="brochure")
+        self.conn.execute(
+            """INSERT INTO extraction_versions
+               (dev_slug,drive_file_id,doc_type,document_hash,data_json,model,extractor_version,created_at)
+               VALUES('dev','donor','brochure','one',?,'fixture','v1','now')""",
+            (json.dumps({"property_details": [{"en": "Public fact"}]}),))
+        self.conn.commit()
+        self.assertFalse(reads.claim(target))
+        self.assertEqual(reads.matching_extraction(target)["data"]["property_details"][0]["en"],
+                         "Public fact")
+        self.conn.execute("DELETE FROM extracted WHERE drive_file_id='target'")
+        self.conn.commit()
+        db.set_document_public_visibility("dev", "donor", False)
+        reads.replay(target)
+        self.assertIsNone(reads.matching_extraction(target))
+        db.set_document_public_visibility("dev", "donor", True)
+        reads.replay(target)
+        self.assertEqual(reads.matching_extraction(target)["data"]["property_details"][0]["en"],
+                         "Public fact")
+        self.conn.execute("DELETE FROM extracted WHERE drive_file_id='target'")
+        self.conn.execute("UPDATE documents SET doc_type_override='technical_specs' "
+                          "WHERE drive_file_id='donor'")
+        self.conn.commit()
+        reads.replay(target)
+        self.assertIsNone(reads.matching_extraction(target))
+
+    def test_scoped_timestamps_and_no_identity(self):
+        doc = self.doc(digest=None)
+        self.assertTrue(reads.claim(doc))
+        self.assertTrue(reads.claim(self.doc("b", digest=None)))
+        self.assertFalse(reads.claim(dict(doc, modified_time=None), force_id="job:2"))
+        self.assertFalse(reads.claim(dict(doc, modified_time="yesterday"), force_id="job:2"))
+        self.conn.execute("UPDATE documents SET publicly_shareable=0")
+        self.conn.commit()
+        self.assertFalse(reads.claim(doc, force_id="job:2"))
+
+    def test_legacy_blocks_purchase_but_does_not_become_verified(self):
+        doc = self.doc()
+        extract_info.store_extraction("dev", "a", "brochure", {}, "source_rules")
+        self.assertFalse(reads.known(self.conn, doc))
+        self.conn.execute("UPDATE extracted SET model='old', document_hash=NULL")
+        self.conn.commit()
+        self.assertFalse(reads.claim(doc))
+        self.assertIsNone(reads.matching_extraction(doc))
+
+    def test_legacy_attempts_include_unknown_charges_and_copies_until_source_changes(self):
+        doc = self.doc(role="price_list")
+        db.record_model_call(called_at="2026-12-13", purpose="price_list", ref="a", ok=0)
+        self.assertFalse(reads.claim(doc))
+        self.assertFalse(reads.claim(self.doc("b", slug="other")))
+        changed = dict(doc, md5="new", modified_time="2026-12-14")
+        db.upsert_document(changed)
+        self.assertTrue(reads.claim(changed))
+        for purpose in ("developer_cv", "document", "document_facts"):
+            unknown = dict(doc, drive_file_id=purpose, md5=purpose, modified_time=None)
+            db.upsert_document(unknown)
+            db.record_model_call(purpose=purpose, ref=purpose, ok=0)
+            self.assertFalse(reads.claim(unknown))
+
+    def test_category_change_does_not_relabel_or_repurchase_an_extraction(self):
+        self.doc()
+        extract_info.store_extraction("dev", "a", "brochure", {"developer_name": "Fixture Builder"}, "test")
+        self.assertTrue(developer_entity.name_from_extractions("dev"))
+        changed, = db.set_document_type_overrides("dev", [dict(drive_file_id="a", doc_type="technical_specs")])
+        self.assertFalse(reads.claim(changed))
+        self.assertIsNone(reads.matching_extraction(changed))
+        self.assertIsNone(developer_entity.name_from_extractions("dev"))
+        self.assertEqual(extract_info.get_extraction("dev", "a")["doc_type"], "brochure")
+
+    def test_rebuild_keeps_each_developments_own_cv_and_withholds_changed_sources(self):
+        for slug in ("first", "second"):
+            db.insert_development({"slug": slug, "name": slug}, lifecycle_state="active",
+                                  canonical_source="test")
+            doc = self.doc(slug, slug, "developer_profile", slug)
+            db.save_developer_cv_read(dev_slug=slug, drive_file_id=slug, document_name="CV.pdf",
+                                      payload=dict(company_name="Fixture Builder", content_key=reads.key(doc)),
+                                      prompt_version="old")
+            self.assertFalse(reads.claim(doc))
+        developer_entity.rebuild(apply=True, logger=lambda _: None)
+        for slug in ("first", "second"):
+            link = developer_entity.current_link(slug)
+            self.assertEqual(json.loads(link["evidence_json"])["drive_file_id"], slug)
+        self.doc("first", "changed", "developer_profile", "first")
+        developer_entity.rebuild(apply=True, logger=lambda _: None)
+        self.assertFalse(developer_entity.current_link("first"))
+        self.assertTrue(db.get_development_developer("first"))
+        self.assertTrue(developer_entity.current_link("second"))
+
+    def test_external_history_blocks_renamed_content_without_importing_answers(self):
+        doc = self.doc()
+        improve_drip.save_ledger({"facts|old|b": dict(md5="one", day="2026-01-01",
+                                  outcome="provider_failure", attempts=1, cost=0)})
+        self.assertFalse(reads.claim(doc))
+        new = self.doc(digest="two")
+        marker = reads.recovery_marker(self.root / "reports" / "susi-readings", "two")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        self.assertFalse(reads.claim(new))
+        self.assertIsNone(reads.matching_extraction(new))
+        improve_drip._ledger_path().unlink()
+        with self.assertRaises(improve_drip.LedgerError):
+            reads.reserve(self.doc(digest="three"))
+
+    def price(self, **extra):
+        doc = self.doc(role="price_list")
+        raw = price_sqm.encode_type_ranges(dict(
+            reader="text@old", currency="USD", type_ranges={"studio": {"min_price": 100}},
+            **extra))
+        db.capture_price_sqm_history("dev", "Dev", "a", None, None, "USD", {"studio": 10},
+                                     source_md5="one", type_ranges_json=raw, units_json="[]")
+        return doc
+
+    def test_price_history_replays_once_suppression_and_expiry_block_copies(self):
+        source = dict(self.price(), mime_type="image/png", is_real_estate=0,
+                      caption_category="document")
+        db.upsert_document(source)
+        self.assertTrue(reads.current(source))
+        self.assertFalse(reads.claim(self.doc(role="price_list")))
+        copy = self.doc("copy", role="price_list")
+        self.assertFalse(reads.claim(copy))
+        self.assertEqual(db.get_price_sqm("dev", "copy")["studio"], 10)
+        self.assertEqual(len(db.get_price_sqm_history("dev")), 1)
+        price_sqm.suppress_price_reading("dev", "copy", "one", reason="reviewed")
+        self.assertFalse(price_sqm.current_prices("dev").get("groups"))
+        another = self.doc("another", role="price_list")
+        self.assertFalse(reads.claim(another))
+        self.assertIsNone(db.get_price_sqm("dev", "another"))
+
+    def test_private_prices_cannot_supply_current_or_historical_values(self):
+        source = self.price()
+        self.assertFalse(reads.claim(source))
+        self.assertTrue(db.price_sqm_candidates("dev"))
+        db.set_document_public_visibility("dev", "a", False)
+        self.assertEqual(db.price_documents("dev"), [])
+        self.assertEqual(db.price_sqm_candidates("dev"), [])
+        self.assertEqual(db.price_sqm_candidates("dev", history=True), [])
+        self.assertEqual(len(db.get_price_sqm_history("dev")), 1)
+        copy = self.doc("copy", role="price_list")
+        self.assertFalse(reads.claim(copy))
+        self.assertIsNone(db.get_price_sqm("dev", "copy"))
+
+    def test_expired_price_history_cannot_supply_copies(self):
+        self.price()
+        another = self.doc("another", role="price_list")
+        self.conn.execute("DELETE FROM source_suppressions")
+        self.conn.execute("DELETE FROM price_sqm")
+        self.conn.execute("UPDATE price_sqm_history SET expired_at='2026-12-25'")
+        self.conn.commit()
+        self.assertFalse(reads.claim(another))
+        self.assertIsNone(db.get_price_sqm("dev", "another"))
+
+    def test_unclear_colour_status_never_served_replayed_or_scored(self):
+        doc = self.price(status_needs_image=True)
+        row = db.get_price_sqm_history("dev")[0]
+        db.upsert_price_sqm("dev", "a", "USD", {"studio": 10},
+                            source_md5="one", type_ranges_json=row["type_ranges_json"])
+        prices, inventory = price_sqm.listing_prices("dev", today=date(2026, 12, 23))
+        self.assertFalse(inventory)
+        self.assertFalse(prices.get("groups"))
+        self.assertTrue(price_sqm.history_withheld("dev"))
+        self.assertIsNone(reads.cached_price(self.conn, doc))
+        spec = spec_from_file_location("score", Path(__file__).resolve().parents[1] /
+                                       "scripts" / "score_price_reader.py")
+        scorer = module_from_spec(spec)
+        spec.loader.exec_module(scorer)
+        entry = scorer.run_document(dict(doc, types=[{"type": "studio", "min_price": 100}]),
+                                    doc, self.conn)
+        self.assertTrue(entry["error"])
+        self.assertEqual(entry["calls"], 0)
+        self.assertEqual(scorer.summarize([entry])["missing_types"], 1)

@@ -28,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db, extractor, price_sqm  # noqa: E402
+from mcp_server import config, db, document_reads, extractor, price_sqm, sync  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -140,6 +140,8 @@ def list_price_documents(dev_slug: str | None = None,
           FROM documents d
           LEFT JOIN developments dev ON dev.slug = d.dev_slug
          WHERE COALESCE(d.doc_type_override, d.doc_type) IN ({placeholders})
+           AND d.publicly_shareable=1 AND coalesce(d.relevance,'listing')!='mismatch'
+           AND coalesce(dev.lifecycle_state,'active')='active'
     """
     args: list = list(types)
     if dev_slug:
@@ -161,37 +163,11 @@ def list_price_documents(dev_slug: str | None = None,
     return docs
 
 
-def _stored_reader(row: dict | None) -> str | None:
-    if not row:
-        return None
-    raw = row.get("type_ranges_json")
-    if not raw:
-        return None
-    try:
-        envelope = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    if isinstance(envelope, dict):
-        return envelope.get("reader")
-    return None
-
-
 def _is_already_read(doc: dict, reader: str, force: bool) -> bool:
-    """True when this content version already has a repaired reading.
-
-    Rule 4.1: a document is read once per content version. Any reader stamp
-    counts, whatever its version or reader kind; a bumped
-    ``PRICE_READER_VERSION`` never selects a document again. Only a changed
-    file (its md5 differs from the one the reading was taken from) does.
-    """
+    """The same gate applies across readers, restored versions and file IDs."""
     if force:
-        return False
-    existing = db.get_price_sqm(doc["dev_slug"], doc["drive_file_id"])
-    if not _stored_reader(existing):
-        return False
-    stored_md5 = (existing or {}).get("source_md5")
-    doc_md5 = doc.get("md5") or doc.get("modified_time")
-    return not (stored_md5 and doc_md5 and stored_md5 != doc_md5)
+        raise ValueError("Use Operations force extraction for an approved development")
+    return document_reads.known(db.get_conn(), doc)
 
 
 def read_document(doc: dict, reader: str,
@@ -230,38 +206,28 @@ def read_document(doc: dict, reader: str,
 
 
 def _spend_since(started_iso: str) -> float:
-    try:
-        summary = db.model_spend(started_iso)
-        return float(summary.get("list_cost") or 0.0)
-    except Exception:
-        return 0.0
+    row = db.get_conn().execute(
+        """SELECT coalesce(sum(list_cost),0), count(*) FILTER (WHERE ok AND list_cost IS NULL)
+           FROM model_calls WHERE called_at>=?""", (started_iso,)).fetchone()
+    if row[1]:
+        raise RuntimeError("Unknown model spend; reconcile before continuing")
+    return float(row[0])
 
 
 def _store_result(dev: dict, doc: dict, result: dict, reader: str) -> None:
     """Store through the normal price/sqm path (current row + history)."""
+    if not document_reads.current(doc):
+        raise RuntimeError("Source changed during price reading")
     slug = doc["dev_slug"]
     drive_file_id = doc["drive_file_id"]
     result = dict(result)
     # A currency the reader quoted from the document wins; the older
     # extract_info currency only fills in when the reader's is inferred/unknown.
     warning = price_sqm.apply_reader_currency(result, slug, drive_file_id)
-    currency = result["currency"]
     result["reader"] = reader_label(reader)
     if warning:
         log.warning(f"[{slug}] {warning}")
-    price_sqm.store_price_sqm(
-        slug, drive_file_id, result, source_md5=doc.get("md5") or doc.get("modified_time"),
-    )
-    price_sqm.capture_history(
-        slug, dev.get("name"), drive_file_id,
-        zone=dev.get("zone"), location=dev.get("location"),
-        currency=currency, pps=result.get("price_per_sqm") or {},
-        notes=result.get("notes"), source_md5=doc.get("md5") or doc.get("modified_time"),
-        size_m2_min=result.get("size_m2_min"),
-        size_m2_max=result.get("size_m2_max"),
-        type_ranges_json=price_sqm.encode_type_ranges(result),
-        units_json=price_sqm.encode_units(result),
-    )
+    sync.store_price_reading(dev, doc, result)
 
 
 def run_backfill(
@@ -269,17 +235,20 @@ def run_backfill(
         limit: int | None = None, max_cost: float | None = None,
         force: bool = False,
         doc_types: tuple[str, ...] = DEFAULT_DOC_TYPES) -> dict:
-    """Re-read and store every selected pricing document. Resumable."""
+    """Read each previously unrequested version once. Resumable."""
     if reader not in READERS:
         raise ValueError(f"unsupported reader: {reader}")
     started_iso = datetime.now(timezone.utc).isoformat()
     docs = list_price_documents(dev_slug, doc_types)
     selected: list[dict] = []
+    seen = set()
     skipped_resume = 0
     for doc in docs:
-        if _is_already_read(doc, reader, force):
+        if _is_already_read(doc, reader, force) or document_reads.key(doc) in seen:
+            document_reads.replay(doc)
             skipped_resume += 1
             continue
+        seen.add(document_reads.key(doc))
         selected.append(doc)
         if limit is not None and len(selected) >= limit:
             break
@@ -303,9 +272,9 @@ def run_backfill(
     consecutive_failures = 0
     stats["provider_stopped"] = False
     for doc in selected:
+        current_spend = _spend_since(started_iso)
         if max_cost is not None:
-            current_spend = _spend_since(started_iso)
-            if current_spend > max_cost:
+            if current_spend >= max_cost:
                 log.warning(
                     "stopping before next document: spend $%.4f exceeds "
                     "--max-cost $%.4f", current_spend, max_cost,
@@ -314,6 +283,9 @@ def run_backfill(
                 break
         slug = doc["dev_slug"]
         drive_file_id = doc["drive_file_id"]
+        if not document_reads.claim(doc):
+            stats["skipped_resume"] += 1
+            continue
         stats["read"] += 1
         try:
             result = read_document(doc, reader, extra_docs_cache)
@@ -407,11 +379,13 @@ def estimate_run(*, reader: str = "text", dev_slug: str | None = None,
         raise ValueError(f"unsupported reader: {reader}")
     docs = list_price_documents(dev_slug, doc_types)
     selected: list[dict] = []
+    seen = set()
     skipped_resume = 0
     for doc in docs:
-        if _is_already_read(doc, reader, force):
+        if _is_already_read(doc, reader, force) or document_reads.key(doc) in seen:
             skipped_resume += 1
             continue
+        seen.add(document_reads.key(doc))
         selected.append(doc)
         if limit is not None and len(selected) >= limit:
             break
@@ -456,81 +430,27 @@ def backfill_dev(dev: dict, force: bool = False, reader: str = "text") -> int:
 
 
 def backfill_sizes_dev(dev: dict, force: bool = False) -> int:
-    """Fill only missing unit surface ranges for a development.
-
-    Markdown tables cost no LLM calls. Non-table text uses the small
-    size-only extractor; existing price/sqm values are carried forward intact.
-    """
+    """Fill missing sizes from already transcribed units without another read."""
     slug = dev["slug"]
     done = 0
     docs = db.get_documents(slug)
-    # One reading per document: a size range comes from the price list itself.
-    extra_texts: list[str] = []
-
     for doc in docs:
-        if doc.get("doc_type") != "price_list":
-            continue
-        text_path = doc.get("text_path")
-        if not text_path or not Path(text_path).exists():
+        if doc.get("doc_type") != "price_list" or not document_reads.current(doc):
             continue
         existing = db.get_price_sqm(slug, doc["drive_file_id"])
-        if (not force and existing and (
-                existing.get("size_m2_min") is not None
-                or existing.get("size_m2_max") is not None)):
+        if not existing or existing["source_md5"] != document_reads.version(doc):
             continue
-        text = Path(text_path).read_text(encoding="utf-8", errors="ignore")
-        has_table_range = any(
-            price_sqm.extract_size_range_from_markdown(source)
-            for source in [text, *extra_texts]
-        )
-        result = price_sqm.extract_size_range_only(
-            dev.get("name") or slug, text, extra_texts,
-        )
-        if not result:
-            continue
-
-        old_min = existing.get("size_m2_min") if existing else None
-        old_max = existing.get("size_m2_max") if existing else None
-        if (old_min, old_max) == (
-                result["size_m2_min"], result["size_m2_max"]):
-            continue
-
-        values = {}
-        if existing:
-            values = {
-                key: existing.get(column)
-                for key, column in db.UNIT_TYPE_TO_COL.items()
-            }
-        notes = (existing or {}).get("notes") or ""
-        marker = "size range from size-only backfill"
-        if marker not in notes:
-            notes = f"{notes} | {marker}".strip(" |")
-        data = {
-            "price_per_sqm": values,
-            "currency": (existing or {}).get("currency"),
-            "notes": notes,
-            "size_m2_min": result["size_m2_min"],
-            "size_m2_max": result["size_m2_max"],
-        }
-        price_sqm.store_price_sqm(
-            slug, doc["drive_file_id"], data, source_md5=doc.get("md5") or doc.get("modified_time"),
-        )
-        price_sqm.capture_history(
-            slug, dev.get("name"), doc["drive_file_id"],
-            zone=dev.get("zone"), location=dev.get("location"),
-            currency=data.get("currency"), pps=values, notes=notes,
-            source_md5=doc.get("md5") or doc.get("modified_time"),
-            size_m2_min=data["size_m2_min"], size_m2_max=data["size_m2_max"],
-            type_ranges_json=price_sqm.encode_type_ranges(data),
-            units_json=price_sqm.encode_units(data),
-        )
-        done += 1
-        log.info(
-            f"[{slug}] size range: {data['size_m2_min']}-"
-            f"{data['size_m2_max']} m2",
-        )
-        if not has_table_range:
-            time.sleep(CALL_DELAY)
+        units = price_sqm._decode_units(existing["units_json"])
+        sizes = [value for row in price_sqm.pricing_rows(units)
+                 if (value := price_sqm._coerce_size(row.get("area_m2")))]
+        if sizes:
+            with db.transaction() as conn:
+                done += conn.execute(
+                    """UPDATE price_sqm SET size_m2_min=?, size_m2_max=?
+                       WHERE dev_slug=? AND drive_file_id=? AND source_md5=? AND units_json=?
+                       AND size_m2_min IS NULL AND size_m2_max IS NULL""",
+                    (min(sizes), max(sizes), slug, doc["drive_file_id"],
+                     existing["source_md5"], existing["units_json"])).rowcount
     return done
 
 
@@ -570,6 +490,8 @@ def main():
         help="Fill only missing min/max unit surface; skip full price extraction",
     )
     args = parser.parse_args()
+    if args.force:
+        parser.error("Use Operations force extraction for an approved development")
 
     if args.sizes_only:
         config.ensure_dirs()

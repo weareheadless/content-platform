@@ -212,9 +212,10 @@ def _run_extract(job: dict) -> dict:
     )
     stats = sync.sync_development(
         dev, force_price=force_price, force_full=force_full,
+        **({"force_id": f"job:{job['id']}"} if force_price or force_full else {}),
     )
     investment_analysis = investment_analysis_service.run_stage(
-        dev["slug"], force=True,
+        dev["slug"], force=False,
     )
     return _with_progress(
         job, stage="extract_complete", extraction=stats,

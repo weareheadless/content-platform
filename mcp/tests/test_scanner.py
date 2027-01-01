@@ -56,6 +56,24 @@ class ShouldProcessTest(unittest.TestCase):
             {"md5Checksum": "same", "doc_type": "price_list"},
         ))
 
+    def test_reclassification_only_updates_metadata_without_buying_a_read(self):
+        file = dict(id="file", md5Checksum="same", doc_type="price_list",
+                    mimeType="application/pdf", name="prices.pdf")
+        snapshot = SimpleNamespace(status="complete", files=[file])
+        with mock.patch.object(scanner, "_structure_plan", return_value={}), \
+                mock.patch.object(scanner.classifier, "classify_documents", return_value=[file]), \
+                mock.patch.object(scanner.classifier, "select_files_for_download", return_value=[file]), \
+                mock.patch.object(scanner.db, "get_document_by_drive_id",
+                                  return_value=dict(md5="same", doc_type="other")), \
+                mock.patch.object(scanner.db, "update_document_type") as update, \
+                mock.patch.object(scanner.drive, "download_file") as download, \
+                mock.patch.object(scanner.extract_info, "extract_document_info") as read:
+            scanner.process_new_files(dict(slug="dev", drive_folder_id="folder"), snapshot)
+        update.assert_called_once_with("dev", "file", "price_list",
+                                       source=dict(md5="same", doc_type="other"))
+        download.assert_not_called()
+        read.assert_not_called()
+
     def test_structure_fingerprint_ignores_content_only_metadata(self):
         before = [{"id": "1", "name": "brochure.pdf", "path": "Docs/brochure.pdf",
                    "mimeType": "application/pdf", "modifiedTime": "old"}]
@@ -307,8 +325,9 @@ class ScannerIngestEventTest(unittest.TestCase):
                  mock.patch.object(scanner.drive, "download_file", return_value=Path(source.name)), \
                  mock.patch.object(scanner.compressor, "compress_pdf"), \
                  mock.patch.object(scanner.extractor, "extract_text", return_value=("", None)), \
-                 mock.patch.object(scanner.extract_info, "extract_document_info", return_value=None), \
-                 mock.patch.object(scanner.sync, "_do_price_data"), \
+                 mock.patch.object(scanner.extract_info, "extract_document_info") as full, \
+                 mock.patch.object(scanner.sync.document_reads, "known", return_value=False), \
+                 mock.patch.object(scanner.sync, "_do_price_data", return_value=None) as price, \
                  mock.patch.object(scanner.change_events, "record_ingested_file", side_effect=assert_persisted) as record, \
                  mock.patch.object(scanner.time, "sleep"):
                 result = scanner.process_new_files(
@@ -318,6 +337,8 @@ class ScannerIngestEventTest(unittest.TestCase):
 
             self.assertEqual(result["processed"], 1)
             self.assertEqual(result["added"], 1)
+            price.assert_called_once()
+            full.assert_not_called()
             record.assert_called_once()
             self.assertEqual(record.call_args.kwargs["run_id"], 8)
 

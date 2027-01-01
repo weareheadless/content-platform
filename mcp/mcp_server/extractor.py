@@ -56,7 +56,7 @@ def extract_text_fitz(pdf_path: Path, max_pages: int | None = None) -> str:
         doc.close()
     except Exception as e:
         log.warning(f"fitz extraction failed for {pdf_path.name}: {e}")
-    return "\n".join(chunks)
+    return "\f".join(chunks)
 
 
 def extract_text_layout(pdf_path: Path, max_pages: int | None = None) -> str:
@@ -88,7 +88,7 @@ def extract_text_layout(pdf_path: Path, max_pages: int | None = None) -> str:
                 break
             chunks.append(page.get_text(sort=True))
         doc.close()
-        return "\n".join(chunks)
+        return "\f".join(chunks)
     except Exception as e:
         log.warning(f"fitz layout extraction failed for {pdf_path.name}: {e}")
     return ""
@@ -124,7 +124,7 @@ def _vision_providers(messages: list):
     return [dataclasses.replace(p, model=model) for p in providers]
 
 
-def chat_completion(messages: list, model: str | None = None, max_tokens: int = 2000,
+def chat_completion(messages: list, model: str | None = None, max_tokens: int | None = None,
                     temperature: float = 0.0,
                     response_format: dict | None = None,
                     timeout: int = 180,
@@ -152,7 +152,7 @@ def chat_completion(messages: list, model: str | None = None, max_tokens: int = 
     """
     from . import llm_chain
 
-    payload: dict = {"max_tokens": max_tokens, "temperature": temperature}
+    payload: dict = {"temperature": temperature}
     if response_format:
         payload["response_format"] = response_format
     metadata: dict = {}
@@ -523,7 +523,8 @@ def ask_vision(pdf_path: Path, question: str, max_tokens: int = 2000,
 
 # ── Orchestration ──────────────────────────────────────────────────────────
 
-def extract_text(pdf_path: Path, doc_type: str | None = None) -> tuple[str, str | None]:
+def extract_text(pdf_path: Path, doc_type: str | None = None, *,
+                 local_only: bool = False) -> tuple[str, str | None]:
     """Extract text from a PDF. Returns (text, engine_used).
 
     engine_used is None when no extraction happened (e.g. not a PDF).
@@ -542,6 +543,26 @@ def extract_text(pdf_path: Path, doc_type: str | None = None) -> tuple[str, str 
     text = extract_text_layout(pdf_path)
     if len(text.strip()) >= config.TEXT_MIN_CHARS:
         return text, "layout"
+
+    # Ingest and text maintenance never buy an OCR pass. The reserved reader
+    # can use the PDF itself when neither local text source is usable.
+    if local_only:
+        if shutil.which("tesseract"):
+            with tempfile.TemporaryDirectory() as tmp:
+                parts = []
+                for page in _render_pages_to_images(pdf_path, config.OCR_MAX_PAGES, Path(tmp)):
+                    try:
+                        result = subprocess.run(
+                            ["tesseract", str(page), "stdout", "-l", "spa+eng"],
+                            capture_output=True, check=True, timeout=90, text=True)
+                        parts.append(result.stdout.strip())
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        parts.append("")
+                        log.warning("Local OCR failed for %s: %s", pdf_path.name, exc)
+                ocr = "\f".join(parts)
+                if len(ocr.strip()) > len(text.strip()):
+                    return ocr, "tesseract"
+        return text, "layout" if text.strip() else None
 
     # 2. OCR fallback only when the layer is absent/too sparse.
     if config.OCR_ENGINE == "zerox":

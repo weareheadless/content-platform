@@ -36,9 +36,12 @@ def _text_result(text: str, payload: dict) -> dict:
 class CurrencyAuthorityTest(_WithTempDb):
     def _extracted(self, slug, fid, currency):
         self._conn.execute(
+            """INSERT INTO documents(dev_slug,drive_file_id,doc_type,md5,created_at)
+               VALUES (?,?,'price_list','m','2026-08-08')""", (slug, fid))
+        self._conn.execute(
             """INSERT INTO extracted (dev_slug, drive_file_id, doc_type, data,
-                                      model, created_at)
-               VALUES (?,?,?,?,?,?)""",
+                                      model, created_at, document_hash)
+               VALUES (?,?,?,?,?,?,'m')""",
             (slug, fid, "price_list", json.dumps({"currency": currency}),
              "test", "2026-08-08T00:00:00+00:00"))
         self._conn.commit()
@@ -116,7 +119,7 @@ class CurrencyAuthorityTest(_WithTempDb):
         }
         backfill._store_result(
             {"name": "Bahia", "zone": None, "location": None},
-            {"dev_slug": "bahia", "drive_file_id": "f5", "md5": "m"},
+            {"dev_slug": "bahia", "drive_file_id": "f5", "md5": "m", "doc_type": "price_list"},
             result, "text")
         from mcp_server import db
         row = db.get_price_sqm("bahia", "f5")
@@ -175,19 +178,17 @@ class ColourOnlyStatusTest(unittest.TestCase):
         data.update(extra)
         return data
 
-    def test_image_statuses_replace_the_text_read_in_one_vision_call(self):
+    def test_colour_only_statuses_are_held_without_buying_a_second_read(self):
         vision_result = {"units": [
             {"unit": "201", "type": "2_bed", "price": 289000,
              "area_m2": 111.14, "status": "available"},
             {"unit": "101", "type": "1_bed", "price": 179000,
              "area_m2": 65.42, "status": "sold"}]}
         result, vision = self._run(self._text(), vision_result)
-        vision.assert_called_once()
-        self.assertEqual(result["input"], "text_then_image")
-        self.assertFalse(result["status_needs_image"])
-        self.assertEqual(list(result["type_ranges"]), ["2_bed"])
-        self.assertEqual(result["units"][1]["status"], "sold")
-        self.assertIn(price_sqm.VISION_USED_MARKER, result["notes"])
+        vision.assert_not_called()
+        self.assertEqual(result["input"], "text")
+        self.assertTrue(result["status_needs_image"])
+        self.assertIsNone(result["units"][1]["status"])
         # The figures stay the text read's verified ones.
         self.assertEqual(result["units"][0]["price"], 289000)
 
@@ -198,7 +199,7 @@ class ColourOnlyStatusTest(unittest.TestCase):
 
     def test_no_image_answer_keeps_the_text_result_and_the_flag(self):
         result, vision = self._run(self._text(), None)
-        vision.assert_called_once()
+        vision.assert_not_called()
         self.assertTrue(result["status_needs_image"])
         envelope = json.loads(price_sqm.encode_type_ranges(result))
         self.assertTrue(envelope["status_needs_image"])
@@ -365,7 +366,7 @@ class InputTagTest(unittest.TestCase):
                     "Dev", "dev", str(txt), [], pdf_path=str(img))
         self.assertEqual(result["input"], "image")
 
-    def test_text_then_image_when_the_text_read_found_no_priced_rows(self):
+    def test_no_priced_rows_still_records_text_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             txt = Path(tmp) / "l.txt"
             txt.write_text("PRICE LIST " + "x" * 60, encoding="utf-8")
@@ -380,7 +381,7 @@ class InputTagTest(unittest.TestCase):
                      return_value={"units": [], "notes": "v"}):
                 result = price_sqm._extract_price_sqm_with_fallback(
                     "Dev", "dev", str(txt), [], pdf_path=str(pdf))
-        self.assertEqual(result["input"], "text_then_image")
+        self.assertEqual(result["input"], "text")
 
 
 # ── 8. Reference set and scoring ────────────────────────────────────────────

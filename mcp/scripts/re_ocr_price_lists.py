@@ -79,7 +79,7 @@ def re_ocr_price_lists(dev_slug: str | None = None, limit: int = 0,
 
             # Re-extract with forced OCR (doc_type='price_list').
             text, engine = extractor.extract_text(
-                Path(local_path), doc_type="price_list",
+                Path(local_path), doc_type="price_list", local_only=True,
             )
             if not text:
                 log.warning(f"[{slug}] OCR returned no text for {doc.get('drive_name')}")

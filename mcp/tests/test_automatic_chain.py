@@ -69,6 +69,7 @@ class _Base(unittest.TestCase):
         db.upsert_document({
             "dev_slug": self.slug, "drive_file_id": "brochure",
             "drive_name": "Brochure.pdf", "doc_type": "brochure",
+            "modified_time": "2026-12-01T00:00:00Z",
             "mime_type": "application/pdf", "local_path": str(brochure),
             "text_path": str(text_path), "text_chars": 41, "md5": "brochure-md5",
         })

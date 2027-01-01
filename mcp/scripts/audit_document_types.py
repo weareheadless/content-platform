@@ -64,6 +64,7 @@ def _review_reason(doc: dict, data: dict) -> str | None:
 def audit(dev_slugs: set[str] | None = None, *, apply: bool = False) -> dict:
     """Return high-confidence corrections and ambiguous rows needing review."""
     corrections = []
+    sources = {}
     review = []
     checked_developments = 0
     checked_documents = 0
@@ -82,6 +83,7 @@ def audit(dev_slugs: set[str] | None = None, *, apply: bool = False) -> dict:
             extraction_type = (extraction or {}).get("doc_type")
 
             if effective_type != stored_type:
+                sources[slug, doc["drive_file_id"]] = doc
                 corrections.append({
                     "dev_slug": slug,
                     "drive_file_id": doc.get("drive_file_id"),
@@ -92,7 +94,7 @@ def audit(dev_slugs: set[str] | None = None, *, apply: bool = False) -> dict:
                     "reason": _reason(doc, effective_type, data),
                 })
             elif extraction and extraction_type != effective_type:
-                corrections.append({
+                review.append({
                     "dev_slug": slug,
                     "drive_file_id": doc.get("drive_file_id"),
                     "drive_name": doc.get("drive_name"),
@@ -119,10 +121,9 @@ def audit(dev_slugs: set[str] | None = None, *, apply: bool = False) -> dict:
             slug = item["dev_slug"]
             drive_file_id = item["drive_file_id"]
             effective_type = item["effective_type"]
-            if db.update_document_type(slug, drive_file_id, effective_type):
+            if db.update_document_type(slug, drive_file_id, effective_type,
+                                       source=sources[slug, drive_file_id]):
                 applied += 1
-            if item.get("extraction_type") != effective_type:
-                db.update_extraction_type(slug, drive_file_id, effective_type)
 
     corrected_slugs = sorted({item["dev_slug"] for item in corrections})
     published_slugs = [

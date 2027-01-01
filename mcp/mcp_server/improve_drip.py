@@ -9,19 +9,18 @@ storage paths; it adds no reader, prompt or rule.
 
 Two kinds of work:
 
-* ``price`` — a price list or availability map with no repaired reading for
+* ``price`` — a price list or availability map with no previous request for
   its current content (``backfill_price_sqm._is_already_read``). Read with the
   price reader and stored through the normal price/sqm path.
-* ``facts`` — a brochure or technical spec whose stored reading predates the
-  fact fields (no ``total_units`` key) or that was never read. Read with the
+* ``facts`` — a brochure or technical spec that was never read. Read with the
   current ``extract_info`` prompt (``sync._do_llm_extraction``), which asks
   every field at once: unit types, bedrooms, bathrooms, total units, sizes,
   amenities, delivery, developer, financing.
 
 Ask once (rule 4.1): a document is asked once per content version. A stored
 reading is the record; a document that answered nothing is recorded in the
-ledger with its md5 and is not asked again until the file changes. Only a
-provider failure is retried, on a later day, at most ``MAX_ATTEMPTS`` times.
+ledger with its version. A failed request without a recorded cost stays held:
+there is no proof the provider did not charge for it.
 
 Priority: listings linked to a site first, then everything else; within that,
 the newest price list of each development, then brochures/specs, then older
@@ -39,12 +38,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from mcp_server import config, db, extractor
+from mcp_server import config, db, document_reads, extractor, llm_chain
 
 log = logging.getLogger("improve_drip")
 
 DAILY_BUDGET_USD = float(os.environ.get("IMPROVE_DAILY_BUDGET_USD", "2"))
-MAX_ATTEMPTS = 3
 MAX_CONSECUTIVE_PROVIDER_FAILURES = 5
 # Planning estimates, from logged averages; the budget check uses real spend.
 EST_COST = {"price": 0.015, "facts": 0.002}
@@ -53,8 +51,7 @@ FACT_TYPES = ("brochure", "technical_specs")
 CALL_DELAY = float(os.environ.get("IMPROVE_CALL_DELAY", "0.5"))
 
 STATE_DIR = Path(os.environ.get(
-    "IMPROVE_STATE_DIR", str(Path(config.__file__).resolve().parent.parent
-                              / "data" / "improve")))
+    "IMPROVE_STATE_DIR", str(config.DATA_DIR / "improve")))
 LOCK_PATH = Path(os.environ.get("IMPROVE_LOCK", "/tmp/improve-drip.lock"))
 PRICE_REREAD_LOCK = Path(os.environ.get("PRICE_REREAD_LOCK", "/tmp/price-reread.lock"))
 
@@ -74,15 +71,27 @@ def _ledger_path() -> Path:
     return STATE_DIR / "ledger.json"
 
 
+class LedgerError(RuntimeError):
+    """No further spend is safe until the saved history is reconciled."""
+
+
 def load_ledger() -> dict:
     path = _ledger_path()
-    if not path.exists():
-        return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        log.warning("improve ledger unreadable; starting empty")
-        return {}
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LedgerError("Missing or unreadable improvement ledger; restore before spending") from exc
+    required = {"md5", "outcome", "attempts", "day", "cost"}
+    if not isinstance(ledger, dict) or not ledger or any(
+            len(name.split("|")) < 3 or not isinstance(entry, dict) or not required.issubset(entry)
+            or not isinstance(entry["md5"], (str, type(None)))
+            or not isinstance(entry["cost"], (float, int))
+            or not isinstance(entry["attempts"], int)
+            for name, entry in ledger.items()):
+        raise LedgerError("Empty or invalid improvement ledger; restore before spending")
+    if any(entry["outcome"] == "in_flight" for entry in ledger.values()):
+        raise LedgerError("Interrupted improvement read; reconcile the call before spending")
+    return ledger
 
 
 def save_ledger(ledger: dict) -> None:
@@ -99,20 +108,36 @@ def _key(kind: str, doc: dict) -> str:
 def _ledger_blocks(ledger: dict, kind: str, doc: dict) -> bool:
     """True when this content version was already asked (or gave up)."""
     entry = ledger.get(_key(kind, doc))
-    if not entry or entry.get("md5") != doc.get("md5"):
-        return False
-    if entry.get("outcome") == "provider_failure":
-        return int(entry.get("attempts") or 0) >= MAX_ATTEMPTS
+    if entry and not entry.get("md5"):
+        return True
+    if not entry or entry.get("md5") != document_reads.version(doc):
+        return _history_key(kind, doc) in ledger
     return True
+
+
+def _history_key(kind: str, doc: dict) -> str:
+    return f"{_key(kind, doc)}|{document_reads.version(doc)}"
+
+
+def _reserve(ledger: dict, kind: str, doc: dict, day: str) -> None:
+    """Persist intent first. A crash cannot turn an unknown charge into a retry."""
+    key = _key(kind, doc)
+    previous = ledger.get(key)
+    if previous and previous["md5"] != document_reads.version(doc):
+        ledger[_history_key(kind, dict(doc, md5=previous["md5"]))] = previous
+        previous = None
+    ledger[key] = dict(md5=document_reads.version(doc), outcome="in_flight", day=day,
+                       attempts=previous["attempts"] if previous else 0, cost=0)
+    save_ledger(ledger)
 
 
 def _record(ledger: dict, kind: str, doc: dict, outcome: str, cost: float,
             day: str) -> None:
     key = _key(kind, doc)
     previous = ledger.get(key) or {}
-    same = previous.get("md5") == doc.get("md5")
+    same = previous.get("md5") == document_reads.version(doc)
     ledger[key] = {
-        "md5": doc.get("md5"),
+        "md5": document_reads.version(doc),
         "outcome": outcome,
         "attempts": (int(previous.get("attempts") or 0) if same else 0) + 1,
         "day": day,
@@ -160,13 +185,39 @@ def _linked_slugs(conn) -> set[str]:
     return {row[0] for row in rows}
 
 
-def _facts_asked(conn, doc: dict) -> bool:
-    row = conn.execute(
-        """SELECT json_type(data, '$.total_units') IS NOT NULL
-             FROM extracted WHERE dev_slug = ? AND drive_file_id = ?""",
-        (doc["dev_slug"], doc["drive_file_id"]),
-    ).fetchone()
-    return bool(row and row[0])
+def detail_coverage(conn) -> dict:
+    """Report evidence gaps independently of paid work, without reading PDFs."""
+    rows = conn.execute("""
+        SELECT d.dev_slug, coalesce(nullif(d.md5,''),d.modified_time), e.document_hash,
+               json_array_length(e.data, '$.property_details') AS details,
+               e.drive_file_id, e.doc_type, coalesce(nullif(d.doc_type_override,''),d.doc_type)
+        FROM documents d JOIN developments dev ON dev.slug=d.dev_slug
+        LEFT JOIN extracted e ON d.dev_slug=e.dev_slug AND d.drive_file_id=e.drive_file_id
+        WHERE coalesce(dev.lifecycle_state,'active')='active'
+          AND d.publicly_shareable=1 AND coalesce(d.relevance,'listing')='listing'
+          AND coalesce(nullif(d.doc_type_override,''),d.doc_type)
+              IN ('brochure','technical_specs','finishes_list','master_plan')
+    """)
+    gaps = {}
+    slugs = set()
+    for slug, source, reading, details, file_id, read_role, role in rows:
+        slugs.add(slug)
+        if not file_id:
+            reason = "no_reading"
+        elif not source or not reading:
+            reason = "unversioned"
+        elif source != reading:
+            reason = "version_mismatch"
+        elif role != read_role:
+            reason = "role_mismatch"
+        elif not details:
+            reason = "no_recorded_details"
+        else:
+            continue
+        gaps.setdefault(reason, set()).add(slug)
+    return {"developments_with_sources": len(slugs),
+            "developments_with_gaps": len(set().union(*gaps.values())),
+            "by_reason": {reason: sorted(group) for reason, group in gaps.items()}}
 
 
 def _readable(doc: dict) -> bool:
@@ -185,7 +236,6 @@ def build_queue(conn=None, ledger: dict | None = None, runner=None) -> list[dict
     """Every document still to ask, in priority order. No model calls."""
     conn = conn or db.get_conn()
     ledger = load_ledger() if ledger is None else ledger
-    runner = runner or _price_runner()
     linked = _linked_slugs(conn)
     docs = _candidate_docs(conn)
 
@@ -200,35 +250,33 @@ def build_queue(conn=None, ledger: dict | None = None, runner=None) -> list[dict
                 newest_price[slug] = (doc["doc_date"], doc["drive_file_id"])
 
     queue = []
+    asked = {v["md5"] for v in ledger.values() if v.get("md5")}
     for doc in docs:
-        if not _readable(doc):
+        if not _readable(doc) or doc.get("md5") in asked or document_reads.known(conn, doc):
             continue
         slug = doc["dev_slug"]
         if doc["kind_type"] in PRICE_TYPES:
             kind = "price"
-            if _ledger_blocks(ledger, kind, doc) or runner._is_already_read(doc, "text", False):
-                continue
             newest = newest_price.get(slug) == (doc["doc_date"], doc["drive_file_id"])
             tier = 0 if newest else 2
         else:
             kind = "facts"
-            if _ledger_blocks(ledger, kind, doc) or _facts_asked(conn, doc):
-                continue
             tier = 1
+        if _ledger_blocks(ledger, kind, doc):
+            continue
         if slug not in linked:
             tier += 3
-        entry = ledger.get(_key(kind, doc)) or {}
         queue.append({"tier": tier, "kind": kind, "doc": doc,
-                      "activity": dev_activity.get(slug, ""),
-                      "retry": entry.get("outcome") == "provider_failure"})
+                      "activity": dev_activity.get(slug, "")})
 
     # Tier first; then the most recently active development; then newest doc.
-    # A document whose last ask failed waits behind every fresh one, so a
-    # document the providers reject (too large, malformed) cannot stall a run.
     queue.sort(key=lambda item: (item["doc"]["doc_date"] or ""), reverse=True)
     queue.sort(key=lambda item: item["activity"], reverse=True)
-    queue.sort(key=lambda item: (item["retry"], item["tier"]))
-    return queue
+    queue.sort(key=lambda item: item["tier"])
+    unique = {}
+    for item in queue:
+        unique.setdefault(document_reads.key(item["doc"]), item)
+    return list(unique.values())
 
 
 def summarize_queue(queue: list[dict]) -> dict:
@@ -255,7 +303,6 @@ def _process_spend() -> float:
     Never the table total: the scanner, drip_vision and a backfill log calls
     at the same time, and their spend is not this run's.
     """
-    from mcp_server import llm_chain
     return llm_chain.process_spend()
 
 
@@ -284,8 +331,7 @@ def _read_facts(doc: dict) -> str:
         "slug": doc["dev_slug"], "name": doc.get("dev_name")}
     result = sync._do_llm_extraction(dev, doc)
     if result is None:
-        # _do_llm_extraction swallows ProviderUnavailable and returns None; the
-        # file is readable (checked when queued), so treat it as retryable.
+        # The reservation remains even if no charge was reported.
         return "provider_failure"
     return "stored"
 
@@ -329,6 +375,7 @@ def run(*, budget: float | None = None, dry_run: bool = False,
         report = {
             "day": day, "budget": budget, "spent_before": already,
             "backlog": summarize_queue(queue), "dry_run": dry_run,
+            "detail_coverage_before": detail_coverage(db.get_conn()),
             "items": [], "stopped": None,
         }
         if dry_run:
@@ -353,7 +400,11 @@ def run(*, budget: float | None = None, dry_run: bool = False,
                 report["stopped"] = "budget"
                 break
             doc, kind = item["doc"], item["kind"]
+            if not document_reads.claim(doc):
+                continue
+            _reserve(ledger, kind, doc, day)
             started = _process_spend()
+            unknown = llm_chain.unpriced_successes()
             try:
                 outcome = _read_price(runner, doc) if kind == "price" else _read_facts(doc)
             except extractor.ProviderUnavailable as exc:
@@ -364,6 +415,8 @@ def run(*, budget: float | None = None, dry_run: bool = False,
                 log.exception("[%s] %s read failed", doc["dev_slug"], doc["drive_file_id"])
                 outcome = f"error: {type(exc).__name__}"
             cost = max(0.0, _process_spend() - started)
+            if llm_chain.unpriced_successes() != unknown:
+                raise LedgerError("Unknown model cost; reconcile the in-flight entry before spending")
             _record(ledger, kind, doc, outcome, cost, day)
             save_ledger(ledger)
             report["items"].append({
@@ -387,6 +440,7 @@ def run(*, budget: float | None = None, dry_run: bool = False,
         report["spent"] = round(spent_today(ledger, day) - already, 4)
         report["remaining"] = summarize_queue(
             build_queue(ledger=ledger, runner=runner))
+        report["detail_coverage_after"] = detail_coverage(db.get_conn())
         write_report(report)
         return report
 

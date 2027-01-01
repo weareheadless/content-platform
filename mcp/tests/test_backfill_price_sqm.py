@@ -70,10 +70,10 @@ class BackfillRunnerTest(unittest.TestCase):
         self._conn.execute(
             """INSERT INTO documents (dev_slug, drive_file_id, drive_name,
                                       doc_type, doc_type_override, local_path,
-                                      text_path, created_at)
-               VALUES ('dev', ?, ?, ?, ?, ?, ?, '2026-01-01')""",
+                                      text_path, md5, created_at)
+               VALUES ('dev', ?, ?, ?, ?, ?, ?, ?, '2026-01-01')""",
             (fid, f"{fid}{Path(local_path).suffix}", doc_type,
-             doc_type_override, local_path, text_path))
+             doc_type_override, local_path, text_path, "hash-" + fid))
         self._conn.commit()
 
     def _result(self, **extra):

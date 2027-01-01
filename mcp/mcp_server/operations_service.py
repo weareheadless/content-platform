@@ -18,8 +18,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from . import catalog, config, db, development_service, extract_info, facts, job_service, links, normalize
-from . import investment_analysis_service
+from . import catalog, config, db, development_service, document_reads, extract_info, facts, job_service, links, normalize
+from . import freshness, investment_analysis_service
 from . import publication_snapshot
 from . import read_write_check
 from . import wix_service
@@ -42,7 +42,7 @@ OVERVIEW_REFRESH_WRITER_VERSION = "4"
 AUTOMATIC_LISTING_UPDATE_CONFIRMATION_PREFIX = "automatic-update:"
 LISTING_PUBLICATION_WORKFLOW = "listing_publication_v1"
 READ_WRITE_CHECK_FLOW = "read_write_check"
-READ_WRITE_CHECK_FLOW_VERSION = "3"
+READ_WRITE_CHECK_FLOW_VERSION = "5"
 # Local link-table identity. ``webflow_development_links`` keeps its historical
 # name: it records each development's migrated Webflow collection item, and
 # Casamigo's public slugs are those migrated slugs. It is local identity only;
@@ -942,7 +942,8 @@ def document_review(dev_slug: str) -> dict:
         has_text = bool(doc.get("text_path") and Path(doc["text_path"]).is_file())
         has_local_file = bool(local_path and Path(local_path).is_file())
         extraction_status = (
-            "complete" if extraction
+            "stale" if extraction and not document_reads.matches(dict(doc, doc_type=effective_type), extraction)
+            else "complete" if extraction
             else "not_applicable" if effective_type not in extract_info.EXTRACT_TYPES
             else "not_run" if has_text or has_local_file
             else "unavailable"
@@ -2493,15 +2494,14 @@ def listing_source_fingerprint(dev_slug: str) -> str:
     by_content = {}
     for doc in docs:
         content_hash = _document_content_hash(doc)
-        if content_hash in by_content:
-            continue
-        by_content[content_hash] = {
+        role = catalog.effective_document_type(dev_slug, doc)
+        policy = (doc.get("publicly_shareable"), role, doc.get("relevance") or "listing",
+                  doc.get("is_real_estate") != 0)
+        by_content[content_hash, policy] = {
             "content_hash": content_hash,
-            "shareable": doc.get("publicly_shareable", 1),
-            "doc_type": catalog.effective_document_type(dev_slug, doc),
+            "policy": policy,
         }
-    manifest = sorted(by_content.values(),
-                      key=lambda item: item["content_hash"])
+    manifest = sorted(by_content.values(), key=lambda item: json.dumps(item, sort_keys=True))
     mapping = db.get_current_drive_mapping(dev_slug) or {}
     body = {
         "documents": manifest,
@@ -2549,48 +2549,17 @@ def _freeze_read_write_check_result(result: dict, fingerprint: str) -> dict:
         raise RuntimeError("read_write_check returned no content bundle")
     frozen = copy.deepcopy(bundle)
     confidence = result.get("confidence")
-    availability = result.get("availability")
-    if availability is None and isinstance(confidence, dict):
-        availability = confidence.get("availability")
-    availability_confidence = result.get("availability_confidence")
-    if not availability_confidence and isinstance(confidence, dict):
-        availability_confidence = confidence.get("availability_confidence")
-    listing_price = result.get("listing_price")
-    price_source = result.get("price_source")
-    if not price_source:
-        price_source = ("price_list" if (
-            listing_price or read_write_check.availability_listing_price(availability)
-        ) else "none")
-    price_source_document_id = result.get("price_source_document_id")
-    price_source_as_of = result.get("price_source_as_of")
-    if isinstance(availability, dict):
-        price_source_document_id = (price_source_document_id
-                                    or availability.get("source_document_id"))
-        price_source_as_of = (price_source_as_of or availability.get("as_of"))
-    notice_en = result.get("notice")
-    notice_es = result.get("noticeEs")
-    if not notice_en:
-        notice_en = frozen.get("notice")
-    if not notice_es:
-        notice_es = frozen.get("noticeEs")
-    if not (notice_en and notice_es) and price_source == "price_list":
-        stale = read_write_check.availability_price_notice(availability) or {}
-        notice_en = notice_en or stale.get("en")
-        notice_es = notice_es or stale.get("es")
     frozen.update({
         "verified_facts": result.get("verified_facts"),
         "spec_rows": result.get("spec_rows"),
         "confidence": confidence,
         "fact_status": result.get("fact_status") or {},
-        "availability": availability,
-        "availability_confidence": availability_confidence,
-        "price_source": price_source,
-        "price_source_document_id": price_source_document_id,
-        "price_source_as_of": price_source_as_of,
-        "notice": str(notice_en or "").strip(),
-        "noticeEs": str(notice_es or "").strip(),
-        "listing_price": listing_price,
-        "price_display": result.get("price_display"),
+        "reviewed_sources": result.get("reviewed_sources") or [],
+        "review_rounds": result.get("findings") or [],
+        "availability": result.get("availability"),
+        "availability_confidence": result.get("availability_confidence"),
+        "price_source": "none",
+        "price_display": read_write_check.PRICE_ON_REQUEST,
         "sources_newest": result.get("sources_newest"),
         "audit": list(result.get("audit") or []),
         "removed_sentences": list(result.get("removed_sentences") or []),
@@ -2606,7 +2575,7 @@ def _read_write_check_freeze(dev_slug: str) -> dict:
 
     A provider outage is raised as the existing provider-unavailable error so
     the durable job worker defers the job with backoff.  A run that fails for a
-    content reason (invalid output twice, no readable sources, rental refusal)
+    content reason (invalid output, no readable sources, rental refusal)
     raises a clear message and fails the job.
     """
     from . import llm_chain
@@ -2648,6 +2617,8 @@ def _read_write_check_freeze(dev_slug: str) -> dict:
                 f"listing content flow refused {dev_slug}: {errors}")
         raise RuntimeError(
             f"listing content flow failed for {dev_slug}: {errors}")
+    if fingerprint != listing_source_fingerprint(dev_slug):
+        raise RuntimeError("listing sources changed during review")
     frozen = _freeze_read_write_check_result(result, fingerprint)
     return frozen
 
@@ -2689,6 +2660,9 @@ def _fact_number(facts: dict, field: str):
 
 def _fact_list(facts: dict, field: str) -> list[str] | None:
     value = _fact_value(facts, field)
+    entry = facts.get(field)
+    if isinstance(entry, dict) and isinstance(entry.get("items"), list):
+        value = [item["value"] for item in entry["items"]]
     if isinstance(value, list):
         items = [str(item).strip() for item in value if str(item or "").strip()]
         return items or None
@@ -2710,9 +2684,7 @@ def _scalar_from_bounds(low, high):
 def _apply_verified_facts_to_payload(payload: dict, verified_facts: dict) -> dict:
     """Set every fact-owned structured field from verified facts, or null.
 
-    Price, currency, city, slug and listing type are identity/policy and stay
-    exactly as the draft had them.  A fact without a verified quote is cleared
-    to null so the consumer fields and the written prose cannot disagree.
+    Pricing is applied separately from the current approved evidence.
     """
     data = copy.deepcopy(payload if isinstance(payload, dict) else {})
     if not isinstance(verified_facts, dict):
@@ -2793,77 +2765,58 @@ def _apply_verified_facts_to_payload(payload: dict, verified_facts: dict) -> dic
     place(development, "delivery", delivery_text)
     place(development, "developer", developer)
 
-    # The newest verified price-list / availability snapshot is THE listing
-    # price. Keep the document's currency as the source currency; the USD
-    # display comes from the existing wix_content FX path. Without a verified
-    # listed range there is no amount at all: the listing is price on request,
-    # never the superseded catalog/frozen price.
-    availability_entry = facts.get("availability")
-    availability_value = (
-        availability_entry.get("value")
-        if isinstance(availability_entry, dict) else None
-    )
-    price_info = read_write_check.availability_listing_price(
-        availability_value, structured,
-        {"currency": structured.get("currency") or development.get("currency")},
-    )
-    if price_info:
-        source_currency = price_info.get("currency")
-        source_range = price_info.get("price_range") or ""
-        subject_kind = str(
-            structured.get("subject_kind")
-            or (structured.get("price") or {}).get("subject_kind")
-            or "development"
-        ).strip().casefold()
-        if subject_kind not in {"development", "unit"}:
-            subject_kind = "development"
-        listing_type = (
-            structured.get("listing_type") or development.get("listing_type")
-            or development.get("status")
-        )
-        price_fact = None
-        try:
-            from . import facts as facts_module
-
-            price_fact = facts_module.build_price_fact(
-                source_range,
-                currency=source_currency,
-                currency_evidence="model",
-                listing_type=listing_type,
-                source="price_list",
-                issued_at=price_info.get("as_of"),
-                observed_at=price_info.get("as_of"),
-                subject=price_info.get("source_document_id"),
-                scope="development",
-                subject_kind=subject_kind,
-                source_kind="price_list",
-            ).as_dict()
-        except Exception:  # noqa: BLE001 - keep the verified range without typed fact
-            price_fact = None
-        if price_fact is not None:
-            structured["price"] = price_fact
-            structured["currency_source"] = price_fact.get("currency_source")
-        structured["price_range"] = source_range
-        development["price_range"] = source_range
-        structured["currency"] = source_currency
-        structured["price_source"] = "price_list"
-        structured["price_source_document_id"] = price_info.get("source_document_id")
-        structured["price_as_of"] = price_info.get("as_of")
-        displayed = price_info.get("price_display")
-        if displayed:
-            structured["price_usd_range_display"] = displayed
-    else:
-        # No verified listed range: clear every structured price field so no
-        # consumer can render the old catalog/frozen amount.
-        place(structured, "price", None)
-        place(structured, "price_range", None)
-        place(structured, "price_usd_range_display", None)
-        place(structured, "currency_source", None)
-        place(structured, "price_as_of", None)
-        place(structured, "price_source_document_id", None)
-        place(structured, "price_source", "none")
-        place(development, "price_range", None)
+    place(structured, "property_details", facts.get("property_details") or [])
+    price = structured.get("price") or {}
+    if (structured.get("subject_kind") == "unit" and price.get("scope") == "unit"
+            and price.get("source_kind") == "operator"):
+        return data
+    # Prose review never sets a price. Only the current catalog projection can
+    # supply an amount, including when the bilingual bundle is reused.
+    for key in ("price", "price_range", "price_usd_range_display", "currency_source",
+                "price_as_of", "price_source_document_id"):
+        place(structured, key, None)
+    place(structured, "price_source", "none")
+    place(development, "price_range", None)
     return data
+
+
+def _publication_price(dev: dict, payload: dict, frozen: dict) -> dict:
+    """Refresh price and notices even when the reviewed prose was reused."""
+    state = freshness.state_for(dev["slug"])
+    payload = catalog.current_sale_payload(dev, payload, state)
+    structured = payload["structured"]
+    price = structured.get("price") or {}
+    expired = state["state"] == freshness.EXPIRED
+    source = structured["price_source"]
+    doc_id = structured["price_source_document_id"]
+    as_of = structured["price_as_of"]
+    display = structured.get("price_range")
+    notice = freshness.notice(state) if expired else (
+        read_write_check.availability_price_notice({"as_of": as_of}) or {})
+    frozen.update(price_source=source, price_source_document_id=doc_id,
+                  price_source_as_of=as_of, listing_price=price or None,
+                  listing_price_min=price.get("amount_min"), listing_price_max=price.get("amount_max"),
+                  listing_currency=price.get("currency"),
+                  price_display=display or read_write_check.PRICE_ON_REQUEST,
+                  notice=notice.get("en"), noticeEs=notice.get("es"))
+    frozen.setdefault("es", {})["price_display"] = display or read_write_check.PRICE_ON_REQUEST_ES
+    confidence = frozen.get("confidence") or {}
+    if confidence:
+        baseline = frozen.setdefault("prose_confidence", copy.deepcopy(confidence))
+        confidence = frozen["confidence"] = copy.deepcopy(baseline)
+        confidence["price_source"] = source
+        reasons = confidence.setdefault("reasons", [])
+        if price and "no current price list" in reasons:
+            reasons.remove("no current price list")
+        if expired:
+            confidence["level"] = "low"
+            reasons.insert(0, "source no longer shared" if structured["price_reason"] ==
+                           "source_expired_not_shared" else "no dated price list or brochure")
+        elif notice:
+            if confidence["level"] == "high":
+                confidence["level"] = "medium"
+            reasons.append("price evidence older than 90 days")
+    return payload
 
 
 def complete_mcp_publication(job: dict) -> dict:
@@ -2900,6 +2853,8 @@ def complete_mcp_publication(job: dict) -> dict:
         if isinstance(draft.get("effective_payload"), dict) else {},
         frozen_content.get("verified_facts"),
     )
+    published_payload = _publication_price(
+        db.get_development(dev_slug), published_payload, frozen_content)
     targets = _publication_delivery_targets(
         dev_slug, published_payload,
         sync_wix=bool(progress.get("sync_wix", True)),

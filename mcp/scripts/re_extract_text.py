@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db, extractor, extract_info  # noqa: E402
+from mcp_server import config, db, extractor, sync  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -49,25 +49,18 @@ def re_extract_dev(dev: dict, force: bool = False, re_extract_llm: bool = False)
         current_chars = doc.get("text_chars") or 0
         needs_ocr = current_chars < config.TEXT_MIN_CHARS
 
-        # In re-extract-LLM mode we skip text re-extraction entirely and just
-        # re-run the LLM extraction with the current prompt/logic.
+        # A prompt change never authorizes a repeat request.
         if re_extract_llm:
-            if doc.get("doc_type") in extract_info.EXTRACT_TYPES and text_path and Path(text_path).exists():
-                doc_dict = {"doc_type": doc.get("doc_type"), "text_path": text_path, "local_path": doc.get("local_path")}
-                result = extract_info.extract_document_info(dev.get("name") or slug, doc_dict)
-                if result:
-                    extract_info.store_extraction(
-                        slug, doc["drive_file_id"], doc.get("doc_type"), result, config.LLM_TEXT_MODEL
-                    )
-                    re_extracted_llm += 1
-                    log.info(f"[{slug}] re-extracted LLM for {doc['drive_name']}")
+            _, result = sync.read_new_document(dev, doc)
+            re_extracted_llm += int(bool(result))
             continue
 
         if not needs_ocr and not force:
             continue
 
         # Re-extract text (will OCR if below threshold).
-        text, engine = extractor.extract_text(Path(local_path), doc_type=doc.get("doc_type"))
+        text, engine = extractor.extract_text(Path(local_path), doc_type=doc.get("doc_type"),
+                                              local_only=True)
         if text:
             tp = config.STORAGE_DIR / slug / config.TEXT_DIR_NAME / f"{doc['drive_file_id']}.txt"
             extractor.save_text(text, tp)
@@ -90,16 +83,8 @@ def re_extract_dev(dev: dict, force: bool = False, re_extract_llm: bool = False)
             re_extracted += 1
             log.info(f"[{slug}] re-extracted text ({len(text)} chars, {engine}) for {doc['drive_name']}")
 
-            # Re-run LLM extraction for primary docs.
-            if doc.get("doc_type") in extract_info.EXTRACT_TYPES:
-                doc_dict = {"doc_type": doc.get("doc_type"), "text_path": str(tp), "local_path": doc.get("local_path")}
-                result = extract_info.extract_document_info(dev.get("name") or slug, doc_dict)
-                if result:
-                    extract_info.store_extraction(
-                        slug, doc["drive_file_id"], doc.get("doc_type"), result, config.LLM_TEXT_MODEL
-                    )
-                    re_extracted_llm += 1
-                    log.info(f"[{slug}] re-extracted LLM for {doc['drive_name']}")
+            _, result = sync.read_new_document(dev, dict(doc, text_path=str(tp)))
+            re_extracted_llm += int(bool(result))
 
     return {"slug": slug, "re_extracted": re_extracted, "re_extracted_llm": re_extracted_llm}
 

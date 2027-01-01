@@ -119,10 +119,10 @@ class ConfidenceReportTest(unittest.TestCase):
         low = operations_service.listing_confidence_report(level="low")
         self.assertEqual([row["slug"] for row in low], ["alpha"])
 
-    def test_freeze_includes_availability_and_flow_version_is_3(self):
-        self.assertEqual(operations_service.READ_WRITE_CHECK_FLOW_VERSION, "3")
+    def test_freeze_defers_price_to_catalog_and_preserves_review_evidence(self):
         frozen = operations_service._freeze_read_write_check_result({
             "bundle": {"seo_title": "Alpha"},
+            "reviewed_sources": [{"document_id": "doc-1", "excerpts": ["Pool"]}],
             "verified_facts": {},
             "spec_rows": {"en": [], "es": []},
             "confidence": {"level": "high", "reasons": [],
@@ -141,11 +141,10 @@ class ConfidenceReportTest(unittest.TestCase):
         }, "fingerprint")
         self.assertEqual(frozen["availability"]["status_basis"], "stated")
         self.assertEqual(frozen["availability_confidence"], "high")
-        self.assertEqual(frozen["price_source"], "price_list")
-        self.assertEqual(frozen["price_source_document_id"], "doc-1")
-        self.assertEqual(frozen["price_source_as_of"], "2026-11-15")
-        self.assertEqual(frozen["listing_price"]["as_of"], "2026-11-15")
-        self.assertEqual(frozen["flow_version"], "3")
+        self.assertEqual(frozen["price_source"], "none")
+        self.assertNotIn("listing_price", frozen)
+        self.assertEqual(frozen["reviewed_sources"][0]["excerpts"], ["Pool"])
+        self.assertEqual(frozen["flow_version"], operations_service.READ_WRITE_CHECK_FLOW_VERSION)
 
     def test_report_is_read_only_and_model_free(self):
         self._seed()

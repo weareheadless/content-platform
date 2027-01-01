@@ -93,7 +93,7 @@ Rules:
 """
 
 
-def _complete(prompt: str) -> dict | None:
+def _complete(prompt: str, *, dev_slug=None, ref=None) -> dict | None:
     """One model call through the canonical chain.
 
     `llm_chain` is the host standard: commandcode, then openrouter, then opencode,
@@ -105,13 +105,7 @@ def _complete(prompt: str) -> dict | None:
     try:
         response, _provider = llm_chain.chat(
             messages=[{"role": "user", "content": prompt}],
-            # This budget covers *reasoning plus answer* on the models in the
-            # chain, and one CV was observed spending ~7.7 KB on reasoning alone
-            # before emitting a single brace. A small ceiling therefore truncates
-            # the JSON mid-object and loses the whole reading, which is why the
-            # first pass kept reporting "not valid JSON". Sized to the reasoning
-            # behaviour actually measured, not to the output schema's length.
-            payload={"response_format": {"type": "json_object"}, "max_tokens": 32000},
+            purpose="developer_cv", dev_slug=dev_slug, ref=ref,
             timeout=240,
         )
     except llm_chain.LLMUnavailable as error:
@@ -314,7 +308,7 @@ def read_document(dev_name: str, document: dict) -> dict | None:
     excerpt = _build_excerpt(visible or text)
     prompt = PROMPT.replace("{{", "{").replace("}}", "}")
     body = f"{prompt}\n\nDevelopment: {dev_name}\nDocument: {name}\n\n{excerpt}"
-    answer = _complete(body)
+    answer = _complete(body, dev_slug=document.get("dev_slug"), ref=document.get("drive_file_id"))
     parsed = parse_answer(answer or {}, visible or text)
     if not parsed:
         return None

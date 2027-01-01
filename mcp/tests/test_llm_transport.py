@@ -65,26 +65,20 @@ class ProviderChainTest(unittest.TestCase):
         self.assertNotIn("max_completion_tokens", sent[0])
         self.assertEqual(sent[0]["temperature"], 0.1)
 
-    def test_an_empty_answer_moves_to_the_next_provider_without_a_retry(self):
-        calls = []
-
-        def post(url, json=None, **kwargs):
-            calls.append(url)
-            return _response("" if "first" in url else "ok")
-
-        providers = [
-            llm_chain.Provider(name="opencode", base_url="https://first.test/v1",
-                               api_key="k", model="m"),
-            llm_chain.Provider(name="commandcode", base_url="https://second.test/v1",
-                               api_key="k", model="m"),
-        ]
-        with mock.patch.object(llm_chain.requests, "post", side_effect=post):
-            response, provider = llm_chain.chat(
-                messages=[{"role": "user", "content": "hi"}],
-                payload={"max_tokens": 32000}, providers=providers)
-        self.assertEqual(provider.name, "commandcode")
-        self.assertEqual(llm_chain.content_of(response), "ok")
-        self.assertEqual(len(calls), 2)
+    def test_a_potentially_billed_response_never_restarts_on_another_provider(self):
+        partial = _response("partial")
+        partial.json.return_value["choices"][0]["finish_reason"] = "length"
+        broken = _response("")
+        broken.json.side_effect = ValueError("invalid")
+        for first in (_response(""), partial, broken, _response({}), llm_chain.requests.Timeout()):
+            with self.subTest(first=first), mock.patch.object(
+                    llm_chain.requests, "post", side_effect=[first, _response("ok")]) as post, \
+                    mock.patch.object(llm_chain, "_log_model_call") as ledger:
+                with self.assertRaises(llm_chain.LLMUnavailable):
+                    llm_chain.chat(messages=[], providers=self.providers() * 2, purpose="price_list")
+                post.assert_called_once()
+                ledger.assert_called_once()
+                self.assertFalse(ledger.call_args.kwargs["ok"])
 
     def test_an_exhausted_provider_still_moves_to_the_next(self):
         second = llm_chain.Provider(

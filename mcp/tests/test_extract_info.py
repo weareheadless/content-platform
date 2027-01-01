@@ -383,6 +383,13 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         doc = dict(drive_file_id="file", md5="a", modified_time="2026-12-01", doc_type="brochure")
         row = dict(drive_file_id="file", document_hash="a", data=data)
         self.assertEqual(catalog._current_brochure([doc], [row])["data"]["resale_ask"]["amount"], 310000)
+        detail = dict(kind="private", en="Terrace", es="Terraza", source_quote="terrace")
+        reading = dict(row, doc_type="brochure", data={"property_details": [detail]})
+        self.assertEqual(catalog._current_property_details([doc], [reading]), [detail])
+        for change in (dict(is_real_estate=0), dict(publicly_shareable=0), dict(relevance="other")):
+            excluded = dict(doc, **change)
+            self.assertFalse(catalog._current_brochure([excluded], [row]))
+            self.assertFalse(catalog._current_property_details([excluded], [reading]))
         self.assertFalse(catalog._current_brochure([dict(doc, md5="b")], [row]))
         self.assertFalse(catalog._current_brochure([doc, dict(doc, drive_file_id="new", modified_time="2026-12-02")], [row]))
         other = dict(doc, drive_file_id="other", md5="b")

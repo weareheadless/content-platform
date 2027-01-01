@@ -239,8 +239,7 @@ class StaleExtractionTest(_Base):
         self.assertEqual(candidate["structured"]["bathrooms"], 2)
         self.assertIn("bathrooms", self._kept(candidate))
 
-    def test_a_null_hash_is_not_treated_as_stale(self):
-        """A pre-S6 row has no recorded hash; it stays usable (backwards compat)."""
+    def test_a_null_hash_cannot_establish_current_facts(self):
         self._insert_document(md5="hash-1")
         self._extract({"bathrooms": 2, "unit_types": "2 Bedroom"})
         with db.transaction() as conn:
@@ -249,8 +248,8 @@ class StaleExtractionTest(_Base):
                 (self.slug,),
             )
         payload = self._fresh_payload()
-        self.assertEqual(payload["structured"]["bathrooms"], 2)
-        self.assertNotIn("stale_extraction",
+        self.assertIsNone(payload["structured"].get("bathrooms"))
+        self.assertIn("stale_extraction",
                          {g["gap"] for g in payload["structured"]["evidence_gaps"]})
 
 

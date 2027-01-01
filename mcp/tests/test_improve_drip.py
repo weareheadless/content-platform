@@ -50,6 +50,9 @@ class ImproveDripTest(unittest.TestCase):
         self._add("linked", "l-new", "price_list", "2026-05-01")
         self._add("linked", "l-bro", "brochure", "2026-02-01")
         self._conn.commit()
+        improve_drip.save_ledger({"facts|prior|file": {
+            "md5": "prior", "outcome": "stored", "day": "2026-01-01",
+            "attempts": 1, "cost": 0.01}})
 
     def _add(self, slug, fid, doc_type, modified):
         self._conn.execute(
@@ -63,12 +66,42 @@ class ImproveDripTest(unittest.TestCase):
         self.assertEqual([i["doc"]["drive_file_id"] for i in queue],
                          ["l-new", "l-bro", "l-old", "o-price"])
 
-    def test_a_failed_ask_waits_behind_every_fresh_document(self):
+    def test_missing_damaged_or_interrupted_ledger_stops_before_read(self):
+        path = improve_drip._ledger_path()
+        ledger = improve_drip.load_ledger()
+        with mock.patch.object(improve_drip, "_read_price") as read:
+            path.unlink()
+            for body in (None, "{", "{}", '{"bad":{}}'):
+                if body is not None:
+                    path.write_text(body)
+                with self.assertRaises(RuntimeError):
+                    improve_drip.run()
+            improve_drip.save_ledger(ledger)
+            read.assert_not_called()
+            read.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                improve_drip.run()
+            with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+                improve_drip.run()
+            read.assert_called_once()
+
+    def test_paid_failure_and_restored_version_are_not_retried(self):
+        ledger = improve_drip.load_ledger()
+        doc = dict(dev_slug="linked", drive_file_id="l-new", md5="A")
+        for version in ("A", "B"):
+            doc["md5"] = version
+            improve_drip._reserve(ledger, "price", doc, "2026-12-23")
+            improve_drip._record(ledger, "price", doc, "provider_failure", .03, "2026-12-23")
+        for version in ("A", "B"):
+            self.assertTrue(improve_drip._ledger_blocks(ledger, "price", dict(doc, md5=version)))
+        self.assertEqual(improve_drip.spent_today(ledger, "2026-12-23"), .06)
+
+    def test_a_failed_ask_with_no_recorded_cost_stays_held(self):
         ledger = {"price|linked|l-new": {"md5": "md5-l-new", "outcome": "provider_failure",
                                          "attempts": 1, "cost": 0.0, "day": "2026-12-23"}}
         queue = improve_drip.build_queue(ledger=ledger)
         self.assertEqual([i["doc"]["drive_file_id"] for i in queue],
-                         ["l-bro", "l-old", "o-price", "l-new"])
+                         ["l-bro", "l-old", "o-price"])
 
     def test_macos_metadata_files_are_not_documents(self):
         self._add("linked", "._junk", "brochure", "2026-07-01")
@@ -84,18 +117,33 @@ class ImproveDripTest(unittest.TestCase):
             second = improve_drip.run(budget=2, today="2026-12-24")
         self.assertEqual(len(first["items"]), 4)
         self.assertEqual(second["items"], [])
+        self.assertEqual(second["detail_coverage_after"]["by_reason"], {"no_reading": ["linked"]})
         # A changed file is asked again.
         self._conn.execute("UPDATE documents SET md5='changed' WHERE drive_file_id='l-bro'")
         self._conn.commit()
         queue = improve_drip.build_queue()
         self.assertEqual([i["doc"]["drive_file_id"] for i in queue], ["l-bro"])
 
-    def test_provider_failure_is_retried_on_a_later_run_up_to_the_limit(self):
+    def test_legacy_prompt_marker_is_not_proof_of_detail_coverage(self):
+        self._conn.execute("""
+            INSERT INTO extracted(dev_slug,drive_file_id,doc_type,data,created_at)
+            VALUES('linked','l-bro','brochure','{"total_units":null}','2026-01-01')
+        """)
+        self.assertFalse(any(i["kind"] == "facts" for i in improve_drip.build_queue()))
+        self.assertEqual(improve_drip.detail_coverage(self._conn)["by_reason"],
+                         {"unversioned": ["linked"]})
+        self._conn.execute("UPDATE extracted SET document_hash='md5-l-bro'")
+        self.assertEqual(improve_drip.detail_coverage(self._conn)["by_reason"],
+                         {"no_recorded_details": ["linked"]})
+
+    def test_provider_failure_is_not_retried_on_a_later_run(self):
         with mock.patch.object(improve_drip, "_read_price", return_value="provider_failure"), \
              mock.patch.object(improve_drip, "_read_facts", return_value="provider_failure"), \
              mock.patch.object(improve_drip, "_process_spend", return_value=0.0):
-            for day in range(improve_drip.MAX_ATTEMPTS):
-                improve_drip.run(budget=2, today=f"2026-12-2{day}")
+            first = improve_drip.run(budget=2, today="2026-12-20")
+            second = improve_drip.run(budget=2, today="2026-12-21")
+        self.assertEqual(len(first["items"]), 4)
+        self.assertEqual(second["items"], [])
         self.assertEqual(improve_drip.build_queue(), [])
 
     def test_budget_stops_the_day_and_counts_earlier_runs(self):
@@ -108,7 +156,7 @@ class ImproveDripTest(unittest.TestCase):
         self.assertEqual(first["stopped"], "budget")
         self.assertEqual(second["items"], [])
         ledger = json.loads((improve_drip.STATE_DIR / "ledger.json").read_text())
-        self.assertEqual(len(ledger), 1)
+        self.assertEqual(len(ledger), 2)  # prior history plus today's read
 
 
 class CommandCodeSessionTest(unittest.TestCase):

@@ -59,19 +59,30 @@ def _price_suppression_key(dev_slug: str, drive_file_id: str,
 
 
 def _price_suppression_reason(dev_slug, drive_file_id, source_md5,
-                              conn=None) -> str | None:
+                              conn=None, *, content_hash=False) -> str | None:
     """The active reviewed-reading suppression reason for this source hash."""
     dev_slug = str(dev_slug or "").strip()
     drive_file_id = str(drive_file_id or "").strip()
     source_md5 = str(source_md5 or "").strip()
     if not (dev_slug and drive_file_id and source_md5):
         return None
-    row = (conn or db.get_conn()).execute(
-        """SELECT reason FROM source_suppressions
-            WHERE source=? AND source_key=?""",
-        (PRICE_READING_SUPPRESSION_SOURCE,
-         _price_suppression_key(dev_slug, drive_file_id, source_md5)),
-    ).fetchone()
+    # Copies can replay the very same answer. A timestamp, by contrast, is
+    # scoped to one Drive ID and cannot suppress an unrelated sheet.
+    conn = conn or db.get_conn()
+    if content_hash:
+        row = conn.execute(
+            """SELECT reason FROM source_suppressions WHERE source=?
+               AND substr(source_key,1,length(?)+1)=?||':'
+               AND substr(source_key,-length(?)-1)=':'||? ORDER BY source_key LIMIT 1""",
+            (PRICE_READING_SUPPRESSION_SOURCE, dev_slug, dev_slug, source_md5, source_md5),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """SELECT reason FROM source_suppressions
+                WHERE source=? AND source_key=?""",
+            (PRICE_READING_SUPPRESSION_SOURCE,
+             _price_suppression_key(dev_slug, drive_file_id, source_md5)),
+        ).fetchone()
     if not row:
         return None
     return str(row[0] or "reviewed corrupt price reading").strip()
@@ -700,7 +711,10 @@ def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
     source_md5 = str(row.get("source_md5") or "").strip() or None
     suppressed = _price_suppression_reason(
         row.get("dev_slug"), row.get("drive_file_id"), source_md5, conn,
+        content_hash=bool(row.get("document_md5")),
     ) or _currency_contradiction(envelope.get("currency_quote"), currency_code)
+    if envelope.get("status_needs_image") and not suppressed:
+        suppressed = "Unit availability depends on unverified page colours"
     return {
         # The stored row, kept so a consumer that needs what only the row holds
         # (the extraction `notes` with a type's unit count) can read it without
@@ -957,6 +971,8 @@ def history_withheld(dev_slug: str, conn=None) -> bool:
         (dev_slug, dev_slug),
     ):
         envelope = decode_type_ranges(raw) or {}
+        if envelope.get("status_needs_image"):
+            return True
         if _currency_contradiction(envelope.get("currency_quote"),
                                    str(envelope.get("currency") or currency or "").upper()):
             return True
@@ -1319,17 +1335,6 @@ VISION_USED_MARKER = "VISION_USED"
 # never recorded as "this sheet has no price".
 UNITS_TRUNCATED_MARKER = "units_truncated"
 
-# Output budget for the price-data prompt, the densest answer in the catalogue
-# (a unit row per priced unit). Reasoning tokens count against max_tokens, so a
-# sheet that yields nothing at 4000 needs a higher floor and more headroom:
-# _call_llm_json escalates 1x -> 2x, capped at LLM_JSON_MAX_OUTPUT_TOKENS, i.e.
-# 32000 -> 64000 here. Providers bill generated tokens, not the cap, so a high
-# floor costs nothing on a short list; a low floor paid for every empty answer
-# below it (2026-12-20: 16 of 36 reference lists needed more than 8000, and empty
-# answers were ~45% of open-design spend). Other callers keep smaller budgets.
-PRICE_DATA_MAX_TOKENS = 32000
-LLM_JSON_MAX_OUTPUT_TOKENS = 64000
-
 
 def _reject_invented_psqm(result: dict, text: str,
                           extra_doc_texts: list[str] | None = None) -> dict:
@@ -1600,7 +1605,6 @@ def extract_price_data(dev_name: str, price_list_path: str,
     truncation: dict = {}
     result = _call_llm_json(
         prompt,
-        max_tokens=PRICE_DATA_MAX_TOKENS,
         truncated=truncation,
         purpose="price_list",
         dev_slug=dev_slug,
@@ -1613,24 +1617,13 @@ def extract_price_data(dev_name: str, price_list_path: str,
         result = _apply_transcribed_units(
             result, source_text=source_text, vision=False)
     elif truncation.get("truncated"):
-        # The answer never started inside the top output budget. The sheet was
-        # NOT read: this is not "this sheet has no price", and no figure may be
-        # guessed from a partial answer. The result says so in notes so callers
-        # can leave the document for the next run instead of storing it.
-        log.warning(
-            "price list not read: answer truncated at the top output budget "
-            f"({LLM_JSON_MAX_OUTPUT_TOKENS} tokens) for {dev_name} "
-            f"({price_list_path})"
-        )
+        log.warning("truncated price list held for %s", dev_name)
         result = {
             "price_range": None,
             "currency": None,
             "price_per_sqm": {},
             "units": [],
-            "notes": (
-                f"{UNITS_TRUNCATED_MARKER}: answer truncated at the top "
-                "output budget"
-            ),
+            "notes": f"{UNITS_TRUNCATED_MARKER}: answer truncated",
         }
     if result and _has_any_value(result.get("price_per_sqm")):
         # Safety net: only keep values computable from real price+size data
@@ -1684,100 +1677,22 @@ def _extract_price_sqm_with_fallback(
     the unit surface range, printed date and scope. Price/m² and per-type
     ranges are computed here from those rows.
 
-    pdf_path enables the vision fallback: when the text read returns no priced
-    unit rows at all and page images can be produced for the document, the
-    vision model reads the rendered pages and answers the same questions. The
-    result records which input was actually used: ``text``, ``image`` or
-    ``text_then_image``.
+    Choose the input before the first request. An empty or ambiguous answer
+    is never permission for a second transcription.
     """
-    result = extract_price_data(
-        dev_name, price_list_path, extra_doc_paths,
-        dev_slug=dev_slug, drive_file_id=drive_file_id,
-    )
-    if result:
-        if UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):
-            # A truncated answer is a budget problem, not an unreadable sheet:
-            # the vision model gets the same dense table and the same output
-            # limit, so it is not the fallback for this. Keep the truncated
-            # result so the caller can leave the document for the next run.
-            return result
-        # The vision read is decided by the reader's own answer: when the
-        # text read transcribed no priced unit rows at all and page images can
-        # be produced, read the pages with the vision path too.
-        if not _has_priced_unit_rows(result) and pdf_path and Path(pdf_path).exists():
-            log.info(
-                f"[{dev_slug}] price-list text yielded no priced unit rows — "
-                f"vision fallback on PDF"
-            )
-            vision_result = _tag_vision(_extract_price_data_via_vision(
-                dev_name, pdf_path, dev_slug=dev_slug,
-                drive_file_id=drive_file_id))
-            if vision_result is not None:
-                vision_result["input"] = "text_then_image"
-            return vision_result
-        if (result.get("status_needs_image") and pdf_path
-                and Path(pdf_path).exists()):
-            # The text carries the figures but not the colours that say which
-            # units are sold or reserved: one read of the page images supplies
-            # those statuses.
-            log.info(
-                f"[{dev_slug}] unit statuses are colour-only — reading the "
-                f"page images for them"
-            )
-            result = _apply_image_statuses(
-                result, dev_name, pdf_path, dev_slug=dev_slug,
-                drive_file_id=drive_file_id)
-        return result
-    if pdf_path and Path(pdf_path).exists():
-        log.info(f"[{dev_slug}] no usable price-list text — vision fallback on PDF")
+    if pdf_path and Path(pdf_path).is_file() and (
+            not price_list_path or not Path(price_list_path).is_file() or
+            len(Path(price_list_path).read_text(encoding="utf-8", errors="ignore").strip()) < 50):
         vision_result = _tag_vision(_extract_price_data_via_vision(
             dev_name, pdf_path, dev_slug=dev_slug,
             drive_file_id=drive_file_id))
         if vision_result is not None:
-            # No text read produced anything: the figures came from the image
-            # alone, and the tag says so.
             vision_result["input"] = "image"
         return vision_result
-    return None
-
-
-def _apply_image_statuses(result: dict, dev_name: str, pdf_path: str, *,
-                          dev_slug: str | None = None,
-                          drive_file_id: str | None = None) -> dict:
-    """Take the unit statuses a text read could not see from one image read.
-
-    The text read keeps its verified figures (price, area, type). The image
-    read answers the same questions; for every unit whose printed label matches
-    one of the image answer's units and which has a status there, that status
-    replaces the text read's. Per-type ranges and price/m² are recomputed from
-    the updated rows. When no image answer comes back the text result is kept
-    and still says ``status_needs_image``.
-    """
-    vision = _extract_price_data_via_vision(
-        dev_name, pdf_path, dev_slug=dev_slug, drive_file_id=drive_file_id)
-    if not isinstance(vision, dict):
-        return result
-    seen: dict[str, str] = {}
-    for unit in normalize_unit_rows(vision.get("units")):
-        key = _unit_label_key(unit.get("unit"))
-        status = _unit_status(unit.get("status"))
-        if key and status is not None and key not in seen:
-            seen[key] = status
-    units = []
-    for unit in normalize_unit_rows(result.get("units")):
-        status = seen.get(_unit_label_key(unit.get("unit")))
-        units.append({**unit, "status": status} if status is not None else unit)
-    values, _counts = price_sqm_from_units(units)
-    result["units"] = units
-    result["type_ranges"] = type_ranges_from_units(units)
-    result["price_per_sqm"] = values
-    result["status_needs_image"] = False
-    result["input"] = "text_then_image"
-    notes = (result.get("notes") or "").strip()
-    result["notes"] = (
-        f"{notes} | unit statuses read from the page images | {VISION_USED_MARKER}"
-    ).strip(" |")
-    return result
+    return extract_price_data(
+        dev_name, price_list_path, extra_doc_paths,
+        dev_slug=dev_slug, drive_file_id=drive_file_id,
+    )
 
 
 def _answer_object(parsed):
@@ -1972,45 +1887,15 @@ def _vision_price_pages_parsed(dev_name: str, pages: list[Path], *,
     if len(parts) <= 1:
         return None
 
-    # Reasoning model: give it room, escalate 2x/4x on empty+length, and
-    # repair truncated JSON as a last resort.
-    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
-                   config.IMAGE_CAPTION_MAX_TOKENS * 2,
-                   config.IMAGE_CAPTION_MAX_TOKENS * 4):
-        content, finish = extractor.chat_completion(
-            messages=[{"role": "user", "content": parts}],
-            model=config.IMAGE_CAPTION_MODEL,
-            max_tokens=budget,
-            response_format={"type": "json_object"},
-            timeout=600,
-            api_key=config.VISION_API_KEY,
-            base_url=config.VISION_BASE_URL,
-            purpose="price_list",
-            dev_slug=dev_slug,
-            ref=drive_file_id,
-        )
-        if not content:
-            if finish == "length":
-                log.warning(f"vision price-data empty (finish=length), retrying with budget {budget * 2}")
-                continue
-            # No model answered, or it answered with nothing. Neither is "this
-            # sheet has no price"; only a parsed answer with a null price is.
-            raise extractor.ProviderUnavailable(f"no vision answer (finish={finish})")
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            parsed = extract_info._repair_json(content)
-            if parsed is None:
-                log.warning("vision price-data returned malformed JSON — retrying")
-                continue
-        parsed = _answer_object(parsed)
-        if parsed is None:
-            log.warning("vision price-data returned no answer object — retrying")
-            continue
-        return parsed
-    # Every attempt was truncated or unreadable: the sheet was not read, which is
-    # not the same as a sheet with no price.
-    raise extractor.ProviderUnavailable("no usable vision answer")
+    return _price_vision_answer(parts, dev_slug, drive_file_id)
+
+
+def _price_vision_answer(parts, dev_slug, drive_file_id):
+    parsed = _answer_object(extract_info._vision_answer(
+        parts, purpose="price_list", dev_slug=dev_slug, ref=drive_file_id, timeout=600))
+    if parsed is None:
+        raise extractor.ProviderUnavailable("no usable vision answer")
+    return parsed
 
 
 def _present_text(value) -> bool:
@@ -2064,6 +1949,8 @@ def _merge_vision_price_batches(parsed_batches: list[dict]) -> dict:
     for parsed in parsed_batches:
         if not isinstance(parsed, dict):
             continue
+        if parsed.get("status_needs_image") in (True, "true", "True"):
+            merged["status_needs_image"] = True
         for unit in normalize_unit_rows(parsed.get("units")):
             key = _unit_row_dedupe_key(unit)
             if key in seen_units:
@@ -2258,41 +2145,7 @@ def _vision_price_image_parsed(dev_name: str, image_path: Path, *,
         {"type": "image_url", "image_url": {"url": url}},
     ]
 
-    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
-                   config.IMAGE_CAPTION_MAX_TOKENS * 2,
-                   config.IMAGE_CAPTION_MAX_TOKENS * 4):
-        content, finish = extractor.chat_completion(
-            messages=[{"role": "user", "content": parts}],
-            model=config.IMAGE_CAPTION_MODEL,
-            max_tokens=budget,
-            response_format={"type": "json_object"},
-            timeout=600,
-            api_key=config.VISION_API_KEY,
-            base_url=config.VISION_BASE_URL,
-            purpose="price_list",
-            dev_slug=dev_slug,
-            ref=drive_file_id,
-        )
-        if not content:
-            if finish == "length":
-                log.warning(f"vision price-data image empty (finish=length), retrying with budget {budget * 2}")
-                continue
-            # No model answered, or it answered with nothing. Neither is "this
-            # sheet has no price"; only a parsed answer with a null price is.
-            raise extractor.ProviderUnavailable(f"no vision answer (finish={finish})")
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            parsed = extract_info._repair_json(content)
-            if parsed is None:
-                log.warning("vision price-data image returned malformed JSON — retrying")
-                continue
-        parsed = _answer_object(parsed)
-        if parsed is None:
-            log.warning("vision price-data image returned no answer object — retrying")
-            continue
-        return parsed
-    raise extractor.ProviderUnavailable("no usable vision answer")
+    return _price_vision_answer(parts, dev_slug, drive_file_id)
 
 
 def _extract_price_data_from_image(dev_name: str, image_path: Path,
@@ -2359,77 +2212,29 @@ def _bounded_text(text: str, max_chars: int = PRICE_TEXT_MAX_CHARS) -> str:
     return joined[:max_chars]
 
 
-def _call_llm_json(prompt: str, max_tokens: int = 4000,
-                   *, truncated: dict | None = None,
+def _call_llm_json(prompt: str, *, truncated: dict | None = None,
                    purpose: str | None = None,
                    dev_slug: str | None = None,
                    ref: str | None = None) -> dict | None:
-    """Call the cheap text model with JSON mode via the configured provider.
-
-    deepseek-v4-flash is a reasoning model that spends a large chunk of its
-    OUTPUT token budget on chain-of-thought before emitting the JSON. With a
-    small budget (e.g. 2000) it hits finish='length' with empty content
-    before producing any usable JSON — we observed this consistently on
-    table-heavy price lists. So callers set a floor suited to the answer they
-    ask for and this retries 1x -> 2x -> 4x on finish='length', so the model
-    has room to reason AND emit the JSON.
-
-    `truncated`, when given, receives ``{"truncated": True}`` if the LAST
-    attempt still ran out of budget. That is "the document was not read", not
-    "the document has nothing": the caller must leave it for the next run and
-    must not store an empty answer as a negative result.
-    """
-    if not config.TEXT_API_KEY:
-        log.warning("TEXT_API_KEY not set — skipping price/sqm extraction")
+    """Provider fallback belongs to the chain; never restart it on empty output."""
+    content, finish = extractor.chat_completion(
+        messages=[{"role": "user", "content": prompt}],
+        response_format={"type": "json_object"}, timeout=600,
+        purpose=purpose, dev_slug=dev_slug, ref=ref,
+    )
+    if finish == "length":
+        if truncated is not None:
+            truncated["truncated"] = True
         return None
-
-    exhausted_at_length = False
-    budgets = []
-    for candidate in (max_tokens, max_tokens * 2, max_tokens * 4):
-        candidate = min(candidate, max(max_tokens, LLM_JSON_MAX_OUTPUT_TOKENS))
-        if candidate not in budgets:
-            budgets.append(candidate)
-    for attempt, budget in enumerate(budgets):
-        try:
-            content, finish = extractor.chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                model=config.TEXT_MODEL_ACTUAL,
-                max_tokens=budget,
-                response_format={"type": "json_object"},
-                timeout=600,
-                api_key=config.TEXT_API_KEY,
-                base_url=config.TEXT_BASE_URL,
-                extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
-                purpose=purpose,
-                dev_slug=dev_slug,
-                ref=ref,
-            )
-            if not content:
-                # deepseek-v4-flash sometimes hits its token budget mid-reasoning
-                # and returns empty content with finish='length'. Retry with a
-                # higher budget instead of giving up.
-                log.warning(f"price/sqm LLM returned empty content (finish={finish}, budget={budget})")
-                exhausted_at_length = finish == "length"
-                continue
-            try:
-                return json.loads(content)
-            except json.JSONDecodeError:
-                # Truncated JSON — retry with a higher budget rather than
-                # accepting a partial result.
-                if finish == "length":
-                    log.warning(f"price/sqm JSON truncated (finish=length), retrying with budget {budget * 2}")
-                    exhausted_at_length = True
-                    continue
-                log.warning(f"price/sqm JSON parse failed (finish={finish}), retrying with budget {budget * 2}")
-                exhausted_at_length = False
-                continue
-        except Exception as e:
-            log.warning(f"price/sqm extraction failed: {e}")
-            exhausted_at_length = False
-            continue
-    if exhausted_at_length and truncated is not None:
-        truncated["truncated"] = True
-    return None
+    if not content:
+        raise extractor.ProviderUnavailable("no price reader answer")
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise extractor.ProviderUnavailable("invalid price reader answer") from exc
+    if not isinstance(result, dict) or not result:
+        raise extractor.ProviderUnavailable("empty price reader answer")
+    return result
 
 
 # ── Markdown table parser (Tier 3a) ──────────────────────────────────────────
@@ -3485,8 +3290,7 @@ def _apply_transcribed_units(result: dict, *, source_text: str | None,
     # Printed extras are stored beside the rows and never feed any figure above.
     result["units"] = apply_printed_extras(result, units, source_text)
     result["input"] = "image" if vision else "text"
-    result["status_needs_image"] = (
-        not vision and result.get("status_needs_image") in (True, "true", "True"))
+    result["status_needs_image"] = result.get("status_needs_image") in (True, "true", "True")
     result = _substantiate_as_of(result, source_text)
     result = _substantiate_scope(result, source_text)
     result = _substantiate_currency(result, source_text)
@@ -3870,7 +3674,6 @@ def extract_size_range_only(dev_name: str, text: str,
                 dev_name=dev_name,
                 text=_bounded_text(source),
             ),
-            max_tokens=1000,
         )
         if not isinstance(result, dict):
             continue
@@ -4010,7 +3813,7 @@ def is_weak_price_sqm(row: dict | None) -> bool:
 
 
 def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,
-                    source_md5: str | None = None) -> None:
+                    source_md5: str | None = None, *, commit: bool = True) -> None:
     """Store the CURRENT price/sqm state in the dedicated `price_sqm` table.
 
     This is the "latest" row the MCP serves. History (for charts) is captured
@@ -4028,6 +3831,7 @@ def store_price_sqm(dev_slug: str, drive_file_id: str, data: dict,
         size_m2_max=data.get("size_m2_max"),
         type_ranges_json=encode_type_ranges(data),
         units_json=encode_units(data),
+        commit=commit,
     )
 
 
@@ -4050,7 +3854,9 @@ def resolve_currency(dev_slug: str, drive_file_id: str,
     # 1. Reuse extract_info's currency for the same file, if present.
     reused = None
     try:
-        ext = extract_info.get_extraction(dev_slug, drive_file_id)
+        from . import document_reads
+        doc = db.get_document_by_drive_id(dev_slug, drive_file_id)
+        ext = document_reads.matching_extraction(doc) if doc else None
         if ext and ext.get("data", {}).get("currency"):
             reused = _reader_currency(ext["data"]["currency"])
     except Exception:
@@ -4127,7 +3933,7 @@ def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
                     size_m2_min: float | None = None,
                     size_m2_max: float | None = None,
                     type_ranges_json: str | None = None,
-                    units_json: str | None = None) -> None:
+                    units_json: str | None = None, *, commit: bool = True) -> None:
     """Append a price/sqm snapshot to history (for charts / quant analysis).
 
     Callers decide whether a snapshot is warranted (e.g. only when the value
@@ -4139,5 +3945,5 @@ def capture_history(dev_slug: str, dev_name: str | None, drive_file_id: str,
         dev_slug, dev_name, drive_file_id, zone, location, currency,
         pps, notes=notes, source_md5=source_md5, captured_at=captured_at,
         size_m2_min=size_m2_min, size_m2_max=size_m2_max,
-        type_ranges_json=type_ranges_json, units_json=units_json,
+        type_ranges_json=type_ranges_json, units_json=units_json, commit=commit,
     )

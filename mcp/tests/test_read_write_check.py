@@ -91,12 +91,15 @@ def make_inputs(**overrides):
         "price_display": "$90,500 - $200,000 USD",
         "listing_type": "Presale",
         "rental": False,
+        "property_details": [{"kind": "shared", "en": "Pool", "es": "Alberca",
+                              "document_id": SOURCE_ID, "source_quote": "alberca"}],
         "sources": [{
             "document_id": SOURCE_ID,
             "drive_file_id": SOURCE_ID,
             "drive_name": "price.pdf",
             "doc_type": "price_list",
             "text": SOURCE_TEXT,
+            "excerpts": [SOURCE_TEXT],
             "prompt_text": SOURCE_TEXT,
             "chars_total": len(SOURCE_TEXT),
             "chars_used": len(SOURCE_TEXT),
@@ -154,8 +157,9 @@ class _ChatMock:
         self.fact_sheet = fact_sheet if fact_sheet is not None else base_fact_sheet()
         self.en = en if en is not None else en_blocks()
         self.es = es if es is not None else es_blocks()
-        self.check = check if check is not None else {"findings": []}
-        self.recheck = recheck if recheck is not None else {"findings": []}
+        clean = {"checked_blocks": sorted(rwc.PROSE_BLOCK_SET), "findings": []}
+        self.check = check if check is not None else clean
+        self.recheck = recheck if recheck is not None else clean
         self.rewrite = rewrite if rewrite is not None else {}
         self.prompts = []
         self.purposes = []
@@ -171,10 +175,6 @@ class _ChatMock:
             answer = self.fact_sheet
         elif tag == "WRITE-EN+ES":
             answer = {"en": self.en, "es": self.es}
-        elif tag == "WRITE-EN":
-            answer = {"en": self.en}
-        elif tag == "WRITE-ES":
-            answer = {"es": self.es}
         elif tag == "CHECK":
             answer = self.check
         elif tag == "REWRITE":
@@ -362,16 +362,18 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertIn("Alberca" if False else "alberca",
                       result["bundle"]["amenities_html"])
 
-    def test_fact_suspicion_is_audited_only_and_causes_no_extra_call(self):
-        fact = {"findings": [{
+    def test_fact_suspicion_blocks_approval_without_another_call(self):
+        fact = {"checked_blocks": sorted(rwc.PROSE_BLOCK_SET), "findings": [{
             "block": "description_html",
+            "field": "size_m2",
             "sentence": "Via 55 is an 87-unit residential development in Playa del Carmen.",
             "problem": "the factual area may be wrong",
             "kind": "fact_suspicion",
         }]}
         mock = _ChatMock(check=fact)
         result = self._run(mock)
-        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("unresolved fact suspicion", result["errors"])
         self.assertEqual(result["model_calls"]["count"], 3)
         self.assertEqual(mock.purposes, ["READ", "WRITE-EN+ES", "CHECK"])
         self.assertEqual(len(result["audit"]), 1)
@@ -379,7 +381,7 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertNotIn("REWRITE", mock.purposes)
         self.assertEqual(result["removed_sentences"], [])
 
-    def test_sentence_still_flagged_after_rewrite_is_removed(self):
+    def test_unchanged_rewrite_is_held_without_removing_sentences(self):
         bad_sentence = "An invented sentence about marble floors."
         description = ("<h2>Via 55</h2><p>Via 55 is an 87-unit development in "
                        f"Playa del Carmen. {bad_sentence}</p>")
@@ -390,43 +392,65 @@ class ReadWriteCheckTests(unittest.TestCase):
         mock = _ChatMock(
             en=en_blocks(description=description),
             es=es_blocks(),
-            check={"findings": [finding]},
+            check={"checked_blocks": sorted(rwc.PROSE_BLOCK_SET), "findings": [finding]},
             rewrite={"description_html": description},  # rewrite kept the sentence
             recheck={"findings": [finding]},
+        )
+        result = self._run(mock)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["model_calls"]["count"], 4)
+        self.assertIsNone(result["bundle"])
+        self.assertFalse(result["removed_sentences"])
+
+    def test_one_correction_requires_complete_bilingual_recheck(self):
+        bad_sentence = "An invented sentence about marble floors."
+        description = ("<h2>Via 55</h2><p>Via 55 is an 87-unit development in "
+                       f"Playa del Carmen. {bad_sentence}</p>")
+        finding = {
+            "block": "description_html", "sentence": bad_sentence,
+            "problem": "unsupported sentence", "kind": "prose",
+        }
+        mock = _ChatMock(
+            en=en_blocks(description=description),
+            es=es_blocks(),
+            check={"checked_blocks": sorted(rwc.PROSE_BLOCK_SET), "findings": [finding]},
+            rewrite={"description_html": en_blocks()["description_html"]},
         )
         result = self._run(mock)
         self.assertEqual(result["status"], "ok", result["errors"])
         self.assertEqual(result["model_calls"]["count"], 5)
         self.assertEqual(mock.purposes,
-                         ["READ", "WRITE-EN+ES", "CHECK", "REWRITE", "RECHECK"])
-        self.assertNotIn(bad_sentence, result["bundle"]["description_html"])
-        self.assertTrue(any(bad_sentence in item
-                            for item in result["removed_sentences"]))
-        self.assertTrue(any(item["block"] == "description_html"
-                            for item in result["removals"]))
-
-    def test_split_write_uses_six_calls_at_most(self):
-        bad_sentence = "An invented sentence about marble floors."
-        description = ("<h2>Via 55</h2><p>Via 55 is an 87-unit development in "
-                       f"Playa del Carmen. {bad_sentence}</p>")
-        finding = {
-            "block": "description_html", "sentence": bad_sentence,
-            "problem": "unsupported sentence", "kind": "prose",
-        }
-        mock = _ChatMock(
-            en=en_blocks(description=description),
-            es=es_blocks(),
-            check={"findings": [finding]},
-            rewrite={"description_html": description},
-            recheck={"findings": []},
-        )
-        with patch.object(rwc, "MAX_OUTPUT_TOKENS", 1000):
-            result = self._run(mock)
-        self.assertEqual(result["status"], "ok", result["errors"])
-        self.assertEqual(result["model_calls"]["count"], 6)
-        self.assertEqual(mock.purposes,
-                         ["READ", "WRITE-EN", "WRITE-ES", "CHECK",
+                         ["READ", "WRITE-EN+ES", "CHECK",
                           "REWRITE", "RECHECK"])
+        self.assertIn(es_blocks()["meta_description"], mock.prompts[-1])
+        self.assertEqual(result["reviewed_sources"][0]["excerpts"], [SOURCE_TEXT])
+        self.assertEqual(len(result["findings"]), 2)
+        for recheck in ({"findings": []},
+                        {"checked_blocks": ["description_html"], "findings": []},
+                        {"checked_blocks": sorted(rwc.PROSE_BLOCK_SET), "findings": [
+                            dict(finding, sentence="", block="es.intro_html")]},):
+            mock.recheck = recheck
+            self.assertEqual(self._run(mock)["status"], "failed")
+
+    def test_incomplete_or_malformed_reviews_are_held(self):
+        blocks = sorted(rwc.PROSE_BLOCK_SET)
+        for review in ({}, {"checked_blocks": blocks}, {"findings": []},
+                       {"checked_blocks": blocks + blocks[:1], "findings": []},
+                       {"checked_blocks": blocks, "findings": [None]},
+                       {"checked_blocks": blocks, "findings": [
+                           dict(block="seo_title", sentence="unknown", kind="prose", problem="x")]}):
+            result = self._run(_ChatMock(check=review))
+            self.assertEqual(result["status"], "failed", review)
+            self.assertEqual(result["model_calls"]["count"], 3)
+
+    def test_incomplete_sources_stop_before_read(self):
+        for inputs in (make_inputs(property_details=[]),
+                       make_inputs(source_stats={"omitted_documents": ["unread"]}),
+                       make_inputs(sources=[dict(make_inputs()["sources"][0], prompt_text="partial")]),
+                       make_inputs(source_stats={"truncated": True})):
+            result = self._run(_ChatMock(), inputs)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["model_calls"]["count"], 0)
 
     def test_rental_listing_refused_without_model_call(self):
         mock = _ChatMock()
@@ -467,13 +491,13 @@ class ReadWriteCheckTests(unittest.TestCase):
             result = rwc.run("via-55", _inputs=make_inputs())
         self.assertEqual(result["status"], "ok", result["errors"])
 
-    def test_invalid_read_json_is_reasked_once_then_fails(self):
+    def test_invalid_read_json_fails_without_repurchase(self):
         mock = _ChatMock(fact_sheet="not valid json")
         result = self._run(mock)
         self.assertEqual(result["status"], "failed")
         self.assertIsNone(result["bundle"])
-        self.assertEqual(result["model_calls"]["count"], 2)
-        self.assertEqual(mock.purposes, ["READ", "READ"])  # mock tag ignores retry text
+        self.assertEqual(result["model_calls"]["count"], 1)
+        self.assertEqual(mock.purposes, ["READ"])
         self.assertTrue(any("invalid JSON" in error for error in result["errors"]))
 
     def test_load_inputs_readonly_orders_documents_and_filters(self):
@@ -485,7 +509,7 @@ class ReadWriteCheckTests(unittest.TestCase):
             price_txt = root / "price.txt"
             brochure_txt = root / "brochure.txt"
             price_txt.write_text("PRICE LIST 100 USD " + "x" * 40, encoding="utf-8")
-            brochure_txt.write_text("BROCHURE TEXT", encoding="utf-8")
+            brochure_txt.write_text("BROCHURE TEXT.\f\fPool. RAW_ONLY", encoding="utf-8")
             conn = sqlite3.connect(str(db_path))
             conn.execute(
                 """CREATE TABLE developments (
@@ -499,6 +523,9 @@ class ReadWriteCheckTests(unittest.TestCase):
                    text_path TEXT, publicly_shareable INTEGER,
                    relevance TEXT, is_real_estate INTEGER, md5 TEXT,
                    modified_time TEXT)""")
+            conn.execute(
+                """CREATE TABLE extracted (dev_slug TEXT, drive_file_id TEXT,
+                   doc_type TEXT, document_hash TEXT, data TEXT)""")
             conn.execute(
                 """CREATE TABLE publication_revisions (
                    id INTEGER PRIMARY KEY, dev_slug TEXT, target TEXT,
@@ -514,6 +541,8 @@ class ReadWriteCheckTests(unittest.TestCase):
                 ("bad1", "unshared.pdf", "price_list", None, str(price_txt), 0, None, 1),
                 ("bad2", "mismatch.pdf", "price_list", None, str(price_txt), 1, "mismatch", 1),
                 ("bad3", "notre.pdf", "brochure", None, str(price_txt), 1, None, 0),
+                ("bad4", "old.pdf", "brochure", None, str(brochure_txt), 1, None, 1),
+                ("bad5", "wrong.pdf", "brochure", "price_list", str(brochure_txt), 1, None, 1),
             ]
             for idx, row in enumerate(docs, 1):
                 conn.execute(
@@ -521,7 +550,12 @@ class ReadWriteCheckTests(unittest.TestCase):
                        drive_name, doc_type, doc_type_override, text_path,
                        publicly_shareable, relevance, is_real_estate, md5,
                        modified_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (idx, "fixture", *row, None, None))
+                    (idx, "fixture", *row, "v1", None))
+                data = {"size_m2_source_quote": "PRICE LIST" if row[2] == "price_list" else "BROCHURE TEXT",
+                        "property_details": [{"kind": "shared", "en": "Pool", "es": "Alberca",
+                                              "source_quote": "Pool"}]}
+                conn.execute("INSERT INTO extracted VALUES ('fixture',?,?,?,?)",
+                             (row[0], row[2], "old" if row[0] == "bad4" else "v1", json.dumps(data)))
             payload = {
                 "development": {"name": "Fixture", "location": "Tulum",
                                 "zone": "Region 15", "status": "Presale"},
@@ -555,8 +589,22 @@ class ReadWriteCheckTests(unittest.TestCase):
                     patch.object(sqlite3, "connect", side_effect=guarded_connect):
                 inputs = rwc.load_inputs("fixture")
             self.assertTrue(any("mode=ro" in uri for uri in seen_uris))
-            # load_inputs never derives a display from the catalog or a frozen
-            # revision; the verified availability snapshot decides it later.
+            self.assertEqual(len(inputs["property_details"]), 1)
+            chat = _ChatMock()
+            self.assertEqual(inputs["source_stats"]["omitted_documents"], ["bad4"])
+            self.assertEqual(self._run(chat, inputs)["model_calls"]["count"], 0)
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute("UPDATE documents SET publicly_shareable=0 WHERE drive_file_id='bad4'")
+            conn.close()
+            with patch.object(rwc.config, "CATALOG_DB", db_path):
+                inputs = rwc.load_inputs("fixture")
+            result = self._run(chat, inputs)
+            self.assertEqual(result["reviewed_sources"][1]["excerpts"], ["BROCHURE TEXT", "Pool"])
+            self.assertEqual(result["reviewed_sources"][1]["excerpt_pages"], [[1], [3]])
+            self.assertIsNone(result["reviewed_sources"][0]["excerpt_pages"][0])
+            self.assertTrue(chat.prompts)
+            self.assertNotIn("RAW_ONLY", "".join(chat.prompts))
+            self.assertNotIn("100 USD", "".join(chat.prompts))
             self.assertIsNone(inputs["price_display"])
             self.assertEqual(inputs["identity"]["city"], "Tulum")
             names = [source["drive_name"] for source in inputs["sources"]]
@@ -656,10 +704,7 @@ class ReadWriteCheckTests(unittest.TestCase):
             self.assertEqual(en["Delivery"], en_text)
             self.assertEqual(es["Entrega"], es_text)
             view = rwc._unverified_rejected_defaults(facts)
-            self.assertEqual(view["delivery"], {"en": en_text, "es": es_text})
-            writer_prompt = rwc._write_prompt({}, None, facts, ["en", "es"])
-            self.assertIn(en_text, writer_prompt)
-            self.assertIn(es_text, writer_prompt)
+            self.assertNotIn("delivery", view)
 
     def test_delivery_rejects_missing_year_immediacy_or_invalid_shape(self):
         sources = [{"document_id": SOURCE_ID,
@@ -817,7 +862,7 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertNotIn("49.04", en["Area"])
         view = rwc._unverified_rejected_defaults(verified)
         self.assertEqual(view["interior_m2"], [49.04, 97.42])
-        writer_prompt = rwc._write_prompt({}, None, verified, ["en", "es"])
+        writer_prompt = rwc._write_prompt({}, verified)
         self.assertIn("interior_m2", writer_prompt)
         self.assertIn("49.04", writer_prompt)
 
@@ -937,12 +982,15 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(mock.timeouts,
                          [rwc.MODEL_TIMEOUT_S] * result["model_calls"]["count"])
 
-    def test_module_budget_uses_32000_tokens_and_600s_regardless_of_global_ceiling(self):
+    def test_uncapped_calls_have_accounting_identity_and_extended_timeout(self):
         mock = _ChatMock()
         seen_payloads = []
         original = mock.__call__
 
         def capture(*, messages, payload=None, timeout=240.0, **kwargs):
+            self.assertEqual(kwargs["dev_slug"], "via-55")
+            self.assertTrue(kwargs["purpose"].startswith("listing_"))
+            self.assertEqual(len(kwargs["ref"]), 64)
             seen_payloads.append((dict(payload or {}), timeout))
             return original(messages=messages, payload=payload, timeout=timeout, **kwargs)
 
@@ -951,7 +999,7 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok", result["errors"])
         self.assertGreaterEqual(len(seen_payloads), 3)
         for payload, timeout in seen_payloads:
-            self.assertEqual(payload["max_tokens"], 32000)
+            self.assertFalse({"max_tokens", "max_output_tokens", "max_completion_tokens"} & payload.keys())
             self.assertEqual(timeout, 600.0)
 
     def test_confidence_high_medium_and_low_rules(self):
@@ -1032,13 +1080,14 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertEqual(result["fact_status"]["amenities"], "verified")
 
     def test_fact_suspicion_naming_a_core_field_marks_it_doubtful(self):
-        suspicion = {"findings": [{
+        suspicion = {"checked_blocks": sorted(rwc.PROSE_BLOCK_SET), "findings": [{
+            "block": "intro_html", "sentence": "",
             "kind": "fact_suspicion", "field": "size_m2",
             "problem": "the area may not be the built area",
         }]}
         mock = _ChatMock(check=suspicion)
         result = self._run(mock)
-        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(result["status"], "failed")
         self.assertEqual(result["fact_status"]["size_m2"], "doubtful")
         self.assertEqual(result["confidence"]["level"], "low")
         self.assertIn("size_m2", " ".join(result["confidence"]["reasons"]))
@@ -1070,21 +1119,12 @@ class ReadWriteCheckTests(unittest.TestCase):
             "puede actualizarse en cualquier momento por parte del promotor.\n"
         )
 
-    def test_read_prompt_requires_residential_newest_list_and_reader_basis(self):
+    def test_read_prompt_defers_prices_and_inventory_to_catalog(self):
         prompt = rwc._read_prompt("Example", [{
             "document_id": SOURCE_ID, "drive_name": "price.pdf",
             "doc_type": "price_list", "prompt_text": "source text",
         }])
-        self.assertIn("most recent dated price list or availability document",
-                      prompt)
-        self.assertIn("RESIDENTIAL units only", prompt)
-        self.assertIn("exclude commercial locales, parking spaces, "
-                      "storage/bodegas", prompt)
-        self.assertIn("lots or land", prompt)
-        self.assertIn('"status_basis": "stated" | "colour_only" | "not_stated"',
-                      prompt)
-        self.assertIn("status_quotes", prompt)
-        self.assertIn("downgraded to \"not_stated\"", prompt)
+        self.assertIn("Return availability null", prompt)
 
     def test_availability_as_of_year_must_be_quoted_and_values_verify(self):
         text = self._stated_availability_text()
@@ -1201,7 +1241,7 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertTrue(any("quote not found" in item.get("reason", "")
                             for item in rejected), rejected)
 
-    def test_writer_prompt_only_allows_availability_when_stated(self):
+    def test_writer_prompt_excludes_all_availability(self):
         identity = make_inputs()["identity"]
         for basis in ("stated", "colour_only", "not_stated"):
             facts = {"availability": {"value": {
@@ -1211,17 +1251,13 @@ class ReadWriteCheckTests(unittest.TestCase):
                 "status_basis": basis,
                 "basis_note": "reader note",
             }}}
-            prompt = rwc._write_prompt(identity, "MXN 2,500,000", facts,
-                                       ["en", "es"])
-            self.assertIn('"status_basis": "' + basis + '"', prompt)
-            self.assertIn("ONLY when its", " ".join(prompt.split()))
-            self.assertIn("never imply that units are available",
-                          " ".join(prompt.split()))
-            self.assertIn("list prices as of 2026-11-15", prompt)
+            prompt = rwc._write_prompt(identity, facts)
+            self.assertNotIn("status_basis", prompt)
+            self.assertNotIn("2026-11-15", prompt)
+            self.assertNotIn("2500000", prompt)
             self.assertNotIn("basis_note", prompt)
             view = rwc._unverified_rejected_defaults(facts)
-            self.assertEqual(view["availability"]["status_basis"], basis)
-            self.assertNotIn("status_basis_counts", view["availability"])
+            self.assertNotIn("availability", view)
 
     def test_availability_confidence_reasons_and_90_day_staleness(self):
         base = {
@@ -1315,44 +1351,34 @@ class ReadWriteCheckTests(unittest.TestCase):
         inputs = make_inputs()
         inputs["sources"][0]["text"] = SOURCE_TEXT + list_text
         inputs["sources"][0]["prompt_text"] = SOURCE_TEXT + list_text
+        inputs["sources"][0]["excerpts"] = [SOURCE_TEXT + list_text]
         inputs["sources"][0]["normalized_text"] = rwc._norm_fold(
             SOURCE_TEXT + list_text)
         inputs["sources"][0]["modified_time"] = "2026-12-14T00:00:00Z"
         inputs["price_display"] = "$90,500 - $200,000 USD"
         return inputs
 
-    def test_newer_price_list_overrides_catalog_price_and_display(self):
+    def test_read_cannot_set_price_or_pass_it_to_the_writer(self):
         facts = self._availability_fact(None)
         mock = _ChatMock(fact_sheet=facts)
-        with patch.object(rwc.wix_content, "usd_price_display",
-                          side_effect=lambda structured: (
-                              f"${structured['price_range']} USD converted"
-                          )):
-            result = self._run(mock, inputs=self._woha_inputs())
+        result = self._run(mock, inputs=self._woha_inputs())
         self.assertEqual(result["status"], "ok", result["errors"])
-        self.assertEqual(result["price_source"], "price_list")
-        self.assertEqual(result["price_source_document_id"], SOURCE_ID)
-        self.assertEqual(result["price_source_as_of"], "2026-12-14")
-        self.assertEqual(result["listing_currency"], "MXN")
-        self.assertEqual(result["listing_price_min"], 10649509)
-        self.assertEqual(result["listing_price_max"], 24190387)
-        self.assertEqual(result["listing_price"]["price_range"],
-                         "10,649,509 - 24,190,387 MXN")
-        self.assertIn("converted", result["price_display"])
-        self.assertNotEqual(result["price_display"], "$90,500 - $200,000 USD")
+        self.assertEqual(result["price_source"], "none")
+        self.assertIsNone(result["listing_price"])
+        self.assertIsNone(result["verified_facts"].get("availability"))
         writer_prompts = [prompt for prompt, tag in zip(mock.prompts,
                                                         mock.purposes)
                           if tag.startswith("WRITE")]
-        self.assertIn(result["price_display"], writer_prompts[0])
+        self.assertNotIn("10,649,509", writer_prompts[0])
+        self.assertNotIn("24190387", writer_prompts[0])
         self.assertNotIn("$90,500 - $200,000 USD", writer_prompts[0])
         self.assertEqual(result["confidence"]["availability_confidence"],
-                         "high")
-        self.assertEqual(result["confidence"]["reasons"], [])
+                         "low")
         self.assertIsNone(result["notice"])
         self.assertIsNone(result["noticeEs"])
         self.assertEqual(result["bundle"]["price_display"], result["price_display"])
         self.assertEqual(result["bundle"]["es"]["price_display"],
-                         result["price_display"])
+                         "Precio a consultar")
 
     def test_no_verified_list_publishes_price_on_request_without_catalog_fallback(self):
         mock = _ChatMock()  # base_fact_sheet has no availability
@@ -1375,8 +1401,7 @@ class ReadWriteCheckTests(unittest.TestCase):
         writer_prompt = next(
             prompt for prompt, tag in zip(mock.prompts, mock.purposes)
             if tag.startswith("WRITE"))
-        self.assertIn("PRICE_DISPLAY: Price on request", writer_prompt)
-        self.assertIn("PRICE_DISPLAY_ES: Precio a consultar", writer_prompt)
+        self.assertNotIn("PRICE_DISPLAY", writer_prompt)
         self.assertNotIn("$90,500 - $200,000 USD", writer_prompt)
 
         from mcp_server import operations_service
@@ -1398,45 +1423,8 @@ class ReadWriteCheckTests(unittest.TestCase):
         self.assertIsNone(structured["price_as_of"])
         self.assertIsNone(applied["development"]["price_range"])
 
-    def test_stale_price_list_keeps_amount_with_dated_notice_en_es(self):
-        fact = self._availability_fact(None, as_of_quote="1 de agosto de 2026",
-                                       as_of="2026-08-01",
-                                       min_quote="10,649,509",
-                                       max_quote="24,190,387")
-        text = (
-            "\nLISTA DE PRECIOS 1 DE AGOSTO DE 2026\n"
-            "A-101 2 Bedroom VENDIDO 10,649,509 MXN\n"
-            "A-102 2 Bedroom DISPONIBLE 24,190,387 MXN\n"
-        )
-        inputs = make_inputs()
-        inputs["sources"][0]["text"] = SOURCE_TEXT + text
-        inputs["sources"][0]["prompt_text"] = SOURCE_TEXT + text
-        inputs["sources"][0]["normalized_text"] = rwc._norm_fold(SOURCE_TEXT + text)
-        mock = _ChatMock(fact_sheet=fact)
-        result = self._run(mock, inputs=inputs)
-        self.assertEqual(result["status"], "ok", result["errors"])
-        self.assertEqual(result["price_source"], "price_list")
-        self.assertEqual(result["listing_price_min"], 10649509)
-        self.assertEqual(result["notice"],
-                         "Prices as of 2026-08-01; may have changed")
-        self.assertEqual(result["noticeEs"],
-                         "Precios a 2026-08-01; pueden haber cambiado")
-        self.assertEqual(result["bundle"]["notice"], result["notice"])
-        self.assertEqual(result["bundle"]["noticeEs"], result["noticeEs"])
-        self.assertEqual(result["confidence"]["level"], "medium")
-        self.assertIn("price list older than 90 days",
-                      result["confidence"]["reasons"])
-
-        from mcp_server import operations_service
-
-        frozen = operations_service._freeze_read_write_check_result(
-            result, "stale-fingerprint")
-        self.assertEqual(frozen["notice"], result["notice"])
-        self.assertEqual(frozen["noticeEs"], result["noticeEs"])
-        self.assertEqual(frozen["price_source"], "price_list")
-
-    def test_published_payload_price_and_history_use_verified_snapshot_price(self):
-        from mcp_server import operations_service, price_history, wix_service
+    def test_published_payload_and_history_ignore_prose_price(self):
+        from mcp_server import operations_service, price_history
 
         payload = {
             "development": {
@@ -1467,44 +1455,15 @@ class ReadWriteCheckTests(unittest.TestCase):
         applied = operations_service._apply_verified_facts_to_payload(
             payload, verified)
         structured = applied["structured"]
-        self.assertEqual(structured["price_source"], "price_list")
-        self.assertEqual(structured["price_source_document_id"], SOURCE_ID)
-        self.assertEqual(structured["price_as_of"], "2026-12-14")
-        self.assertEqual(structured["currency"], "MXN")
-        self.assertEqual(structured["price_range"],
-                         "10,649,509 - 24,190,387 MXN")
-        self.assertEqual(applied["development"]["price_range"],
-                         "10,649,509 - 24,190,387 MXN")
-        self.assertEqual(structured["price"]["amount_min"], 10649509)
-        self.assertEqual(structured["price"]["amount_max"], 24190387)
-        self.assertEqual(structured["price"]["currency"], "MXN")
-        self.assertEqual(structured["price"]["shape"], "range")
+        self.assertEqual(structured["price_source"], "none")
+        self.assertIsNone(structured["price"])
         snapshot = price_history.snapshot(
             {"slug": "woha", "price_range": "5,910,000 - 10,500,000 MXN"},
             applied,
         )
-        self.assertEqual(snapshot["price_range"],
-                         "10,649,509 - 24,190,387 MXN")
-        self.assertEqual(snapshot["currency"], "MXN")
-        self.assertEqual(snapshot["price_min"], 10649509)
-        self.assertEqual(snapshot["price_max"], 24190387)
-
-        dev = {
-            "slug": "woha", "name": "Woha", "location": "Tulum",
-            "status": "Presale", "property_type": "Condo",
-        }
-        price_fact = wix_service.facts.structured_price(
-            applied["structured"], subject_kind="development")
-        with patch.object(wix_service.currency_module, "convert",
-                          side_effect=lambda amount, frm, to: (
-                              amount / 20 if (frm, to) == ("MXN", "USD")
-                              else amount)):
-            delivered = wix_service._delivered_price(price_fact)
-        # Wix pins USD; the MXN list price is converted with the FX helper.
-        self.assertEqual(delivered["currency"], "USD")
-        self.assertEqual(delivered["amount_min"], round(10649509 / 20))
-        self.assertEqual(delivered["amount_max"], round(24190387 / 20))
-        self.assertIn("USD", delivered["note_en"])
+        self.assertFalse(snapshot["price_range"])
+        self.assertIsNone(snapshot["price_min"])
+        self.assertIsNone(snapshot["price_max"])
 
     def test_apply_facts_clears_price_when_no_verified_list(self):
         from mcp_server import operations_service

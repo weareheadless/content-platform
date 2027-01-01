@@ -402,7 +402,7 @@ def per_sqm_change(before: dict, now: dict, *,
 def snapshot(dev: dict, payload: dict) -> dict:
     """What a published payload says about this development's price."""
     structured = payload.get("structured") or {}
-    source = " ".join(str(structured.get("price_range") or dev.get("price_range") or "").split())
+    source = " ".join(str(structured.get("price_range", dev.get("price_range")) or "").split())
     parsed = normalize.parse_price_range(source) if source else {}
     source_currency = (
         str(structured.get("currency") or parsed.get("currency") or "").strip().upper()
@@ -585,8 +585,9 @@ def _current_sheet(item: dict, documents: list[dict]) -> bool:
     doc, _reason = document_for(documents, name, day)
     if not doc or not db.is_price_document(doc):
         return False
-    if not doc.get("md5") and not str(doc.get("mime_type") or "").startswith(
-            "application/vnd.google-apps."):
+    # These legacy points hold neither a Drive ID nor a revision timestamp.
+    # A Workspace export date alone cannot identify the approved sheet.
+    if not doc.get("md5"):
         return False
     approved = freshness._parse(item["approved_at"])
     modified = freshness._parse(doc["modified_time"])

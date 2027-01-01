@@ -11,6 +11,7 @@ The classifier is intentionally conservative: a file is only assigned a
 specific type on a strong keyword match. Everything else is "other".
 """
 import re
+import unicodedata
 
 # ── Keyword tables (EN + ES) ───────────────────────────────────────────────
 
@@ -68,7 +69,7 @@ DEVELOPER_PROFILE_KEYWORDS = [
 
 TECHNICAL_SPECS_KEYWORDS = [
     "technical specs", "especificaciones tecnicas", "specs", "specifications",
-    "especificaciones", "technical specifications", "ficha tecnica", "tech sheet",
+    "especificaciones", "technical specifications", "ficha tecnica", "fichas tecnicas", "tech sheet",
     "construction specs", "especificaciones de construccion", "blueprint",
     "planos", "plans", "structural", "estructural", "engineering", "ingenieria",
 ]
@@ -214,7 +215,7 @@ def _norm(text: str) -> str:
     """
     if not text:
         return ""
-    text = text.lower()
+    text = unicodedata.normalize("NFC", text.lower())
     text = text.replace("_", " ").replace("-", " ")
     # Strip common accents (á->a, é->e, ...)
     text = re.sub(r"[áàäâ]", "a", text)

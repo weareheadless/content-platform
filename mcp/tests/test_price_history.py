@@ -536,6 +536,11 @@ class SheetDateTest(_TempDbCase):
         stored = price_history.history("d")[0]
         self.assertEqual(stored["sheet_date"], "2025-11-13")
         self.assertEqual(stored["source_documents"], ["Sheet Nov | 2025-11-13"])
+        db.get_conn().execute("""UPDATE documents SET md5=NULL,
+            mime_type='application/vnd.google-apps.spreadsheet' WHERE drive_name='Sheet Nov'""")
+        self.assertEqual(price_history.history("d"), [])
+        self.assertEqual(db.get_conn().execute(
+            f"SELECT count(*) FROM {price_history.TABLE} WHERE dev_slug='d'").fetchone()[0], 1)
 
     def test_a_row_without_a_sheet_falls_back_to_its_approval_date(self):
         _seed_computed("d", {"2_bed": 78_467.15})

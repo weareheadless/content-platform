@@ -178,6 +178,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
             }
             extraction = {
                 "drive_file_id": doc["drive_file_id"],
+                "document_hash": doc["modified_time"],
                 "doc_type": "brochure",
                 "data": {
                     "price_range": "from 319,000 USD", "currency": "USD",
@@ -220,9 +221,11 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                   "drive_file_id": "hidden", "publicly_shareable": 0}
         extractions = [
             {"doc_type": "brochure", "drive_file_id": "public",
+             "document_hash": public["modified_time"],
              "data": {"unit_types": "5-Bedroom Villa", "size_m2_min": 360,
                       "size_m2_max": 360, "price_range": "from 1,250,000 USD"}},
             {"doc_type": "brochure", "drive_file_id": "hidden",
+             "document_hash": hidden["modified_time"],
              "data": {"unit_types": "2 Bedrooms", "size_m2_min": 80,
                       "size_m2_max": 80, "lot_area_m2_min": 500,
                       "lot_area_m2_max": 500, "price_range": "from 900,000 USD"}},
@@ -243,6 +246,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                   "drive_file_id": "public", "publicly_shareable": 1}
         extractions = [
             {"doc_type": "brochure", "drive_file_id": "public",
+             "document_hash": public["modified_time"],
              "data": {"unit_types": "5-Bedroom Villa", "size_m2_min": 360,
                       "size_m2_max": 360, "price_range": "from 1,250,000 USD"}},
         ]
@@ -272,6 +276,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
             }
             extraction = {
                 "drive_file_id": doc["drive_file_id"], "doc_type": "brochure",
+                "document_hash": doc["modified_time"],
                 "data": {
                     "price_range": "from 1,250,000 USD", "currency": "USD",
                     "unit_types": "5-Bedroom Villa", "size_m2_min": 360,
@@ -327,10 +332,12 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         ]
         extractions = [
             {"drive_file_id": "Brochure MAIA.pdf", "doc_type": "brochure",
+             "document_hash": "hash-brochure",
              "data": {"unit_types": "Suites, Studios, 1 & 2 Bedrooms",
                       "size_m2_min": 20, "size_m2_max": 148,
                       "size_m2_source_quote": "20 to 148 m2"}},
             {"drive_file_id": "1-Bedroom-D.png", "doc_type": "brochure",
+             "document_hash": "hash-d",
              "data": {"unit_types": "1 Bedroom", "size_m2_min": 36,
                       "size_m2_max": 36, "size_m2_source_quote": "36 m2"}},
         ]
@@ -440,9 +447,11 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
             "modified_time": "2026-07-16T21:52:18.000Z",
         }
         extractions = [
-            {"doc_type": "price_list", "drive_file_id": "payment",
+            {"doc_type": "financing_plan", "drive_file_id": "payment",
+             "document_hash": payment["modified_time"],
              "data": {"financing_plan": "30/70", "price_range": None}},
             {"doc_type": "price_list", "drive_file_id": "actual",
+             "document_hash": actual["modified_time"],
              "data": {"price_range": "3,711,602 - 8,751,329 MXN",
                       "currency": "MXN"}},
         ]
@@ -484,6 +493,7 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
             }
             extractions = [{
                 "doc_type": "technical_specs", "drive_file_id": "technical",
+                "document_hash": technical["modified_time"],
                 "data": {
                     "amenities": ["pool", "gym"],
                     "description": "A one-bedroom condo with 68 m² of interior space.",
@@ -531,10 +541,12 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
             technical = {
                 "doc_type": "technical_specs", "drive_name": "Unit specs.pdf",
                 "drive_file_id": "unit-specs", "local_path": "/docs/unit.pdf",
+                "md5": "unit-specs-hash",
                 "text_path": str(text_path), "publicly_shareable": 1,
             }
             extraction = {
                 "doc_type": "technical_specs", "drive_file_id": "unit-specs",
+                "document_hash": technical["md5"],
                 "data": {
                     "price_range": "from 3,400,000 MXN", "currency": "MXN",
                     "description": "", "unit_types": "1 Bedroom",
@@ -576,6 +588,7 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
                "publicly_shareable": 1}
         extraction = {
             "drive_file_id": "Brochure.pdf", "doc_type": "brochure",
+            "document_hash": doc["modified_time"],
             "data": {"unit_types": "2 & 3 Bedrooms",
                      "size_m2_min": 70, "size_m2_max": 130,
                      "price_range": "from 5,000,000 MXN", "currency": "MXN",
@@ -647,6 +660,7 @@ class TypedPriceSubjectTest(unittest.TestCase):
         extras = _doc("price_list", "Lista Acacia.pdf", "/s/acacia/lista.pdf")
         extractions = [{
             "drive_file_id": "Lista Acacia.pdf", "doc_type": "price_list",
+            "document_hash": extras["modified_time"],
             "data": {"price_range": "from 3,626,405 MXN", "currency": "MXN",
                      "unit_types": "1, 2 & 3 Bedroom, Local Mediano"},
         }]
@@ -677,7 +691,8 @@ class TypedPriceSubjectTest(unittest.TestCase):
         doc = _doc("technical_specs", "Unit specs.pdf", "/docs/unit.pdf")
         technical = {
             "drive_file_id": "Unit specs.pdf", "doc_type": "technical_specs",
-            "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN",
+            "document_hash": doc["modified_time"],
+             "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN",
                      "unit_types": "1 Bedroom"},
         }
         payload = self._payload(
@@ -709,6 +724,7 @@ class TypedPriceSubjectTest(unittest.TestCase):
         doc = _doc("technical_specs", "Unit specs.pdf", "/docs/unit.pdf")
         technical = {
             "drive_file_id": "Unit specs.pdf", "doc_type": "technical_specs",
+            "document_hash": doc["modified_time"],
             "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN"},
         }
         payload = self._payload(
@@ -730,6 +746,7 @@ class TypedPriceSubjectTest(unittest.TestCase):
                  "publicly_shareable": 1}]
         extractions = [{
             "drive_file_id": "p1", "doc_type": "price_list",
+            "document_hash": docs[0]["modified_time"],
             "data": {"price_range": "from 3,400,000 MXN", "currency": "MXN"},
         }]
         payload = self._payload(
@@ -749,6 +766,7 @@ class TypedPriceSubjectTest(unittest.TestCase):
         doc = _doc("price_list", "Lista.pdf", "/s/lista.pdf")
         extractions = [{
             "drive_file_id": "Lista.pdf", "doc_type": "price_list",
+            "document_hash": doc["modified_time"],
             "data": {"price_range": "2,460,092 - 10,436,205 MXN",
                      "currency": "MXN"},
         }]

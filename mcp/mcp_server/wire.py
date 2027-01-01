@@ -563,26 +563,16 @@ def _llm_items(dev: dict, docs: list[dict]) -> list[dict] | None:
         today=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         docs="\n\n".join(blocks),
     )
-    for budget in (config.WIRE_MAX_TOKENS, config.WIRE_MAX_TOKENS * 2):
-        try:
-            content, finish = extractor.chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                model=config.TEXT_MODEL_ACTUAL,
-                max_tokens=budget,
-                response_format={"type": "json_object"},
-                timeout=180,
-                api_key=config.TEXT_API_KEY,
-                base_url=config.TEXT_BASE_URL,
-                extra_body={"thinking": {"type": "disabled"}} if config.TEXT_DISABLE_THINKING else None,
-            )
-            parsed = _parse_items(content)
-            if parsed is not None:
-                return parsed
-            log.warning("wire: unparseable answer for %s (finish=%s, budget=%s)",
-                        dev["slug"], finish, budget)
-        except Exception:
-            log.exception("wire: LLM call failed for %s", dev["slug"])
-    return None
+    try:
+        content, finish = extractor.chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            purpose="wire", dev_slug=dev["slug"],
+            response_format={"type": "json_object"}, timeout=180,
+        )
+        return _parse_items(content) if finish != "length" else None
+    except Exception:
+        log.exception("wire: LLM call failed for %s", dev["slug"])
+        return None
 
 
 # ── generation ─────────────────────────────────────────────────────────────

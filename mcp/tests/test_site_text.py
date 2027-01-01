@@ -71,6 +71,32 @@ class SiteTextTests(unittest.TestCase):
             self.assertTrue(site_text.check_text(value, facts), bad)
         self.assertTrue(any("word count" in x for x in site_text.check_text(copy(brief_words=2), facts)))
 
+    def test_paired_paragraphs_cover_required_ids_once_in_both_languages(self):
+        details = [dict(en="balcony", es="balcón"), dict(en="garden", es="jardín")]
+        facts = dict(propertyDetails=details)
+        raw = copy()
+        raw["paragraphs"] = [dict(covers=[i], **{loc: (d[loc] + " ") * 15 for loc in ("en", "es")})
+                             for i, d in enumerate(details)]
+        calls = []
+        def chat(messages):
+            calls.append(messages[0]["content"])
+            return json.dumps(raw)
+        draft = site_text.write_site_text("x", "Name", facts, "susimacdonald", conn=self.conn, chat=chat)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("never restates", calls[0])
+        self.assertIn('"id": 1', calls[0])
+        self.assertNotIn("id", details[0])
+        for loc in ("en", "es"):
+            self.assertEqual(draft["copy"][loc]["summary"], "\n\n".join(
+                p[loc].strip() for p in raw["paragraphs"]))
+        for bad in ([], [0], [True], [1, 1], ["1"], [2], None):
+            raw["paragraphs"][1]["covers"] = bad
+            self.assertTrue(site_text.validate_answer(raw, facts, "Name")[1])
+        raw["paragraphs"][1]["covers"] = [7]
+        self.assertFalse(site_text.validate_answer(raw, facts, "Name", detail_ids=[0, 7])[1])
+        raw["paragraphs"][1]["es"] = " "
+        self.assertTrue(site_text.validate_answer(raw, facts, "Name", detail_ids=[0, 7])[1])
+
     def test_a_year_in_the_listing_name_is_not_a_date(self):
         facts = site_text.text_facts(self.facts)
         value = copy()
@@ -106,6 +132,13 @@ class SiteTextTests(unittest.TestCase):
                                            chat=lambda _: next(responses))
         self.assertIsNone(failed["copy"])
         self.assertIsNone(site_text.frozen_site_text("z", "Name", self.facts, "costa-atlas-824e", conn=self.conn))
+
+    def test_malformed_answer_never_restarts_generation(self):
+        chat = mock.Mock(return_value='{"en":')
+        result = site_text.write_site_text("bad", "Name", self.facts, "susimacdonald",
+                                           conn=self.conn, chat=chat)
+        self.assertIsNone(result["copy"])
+        chat.assert_called_once()
 
     def test_projection_uses_site_copy_and_missing_reason(self):
         _make_dev("site-copy", "Jade")

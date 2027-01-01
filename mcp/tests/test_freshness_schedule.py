@@ -505,7 +505,16 @@ class DeliveryTest(_Base):
         # The revision carries the approved facts unchanged (a freshness delta
         # adds no fact).
         revision = db.get_publication_revision_by_id(revision_id)
-        self.assertEqual(revision["payload"], self.approved)
+        # Only the selected public sheet may supply the refreshed signed URL.
+        sheet, = self.approved["documents"]["primary"]
+        self.assertEqual((sheet["drive_file_id"], sheet["type"]), ("d1", "price_list"))
+        descriptor = revision["payload"]["price_list_document"]
+        self.assertEqual(descriptor["url"].split("?")[0], sheet["url"].split("?")[0])
+        expected = {**self.approved, "structured": {
+            **self.approved["structured"], "price_source": "price_list",
+            "price_source_document_id": "d1", "price_as_of": "2026-11-19"},
+            "price_list_document": {**sheet, "url": descriptor["url"]}}
+        self.assertEqual(revision["payload"], expected)
         # The delivery derives the notice from the current freshness state, so
         # the pinned revision now writes the stale notice while keeping the price.
         dev = db.get_development(self.slug)

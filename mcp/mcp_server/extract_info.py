@@ -22,10 +22,11 @@ doc_type, data JSON, model).
 import json
 import logging
 import re
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import classifier, config, db, extractor, image_data_url, normalize
+from . import classifier, config, db, document_reads, extractor, image_data_url, normalize
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ EXTRACTOR_VERSION = "extract-2"
 # full-document path but never the price-list path.
 EXTRACT_TYPES = {
     "brochure", "price_list", "availability_map", "financing_plan",
-    "technical_specs",
+    "technical_specs", "finishes_list", "master_plan",
 }
 
 # ── Prompt ─────────────────────────────────────────────────────────────────
@@ -251,6 +252,25 @@ Return ONLY JSON with this exact schema (same as before):
 Report ONLY facts visible in THESE additional pages that were NOT already captured earlier. Report the price_range/unit_types/description/etc as null if this batch adds nothing for that field. For developer_name, total_units, total_units_source, completed_projects, and developer_experience_years, report null/[] when this batch adds nothing. Amenities must come only from this FIXED checklist: {checklist}. Do NOT invent data."""
 
 
+def _vision_answer(parts: list, *, purpose="document", dev_slug=None, ref=None,
+                   timeout=240) -> dict | None:
+    """One chain invocation per batch. A partial answer is never evidence."""
+    content, finish = extractor.chat_completion(
+        messages=[{"role": "user", "content": parts}],
+        model=config.IMAGE_CAPTION_MODEL, response_format={"type": "json_object"},
+        timeout=timeout, api_key=config.VISION_API_KEY, base_url=config.VISION_BASE_URL,
+        purpose=purpose, dev_slug=dev_slug, ref=ref,
+    )
+    if finish in (extractor.PROVIDER_ERROR, "length"):
+        raise extractor.ProviderUnavailable(f"incomplete vision answer ({finish})")
+    if not content:
+        return None
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        return None
+
+
 def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
     """Full-doc extraction via the vision model directly on rendered pages.
 
@@ -316,39 +336,9 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
         if added == 0:
             continue
 
-        # Reasoning model: give it room, escalate 2x on empty+length.
-        result = None
-        for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
-                       config.IMAGE_CAPTION_MAX_TOKENS * 2):
-            content, finish = extractor.chat_completion(
-                messages=[{"role": "user", "content": parts}],
-                model=config.IMAGE_CAPTION_MODEL,
-                max_tokens=budget,
-                response_format={"type": "json_object"},
-                timeout=240,
-                api_key=config.VISION_API_KEY,
-                base_url=config.VISION_BASE_URL,
-            )
-            if not content:
-                if finish == "length":
-                    log.warning(f"vision full-doc batch {bidx} empty (finish=length), retrying with budget {budget * 2}")
-                    continue
-                if finish == extractor.PROVIDER_ERROR:
-                    raise extractor.ProviderUnavailable("no vision provider answered")
-                break
-            try:
-                result = json.loads(content)
-                break
-            except json.JSONDecodeError:
-                repaired = _repair_json(content)
-                if repaired is not None:
-                    result = repaired
-                    break
-                log.warning(f"vision full-doc batch {bidx} malformed JSON — retrying")
-                continue
-        if result is None:
-            log.warning(f"vision full-doc batch {bidx} returned no result — skipping")
-            continue
+        result = _vision_answer(parts, dev_slug=doc.get("dev_slug"), ref=doc.get("drive_file_id"))
+        if not isinstance(result, dict):
+            raise extractor.ProviderUnavailable(f"invalid vision batch {bidx}")
 
         merged = _merge_vision_batch(merged, result)
 
@@ -407,36 +397,8 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
         {"type": "image_url", "image_url": {"url": url}},
     ]
 
-    result = None
-    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
-                   config.IMAGE_CAPTION_MAX_TOKENS * 2):
-        content, finish = extractor.chat_completion(
-            messages=[{"role": "user", "content": parts}],
-            model=config.IMAGE_CAPTION_MODEL,
-            max_tokens=budget,
-            response_format={"type": "json_object"},
-            timeout=240,
-            api_key=config.VISION_API_KEY,
-            base_url=config.VISION_BASE_URL,
-        )
-        if not content:
-            if finish == "length":
-                log.warning("vision single-image empty (finish=length), retrying with budget %s", budget * 2)
-                continue
-            if finish == extractor.PROVIDER_ERROR:
-                raise extractor.ProviderUnavailable("no vision provider answered")
-            return None
-        try:
-            result = json.loads(content)
-            break
-        except json.JSONDecodeError:
-            repaired = _repair_json(content)
-            if repaired is not None:
-                result = repaired
-                break
-            log.warning("vision single-image malformed JSON — retrying")
-            continue
-    if result is None:
+    result = _vision_answer(parts)
+    if not isinstance(result, dict):
         return None
 
     result.setdefault("price_range", None)
@@ -521,13 +483,12 @@ def _merge_vision_batch(acc: dict, batch: dict) -> dict:
 
 # ── LLM call ───────────────────────────────────────────────────────────────
 
-def _call_llm_json(prompt: str, *, dev_slug=None) -> dict | None:
+def _call_llm_json(prompt: str, *, dev_slug=None, ref=None) -> dict | None:
     from . import llm_chain
     response, provider = llm_chain.chat(
         messages=[{"role": "user", "content": prompt}],
-        payload={"response_format": {"type": "json_object"}, "temperature": 0,
-                 "thinking": {"type": "disabled"}},
-        purpose="document_facts", dev_slug=dev_slug)
+        payload={"response_format": {"type": "json_object"}},
+        purpose="document_facts", dev_slug=dev_slug, ref=ref)
     result = json.loads(llm_chain.content_of(response))
     if isinstance(result, dict):
         result["_reader_model"] = provider.model
@@ -965,7 +926,7 @@ def _verified_details(result, text):
     source = unicodedata.normalize("NFKC", text)
     def verified(items, required):
         for item in items if isinstance(items, list) else []:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or not isinstance(item.get("source_quote"), str):
                 continue
             row = {**item, "source_quote": unicodedata.normalize(
                 "NFKC", str(item.get("source_quote") or ""))}
@@ -1313,7 +1274,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
         text=_amenity_aware_text(text),
         checklist=_AMENITY_CHECKLIST,
     )
-    result = _call_llm_json(prompt, dev_slug=doc.get("dev_slug"))
+    result = _call_llm_json(prompt, dev_slug=doc.get("dev_slug"), ref=doc.get("drive_file_id"))
     if result is None:
         # LLM extraction failed entirely (e.g. repeated truncation). Still
         # return a minimal record with keyword-derived amenities so the dev
@@ -1441,12 +1402,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             if result.get("confidence") is not None:
                 result["confidence"] = round(result["confidence"] * 0.9, 2)
 
-    # Price_range fallback chain (when deepseek returns null on table-heavy
-    # price lists):
-    #   1. Markdown table parser: extract min/max from OCR markdown tables.
-    #      Instant, no API cost. Works on Zerox-OCR'd docs.
-    #   2. Vision model: render PDF page, ask "what's cheapest and most
-    #      expensive?" Works on ANY PDF regardless of text layer quality.
+    # Legacy callers can use local text only. Never buy a second reading.
     if not result.get("price_range") and doc_type == "price_list":
         from .price_sqm import _text_has_size_markers
         # Only treat the doc as a real price list when it also lists sizes
@@ -1494,39 +1450,24 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
                             result["confidence"] = 0.7
             except Exception:
                 pass
-        # Vision model fallback (works on any PDF, but slower). Runs for
-        # text-bearing price lists AND image-only ones (no text layer) — the
-        # vision model reads the pages directly, so OCR failure is not a dead
-        # end for the price range.
-        if not result.get("price_range") and (looks_like_price_list or not text):
-            local_path = doc.get("local_path")
-            vision_result = _vision_price_range(text, local_path)
-            if vision_result:
-                pmin = vision_result.get("price_min")
-                pmax = vision_result.get("price_max")
-                currency = vision_result.get("currency") or result.get("currency", "unknown")
-                if pmin is not None and pmax is not None:
-                    if pmin == pmax:
-                        result["price_range"] = f"from {pmin:,.0f} {currency}"
-                    else:
-                        result["price_range"] = f"{pmin:,.0f} - {pmax:,.0f} {currency}"
-                    result["currency"] = currency
-                    if result.get("confidence") is not None and result["confidence"] < 0.7:
-                        result["confidence"] = 0.7
 
     return result
 
 
 def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
-                     data: dict, model: str) -> None:
+                     data: dict, model: str, *, source: dict | None = None,
+                     transaction=None) -> None:
     """Store extraction result in the `extracted` table."""
     # A payment-plan sheet can be placed under a "Price List" folder and arrive
     # here as price_list. Refine the persisted document type once its contents
     # are available so all downstream consumers agree on the source role.
     document = db.get_document_by_drive_id(dev_slug, drive_file_id)
+    if source is not None and (source["dev_slug"], source["drive_file_id"]) != (dev_slug, drive_file_id):
+        raise ValueError("Extraction source identity mismatch")
     document_hash = None
+    refine = False
     if document:
-        document_hash = document.get("md5")
+        document_hash = document.get("md5") or document.get("modified_time")
         if document.get("doc_type_override"):
             doc_type = document["doc_type_override"]
         else:
@@ -1545,7 +1486,7 @@ def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
                 else classifier.refine_document_type(doc_type, data, text)
             )
             if refined_type != doc_type:
-                db.update_document_type(dev_slug, drive_file_id, refined_type)
+                refine = True
                 doc_type = refined_type
 
     # The current view (`extracted`) and the append-only version are one
@@ -1555,7 +1496,19 @@ def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
     # approved revision relied on (§3a 6.1).
     now = datetime.now(timezone.utc).isoformat()
     data_json = json.dumps(data, ensure_ascii=False)
-    with db.transaction() as conn:
+    reader_version = "source_rules" if model == "source_rules" else EXTRACTOR_VERSION
+    with (nullcontext(transaction) if transaction is not None else db.transaction()) as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        # A scanner may replace or reclassify a file while the answer is in
+        # flight. Never stamp the old answer with the replacement's identity.
+        if source is not None and (document_hash != document_reads.version(source)
+                                   or not document_reads.current(source)):
+            raise RuntimeError("Source changed during document reading")
+        if refine:
+            conn.execute("""UPDATE documents SET doc_type=COALESCE(doc_type_override, ?)
+                            WHERE dev_slug=? AND drive_file_id=?""",
+                         (doc_type, dev_slug, drive_file_id))
         conn.execute(
             """INSERT INTO extracted
                (dev_slug, drive_file_id, doc_type, data, model, created_at,
@@ -1567,12 +1520,12 @@ def store_extraction(dev_slug: str, drive_file_id: str, doc_type: str,
                  document_hash=excluded.document_hash,
                  extractor_version=excluded.extractor_version""",
             (dev_slug, drive_file_id, doc_type, data_json, model, now,
-             document_hash, EXTRACTOR_VERSION),
+             document_hash, reader_version),
         )
         db.record_extraction_version(
             conn, dev_slug=dev_slug, drive_file_id=drive_file_id,
             doc_type=doc_type, document_hash=document_hash, data=data,
-            model=model, extractor_version=EXTRACTOR_VERSION, now=now,
+            model=model, extractor_version=reader_version, now=now,
         )
 
 
@@ -1599,72 +1552,3 @@ def get_extractions_for_dev(dev_slug: str) -> list[dict]:
         d["data"] = json.loads(d["data"])
         out.append(d)
     return out
-
-
-def _vision_price_range(text: str, local_path: str | None) -> dict | None:
-    """Fallback: ask the vision model directly for min/max prices.
-
-    When deepseek returns null for price_range (common on table-heavy PDFs),
-    render the first pages and ask qwen directly: "what's the cheapest and
-    most expensive unit price?" Simple question, no JSON extraction needed.
-
-    Asks EACH page individually (up to 5) and computes the GLOBAL min/max
-    across all pages, so multi-page price lists get the full range.
-    """
-    from pathlib import Path
-
-    if not local_path or not Path(local_path).exists():
-        return None
-
-    question = (
-        "Look at this price list page. "
-        "What is the cheapest unit price and the most expensive unit price "
-        "on THIS page? Just tell me the two numbers and currency. "
-        "If there are no prices on this page, say 'no prices'."
-    )
-    all_prices = []
-    detected_currency = None
-
-    for page in range(1, 6):
-        resp = extractor.ask_vision(Path(local_path), question, max_tokens=2000,
-                                     max_pages=1, retries=1, start_page=page)
-        if not resp:
-            continue
-
-        # Skip "no prices" responses.
-        low = resp.lower()
-        if any(p in low for p in ["no prices", "no unit", "cannot", "cover", "title"]):
-            continue
-
-        # Extract numbers from the response.
-        for match in re.finditer(r'\$?\s*([\d,]+(?:\.\d+)?)\s*(?:MXN|USD|dólares|pesos)?', resp):
-            try:
-                val = float(match.group(1).replace(",", ""))
-                if 10000 <= val <= 1e10:
-                    all_prices.append(val)
-            except ValueError:
-                continue
-
-        # Detect currency.
-        if not detected_currency:
-            if "MXN" in resp or "pesos" in resp:
-                detected_currency = "MXN"
-            elif "USD" in resp or "dólares" in resp:
-                detected_currency = "USD"
-
-    if len(all_prices) >= 2:
-        return {
-            "price_min": min(all_prices),
-            "price_max": max(all_prices),
-            "currency": detected_currency or "unknown",
-        }
-    elif len(all_prices) == 1:
-        return {
-            "price_min": all_prices[0],
-            "price_max": all_prices[0],
-            "currency": detected_currency or "unknown",
-        }
-
-    return None
-
-    return None

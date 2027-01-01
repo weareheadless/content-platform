@@ -42,6 +42,14 @@ def file_needs_processing(existing: Mapping[str, Any] | None,
     if old_type and new_type and old_type != new_type:
         return True
 
+    return content_changed(existing, current)
+
+
+def content_changed(existing: Mapping[str, Any] | None,
+                    current: Mapping[str, Any]) -> bool:
+    """Only new source bytes (or a changed Workspace revision) justify a read."""
+    if existing is None:
+        return True
     old_md5 = _text(existing.get("md5"))
     new_md5 = _text(current.get("md5Checksum") or current.get("md5"))
     if old_md5 and new_md5:

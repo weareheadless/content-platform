@@ -3,9 +3,8 @@
 
 Points written before price per m² was computed from transcribed unit rows
 were the model's own "typical unit" estimate, and they carry noise. For every
-estimate point whose source price list can still be read — its text, or its
-PDF through the vision fallback, exactly as the scanner reads it — re-extract
-the figures (now computed from the sheet's own unit rows) and append a computed
+estimate point with a matching stored reading, reuse the figures computed
+from the sheet's own unit rows and append a computed
 sibling with the same development, approval time and revision. The estimate
 rows stay exactly as they are, flagged, and are never displayed.
 
@@ -36,7 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, db, extractor, llm_chain, price_history, price_sqm  # noqa: E402
+from mcp_server import config, db, document_reads, price_history, price_sqm  # noqa: E402
 
 TABLE = price_history.TABLE
 
@@ -48,36 +47,23 @@ def _sheet_key(doc: dict) -> tuple[str, str]:
     return (str(doc.get("drive_file_id") or ""), str(doc.get("modified_time") or ""))
 
 
-def _read_sheet(dev: dict, doc: dict) -> tuple[dict, dict | None, str]:
-    """Extract one sheet's computed figures, or the reason it cannot be used.
+def _cached_result(doc):
+    row = document_reads.cached_price(db.get_conn(), doc)
+    if row:
+        return {"notes": row["notes"], "currency": row["currency"],
+                "price_per_sqm": {k: row[col] for k, col in db.UNIT_TYPE_TO_COL.items()
+                                  if row[col] is not None}}
 
-    Read the sheet the way the scanner does: the text file when it survives,
-    otherwise the local PDF through the vision fallback. A document is only
-    ``missing_text`` when neither file exists on disk.
-    """
+
+def _read_sheet(doc: dict) -> tuple[dict, dict | None, str]:
+    """Neither preview nor apply may purchase a new reading."""
     text_path = doc.get("text_path")
     has_text = bool(text_path) and Path(text_path).exists()
-    pdf_path = doc.get("local_path")
-    has_pdf = bool(pdf_path) and Path(pdf_path).exists()
-    if not has_text and not has_pdf:
-        return {}, None, "missing_text"
-    # With no text file the fallback expects an empty path (it returns None for
-    # one) and reaches the PDF through pdf_path.
-    try:
-        result = price_sqm._extract_price_sqm_with_fallback(
-            dev.get("name") or dev["slug"], dev["slug"],
-            str(text_path) if has_text else "",
-            [],
-            pdf_path=str(pdf_path) if has_pdf else None,
-        )
-    except (extractor.ProviderUnavailable, llm_chain.LLMUnavailable) as exc:
-        # No model answered: this sheet was not read, which is not the same as a
-        # sheet with no price. Skip this point and keep the run going.
-        log.warning("[%s] %s unread — %s", dev.get("slug"),
-                    doc.get("drive_name") or doc.get("drive_file_id"), exc)
-        return {}, None, "unread"
+    if not document_reads.current(doc):
+        return {}, None, "source_changed"
+    result = _cached_result(doc)
     if not isinstance(result, dict):
-        return {}, None, "no_result"
+        return {}, None, "missing_reading"
     if price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):
         # The model never finished inside the output budget: the sheet was not
         # read, so this is never a computed figure.
@@ -256,7 +242,6 @@ def recompute(*, apply: bool = False, dev: str | None = None,
         if docs is None:
             docs = docs_cache[old["dev_slug"]] = db.get_documents(old["dev_slug"])
             claimed = _claimed_sheets(conn, old["dev_slug"], docs)
-        development = db.get_development(old["dev_slug"]) or {"slug": old["dev_slug"]}
 
         # One point, one sheet: the newest dated source, and only it. The same
         # helper the approval-time writer uses, so both record the same sheet.
@@ -276,7 +261,7 @@ def recompute(*, apply: bool = False, dev: str | None = None,
         sheet_date = price_history.split_source(source)[1]
         if doc.get("text_path") and Path(doc["text_path"]).exists():
             sources_with_text += 1
-        figures, unit_counts, reason = _read_sheet(development, doc)
+        figures, unit_counts, reason = _read_sheet(doc)
         if reason != "ok":
             skipped[reason] += 1
             _report(old, f"skipped:{reason}")
@@ -304,12 +289,7 @@ def recompute(*, apply: bool = False, dev: str | None = None,
         if apply:
             _insert_computed(conn, old, points, unit_counts or None, source,
                              sheet_date)
-            # Commit this one insert now. Each point costs minutes of model
-            # calls, so an uncommitted INSERT would hold SQLite's write lock for
-            # the whole run and starve every other writer (the live job worker
-            # crash-loops on 'database is locked'). The reads above are plain
-            # SELECTs, which start no transaction under this connection's
-            # default isolation mode, so no lock is open while a source is read.
+            # Release SQLite's write lock between points and allow safe resume.
             conn.commit()
         pending.setdefault(old["dev_slug"], []).append({
             "price_per_sqm": json.dumps(points, sort_keys=True),

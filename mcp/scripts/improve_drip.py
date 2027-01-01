@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import config, improve_drip  # noqa: E402
+from mcp_server import config, db, improve_drip  # noqa: E402
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -29,9 +29,14 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
+    if not args.dry_run:
+        db.init_db()
     try:
         report = improve_drip.run(budget=args.budget, dry_run=args.dry_run,
                                   limit=args.limit)
+    except improve_drip.LedgerError as exc:
+        print(f"stopped: {exc}", file=sys.stderr)
+        return 1
     except RuntimeError as exc:  # another run or a price backfill holds the lock
         print(f"skipped: {exc}")
         return 0
@@ -43,7 +48,9 @@ def main() -> int:
             outcomes[item["outcome"]] = outcomes.get(item["outcome"], 0) + 1
         print(json.dumps({"day": report["day"], "spent": report.get("spent"),
                           "stopped": report["stopped"], "outcomes": outcomes,
-                          "remaining": report.get("remaining")}, indent=1))
+                          "remaining": report.get("remaining"),
+                          "developments_with_detail_gaps":
+                              report["detail_coverage_after"]["developments_with_gaps"]}, indent=1))
     return 0
 
 

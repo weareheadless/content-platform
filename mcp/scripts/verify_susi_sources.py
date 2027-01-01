@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import fitz
-from stage_susi_details import sources, save, susi_preview, freshness
+from stage_susi_details import linked, sources, save, susi_preview, freshness
 
 
 def verify(doc, root, fetch):
@@ -30,7 +30,7 @@ def verify(doc, root, fetch):
         if hashlib.md5(raw).hexdigest() != md5:
             return "changed"
         with fitz.open(stream=raw, filetype="pdf") as original:
-            text = "\n".join(page.get_text("text") for page in original)
+            text = "\f".join(page.get_text("text") for page in original)
             ocr = not text.strip()
             if ocr:
                 pages = []
@@ -42,7 +42,7 @@ def verify(doc, root, fetch):
                                             env={**os.environ, "OMP_THREAD_LIMIT": "1"},
                                             timeout=120, check=True)
                     pages.append(result.stdout.decode())
-                text = "\n".join(pages)
+                text = "\f".join(pages)
         save(path, dict(md5=md5, drive_file_id=doc["drive_file_id"], origin=origin,
                         ocr=ocr,
                         text=text, sha256=hashlib.sha256(text.encode()).hexdigest()))
@@ -70,8 +70,11 @@ def main(root):
         slug, old = item["slug"], item["data"]
         if (slug and old.get("published") and old.get("saleStatus") in ("for-sale","presale","resale")
                 and freshness.state_for(slug, conn=conn)["state"] != freshness.EXPIRED):
+            if not linked(conn, item):
+                continue
             for doc in sources(conn, slug):
-                docs.setdefault(doc["md5"], doc)
+                if doc["md5"]:
+                    docs.setdefault(doc["md5"], doc)
     with ProcessPoolExecutor(max_workers=4) as pool:
         report = dict(zip(docs, pool.map(work, ((d,root) for d in docs.values()))))
     save(root.parent / "verification.json", report)

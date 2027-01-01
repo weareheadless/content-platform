@@ -115,6 +115,118 @@ class DriveAccessTest(unittest.TestCase):
 class DownloadPublicHtmlTest(unittest.TestCase):
     """A Drive HTML page served with 200 is not the document."""
 
+    def test_changed_download_preserves_previous_pdf_until_hash_matches(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sheet.pdf"
+            target.write_bytes(b"old")
+            meta = {"id": "sheet", "md5Checksum": hashlib.md5(b"new").hexdigest()}
+
+            def download(_, path):
+                path.write_bytes(body)
+                return path
+
+            with mock.patch.object(drive, "_download", side_effect=download):
+                body = b"unexpected"
+                self.assertIsNone(drive.download_file(meta, target))
+                self.assertEqual(target.read_bytes(), b"old")
+                body = b"new"
+                self.assertEqual(drive.download_file(meta, target), target)
+                self.assertEqual(target.read_bytes(), body)
+
+    def test_changed_image_checksum_preserves_cached_bytes(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "price-sheet.png"
+            target.write_bytes(b"old image")
+            meta = {"id": "image", "mimeType": "image/png",
+                    "md5Checksum": hashlib.md5(b"new image").hexdigest()}
+
+            def download(_, path):
+                path.write_bytes(body)
+                return path
+
+            with mock.patch.object(drive, "_download", side_effect=download):
+                body = b"wrong image"
+                self.assertIsNone(drive.download_file(meta, target))
+                self.assertEqual(target.read_bytes(), b"old image")
+                body = b"new image"
+                self.assertEqual(drive.download_file(meta, target), target)
+                self.assertEqual(target.read_bytes(), body)
+
+    def test_workspace_export_requires_exact_current_version_before_replacing_cache(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sheet.pdf"
+            target.write_bytes(b"old export")
+            meta = {"id": "sheet", "mimeType": "application/vnd.google-apps.spreadsheet",
+                    "modifiedTime": "2026-12-20T00:00:00Z"}
+            service = mock.MagicMock()
+            service.files.return_value.get.return_value.execute.return_value = {
+                "id": "sheet", "modifiedTime": "2026-12-21T00:00:00Z"}
+
+            def export(_, path):
+                path = path.with_suffix(".pdf")
+                path.write_bytes(b"new export")
+                return path
+
+            with mock.patch.object(drive, "_download", side_effect=export), \
+                    mock.patch.object(drive, "get_drive_service", return_value=service):
+                self.assertIsNone(drive.download_file(meta, target))
+            self.assertEqual(target.read_bytes(), b"old export")
+            service.files().get.assert_called_once_with(
+                fileId="sheet", fields="id,modifiedTime", supportsAllDrives=True)
+
+    def test_workspace_export_without_version_fails_before_export(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sheet.pdf"
+            target.write_bytes(b"old export")
+            meta = {"id": "sheet", "mimeType": "application/vnd.google-apps.spreadsheet"}
+            with mock.patch.object(drive, "_download") as export:
+                self.assertIsNone(drive.download_file(meta, target))
+            export.assert_not_called()
+            self.assertEqual(target.read_bytes(), b"old export")
+
+    def test_workspace_export_accepts_matching_drive_version(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sheet.pdf"
+            meta = {"id": "sheet", "mimeType": "application/vnd.google-apps.spreadsheet",
+                    "modifiedTime": "2026-12-20T00:00:00Z"}
+            service = mock.MagicMock()
+            service.files.return_value.get.return_value.execute.return_value = dict(
+                id="sheet", modifiedTime=meta["modifiedTime"])
+
+            def export(_, path):
+                path = path.with_suffix(".pdf")
+                path.write_bytes(b"verified export")
+                return path
+
+            with mock.patch.object(drive, "_download", side_effect=export), \
+                    mock.patch.object(drive, "get_drive_service", return_value=service):
+                self.assertEqual(drive.download_file(meta, target), target)
+            self.assertEqual(target.read_bytes(), b"verified export")
+
+    def test_local_ocr_never_buys_vision(self):
+        from pathlib import Path
+        from mcp_server import extractor
+        with mock.patch.object(extractor, "extract_text_layout", return_value=""), \
+                mock.patch.object(extractor.shutil, "which", return_value="tesseract"), \
+                mock.patch.object(extractor, "_render_pages_to_images", return_value=["page.jpg"]), \
+                mock.patch.object(extractor.subprocess, "run", return_value=mock.Mock(stdout="Sala")) as run, \
+                mock.patch.object(extractor, "extract_text_zerox", side_effect=AssertionError):
+            self.assertEqual(extractor.extract_text(Path("home.pdf"), local_only=True),
+                             ("Sala", "tesseract"))
+            self.assertIn("spa+eng", run.call_args.args[0])
+
     def _response(self, body, content_type):
         response = mock.Mock(status_code=200, headers={"Content-Type": content_type})
         response.iter_content.return_value = iter([body])

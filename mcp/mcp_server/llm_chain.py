@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 # Running list cost of every call this process logged. A capped run reads the
 # difference before and after its own work, so concurrent jobs in other
 # processes never count against its budget.
-_PROCESS_SPEND = {"cost": 0.0, "calls": 0}
+_PROCESS_SPEND = {"cost": 0.0, "calls": 0, "unpriced": 0}
 _PROCESS_SPEND_LOCK = threading.Lock()
 
 
@@ -45,6 +45,11 @@ def process_spend() -> float:
     """List cost of every model call this process has logged so far."""
     with _PROCESS_SPEND_LOCK:
         return float(_PROCESS_SPEND["cost"])
+
+
+def unpriced_successes() -> int:
+    with _PROCESS_SPEND_LOCK:
+        return _PROCESS_SPEND.get("unpriced", 0)
 
 DEFAULT_KEYS_FILE = "/SOCIAL/configs/llm.env"
 
@@ -275,6 +280,8 @@ def _log_model_call(*, provider: Provider, purpose: str | None,
         with _PROCESS_SPEND_LOCK:
             _PROCESS_SPEND["cost"] += float(list_cost or 0.0)
             _PROCESS_SPEND["calls"] += 1
+            if ok and list_cost is None:
+                _PROCESS_SPEND["unpriced"] = _PROCESS_SPEND.get("unpriced", 0) + 1
         db.record_model_call(
             provider=provider.name,
             model=provider.model,
@@ -291,23 +298,88 @@ def _log_model_call(*, provider: Provider, purpose: str | None,
         log.warning("model call log write failed: %s", exc)
 
 
-def sol_text(messages):
-    """Stateless OpenAI subscription generation for the offline recovery pass."""
-    import subprocess
-    model = "gpt-6.2-sol"
-    prompt = (messages[0]["content"] if len(messages) == 1 else
-              "Continue the following conversation, responding to the last user message only:\n"
-              + json.dumps(messages, ensure_ascii=False))
-    body = json.dumps({"model": {"providerID": "openai", "id": model},
-                       "prompt": "Respond in raw JSON only, without Markdown.\n" + prompt},
-                      ensure_ascii=False)
-    if len(body.encode()) >= 128000:
-        raise ValueError("oversize evidence")
-    result = subprocess.run(["opencode", "api", "post", "/api/experimental/generate/text",
-                             "--data", body], capture_output=True, timeout=900)
-    if result.returncode:
-        raise LLMUnavailable("OpenAI Sol generation failed; no fallback")
-    return json.loads(result.stdout)["data"]["text"], "openai/" + model
+def _luna_usage(reply):
+    """OpenAI standard text rates, USD per million tokens, 2026-12-31.
+
+    https://developers.openai.com/api/docs/pricing — cache reads, writes
+    and ordinary input are disjoint. Reasoning is already in output_tokens.
+    """
+    unknown = (None, None, None)
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    if not isinstance(usage, dict):
+        return unknown
+    details = usage.get("input_tokens_details", {})
+    if not isinstance(details, dict):
+        return unknown
+    split = details.get("cache_write_tokens_details", {})
+    if not isinstance(split, dict):
+        return unknown
+    inp, out = usage.get("input_tokens"), usage.get("output_tokens")
+    cached = details.get("cached_tokens", 0)
+    written = details.get("cache_write_tokens", 0)
+    short, long = split.get("ttl_30m_tokens", 0), split.get("ttl_12h_tokens", 0)
+    if (reply.get("service_tier") not in (None, "default", "standard")
+            or reply.get("model") != "gpt-6-luna"
+            or any(type(n) is not int or n < 0 for n in (inp, out, cached, written, short, long))
+            or not inp or cached + written > inp or short + long != written
+            or usage.get("total_tokens", inp + out) != inp + out):
+        return unknown
+    normal, hit, output = (.10, .01, .50) if inp <= 272000 else (.20, .02, .75)
+    ordinary = inp - cached - written
+    return inp, out, ((ordinary + 1.25 * short + 2.5 * long) * normal
+                      + cached * hit + out * output) / 1e6
+
+
+def luna_text(messages, *, purpose, dev_slug, ref, before_send):
+    """One metered Responses call. No provider rotation or transport retries."""
+    from . import db
+    gateway = _read_env(os.getenv("LLM_GATEWAY_FILE", DEFAULT_GATEWAY_FILE))
+    url = gateway.get("AI_GATEWAY_URL", "").rstrip("/")
+    token = gateway.get("AI_GATEWAY_TOKEN", "").strip()
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key or not token or not url.startswith("https://gateway.ai.cloudflare.com/"):
+        raise LLMUnavailable("OpenAI key and AI Gateway required; no request sent")
+    headers = {"Authorization": f"Bearer {key}", "cf-aig-authorization": f"Bearer {token}",
+               "User-Agent": USER_AGENT, "Content-Type": "application/json",
+               "cf-aig-collect-log": "false", "cf-aig-request-timeout": "900000",
+               "cf-aig-skip-cache": "true"}
+    model = "gpt-6-luna"
+    body = {"model": model, "input": messages, "store": False, "service_tier": "default",
+            "instructions": "Respond in raw JSON only, without Markdown."}
+    attempt = dict(provider="openai-api", model=model, purpose=purpose,
+                   dev_slug=dev_slug, ref=ref, list_cost=None)
+    before_send()
+    try:
+        with requests.Session() as client:
+            client.trust_env = False
+            result = client.post(url + "/openai/responses", json=body, headers=headers,
+                                 allow_redirects=False, timeout=(10, 900))
+        if result.status_code != 200:
+            raise LLMUnavailable(f"HTTP {result.status_code}")
+        reply = result.json()
+        inp, out, cost = _luna_usage(reply)
+        attempt.update(prompt_tokens=inp, completion_tokens=out, list_cost=cost)
+        if reply.get("model") != model:
+            raise LLMUnavailable("unexpected response model")
+        if reply.get("status") != "completed":
+            raise LLMUnavailable("provider truncated completion")
+        answer = "".join(part["text"] for item in reply["output"]
+                         if item.get("type") == "message" and item.get("role") == "assistant"
+                         for part in item["content"] if part.get("type") == "output_text").strip()
+        if not answer:
+            raise LLMUnavailable("empty answer")
+    except (LLMUnavailable, requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        error = str(exc) if isinstance(exc, LLMUnavailable) else type(exc).__name__
+        attempt.update(ok=0, error=error)
+        raise LLMUnavailable(f"Luna: {error}; no fallback") from None
+    finally:
+        with _PROCESS_SPEND_LOCK:
+            _PROCESS_SPEND["cost"] += attempt["list_cost"] or 0
+            _PROCESS_SPEND["calls"] += 1
+            if attempt["list_cost"] is None:
+                _PROCESS_SPEND["unpriced"] += 1
+        db.record_model_call(**attempt)
+    return answer, "openai/" + model
 
 
 def _completion(response):
@@ -358,7 +430,7 @@ def chat(
     characters of reasoning and returned `finish: length` with no content,
     while the same prompt without a cap answered in full (~3,400 tokens). A
     caller's `max_tokens` / `max_completion_tokens` is therefore dropped here,
-    and an empty answer moves the chain on instead of retrying at a smaller cap.
+    and a potentially billed completion ends the request, even if unusable.
     """
     candidates = list(providers) if providers is not None else chain()
     text_only = all(
@@ -412,7 +484,7 @@ def chat(
                 _log_model_call(
                     provider=provider, purpose=purpose, dev_slug=dev_slug,
                     ref=ref, ok=False, error=f"{type(exc).__name__}: {exc}")
-                break
+                raise LLMUnavailable(f"{provider.name}: uncertain request outcome") from exc
             if response.status_code != 200:
                 text = response.text[:300]
                 _log_model_call(
@@ -435,29 +507,32 @@ def chat(
                 break
             try:
                 data = _completion(response) if streaming else response.json()
-            except (ValueError, requests.RequestException) as exc:
-                reasons.append(f"{provider.name}: unreadable JSON: {exc}")
+                choice = (data.get("choices") or [{}])[0]
+                finish = choice.get("finish_reason")
+                content = (choice.get("message") or {}).get("content")
+                if content is not None and not isinstance(content, str):
+                    raise ValueError("non-text completion")
+            except (ValueError, TypeError, AttributeError, KeyError, requests.RequestException) as exc:
                 _log_model_call(
                     provider=provider, purpose=purpose, dev_slug=dev_slug,
                     ref=ref, ok=False, error=f"unreadable JSON: {exc}")
-                break
+                raise LLMUnavailable(f"{provider.name}: unreadable completion") from exc
             finally:
                 if streaming:
                     response.close()
-            if (data.get("choices") or [{}])[0].get("finish_reason") == "length":
-                reasons.append(f"{provider.name}: provider truncated completion")
+            if finish in ("length", "content_filter"):
                 _log_model_call(provider=provider, purpose=purpose, dev_slug=dev_slug,
                                 ref=ref, ok=False, response=data, error="provider truncated completion")
-                break
-            if content_of(data).strip():
+                raise LLMUnavailable(f"{provider.name}: provider truncated completion")
+            if content and content.strip():
                 _log_model_call(
                     provider=provider, purpose=purpose, dev_slug=dev_slug,
                     ref=ref, ok=True, response=data)
                 return data, provider
-            reasons.append(f"{provider.name}: empty answer")
             _log_model_call(
                 provider=provider, purpose=purpose, dev_slug=dev_slug,
                 ref=ref, ok=False, response=data, error="empty answer")
+            raise LLMUnavailable(f"{provider.name}: empty answer")
     raise LLMUnavailable("every provider in the chain refused:\n  " + "\n  ".join(reasons))
 
 

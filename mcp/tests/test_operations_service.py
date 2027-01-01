@@ -314,7 +314,7 @@ class OperationsDbTest(unittest.TestCase):
         )
         refreshed = operations_service.document_review(dev["slug"])
         refreshed_row = next(item for item in refreshed["documents"] if item["drive_file_id"] == "payment-plan")
-        self.assertEqual(refreshed_row["extraction_status"], "complete")
+        self.assertEqual(refreshed_row["extraction_status"], "stale")
         self.assertIn("financing_plan", refreshed_row["extracted_fields"])
         self.assertTrue(any(
             event["event_type"] == "document_category_changed"
@@ -362,7 +362,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertTrue(sync_run.call_args.kwargs["force_price"])
         self.assertTrue(sync_run.call_args.kwargs["force_full"])
-        analysis_run.assert_called_once_with("alpha", force=True)
+        analysis_run.assert_called_once_with("alpha", force=False)
         self.assertEqual(result["progress"]["investment_analysis"]["research_sources"], 2)
         self.assertEqual(db.get_job(queued["job"]["id"])["status"], "succeeded")
 
@@ -737,9 +737,13 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(result["draft_revision"], draft["revision"])
         public_payload = operations_service.catalog.build_payload(dev)
         expected_public = {
-            key: value for key, value in draft["effective_payload"].items()
+            key: value for key, value in result["publication_revision"]["payload"].items()
             if key != "_source_manifest"
         }
+        self.assertEqual(expected_public["structured"]["price_source"], "none")
+        self.assertIsNone(expected_public["structured"]["price"])
+        self.assertEqual(expected_public["price_per_sqm"], {})
+        self.assertEqual(expected_public["development"], draft["effective_payload"]["development"])
         self.assertEqual(public_payload, expected_public)
 
     def test_generated_payload_advances_without_mutating_public_snapshot(self):

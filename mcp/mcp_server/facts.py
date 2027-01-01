@@ -1673,7 +1673,7 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
     # composed after S11 carries `structured.price`, and a legacy payload is
     # typed once here by the one builder, dated by the payload's evidence.
     if not structured.get("price") and dev.get("price_range") \
-            and not structured.get("price_range"):
+            and "price_range" not in structured and structured.get("price_source") != "none":
         structured = {**structured, "price_range": dev.get("price_range")}
     price = structured_price(structured, as_of=observed)
     price = {**price, "observed_at": price.get("observed_at") or observed}

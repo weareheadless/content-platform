@@ -154,6 +154,54 @@ class IngestionProjectionTests(unittest.TestCase):
             db.record_drive_scan_result(slug, "unreachable", 0, mapping_revision=1, error_code="404")
         self.assertIsNone(project()["price"]["from"])
 
+    def test_explicit_resale_ignores_development_price_list_with_or_without_brochure_ask(self):
+        from mcp_server import catalog, extract_info
+        slug = "resale-price-evidence"
+        _make_dev(slug)
+        _add_extracted_doc(slug)
+        _add_price(slug)
+        db.get_conn().execute("UPDATE developments SET status='Resale' WHERE slug=?", (slug,))
+        db.get_conn().commit()
+
+        def projected():
+            return catalog.build_payload(db.get_development(slug),
+                                         include_published=False)["structured"]["price"]
+
+        missing = projected()
+        self.assertIsNone(missing["amount_min"])
+        self.assertIn(missing.get("source_kind"), (None, "none"))
+
+        db.upsert_document(dict(dev_slug=slug, drive_file_id="home", drive_name="Home.pdf",
+                                doc_type="brochure", mime_type="application/pdf", md5="home-v1",
+                                local_path="", modified_time="2026-12-20T00:00:00Z",
+                                publicly_shareable=1))
+        extract_info.store_extraction(slug, "home", "brochure", {
+            "resale_ask": {"amount": 310000, "currency": "USD",
+                           "source_quote": "$310,000 USD"},
+            "property_details": []}, "fixture")
+        ask = projected()
+        self.assertEqual((ask["shape"], ask["amount_min"], ask["amount_max"],
+                          ask["source_kind"]), ("exact", 310000, 310000, "brochure"))
+
+    def test_detail_sources_must_be_current_public_and_same_role(self):
+        from mcp_server import extract_info
+        _make_dev("details")
+        for role in ("technical_specs", "finishes_list", "master_plan", "brochure"):
+            db.upsert_document(dict(dev_slug="details", drive_file_id=role, drive_name=role,
+                                    doc_type=role, local_path="", md5=role))
+            extract_info.store_extraction("details", role, role, {"property_details": [
+                dict(kind="shared", source_quote=role, en=role, es="es " + role)]}, "mock")
+
+        def details():
+            facts = ingestion_projection.project_listing("details", 1)["item"]["facts"]
+            return {d["es"] for d in facts["propertyDetails"]}
+
+        self.assertEqual(details(), {"es technical_specs", "es finishes_list", "es master_plan", "es brochure"})
+        db.get_conn().execute("UPDATE documents SET publicly_shareable=0 WHERE drive_file_id='brochure'")
+        db.get_conn().execute("UPDATE documents SET md5='new' WHERE drive_file_id='master_plan'")
+        db.get_conn().execute("UPDATE documents SET doc_type='other' WHERE drive_file_id='technical_specs'")
+        self.assertEqual(details(), {"es finishes_list"})
+
     def test_only_current_operator_confirmation_is_exact(self):
         _make_dev("pin")
         db.record_change_event("location_saved", "info", "operations", "Confirmed",

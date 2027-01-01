@@ -86,8 +86,9 @@ class OfflineDocumentTypeAuditTest(unittest.TestCase):
         )
         self.assertEqual(
             extract_info.get_extraction("audit-dev", "payment")["doc_type"],
-            "financing_plan",
+            "price_list",
         )
+        self.assertEqual(len(audit_document_types.audit()["review"]), 1)
 
     def test_explicit_price_list_with_missing_range_is_review_only(self):
         text_path = self.storage / "uncertain.txt"

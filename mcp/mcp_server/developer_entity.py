@@ -27,7 +27,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-from . import db, developer
+from . import db, developer, document_reads
 
 # Descriptors that do not identify a company. They are removed before two
 # spellings are compared, so "SIMCA" and "SIMCA Desarrollos" are one developer
@@ -201,6 +201,29 @@ def _clean_name(value: Any) -> str | None:
     return name
 
 
+def _source_key(slug, fid, role):
+    doc = db.get_document_by_drive_id(slug, fid)
+    if (doc and doc.get("publicly_shareable") and doc.get("relevance") != "mismatch"
+            and (doc.get("doc_type_override") or doc["doc_type"]) == role):
+        return document_reads.key(doc)
+
+
+def current_link(slug):
+    """Retain old attribution rows for audit, but withhold unproven links."""
+    link = db.get_development_developer(slug)
+    if not link or link["evidence_kind"] != "developer_cv":
+        return link
+    try:
+        evidence = json.loads(link["evidence_json"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(evidence, dict):
+        return None
+    content = evidence.get("content_key")
+    if content and content == _source_key(slug, evidence.get("drive_file_id"), evidence.get("doc_type")):
+        return link
+
+
 def name_from_extractions(slug: str) -> tuple[str, dict] | None:
     """The developer a development's own documents state, with its evidence.
 
@@ -210,7 +233,11 @@ def name_from_extractions(slug: str) -> tuple[str, dict] | None:
     while both describe one company.
     """
     rows = db.get_conn().execute(
-        "SELECT doc_type, data FROM extracted WHERE dev_slug=?", (slug,)
+        """SELECT e.doc_type, e.drive_file_id, e.data FROM extracted e
+           JOIN documents d USING (dev_slug,drive_file_id)
+           WHERE e.dev_slug=? AND d.publicly_shareable=1 AND coalesce(d.relevance,'')!='mismatch'
+             AND e.doc_type=coalesce(nullif(d.doc_type_override,''),d.doc_type)
+             AND e.document_hash=coalesce(nullif(d.md5,''),nullif(d.modified_time,''))""", (slug,)
     ).fetchall()
     best: tuple[str, dict] | None = None
     for row in rows:
@@ -225,6 +252,8 @@ def name_from_extractions(slug: str) -> tuple[str, dict] | None:
             continue
         evidence = {
             "source": "extraction",
+            "drive_file_id": row["drive_file_id"],
+            "content_key": _source_key(slug, row["drive_file_id"], row["doc_type"]),
             "doc_type": row["doc_type"],
             "prompt_field": "developer_name",
             "as_stated": name,
@@ -245,24 +274,27 @@ def name_from_cv_reads(slug: str) -> tuple[str, dict] | None:
     attribute a development, which is why 105 developments with a named CV had no
     developer on their listing.
     """
-    import json as _json
     rows = db.get_conn().execute(
-        "SELECT document_name, payload_json FROM developer_cv_reads WHERE dev_slug=?",
+        "SELECT drive_file_id, document_name, payload_json FROM developer_cv_reads WHERE dev_slug=?",
         (slug,),
     ).fetchall()
     best: tuple[str, dict] | None = None
     for row in rows:
         try:
-            payload = _json.loads(row["payload_json"] or "{}")
+            payload = json.loads(row["payload_json"] or "{}")
         except (TypeError, ValueError):
             continue
-        if not isinstance(payload, Mapping):
+        if (not isinstance(payload, Mapping) or not payload.get("content_key")
+                or payload["content_key"] != _source_key(slug, row["drive_file_id"], "developer_profile")):
             continue
         name = _clean_name(payload.get("company_name"))
         if not name:
             continue
         evidence = {
             "source": "developer_cv",
+            "doc_type": "developer_profile",
+            "drive_file_id": row["drive_file_id"],
+            "content_key": payload["content_key"],
             "document": row["document_name"],
             "prompt_field": "company_name",
             "as_stated": name,
@@ -311,6 +343,9 @@ def rebuild_from_cv_reads(*, apply: bool = False, logger=print) -> dict:
              if d.get("normalized_name") and d.get("name")}
     for read in reads:
         payload = read.get("payload") or {}
+        if (not payload.get("content_key") or payload["content_key"] != _source_key(
+                read["dev_slug"], read["drive_file_id"], "developer_profile")):
+            continue
         name = _clean_name(payload.get("company_name"))
         if not name:
             continue
@@ -325,6 +360,8 @@ def rebuild_from_cv_reads(*, apply: bool = False, logger=print) -> dict:
             "key": key,
             "evidence": {
                 "source": "developer_cv",
+                "drive_file_id": read["drive_file_id"],
+                "content_key": payload["content_key"],
                 "document": read.get("document_name"),
                 "dev_slug": read.get("dev_slug"),
                 "years_experience": payload.get("years_experience"),
@@ -371,6 +408,7 @@ def rebuild(*, apply: bool = False, logger=print) -> dict:
     """
     slugs = [str(row["slug"]) for row in db.get_conn().execute("SELECT slug FROM developments")]
     found: dict[str, dict] = {}
+    evidence_by_slug = {}
     attributed: dict[str, str] = {}
     missing: list[str] = []
 
@@ -380,6 +418,7 @@ def rebuild(*, apply: bool = False, logger=print) -> dict:
             missing.append(slug)
             continue
         attributed[slug] = record["key"]
+        evidence_by_slug[slug] = record["evidence"]
         existing = found.get(record["key"])
         # Keep the most specific spelling as the canonical name.
         if existing is None or len(record["name"]) > len(existing["name"]):
@@ -399,8 +438,8 @@ def rebuild(*, apply: bool = False, logger=print) -> dict:
         # Persist the attribution, not just the entities. Without this a developer
         # proven from a CV existed as a row and never reached the development, so
         # the listing payload the consumers read carried no developer at all —
-        # 102 developments were affected. A development whose documents no longer
-        # name anyone has its link removed rather than keeping a stale one.
+        # 102 developments were affected. Keep historical links for audit;
+        # current_link checks the development's own evidence at projection.
         entity_slug = {}
         for developer in db.list_developers():
             if developer.get("normalized_name"):
@@ -414,14 +453,8 @@ def rebuild(*, apply: bool = False, logger=print) -> dict:
                 slug,
                 developer_slug=target,
                 evidence_kind="developer_cv",
-                evidence={
-                    "developer": record.get("name"),
-                    "document": (record.get("evidence") or {}).get("document"),
-                    "source": (record.get("evidence") or {}).get("source"),
-                },
+                evidence=dict(evidence_by_slug[slug], developer=record.get("name")),
             )
-        for slug in missing:
-            db.clear_development_developer(slug)
     return {
         "developments": len(slugs),
         "named": len(attributed),

@@ -10,10 +10,11 @@ Builds the payload for the MCP server's get_development_data tool:
 """
 import logging
 import re
+import sqlite3
 from pathlib import Path
 
-from . import classifier, config, db, developer, facts, links
-from . import extract_info
+from . import classifier, config, db, developer, developer_entity, facts, links
+from . import document_reads, extract_info
 from . import normalize
 from . import places
 from . import price_sqm
@@ -79,27 +80,34 @@ def _parse_price_range(price_range: str) -> tuple[float | None, float | None]:
 
 def _filter_private_source_files(slug: str, payload: dict) -> dict:
     """Remove operator-marked private files from current and pinned payloads."""
-    private_names = {
-        str(doc.get("drive_name") or "")
-        for doc in db.get_documents(slug)
-        if not doc.get("publicly_shareable", 1) and doc.get("drive_name")
-    }
-    if not private_names:
+    private = [doc for doc in db.get_documents(slug) if not doc.get("publicly_shareable", 1)]
+    if not private:
         return payload
+    private_names = {d["drive_name"] for d in private if d.get("drive_name")}
+    private_ids = {d["drive_file_id"] for d in private if d.get("drive_file_id")}
+
+    def visible(entry):
+        return (entry.get("name") not in private_names
+                and entry.get("drive_file_id") not in private_ids)
+
+    payload = dict(payload)
+    if payload.get("price_list_document") and not visible(payload["price_list_document"]):
+        payload.pop("price_list_document")
     documents = payload.get("documents")
     if isinstance(documents, dict):
+        documents = payload["documents"] = dict(documents)
         for key, entries in documents.items():
             if isinstance(entries, list):
                 documents[key] = [
                     entry for entry in entries
-                    if str(entry.get("name") or "") not in private_names
+                    if visible(entry)
                 ]
     for key in ("gallery", "construction_updates", "videos"):
         entries = payload.get(key)
         if isinstance(entries, list):
             payload[key] = [
                 entry for entry in entries
-                if str(entry.get("name") or "") not in private_names
+                if visible(entry)
             ]
     return payload
 
@@ -576,7 +584,7 @@ def effective_document_type(slug: str, doc: dict) -> str:
         )
         if filename_type in ("price_list", "financing_plan"):
             return filename_type
-        extraction = extract_info.get_extraction(slug, doc.get("drive_file_id"))
+        extraction = document_reads.matching_extraction(dict(doc, dev_slug=slug))
         data = extraction.get("data") if extraction else None
         text = ""
         text_path = doc.get("text_path")
@@ -762,9 +770,35 @@ CURRENT_PRICE_KEYS = (
 )
 
 
+def _current_property_details(documents, extractions):
+    """Collect quoted bilingual facts from all current public property sources."""
+    rows = {e.get("drive_file_id"): e for e in extractions}
+    details = {}
+    for doc in sorted(documents, key=lambda d: d.get("modified_time") or "", reverse=True):
+        role = doc.get("doc_type_override") or doc.get("doc_type")
+        row = rows.get(doc.get("drive_file_id"))
+        if (role not in ("brochure", "technical_specs", "finishes_list", "master_plan")
+                or not doc.get("publicly_shareable", 1)
+                or doc.get("is_real_estate") == 0
+                or (doc.get("relevance") or "listing") != "listing"
+                or not row or row.get("doc_type") != role or not document_reads.version(doc)
+                or row.get("document_hash") != document_reads.version(doc)):
+            continue
+        for item in row["data"].get("property_details") or []:
+            if (not isinstance(item, dict) or not isinstance(item.get("source_quote"), str)
+                    or not item["source_quote"].strip()):
+                continue
+            identity = tuple(item.get(k) for k in ("kind", "en", "es"))
+            if all(isinstance(s, str) and s.strip() for s in identity):
+                details.setdefault(identity, item)
+    return list(details.values())
+
+
 def _current_brochure(documents, extractions):
     """Use only the latest brochure version. A tie must agree on the ask."""
-    docs = [d for d in documents if d.get("doc_type") == "brochure"]
+    docs = [d for d in documents if (d.get("doc_type_override") or d.get("doc_type")) == "brochure"
+            and d.get("is_real_estate") != 0
+            and d.get("publicly_shareable", 1) and (d.get("relevance") or "listing") == "listing"]
     if not docs:
         return {}
     latest = max(d.get("modified_time") or "" for d in docs)
@@ -774,7 +808,8 @@ def _current_brochure(documents, extractions):
         if (doc.get("modified_time") or "") != latest:
             continue
         row = readings.get(doc.get("drive_file_id"))
-        if not row or not doc.get("md5") or doc["md5"] != row.get("document_hash"):
+        if (not row or row.get("doc_type", "brochure") != "brochure"
+                or not document_reads.version(doc) or document_reads.version(doc) != row.get("document_hash")):
             return {}
         rows.append(row)
     asks = [(row["data"].get("resale_ask") or {}) for row in rows]
@@ -783,7 +818,7 @@ def _current_brochure(documents, extractions):
     return rows[0]
 
 
-def with_current_price(dev: dict, payload: dict) -> dict:
+def with_current_price(dev: dict, payload: dict, *, draft=None) -> dict:
     """The payload with today's price fact in place of the one it was frozen with.
 
     A publication freezes the facts it approved, but the price is a present-tense
@@ -807,12 +842,15 @@ def with_current_price(dev: dict, payload: dict) -> dict:
     subject_kind = str(structured.get("subject_kind")
                        or db.subject_identity(dev).get("subject_kind")
                        or "development")
-    if subject_kind == "unit" and not _operator_resale_status(dev):
+    approved = structured.get("price") or {}
+    if subject_kind == "unit" and (not _operator_resale_status(dev) or (
+            approved.get("source_kind") == "operator" and approved.get("scope") == "unit")):
         return payload
     from . import wix_content
     if wix_content.is_rental_listing(dev, structured):
         return payload
-    draft = build_payload(dev, include_published=False)
+    if draft is None:
+        draft = build_payload(dev, include_published=False)
     draft_structured = draft.get("structured") if isinstance(draft.get("structured"), dict) else {}
     result = dict(payload)
     merged = dict(structured)
@@ -821,7 +859,71 @@ def with_current_price(dev: dict, payload: dict) -> dict:
             merged[key] = draft_structured[key]
         else:
             merged.pop(key, None)
+    price = merged.get("price") or {}
+    if price.get("source_kind") == "operator" and (
+            subject_kind != "unit" or price.get("scope") != "unit"):
+        # A manual development range cannot replace a missing current list.
+        merged.update(price=None, price_range=None, price_observations=[],
+                      price_reason="no current price list")
+        price = {}
+    merged.update(price_source=price.get("source_kind") or "none",
+                  price_as_of=str(price.get("observed_at") or "")[:10] or None,
+                  price_source_document_id=price.get("source_id"))
+    merged.pop("price_usd_range_display", None)
     result["structured"] = merged
+    result["price_per_sqm"] = draft.get("price_per_sqm") or {}
+    # A pinned URL can now point at an older sheet or a different source.
+    # Only project the current price's own public document from the draft.
+    if price.get("source_kind") == "price_list" and price.get("source_id"):
+        result["price_list_document"] = next((
+            dict(doc) for doc in (draft.get("documents") or {}).get("primary") or []
+            if doc.get("type") in ("price_list", "availability_map")
+            and doc.get("drive_file_id") == price["source_id"]
+        ), None)
+    else:
+        result.pop("price_list_document", None)
+    development = result["development"] = dict(result.get("development") or {})
+    if merged.get("price_range") or "price_range" in development:
+        development["price_range"] = merged.get("price_range") or None
+    if price.get("amount_min") is None and "price_history" in development:
+        development["price_history"] = {}
+    return result
+
+
+def current_sale_payload(dev: dict, payload: dict, state: dict, *, draft=None) -> dict:
+    """Keep every public price projection in sync without modifying the revision."""
+    from . import freshness
+
+    current = with_current_price(dev, payload, draft=draft)
+    structured = dict(current.get("structured") or {})
+    development = dict(current.get("development") or {})
+    result = {**current, "structured": structured, "development": development}
+    price = structured.get("price") or {}
+    expired = state["state"] == freshness.EXPIRED
+    if expired or price.get("amount_min") is None:
+        price = {}
+        structured.update(price=None, price_range=None, price_usd_range_display=None,
+                          currency=None, currency_source=None, price_observations=[],
+                          price_rejected=[])
+        if expired:
+            structured["price_reason"] = ("source_expired_not_shared"
+                if state.get("source_state") in ("stale", "unreachable") else "undated_source")
+        result["price_per_sqm"] = {}
+        result.pop("price_list_document", None)
+        structured["investment_metrics"] = []
+        for group in (structured, development, result):
+            for key in ("available_units", "sales_progress", "inventory", "availability",
+                        "sold_percentage", "price_by_typology", "market_comparison"):
+                group.pop(key, None)
+        development["price_history"] = {}
+    structured.update(price_source=price.get("source_kind") or "none",
+                      price_source_document_id=price.get("source_id"),
+                      price_as_of=str(price.get("observed_at") or "")[:10] or None)
+    development["price_range"] = structured.get("price_range")
+    if isinstance(result.get("typed_facts"), dict):
+        typed = facts.structured_price(structured, subject_kind=structured.get("subject_kind"))
+        result["typed_facts"] = {**result["typed_facts"], "price": typed,
+                                 "price_status": typed.get("status")}
     return result
 
 
@@ -843,7 +945,8 @@ def _apply_price_history(slug: str, payload: dict) -> dict:
     if not isinstance(development, dict):
         return payload
     result = dict(payload)
-    result["development"] = {**development, "price_history": _price_history(slug)}
+    withdrawn = (payload.get("structured") or {}).get("price_source") == "none"
+    result["development"] = {**development, "price_history": {} if withdrawn else _price_history(slug)}
     return result
 
 
@@ -940,21 +1043,20 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     if include_published and lead_id is None:
         try:
             published = db.get_latest_publication_revision(dev["slug"], "mcp")
-            if published and isinstance(published.get("payload"), dict):
-                payload = {
-                    key: value for key, value in published["payload"].items()
-                    if key != "_source_manifest"
-                }
-                return _filter_private_source_files(
-                    dev["slug"],
-                    _apply_price_history(
-                        dev["slug"], _apply_sale_class(dev["slug"], payload),
-                    ),
-                )
-        except Exception:
+        except sqlite3.OperationalError as exc:
             # The publication tables are additive; a legacy process may call
             # the catalog before the migration has run.
-            pass
+            if "no such table" not in str(exc):
+                raise
+            published = None
+        if published and isinstance(published.get("payload"), dict):
+            from . import freshness, wix_content
+            payload = {k: v for k, v in published["payload"].items() if k != "_source_manifest"}
+            if "structured" in payload and not wix_content.is_rental_listing(dev, payload["structured"]):
+                payload = current_sale_payload(dev, payload, freshness.state_for(dev["slug"]))
+            return _filter_private_source_files(
+                dev["slug"], _apply_price_history(
+                    dev["slug"], _apply_sale_class(dev["slug"], payload)))
         if require_published:
             raise DevelopmentNotPublished(dev["slug"])
     elif require_published:
@@ -999,6 +1101,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         for d in by_type.get(t, []):
             primary_docs.append({
                 "type": t,
+                "drive_file_id": d.get("drive_file_id"),
                 "label": _doc_label(d),
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
@@ -1011,6 +1114,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     for d in by_type.get("other", []):
         other_docs.append({
             "type": "other",
+            "drive_file_id": d.get("drive_file_id"),
             "label": "Other Document",
             "name": d.get("drive_name"),
             "url": links.make_document_url(d["local_path"], lead_id),
@@ -1025,6 +1129,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         for d in by_type.get(t, []):
             secondary_docs.append({
                 "type": t,
+                "drive_file_id": d.get("drive_file_id"),
                 "label": _doc_label(d),
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
@@ -1059,6 +1164,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         fresh_tag = d.get("fresh_tag")
         if fresh_tag == "construction":
             construction_updates.append({
+                "drive_file_id": d.get("drive_file_id"),
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
                 "caption": d.get("caption"),
@@ -1067,6 +1173,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             })
         elif is_marketing_image(d):
             gallery_candidates.append({
+                "drive_file_id": d.get("drive_file_id"),
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
                 "caption": d.get("caption"),
@@ -1098,6 +1205,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     for d in videos:
         if d.get("doc_type") == "video_tour":
             video_list.append({
+                "drive_file_id": d.get("drive_file_id"),
                 "name": d.get("drive_name"),
                 "url": links.make_document_url(d["local_path"], lead_id),
                 "size_bytes": d.get("size_bytes"),
@@ -1138,20 +1246,17 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         developer.explicit_developer_name(dev)
         or structured.get("developer_name")
     )
-    # The slug is attached whenever a link exists, even when the name came from an
-    # extraction field: the two are different facts and a consumer that links to a
-    # developer page needs the identity, not the spelling.
+    # Never attach a different company's slug to an explicit developer name.
     developer_record = None
-    link = db.get_development_developer(dev["slug"])
-    if link and not public_developer:
-        entity = db.get_developer_entity(link["developer_slug"]) \
-            if hasattr(db, "get_developer_entity") else None
-        name = (entity or {}).get("name")
-        if not name:
-            name = next((d.get("name") for d in db.list_developers()
-                         if d.get("slug") == link["developer_slug"]), None)
-        if name:
-            public_developer = name
+    link = developer_entity.current_link(dev["slug"])
+    if link:
+        entity = db.get_conn().execute("SELECT name FROM developers WHERE slug=?",
+                                       (link["developer_slug"],)).fetchone()
+        if not entity or (public_developer and not developer_entity.same_developer(
+                entity["name"], public_developer)):
+            link = None
+        else:
+            public_developer = public_developer or entity["name"]
     if link:
         developer_record = {
             "name": public_developer,
@@ -1238,8 +1343,12 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "unclassified": len(other_docs),
         },
     }
-    return _apply_withholdings(slug, payload, dev=dev,
-                               withheld=withheld_groups)
+    payload = _apply_withholdings(slug, payload, dev=dev, withheld=withheld_groups)
+    if include_published and lead_id is None:
+        from . import freshness, wix_content
+        if not wix_content.is_rental_listing(dev, payload["structured"]):
+            return current_sale_payload(dev, payload, freshness.state_for(slug), draft=payload)
+    return payload
 
 
 # ── Candidate = approved base + evidence-backed deltas (§3a 6.3) ───────────
@@ -1615,11 +1724,7 @@ def _build_structured(slug: str, documents: list[dict],
     # (its recorded `document_hash` differs from the document's current md5) is
     # never used to compose facts: a later re-ingest of changed content is new
     # evidence, not a silent rewrite of the facts that fed an approved revision.
-    # A pre-S6 row has a NULL hash; it is not known to be stale and stays usable.
-    md5_by_file_id = {
-        str(doc.get("drive_file_id")): doc.get("md5")
-        for doc in documents if doc.get("drive_file_id")
-    }
+    # A legacy NULL hash cannot establish which version supplied a fact.
     extraction_by_file_id = {
         str(e.get("drive_file_id")): e for e in extractions if e.get("drive_file_id")
     }
@@ -1644,14 +1749,11 @@ def _build_structured(slug: str, documents: list[dict],
                 "detail": "the document has not been extracted",
             })
             continue
-        stored_hash = extraction.get("document_hash")
-        current_hash = md5_by_file_id.get(file_id)
-        if stored_hash and current_hash and str(stored_hash) != str(current_hash):
+        if not document_reads.matches(document, extraction):
             stale_file_ids.add(file_id)
             evidence_gaps.append({
                 "document_id": file_id, "name": name, "gap": "stale_extraction",
-                "detail": ("the extraction was produced from a different document "
-                           "version"),
+                "detail": "the reading lacks a matching source version or category",
             })
     if stale_file_ids:
         extractions = [
@@ -1740,11 +1842,8 @@ def _build_structured(slug: str, documents: list[dict],
     # Scope needs the document's own unit-type list, and content identity needs
     # its hash, so build both lookups once for the evidence collection below.
     unit_types_by_file_id = {}
-    hash_by_file_id = {}
-    for document in documents:
-        file_id = str(document.get("drive_file_id") or "")
-        if file_id:
-            hash_by_file_id[file_id] = document.get("md5")
+    hash_by_file_id = {str(d["drive_file_id"]): document_reads.version(d)
+                       for d in documents if d.get("drive_file_id")}
     for extraction in extractions:
         file_id = str(extraction.get("drive_file_id") or "")
         data = extraction.get("data") if isinstance(extraction.get("data"), dict) else {}
@@ -2098,7 +2197,9 @@ def _build_structured(slug: str, documents: list[dict],
     current_price = current.get("price") or {}
     low = current_price.get("min_price")
     high = current_price.get("max_price")
-    if low is not None or high is not None:
+    explicit_resale = _operator_resale_status(development_row)
+    explicit_resale_development = explicit_resale and subject_kind != "unit"
+    if (low is not None or high is not None) and not explicit_resale_development:
         low = low if low is not None else high
         high = high if high is not None else low
         newest_group = (current.get("groups") or [{}])[0]
@@ -2121,10 +2222,9 @@ def _build_structured(slug: str, documents: list[dict],
     reading = _current_brochure(documents, brochure_exts)
     read_data = reading.get("data") or {}
     ask = read_data.get("resale_ask")
-    if (ask and _operator_resale_status(development_row) and not current.get("blocked")
+    if (ask and explicit_resale
             and _modified(reading)
-            and not read_data.get("listing_type_conflict")
-            and (subject_kind == "unit" or (low is None and high is None and not current.get("groups")))):
+            and not read_data.get("listing_type_conflict")):
         from . import freshness
         if freshness.state_for(slug)["state"] != freshness.EXPIRED:
             file_id = reading["drive_file_id"]
@@ -2142,7 +2242,8 @@ def _build_structured(slug: str, documents: list[dict],
     # project-level figure instead of being deleted by it; on a development it
     # stays a last-resort observation (an extracted price always wins).
     operator_price = str(development_row.get("price_range") or "").strip()
-    if development_row.get("source") == "manual" and operator_price:
+    if (development_row.get("source") == "manual" and operator_price
+            and not explicit_resale_development):
         operator_scope = "unit" if subject_kind == "unit" else "development"
         _price_observation(
             operator_price,
@@ -2499,7 +2600,7 @@ def _build_structured(slug: str, documents: list[dict],
         # text (None when the subject may not state a price), never an
         # independent computation.
         "price": price_fact or None,
-        "property_details": read_data.get("property_details") or [],
+        "property_details": _current_property_details(documents, extractions),
         "price_range": price_range,
         "currency": currency,
         "currency_source": currency_source,
