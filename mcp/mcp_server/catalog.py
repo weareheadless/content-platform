@@ -2212,7 +2212,9 @@ def _build_structured(slug: str, documents: list[dict],
         # The string is a rendering of the stored figures, not the source of
         # them: the resolver reads its amounts and typed shape, and the currency
         # is the list's own field (evidence `model`, the reader of the sheet).
-        raw = f"{float(low):,.0f} - {float(high):,.0f} {list_currency or ''}".strip()
+        low_text = f"{low:,.2f}".removesuffix(".00")
+        high_text = f"{high:,.2f}".removesuffix(".00")
+        raw = f"{low_text} - {high_text} {list_currency or ''}".strip()
         _price_observation(
             raw,
             source_kind="price_list",

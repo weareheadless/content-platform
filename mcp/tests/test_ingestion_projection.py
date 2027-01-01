@@ -97,7 +97,8 @@ def _add_extracted_doc(slug: str, file_id: str = "price-1") -> None:
     conn.commit()
 
 
-def _add_price(slug: str, file_id: str = "price-1", *, currency_basis="printed") -> None:
+def _add_price(slug: str, file_id: str = "price-1", *, currency_basis="printed",
+               max_price=480000) -> None:
     price_sqm.store_price_sqm(
         slug,
         file_id,
@@ -109,7 +110,7 @@ def _add_price(slug: str, file_id: str = "price-1", *, currency_basis="printed")
             "reader": f"price-sqm@{price_sqm.PRICE_READER_VERSION}",
             "units": [
                 ["A-101", "2_bed", 250000, 62.0, "disponible"],
-                ["A-102", "3_bed", 480000, 138.0, "disponible"],
+                ["A-102", "3_bed", max_price, 138.0, "disponible"],
                 ["A-103", "2_bed", 300000, 95.0, "vendido"],
             ],
         },
@@ -209,12 +210,13 @@ class IngestionProjectionTests(unittest.TestCase):
         slug = "inferred-currency"
         _make_dev(slug)
         _add_extracted_doc(slug)
-        _add_price(slug, currency_basis="inferred")
+        _add_price(slug, currency_basis="inferred", max_price=480000.29)
         price = catalog.build_payload(db.get_development(slug), include_published=False)["structured"]["price"]
         self.assertEqual(price["currency"], "USD")
         self.assertEqual(price["currency_source"], "inferred")
         self.assertEqual(price["status"], "currency_unknown")
         self.assertFalse(price["currency_explicit"])
+        self.assertEqual(price["amount_max"], 480000.29)
 
     def test_detail_sources_must_be_current_public_and_same_role(self):
         from mcp_server import extract_info
