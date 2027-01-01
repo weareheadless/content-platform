@@ -241,6 +241,20 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   levels. Two isolated replays kept those design facts at p.11 without an
   accounting change; the draft stayed held. The parent brochure's claims
   cannot establish child-project features or unit availability.
+  Three checksum-matched Origin technical sheets have no printed area totals
+  or project branding. The 401 and 808 filenames do not make the adjoining
+  402 and 809 boundary labels their subject. The companion level-7 diagram
+  identifies 808 and 814, but does not establish project attribution, area,
+  price or availability.
+  Alux 33's checksum-matched brochure p.10 uses a cropped pool render from
+  the held original. That corroborates the depicted design, not construction
+  or availability. In isolation a listing verdict alone restored two
+  unquoted legacy image amenities (`pool`, `terrace`). A second diagnostic
+  classified the old reading as vision-only, not the asset itself: two
+  passes excluded the unquoted amenities without changing price, gallery
+  order or accounting. Investigate the legacy reading provenance before
+  promoting the verdict. The unbranded Central Condo Living coworking render
+  remains held; no direct corroboration was found.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.
