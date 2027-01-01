@@ -182,6 +182,8 @@ class IngestionProjectionTests(unittest.TestCase):
         ask = projected()
         self.assertEqual((ask["shape"], ask["amount_min"], ask["amount_max"],
                           ask["source_kind"]), ("exact", 310000, 310000, "brochure"))
+        self.assertEqual(ask["scope"], "unit")
+        self.assertEqual(ask["currency_source"], "stated_in_text")
 
     def test_detail_sources_must_be_current_public_and_same_role(self):
         from mcp_server import extract_info

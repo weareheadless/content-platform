@@ -2132,9 +2132,9 @@ def _build_structured(slug: str, documents: list[dict],
                            scope: str = "development") -> dict | None:
         """One typed price observation, with the scope its source states.
 
-        A document's own sheet prices the development (a typology price is still
-        not one unit's asking price); only an operator's entry on a unit row is
-        evidence *about that unit*. The currency provenance is unchanged: an
+        A development sheet prices the project. An operator's unit entry or a
+        verified brochure ask can price an individual home. Currency provenance
+        follows the source: an
         extraction's currency is `model`, a currency token in the text is
         `stated_in_text`, and an operator's token is `operator`.
         """
@@ -2230,9 +2230,9 @@ def _build_structured(slug: str, documents: list[dict],
             file_id = reading["drive_file_id"]
             observation = _price_observation(
                 f"{ask['amount']:,} {ask['currency']}", source_kind="brochure",
-                data={"currency": ask["currency"], "listing_type": "Resale"},
-                document_name=document_names.get(file_id), file_id=file_id,
-                observed_at=_modified(reading)[:10], scope=subject_kind)
+                 data={"listing_type": "Resale"},
+                 document_name=document_names.get(file_id), file_id=file_id,
+                 observed_at=_modified(reading)[:10], scope="unit")
             if observation:
                 observation.update(source_quote=ask["source_quote"],
                                    document_hash=reading["document_hash"])

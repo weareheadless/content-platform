@@ -1086,6 +1086,13 @@ def _price_scope_reason(observation: dict, subject_kind: str) -> str | None:
                                                _PRICE_SCOPES_FOR_SUBJECT["development"])
     if not scope or scope == SCOPE_UNKNOWN:
         return "scope_unknown"
+    # Some standalone resales are stored on legacy development rows. The
+    # exact, version-backed brochure ask still describes one home.
+    if (subject_kind == "development" and scope == "unit"
+            and observation.get("source_kind") == "brochure"
+            and observation.get("shape") == "exact"
+            and observation.get("source_quote") and observation.get("document_hash")):
+        return None
     if scope not in compatible:
         return "subject_scope_mismatch"
     return None
