@@ -1,6 +1,7 @@
 """Reservations, interruption and replay against isolated SQLite connections."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -48,6 +49,12 @@ class DocumentReadTests(unittest.TestCase):
         db.upsert_document(doc)
         return doc
 
+    def test_caption_preview_excludes_held_images(self):
+        photo = dict(mime_type="image/jpeg", publicly_shareable=1)
+        self.assertTrue(sync.needs_image_caption(photo))
+        for hold in (dict(relevance=" Review "), dict(relevance="mismatch"), dict(publicly_shareable=0)):
+            self.assertFalse(sync.needs_image_caption(dict(photo, **hold)))
+
     def test_interrupted_photo_review_blocks_copy_and_reclassified_source(self):
         from mcp_server import drip_vision
         path = self.root / "test.jpg"
@@ -66,6 +73,58 @@ class DocumentReadTests(unittest.TestCase):
                 self.assertIs(drip_vision.process(doc), False)
             reader.assert_called_once()
         self.assertFalse(reads.reserve(self.doc("renamed", "original")))
+
+    def test_prior_photo_derivative_protects_reclassified_source_alias(self):
+        path = self.root / "alias.jpg"
+        path.write_bytes(b"isolated image")
+
+        def photo(fid, original):
+            doc = self.doc(fid, original, "photo")
+            db.upsert_document(dict(doc, local_path=str(path), mime_type="image/jpeg",
+                                    is_real_estate=0))
+            return db.get_document_by_drive_id("dev", fid)
+
+        first = photo("first", "original-a")
+        self.assertTrue(reads.reserve_photo(first, "derivative-paid"))
+        reclassified = photo("reclassified", "original-b")
+        self.assertFalse(reads.reserve_photo(reclassified, "derivative-paid"))
+        self.assertTrue(reads.requested(self.conn, reclassified))
+        self.assertFalse(reads.reserve(self.doc("ordinary-copy", "original-b")))
+
+        photo("uncertain-source", "original-c")
+        db.record_model_call(purpose="drip_vision", ref="derivative-uncertain", ok=0)
+        uncertain_copy = photo("uncertain-copy", "original-d")
+        self.assertFalse(reads.reserve_photo(uncertain_copy, "derivative-uncertain"))
+        self.assertTrue(reads.requested(self.conn, uncertain_copy))
+        self.assertFalse(reads.reserve(self.doc("ordinary-uncertain", "original-d")))
+
+        new_bytes = photo("new-bytes", "original-e")
+        self.assertTrue(reads.reserve_photo(new_bytes, "derivative-new"))
+
+    def test_racing_photo_aliases_share_one_derivative_reservation(self):
+        path = self.root / "racing.jpg"
+        path.write_bytes(b"isolated image")
+        docs = []
+        for fid, original in (("race-a", "original-a"), ("race-b", "original-b")):
+            doc = self.doc(fid, original, "photo")
+            db.upsert_document(dict(doc, local_path=str(path), mime_type="image/jpeg",
+                                    is_real_estate=0))
+            docs.append(db.get_document_by_drive_id("dev", fid))
+
+        barrier = threading.Barrier(2)
+
+        def reserve(doc):
+            self.local.conn = self.connect()
+            try:
+                barrier.wait(timeout=5)
+                return reads.reserve_photo(doc, "shared-derivative")
+            finally:
+                self.local.conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(reserve, docs)), 1)
+        for doc in docs:
+            self.assertTrue(reads.requested(self.conn, doc))
 
     def test_photo_cache_replays_after_source_projection_loss(self):
         from PIL import Image
@@ -86,10 +145,40 @@ class DocumentReadTests(unittest.TestCase):
              patch.object(drip_vision, "read_image", side_effect=fake) as reader:
             drip_vision.observe(doc, {})
             with self.conn:
+                self.conn.execute("DELETE FROM document_read_requests")
+            drip_vision.process(doc)
+            self.assertTrue(reads.requested(self.conn, doc))
+            with self.conn:
                 self.conn.execute("DELETE FROM drip_image_sources")
             drip_vision.observe(doc, {})
             reader.assert_called_once()
             self.assertEqual(self.conn.execute("SELECT count(*) FROM drip_image_sources").fetchone()[0], 1)
+
+    def test_cached_photo_reuse_protects_alias_after_projection_removal(self):
+        from PIL import Image
+        from mcp_server import drip_vision
+        path = self.root / "cached-alias.jpg"
+        Image.new("RGB", (8, 8), color="blue").save(path)
+
+        def photo(fid, original):
+            doc = self.doc(fid, original, "photo")
+            db.upsert_document(dict(doc, local_path=str(path), mime_type="image/jpeg",
+                                    is_real_estate=0))
+            return db.get_document_by_drive_id("dev", fid)
+
+        result = dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                      category="other", is_real_estate=False,
+                      caption={"en": "Fixture photo"})
+        with patch.object(config, "STORAGE_DIR", self.root), \
+                patch.object(drip_vision, "guard_processing"), \
+                patch.object(drip_vision, "read_image", return_value=result) as reader:
+            drip_vision.observe(photo("first", "original-a"), {})
+            drip_vision.observe(photo("reclassified", "original-b"), {})
+            self.assertEqual(reader.call_count, 1)
+            self.conn.execute("DELETE FROM drip_image_sources")
+            self.conn.commit()
+            self.assertFalse(reads.reserve(self.doc("ordinary-copy", "original-b")))
+            reader.assert_called_once()
 
     def test_committed_before_interruption_and_operator_job_idempotent(self):
         doc = self.doc()

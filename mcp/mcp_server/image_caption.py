@@ -10,6 +10,7 @@ metadata about what each photo shows (e.g. "master bedroom", "rooftop pool",
 Captions are stored in the `documents.caption` column and surfaced in the
 gallery payload so the LLM can describe images to the user.
 """
+import hashlib
 import json
 import logging
 import re
@@ -81,44 +82,18 @@ CLASSIFY_IMAGE_PROMPT = (
 
 
 def _vision_json(messages: list) -> dict | None:
-    """Call the vision model for a small JSON answer, with budget escalation.
-
-    The Entrim vision model (Qwen3.8-27B) is a reasoning model that burns its
-    output budget on chain-of-thought — with a small max_tokens it hits
-    finish='length' with EMPTY content (the JSON never appears). We use a high
-    floor (IMAGE_CAPTION_MAX_TOKENS, 8000 by default) and escalate 2x on
-    empty+length, so captions never silently fail just because the model
-    reasoned too long (and larger/denser images get margin).
-    """
-    for budget in (config.IMAGE_CAPTION_MAX_TOKENS,
-                   config.IMAGE_CAPTION_MAX_TOKENS * 2):
-        try:
-            content, finish = extractor.chat_completion(
-                messages=messages,
-                model=config.IMAGE_CAPTION_MODEL,
-                max_tokens=budget,
-                response_format={"type": "json_object"},
-                timeout=180,
-                api_key=config.VISION_API_KEY,
-                base_url=config.VISION_BASE_URL,
-            )
-            if not content:
-                if finish == "length":
-                    # Reasoning overflow — retry with a bigger budget.
-                    log.warning(
-                        f"caption vision returned empty (finish=length), "
-                        f"retrying with budget {budget * 2}"
-                    )
-                    continue
-                return None
-            return json.loads(content)
-        except json.JSONDecodeError:
-            log.warning("caption vision returned malformed JSON — retrying")
-            continue
-        except Exception as e:
-            log.warning(f"caption vision call failed: {e}")
-            return None
-    return None
+    """Ask once; an incomplete or malformed answer may already be billed."""
+    try:
+        content, finish = extractor.chat_completion(
+            messages=messages, model=config.IMAGE_CAPTION_MODEL,
+            api_key=config.VISION_API_KEY, base_url=config.VISION_BASE_URL,
+            response_format={"type": "json_object"}, timeout=180,
+        )
+        row = json.loads(content) if content and finish != "length" else None
+        return row if isinstance(row, dict) else None
+    except Exception as exc:
+        log.warning("caption vision call failed: %s", exc)
+        return None
 
 
 def caption_image(image_path: Path) -> dict | None:
@@ -163,7 +138,7 @@ def caption_image(image_path: Path) -> dict | None:
         return None
 
 
-def classify_image(image_path: Path) -> dict | None:
+def classify_image(image_path: Path, *, raw=None) -> dict | None:
     """Classify an image via the vision model — tells us what it actually is.
 
     Returns the image's category (construction, showroom, interior, etc.),
@@ -190,7 +165,8 @@ def classify_image(image_path: Path) -> dict | None:
         return None
 
     try:
-        url = image_data_url.data_url_for_path(image_path)
+        url = (image_data_url.data_url_for_path(image_path) if raw is None
+               else image_data_url.data_url_for_bytes(raw, source=str(image_path)))
     except Exception as e:
         log.warning(f"Image classification skipped for {image_path.name}: {e}")
         return None
@@ -219,6 +195,25 @@ def classify_image(image_path: Path) -> dict | None:
         return None
 
 
+def _classify_once(doc, *, new_folder=None):
+    from . import document_reads
+    path = Path(doc["local_path"])
+    if not config.VISION_API_KEY or not path.is_file() or not doc.get("md5"):
+        return None
+    raw = path.read_bytes()
+    if not document_reads.reserve_photo(doc, hashlib.sha256(raw).hexdigest(), new_folder=new_folder):
+        return None
+    result = classify_image(path, raw=raw)
+    if not result or not path.is_file() or path.read_bytes() != raw:
+        return None
+    if new_folder is None:
+        live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
+        if (not live or not db.public_source(live) or db.remap_pending(doc["dev_slug"])
+                or any(live[k] != doc[k] for k in ("id", "md5", "local_path"))):
+            return None
+    return result
+
+
 def caption_development_images(slug: str, *, max_images: int | None = None) -> int:
     """Caption the gallery images for a development (up to the max).
 
@@ -242,6 +237,8 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
     for doc in db.get_documents(slug):
         if captioned >= caption_limit:
             break
+        if not db.public_source(doc):
+            continue
         # Only images.
         if not doc.get("local_path") or not doc.get("local_path", "").lower().endswith(
             (".webp", ".jpg", ".jpeg", ".png")
@@ -271,7 +268,7 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
             continue
         if doc.get("caption"):
             continue
-        result = classify_image(Path(doc["local_path"]))
+        result = _classify_once(doc)
         if result:
             db.update_document_caption(
                 slug, doc["drive_file_id"], result["category"], result["caption"]
@@ -288,7 +285,8 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
     # Fallback: if any image was flagged non-real-estate (a person speaking,
     # logo, event, etc.), the folder it came from is likely the wrong one.
     # Look in OTHER folders for real property photos.
-    if flagged_non_re or any(d.get("is_real_estate") == 0 for d in db.get_documents(slug)):
+    if flagged_non_re or any(db.public_source(d) and d.get("is_real_estate") == 0
+                             for d in db.get_documents(slug)):
         added = find_better_images(slug)
         if added:
             log.info(f"[{slug}] fallback: added {added} real-estate images from other folders")
@@ -446,8 +444,13 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
             local_dir = config.STORAGE_DIR / slug / config.IMAGES_DIR_NAME / "other"
             local_path = local_dir / f"{file_id}{ext}"
             try:
+                root = dev["drive_folder_id"]
                 result = drive.download_file(f, local_path)
                 if result is None:
+                    continue
+                md5 = f.get("md5Checksum")
+                if not md5 or hashlib.md5(result.read_bytes()).hexdigest() != md5:
+                    log.warning(f"[{slug}] fallback: downloaded bytes did not match Drive md5 for {f.get('name')}")
                     continue
                 webp_path = result.with_suffix(".webp")
                 compressed = image_compressor.compress_image(result, webp_path)
@@ -455,10 +458,24 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
                     if compressed != result and result.exists():
                         result.unlink()
                     result = compressed
-                # Classify with vision — keep only real-estate images.
-                cls = classify_image(result)
+                doc = {
+                    "dev_slug": slug,
+                    "drive_file_id": file_id,
+                    "local_path": str(result),
+                    "md5": md5,
+                    "doc_type": "other",
+                    "modified_time": f.get("modifiedTime"),
+                }
+                cls = _classify_once(doc, new_folder=root)
+                if cls is None:
+                    continue
                 if not is_real_estate_image(cls):
                     log.info(f"[{slug}] fallback: rejected non-real-estate {f.get('name')} (folder '{folder}')")
+                    continue
+                current_dev = db.get_development(slug)
+                if (not current_dev or current_dev.get("drive_folder_id") != root
+                        or db.remap_pending(slug)
+                        or db.get_document_by_drive_id(slug, file_id)):
                     continue
                 db.upsert_document({
                     "dev_slug": slug,
@@ -468,7 +485,7 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
                     "doc_type": "other",
                     "mime_type": mime,
                     "size_bytes": result.stat().st_size,
-                    "md5": f.get("md5Checksum"),
+                    "md5": md5,
                     "modified_time": f.get("modifiedTime"),
                     "local_path": str(result),
                     "text_path": None,

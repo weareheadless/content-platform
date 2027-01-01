@@ -175,27 +175,42 @@ def current(doc):
                 == (doc.get("doc_type_override") or doc["doc_type"]))
 
 
-def reserve_photo(doc, digest):
+def reserve_photo(doc, digest, *, new_folder=None):
     """Protect both Drive bytes and the locally compressed image before review."""
     with reservation_lock(config.DATA_DIR / "reports" / "susi-readings"), _write() as conn:
         live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
         # Photo review establishes is_real_estate, so it starts unset or false.
-        if (not live or not doc.get("md5") or live["md5"] != doc["md5"]
-                or live["id"] != doc["id"] or live["local_path"] != doc["local_path"]
-                or not db.public_source(live) or db.remap_pending(doc["dev_slug"])
-                or known(conn, doc)):
+        if new_folder is not None:
+            dev = db.get_development(doc["dev_slug"])
+            if live or not new_folder or not dev or dev["drive_folder_id"] != new_folder:
+                return False
+        elif (not live or live["md5"] != doc["md5"] or live["id"] != doc["id"]
+              or live["local_path"] != doc["local_path"] or not db.public_source(live)):
+            return False
+        if not doc.get("md5") or db.remap_pending(doc["dev_slug"]):
             return False
         photo_key = "photo:" + digest
-        if conn.execute("SELECT 1 FROM document_read_requests WHERE content_key=?",
-                        (photo_key,)).fetchone() or conn.execute(
-                "SELECT 1 FROM model_calls WHERE purpose='drip_vision' AND ref=? LIMIT 1",
-                (digest,)).fetchone():
+        # A saved review can predate the ledger. Bind both identities even
+        # when the current projection already makes known() true.
+        cached = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='drip_image_reviews'"
+        ).fetchone() and conn.execute(
+            "SELECT 1 FROM drip_image_reviews WHERE sha256=?", (digest,)
+        ).fetchone()
+        if not cached and known(conn, doc):
             return False
+        derivative_reserved = conn.execute(
+            "SELECT 1 FROM document_read_requests WHERE content_key=?", (photo_key,)
+        ).fetchone()
+        derivative_called = conn.execute(
+            "SELECT 1 FROM model_calls WHERE purpose='drip_vision' AND ref=? LIMIT 1",
+            (digest,)).fetchone()
+        # Protect aliases even when an earlier call may already have charged.
         for content in (key(doc), photo_key):
-            conn.execute("""INSERT INTO document_read_requests
+            conn.execute("""INSERT OR IGNORE INTO document_read_requests
                 (content_key,dev_slug,drive_file_id,requested_at) VALUES (?,?,?,?)""",
                 (content, doc["dev_slug"], doc["drive_file_id"], db._now()))
-    return True
+    return not (cached or derivative_reserved or derivative_called)
 
 
 def reserve(doc, *, force_id=None):

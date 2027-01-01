@@ -174,7 +174,7 @@ def needs_financing_plan(slug: str, doc: dict | None = None) -> bool:
 
 def needs_image_caption(doc: dict) -> bool:
     """True if an image doc is missing its caption."""
-    if not (doc.get("mime_type") or "").startswith("image/"):
+    if not db.public_source(doc) or not (doc.get("mime_type") or "").startswith("image/"):
         return False
     caption = doc.get("caption")
     return not caption or not caption.strip()

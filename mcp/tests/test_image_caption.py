@@ -7,14 +7,19 @@ Covers:
   - find_better_images: when a dev's gallery has non-real-estate images, looks
     in OTHER folders (skipping the wrong folder) for real property photos.
 """
+import hashlib
+import sqlite3
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mcp_server import image_caption  # noqa: E402
+from mcp_server import config, db, image_caption, improve_drip  # noqa: E402
 from mcp_server import classifier, drive, image_compressor  # noqa: E402
 from mcp_server.drive import DriveSnapshot  # noqa: E402
 
@@ -110,13 +115,127 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
         return {"drive_file_id": fid, "drive_name": name,
                 "local_path": f"/tmp/{fid}.webp", "caption": caption}
 
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.conn = sqlite3.connect(self.root / "catalog.db")
+        self.conn.row_factory = sqlite3.Row
+        self.addCleanup(self.conn.close)
+        self.get_conn_patch = mock.patch.object(db, "get_conn", return_value=self.conn)
+        self.data_patch = mock.patch.object(config, "DATA_DIR", self.root / "data")
+        self.state_patch = mock.patch.object(improve_drip, "STATE_DIR", self.root / "improve")
+        self.get_conn_patch.start()
+        self.data_patch.start()
+        self.state_patch.start()
+        self.addCleanup(self.get_conn_patch.stop)
+        self.addCleanup(self.data_patch.stop)
+        self.addCleanup(self.state_patch.stop)
+        db.init_db()
+        self.conn.execute(
+            """INSERT INTO developments
+               (slug, name, created_at, updated_at)
+               VALUES ('test-dev', 'Test Dev', '2026-01-01', '2026-01-01')""")
+        self.conn.commit()
+
+    def _insert_local_image(self, file_id, *, publicly_shareable=True, relevance=None):
+        # Real local bytes and matching Drive MD5 keep this on the normal DB path.
+        image = self.root / f"{file_id}.jpg"
+        Image.new("RGB", (1, 1), color=(12, 34, 56)).save(image, format="JPEG")
+        db.upsert_document({
+            "dev_slug": "test-dev", "drive_file_id": file_id,
+            "drive_name": f"{file_id}.jpg", "doc_type": "photo",
+            "mime_type": "image/jpeg", "md5": hashlib.md5(image.read_bytes()).hexdigest(),
+            "local_path": str(image),
+        })
+        if not publicly_shareable:
+            db.set_document_public_visibility("test-dev", file_id, False)
+        if relevance is not None:
+            db.update_document_relevance("test-dev", file_id, relevance)
+        return image
+
+    def test_failed_classification_is_not_attempted_again(self):
+        image = self._insert_local_image("timeout")
+        self.assertTrue(image.is_file())
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", return_value=None) as classify:
+            self.assertEqual(image_caption.caption_development_images("test-dev"), 0)
+            self.assertEqual(image_caption.caption_development_images("test-dev"), 0)
+        classify.assert_called_once()
+
+    def test_successful_classification_attaches_caption(self):
+        self._insert_local_image("success")
+        result = {"category": "interior", "caption": "Bright living room",
+                  "is_real_estate": True}
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", return_value=result) as classify:
+            self.assertEqual(image_caption.caption_development_images("test-dev"), 1)
+        classify.assert_called_once()
+        saved = db.get_document_by_drive_id("test-dev", "success")
+        self.assertEqual(saved["caption"], "Bright living room")
+        self.assertEqual(saved["caption_category"], "interior")
+
+    def _assert_source_change_prevents_attachment(self, file_id, change):
+        image = self._insert_local_image(file_id)
+
+        def change_source(_path, *, raw=None):
+            if change == "md5":
+                self.conn.execute(
+                    "UPDATE documents SET md5=? WHERE dev_slug=? AND drive_file_id=?",
+                    ("changed-source-md5", "test-dev", file_id))
+            else:
+                db.update_document_relevance("test-dev", file_id, "review")
+            self.conn.commit()
+            return {"category": "interior", "caption": "Should not attach",
+                    "is_real_estate": True}
+
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image",
+                               side_effect=change_source) as classify:
+            self.assertEqual(image_caption.caption_development_images("test-dev"), 0)
+        self.assertTrue(image.is_file())
+        classify.assert_called_once()
+        saved = db.get_document_by_drive_id("test-dev", file_id)
+        self.assertIsNone(saved["caption"])
+
+    def test_changed_md5_during_classification_prevents_attachment(self):
+        self._assert_source_change_prevents_attachment("changed-md5", "md5")
+
+    def test_dispute_during_classification_prevents_attachment(self):
+        self._assert_source_change_prevents_attachment("changed-relevance", "relevance")
+
+    def test_private_and_disputed_images_do_not_invoke_classifier(self):
+        private = self._insert_local_image("private", publicly_shareable=False)
+        disputed = self._insert_local_image("disputed", relevance="review")
+        self.assertTrue(private.is_file())
+        self.assertTrue(disputed.is_file())
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", return_value=None) as classify:
+            self.assertEqual(image_caption.caption_development_images("test-dev"), 0)
+        classify.assert_not_called()
+
+    def test_incomplete_response_never_retries_inside_a_reservation(self):
+        for answer in ((None, "length"), ("{", "stop"), ("{}", "length")):
+            with mock.patch.object(image_caption.extractor, "chat_completion",
+                                   return_value=answer) as provider:
+                self.assertIsNone(image_caption._vision_json([]))
+                provider.assert_called_once()
+
     def test_flags_non_real_estate_image(self):
         slug = "test-dev"
         docs = [self._img_doc("e1", "DSC07617.JPG")]
         with mock.patch.object(image_caption, "config") as mcfg, \
              mock.patch.object(image_caption.db, "get_documents",
                                return_value=docs), \
-             mock.patch.object(image_caption, "classify_image",
+             mock.patch.object(image_caption, "_classify_once",
                                return_value={"category": "other",
                                              "caption": "Man speaking into microphone at outdoor event",
                                              "is_real_estate": True}), \
@@ -139,7 +258,7 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
         with mock.patch.object(image_caption, "config") as mcfg, \
              mock.patch.object(image_caption.db, "get_documents",
                                return_value=docs), \
-             mock.patch.object(image_caption, "classify_image",
+             mock.patch.object(image_caption, "_classify_once",
                                return_value={"category": "amenity",
                                              "caption": "Rooftop pool with ocean view",
                                              "is_real_estate": True}), \
@@ -190,9 +309,9 @@ class FindBetterImagesTest(unittest.TestCase):
              "mimeType": "image/jpeg", "md5Checksum": "a", "modifiedTime": "t"},
             # Good folder — real property photos.
             {"id": "good1", "name": "pool.jpg", "path": "FOTOS/pool.jpg",
-             "mimeType": "image/jpeg", "md5Checksum": "b", "modifiedTime": "t"},
+             "mimeType": "image/jpeg", "md5Checksum": hashlib.md5(b"img").hexdigest(), "modifiedTime": "t"},
             {"id": "good2", "name": "bedroom.jpg", "path": "FOTOS/bedroom.jpg",
-             "mimeType": "image/jpeg", "md5Checksum": "c", "modifiedTime": "t"},
+             "mimeType": "image/jpeg", "md5Checksum": hashlib.md5(b"img").hexdigest(), "modifiedTime": "t"},
         ]
         # Existing docs: one non-real-estate image from the wrong folder.
         existing_docs = [
@@ -214,8 +333,10 @@ class FindBetterImagesTest(unittest.TestCase):
                                side_effect=lambda f, p: (Path(p).parent.mkdir(parents=True, exist_ok=True), Path(p).write_bytes(b"img"), Path(p))[2]), \
              mock.patch.object(image_compressor, "compress_image",
                                side_effect=lambda src, dst: (dst.parent.mkdir(parents=True, exist_ok=True), dst.write_bytes(b"img"), dst)[2]), \
-             mock.patch.object(image_caption, "classify_image",
-                               side_effect=lambda p: {"category": "amenity",
+             mock.patch.object(image_caption.db, "remap_pending", return_value=False), \
+             mock.patch.object(image_caption.db, "get_document_by_drive_id", return_value=None), \
+             mock.patch.object(image_caption, "_classify_once",
+                               side_effect=lambda p, **kw: {"category": "amenity",
                                                       "caption": "pool",
                                                       "is_real_estate": True}), \
              mock.patch.object(image_caption.db, "upsert_document") as upsert:
@@ -233,9 +354,9 @@ class FindBetterImagesTest(unittest.TestCase):
         slug = "test-dev"
         files = [
             {"id": "g1", "name": "logo.png", "path": "FOTOS/logo.png",
-             "mimeType": "image/png", "md5Checksum": "a", "modifiedTime": "t"},
+             "mimeType": "image/png", "md5Checksum": hashlib.md5(b"img").hexdigest(), "modifiedTime": "t"},
             {"id": "g2", "name": "pool.jpg", "path": "FOTOS/pool.jpg",
-             "mimeType": "image/jpeg", "md5Checksum": "b", "modifiedTime": "t"},
+             "mimeType": "image/jpeg", "md5Checksum": hashlib.md5(b"img").hexdigest(), "modifiedTime": "t"},
         ]
         with mock.patch.object(image_caption.db, "get_development",
                                return_value=self._dev(slug)), \
@@ -250,8 +371,8 @@ class FindBetterImagesTest(unittest.TestCase):
                                side_effect=lambda f, p: (Path(p).parent.mkdir(parents=True, exist_ok=True), Path(p).write_bytes(b"img"), Path(p))[2]), \
              mock.patch.object(image_compressor, "compress_image",
                                side_effect=lambda src, dst: (dst.parent.mkdir(parents=True, exist_ok=True), dst.write_bytes(b"img"), dst)[2]), \
-             mock.patch.object(image_caption, "classify_image",
-                               side_effect=lambda p: {"category": "other",
+             mock.patch.object(image_caption, "_classify_once",
+                               side_effect=lambda p, **kw: {"category": "other",
                                                       "caption": "logo",
                                                       "is_real_estate": False}), \
              mock.patch.object(image_caption.db, "upsert_document") as upsert:

@@ -142,6 +142,8 @@ def process(doc, captured_at=None):
                               (digest,)).fetchone()
         if cached:
             row = json.loads(cached[0])
+            if row["sha256"] != digest:
+                raise RuntimeError("Cached image digest mismatch")
         else:
             if not document_reads.reserve_photo(doc, digest):
                 return False  # Held sources must not interrupt unrelated scanner work.
@@ -156,8 +158,13 @@ def process(doc, captured_at=None):
             mime = im.get_format_mimetype()
         current = conn.execute("SELECT * FROM documents WHERE id=?", (doc["id"],)).fetchone()
         if (not current or not db.public_source(dict(current)) or db.remap_pending(doc["dev_slug"])
-                or current["md5"] != doc["md5"] or path.read_bytes() != raw):
+                or any(current[k] != doc[k] for k in ("dev_slug", "drive_file_id", "md5", "local_path"))
+                or path.read_bytes() != raw):
             raise RuntimeError("Stale photo source")
+        if cached:
+            # Reusing a verified derivative must protect this source hash too;
+            # reserve_photo only records the alias here and never calls a provider.
+            document_reads.reserve_photo(doc, digest)
         url = None
         if (row["is_real_estate"] and current["publicly_shareable"]
                 and current["relevance"] != "mismatch" and len(raw) <= 16*1024*1024
