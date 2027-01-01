@@ -385,7 +385,8 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         self.assertEqual(catalog._current_brochure([doc], [row])["data"]["resale_ask"]["amount"], 310000)
         detail = dict(kind="private", en="Terrace", es="Terraza", source_quote="terrace")
         reading = dict(row, doc_type="brochure", data={"property_details": [detail]})
-        self.assertEqual(catalog._current_property_details([doc], [reading]), [detail])
+        self.assertEqual(catalog._current_property_details([doc], [reading]), [
+            dict(detail, source_id="file", document_hash="a", source_kind="brochure")])
         for change in (dict(is_real_estate=0), dict(publicly_shareable=0), dict(relevance="other")):
             excluded = dict(doc, **change)
             self.assertFalse(catalog._current_brochure([excluded], [row]))
@@ -403,6 +404,14 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
             data = {"resale_ask": {"amount": 310000, "currency": "USD", "source_quote": line}}
             extract_info._verified_details(data, line)
             self.assertNotIn("resale_ask", data)
+
+    def test_detail_evidence_keeps_page_numbers_and_cannot_bridge_pages(self):
+        detail = dict(kind="shared", en="Pool", es="Alberca", source_quote="Shared pool")
+        result = {"property_details": [detail, dict(detail, source_quote="plan Shared")],
+                  "resale_ask": dict(amount=310000, currency="USD", source_quote="Price: $310,000 USD")}
+        extract_info._verified_details(result, "Site plan\fShared pool\fPrice: $310,000 USD\nShared pool")
+        self.assertEqual(result["property_details"], [dict(detail, source_pages=[2, 3])])
+        self.assertEqual(result["resale_ask"]["source_pages"], [3])
 
 
 class SingleProviderPathTest(unittest.TestCase):

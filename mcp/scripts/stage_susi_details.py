@@ -102,8 +102,14 @@ def saved_document_evidence(roots, slug, source):
             for row in record.get("sources") or []:
                 if (tuple(row.get(key) for key in fields) == identity
                         and isinstance(row.get("details"), list)):
+                    # Page numbers are recomputed from the verified original.
+                    details = [{k: v for k, v in item.items() if k != "source_pages"}
+                               for item in row["details"] if isinstance(item, dict)]
+                    ask = row.get("ask")
+                    if isinstance(ask, dict):
+                        ask = {k: v for k, v in ask.items() if k != "source_pages"}
                     candidates.add(json.dumps(
-                        {"property_details": row["details"], "resale_ask": row.get("ask")},
+                        {"property_details": details, "resale_ask": ask},
                         ensure_ascii=False, sort_keys=True))
     if len(candidates) > 1:
         raise MissingReading(f"{slug}: conflicting saved document interpretations")

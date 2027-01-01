@@ -923,32 +923,43 @@ def _verify_quoted_items(items, text: str, *, required_keys: tuple[str, ...]) ->
 def _verified_details(result, text):
     from . import price_sqm
     import unicodedata
-    source = unicodedata.normalize("NFKC", text)
+    pages = [" ".join(page.split()).casefold()
+             for page in unicodedata.normalize("NFKC", text).split("\f")]
+
     def verified(items, required):
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict) or not isinstance(item.get("source_quote"), str):
                 continue
-            row = {**item, "source_quote": unicodedata.normalize(
-                "NFKC", str(item.get("source_quote") or ""))}
-            yield from _verify_quoted_items([row], source, required_keys=required)
+            quote = " ".join(unicodedata.normalize("NFKC", item["source_quote"]).split())
+            if not quote or any(item.get(key) in (None, "") for key in required):
+                continue
+            matching_pages = [index for index, page in enumerate(pages, 1)
+                              if quote.casefold() in page]
+            if matching_pages:
+                yield {**item, "source_quote": quote}, matching_pages
 
     details = []
-    for row in verified(result.get("property_details"), ("kind", "en", "es")):
+    for row, matching_pages in verified(result.get("property_details"), ("kind", "en", "es")):
         if row["kind"] not in ("private", "shared") or not all(
                 isinstance(row[k], str) and row[k].strip() for k in ("en", "es")):
             continue
         numbers = price_sqm._numbers_in_text(row["source_quote"])
         if all(price_sqm._number_appears_in_text(n, numbers)
                for lang in ("en", "es") for n in price_sqm._numbers_in_text(row[lang])):
-            details.append({k: row[k] for k in ("kind", "en", "es", "source_quote")})
+            detail = {k: row[k] for k in ("kind", "en", "es", "source_quote")}
+            if len(pages) > 1:
+                detail["source_pages"] = matching_pages
+            details.append(detail)
     result["property_details"] = details
     ask = result.pop("resale_ask", None)
-    for row in verified([ask], ("amount", "currency")):
+    for row, matching_pages in verified([ask], ("amount", "currency")):
         amount = row["amount"]
         if (type(amount) in (float, int) and amount > 0 and row["currency"] in ("USD", "MXN")
                 and price_sqm._CURRENCY_WORDS[row["currency"]].search(row["source_quote"])
                 and amount in price_sqm._numbers_in_text(row["source_quote"])):
             result["resale_ask"] = {k: row[k] for k in ("amount", "currency", "source_quote")}
+            if len(pages) > 1:
+                result["resale_ask"]["source_pages"] = matching_pages
 
 
 def _area_number(value: str) -> float | None:

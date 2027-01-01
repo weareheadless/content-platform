@@ -790,7 +790,9 @@ def _current_property_details(documents, extractions):
                 continue
             identity = tuple(item.get(k) for k in ("kind", "en", "es"))
             if all(isinstance(s, str) and s.strip() for s in identity):
-                details.setdefault(identity, item)
+                details.setdefault(identity, dict(item, source_id=row["drive_file_id"],
+                                                  document_hash=row["document_hash"],
+                                                  source_kind=role))
     return list(details.values())
 
 
@@ -2241,6 +2243,8 @@ def _build_structured(slug: str, documents: list[dict],
             if observation:
                 observation.update(source_quote=ask["source_quote"],
                                    document_hash=reading["document_hash"])
+                if ask.get("source_pages"):
+                    observation["source_pages"] = ask["source_pages"]
 
     # A manual row is an operator-authored asking price. On a unit subject that
     # entry is evidence about *this unit* (`scope="unit"`), so it outranks a
