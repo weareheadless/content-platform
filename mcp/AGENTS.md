@@ -1,7 +1,11 @@
 # MCP operations
 
 Follow [repository instructions](../AGENTS.md) and the
-[two-stage architecture](../docs/ARCHITECTURE.md).
+[two-stage architecture](../docs/ARCHITECTURE.md) and
+[implementation plan](../docs/listing-pipeline-implementation.md).
+For Stage 1, reproduce the next unresolved case in isolation, implement the
+shared fix and verify replay. A pricing shortfall blocks pricing acceptance
+only. Continue evidence recovery and charge protection with fake providers.
 
 Follow the repository's production pause; this runbook grants no permission
 to run jobs, spend or publish. For authorized sales work use Operations and

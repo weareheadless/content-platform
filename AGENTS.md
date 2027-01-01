@@ -1,6 +1,10 @@
 # Working in this repository
 
-For listing work, start with the [two-stage architecture](docs/ARCHITECTURE.md).
+For listing work, read the [two-stage architecture](docs/ARCHITECTURE.md)
+and execute the [implementation plan](docs/listing-pipeline-implementation.md).
+Resume at the first unverified check. A failed acceptance check stays open;
+continue independent implementation and verification in the authorized stage.
+Do not wait for approval between fixes or repeat an unchanged audit as progress.
 Track recovery in [#25](https://github.com/weareheadless/content-platform/issues/25).
 
 ## Fix the existing path

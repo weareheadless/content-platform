@@ -13,7 +13,9 @@ or conflicting claims instead of guessing.
 **Done:** Compare one representative property's stored record to its original
 sources. Explain omissions, verify the price and photos, and replay unchanged
 with zero new document charges. Then measure the fixed cohort. No website
-write is needed to prove this stage.
+write is needed to prove this stage. This proves the record and establishes
+coverage. Track outstanding correctness checks separately in the
+[implementation plan](listing-pipeline-implementation.md) before Stage 2.
 
 ## 2. Generate and connect
 
