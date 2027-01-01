@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import config, db, extract_info, price_sqm, sync
+from mcp_server import config, db, document_reads, extract_info, price_sqm, sync
 
 
 def _make_temp_db():
@@ -53,11 +53,12 @@ class _WithTempDb(unittest.TestCase):
         for suffix in ("", "-wal", "-shm"):
             Path(str(self._path) + suffix).unlink(missing_ok=True)
 
-    def _insert_dev(self, slug="test-dev", delivery=None):
+    def _insert_dev(self, slug="test-dev", delivery=None, *, folder_id=None):
         self._conn.execute(
-            """INSERT INTO developments (slug, name, location, delivery, created_at, updated_at)
-               VALUES (?,?,?,?,?,?)""",
-            (slug, "Test Dev", "Tulum", delivery,
+            """INSERT INTO developments
+               (slug, name, location, delivery, drive_folder_id, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (slug, "Test Dev", "Tulum", delivery, folder_id,
              "2026-08-01T00:00:00+00:00", "2026-08-01T00:00:00+00:00"),
         )
         self._conn.commit()
@@ -260,58 +261,157 @@ class ScannerChangedOnlyTest(_WithTempDb):
 
 
 class ApplyDeliveryTest(_WithTempDb):
-    def test_sets_raw_and_derived_fields(self):
+    def _source(self, relevance=None):
+        self._conn.execute(
+            "UPDATE developments SET drive_folder_id='folder-1' WHERE slug='test-dev'")
+        self._conn.commit()
+        self._insert_doc("test-dev", "source-1", "brochure")
+        if relevance is not None:
+            self._conn.execute(
+                "UPDATE documents SET relevance=? WHERE dev_slug=? AND drive_file_id=?",
+                (relevance, "test-dev", "source-1"),
+            )
+            self._conn.commit()
+        return db.get_document_by_drive_id("test-dev", "source-1")
+
+    def _other_connection(self):
+        conn = sqlite3.connect(str(self._path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _snapshot(self):
+        mapping = sync.delivery_mapping_snapshot(db.get_development("test-dev"))
+        self.assertIsNotNone(mapping)
+        return mapping
+
+    def test_real_replay_receipt_shape_and_delivery_application(self):
         self._insert_dev(delivery=None)
-        dev = db.get_development("test-dev")
-        changed = sync._apply_delivery(dev, {"delivery": "may-2026"})
-        self.assertTrue(changed)
+        source = self._source()
+        snapshot = self._snapshot()
+        self.assertTrue(document_reads.reserve(source))
+        self.assertTrue(document_reads.save_pending(source, {"delivery": "may-2026"}))
+        before_replay = [tuple(row) for row in self._conn.execute(
+            "SELECT content_key,dev_slug,drive_file_id,requested_at,applied FROM document_read_requests")]
+        replay = sync._replay_document(db.get_development("test-dev"), source)
+        self.assertEqual(replay, {"delivery": "may-2026"})
+        self.assertEqual(set(replay), {"delivery"})
+        after_replay = [tuple(row) for row in self._conn.execute(
+            "SELECT content_key,dev_slug,drive_file_id,requested_at,applied FROM document_read_requests")]
+        self.assertEqual(after_replay[0][:4], before_replay[0][:4])
+        self.assertEqual(after_replay[0][4], 1)
+        self.assertTrue(sync._apply_delivery(db.get_development("test-dev"), replay, source, snapshot))
         row = db.get_development("test-dev")
         self.assertEqual(row["delivery"], "may-2026")
         self.assertEqual(row["delivery_date"], "2026-05-01")
-        # Past date vs today -> ready.
         self.assertEqual(row["delivery_status"], "ready")
+        self.assertEqual([tuple(r) for r in self._conn.execute(
+            "SELECT content_key,dev_slug,drive_file_id,requested_at,applied FROM document_read_requests")],
+            after_replay)
 
-    def test_sets_status_under_construction_for_future(self):
-        # Relative to today: a hardcoded future month stops being future, and the
-        # test then fails for a reason that has nothing to do with the code.
-        now = datetime.now(timezone.utc)
-        future = now.year + 2
+    def test_sync_consumes_saved_delivery_without_a_provider(self):
         self._insert_dev(delivery=None)
-        dev = db.get_development("test-dev")
-        sync._apply_delivery(dev, {"delivery": f"dic-{future}"})
+        source = self._source()
+        raw = f"dic-{datetime.now(timezone.utc).year + 2}"
+        self.assertTrue(document_reads.reserve(source))
+        self.assertTrue(document_reads.save_pending(source, {"delivery": raw}))
+        with mock.patch.object(sync, "read_new_document", side_effect=AssertionError("new read")), \
+             mock.patch.object(sync.image_caption, "caption_development_images"):
+            first = sync.sync_development(db.get_development("test-dev"), changed_only=True)
+            second = sync.sync_development(db.get_development("test-dev"), changed_only=True)
+        self.assertEqual((first["delivery"], second["delivery"]), (1, 0))
         row = db.get_development("test-dev")
-        self.assertEqual(row["delivery_date"], f"{future}-12-01")
+        self.assertEqual(row["delivery"], raw)
         self.assertEqual(row["delivery_status"], "under_construction")
+        self.assertEqual(self._conn.execute(
+            "SELECT count(*) FROM document_read_requests").fetchone()[0], 1)
 
-    def test_does_not_clobber_parseable_existing(self):
-        self._insert_dev(delivery="may-2026")
-        dev = db.get_development("test-dev")
-        changed = sync._apply_delivery(dev, {"delivery": "jun-2027"})
-        self.assertFalse(changed)
-        row = db.get_development("test-dev")
-        self.assertEqual(row["delivery"], "may-2026")
-
-    def test_unchanged_raw_is_noop(self):
-        self._insert_dev(delivery="may-2026")
-        dev = db.get_development("test-dev")
-        changed = sync._apply_delivery(dev, {"delivery": "may-2026"})
-        self.assertFalse(changed)
-
-    def test_empty_result_is_noop(self):
+    def test_fresh_operator_delivery_wins_race_after_read(self):
         self._insert_dev(delivery=None)
-        dev = db.get_development("test-dev")
-        changed = sync._apply_delivery(dev, {"delivery": None})
-        self.assertFalse(changed)
-        self.assertIsNone(db.get_development("test-dev")["delivery"])
+        source = self._source()
+        stale_dev = db.get_development("test-dev")
+        snapshot = self._snapshot()
+        other = self._other_connection()
+        try:
+            other.execute("UPDATE developments SET delivery='jun-2028' WHERE slug='test-dev'")
+            other.commit()
+        finally:
+            other.close()
+        self.assertFalse(sync._apply_delivery(stale_dev, {"delivery": "may-2029"}, source, snapshot))
+        self.assertEqual(db.get_development("test-dev")["delivery"], "jun-2028")
 
-    def test_replaces_junk_existing_value(self):
-        # A non-parseable existing raw gets replaced by a real extraction.
+    def test_source_version_role_mapping_and_verdict_changes_block_delivery(self):
+        for change in ("version", "role", "mapping", "developer", "mismatch", "review"):
+            with self.subTest(change=change):
+                self._insert_dev(delivery=None)
+                source = self._source()
+                stale_dev = db.get_development("test-dev")
+                snapshot = self._snapshot()
+                other = self._other_connection()
+                try:
+                    if change == "version":
+                        other.execute("UPDATE documents SET md5='new-hash' WHERE dev_slug=? AND drive_file_id=?",
+                                      ("test-dev", "source-1"))
+                    elif change == "role":
+                        other.execute("UPDATE documents SET doc_type='floor_plan' WHERE dev_slug=? AND drive_file_id=?",
+                                      ("test-dev", "source-1"))
+                    elif change == "mapping":
+                        other.execute("""INSERT INTO development_drive_mappings
+                            (dev_slug,folder_id,folder_url,mapping_state,folder_kind,source,
+                             revision,is_current,created_at,updated_at)
+                            VALUES (?,?,?,?,?,?,1,1,?,?)""",
+                            ("test-dev", "folder-1", "https://drive.google.com/folder-1",
+                             "verified", "development", "test", db._now(), db._now()))
+                    else:
+                        other.execute("UPDATE documents SET relevance=? WHERE dev_slug=? AND drive_file_id=?",
+                                      (change, "test-dev", "source-1"))
+                    other.commit()
+                finally:
+                    other.close()
+                try:
+                    self.assertFalse(sync._apply_delivery(
+                        stale_dev, {"delivery": "may-2029"}, source, snapshot))
+                    self.assertIsNone(db.get_development("test-dev")["delivery"])
+                finally:
+                    self._conn.execute("DELETE FROM documents WHERE dev_slug='test-dev'")
+                    self._conn.execute("DELETE FROM development_drive_mappings WHERE dev_slug='test-dev'")
+                    self._conn.execute("DELETE FROM developments WHERE slug='test-dev'")
+                    self._conn.commit()
+
+    def test_same_folder_scan_revision_change_blocks_delivery(self):
+        self._insert_dev(delivery=None)
+        source = self._source()
+        self._conn.execute("INSERT INTO drive_scan_state (dev_slug,mapping_revision,updated_at) VALUES (?,?,?)",
+                           ("test-dev", 0, db._now()))
+        self._conn.commit()
+        snapshot = self._snapshot()
+        other = self._other_connection()
+        try:
+            other.execute("UPDATE drive_scan_state SET mapping_revision=2 WHERE dev_slug='test-dev'")
+            other.commit()
+        finally:
+            other.close()
+        self.assertFalse(sync._apply_delivery(db.get_development("test-dev"),
+                                              {"delivery": "may-2029"}, source, snapshot))
+
+    def test_existing_values_are_never_overwritten(self):
         self._insert_dev(delivery="someday!!")
-        dev = db.get_development("test-dev")
-        changed = sync._apply_delivery(dev, {"delivery": "may-2026"})
-        self.assertTrue(changed)
-        row = db.get_development("test-dev")
-        self.assertEqual(row["delivery"], "may-2026")
+        source = self._source()
+        self.assertFalse(sync._apply_delivery(db.get_development("test-dev"),
+                                              {"delivery": "may-2026"}, source, self._snapshot()))
+        self.assertEqual(db.get_development("test-dev")["delivery"], "someday!!")
+
+    def test_missing_source_delivery_or_verified_evidence_is_noop(self):
+        self._insert_dev(delivery=None)
+        source = self._source()
+        self.assertFalse(sync._apply_delivery(db.get_development("test-dev"),
+                                              {"delivery": "may-2026"}, {}, self._snapshot()))
+        self.assertFalse(sync._apply_delivery(db.get_development("test-dev"),
+                                              {"delivery": None}, source, self._snapshot()))
+        self.assertFalse(sync._apply_delivery(
+            db.get_development("test-dev"),
+            {"delivery": "may-2026", "listing_type_basis": "unverified_vision_only"},
+            source, self._snapshot()))
+        self.assertIsNone(db.get_development("test-dev")["delivery"])
 
 
 class MarkerLogicTest(_WithTempDb):
@@ -679,7 +779,7 @@ class SyncDevelopmentTest(_WithTempDb):
 
     def test_fills_delivery_from_full_doc_result(self):
         slug = "test-dev"
-        self._insert_dev(delivery=None)
+        self._insert_dev(folder_id="folder-1")
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp) / "brochure.txt"
             tp.write_text("A brochure stating entrega may-2026.", encoding="utf-8")
@@ -700,7 +800,7 @@ class SyncDevelopmentTest(_WithTempDb):
 
     def test_dry_run_counts_without_writing(self):
         slug = "test-dev"
-        self._insert_dev(delivery=None)
+        self._insert_dev(folder_id="folder-1")
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp) / "brochure.txt"
             tp.write_text("A brochure with lots of text.", encoding="utf-8")

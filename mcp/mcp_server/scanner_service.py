@@ -342,7 +342,9 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                     stage=f"scan_development:{dev['slug']}",
                 ):
                     ingest = scanner.process_new_files(
-                        scan_dev, snapshot, run_id=run_id, return_details=True,
+                        scan_dev, snapshot, run_id=run_id,
+                        mapping_revision=(mapping or {}).get("revision", 0),
+                        return_details=True,
                     )
                 if isinstance(ingest, dict):
                     files_processed = int(ingest.get("processed") or 0)

@@ -512,7 +512,8 @@ class ScannerVerdictIdentityTest(unittest.TestCase):
     def stored(self):
         return scanner.db.get_document_by_drive_id("dev", "file-1")
 
-    def run_scan(self, file_meta, *, downloaded=True):
+    def run_scan(self, file_meta, *, downloaded=True, answer=(False, None),
+                 mapping_revision=None):
         snapshot = SimpleNamespace(status="complete", files=[dict(file_meta)])
         downloads = []
 
@@ -535,7 +536,8 @@ class ScannerVerdictIdentityTest(unittest.TestCase):
              mock.patch.object(scanner.compressor, "compress_pdf"), \
              mock.patch.object(scanner.extractor, "extract_text",
                                return_value=("", None)), \
-             mock.patch.object(scanner.sync, "read_new_document") as paid_read, \
+             mock.patch.object(scanner.sync, "read_new_document",
+                               return_value=answer) as paid_read, \
              mock.patch.object(scanner.change_events, "record_ingested_file"), \
              mock.patch.object(scanner.config, "STORAGE_DIR",
                                Path(self.temp.name)), \
@@ -543,9 +545,22 @@ class ScannerVerdictIdentityTest(unittest.TestCase):
              mock.patch.object(scanner.time, "sleep"):
             result = scanner.process_new_files(
                 {"slug": "dev", "name": "Development", "drive_folder_id": "folder"},
-                snapshot, return_details=True,
+                snapshot, mapping_revision=mapping_revision, return_details=True,
             )
         return result, downloads, paid_read
+
+    def test_delivery_replay_requires_the_scanned_mapping_revision(self):
+        self.conn.execute("UPDATE developments SET drive_folder_id='folder' WHERE slug='dev'")
+        self.conn.commit()
+        for expected_revision, delivery in ((1, None), (0, "may-2029")):
+            with self.subTest(scanned_revision=expected_revision):
+                result, _, reader = self.run_scan({
+                    "id": f"new-{expected_revision}", "name": "brochure.pdf",
+                    "mimeType": "application/pdf", "md5Checksum": f"bytes-{expected_revision}",
+                }, answer=(False, {"delivery": "may-2029"}), mapping_revision=expected_revision)
+                self.assertEqual(result["processed"], 1)
+                reader.assert_called_once()
+                self.assertEqual(scanner.db.get_development("dev")["delivery"], delivery)
 
     def test_lost_md5_with_same_timestamp_reviews_without_download(self):
         result, downloads, paid_read = self.run_scan({

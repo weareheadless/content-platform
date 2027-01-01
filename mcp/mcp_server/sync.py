@@ -18,11 +18,11 @@ Gap checks describe coverage. Only a new source version or a named operator
 job can authorize a paid read, including after an empty or interrupted answer.
 """
 import logging
-import re
 import time
 from pathlib import Path
 
 from . import catalog, config, db, document_reads, extract_info, extractor, image_caption, normalize, price_sqm
+from . import scan_service
 
 log = logging.getLogger(__name__)
 
@@ -180,38 +180,9 @@ def needs_image_caption(doc: dict) -> bool:
     return not caption or not caption.strip()
 
 
-# Keywords that mark a raw delivery string as a REAL delivery value (vs junk
-# that should be re-extracted). Also any string containing a year counts.
-_DELIVERY_KEYWORDS = (
-    "inmediat", "now", "ready", "listo", "disponible",
-    "pre-sale", "preventa", "pre sale", "entrega",
-)
-
-
-def _looks_like_delivery(raw: str) -> bool:
-    """True if a raw delivery string is a usable delivery value.
-
-    A year (e.g. "may-2026", "Q3 2027", "2027") or an explicit immediacy /
-    pre-sale keyword marks a real delivery. Junk like "someday!!" is not a
-    usable delivery and should be re-extracted from docs.
-    """
-    if not raw:
-        return False
-    if re.search(r"\d{4}", raw):
-        return True
-    low = raw.lower()
-    return any(k in low for k in _DELIVERY_KEYWORDS)
-
-
 def needs_delivery(dev: dict) -> bool:
-    """True if the development has no usable raw delivery value.
-
-    A raw value that is a REAL delivery (has a year or an explicit
-    immediacy/pre-sale keyword) is considered filled; empty or junk values
-    are worth trying to extract from docs.
-    """
-    raw = (dev.get("delivery") or "").strip()
-    return not _looks_like_delivery(raw)
+    """True only when raw delivery is empty; nonempty values lack provenance."""
+    return not (dev.get("delivery") or "").strip()
 
 
 _LISTING_TYPE_SOURCE_TYPES = {"brochure", "price_list", "availability_map"}
@@ -329,30 +300,53 @@ def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
     return changed
 
 
-def _apply_delivery(dev: dict, result: dict | None) -> bool:
-    """Write a delivery extracted from a full-doc result back to the dev.
+def delivery_mapping_snapshot(dev: dict, *, expected_revision: int | None = None) -> tuple | None:
+    """Capture an eligible root before sync or scanner processes its sources."""
+    mapping = scan_service.mapping_for_scan(dev)
+    if not mapping or mapping["folder_id"] != dev.get("drive_folder_id"):
+        return None
+    state = db.get_drive_scan_state(dev["slug"]) or {}
+    revision = mapping["revision"]
+    scan_revision = state.get("mapping_revision")
+    if (state.get("pending_remap") is not None
+            or scan_revision not in (None, revision)
+            or expected_revision not in (None, revision)):
+        return None
+    return (mapping.get("id"), revision, mapping["folder_id"],
+            mapping["mapping_state"], mapping["folder_kind"], scan_revision)
 
-    Conservative (avoid churn between seed and doc sources):
-      - nothing to write if the result has no delivery string;
-      - never clobber an existing raw that is a REAL delivery (has a year or
-        an explicit immediacy/pre-sale keyword);
-      - otherwise persist the RAW string + derived date/status.
+
+def _apply_delivery(dev: dict, result: dict | None, source: dict, mapping: tuple | None) -> bool:
+    """Atomically apply only a current, listing-eligible source delivery.
+
+    Nonempty values are never replaced: the catalog has no provenance that can
+    distinguish operator input from an older source-derived value.
     """
-    if not result:
-        # The document was not read (no answer, or nothing to read).
+    if not result or not mapping or result.get("listing_type_basis") == "unverified_vision_only":
         return False
-    raw = (result.get("delivery") or "").strip()
-    if not raw:
+    value = result.get("delivery")
+    raw = value.strip() if isinstance(value, str) else ""
+    slug = dev.get("slug")
+    fid = source.get("drive_file_id")
+    if (not raw or not slug or source.get("dev_slug") != slug or not fid
+            or not source.get("doc_type") or not document_reads.key(source)):
         return False
-    current = (dev.get("delivery") or "").strip()
-    if current:
-        if raw.lower() == current.lower():
+    delivery_date, delivery_status = normalize.parse_delivery(raw)
+    with db.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        live_dev = db.get_development(slug)
+        if (not live_dev or not needs_delivery(live_dev)
+                or delivery_mapping_snapshot(live_dev) != mapping
+                or not document_reads.current(source)):
             return False
-        if _looks_like_delivery(current):
-            return False  # existing value is a real delivery — keep it
-    db.set_development_delivery_raw(dev["slug"], raw)
-    db.update_development_delivery(dev["slug"], *normalize.parse_delivery(raw))
-    log.info(f"[{dev['slug']}] delivery set: {raw}")
+        live = db.get_document_by_drive_id(slug, fid)
+        if str(live.get("relevance") or "").strip().lower() == "developer":
+            return False
+        conn.execute(
+            "UPDATE developments SET delivery=?, delivery_date=?, delivery_status=?, updated_at=? WHERE slug=?",
+            (raw, delivery_date, delivery_status, db._now(), slug),
+        )
+    log.info(f"[{slug}] delivery set: {raw}")
     return True
 
 
@@ -648,6 +642,7 @@ def sync_development(dev: dict, dry_run: bool = False,
     stats = {"price_range": 0, "price_sqm": 0, "amenities": 0,
              "description": 0, "delivery": 0, "listing_type": 0,
              "financing_plan": 0, "captions": 0}
+    delivery_mapping = delivery_mapping_snapshot(dev) if needs_delivery(dev) else None
     docs = [doc for doc in db.get_documents(slug) if db.public_source(doc)]
     if not docs:
         return stats
@@ -662,7 +657,7 @@ def sync_development(dev: dict, dry_run: bool = False,
                 raise RuntimeError("Source changed during document classification")
             doc["doc_type"] = refined_type
 
-    want_delivery = needs_delivery(dev)
+    want_delivery = delivery_mapping is not None
     want_listing_type = needs_listing_type(dev, docs)
     want_financing = needs_financing_plan(dev["slug"])
     delivery_tried = False
@@ -681,7 +676,7 @@ def sync_development(dev: dict, dry_run: bool = False,
                     and (bool(request) or not document_reads.known(db.get_conn(), doc)))
         if extractable and not eligible and not dry_run and document_reads.known(db.get_conn(), doc):
             result = _replay_document(dev, doc, force_id=request)
-            if result and want_delivery and not delivery_tried and _apply_delivery(dev, result):
+            if not delivery_tried and _apply_delivery(dev, result, doc, delivery_mapping):
                 delivery_tried = True
                 stats["delivery"] += 1
 
@@ -726,8 +721,8 @@ def sync_development(dev: dict, dry_run: bool = False,
                 if not needs_description(slug, doc):
                     stats["description"] += 1
                 if want_delivery and not delivery_tried:
-                    delivery_tried = True
-                    if _apply_delivery(dev, result):
+                    if _apply_delivery(dev, result, doc, delivery_mapping):
+                        delivery_tried = True
                         stats["delivery"] += 1
                 if want_financing and not financing_tried:
                     financing_tried = True

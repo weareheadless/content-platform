@@ -176,6 +176,7 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
 
 def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
                       run_id: int | None = None,
+                      mapping_revision: int | None = None,
                       return_details: bool = False) -> int | dict:
     """Ingest new/changed files and return the number actually persisted.
 
@@ -204,6 +205,7 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
     folder_id = dev.get("drive_folder_id")
     if not folder_id:
         return output()
+    delivery_mapping = sync.delivery_mapping_snapshot(dev, expected_revision=mapping_revision)
 
     snapshot = snapshot or drive.list_folder_snapshot(folder_id)
     if snapshot.status != "complete":
@@ -346,9 +348,9 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             continue
         eligible = not relevance_disputed and db.public_source(updated_document)
         if eligible and updated_document["doc_type"] in extract_info.EXTRACT_TYPES:
-            attempted, answer = sync.read_new_document(dev, updated_document)
-            if attempted and answer:
-                sync._apply_delivery(dev, answer)
+            _, answer = sync.read_new_document(dev, updated_document)
+            if answer:
+                sync._apply_delivery(dev, answer, updated_document, delivery_mapping)
                 updated_document = db.get_document_by_drive_id(slug, file_id)
         if mime in drive.IMAGE_MIMES and eligible and db.public_source(updated_document):
             if observe_image(updated_document, f):

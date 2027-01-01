@@ -197,6 +197,32 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   sheets use identical illustrations on p.3; the Spanish names marble
   while the English says tile. Do not claim a separately corroborated
   material specification from these two translations.
+- **Company and listing scope (#27).** Fresh drafts keep company brochures
+  as secondary developer profiles, not listing evidence. Listing media and
+  Wire galleries exclude company and held images. Same-byte narrative replay
+  requires matching current company/listing scope for alternate IDs; the
+  exact-source archive and charge protection stay intact. Amira District's
+  original p.8 places the 16 developments in the developer's track record;
+  the p.13 sold-out labels apply to the two displayed Swimup plans. Neither
+  establishes current inventory. The checked sources do not support the
+  95%-payment delivery claim. Correcting a mislabeled ground-floor plan in
+  two isolated replays preserved the current price and accounting.
+- **Delivery projection (#27).** Apply a saved or fresh result only while
+  the version, role and root revision still match, under the writer lock.
+  A changed verdict, pending remap or concurrent operator value holds the
+  write. Never clear a stored delivery value without provenance. All 78
+  cohort raw values are populated; six have exact text matches in current
+  extractions and none of those match only a company or disputed source.
+  This does not establish attribution or semantic accuracy for the 78.
+  A clean 560-test matrix passed. A separate read-only run on the isolated
+  snapshot, without adding verdicts, repeated all 78 preflights: 54/73
+  pins and 2/5 controls passed basic checks.
+- **Held original checks (#27).** Both structural sheets filed under
+  Adhonai name Agua Santa 4 on p.1, not Adhonai. Casa de Piedra's entrance
+  rendering carries its branding but is not a brochure or unit source.
+  The remaining three renders lack independently verified subject identity.
+  Three simulated source dispositions left Adhonai and Casa de Piedra
+  held, with unchanged drafts, galleries and accounting on two passes.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.
@@ -215,6 +241,9 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   Report source correctness separately from the unchanged historical score.
   Serve verified list prices, including struck list prices; keep offers separate.
   Stored baseline 64/75; isolated corrections 67/75; required 72/75.
+  The latest isolated check matched 69/75 sizes, 69/75 priced-unit counts
+  and 263/313 extras with zero provider calls. Of eight resale asks,
+  only Magia 102G and AAK G01 had verified exact asks in that check.
   Three withdrawn Sonni cases and five Cocay Óox/Xacté promotional references
   remain misses. Keep all 75, references and threshold fixed. Leave #28 open
   and continue #26/#27. Even three newly evidenced Sonni matches would reach
