@@ -459,6 +459,40 @@ class ScannerVerdictIdentityTest(unittest.TestCase):
         self.assertEqual(self.stored()["relevance"], "review")
         retry.assert_not_called()
 
+    def test_photo_backfill_filters_holds_before_limit(self):
+        spec = importlib.util.spec_from_file_location(
+            "backfill_drip_vision", _SCANNER_PATH.with_name("backfill_drip_vision.py"))
+        backfill = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backfill)
+        self.conn.execute("UPDATE documents SET mime_type='image/jpeg'")
+        scanner.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "eligible", "drive_name": "photo.jpg",
+            "mime_type": "image/jpeg", "doc_type": "photo", "md5": "eligible-hash",
+        })
+        with mock.patch.object(backfill.db, "_running_under_tests", return_value=False), \
+             mock.patch.object(backfill.drip_vision, "process") as process, \
+             mock.patch.object(backfill.sys, "argv", ["backfill", "--apply", "--limit", "1"]):
+            backfill.main()
+        self.assertEqual([call.args[0]["drive_file_id"] for call in process.call_args_list],
+                         ["eligible"])
+
+    def test_disputed_image_skips_both_readers(self):
+        with mock.patch.object(scanner.image_compressor, "compress_image", return_value=None), \
+             mock.patch("mcp_server.drip_vision.observe") as observe:
+            meta = {
+                "id": "file-1", "name": "plan.jpg", "mimeType": "image/jpeg",
+                "md5Checksum": "new-hash", "modifiedTime": "2026-02-01T00:00:00Z",
+            }
+            result, _, reader = self.run_scan(meta)
+            replay, downloads, retry = self.run_scan(meta)
+            self.assertEqual(replay["processed"], 0)
+            self.assertEqual(downloads, [])
+            retry.assert_not_called()
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(self.stored()["relevance"], "review")
+        reader.assert_not_called()
+        observe.assert_not_called()
+
     def test_same_bytes_preserves_verdict_without_download(self):
         result, downloads, paid_read = self.run_scan({
             "id": "file-1", "name": "brochure.pdf", "mimeType": "application/pdf",

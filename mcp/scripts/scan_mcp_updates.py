@@ -255,7 +255,8 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
         if existing and existing.get("doc_type_override"):
             f["doc_type"] = existing["doc_type_override"]
         if not change_detection.file_needs_processing(existing, f):
-            if existing and f.get("mimeType") in drive.IMAGE_MIMES:
+            if (existing and f.get("mimeType") in drive.IMAGE_MIMES
+                    and not relevance_disputed and db.public_source(existing)):
                 from mcp_server import drip_vision
                 drip_vision.observe(existing, f)
             continue  # unchanged
@@ -334,13 +335,13 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             stats["failed"] += 1
             log.error("[%s] file %s was downloaded but not persisted in documents", slug, file_id)
             continue
-        if (updated_document["doc_type"] in extract_info.EXTRACT_TYPES
-                and not relevance_disputed and db.public_source(updated_document)):
+        eligible = not relevance_disputed and db.public_source(updated_document)
+        if eligible and updated_document["doc_type"] in extract_info.EXTRACT_TYPES:
             attempted, answer = sync.read_new_document(dev, updated_document)
             if attempted and answer:
                 sync._apply_delivery(dev, answer)
                 updated_document = db.get_document_by_drive_id(slug, file_id)
-        if mime in drive.IMAGE_MIMES:
+        if mime in drive.IMAGE_MIMES and eligible and db.public_source(updated_document):
             from mcp_server import drip_vision
             try:
                 drip_vision.observe(updated_document, f)
@@ -348,7 +349,7 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             except Exception:
                 stats["failed"] += 1
                 log.exception("[%s] image review deferred: %s", slug, file_id)
-        else:
+        elif mime not in drive.IMAGE_MIMES:
             stats["non_image_processed"] += 1
         change_events.record_ingested_file(
             slug, f, updated_document, previous=existing, run_id=run_id,

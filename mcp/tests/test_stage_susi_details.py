@@ -472,6 +472,11 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(docs["pdf"]["data"], data)
         self.assertEqual(docs["override"]["data"], data)
         self.assertIsNone(docs["work"]["data"])
+        c.execute("INSERT INTO extraction_versions VALUES(4,'example','override','override','brochure',?)",
+                  (json.dumps({"listing_type_basis": "unverified_vision_only",
+                               "property_details": [{"en": "Unconfirmed"}]}),))
+        self.assertEqual(next(d["data"] for d in stage.sources(c, "example")
+                              if d["drive_file_id"] == "override"), data)
         self.assertEqual(c.execute("SELECT doc_type FROM documents WHERE drive_file_id='pdf'").fetchone()[0],
                          "other")
         c.execute("INSERT INTO extraction_versions VALUES(3,'example','pdf','pdf','technical_specs',?)",

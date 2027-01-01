@@ -37,6 +37,17 @@ signed URL query strings expire independently of the source.
 Scanner checks now move explicit verdicts to review when a replacement
 fails to download or loses its hash. Retry must preserve the hold. Mismatch
 removal rechecks the entire public document and mapping under a write lock.
+Disputed images also skip photo review on ingestion, unchanged scans and
+backfill. Detail recovery ignores vision-only donor payloads. None of the
+5,396 such current readings in the replay database contained saved details.
+
+Independent review confirmed a printed penthouse total of 297.05 m²,
+including 134.30 m² rooftop. Four scoped plan readings survived two isolated
+replays with unchanged accounting. Keep the conflicting unit drawing held:
+67.57 m² is interior and 71.19 m² total, with different unit IDs in the
+plan and title block. Do not use partial plan samples as inventory bounds.
+Two simulated source verdicts for another property left its relevance hold
+and price unchanged. A storage map cannot establish apartment availability.
 
 January 1 follow-up: 59f8e07 protects remaps, price donor selection and
 interrupted improvement receipts. A subsequent isolated replay of all 54

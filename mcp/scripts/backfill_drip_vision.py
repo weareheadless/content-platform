@@ -17,16 +17,18 @@ def main():
     if db._running_under_tests():
         raise RuntimeError("Not available in tests")
     conn = db.get_conn()
+    eligible = """d.mime_type LIKE 'image/%' AND d.publicly_shareable=1
+        AND lower(trim(coalesce(d.relevance,''))) NOT IN ('review','mismatch')"""
     if not args.apply:
-        print(conn.execute("SELECT count(*) FROM documents WHERE mime_type LIKE 'image/%'").fetchone()[0])
+        print(conn.execute("SELECT count(*) FROM documents d WHERE " + eligible).fetchone()[0])
         return
     drip_vision.initialize(conn)
-    rows = conn.execute("""WITH pending AS (
+    rows = conn.execute(f"""WITH pending AS (
         SELECT d.*,row_number() OVER (PARTITION BY dev_slug ORDER BY
             CASE WHEN caption_category IN ('showroom','render','exterior') THEN 0 ELSE 1 END,
             d.id) AS priority FROM documents d LEFT JOIN drip_image_sources s
             ON s.document_id=d.id AND s.source_md5 IS d.md5
-        WHERE d.mime_type LIKE 'image/%' AND s.document_id IS NULL)
+        WHERE {eligible} AND s.document_id IS NULL)
         SELECT * FROM pending ORDER BY priority,dev_slug LIMIT ?""",
         (args.limit or -1,)).fetchall()
     failures = 0

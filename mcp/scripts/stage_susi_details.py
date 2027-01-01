@@ -258,6 +258,7 @@ def sources(conn, slug):
                   AND coalesce(d.is_real_estate,1)=1 AND coalesce(d.relevance,'listing')='listing'
                   AND (e.drive_file_id=? OR coalesce(nullif(d.doc_type_override,''),d.doc_type)=?)
                   AND json_type(e.{payload},'$.property_details')='array'
+                  AND json_extract(e.{payload},'$.listing_type_basis') IS NOT 'unverified_vision_only'
                 ORDER BY e.{order} DESC
                 """.format(table=table, payload=payload, order=order),
                 (slug, doc["md5"], role, doc["drive_file_id"], role))
