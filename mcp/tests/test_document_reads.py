@@ -459,6 +459,29 @@ class DocumentReadTests(unittest.TestCase):
         self.assertEqual(saved["data"]["property_details"][0]["en"], "Fact")
         self.assertEqual(saved["doc_type"], "technical_specs")
 
+    def test_saved_narrative_replays_without_local_file_through_both_sync_paths(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        doc = self.doc()
+        payload = {"property_details": [{"kind": "shared", "en": "Pool", "es": "Alberca",
+                                         "source_quote": "Alberca", "source_pages": [2]}]}
+        extract_info.store_extraction("dev", "a", "brochure", payload, "fixture", source=doc)
+        with patch.object(sync, "_do_llm_extraction", side_effect=AssertionError("reader called")):
+            for entry in (lambda: sync.read_new_document(dev, doc),
+                          lambda: sync.sync_development(dev, changed_only=True,
+                                                        image_caption_limit=0)):
+                self.conn.execute("DELETE FROM extracted")
+                self.conn.commit()
+                entry()
+                saved = reads.matching_extraction(doc)
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved["data"], payload)
+                self.assertEqual(saved["model"], "fixture")
+            self.assertEqual(sync.read_new_document(dev, self.doc("unknown")), (False, None))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM extraction_versions").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM document_read_requests").fetchone()[0], 0)
+
     def test_alternate_id_archive_requires_current_public_compatible_donor(self):
         self.doc("donor", role="brochure")
         target = self.doc("target", role="brochure")

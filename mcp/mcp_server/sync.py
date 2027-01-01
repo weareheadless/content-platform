@@ -578,9 +578,16 @@ def _consume_read_receipt(dev: dict, doc: dict, *, force_id=None):
         force_id=force_id)
 
 
+def _replay_document(dev: dict, doc: dict, *, force_id=None):
+    receipt = _consume_read_receipt(dev, doc, force_id=force_id)
+    if receipt is None:
+        document_reads.replay(doc)
+    return receipt
+
+
 def read_new_document(dev: dict, doc: dict, *, force_id=None) -> tuple[bool, dict | None]:
     """Scanner and maintenance entry point. Return (attempted, answer)."""
-    if not _doc_readable(doc) or doc.get("doc_type") not in extract_info.EXTRACT_TYPES:
+    if doc.get("doc_type") not in extract_info.EXTRACT_TYPES:
         return False, None
     role = catalog.effective_document_type(dev["slug"], doc)
     if role != doc["doc_type"]:
@@ -589,20 +596,16 @@ def read_new_document(dev: dict, doc: dict, *, force_id=None) -> tuple[bool, dic
         doc = dict(doc, doc_type=role)
     if role not in extract_info.EXTRACT_TYPES:
         return False, None
+    if not _doc_readable(doc):
+        if document_reads.known(db.get_conn(), doc):
+            return False, _replay_document(dev, doc, force_id=force_id)
+        return False, None
     if role in document_reads.PRICE_TYPES:
         if not force_id and document_reads.known(db.get_conn(), doc):
-            receipt = _consume_read_receipt(dev, doc)
-            if receipt is not None:
-                return False, receipt
-            document_reads.replay(doc)
-            return False, None
+            return False, _replay_document(dev, doc)
         return True, _do_price_data(dev, doc, force_id=force_id)
     if not document_reads.reserve(doc, force_id=force_id):
-        receipt = _consume_read_receipt(dev, doc, force_id=force_id)
-        if receipt is not None:
-            return False, receipt
-        document_reads.replay(doc)
-        return False, None
+        return False, _replay_document(dev, doc, force_id=force_id)
     return True, _do_llm_extraction(dev, doc, force_id=force_id)
 
 
@@ -676,8 +679,8 @@ def sync_development(dev: dict, dry_run: bool = False,
         extractable = doc_type in extract_info.EXTRACT_TYPES
         eligible = (extractable and not changed_only and _doc_readable(doc)
                     and (bool(request) or not document_reads.known(db.get_conn(), doc)))
-        if extractable and not eligible and not dry_run:
-            result = _consume_read_receipt(dev, doc, force_id=request)
+        if extractable and not eligible and not dry_run and document_reads.known(db.get_conn(), doc):
+            result = _replay_document(dev, doc, force_id=request)
             if result and want_delivery and not delivery_tried and _apply_delivery(dev, result):
                 delivery_tried = True
                 stats["delivery"] += 1
