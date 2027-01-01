@@ -5,7 +5,7 @@ import os
 import tempfile
 from datetime import datetime, timezone
 
-from . import config, drip_vision
+from . import config, db, drip_vision
 
 
 def observation(row):
@@ -21,7 +21,7 @@ def observation(row):
 
 
 def evidence(row):
-    if not row.get("publicly_shareable") or row.get("relevance") == "mismatch":
+    if not row.get("publicly_shareable") or not db.public_source(row):
         raise ValueError("not_shareable")
     if (row.get("mapping_state") != "verified" or not row.get("verified_at")
             or row.get("folder_kind") != "development_root"
@@ -65,7 +65,7 @@ def publish_reference(record):
 
 
 def reviewed_rows(conn, slug):
-    return conn.execute("""SELECT d.*,m.mapping_state,m.folder_kind,m.verified_at,
+    rows = conn.execute("""SELECT d.*,m.mapping_state,m.folder_kind,m.verified_at,
         m.folder_id,v.drive_folder_id,s.captured_at,s.sha256,s.width,s.height,
         s.mime,s.public_url AS origin_url,r.review
         FROM documents d JOIN developments v ON v.slug=d.dev_slug
@@ -73,6 +73,7 @@ def reviewed_rows(conn, slug):
         LEFT JOIN drip_image_sources s ON s.document_id=d.id AND s.source_md5 IS d.md5
         LEFT JOIN drip_image_reviews r ON r.sha256=s.sha256
         WHERE d.dev_slug=? AND d.mime_type LIKE 'image/%' ORDER BY d.id""", (slug,))
+    return [row for row in rows if db.public_source(dict(row))]
 
 
 def manifest_rows(conn, slug, *, publish=False):

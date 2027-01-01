@@ -482,6 +482,8 @@ def review_change(conn, item, result):
         return "conflicting saved readings"
     if result.get("inputs") and result["inputs"] != input_digest(item, current.values()):
         return "source set changed"
+    if "readings" in result and result["readings"] != reading_digest(current.values()):
+        return "saved reading changed"
     if any(not d.get("md5") or any(current.get(d["drive_file_id"], {}).get(k) != d[k]
                for k in ("md5", "kind", "modified_time")) for d in result.get("sources", [])):
         return "source changed"
@@ -501,6 +503,17 @@ def review_change(conn, item, result):
 def input_digest(item, docs):
     return digest([item, [[d.get(k) for k in ("drive_file_id", "md5", "modified_time", "kind")]
                           for d in docs]])
+
+
+def reading_digest(docs):
+    # Keep the cache path stable: a correction holds the old review without
+    # turning it into a cache miss that can trigger another paid request.
+    readings = {}
+    for doc in docs:
+        if doc.get("data"):
+            data = json.loads(doc["data"])
+            readings[doc["drive_file_id"]] = [data.get("property_details"), data.get("resale_ask")]
+    return digest(readings)
 
 
 def revise(root, conn, item, result, *, owner_approved=False):
@@ -626,7 +639,8 @@ def _run_locked(root, conn, revise_held, *, owner_approved=False):
                 result = {"hold": "empty model answer", "ref": str(exc)}
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 result = {"hold": "invalid response or input", "error": str(exc)[:120]}
-            result = dict(result, slug=slug, item_id=item["id"], title=old.get("title"), inputs=inputs)
+            result = dict(result, slug=slug, item_id=item["id"], title=old.get("title"),
+                          inputs=inputs, readings=reading_digest(docs))
             if result.get("draft"):
                 change = review_change(conn, item, result)
                 if change:

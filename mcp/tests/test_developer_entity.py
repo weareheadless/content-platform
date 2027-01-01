@@ -8,6 +8,7 @@ is refused rather than becoming an entity with a page.
 from __future__ import annotations
 
 import unittest
+import sqlite3
 
 from mcp_server import developer_entity as developer
 
@@ -98,6 +99,76 @@ class MergeTest(unittest.TestCase):
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_source_key_uses_public_source_hold_semantics_and_keeps_valid_sources(self):
+        from unittest import mock
+
+        source = {
+            "publicly_shareable": 1,
+            "relevance": "ok",
+            "doc_type": "developer_profile",
+            "md5": "current",
+            "drive_file_id": "cv",
+        }
+        with mock.patch.object(developer.db, "get_document_by_drive_id", return_value=source):
+            self.assertEqual(developer._source_key("dev", "cv", "developer_profile"),
+                             "md5:current")
+            for relevance in ("review", " REVIEW ", "mismatch", " Mismatch "):
+                held = dict(source, relevance=relevance)
+                with mock.patch.object(developer.db, "get_document_by_drive_id", return_value=held):
+                    self.assertIsNone(developer._source_key("dev", "cv", "developer_profile"))
+            private = dict(source, publicly_shareable=0)
+            with mock.patch.object(developer.db, "get_document_by_drive_id", return_value=private):
+                self.assertIsNone(developer._source_key("dev", "cv", "developer_profile"))
+            missing_flag = dict(source)
+            del missing_flag["publicly_shareable"]
+            with mock.patch.object(developer.db, "get_document_by_drive_id", return_value=missing_flag):
+                self.assertIsNone(developer._source_key("dev", "cv", "developer_profile"))
+
+    def test_extraction_selector_returns_only_current_public_unheld_rows(self):
+        from unittest import mock
+
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE documents (
+                dev_slug TEXT, drive_file_id TEXT, publicly_shareable INTEGER,
+                relevance TEXT, doc_type TEXT, doc_type_override TEXT,
+                md5 TEXT, modified_time TEXT
+            );
+            CREATE TABLE extracted (
+                dev_slug TEXT, drive_file_id TEXT, doc_type TEXT,
+                data TEXT, document_hash TEXT
+            );
+        """)
+        for fid, shareable, relevance, doc_hash, current_hash in (
+            ("valid", 1, "ok", "same", "same"),
+            ("stale", 1, "ok", "old", "new"),
+            ("review", 1, " REVIEW ", "same", "same"),
+            ("mismatch", 1, " Mismatch ", "same", "same"),
+            ("private", 0, "ok", "same", "same"),
+        ):
+            connection.execute(
+                "INSERT INTO documents VALUES (?, ?, ?, ?, 'brochure', '', ?, NULL)",
+                ("dev", fid, shareable, relevance, current_hash),
+            )
+            connection.execute(
+                "INSERT INTO extracted VALUES (?, ?, 'brochure', ?, ?)",
+                ("dev", fid, '{"developer_name":"Builder ' + fid + '"}', doc_hash),
+            )
+        connection.commit()
+
+        def get_document(slug, fid):
+            row = connection.execute(
+                "SELECT * FROM documents WHERE dev_slug=? AND drive_file_id=?", (slug, fid)
+            ).fetchone()
+            return dict(row) if row else None
+
+        with (mock.patch.object(developer.db, "get_conn", return_value=connection),
+              mock.patch.object(developer.db, "get_document_by_drive_id", side_effect=get_document)):
+            found = developer.name_from_extractions("dev")
+        self.assertEqual(found[0], "Builder valid")
+        connection.close()
+
     def test_a_developer_never_comes_from_a_marketer(self):
         """The marketer column is never read as a developer name.
 

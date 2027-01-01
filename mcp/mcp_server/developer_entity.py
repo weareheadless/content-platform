@@ -203,7 +203,8 @@ def _clean_name(value: Any) -> str | None:
 
 def _source_key(slug, fid, role):
     doc = db.get_document_by_drive_id(slug, fid)
-    if (doc and doc.get("publicly_shareable") and doc.get("relevance") != "mismatch"
+    if (doc and bool(doc.get("publicly_shareable"))
+            and db.public_source(doc)
             and (doc.get("doc_type_override") or doc["doc_type"]) == role):
         return document_reads.key(doc)
 
@@ -235,7 +236,8 @@ def name_from_extractions(slug: str) -> tuple[str, dict] | None:
     rows = db.get_conn().execute(
         """SELECT e.doc_type, e.drive_file_id, e.data FROM extracted e
            JOIN documents d USING (dev_slug,drive_file_id)
-           WHERE e.dev_slug=? AND d.publicly_shareable=1 AND coalesce(d.relevance,'')!='mismatch'
+           WHERE e.dev_slug=? AND d.publicly_shareable=1
+             AND lower(trim(coalesce(d.relevance,''))) NOT IN ('mismatch','review')
              AND e.doc_type=coalesce(nullif(d.doc_type_override,''),d.doc_type)
              AND e.document_hash=coalesce(nullif(d.md5,''),nullif(d.modified_time,''))""", (slug,)
     ).fetchall()

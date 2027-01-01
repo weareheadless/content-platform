@@ -386,6 +386,25 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(revise.call_args.args[-1], saved)
         self.assertEqual((saved["slug"], saved["item_id"]), ("example", "i"))
 
+    def test_cached_review_held_when_same_bytes_get_corrected_details(self):
+        item = self.linked_item()
+        stage.save(self.root / "inventory.json", [item])
+        doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now",
+                   data=json.dumps({"property_details": [], "summary": "old"}))
+        result = dict(draft={"en": {}}, sources=[dict(doc, details=[])])
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=[doc]), \
+                patch.object(stage, "recover", return_value=result) as recover, \
+                patch.object(stage, "completion", side_effect=AssertionError):
+            stage._run_locked(self.root, self.conn, False)
+            saved = json.loads(next(self.root.glob("luna-reviewed-*.json")).read_text())
+            doc["data"] = json.dumps({"property_details": [], "summary": "new"})
+            self.assertIsNone(stage.review_change(self.conn, item, saved))
+            doc["data"] = json.dumps({"property_details": [{"en": "Corrected"}]})
+            self.assertEqual(stage.review_change(self.conn, item, saved), "saved reading changed")
+            stage._run_locked(self.root, self.conn, True)
+            recover.assert_called_once()
+
     def test_legacy_writer_hold_has_one_correction_from_quotes_and_no_reread(self):
         item = self.linked_item()
         doc = dict(drive_file_id="d", kind="brochure", md5="a", modified_time="now")
