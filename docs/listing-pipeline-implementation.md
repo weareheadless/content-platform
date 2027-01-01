@@ -47,6 +47,34 @@ schema changes, consumer writes, publication, restart or merge. Wix stays held.
    not establish an approved fact. Keep the floor-plan and interpretation
    gaps visible.
 
+### January 1 handoff
+
+- **#26:** `9a3b4cb` applies saved maintenance receipts after a local store
+  failure even when the local source cache is gone. In isolation, one
+  simulated read produced a receipt and retry applied it with no second
+  read. The read-only ledger check found 221 identifiable source hashes
+  with reservation markers and no repeated successful recovery request
+  references. Keep uncertain historic charges held; the provider usage
+  credential lacks `api.usage.read` and production has not received the
+  receipt schema.
+- **#27:** The same commit restores the source's own narrative archive and
+  holds conflicting alternate donors. Magia replay preserved the exact
+  ask, 13 details and gallery order. Drive originals verified all 31 distinct
+  images across the current and frozen galleries. The five pinned control
+  outcomes are unchanged. In the current draft path, two controls still
+  block on unknown currency; their checksum-matched price lists have no
+  explicit currency. Two other controls now have originals explicitly
+  stating MXN; that resolves the historic price evidence gap in one, while
+  the other still needs evidence for both bedroom bounds. The unrelated-
+  source control has no numeric ask but its basic preflight is ready at
+  price on request. Treat that as a subject-evidence hold; basic preflight
+  cannot establish that its property record is correct. Do not promote
+  any draft on this evidence alone.
+- **Acceptance:** 321 focused tests passed. The clean committed tree ran
+  1,949 tests with one pre-existing import error for `editorial_review`.
+  The 73 pins and five controls verified unchanged. The source/semantic
+  gaps above and the fixed 67/75 pricing result leave Stage 1 open.
+
 ### Independent checks to continue while any case is held
 
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
