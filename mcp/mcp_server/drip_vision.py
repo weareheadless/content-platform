@@ -44,10 +44,12 @@ class InconsistentFlags(ValueError):
     """A single invalid review must not block unrelated images."""
 
 
-def read_image(path, slug):
+def read_image(path, slug, *, expected_digest=None):
     guard_processing()
     raw = Path(path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
+    if expected_digest is not None and digest != expected_digest:
+        raise RuntimeError("Image changed before review")
     with Image.open(io.BytesIO(raw)) as im:
         im.thumbnail((768, 768))
         buf = io.BytesIO()
@@ -126,6 +128,8 @@ def lock_image(digest):
 def process(doc, captured_at=None):
     """Never attach a review to a replaced source or publish rejected images."""
     guard_processing()
+    from . import document_reads
+    doc = dict(doc)
     path = Path(doc["local_path"]).resolve()
     if not path.is_relative_to(config.STORAGE_DIR.resolve()):
         raise ValueError("Image outside catalog storage")
@@ -139,7 +143,9 @@ def process(doc, captured_at=None):
         if cached:
             row = json.loads(cached[0])
         else:
-            row = read_image(path, doc["dev_slug"])
+            if not document_reads.reserve_photo(doc, digest):
+                return False  # Held sources must not interrupt unrelated scanner work.
+            row = read_image(path, doc["dev_slug"], expected_digest=digest)
             if row["sha256"] != digest:
                 raise RuntimeError("Image changed during review")
             with conn:
@@ -149,7 +155,8 @@ def process(doc, captured_at=None):
             width, height = im.size
             mime = im.get_format_mimetype()
         current = conn.execute("SELECT * FROM documents WHERE id=?", (doc["id"],)).fetchone()
-        if not current or current["md5"] != doc["md5"] or path.read_bytes() != raw:
+        if (not current or not db.public_source(dict(current)) or db.remap_pending(doc["dev_slug"])
+                or current["md5"] != doc["md5"] or path.read_bytes() != raw):
             raise RuntimeError("Stale photo source")
         url = None
         if (row["is_real_estate"] and current["publicly_shareable"]

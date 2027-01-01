@@ -48,6 +48,49 @@ class DocumentReadTests(unittest.TestCase):
         db.upsert_document(doc)
         return doc
 
+    def test_interrupted_photo_review_blocks_copy_and_reclassified_source(self):
+        from mcp_server import drip_vision
+        path = self.root / "test.jpg"
+        path.write_bytes(b"isolated image")
+        def image(fid, digest):
+            doc = self.doc(fid, digest, "photo")
+            db.upsert_document(dict(doc, local_path=str(path), mime_type="image/jpeg",
+                                    is_real_estate=0))
+            return db.get_document_by_drive_id("dev", fid)
+        with patch.object(config, "STORAGE_DIR", self.root), \
+             patch.object(drip_vision, "guard_processing"), \
+             patch.object(drip_vision, "read_image", side_effect=TimeoutError) as reader:
+            with self.assertRaises(TimeoutError):
+                drip_vision.process(image("first", "original"))
+            for doc in (image("copy", "original"), image("compressed", "another")):
+                self.assertIs(drip_vision.process(doc), False)
+            reader.assert_called_once()
+        self.assertFalse(reads.reserve(self.doc("renamed", "original")))
+
+    def test_photo_cache_replays_after_source_projection_loss(self):
+        from PIL import Image
+        from mcp_server import drip_vision
+        path = self.root / "test.jpg"
+        Image.new("RGB", (8, 8)).save(path)
+        db.upsert_document(dict(self.doc(role="photo"), local_path=str(path),
+                                mime_type="image/jpeg", is_real_estate=0))
+        doc = db.get_document_by_drive_id("dev", "a")
+        def fake(path, slug, *, expected_digest):
+            with self.connect() as other:
+                self.addCleanup(other.close)
+                self.assertTrue(reads.requested(other, doc))
+            return dict(sha256=expected_digest, category="other", is_real_estate=False,
+                        caption={"en": "Test"})
+        with patch.object(config, "STORAGE_DIR", self.root), \
+             patch.object(drip_vision, "guard_processing"), \
+             patch.object(drip_vision, "read_image", side_effect=fake) as reader:
+            drip_vision.observe(doc, {})
+            with self.conn:
+                self.conn.execute("DELETE FROM drip_image_sources")
+            drip_vision.observe(doc, {})
+            reader.assert_called_once()
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM drip_image_sources").fetchone()[0], 1)
+
     def test_committed_before_interruption_and_operator_job_idempotent(self):
         doc = self.doc()
         self.assertTrue(reads.reserve(doc))
