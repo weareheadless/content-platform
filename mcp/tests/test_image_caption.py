@@ -138,10 +138,11 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
                VALUES ('test-dev', 'Test Dev', '2026-01-01', '2026-01-01')""")
         self.conn.commit()
 
-    def _insert_local_image(self, file_id, *, publicly_shareable=True, relevance=None):
+    def _insert_local_image(self, file_id, *, publicly_shareable=True, relevance=None,
+                            color=(12, 34, 56)):
         # Real local bytes and matching Drive MD5 keep this on the normal DB path.
         image = self.root / f"{file_id}.jpg"
-        Image.new("RGB", (1, 1), color=(12, 34, 56)).save(image, format="JPEG")
+        Image.new("RGB", (1, 1), color=color).save(image, format="JPEG")
         db.upsert_document({
             "dev_slug": "test-dev", "drive_file_id": file_id,
             "drive_name": f"{file_id}.jpg", "doc_type": "photo",
@@ -164,6 +165,52 @@ class CaptionDevelopmentImagesTest(unittest.TestCase):
             self.assertEqual(image_caption.caption_development_images("test-dev"), 0)
             self.assertEqual(image_caption.caption_development_images("test-dev"), 0)
         classify.assert_called_once()
+
+    def test_max_images_limits_attempts_after_held_image_and_failed_classification(self):
+        self._insert_local_image("a-held", publicly_shareable=False)
+        self._insert_local_image("b-fails")
+        self._insert_local_image("c-untouched", color=(78, 90, 123))
+
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", return_value=None) as classify:
+            self.assertEqual(
+                image_caption.caption_development_images("test-dev", max_images=1), 0
+            )
+
+        classify.assert_called_once()
+        self.assertEqual(Path(classify.call_args.args[0]).name, "b-fails.jpg")
+        for file_id in ("a-held", "b-fails", "c-untouched"):
+            self.assertIsNone(
+                db.get_document_by_drive_id("test-dev", file_id)["caption"]
+            )
+
+    def test_non_real_estate_result_at_max_images_skips_fallback(self):
+        self._insert_local_image("a-non-real-estate")
+        self._insert_local_image("b-untouched", color=(78, 90, 123))
+        result = {
+            "category": "other",
+            "caption": "Person speaking at an event",
+            "is_real_estate": False,
+        }
+        with mock.patch.object(image_caption.config, "VISION_API_KEY", "fake"), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_ENABLED", True), \
+             mock.patch.object(image_caption.config, "IMAGE_CAPTION_MAX", 10), \
+             mock.patch.object(image_caption, "classify_image", return_value=result), \
+             mock.patch.object(image_caption, "find_better_images") as fallback:
+            self.assertEqual(
+                image_caption.caption_development_images("test-dev", max_images=1), 1
+            )
+
+        fallback.assert_not_called()
+        self.assertEqual(
+            db.get_document_by_drive_id("test-dev", "a-non-real-estate")["caption"],
+            "Person speaking at an event",
+        )
+        self.assertIsNone(
+            db.get_document_by_drive_id("test-dev", "b-untouched")["caption"]
+        )
 
     def test_successful_classification_attaches_caption(self):
         self._insert_local_image("success")

@@ -62,7 +62,7 @@ class CaptionFallbackTests(unittest.TestCase):
 
         self.drive.download_file.side_effect = download
 
-    def run_fallback(self, classify, compressor=None):
+    def run_fallback(self, classify, compressor=None, max_to_try=12):
         with (
             mock.patch("mcp_server.drive.list_folder_snapshot",
                        self.drive.list_folder_snapshot),
@@ -72,7 +72,7 @@ class CaptionFallbackTests(unittest.TestCase):
                        compressor or mock.Mock(return_value=None)),
             mock.patch.object(image_caption, "classify_image", side_effect=classify),
         ):
-            return image_caption.find_better_images("dev")
+            return image_caption.find_better_images("dev", max_to_try=max_to_try)
 
     def test_timeout_reservation_prevents_a_second_classification_attempt(self):
         timeout_classifier = mock.Mock(side_effect=TimeoutError("provider timeout"))
@@ -125,6 +125,57 @@ class CaptionFallbackTests(unittest.TestCase):
 
         classify = mock.Mock(side_effect=TimeoutError("provider timeout"))
         self.assertEqual(self.run_fallback(classify, mock.Mock(side_effect=compress)), 0)
+        classify.assert_called_once()
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
+
+    def test_invalid_checksum_does_not_consume_single_attempt_budget(self):
+        payloads = {
+            "invalid": b"corrupt original",
+            "valid-1": b"first valid original",
+            "valid-2": b"second valid original",
+        }
+        files = [
+            {
+                "id": file_id,
+                "name": f"pool-{index}.jpg",
+                "path": f"Gallery/pool-{index}.jpg",
+                "mimeType": "image/jpeg",
+                "md5Checksum": (
+                    "wrong-checksum" if file_id == "invalid"
+                    else hashlib.md5(payload).hexdigest()
+                ),
+                "modifiedTime": f"2027-01-0{index}T00:00:00Z",
+            }
+            for index, (file_id, payload) in enumerate(payloads.items(), start=1)
+        ]
+        self.drive.list_folder_snapshot.return_value = SimpleNamespace(
+            status="complete", files=files,
+        )
+        downloaded = []
+
+        def download(file, path):
+            downloaded.append(file["id"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payloads[file["id"]])
+            return path
+
+        self.drive.download_file.side_effect = download
+        compressed = []
+
+        def compress(source, destination):
+            data = source.read_bytes()
+            output = b"derivative:" + data
+            compressed.append(output)
+            destination.write_bytes(output)
+            return destination
+
+        classify = mock.Mock(side_effect=TimeoutError("provider timeout"))
+        self.assertEqual(
+            self.run_fallback(classify, mock.Mock(side_effect=compress), max_to_try=1),
+            0,
+        )
+        self.assertEqual(downloaded, ["invalid", "valid-1"])
+        self.assertEqual(compressed, [b"derivative:" + payloads["valid-1"]])
         classify.assert_called_once()
         self.assertEqual(self.conn.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
 

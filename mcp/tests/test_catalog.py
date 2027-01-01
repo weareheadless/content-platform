@@ -964,3 +964,53 @@ class SaleClassPayloadReadTest(unittest.TestCase):
             published["structured"]["sale_class_evidence"],
             [{"document": "Lista.pdf", "quote": "Listo para entregar"}],
         )
+
+
+class VisionOnlyPropertyDetailsTest(unittest.TestCase):
+    def test_build_structured_drops_unverified_vision_property_details(self):
+        vision_doc = {
+            **_doc("technical_specs", "vision.jpg", "/tmp/vision.jpg"),
+            "publicly_shareable": 1,
+        }
+        valid_doc = {
+            **_doc("brochure", "source.pdf", "/tmp/source.pdf"),
+            "publicly_shareable": 1,
+        }
+        quote = {
+            "kind": "shared",
+            "en": "Pool",
+            "es": "Alberca",
+            "source_quote": "The shared pool is on the rooftop.",
+        }
+        extractions = [
+            {
+                "drive_file_id": "vision.jpg", "doc_type": "technical_specs",
+                "document_hash": "t",
+                "data": {
+                    "listing_type_basis": "unverified_vision_only",
+                    "property_details": [dict(quote, en="Gym", es="Gimnasio",
+                                              source_quote="Visual estimate: gym")],
+                },
+            },
+            {
+                "drive_file_id": "source.pdf", "doc_type": "brochure",
+                "document_hash": "t",
+                "data": {"property_details": [quote]},
+            },
+        ]
+        with mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=extractions), \
+             mock.patch.object(catalog.db, "get_development_fact_overrides", return_value={}), \
+             _stored_price_lists():
+            structured = catalog._build_structured(
+                "dev", [vision_doc, valid_doc], {"slug": "dev", "name": "Dev"}
+            )
+
+        self.assertEqual([detail["source_id"] for detail in structured["property_details"]],
+                         ["source.pdf"])
+        self.assertIn(
+            {"document_id": "vision.jpg", "name": "vision.jpg",
+             "gap": "unverified_vision_only",
+             "detail": "the image reading needs independent source evidence"},
+            structured["evidence_gaps"],
+        )

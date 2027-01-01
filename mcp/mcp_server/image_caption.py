@@ -195,7 +195,19 @@ def classify_image(image_path: Path, *, raw=None) -> dict | None:
         return None
 
 
-def _classify_once(doc, *, new_folder=None):
+class _CaptionBudget:
+    def __init__(self, limit):
+        self.remaining = limit
+
+    def classify(self, path, raw):
+        # Empty, rejected and interrupted responses may all be billed.
+        if self.remaining <= 0:
+            return None
+        self.remaining -= 1
+        return classify_image(path, raw=raw)
+
+
+def _classify_once(doc, budget, *, new_folder=None):
     from . import document_reads
     path = Path(doc["local_path"])
     if not config.VISION_API_KEY or not path.is_file() or not doc.get("md5"):
@@ -203,7 +215,7 @@ def _classify_once(doc, *, new_folder=None):
     raw = path.read_bytes()
     if not document_reads.reserve_photo(doc, hashlib.sha256(raw).hexdigest(), new_folder=new_folder):
         return None
-    result = classify_image(path, raw=raw)
+    result = budget.classify(path, raw)
     if not result or not path.is_file() or path.read_bytes() != raw:
         return None
     if new_folder is None:
@@ -232,10 +244,11 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
     if caption_limit < 0:
         raise ValueError("max_images must be non-negative")
 
+    budget = _CaptionBudget(caption_limit)
     captioned = 0
     flagged_non_re = False
     for doc in db.get_documents(slug):
-        if captioned >= caption_limit:
+        if budget.remaining <= 0:
             break
         if not db.public_source(doc):
             continue
@@ -268,7 +281,7 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
             continue
         if doc.get("caption"):
             continue
-        result = _classify_once(doc)
+        result = _classify_once(doc, budget=budget)
         if result:
             db.update_document_caption(
                 slug, doc["drive_file_id"], result["category"], result["caption"]
@@ -285,9 +298,10 @@ def caption_development_images(slug: str, *, max_images: int | None = None) -> i
     # Fallback: if any image was flagged non-real-estate (a person speaking,
     # logo, event, etc.), the folder it came from is likely the wrong one.
     # Look in OTHER folders for real property photos.
-    if flagged_non_re or any(db.public_source(d) and d.get("is_real_estate") == 0
-                             for d in db.get_documents(slug)):
-        added = find_better_images(slug)
+    if budget.remaining and (flagged_non_re or any(
+            db.public_source(d) and d.get("is_real_estate") == 0
+            for d in db.get_documents(slug))):
+        added = find_better_images(slug, max_to_try=min(12, budget.remaining))
         if added:
             log.info(f"[{slug}] fallback: added {added} real-estate images from other folders")
     return captioned
@@ -428,15 +442,16 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
 
     ordered_folders = sorted(by_folder.keys(), key=_folder_priority, reverse=True)
 
+    budget = _CaptionBudget(max_to_try)
     added = 0
     for folder in ordered_folders:
-        if added >= max_to_try:
+        if budget.remaining <= 0:
             break
         if folder in bad_folders:
             log.info(f"[{slug}] fallback: skipping wrong folder '{folder}' (produced non-real-estate images)")
             continue
         for f in by_folder[folder]:
-            if added >= max_to_try:
+            if budget.remaining <= 0:
                 break
             file_id = f["id"]
             mime = f.get("mimeType", "")
@@ -466,7 +481,7 @@ def find_better_images(slug: str, max_to_try: int = 12) -> int:
                     "doc_type": "other",
                     "modified_time": f.get("modifiedTime"),
                 }
-                cls = _classify_once(doc, new_folder=root)
+                cls = _classify_once(doc, budget=budget, new_folder=root)
                 if cls is None:
                     continue
                 if not is_real_estate_image(cls):
