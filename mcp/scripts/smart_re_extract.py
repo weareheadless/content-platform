@@ -39,16 +39,15 @@ def main():
     parser.add_argument("--force", action="store_true",
                         help="Force re-extract the full doc (amenities/description/unit_types/delivery) even when already present")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
 
     if not args.dev and not args.all:
         parser.print_help()
         return
 
     config.ensure_dirs()
-    dev_slug = args.dev
-    if args.dev is None and args.limit:
-        dev_slug = None  # --limit only meaningful with --all
-    stats = sync.sync_catalog(dev_slug=dev_slug, dry_run=args.dry_run, limit=args.limit,
+    stats = sync.sync_catalog(dev_slug=args.dev, dry_run=args.dry_run, limit=args.limit,
                               force_full=args.force, start=args.start)
     log.info(f"Done: {stats}")
 

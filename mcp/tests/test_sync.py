@@ -960,6 +960,15 @@ class SyncCatalogWebflowGuardTest(_WithTempDb):
     integration client.
     """
 
+    def test_sync_catalog_nonpositive_limits_never_dispatch(self):
+        self._insert_dev("example")
+        with mock.patch.object(sync, "sync_development") as run:
+            for slug in (None, "example"):
+                self.assertFalse(any(sync.sync_catalog(dev_slug=slug, limit=0).values()))
+                with self.assertRaises(ValueError):
+                    sync.sync_catalog(dev_slug=slug, limit=-1)
+            run.assert_not_called()
+
     def test_sync_catalog_never_patches_webflow(self):
         self._insert_dev("has-docs")
         self._insert_doc("has-docs", "fid1", "brochure")

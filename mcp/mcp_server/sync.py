@@ -788,10 +788,14 @@ def sync_catalog(dev_slug: str | None = None, dry_run: bool = False,
         start: With dev_slug=None, resume the run starting from this dev slug
             (inclusive) instead of the top of the list.
     """
-    db.init_db()
     totals = {"price_range": 0, "price_sqm": 0, "amenities": 0,
               "description": 0, "delivery": 0, "listing_type": 0,
               "financing_plan": 0, "captions": 0}
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative")
+    if limit == 0:
+        return totals
+    db.init_db()
 
     if dev_slug:
         dev = db.get_development(dev_slug)
