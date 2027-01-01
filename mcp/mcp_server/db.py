@@ -1509,6 +1509,8 @@ def init_db() -> None:
     # ── Migrations for existing DBs ──────────────────────────────────────
     scan_state_cols = {r[1] for r in conn.execute(
         "PRAGMA table_info(drive_scan_state)").fetchall()}
+    if "pending_remap" not in scan_state_cols:
+        conn.execute("ALTER TABLE drive_scan_state ADD COLUMN pending_remap INTEGER")
     if "last_structure_hash" not in scan_state_cols:
         conn.execute(
             "ALTER TABLE drive_scan_state ADD COLUMN last_structure_hash TEXT"
@@ -3566,6 +3568,10 @@ def promote_drive_mapping(mapping_id: int, *, verified_by: str,
             raise ValueError(
                 f"folder is already verified for development {duplicate['dev_slug']}"
             )
+        previous = conn.execute(
+            "SELECT folder_id FROM development_drive_mappings WHERE dev_slug=? AND is_current=1",
+            (mapping["dev_slug"],),
+        ).fetchone()
         conn.execute(
             """UPDATE development_drive_mappings
                   SET is_current=0, mapping_state='retired', retired_at=?, updated_at=?
@@ -3597,6 +3603,17 @@ def promote_drive_mapping(mapping_id: int, *, verified_by: str,
                  frozen_at=NULL, updated_at=excluded.updated_at""",
             (mapping["dev_slug"], mapping["revision"], "never_scanned", now),
         )
+        if not previous or previous["folder_id"] != mapping["folder_id"]:
+            conn.execute(
+                """UPDATE drive_scan_state SET pending_remap=?
+                   WHERE dev_slug=? AND EXISTS (SELECT 1 FROM documents WHERE dev_slug=?)""",
+                (mapping["revision"], mapping["dev_slug"], mapping["dev_slug"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE drive_scan_state SET pending_remap=? WHERE dev_slug=? AND pending_remap IS NOT NULL",
+                (mapping["revision"], mapping["dev_slug"]),
+            )
         result = conn.execute(
             "SELECT * FROM development_drive_mappings WHERE id = ?", (mapping_id,)
         ).fetchone()
@@ -3604,6 +3621,19 @@ def promote_drive_mapping(mapping_id: int, *, verified_by: str,
 
 
 # ── Drive scan health ─────────────────────────────────────────────────────
+
+def remap_pending(dev_slug: str, *, conn=None) -> bool:
+    return (get_drive_scan_state(dev_slug, conn=conn) or {}).get("pending_remap") is not None
+
+
+def finish_remap(dev_slug: str, revision: int) -> bool:
+    """Release the hold only for the scanner that reconciled this root."""
+    with transaction() as conn:
+        return conn.execute(
+            """UPDATE drive_scan_state SET pending_remap=NULL
+               WHERE dev_slug=? AND pending_remap=? AND mapping_revision=?""",
+            (dev_slug, revision, revision),
+        ).rowcount > 0
 
 def get_drive_scan_state(dev_slug: str, *, conn=None) -> dict | None:
     cursor = (conn or get_conn()).execute(
@@ -3785,9 +3815,9 @@ def backfill_drive_scan_success(dev_slug: str, *, mapping_revision: int,
 def mark_data_current(dev_slug: str) -> bool:
     with transaction() as conn:
         row = conn.execute(
-            "SELECT source_health FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
+            "SELECT source_health, pending_remap FROM drive_scan_state WHERE dev_slug=?", (dev_slug,)
         ).fetchone()
-        if not row or row["source_health"] != "healthy":
+        if not row or row["source_health"] != "healthy" or row["pending_remap"] is not None:
             return False
         if not conn.execute(
             "SELECT 1 FROM documents WHERE dev_slug=? LIMIT 1", (dev_slug,)

@@ -164,6 +164,7 @@ def _write():
 def current(doc):
     live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
     return bool(live and key(doc) and key(live) == key(doc)
+                and not db.remap_pending(doc["dev_slug"])
                 and live.get("publicly_shareable", 1)
                 and (live.get("is_real_estate") != 0 or db.is_price_document(live))
                 and live.get("relevance") != "mismatch"
@@ -274,13 +275,14 @@ def cached_price(conn, doc):
     slug, fid, digest = doc["dev_slug"], doc["drive_file_id"], version(doc)
     # Image captioning marks scans as non-gallery media, including price sheets.
     if (not digest or not db.is_price_document(doc) or not doc.get("publicly_shareable", 1)
-            or doc.get("relevance") == "mismatch"):
+            or doc.get("relevance") == "mismatch" or db.remap_pending(slug, conn=conn)):
         return None
     if price_sqm._price_suppression_reason(slug, fid, digest, conn,
                                            content_hash=bool(doc.get("md5"))):
         return None
+    latest = {}
     for table, order in (("price_sqm", "updated_at"), ("price_sqm_history", "id")):
-        row = conn.execute(
+        rows = conn.execute(
             f"""SELECT p.* FROM {table} p
                  JOIN documents d ON d.dev_slug=p.dev_slug AND d.drive_file_id=p.drive_file_id
                  WHERE p.dev_slug=? AND p.source_md5=?
@@ -288,18 +290,38 @@ def cached_price(conn, doc):
                    AND coalesce(d.relevance,'')!='mismatch'
                    AND coalesce(nullif(d.doc_type_override,''),d.doc_type)=?
                    AND (d.drive_file_id=? OR (? AND d.md5=p.source_md5))
-                 ORDER BY p.{order} DESC LIMIT 1""",
+                 ORDER BY p.{order} DESC, p.drive_file_id""",
             (slug, digest, doc.get("doc_type_override") or doc["doc_type"],
-             fid, bool(doc.get("md5")))).fetchone()
-        if row:
-            row = dict(row)
-            envelope = price_sqm.decode_type_ranges(row.get("type_ranges_json")) or {}
-            if (row.get("expired_at") or envelope.get("status_needs_image")
-                    or price_sqm._currency_contradiction(envelope.get("currency_quote"),
-                        str(envelope.get("currency") or row.get("currency") or "").upper())):
+             fid, bool(doc.get("md5"))))
+        for row in rows:
+            if row["drive_file_id"] == fid:
+                # An exact history row outranks another file's current view.
+                latest = {fid: dict(row)}
+                break
+            latest.setdefault(row["drive_file_id"], dict(row))
+        if fid in latest:
+            break
+    selected = None
+    for row in latest.values():
+        envelope = price_sqm.decode_type_ranges(row.get("type_ranges_json")) or {}
+        if (row.get("expired_at") or envelope.get("status_needs_image")
+                or price_sqm._currency_contradiction(envelope.get("currency_quote"),
+                    str(envelope.get("currency") or row.get("currency") or "").upper())):
+            return None
+        if len(latest) > 1:
+            # Compare the projected content, excluding timestamps and file IDs.
+            try:
+                payload = (json.loads(row["type_ranges_json"]), json.loads(row["units_json"] or "[]"),
+                           row["currency"], row["notes"], row["size_m2_min"], row["size_m2_max"],
+                           *(row[col] for col in db.PRICE_SQM_COLUMNS))
+            except (TypeError, ValueError):
                 return None
-            return row
-    return None
+            if selected is not None and payload != expected:
+                return None
+            expected = payload
+        if selected is None:
+            selected = row
+    return selected
 
 
 def replay(doc):
@@ -315,10 +337,12 @@ def replay(doc):
     with _write() as conn:
         if not current(doc):
             return
+        archive_id = fid
         if role in PRICE_TYPES:
             row = cached_price(conn, doc)
             if not row or not row["type_ranges_json"]:
                 return
+            archive_id = row["drive_file_id"]
             if (db.get_price_sqm(slug, fid) or {}).get("source_md5") != digest:
                 db.upsert_price_sqm(slug, fid, row["currency"],
                                     {k: row[col] for k, col in db.UNIT_TYPE_TO_COL.items()},
@@ -339,7 +363,8 @@ def replay(doc):
                          AND coalesce(donor.is_real_estate,1) != 0
                          AND coalesce(donor.relevance,'') != 'mismatch')))
                   AND coalesce(model,'') != 'source_rules'
-               ORDER BY id DESC""", (slug, digest, role, fid, bool(doc.get("md5"))))
+               ORDER BY id DESC""", (slug, digest, role, archive_id,
+                                     bool(doc.get("md5")) and role not in PRICE_TYPES))
         saved = candidates.fetchone()
         if saved is None:
             return

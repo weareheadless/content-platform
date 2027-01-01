@@ -1248,6 +1248,9 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
         blocker("mapping_required", "source.mapping", "A verified development-root mapping is required")
     if source_state != "up_to_date":
         blocker("source_snapshot_required", "source", f"Current complete source snapshot required; source is {source_state}")
+    if scan.get("pending_remap") is not None:
+        blocker("remap_pending", "development.drive_folder_id",
+                "Reconcile the new Drive folder before using previous sources")
     if scan.get("source_health") != "healthy":
         blocker("source_unavailable", "source.health", "Mapped Drive source is not healthy")
     if dev.get("data_state") != "current":

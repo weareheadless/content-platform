@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import db, improve_drip
+from mcp_server import db, document_reads, improve_drip, price_sqm
 
 
 class ImproveDripTest(unittest.TestCase):
@@ -157,6 +157,60 @@ class ImproveDripTest(unittest.TestCase):
         self.assertEqual(second["items"], [])
         ledger = json.loads((improve_drip.STATE_DIR / "ledger.json").read_text())
         self.assertEqual(len(ledger), 2)  # prior history plus today's read
+
+    def test_run_recovers_pending_receipt_before_paid_selection_and_on_retry(self):
+        doc = db.get_document_by_drive_id("linked", "l-new")
+        self.assertTrue(document_reads.reserve(doc))
+        result = {
+            "currency": "MXN",
+            "price_range": "2,000,000 MXN",
+            "price_per_sqm": {"1_bed": 29411.76},
+            "units": [["A", "1_bed", 2_000_000, 68, "available"]],
+            "type_ranges": price_sqm.type_ranges_from_units(
+                [["A", "1_bed", 2_000_000, 68, "available"]]),
+            "input": "text",
+            "notes": "computed from units: 1_bed=1",
+        }
+        self.assertTrue(document_reads.save_pending(doc, result))
+        other_doc = db.get_document_by_drive_id("other", "o-price")
+        self.assertTrue(document_reads.reserve(other_doc))
+        self.assertTrue(document_reads.save_pending(other_doc, result))
+        # The cache is gone, but the durable receipt and ledger marker remain.
+        self._conn.execute(
+            "UPDATE documents SET local_path=NULL WHERE dev_slug='linked' AND drive_file_id='l-new'")
+        self._conn.commit()
+        ledger = improve_drip.load_ledger()
+        improve_drip._reserve(ledger, "price", doc, "2026-12-23")
+        improve_drip._record(ledger, "price", doc, "error: RuntimeError", 0, "2026-12-23")
+        improve_drip.save_ledger(ledger)
+
+        with mock.patch.object(improve_drip, "_read_price") as paid_price, \
+             mock.patch.object(improve_drip, "_read_facts") as paid_facts, \
+             mock.patch.object(improve_drip, "_process_spend", return_value=0.0):
+            preview = improve_drip.run(budget=0, dev_slug="linked", dry_run=True, today="2026-12-23")
+            self.assertEqual(preview["receipts_recovered"], 0)
+            self.assertIsNone(db.get_price_sqm("linked", "l-new"))
+            first = improve_drip.run(budget=0, dev_slug="linked", today="2026-12-23")
+            second = improve_drip.run(budget=0, dev_slug="linked", today="2026-12-23")
+
+        self.assertEqual(first["receipts_recovered"], 1)
+        self.assertEqual(second["receipts_recovered"], 0)
+        self.assertEqual(improve_drip.load_ledger(), ledger)
+        self.assertEqual(first["items"], [])
+        self.assertEqual(second["items"], [])
+        self.assertIsNotNone(db.get_price_sqm("linked", "l-new"))
+        pending = self._conn.execute(
+            """SELECT pending_json FROM document_read_requests
+                WHERE dev_slug='linked' AND drive_file_id='l-new'"""
+        ).fetchone()[0]
+        self.assertIsNone(pending)
+        other_pending = self._conn.execute(
+            """SELECT pending_json FROM document_read_requests
+                WHERE dev_slug='other' AND drive_file_id='o-price'"""
+        ).fetchone()[0]
+        self.assertIsNotNone(other_pending)
+        paid_price.assert_not_called()
+        paid_facts.assert_not_called()
 
 
 class CommandCodeSessionTest(unittest.TestCase):

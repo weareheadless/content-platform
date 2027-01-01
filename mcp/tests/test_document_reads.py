@@ -630,6 +630,46 @@ class DocumentReadTests(unittest.TestCase):
                                      source_md5="one", type_ranges_json=raw, units_json="[]")
         return doc
 
+    def test_remap_holds_replay_until_matching_reconciliation(self):
+        db.upsert_development({"slug": "dev", "name": "Dev", "drive_folder_id": "old"})
+        own = self.price()
+        target = self.doc("target", role="price_list")
+        db.add_drive_mapping("dev", "old", "url-old", is_current=True,
+                             mapping_state="verified", folder_kind="development_root")
+        new = db.add_drive_mapping("dev", "new", "url-new")
+        db.promote_drive_mapping(new["id"], verified_by="test")
+        dev = {"slug": "dev", "name": "Dev"}
+        self.assertEqual(sync.read_new_document(dev, target), (False, None))
+        self.assertIsNone(db.get_price_sqm("dev", "target"))
+        self.assertFalse(reads.current(own))
+        self.assertFalse(db.finish_remap("dev", new["revision"] - 1))
+        self.assertFalse(reads.current(own))
+        db.remove_document("dev", "a")
+        self.assertTrue(db.finish_remap("dev", new["revision"]))
+        self.assertTrue(reads.current(target))
+        self.assertEqual(sync.read_new_document(dev, target), (False, None))
+        self.assertIsNone(db.get_price_sqm("dev", "target"))
+        self.assertTrue(reads.known(self.conn, target))
+
+    def test_price_replay_prefers_exact_history_and_holds_conflicting_copies(self):
+        own = self.price()
+        self.doc("b", role="price_list")
+        target = self.doc("target", role="price_list")
+        raw = db.get_price_sqm_history("dev")[0]["type_ranges_json"]
+        db.upsert_price_sqm("dev", "b", "USD", {"studio": 20}, source_md5="one",
+                            type_ranges_json=raw, units_json="[]")
+        self.assertEqual(reads.cached_price(self.conn, own)["studio"], 10)
+        self.assertFalse(reads.claim(target))
+        self.assertIsNone(db.get_price_sqm("dev", "target"))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM document_read_requests").fetchone()[0], 0)
+        db.upsert_price_sqm("dev", "b", "USD", {"studio": 10}, source_md5="one",
+                            type_ranges_json=raw, units_json='[{"price":200}]')
+        self.assertIsNone(reads.cached_price(self.conn, target))
+        db.upsert_price_sqm("dev", "b", "USD", {"studio": 10}, source_md5="one",
+                            type_ranges_json=json.dumps(json.loads(raw), indent=2), units_json="[]")
+        self.assertFalse(reads.claim(target))
+        self.assertEqual(db.get_price_sqm("dev", "target")["studio"], 10)
+
     def test_price_history_replays_once_suppression_and_expiry_block_copies(self):
         source = dict(self.price(), mime_type="image/png", is_real_estate=0,
                       caption_category="document")

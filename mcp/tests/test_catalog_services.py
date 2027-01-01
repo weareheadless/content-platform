@@ -102,6 +102,34 @@ class SourceProtectionTest(_CatalogDbTest):
 
 
 class LifecycleAndMappingTest(_CatalogDbTest):
+    def test_remap_requires_complete_successful_scanner_reconciliation(self):
+        from mcp_server import operations_service, scanner_service
+        self.add_dev("alpha", drive_folder_id="old")
+        db.upsert_document({"dev_slug": "alpha", "drive_file_id": "old-file", "doc_type": "brochure"})
+        candidate = db.add_drive_mapping("alpha", "new", "url")
+        db.promote_drive_mapping(candidate["id"], verified_by="test")
+        dev = db.get_development("alpha")
+        scanner = scanner_service._legacy_scanner()
+        snapshot = DriveSnapshot(status="complete", folder_id="new", folder_name="New",
+                                 files=[{"id": "new-file", "name": "New.pdf", "mimeType": "application/pdf"}],
+                                 subfolders=[])
+        with mock.patch.object(scanner_service.drive, "check_access", return_value=(True, None)), \
+             mock.patch.object(scanner_service.seeds, "seed_catalog", return_value={}), \
+             mock.patch.object(scanner_service.seeds, "load_basetotal_snapshot", return_value={}), \
+             mock.patch.object(scan_service, "periodic_targets", return_value=[dev]), \
+             mock.patch.object(scanner_service.drive, "list_folder_snapshot", return_value=snapshot), \
+             mock.patch.object(scanner, "process_new_files", side_effect=[
+                 {"failed": 1}, {"failed": 0}]), \
+             mock.patch("mcp_server.sync.sync_development") as sync:
+            for failed in (True, False):
+                run = db.create_scanner_run("manual", requested_by="test")
+                scanner_service.run_cycle(run["id"])
+                self.assertEqual(db.remap_pending("alpha"), failed)
+                packet = operations_service.listing_publication_preflight("alpha")
+                self.assertEqual("remap_pending" in {b["code"] for b in packet["blockers"]}, failed)
+            sync.assert_called_once()
+            self.assertIsNone(db.get_document_by_drive_id("alpha", "old-file"))
+
     def test_archive_preserves_record_and_suppresses_source(self):
         self.add_dev("alpha", drive_folder_id="folder")
         db.add_drive_mapping("alpha", "folder", "https://drive.google.com/drive/folders/folder",

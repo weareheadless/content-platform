@@ -337,6 +337,37 @@ def _read_facts(doc: dict) -> str:
     return "stored"
 
 
+def _recover_pending_receipts(dev_slug: str | None = None) -> int:
+    """Apply eligible saved reads before selecting any paid work."""
+    from mcp_server import sync
+
+    conn = db.get_conn()
+    sql = """SELECT d.*, dev.name AS dev_name, dev.zone AS dev_zone,
+                    dev.location AS dev_location
+               FROM document_read_requests request
+               JOIN documents d
+                 ON d.dev_slug=request.dev_slug AND d.drive_file_id=request.drive_file_id
+               JOIN developments dev ON dev.slug=d.dev_slug
+              WHERE request.applied=0 AND request.pending_json IS NOT NULL
+                AND request.pending_force_id IS NULL
+                AND COALESCE(dev.lifecycle_state, 'active')='active'
+                AND COALESCE(d.publicly_shareable, 1)=1
+                AND COALESCE(d.relevance, '') != 'mismatch'"""
+    params: tuple = ()
+    if dev_slug is not None:
+        sql += " AND d.dev_slug=?"
+        params = (dev_slug,)
+    sql += " ORDER BY d.dev_slug, d.drive_file_id"
+    recovered = 0
+    for row in conn.execute(sql, params).fetchall():
+        doc = dict(row)
+        dev = {"slug": doc["dev_slug"], "name": doc.get("dev_name") or doc["dev_slug"],
+               "zone": doc.get("dev_zone"), "location": doc.get("dev_location")}
+        if sync._consume_read_receipt(dev, doc) is not None:
+            recovered += 1
+    return recovered
+
+
 @contextmanager
 def _lock():
     """Hold the improvement lock and the price re-read lock.
@@ -363,7 +394,8 @@ def _lock():
 
 
 def run(*, budget: float | None = None, dry_run: bool = False,
-        limit: int | None = None, today: str | None = None) -> dict:
+        limit: int | None = None, today: str | None = None,
+        dev_slug: str | None = None) -> dict:
     """Read queued documents in priority order until the day's budget is used."""
     budget = DAILY_BUDGET_USD if budget is None else float(budget)
     day = today or datetime.now(timezone.utc).date().isoformat()
@@ -371,11 +403,15 @@ def run(*, budget: float | None = None, dry_run: bool = False,
         ledger = load_ledger()
         runner = _price_runner()
         runner.CALL_DELAY = 0
+        recovered = 0 if dry_run else _recover_pending_receipts(dev_slug)
         queue = build_queue(ledger=ledger, runner=runner)
+        if dev_slug is not None:
+            queue = [item for item in queue if item["doc"]["dev_slug"] == dev_slug]
         already = spent_today(ledger, day)
         report = {
             "day": day, "budget": budget, "spent_before": already,
             "backlog": summarize_queue(queue), "dry_run": dry_run,
+            "receipts_recovered": recovered,
             "detail_coverage_before": detail_coverage(db.get_conn()),
             "items": [], "stopped": None,
         }
@@ -439,8 +475,11 @@ def run(*, budget: float | None = None, dry_run: bool = False,
             report["stopped"] = report["stopped"] or "queue_empty"
 
         report["spent"] = round(spent_today(ledger, day) - already, 4)
-        report["remaining"] = summarize_queue(
-            build_queue(ledger=ledger, runner=runner))
+        remaining = build_queue(ledger=ledger, runner=runner)
+        if dev_slug is not None:
+            remaining = [item for item in remaining
+                         if item["doc"]["dev_slug"] == dev_slug]
+        report["remaining"] = summarize_queue(remaining)
         report["detail_coverage_after"] = detail_coverage(db.get_conn())
         write_report(report)
         return report

@@ -301,6 +301,11 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
             if not folder_id:
                 raise RuntimeError("development has no Drive folder")
             snapshot = drive.list_folder_snapshot(folder_id)
+            current_mapping = scan_service.mapping_for_scan(dev) or {}
+            if (snapshot.folder_id != folder_id
+                    or current_mapping.get("folder_id") != folder_id
+                    or current_mapping.get("revision", 0) != (mapping or {}).get("revision", 0)):
+                raise RuntimeError("Drive root changed while listing the folder")
             state = scan_service.record_snapshot(dev, snapshot,
                                                  mapping_revision=(mapping or {}).get("revision", 0))
             if snapshot.status == "complete":
@@ -362,12 +367,15 @@ def run_cycle(run_id: int | None = None, *, max_targets: int | None = None,
                 for key in listing_totals:
                     listing_totals[key] += counts[key]
                 scanner.remove_stale_documents(scan_dev, snapshot)
+                reconciled = not file_failures and db.finish_remap(
+                    dev["slug"], (mapping or {}).get("revision", 0))
                 # process_new_files already performs the event-path extraction
                 # for files it actually ingested. Do not run a full sync merely
                 # because an aggregate folder contains child-development files
                 # that are not parent documents.
-                if files_processed and (not isinstance(ingest, dict)
-                                        or ingest.get("non_image_processed", files_processed)):
+                non_image = (ingest.get("non_image_processed", files_processed)
+                             if isinstance(ingest, dict) else files_processed)
+                if reconciled or (files_processed and non_image and not db.remap_pending(dev["slug"])):
                     from . import sync
                     with _heartbeat_loop(
                         run_id,
