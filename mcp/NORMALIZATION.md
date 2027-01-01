@@ -1,7 +1,7 @@
 # Field vocabulary
 
 Use `mcp_server/normalize.py` for canonical labels and the
-[contract](../docs/listing-pipeline-implementation.md) for evidence and pricing.
+[listing rules](../docs/listing-rules.md) for evidence and pricing.
 Keep source wording and qualifiers alongside normalized values. Unknown labels
 remain evidence. Never infer a currency, location or delivery date from a default.
 

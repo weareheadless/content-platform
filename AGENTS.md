@@ -1,8 +1,7 @@
 # Working in this repository
 
-For listing work, start with the [listing contract](docs/listing-pipeline-implementation.md).
+For listing work, start with the [two-stage architecture](docs/ARCHITECTURE.md).
 Track recovery in [#25](https://github.com/weareheadless/content-platform/issues/25).
-The contract owns listing behavior and acceptance; this file owns how agents work.
 
 ## Fix the existing path
 

@@ -1,8 +1,7 @@
 # MCP operations
 
 Follow [repository instructions](../AGENTS.md) and the
-[listing contract](../docs/listing-pipeline-implementation.md).
-Use the [trace guide](../docs/ARCHITECTURE.md) for implementation locations.
+[two-stage architecture](../docs/ARCHITECTURE.md).
 
 Follow the repository's production pause; this runbook grants no permission
 to run jobs, spend or publish. For authorized sales work use Operations and
