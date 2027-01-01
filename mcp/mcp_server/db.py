@@ -4658,9 +4658,17 @@ def upsert_document(doc: dict) -> None:
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(dev_slug, drive_file_id) DO UPDATE SET
              drive_name=excluded.drive_name, drive_path=excluded.drive_path,
-              doc_type=COALESCE(documents.doc_type_override, excluded.doc_type),
-              mime_type=excluded.mime_type,
+             doc_type=COALESCE(documents.doc_type_override, excluded.doc_type),
+             mime_type=excluded.mime_type,
              size_bytes=excluded.size_bytes, md5=excluded.md5,
+             relevance=CASE
+               WHEN documents.relevance IS NULL THEN NULL
+               WHEN NULLIF(documents.md5,'')=excluded.md5 THEN documents.relevance
+               WHEN NULLIF(documents.md5,'') IS NULL AND NULLIF(excluded.md5,'') IS NULL
+                    AND NULLIF(documents.modified_time,'')=excluded.modified_time
+                 THEN documents.relevance
+               ELSE 'review'
+             END,
              modified_time=excluded.modified_time, local_path=excluded.local_path,
              public_url=excluded.public_url, text_path=excluded.text_path,
              text_chars=excluded.text_chars, ocr_engine=excluded.ocr_engine,
@@ -4847,6 +4855,44 @@ def update_document_relevance(dev_slug: str, drive_file_id: str,
     conn.commit()
 
 
+def review_document_relevance_if_source_unconfirmed(
+    dev_slug: str, drive_file_id: str, *, md5: str | None,
+    modified_time: str | None, relevance: str | None,
+    current_md5: str | None, current_modified_time: str | None,
+) -> bool:
+    """Downgrade a verdict when Drive cannot confirm the stored source identity.
+
+    The compare-and-set update ensures a concurrent ingest or verdict change is
+    not overwritten. Identity is confirmed only by equal nonempty MD5s, or by
+    equal nonempty modified times when both MD5s are absent.
+    """
+    old_hash = str(md5 or "").strip()
+    new_hash = str(current_md5 or "").strip()
+    old_time = str(modified_time or "").strip()
+    new_time = str(current_modified_time or "").strip()
+    confirmed = (
+        bool(old_hash and new_hash and old_hash == new_hash)
+        or bool(not old_hash and not new_hash and old_time and new_time
+                and old_time == new_time)
+    )
+    if confirmed or relevance is None or relevance == "review":
+        return False
+
+    conn = get_conn()
+    conn.execute(
+        """UPDATE documents SET relevance='review'
+             WHERE dev_slug=? AND drive_file_id=?
+               AND md5 IS ? AND modified_time IS ? AND relevance IS ?
+               AND relevance IS NOT NULL AND relevance != 'review'""",
+        (dev_slug, drive_file_id, md5, modified_time, relevance),
+    )
+    conn.commit()
+    # The return value describes the prompt/scan snapshot's uncertainty, not
+    # whether the compare-and-set won. Callers must suppress paid follow-up
+    # work for this snapshot even if a concurrent writer changed the row.
+    return True
+
+
 def remove_document(dev_slug: str, drive_file_id: str) -> None:
     """Remove a document and everything it still says about the development.
 
@@ -4881,6 +4927,50 @@ def remove_document(dev_slug: str, drive_file_id: str) -> None:
         (datetime.now(timezone.utc).isoformat(), dev_slug, drive_file_id),
     )
     conn.commit()
+
+
+def remove_document_if_snapshot_matches(dev_slug: str, snapshot: dict) -> bool:
+    """Delete a mismatched document only while its audited source is unchanged.
+
+    The immediate transaction serializes the snapshot check with the existing
+    multi-table removal. A missing source version or a pending remap is never
+    eligible for deletion.
+    """
+    if (snapshot.get("dev_slug") != dev_slug or snapshot.get("_pending_remap") is not None
+            or not (snapshot.get("md5") or snapshot.get("modified_time"))):
+        return False
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            """SELECT d.*,
+                      m.id AS _mapping_id, m.revision AS _mapping_revision,
+                      m.folder_id AS _mapping_folder_id,
+                      m.mapping_state AS _mapping_state,
+                      s.mapping_revision AS _scan_mapping_revision,
+                      s.pending_remap AS _pending_remap
+                 FROM documents d
+                 LEFT JOIN development_drive_mappings m
+                   ON m.dev_slug=d.dev_slug AND m.is_current=1
+                 LEFT JOIN drive_scan_state s ON s.dev_slug=d.dev_slug
+                WHERE d.dev_slug=? AND d.drive_file_id=?""",
+            (dev_slug, snapshot["drive_file_id"]),
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return False
+        current = dict(row)
+        if (current["_pending_remap"] is not None
+                or current["publicly_shareable"] != 1
+                or current["relevance"] != "mismatch"
+                or current != snapshot):
+            conn.rollback()
+            return False
+        remove_document(dev_slug, snapshot["drive_file_id"])
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def count_documents() -> int:

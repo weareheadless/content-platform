@@ -166,6 +166,109 @@ class AuditDocumentRelevanceTest(unittest.TestCase):
         self.assertEqual(self.relevance("a"), "mismatch")
         self.assertEqual(self.relevance("b"), "listing")
 
+    def test_upsert_replacement_resets_explicit_relevance_to_review(self):
+        audit.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "a", "drive_name": "A brochure",
+            "doc_type": "brochure", "mime_type": "application/pdf",
+            "md5": "replacement-bytes", "modified_time": "2026-02-01",
+        })
+        self.assertEqual(self.relevance("a"), "review")
+
+    def test_upsert_same_bytes_preserves_relevance_and_unclassified_stays_null(self):
+        audit.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "a", "drive_name": "A brochure",
+            "doc_type": "brochure", "mime_type": "application/pdf",
+            "md5": "hash-a", "modified_time": "2026-01-01",
+        })
+        self.assertEqual(self.relevance("a"), "mismatch")
+        audit.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "b", "drive_name": "B price list",
+            "doc_type": "price_list", "mime_type": "application/pdf",
+            "md5": "hash-b", "modified_time": "2026-01-01",
+        })
+        self.assertEqual(self.relevance("b"), "listing")
+
+        self.conn.execute(
+            "UPDATE documents SET relevance=NULL WHERE drive_file_id='b'")
+        self.conn.commit()
+        audit.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "b", "drive_name": "B price list",
+            "doc_type": "price_list", "mime_type": "application/pdf",
+            "md5": "new-b-bytes", "modified_time": "2026-02-01",
+        })
+        self.assertIsNone(self.relevance("b"))
+
+    def test_upsert_uses_exact_modified_time_when_md5_is_missing(self):
+        self.conn.execute(
+            "UPDATE documents SET md5=NULL WHERE drive_file_id='a'")
+        self.conn.commit()
+        audit.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "a", "drive_name": "A brochure",
+            "doc_type": "brochure", "modified_time": "2026-01-01",
+        })
+        self.assertEqual(self.relevance("a"), "mismatch")
+        audit.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "a", "drive_name": "A brochure",
+            "doc_type": "brochure", "modified_time": "2026-02-01",
+        })
+        self.assertEqual(self.relevance("a"), "review")
+
+    def test_lost_hash_cannot_fall_back_to_matching_timestamp(self):
+        doc = audit.db.get_document_by_drive_id("dev", "a")
+        audit.db.upsert_document(dict(doc, md5=None))
+        self.assertEqual(self.relevance("a"), "review")
+        self.assertEqual(audit.remove_mismatch("dev"), [])
+
+    def test_remove_mismatch_skips_private_and_unversioned_rows(self):
+        self.conn.execute(
+            "UPDATE documents SET relevance='mismatch' WHERE drive_file_id='private'")
+        self.conn.execute(
+            """INSERT INTO documents
+               (dev_slug,drive_file_id,drive_name,doc_type,publicly_shareable,relevance,created_at)
+               VALUES ('dev','unversioned','Unversioned','brochure',1,'mismatch','2026-01-01')""")
+        self.conn.commit()
+        removed = audit.remove_mismatch("dev")
+        self.assertEqual(removed, ["A brochure [brochure]"])
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM documents WHERE drive_file_id='private'").fetchone())
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM documents WHERE drive_file_id='unversioned'").fetchone())
+
+    def test_remove_mismatch_skips_pending_remap(self):
+        self.conn.execute(
+            """INSERT INTO drive_scan_state
+               (dev_slug,mapping_revision,source_health,pending_remap,updated_at)
+               VALUES ('dev',2,'healthy',2,'2026-01-02')""")
+        self.conn.commit()
+        self.assertEqual(audit.remove_mismatch("dev"), [])
+        self.assertEqual(self.relevance("a"), "mismatch")
+
+    def test_remove_mismatch_rechecks_race_before_delete(self):
+        original = audit.db.remove_document_if_snapshot_matches
+
+        def replace_then_check(slug, snapshot):
+            self.conn.execute(
+                "UPDATE documents SET md5='replacement-bytes' "
+                "WHERE dev_slug=? AND drive_file_id=?",
+                (slug, snapshot["drive_file_id"]),
+            )
+            self.conn.commit()
+            return original(slug, snapshot)
+
+        with mock.patch.object(audit.db, "remove_document_if_snapshot_matches",
+                               side_effect=replace_then_check):
+            self.assertEqual(audit.remove_mismatch("dev"), [])
+        self.assertEqual(self.relevance("a"), "mismatch")
+
+    def test_successful_remove_uses_existing_remove_document(self):
+        with mock.patch.object(audit.db, "remove_document",
+                               wraps=audit.db.remove_document) as remove:
+            removed = audit.remove_mismatch("dev")
+        self.assertEqual(removed, ["A brochure [brochure]"])
+        remove.assert_called_once_with("dev", "a")
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM documents WHERE drive_file_id='a'").fetchone())
+
     def test_dry_run_and_interrupted_batch_never_repeat_a_purchase(self):
         import tempfile
         sent = []

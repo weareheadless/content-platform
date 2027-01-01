@@ -474,6 +474,21 @@ class RecoveryTest(unittest.TestCase):
         self.assertIsNone(docs["work"]["data"])
         self.assertEqual(c.execute("SELECT doc_type FROM documents WHERE drive_file_id='pdf'").fetchone()[0],
                          "other")
+        c.execute("INSERT INTO extraction_versions VALUES(3,'example','pdf','pdf','technical_specs',?)",
+                  (json.dumps({"property_details": [{"en": "Different scope"}]}),))
+        copies = [d for d in stage.sources(c, "example") if d["md5"] == "pdf"]
+        self.assertEqual(len(copies), 2)
+        self.assertTrue(all(d.get("reading_conflict") and d["data"] is None for d in copies))
+        with patch.object(stage.freshness, "state_for", return_value={"state": "fresh"}), \
+                patch.object(stage, "sources", return_value=copies), \
+                patch.object(stage, "completion", side_effect=AssertionError):
+            result = stage.recover(self.root, c, "example", "Example", {})
+        self.assertEqual(result["pending"], [{"reason": "conflicting saved readings", "request": "pdf"}])
+        c.execute("UPDATE extraction_versions SET data_json=? WHERE id=3",
+                  (json.dumps({"property_details": [], "description": "Other summary"}),))
+        copies = [d for d in stage.sources(c, "example") if d["md5"] == "pdf"]
+        self.assertTrue(all(d["data"] and not d.get("reading_conflict") for d in copies))
+        c.execute("DELETE FROM extraction_versions WHERE id=3")
         c.execute("UPDATE documents SET publicly_shareable=0 WHERE drive_file_id='old'")
         c.execute("INSERT INTO extraction_versions VALUES(2,'example','old','pdf','technical_specs',?)",
                   (data,))

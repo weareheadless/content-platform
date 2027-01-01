@@ -242,6 +242,16 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
     for f in files:
         file_id = f["id"]
         existing = db.get_document_by_drive_id(slug, file_id)
+        relevance_disputed = False
+        if existing and existing.get("relevance") not in (None, "review"):
+            relevance_disputed = db.review_document_relevance_if_source_unconfirmed(
+                slug, file_id,
+                md5=existing.get("md5"),
+                modified_time=existing.get("modified_time"),
+                relevance=existing.get("relevance"),
+                current_md5=f.get("md5Checksum"),
+                current_modified_time=f.get("modifiedTime"),
+            )
         if existing and existing.get("doc_type_override"):
             f["doc_type"] = existing["doc_type_override"]
         if not change_detection.file_needs_processing(existing, f):
@@ -324,7 +334,8 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             stats["failed"] += 1
             log.error("[%s] file %s was downloaded but not persisted in documents", slug, file_id)
             continue
-        if updated_document["doc_type"] in extract_info.EXTRACT_TYPES:
+        if (updated_document["doc_type"] in extract_info.EXTRACT_TYPES
+                and not relevance_disputed and db.public_source(updated_document)):
             attempted, answer = sync.read_new_document(dev, updated_document)
             if attempted and answer:
                 sync._apply_delivery(dev, answer)

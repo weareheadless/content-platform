@@ -8,6 +8,7 @@ Covers the pure, Drive-independent pieces:
 """
 import importlib.util
 import json
+import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_server import scanner_service
+from mcp_server import db
 
 # /MCP/scripts is not a package (no __init__.py) and `scripts` on sys.path
 # resolves to /REAIupdate/scripts, so load the scanner module by file path.
@@ -363,6 +365,120 @@ class ScannerIngestEventTest(unittest.TestCase):
         self.assertEqual(result["processed"], 0)
         self.assertEqual(result["failed"], 1)
         record.assert_not_called()
+
+
+class ScannerVerdictIdentityTest(unittest.TestCase):
+    """Exercise verdict invalidation through process_new_files and SQLite."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.addCleanup(self.conn.close)
+        self.get_conn = mock.patch.object(scanner.db, "get_conn",
+                                          return_value=self.conn)
+        self.get_conn.start()
+        self.addCleanup(self.get_conn.stop)
+        scanner.db.init_db()
+        self.conn.execute(
+            """INSERT INTO developments (slug,name,created_at,updated_at)
+               VALUES ('dev','Development','2026-01-01','2026-01-01')""")
+        scanner.db.upsert_document({
+            "dev_slug": "dev", "drive_file_id": "file-1",
+            "drive_name": "brochure.pdf", "doc_type": "brochure",
+            "mime_type": "application/pdf", "size_bytes": 6,
+            "md5": "old-hash", "modified_time": "2026-01-01T00:00:00Z",
+        })
+        scanner.db.update_document_relevance("dev", "file-1", "mismatch")
+        self.conn.commit()
+
+    def stored(self):
+        return scanner.db.get_document_by_drive_id("dev", "file-1")
+
+    def run_scan(self, file_meta, *, downloaded=True):
+        snapshot = SimpleNamespace(status="complete", files=[dict(file_meta)])
+        downloads = []
+
+        def download(meta, path):
+            downloads.append(meta["id"])
+            if not downloaded:
+                return None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"new pdf")
+            return path
+
+        classified = lambda files: [dict(files[0], doc_type="brochure")]
+        with mock.patch.object(scanner, "_structure_plan",
+                              return_value={"sub_developments": []}), \
+             mock.patch.object(scanner.classifier, "classify_documents",
+                               side_effect=classified), \
+             mock.patch.object(scanner.classifier, "select_files_for_download",
+                               side_effect=lambda files, **kwargs: files), \
+             mock.patch.object(scanner.drive, "download_file", side_effect=download), \
+             mock.patch.object(scanner.compressor, "compress_pdf"), \
+             mock.patch.object(scanner.extractor, "extract_text",
+                               return_value=("", None)), \
+             mock.patch.object(scanner.sync, "read_new_document") as paid_read, \
+             mock.patch.object(scanner.change_events, "record_ingested_file"), \
+             mock.patch.object(scanner.config, "STORAGE_DIR",
+                               Path(self.temp.name)), \
+             mock.patch.object(scanner.config, "DOWNLOAD_DELAY", 0), \
+             mock.patch.object(scanner.time, "sleep"):
+            result = scanner.process_new_files(
+                {"slug": "dev", "name": "Development", "drive_folder_id": "folder"},
+                snapshot, return_details=True,
+            )
+        return result, downloads, paid_read
+
+    def test_lost_md5_with_same_timestamp_reviews_without_download(self):
+        result, downloads, paid_read = self.run_scan({
+            "id": "file-1", "name": "brochure.pdf", "mimeType": "application/pdf",
+            "md5Checksum": None, "modifiedTime": "2026-01-01T00:00:00Z",
+        })
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(downloads, [])
+        self.assertEqual(self.stored()["relevance"], "review")
+        paid_read.assert_not_called()
+
+    def test_failed_replacement_download_leaves_verdict_at_review(self):
+        result, downloads, paid_read = self.run_scan({
+            "id": "file-1", "name": "brochure.pdf", "mimeType": "application/pdf",
+            "md5Checksum": "new-hash", "modifiedTime": "2026-02-01T00:00:00Z",
+        }, downloaded=False)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(downloads, ["file-1"])
+        self.assertEqual(self.stored()["relevance"], "review")
+        self.assertEqual(self.stored()["md5"], "old-hash")
+        paid_read.assert_not_called()
+        result, _, retry = self.run_scan({
+            "id": "file-1", "name": "brochure.pdf", "mimeType": "application/pdf",
+            "md5Checksum": "new-hash", "modifiedTime": "2026-02-01T00:00:00Z",
+        })
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(self.stored()["relevance"], "review")
+        retry.assert_not_called()
+
+    def test_same_bytes_preserves_verdict_without_download(self):
+        result, downloads, paid_read = self.run_scan({
+            "id": "file-1", "name": "brochure.pdf", "mimeType": "application/pdf",
+            "md5Checksum": "old-hash", "modifiedTime": "2026-02-01T00:00:00Z",
+        })
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(downloads, [])
+        self.assertEqual(self.stored()["relevance"], "mismatch")
+        paid_read.assert_not_called()
+
+    def test_replacement_ingests_but_does_not_make_paid_read(self):
+        result, downloads, paid_read = self.run_scan({
+            "id": "file-1", "name": "brochure.pdf", "mimeType": "application/pdf",
+            "md5Checksum": "new-hash", "modifiedTime": "2026-02-01T00:00:00Z",
+        })
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(downloads, ["file-1"])
+        self.assertEqual(self.stored()["md5"], "new-hash")
+        self.assertEqual(self.stored()["relevance"], "review")
+        paid_read.assert_not_called()
 
 
 if __name__ == "__main__":

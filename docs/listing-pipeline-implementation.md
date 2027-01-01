@@ -15,6 +15,29 @@ schema changes, consumer writes, publication, restart or merge. Wix stays held.
 
 ### Saved-evidence recovery — #27
 
+January 1 floor-plan check: all 293 rows matched 288 distinct original
+checksums. Local OCR returned text for every row, including three resized
+retries. The four Costa Celeste results lacked usable paired labels.
+Excluding unverified image summaries removed 950 unquoted
+observations from 210 plans and changed five draft ranges. Retain the
+readings for charge protection. Isolated OCR review and two sync replays
+recovered scoped details for three plans without changing accounting.
+One other plan names different units in the drawing and title block; keep
+it held. Continue checking printed labels against originals before applying
+any dimensions. The 345 ordinary recovery inputs showed no conflicting
+duplicate detail readings. Recovery now holds disagreement before purchase.
+
+Of 39 disputed rows, 37 originals matched and two remained inaccessible.
+Seven simulated listing verdicts across three properties cleared their
+relevance blockers in isolation. Five scoped details survived draft replay.
+Keep all other cases open for identity, role or access evidence. No live
+verdict or publication changed. Compare gallery paths and metadata on replay:
+signed URL query strings expire independently of the source.
+
+Scanner checks now move explicit verdicts to review when a replacement
+fails to download or loses its hash. Retry must preserve the hold. Mismatch
+removal rechecks the entire public document and mapping under a write lock.
+
 January 1 follow-up: 59f8e07 protects remaps, price donor selection and
 interrupted improvement receipts. A subsequent isolated replay of all 54
 candidates preserved 932 verified quotes over two passes without a reader,

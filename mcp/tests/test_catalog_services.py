@@ -351,6 +351,22 @@ class ExpiredSourceSyncTest(_CatalogDbTest):
 
 
 class PublicDocumentVisibilityTest(_CatalogDbTest):
+    def test_unverified_plan_stays_cached_without_supplying_public_facts(self):
+        from mcp_server import extract_info, document_reads
+        dev = self.add_dev("alpha", lifecycle_state="active")
+        db.upsert_document(dict(dev_slug="alpha", drive_file_id="plan", drive_name="plan.png",
+                                mime_type="image/png", doc_type="technical_specs", md5="version"))
+        doc = db.get_document_by_drive_id("alpha", "plan")
+        data = dict(listing_type_basis="unverified_vision_only", bedrooms_min=4,
+                    bedrooms_max=4, size_m2_min=200, amenities=["Inferred sauna"])
+        extract_info.store_extraction("alpha", "plan", "technical_specs", data, "fake", source=doc)
+        for _ in range(2):
+            st = catalog.build_payload(dev, include_published=False)["structured"]
+            self.assertFalse(any(o.get("source_id") == "plan" for o in st["fact_evidence"]))
+            self.assertNotIn("Inferred sauna", json.dumps(st))
+            self.assertIn("unverified_vision_only", [g["gap"] for g in st["evidence_gaps"]])
+            self.assertEqual(document_reads.matching_extraction(doc)["data"], data)
+
     def test_missing_media_cache_preserves_evidence_without_a_link(self):
         dev = self.add_dev("alpha", lifecycle_state="active")
         db.upsert_document({"dev_slug": "alpha", "drive_file_id": "missing",

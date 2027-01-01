@@ -271,14 +271,19 @@ def audit_dev(dev: dict, dry_run: bool = False, resume: bool = False) -> dict:
 
 
 def remove_mismatch(dev_slug: str, dry_run: bool = False) -> list[str]:
-    docs = db.get_documents(dev_slug)
+    # Keep the full audit snapshot so db can recheck version, visibility,
+    # mapping and mismatch status atomically before invoking remove_document.
+    docs = _audit_documents(dev_slug)
     removed = []
     for d in docs:
-        if d.get("publicly_shareable") and d.get("relevance") == "mismatch":
+        if (d.get("relevance") == "mismatch"
+                and (d.get("md5") or d.get("modified_time"))):
             removed.append(f'{d.get("drive_name")} [{d.get("doc_type")}]')
             if not dry_run:
-                db.remove_document(dev_slug, d["drive_file_id"])
-                log.info(f"[{dev_slug}] removed mismatch doc: {d.get('drive_name')}")
+                if db.remove_document_if_snapshot_matches(dev_slug, d):
+                    log.info(f"[{dev_slug}] removed mismatch doc: {d.get('drive_name')}")
+                else:
+                    removed.pop()
     return removed
 
 

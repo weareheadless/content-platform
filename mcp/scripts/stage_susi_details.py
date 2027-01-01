@@ -227,6 +227,7 @@ def completion(root, conn, slug, purpose, messages, version=None, *, owner_appro
 def sources(conn, slug):
     """Project public sources without reclassifying any catalog record."""
     docs = []
+    groups = {}
     for row in conn.execute("""
         SELECT d.drive_file_id,d.md5,d.modified_time,d.drive_name,d.text_path,d.local_path,
                d.drive_path,d.mime_type,d.doc_type_override,d.doc_type
@@ -244,26 +245,37 @@ def sources(conn, slug):
             continue
         # Even a new Drive ID or a corrected folder classification may have
         # an existing reading of these exact bytes in the same role.
-        saved = None
+        readings = {}
         for table, payload, order in (
             ("extracted", "data", "created_at"),
             ("extraction_versions", "data_json", "id"),
         ):
-            saved = conn.execute("""
-                SELECT e.{payload} FROM {table} e
+            rows = conn.execute("""
+                SELECT e.drive_file_id,e.{payload} FROM {table} e
                 JOIN documents d ON d.dev_slug=e.dev_slug AND d.drive_file_id=e.drive_file_id
                 WHERE e.dev_slug=? AND e.document_hash=? AND e.doc_type=?
                   AND d.md5=e.document_hash AND d.publicly_shareable=1
                   AND coalesce(d.is_real_estate,1)=1 AND coalesce(d.relevance,'listing')='listing'
                   AND (e.drive_file_id=? OR coalesce(nullif(d.doc_type_override,''),d.doc_type)=?)
                   AND json_type(e.{payload},'$.property_details')='array'
-                ORDER BY e.drive_file_id=? DESC, e.{order} DESC LIMIT 1
+                ORDER BY e.{order} DESC
                 """.format(table=table, payload=payload, order=order),
-                (slug, doc["md5"], role, doc["drive_file_id"], role, doc["drive_file_id"]),
-            ).fetchone()
-            if saved:
+                (slug, doc["md5"], role, doc["drive_file_id"], role))
+            for fid, payload in rows:
+                readings.setdefault(fid, payload)
+            if doc["drive_file_id"] in readings:
                 break
-        docs.append(dict(doc, kind=role, data=saved[0] if saved else None))
+        # Recovery selects once per byte version and role. Compare the fields
+        # it uses across exact copies, or all eligible donors if no own read.
+        own = readings.get(doc["drive_file_id"])
+        for payload in ([own] if own else readings.values()):
+            data = json.loads(payload)
+            groups.setdefault((doc["md5"], role), set()).add(
+                digest([data["property_details"], data.get("resale_ask")]))
+        docs.append(dict(doc, kind=role, data=own or next(iter(readings.values()), None)))
+    for doc in docs:
+        if len(groups.get((doc["md5"], doc["kind"]), ())) > 1:
+            doc.update(data=None, reading_conflict=True)
     return docs
 
 
@@ -320,6 +332,11 @@ def recover(root, conn, slug, name, old, *, owner_approved=False):
             continue
         source_key = (doc["md5"], doc["kind"])
         if source_key in seen:
+            continue
+        if doc.get("reading_conflict"):
+            skipped.append(doc["drive_file_id"])
+            pending.append({"reason": "conflicting saved readings", "request": doc["md5"]})
+            seen.add(source_key)
             continue
         if doc["md5"] in seen_roles and doc["kind"] not in seen_roles[doc["md5"]]:
             # Recovery requests are keyed by content, not role. An unstamped
@@ -460,6 +477,8 @@ def review_change(conn, item, result):
             or freshness.state_for(slug, conn=conn)["state"] == freshness.EXPIRED):
         return "mapping, status or freshness changed"
     current = {d["drive_file_id"]: d for d in sources(conn, slug)}
+    if any(d.get("reading_conflict") for d in current.values()):
+        return "conflicting saved readings"
     if result.get("inputs") and result["inputs"] != input_digest(item, current.values()):
         return "source set changed"
     if any(not d.get("md5") or any(current.get(d["drive_file_id"], {}).get(k) != d[k]
@@ -582,7 +601,11 @@ def _run_locked(root, conn, revise_held, *, owner_approved=False):
         if freshness.state_for(slug, conn=conn)["state"] == freshness.EXPIRED:
             counts["expired source"] += 1
             continue
-        inputs = input_digest(item, sources(conn, slug))
+        docs = sources(conn, slug)
+        if any(d.get("reading_conflict") for d in docs):
+            counts["conflicting saved readings"] += 1
+            continue
+        inputs = input_digest(item, docs)
         legacy = root / ("sol-reviewed-" + suffix)
         if legacy.exists() and not review_change(conn, item, json.loads(legacy.read_text())):
             path = legacy

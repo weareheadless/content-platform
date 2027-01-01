@@ -1748,6 +1748,15 @@ def _build_structured(slug: str, documents: list[dict],
                 "document_id": file_id, "name": name, "gap": "stale_extraction",
                 "detail": "the reading lacks a matching source version or category",
             })
+        elif (extraction.get("data") or {}).get("listing_type_basis") == "unverified_vision_only":
+            # These archived summaries came from a rendered image without
+            # searchable evidence. Keep the reading for replay, but do not
+            # turn inferred room counts, areas or amenities into public facts.
+            stale_file_ids.add(file_id)
+            evidence_gaps.append({
+                "document_id": file_id, "name": name, "gap": "unverified_vision_only",
+                "detail": "the image reading needs independent source evidence",
+            })
     if stale_file_ids:
         extractions = [
             e for e in extractions
