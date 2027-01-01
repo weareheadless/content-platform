@@ -1,86 +1,31 @@
-# Trace a listing
+# Listings: MCP first, websites second
 
-Use the [contract](listing-pipeline-implementation.md) for required behavior.
-This map identifies where to investigate. Verify the checked-out revision:
-some modules exist only on the implementation branch. Check actual process
-and scheduler state read-only; this page does not describe live schedules.
+**Source documents → verified MCP record → generated listing → website**
 
-## 1. Intake
+## 1. Get the MCP database right
 
-In `mcp/mcp_server`, follow `development_service.create_candidate` through
-`mapping_service` and durable jobs in `job_service`. Verify folder, aliases,
-scope and map location before promotion. `scanner_service` and `sync` handle
-changes. Compare original identity before inspecting compressed derivatives.
+MCP owns the property record: identity, location, units, physical details,
+price, availability and media. Read each document version once. The LLM
+interprets it; code verifies evidence, saves the result and applies explicit
+rules. Keep quotes with their source version and page when known. Hold unknown
+or conflicting claims instead of guessing.
 
-## 2. Evidence
+**Done:** Compare one representative property's stored record to its original
+sources. Explain omissions, verify the price and photos, and replay unchanged
+with zero new document charges. Then measure the fixed cohort. No website
+write is needed to prove this stage.
 
-Trace `drive`, `extractor`, `classifier`, `extract_info` and `price_sqm`.
-Compare the stored version and role with the active mapping. Check reservations,
-model accounting and cached answers before diagnosing missing evidence.
+## 2. Generate and connect
 
-## 3. Record
+Generate English and Spanish from the approved MCP record. Independently check
+both versions against saved evidence and freeze them with the record revision.
+The connector maps and sends the approved output. It has no document reader,
+pricing logic or copywriter of its own.
 
-Trace `db`, `normalize`, `facts` and `catalog.build_payload`. Compare a unit
-with its own sources. Keep the project's price range separate. `reaiupdate`
-supplies shared research; `investment_analysis_service` owns brief reuse.
+**Done:** On a disposable website, compare the remote record and both rendered
+pages to the approved output. Verify updates, withdrawal and replay. Expand
+only after readback works. Production stays paused until the release checks
+pass and the owner authorizes restart.
 
-## 4. Publication
-
-### 4.1 Reads never extract
-
-Read the stored projection without spending. Follow `operations_service`
-preflight, review inputs, decisions and frozen revision. Compare the revision
-with the draft and the consumer separately.
-
-### 4.2 Freshness
-
-Check source health, removal, dates and scope against contract §5. Verify
-withdrawal even when a previous publication exists.
-
-### 4.3 Locations
-
-Keep the supplied address, normalized town and pin precision distinct.
-Hold ambiguous mappings and location downgrades.
-
-## 5. Delivery
-
-### 5.1 Adapter contract
-
-Map the frozen revision deterministically by stable identity. Record target,
-revision, content hash, remote ID, final status and readback. Reconcile partial
-writes before replay. A queued job or accepted batch is intermediate evidence.
-
-### 5.2 Costa Atlas
-
-Trace the projection, batch, per-item receipt and rendered pages separately.
-
-### 5.3 Susi
-
-Compare preview, `wix_service` mapping, child job, Headless `Listings` item,
-publish state and both URLs. Check contract §6 for field ownership and §5 for
-withdrawal. `Recipes` and Translation Manager are outside this path.
-
-### 5.4 Casamigo
-
-Trace `payload_listing` and `ops/push_listing_preview.py`. Verify product,
-localized attributes and media independently. Keep delivery disabled.
-
-### 5.5 Consumer field map
-
-`ingestion_projection.project_listing` feeds Atlas.
-`wix_service.build_listings_fields` maps the same approved record to Susi.
-The [listing contract](listing-pipeline-implementation.md#6-deliver-only-approved-changes)
-owns delivery and field ownership rules.
-
-| Record | Atlas | Susi `Listings` column |
-| --- | --- | --- |
-| name, `copy.*.title` | title | `title`, `titleEs` |
-| Site URL identity | — | `slug` |
-| Approved bilingual copy | Overview / In brief | `summary(Es)`, `description(Es)`, `metaDescription(Es)` |
-| `facts.price` | price | `priceFrom`, `priceTo`, `priceShape`, `priceOnRequest`, `priceNote` (USD at the day's rate) |
-| `copy.*.notices` | notices | `notice`, `noticeEs` |
-| Per-m² history | `pricePerSqm`, `priceHistory` | `priceHistory` |
-| Types, bedrooms, bathrooms | facts | `propertyTypes`, `bedsFrom`, `bedsTo`, `baths` |
-| `lat`, `lng` when `exact` | location | `latitude`, `longitude`, `address` |
-| `media`, `coverIndex` | media, cover | `heroImage`, `gallery` (media objects) |
-| Confidence | `facts.confidence` | `confidence`, `confidenceReasons(Es)` |
+[Listing rules and release checks](listing-rules.md) ·
+[Work and evidence on GitHub #25](https://github.com/weareheadless/content-platform/issues/25)

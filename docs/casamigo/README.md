@@ -4,8 +4,9 @@ Casamigo is one tenant of the MCP data layer. Its listing format is
 investment-first: source-stated price range, sampled price/m², analyst memo,
 price-list viewer, map, timeline and closing calculator.
 
-The architecture and the adapter contract are in
-[`../ARCHITECTURE.md`](../ARCHITECTURE.md) (§5.1, §5.4).
+See the [website stage](../ARCHITECTURE.md#2-generate-and-connect) and
+[delivery rules](../listing-rules.md#deliver-only-approved-changes).
+The Casamigo adapter lives in `mcp/mcp_server/payload_listing.py`.
 
 ## Documents
 
