@@ -30,6 +30,7 @@ def verify(doc, root, fetch):
         if hashlib.md5(raw).hexdigest() != md5:
             return "changed"
         with fitz.open(stream=raw, filetype="pdf") as original:
+            page_count = len(original)
             text = "\f".join(page.get_text("text") for page in original)
             ocr = not text.strip()
             if ocr:
@@ -41,10 +42,11 @@ def verify(doc, root, fetch):
                                             input=image.tobytes("png"), capture_output=True,
                                             env={**os.environ, "OMP_THREAD_LIMIT": "1"},
                                             timeout=120, check=True)
-                    pages.append(result.stdout.decode())
+                    # Tesseract terminates each page; the join supplies the boundary.
+                    pages.append(result.stdout.decode().removesuffix("\f"))
                 text = "\f".join(pages)
         save(path, dict(md5=md5, drive_file_id=doc["drive_file_id"], origin=origin,
-                        ocr=ocr,
+                        ocr=ocr, page_count=page_count,
                         text=text, sha256=hashlib.sha256(text.encode()).hexdigest()))
         return origin if text.strip() else "no text"
 

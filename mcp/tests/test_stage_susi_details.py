@@ -17,6 +17,18 @@ spec.loader.exec_module(stage)
 
 
 class RecoveryTest(unittest.TestCase):
+    def test_legacy_ocr_terminators_preserve_physical_page_numbers(self):
+        legacy = dict(ocr=True, text="\f\fGym\f\f\f\fPool\f")
+        corrected = "\fGym\f\fPool"
+        self.assertEqual(stage.original_text(legacy), corrected)
+        self.assertEqual(stage.original_text(dict(legacy, ocr=False)), legacy["text"])
+        self.assertEqual(stage.original_text(dict(legacy, page_count=8)), legacy["text"])
+        self.assertEqual(stage.original_text(dict(legacy, text="Gym\f\nPool\f")), "Gym\f\nPool")
+        data = {"property_details": [dict(kind="shared", en="Pool", es="Alberca",
+                                          source_quote="Pool")]}
+        stage.extract_info._verified_details(data, stage.original_text(legacy))
+        self.assertEqual(data["property_details"][0]["source_pages"], [4])
+
     def test_editorial_cache_and_attempts_survive_provider_and_folder_changes(self):
         prior = self.root / "susi-recovery-old"
         prior.mkdir()
@@ -231,6 +243,18 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(verify.verify(doc, self.root, lambda _, p: p.write_bytes(raw)), "drive")
         self.assertIn("Original facts", (self.root / (doc["md5"] + ".json")).read_text())
         self.assertEqual(local.read_bytes(), b"compressed")
+        with fitz.open() as pdf:
+            pdf.new_page()
+            pdf.new_page()
+            raw = pdf.tobytes()
+        doc["md5"] = hashlib.md5(raw).hexdigest()
+        from types import SimpleNamespace
+        with patch.object(verify.subprocess, "run", side_effect=[
+                SimpleNamespace(stdout=b"\f"), SimpleNamespace(stdout=b"Pool\n\f")]):
+            self.assertEqual(verify.verify(doc, self.root, lambda _, p: p.write_bytes(raw)), "drive")
+        saved = json.loads((self.root / (doc["md5"] + ".json")).read_text())
+        self.assertEqual(saved["page_count"], 2)
+        self.assertEqual(stage.original_text(saved), "\fPool\n")
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

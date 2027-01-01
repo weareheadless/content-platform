@@ -289,6 +289,20 @@ def detail_prompt(name, text):
         "rental, example or starting price.\nDocument:\n" + text)
 
 
+def original_text(original):
+    """Read a verified artifact without changing the bytes covered by its checksum."""
+    text = original["text"]
+    if original.get("ocr") and "page_count" not in original:
+        # Legacy verify_susi_sources joined already form-feed-terminated pages.
+        # Require the complete alternating pattern; retain real blank pages.
+        parts = text.split("\f")
+        if len(parts) % 2 == 0 and not any(parts[1::2]):
+            return "\f".join(parts[::2])
+        # Other legacy batches used newlines between terminated pages.
+        return text.removesuffix("\f")
+    return text
+
+
 def recover(root, conn, slug, name, old, *, owner_approved=False):
     if freshness.state_for(slug, conn=conn)["state"] == freshness.EXPIRED:
         return {"hold": "expired source"}
@@ -327,7 +341,7 @@ def recover(root, conn, slug, name, old, *, owner_approved=False):
                     hashlib.sha256(original["text"].encode()).hexdigest() != original["sha256"]):
                 skipped.append(doc["drive_file_id"])
                 continue
-            text = original["text"]
+            text = original_text(original)
         else:
             pdf = Path(doc["local_path"] or "")
             txt = Path(doc["text_path"] or "")
@@ -336,8 +350,8 @@ def recover(root, conn, slug, name, old, *, owner_approved=False):
                 skipped.append(doc["drive_file_id"])
                 continue
             text = txt.read_text(errors="replace")
-        text = extract_info.public_document_text(text).strip()
-        if not text or len(text) > 85000:
+        text = extract_info.public_document_text(text).strip(" \t\r\n")
+        if not text.strip() or len(text) > 85000:
             skipped.append(doc["drive_file_id"])
             continue
         seen.add(source_key)
