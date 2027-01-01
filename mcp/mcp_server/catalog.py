@@ -556,9 +556,14 @@ def _construction_timestamp(doc: dict) -> str:
     return doc.get("extracted_at") or doc.get("created_at") or ""
 
 
+def _developer_source(doc: dict) -> bool:
+    return str(doc.get("relevance") or "").strip().lower() == "developer"
+
+
 def is_marketing_image(doc: dict) -> bool:
     """Return whether an image is eligible for a public marketing gallery."""
-    return (doc.get("is_real_estate", 1) != 0
+    return (db.public_source(doc) and not _developer_source(doc)
+            and doc.get("is_real_estate", 1) != 0
             and doc.get("fresh_tag") != "construction")
 
 
@@ -1081,7 +1086,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     # the gallery. "other" is a document only when it's a PDF (an unclassified
     # doc); "other" images are gallery photos.
     DOC_DOC_TYPES = DOC_TYPES - {"video_tour"}
-    media = [d for d in docs if d.get("local_path")]
+    media = [d for d in docs if d.get("local_path") and not _developer_source(d)]
     evidence = [d for d in docs if d.get("doc_type") in DOC_DOC_TYPES
                  or (d.get("doc_type") == "video_tour"
                      and not (d.get("local_path") or "").lower().endswith(
@@ -1096,7 +1101,10 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
     # Group documents by type.
     by_type: dict[str, list[dict]] = {}
     for d in documents:
-        by_type.setdefault(d.get("doc_type", "other"), []).append(d)
+        # Keep company documents accessible without relabeling their stored
+        # extraction role or presenting them as primary listing evidence.
+        shown = {**d, "doc_type": "developer_profile"} if _developer_source(d) else d
+        by_type.setdefault(shown.get("doc_type", "other"), []).append(shown)
 
     # Primary docs: the ones users care about most.
     primary_types = ["brochure", "price_list", "availability_map", "financing_plan", "promo"]
@@ -1216,7 +1224,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             })
 
     # Basic info from extracted text (if present).
-    basic_info = _extract_basic_info(documents)
+    basic_info = _extract_basic_info([d for d in documents if not _developer_source(d)])
 
     # Representative price/sqm per unit type, as published: the newest *current*
     # price list's own figures (plan §3). One flat column map cannot carry two
@@ -1698,11 +1706,11 @@ def _build_structured(slug: str, documents: list[dict],
     # retaining the narrow developer identity/track-record fields below.
     developer_documents = [
         doc for doc in public_documents
-        if str(doc.get("relevance") or "").strip().lower() == "developer"
+        if _developer_source(doc)
     ]
     documents = [
         doc for doc in public_documents
-        if str(doc.get("relevance") or "").strip().lower() != "developer"
+        if not _developer_source(doc)
     ]
 
     extractions = extract_info.get_extractions_for_dev(slug)

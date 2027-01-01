@@ -128,6 +128,46 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertEqual([image["name"] for image in payload["construction_updates"]],
                          ["construction.jpg"])
 
+    def test_candidate_payload_keeps_developer_docs_out_of_listing_media(self):
+        docs = [
+            {**_doc("other", "developer-photo.jpg", "/s/x/images/other/dev.webp"),
+             "relevance": "developer"},
+            {**_doc("other", "developer-progress.jpg", "/s/x/images/other/progress.webp"),
+             "relevance": "developer", "fresh_tag": "construction"},
+            {**_doc("brochure", "developer-brochure.pdf",
+                    "/s/x/docs/brochure/dev.pdf"), "relevance": "developer"},
+            {**_doc("video_tour", "developer-video.mp4",
+                    "/s/x/videos/tour/dev.mp4"), "relevance": "developer"},
+            {**_doc("other", "listing-photo.jpg", "/s/x/images/other/listing.webp"),
+             "relevance": "listing"},
+            {**_doc("other", "legacy-photo.jpg", "/s/x/images/other/legacy.webp"),
+             "relevance": None},
+        ]
+        dev = {"slug": "test-dev", "name": "Test Dev"}
+        with mock.patch.object(catalog.db, "get_development", return_value=dev), \
+             mock.patch.object(catalog.db, "get_documents", return_value=docs), \
+             mock.patch.object(catalog.db, "get_latest_publication_revision",
+                               return_value=None), \
+             mock.patch.object(catalog, "_extract_basic_info",
+                               wraps=catalog._extract_basic_info) as basic_info, \
+             _stored_price_lists(), \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda p, lead_id=None: f"url:{p}"
+            payload = catalog.build_candidate_payload("test-dev")
+
+        self.assertEqual(
+            [item["name"] for item in payload["gallery"]],
+            ["listing-photo.jpg", "legacy-photo.jpg"],
+        )
+        self.assertEqual(payload["construction_updates"], [])
+        self.assertEqual(payload["videos"], [])
+        self.assertEqual(payload["documents"]["primary"], [])
+        basic_info.assert_called_once_with([])
+        secondary = payload["documents"]["secondary"]
+        self.assertEqual([item["name"] for item in secondary],
+                         ["developer-brochure.pdf"])
+        self.assertEqual(secondary[0]["type"], "developer_profile")
+
     def test_resale_gallery_carries_up_to_thirty_curated_photos_for_wix(self):
         docs = [
             {
