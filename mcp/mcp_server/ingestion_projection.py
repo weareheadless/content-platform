@@ -731,8 +731,12 @@ def project_listing(
     today_value = today or datetime.now(timezone.utc).date()
     source_freshness = freshness.state_for(slug)
     source_expired = source_freshness["state"] == freshness.EXPIRED
+    individual = (structured.get("subject_kind") == "unit"
+                  or catalog._operator_resale_status(dev))
     if source_expired:
         psqm, inventory_candidates = {"reason": SOURCE_EXPIRED}, []
+    elif individual:
+        psqm, inventory_candidates = {"reason": "no_verified_unit_ask"}, []
     else:
         psqm, inventory_candidates = price_sqm.listing_prices(slug, today=today_value)
     price_info = psqm.get("price") if isinstance(psqm.get("price"), dict) else {}
@@ -743,11 +747,11 @@ def project_listing(
     price_to = _number(price_info.get("max_price"))
     price_currency = _clean_text(psqm.get("currency") or price_info.get("currency"))
     ask = structured.get("price") or {}
-    if (not source_expired and ask.get("source_kind") == "brochure"
-            and ask.get("shape") == "exact" and ask.get("amount_min") is not None):
+    if (individual and not source_expired and ask.get("scope") == "unit"
+            and ask.get("source_kind") in ("brochure", "operator")
+            and ask.get("shape") == "exact" and ask.get("status") == "stated"):
         price_from = price_to = ask["amount_min"]
         price_currency = ask["currency"]
-        groups, inventory_candidates = [], []
     price_reason = _clean_text(psqm.get("reason")) or "no_current_price_list"
     dated_groups = []
     for group in groups:
@@ -946,7 +950,7 @@ def project_listing(
             {key: detail[key] for key in ("kind", "en", "es")}
             for detail in structured["property_details"]
         ]} if structured.get("property_details") else {}),
-        "priceHistory": None if source_expired else _price_history(
+        "priceHistory": None if source_expired or individual else _price_history(
             slug, identity=(name, slug, town_slug)),
         "pricePerSqm": _price_per_sqm(groups, price_currency),
         "updatedFromSourceAt": updated_from_source_at,
@@ -959,6 +963,10 @@ def project_listing(
         facts["salesProgress"] = facts["pricePosition"] = None
         for key in ("priceHistory", "pricePerSqm", "salesProgress", "pricePosition"):
             miss(f"facts.{key}", SOURCE_EXPIRED)
+    elif individual:
+        facts["salesProgress"] = facts["pricePosition"] = None
+        for key in ("priceHistory", "pricePerSqm", "salesProgress", "pricePosition"):
+            miss(f"facts.{key}", "no_verified_unit_metric")
     else:
         if facts["priceHistory"] is None:
             miss("facts.priceHistory", "no_consistent_price_history")

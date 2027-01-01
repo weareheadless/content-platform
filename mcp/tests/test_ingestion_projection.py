@@ -170,6 +170,10 @@ class IngestionProjectionTests(unittest.TestCase):
         missing = projected()
         self.assertIsNone(missing["amount_min"])
         self.assertIn(missing.get("source_kind"), (None, "none"))
+        source_facts = ingestion_projection.project_listing(slug, 1)["item"]["facts"]
+        self.assertIsNone(source_facts["price"]["from"])
+        self.assertEqual(source_facts["price"]["unitInventory"], [])
+        self.assertIsNone(source_facts["pricePerSqm"])
 
         db.upsert_document(dict(dev_slug=slug, drive_file_id="home", drive_name="Home.pdf",
                                 doc_type="brochure", mime_type="application/pdf", md5="home-v1",
@@ -184,6 +188,21 @@ class IngestionProjectionTests(unittest.TestCase):
                           ask["source_kind"]), ("exact", 310000, 310000, "brochure"))
         self.assertEqual(ask["scope"], "unit")
         self.assertEqual(ask["currency_source"], "stated_in_text")
+
+    def test_projection_uses_operator_unit_ask_instead_of_project_sheet(self):
+        _make_dev("parent")
+        _make_dev("unit-resale")
+        _add_extracted_doc("unit-resale")
+        _add_price("unit-resale")
+        db.get_conn().execute(
+            "UPDATE developments SET status='Resale', source='manual', "
+            "price_range='2,600,000 MXN' WHERE slug='unit-resale'"
+        )
+        db.set_development_subject("unit-resale", subject_kind="unit", parent_slug="parent")
+        facts = ingestion_projection.project_listing("unit-resale", 1)["item"]["facts"]
+        self.assertEqual(facts["price"]["from"], 2600000)
+        self.assertEqual(facts["price"]["currency"], "MXN")
+        self.assertEqual(facts["price"]["unitInventory"], [])
 
     def test_price_projection_does_not_turn_inferred_currency_into_a_printed_fact(self):
         from mcp_server import catalog
