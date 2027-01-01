@@ -98,6 +98,14 @@ extraction. Keep it off during recovery. Use saved source evidence first.
 
 ### January 1 handoff
 
+- **Subject checks (#27).** The 932 verified quotes measure text
+  support only. The original Mirador Tulum lot brochure contributed
+  14 details to ICHT, and two unrelated sheets contributed 39 to Baay.
+  Simulated mismatch verdicts removed those details and held both drafts
+  on two preflights without changing accounting. After these exclusions,
+  candidate-only coverage is 31/73 pins (877 details) and 1/5 controls
+  (six details). This is an upper bound pending further subject review.
+  The live verdicts have not changed.
 - **Photo review (#26).** `088a987`, `af8ce22` and `d232f65` recheck
   source state under a writer lock before attaching captions or exposing
   media. A second connection corrected a caption during a simulated read.
