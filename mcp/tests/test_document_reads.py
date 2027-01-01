@@ -176,6 +176,8 @@ class DocumentReadTests(unittest.TestCase):
             self.assertTrue(reads.requested(self.conn, doc))
 
     def test_photo_cache_replays_after_source_projection_loss(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
         from PIL import Image
         from mcp_server import drip_vision
         path = self.root / "test.jpg"
@@ -204,6 +206,8 @@ class DocumentReadTests(unittest.TestCase):
             self.assertEqual(self.conn.execute("SELECT count(*) FROM drip_image_sources").fetchone()[0], 1)
 
     def test_cached_photo_reuse_protects_alias_after_projection_removal(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
         from PIL import Image
         from mcp_server import drip_vision
         path = self.root / "cached-alias.jpg"
@@ -228,6 +232,107 @@ class DocumentReadTests(unittest.TestCase):
             self.conn.commit()
             self.assertFalse(reads.reserve(self.doc("ordinary-copy", "original-b")))
             reader.assert_called_once()
+
+    def test_photo_review_rejects_drive_root_change_and_keeps_cached_review(self):
+        from PIL import Image
+        from mcp_server import drip_vision
+
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        path = self.root / "root-change.jpg"
+        Image.new("RGB", (8, 8), color="green").save(path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        source = self.doc("root-change", "source-md5", "photo")
+        db.upsert_document(dict(source, local_path=str(path), mime_type="image/jpeg",
+                                is_real_estate=0))
+        source = db.get_document_by_drive_id("dev", "root-change")
+        self.conn.execute(
+            "UPDATE developments SET drive_folder_id='original-root' WHERE slug='dev'"
+        )
+        self.conn.commit()
+        wire_dir = self.root / "wire"
+        wire_dir.mkdir()
+        cached_review = dict(
+            sha256=digest, category="exterior", is_real_estate=True,
+            caption={"en": "Property exterior", "es": "Exterior de la propiedad"},
+        )
+
+        def provider_review(*_args, **_kwargs):
+            self.conn.execute(
+                "UPDATE developments SET drive_folder_id='replacement-root' WHERE slug='dev'"
+            )
+            self.conn.commit()
+            return cached_review
+
+        with patch.object(config, "STORAGE_DIR", self.root), \
+             patch.object(config, "WIRE_IMAGE_DIR", self.root / "wire"), \
+             patch.object(config, "WIRE_IMAGE_BASE_URL", "https://example.invalid/images"), \
+             patch.object(drip_vision, "guard_processing"), \
+             patch.object(drip_vision, "read_image", side_effect=provider_review):
+            with self.assertRaisesRegex(RuntimeError, "Stale photo source"):
+                drip_vision.process(source)
+
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM drip_image_reviews WHERE sha256=?", (digest,)
+        ).fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM drip_image_sources").fetchone()[0], 0)
+        self.assertEqual(list(wire_dir.iterdir()), [])
+        current = db.get_document_by_drive_id("dev", "root-change")
+        self.assertEqual(db.get_development("dev")["drive_folder_id"], "replacement-root")
+        self.assertIsNone(current["caption"])
+        self.assertIsNone(current["caption_category"])
+
+    def test_cached_photo_review_rejects_relevance_hold_during_reservation(self):
+        from PIL import Image
+        from mcp_server import drip_vision
+
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        path = self.root / "held-during-reserve.jpg"
+        Image.new("RGB", (8, 8), color="purple").save(path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        source = self.doc("held-during-reserve", "held-md5", "photo")
+        db.upsert_document(dict(source, local_path=str(path), mime_type="image/jpeg",
+                                is_real_estate=0))
+        source = db.get_document_by_drive_id("dev", "held-during-reserve")
+        drip_vision.initialize(self.conn)
+        cached_review = dict(
+            sha256=digest, category="exterior", is_real_estate=True,
+            caption={"en": "Property exterior", "es": "Exterior de la propiedad"},
+        )
+        self.conn.execute(
+            "INSERT INTO drip_image_reviews(sha256, review) VALUES (?, ?)",
+            (digest, json.dumps(cached_review)),
+        )
+        self.conn.commit()
+        reserve = reads.reserve_photo
+        wire_dir = self.root / "wire"
+        wire_dir.mkdir()
+
+        def reserve_then_hold(doc, review_digest, **kwargs):
+            result = reserve(doc, review_digest, **kwargs)
+            db.update_document_relevance("dev", doc["drive_file_id"], "review")
+            return result
+
+        with patch.object(config, "STORAGE_DIR", self.root), \
+             patch.object(config, "WIRE_IMAGE_DIR", self.root / "wire"), \
+             patch.object(config, "WIRE_IMAGE_BASE_URL", "https://example.invalid/images"), \
+             patch.object(drip_vision, "guard_processing"), \
+             patch.object(reads, "reserve_photo", side_effect=reserve_then_hold):
+            with self.assertRaisesRegex(RuntimeError, "Stale photo source"):
+                drip_vision.process(source)
+
+        current = db.get_document_by_drive_id("dev", "held-during-reserve")
+        self.assertEqual(current["relevance"], "review")
+        self.assertIsNone(current["caption"])
+        self.assertIsNone(current["caption_category"])
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM drip_image_sources"
+        ).fetchone()[0], 0)
+        self.assertEqual(list(wire_dir.iterdir()), [])
+        self.assertEqual(self.conn.execute(
+            "SELECT review FROM drip_image_reviews WHERE sha256=?", (digest,)
+        ).fetchone()[0], json.dumps(cached_review))
 
     def test_committed_before_interruption_and_operator_job_idempotent(self):
         doc = self.doc()

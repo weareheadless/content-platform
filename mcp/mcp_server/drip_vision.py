@@ -137,6 +137,7 @@ def process(doc, captured_at=None):
     digest = hashlib.sha256(raw).hexdigest()
     conn = db.get_conn()
     initialize(conn)
+    root = (db.get_development(doc["dev_slug"]) or {}).get("drive_folder_id")
     with lock_image(digest):
         cached = conn.execute("SELECT review FROM drip_image_reviews WHERE sha256=?",
                               (digest,)).fetchone()
@@ -156,32 +157,36 @@ def process(doc, captured_at=None):
         with Image.open(io.BytesIO(raw)) as im:
             width, height = im.size
             mime = im.get_format_mimetype()
-        current = conn.execute("SELECT * FROM documents WHERE id=?", (doc["id"],)).fetchone()
-        if (not current or not db.public_source(dict(current)) or db.remap_pending(doc["dev_slug"])
-                or any(current[k] != doc[k] for k in ("dev_slug", "drive_file_id", "md5", "local_path"))
-                or path.read_bytes() != raw):
-            raise RuntimeError("Stale photo source")
         if cached:
             # Reusing a verified derivative must protect this source hash too;
             # reserve_photo only records the alias here and never calls a provider.
             document_reads.reserve_photo(doc, digest)
-        url = None
-        if (row["is_real_estate"] and current["publicly_shareable"]
-                and current["relevance"] != "mismatch" and len(raw) <= 16*1024*1024
-                and mime in {"image/webp", "image/jpeg", "image/png"}):
-            suffix = {"image/webp":"webp", "image/jpeg":"jpg", "image/png":"png"}[mime]
-            target = config.WIRE_IMAGE_DIR / f"{digest}.{suffix}"
-            if not target.exists():
-                with tempfile.NamedTemporaryFile(dir=target.parent) as f:
-                    f.write(raw)
-                    f.flush()
-                    os.fchmod(f.fileno(), 0o644)
-                    os.link(f.name, target)
-            if target.read_bytes() != raw:
-                raise RuntimeError("Origin digest mismatch")
-            url = f"{config.WIRE_IMAGE_BASE_URL}/{target.name}"
-        tag = row["category"] if row["category"] in {"construction","showroom"} else None
         with conn:
+            # The receipt is durable already. Recheck after alias reservation
+            # and exclude concurrent catalog changes through projection.
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT * FROM documents WHERE id=?", (doc["id"],)).fetchone()
+            dev = db.get_development(doc["dev_slug"])
+            if (not dev or dev.get("drive_folder_id") != root or db.remap_pending(doc["dev_slug"])
+                    or not current or not db.public_source(dict(current))
+                    or any(current[k] != doc[k] for k in ("dev_slug", "drive_file_id", "md5", "local_path"))
+                    or path.read_bytes() != raw):
+                raise RuntimeError("Stale photo source")
+            url = None
+            if (row["is_real_estate"] and current["publicly_shareable"]
+                    and len(raw) <= 16*1024*1024 and mime in {"image/webp", "image/jpeg", "image/png"}):
+                suffix = {"image/webp":"webp", "image/jpeg":"jpg", "image/png":"png"}[mime]
+                target = config.WIRE_IMAGE_DIR / f"{digest}.{suffix}"
+                if not target.exists():
+                    with tempfile.NamedTemporaryFile(dir=target.parent) as f:
+                        f.write(raw)
+                        f.flush()
+                        os.fchmod(f.fileno(), 0o644)
+                        os.link(f.name, target)
+                if target.read_bytes() != raw:
+                    raise RuntimeError("Origin digest mismatch")
+                url = f"{config.WIRE_IMAGE_BASE_URL}/{target.name}"
+            tag = row["category"] if row["category"] in {"construction","showroom"} else None
             changed = conn.execute("""UPDATE documents SET caption=?,caption_category=?,
                 is_real_estate=?,fresh_tag=? WHERE id=? AND md5 IS ? AND local_path=?""",
                 (row["caption"]["en"],row["category"],row["is_real_estate"],tag,
