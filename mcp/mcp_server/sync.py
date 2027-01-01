@@ -233,11 +233,10 @@ def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
 
 # ── Shared store helpers ───────────────────────────────────────────────────
 
-def store_price_reading(dev: dict, doc: dict, result: dict) -> None:
+def store_price_reading(dev: dict, doc: dict, result: dict, *, _conn=None) -> None:
     """Commit the current row, unit history and range together, after the paid call."""
     slug, fid = doc["dev_slug"], doc["drive_file_id"]
-    with db.transaction() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    def apply(conn):
         if not document_reads.current(doc):
             raise RuntimeError("Source changed during price reading")
         _capture_history_if_changed(dev, doc, result)
@@ -258,6 +257,12 @@ def store_price_reading(dev: dict, doc: dict, result: dict) -> None:
             data["vision_tried"] = True
         extract_info.store_extraction(slug, fid, doc["doc_type"], data,
                                       config.LLM_TEXT_MODEL, source=doc, transaction=conn)
+    if _conn is not None:
+        apply(_conn)
+    else:
+        with db.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            apply(conn)
 
 
 def _capture_history_if_changed(dev: dict, doc: dict, result: dict) -> bool:
@@ -419,7 +424,11 @@ def _do_price_data(dev: dict, doc: dict, *, force_id=None) -> dict | None:
     if not has_text and not (local_path and Path(local_path).exists()):
         # Nothing to read: no text file AND no PDF for the vision fallback.
         return None
-    if not document_reads.claim(doc, force_id=force_id):
+    if not document_reads.reserve(doc, force_id=force_id):
+        receipt = _consume_read_receipt(dev, doc, force_id=force_id)
+        if receipt is not None:
+            return receipt
+        document_reads.replay(doc)
         return None
     try:
         result = price_sqm._extract_price_sqm_with_fallback(
@@ -435,6 +444,23 @@ def _do_price_data(dev: dict, doc: dict, *, force_id=None) -> dict | None:
         if used_vision:
             _mark_vision_tried(slug, doc)
         return None
+    price_sqm.normalize_size_range(result)
+    if price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or ""):
+        log.warning("[%s] truncated price reading held for %s", slug, doc.get("drive_name"))
+        return None
+    if not document_reads.save_pending(doc, result, force_id=force_id):
+        return None
+    return document_reads.consume_pending(
+        doc, lambda conn, receipt: _apply_price_result(dev, doc, receipt, conn),
+        force_id=force_id)
+
+
+def _apply_price_result(dev: dict, doc: dict, result: dict, conn) -> dict | None:
+    """Apply an already parsed price receipt (or fresh result) atomically."""
+    slug = dev["slug"]
+    text_path = doc.get("text_path")
+    has_text = bool(text_path) and Path(text_path).exists()
+    used_vision = not has_text or (result or {}).get("input") == "image"
     price_sqm.normalize_size_range(result)
     truncated = price_sqm.UNITS_TRUNCATED_MARKER in (result.get("notes") or "")
     if truncated:
@@ -452,12 +478,12 @@ def _do_price_data(dev: dict, doc: dict, *, force_id=None) -> dict | None:
                 and price_sqm._text_has_size_markers(src_text)):
             result["notes"] = (result.get("notes") or "") + f" | {price_sqm.NO_PRICE_SIZE_MARKER}"
     result.setdefault("reader", price_sqm.reader_stamp(result.get("input")))
-    store_price_reading(dev, doc, result)
+    store_price_reading(dev, doc, result, _conn=conn)
     log.info(f"[{slug}] price/sqm: {pps}")
     return result
 
 
-def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
+def _do_llm_extraction(dev: dict, doc: dict, *, force_id=None) -> dict | None:
     """Run full LLM extraction for amenities/description/unit_types/delivery.
 
     Preserves the price path's decisions on this doc:
@@ -517,16 +543,42 @@ def _do_llm_extraction(dev: dict, doc: dict) -> dict | None:
                 # wipe it, or marker-blocked scanned PDFs get re-sent to the
                 # vision model on every run (unbounded vision spend).
                 result["vision_tried"] = True
-        extract_info.store_extraction(
-            slug, doc["drive_file_id"], doc.get("doc_type"),
-            result, result.pop("_reader_model", None) or config.LLM_TEXT_MODEL, source=doc,
-        )
+        if not document_reads.save_pending(doc, result, force_id=force_id):
+            return None
+        return document_reads.consume_pending(
+            doc, lambda conn, receipt: _apply_narrative_result(dev, doc, receipt, conn),
+            force_id=force_id)
     return result
+
+
+def _apply_narrative_result(dev: dict, doc: dict, result: dict, conn) -> bool:
+    """Apply a parsed narrative receipt inside the receipt transaction."""
+    stored = dict(result)
+    model = stored.pop("_reader_model", None) or config.LLM_TEXT_MODEL
+    result.pop("_reader_model", None)
+    if not document_reads.current(doc):
+        raise RuntimeError("Source changed during narrative reading")
+    extract_info.store_extraction(
+        dev["slug"], doc["drive_file_id"], doc.get("doc_type"),
+        stored, model, source=doc, transaction=conn,
+    )
+    return True
 
 
 # ── Orchestration ──────────────────────────────────────────────────────────
 
-def read_new_document(dev: dict, doc: dict) -> tuple[bool, dict | None]:
+def _consume_read_receipt(dev: dict, doc: dict, *, force_id=None):
+    """Apply only an exact source/role receipt; never sends a provider request."""
+    if (doc.get("doc_type_override") or doc.get("doc_type")) in document_reads.PRICE_TYPES:
+        return document_reads.consume_pending(
+            doc, lambda conn, receipt: _apply_price_result(dev, doc, receipt, conn),
+            force_id=force_id)
+    return document_reads.consume_pending(
+        doc, lambda conn, receipt: _apply_narrative_result(dev, doc, receipt, conn),
+        force_id=force_id)
+
+
+def read_new_document(dev: dict, doc: dict, *, force_id=None) -> tuple[bool, dict | None]:
     """Scanner and maintenance entry point. Return (attempted, answer)."""
     if not _doc_readable(doc) or doc.get("doc_type") not in extract_info.EXTRACT_TYPES:
         return False, None
@@ -538,13 +590,20 @@ def read_new_document(dev: dict, doc: dict) -> tuple[bool, dict | None]:
     if role not in extract_info.EXTRACT_TYPES:
         return False, None
     if role in document_reads.PRICE_TYPES:
-        if document_reads.known(db.get_conn(), doc):
+        if not force_id and document_reads.known(db.get_conn(), doc):
+            receipt = _consume_read_receipt(dev, doc)
+            if receipt is not None:
+                return False, receipt
             document_reads.replay(doc)
             return False, None
-        return True, _do_price_data(dev, doc)
-    if not document_reads.claim(doc):
+        return True, _do_price_data(dev, doc, force_id=force_id)
+    if not document_reads.reserve(doc, force_id=force_id):
+        receipt = _consume_read_receipt(dev, doc, force_id=force_id)
+        if receipt is not None:
+            return False, receipt
+        document_reads.replay(doc)
         return False, None
-    return True, _do_llm_extraction(dev, doc)
+    return True, _do_llm_extraction(dev, doc, force_id=force_id)
 
 
 def sync_development(dev: dict, dry_run: bool = False,
@@ -614,13 +673,14 @@ def sync_development(dev: dict, dry_run: bool = False,
         doc_type = doc.get("doc_type", "")
         pricing = doc_type in document_reads.PRICE_TYPES
         request = force_id if (force_price if pricing else force_full) else None
-        eligible = (not changed_only and doc_type in extract_info.EXTRACT_TYPES
-                    and _doc_readable(doc))
-        if eligible:
-            if dry_run:
-                eligible = bool(request) or not document_reads.known(db.get_conn(), doc)
-            elif not pricing:
-                eligible = document_reads.claim(doc, force_id=request)
+        extractable = doc_type in extract_info.EXTRACT_TYPES
+        eligible = (extractable and not changed_only and _doc_readable(doc)
+                    and (bool(request) or not document_reads.known(db.get_conn(), doc)))
+        if extractable and not eligible and not dry_run:
+            result = _consume_read_receipt(dev, doc, force_id=request)
+            if result and want_delivery and not delivery_tried and _apply_delivery(dev, result):
+                delivery_tried = True
+                stats["delivery"] += 1
 
         # ── Price data (range + /sqm) — ONE LLM call fills both gaps ──
         if eligible and pricing:
@@ -632,7 +692,8 @@ def sync_development(dev: dict, dry_run: bool = False,
                     log.info(f"[{slug}] WOULD fill price/sqm: {doc.get('drive_name')}")
                     stats["price_sqm"] += 1
             else:
-                if _do_price_data(dev, doc, force_id=request):
+                attempted, result = read_new_document(dev, doc, force_id=request)
+                if attempted and result:
                     if not needs_price_range(slug, doc):
                         stats["price_range"] += 1
                     if not needs_price_sqm(slug, doc):
@@ -656,7 +717,7 @@ def sync_development(dev: dict, dry_run: bool = False,
                     stats["financing_plan"] += 1
                     financing_tried = True
             else:
-                result = _do_llm_extraction(dev, doc)
+                _, result = read_new_document(dev, doc, force_id=request)
                 if not needs_amenities(slug, doc):
                     stats["amenities"] += 1
                 if not needs_description(slug, doc):

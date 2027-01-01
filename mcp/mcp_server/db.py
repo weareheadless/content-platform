@@ -418,7 +418,12 @@ def init_db() -> None:
             content_key TEXT PRIMARY KEY,
             dev_slug TEXT NOT NULL,
             drive_file_id TEXT NOT NULL,
-            requested_at TEXT NOT NULL
+            requested_at TEXT NOT NULL,
+            pending_json TEXT,
+            pending_version TEXT,
+            pending_role TEXT,
+            pending_force_id TEXT,
+            applied INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS development_fact_overrides (
@@ -1654,6 +1659,17 @@ def init_db() -> None:
              AND EXISTS (SELECT 1 FROM crawl_state c
                          WHERE c.dev_slug = developments.slug AND c.status = 'done')"""
     )
+
+    # Durable parsed-result receipts make a successful paid read recoverable
+    # when its catalog application is interrupted. Keep the original reservation
+    # rows intact; receipts are additive and bound to one source version/role.
+    request_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(document_read_requests)").fetchall()}
+    for column in ("pending_json", "pending_version", "pending_role", "pending_force_id"):
+        if column not in request_cols:
+            conn.execute(f"ALTER TABLE document_read_requests ADD COLUMN {column} TEXT")
+    if "applied" not in request_cols:
+        conn.execute("ALTER TABLE document_read_requests ADD COLUMN applied INTEGER NOT NULL DEFAULT 0")
 
     # Transition legacy folder columns into revisioned mapping history. The
     # partial unique index permits one current mapping per development while

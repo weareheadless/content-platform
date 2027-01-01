@@ -514,6 +514,11 @@ class DoPriceDataTest(_WithTempDb):
 
 
 class DoLlmExtractionTest(_WithTempDb):
+    def _read_forced(self, dev, doc):
+        from mcp_server import document_reads
+        self.assertTrue(document_reads.reserve(doc, force_id="test"))
+        return sync._do_llm_extraction(dev, doc, force_id="test")
+
     def test_preserves_price_path_price_range_and_currency(self):
         slug = "test-dev"
         self._insert_dev()
@@ -532,7 +537,7 @@ class DoLlmExtractionTest(_WithTempDb):
                               "amenities": ["pool"], "description": "A nice place",
                               "delivery": "may-2026"},
             ):
-                sync._do_llm_extraction(dev, doc)
+                self._read_forced(dev, doc)
         ext = extract_info.get_extraction(slug, "fid1")
         # The full-doc pass must NOT clobber the price path's values.
         self.assertEqual(ext["data"]["price_range"], "2,000,000 MXN")
@@ -561,7 +566,7 @@ class DoLlmExtractionTest(_WithTempDb):
                               "amenities": [], "description": "garbled",
                               "delivery": None},
             ):
-                sync._do_llm_extraction(dev, doc)
+                self._read_forced(dev, doc)
         ext = extract_info.get_extraction(slug, "fid1")
         self.assertTrue(ext["data"].get("no_price_range"))
 
@@ -586,7 +591,7 @@ class DoLlmExtractionTest(_WithTempDb):
                               "amenities": [], "description": "garbled",
                               "delivery": None},
             ):
-                sync._do_llm_extraction(dev, doc)
+                self._read_forced(dev, doc)
         ext = extract_info.get_extraction(slug, "fid1")
         self.assertEqual(ext["data"]["price_range"], "2,000,000 MXN")
         self.assertFalse(ext["data"].get("no_price_range"))
@@ -612,7 +617,7 @@ class DoLlmExtractionTest(_WithTempDb):
                               "amenities": ["pool"], "description": "A description",
                               "delivery": None},
             ):
-                sync._do_llm_extraction(dev, doc)
+                self._read_forced(dev, doc)
         ext = extract_info.get_extraction(slug, "fid1")
         self.assertTrue(ext["data"].get("vision_tried"))
         self.assertTrue(ext["data"].get("no_price_range"))

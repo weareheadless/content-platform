@@ -72,6 +72,163 @@ class DocumentReadTests(unittest.TestCase):
             self.assertEqual(db.get_document_by_drive_id("dev", "a")["doc_type"], role)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM extraction_versions").fetchone()[0], 0)
 
+    def test_normal_narrative_receipt_replays_after_apply_failure_without_second_call(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "narrative.txt"
+        text.write_text("Fixture facts.")
+        doc = dict(self.doc(role="brochure"), text_path=str(text))
+        db.upsert_document(doc)
+        payload = {"total_units": 7, "amenities": ["pool"]}
+        expected = dict(payload, listing_type_source_fingerprint="one",
+                        no_financing_plan=True)
+        with patch.object(sync.catalog, "effective_document_type", return_value="brochure"), \
+                patch.object(extract_info, "extract_document_info", return_value=dict(payload)) as call, \
+                patch.object(extract_info, "store_extraction",
+                             side_effect=RuntimeError("fault after receipt")):
+            with self.assertRaisesRegex(RuntimeError, "fault after receipt"):
+                sync.read_new_document(dev, doc)
+        self.assertIsNone(extract_info.get_extraction("dev", "a"))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM extraction_versions").fetchone()[0], 0)
+        copy = dict(doc, drive_file_id="copy", drive_name="copy")
+        db.upsert_document(copy)
+        self.assertIsNone(self.conn.execute(
+            "SELECT pending_json FROM document_read_requests "
+            "WHERE content_key=? AND drive_file_id='copy'", (reads.key(copy),)
+        ).fetchone())
+        with patch.object(sync.catalog, "effective_document_type", return_value="brochure"), \
+                patch.object(extract_info, "extract_document_info",
+                             side_effect=AssertionError("receipt must replay")):
+            attempted, restored = sync.read_new_document(dev, doc)
+        self.assertFalse(attempted)
+        self.assertEqual(restored, expected)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(extract_info.get_extraction("dev", "a")["data"], expected)
+        self.assertIsNone(self.conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE content_key=? "
+            "AND drive_file_id=?", (reads.key(doc), doc["drive_file_id"])
+        ).fetchone()[0])
+
+    def test_sync_applies_interrupted_receipts_without_calls_or_dry_run_writes(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "changed-only.txt"
+        text.write_text("Fixture facts.")
+        doc = dict(self.doc(role="brochure"), text_path=str(text))
+        db.upsert_document(doc)
+        payload = {"total_units": 9, "amenities": ["garden"]}
+        with patch.object(sync.catalog, "effective_document_type", return_value="brochure"), \
+                patch.object(extract_info, "extract_document_info",
+                             return_value=dict(payload)) as call, \
+                patch.object(extract_info, "store_extraction",
+                             side_effect=RuntimeError("fault after receipt")):
+            with self.assertRaisesRegex(RuntimeError, "fault after receipt"):
+                sync.read_new_document(dev, doc)
+        self.assertIsNone(extract_info.get_extraction("dev", "a"))
+
+        with patch.object(extract_info, "extract_document_info",
+                          side_effect=AssertionError("replay must not call provider")), \
+                patch.object(sync.image_caption, "caption_development_images", return_value=0):
+            sync.sync_development(dev, changed_only=True, dry_run=True)
+            self.assertIsNone(extract_info.get_extraction("dev", "a"))
+            sync.sync_development(dev)
+            self.assertEqual(extract_info.get_extraction("dev", "a")["data"]["total_units"], 9)
+            self.assertTrue(reads.reserve(doc, force_id="retry"))
+            self.assertTrue(reads.save_pending(doc, {"total_units": 10}, force_id="retry"))
+            sync.sync_development(dev, changed_only=True, force_full=True, force_id="retry")
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(extract_info.get_extraction("dev", "a")["data"]["total_units"], 10)
+        self.assertIsNone(self.conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE content_key=? "
+            "AND drive_file_id=?", (reads.key(doc), doc["drive_file_id"])
+        ).fetchone()[0])
+
+    def test_normal_price_receipt_replays_after_apply_failure_without_second_call(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "price.txt"
+        text.write_text("Price list: USD. Unit size 40 m2.")
+        doc = dict(self.doc(role="price_list"), text_path=str(text))
+        db.upsert_document(doc)
+        units = [["1", "studio", 100000, 40, "available"]]
+        parsed = dict(currency="USD", price_per_sqm={"studio": 2500},
+                      price_range="USD 100,000", units=units,
+                      type_ranges=price_sqm.type_ranges_from_units(units))
+        with patch.object(sync.catalog, "effective_document_type", return_value="price_list"), \
+                patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                             return_value=dict(parsed)) as call, \
+                patch.object(db, "record_extraction_version",
+                             side_effect=RuntimeError("fault after receipt")):
+            with self.assertRaisesRegex(RuntimeError, "fault after receipt"):
+                sync.read_new_document(dev, doc)
+        for table in ("extracted", "price_sqm", "price_sqm_history", "extraction_versions"):
+            self.assertEqual(self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        with patch.object(sync.catalog, "effective_document_type", return_value="price_list"), \
+                patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                             side_effect=AssertionError("receipt must replay")):
+            attempted, restored = sync.read_new_document(dev, doc)
+        self.assertFalse(attempted)
+        self.assertEqual(restored["price_range"], parsed["price_range"])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(db.get_price_sqm("dev", "a")["source_md5"], "one")
+        self.assertEqual(reads.matching_extraction(doc)["data"]["price_range"],
+                         parsed["price_range"])
+        self.assertIsNone(self.conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE content_key=? "
+            "AND drive_file_id=?", (reads.key(doc), doc["drive_file_id"])
+        ).fetchone()[0])
+
+    def test_forced_apply_invalidates_interleaved_ordinary_receipt(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "interleave.txt"
+        text.write_text("Fixture.")
+        doc = dict(self.doc(role="brochure"), text_path=str(text))
+        db.upsert_document(doc)
+        self.assertTrue(reads.reserve(doc))
+        old = {"total_units": 3}
+        new = {"total_units": 8}
+        self.assertTrue(reads.save_pending(doc, old))
+        self.assertTrue(reads.reserve(doc, force_id="job:forced"))
+        self.assertTrue(reads.save_pending(doc, new, force_id="job:forced"))
+        restored = reads.consume_pending(
+            doc, lambda conn, value: sync._apply_narrative_result(dev, doc, value, conn),
+            force_id="job:forced")
+        self.assertEqual(restored, new)
+        self.assertIsNone(reads.consume_pending(
+            doc, lambda conn, value: sync._apply_narrative_result(dev, doc, value, conn)))
+        # Simulate the older request finishing its provider call after the force commits.
+        reads.save_pending(doc, old)
+        self.assertIsNone(reads.consume_pending(
+            doc, lambda conn, value: sync._apply_narrative_result(dev, doc, value, conn)))
+        self.assertEqual(extract_info.get_extraction("dev", "a")["data"]["total_units"], 8)
+
+    def test_truncated_price_result_is_not_saved_as_receipt(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "truncated.txt"
+        text.write_text("Price list: USD. Unit size 40 m2.")
+        doc = dict(self.doc(role="price_list"), text_path=str(text))
+        db.upsert_document(doc)
+        parsed = {"currency": "USD", "notes": price_sqm.UNITS_TRUNCATED_MARKER}
+        with patch.object(sync.catalog, "effective_document_type", return_value="price_list"), \
+                patch.object(price_sqm, "_extract_price_sqm_with_fallback",
+                             return_value=dict(parsed)) as call:
+            attempted, result = sync.read_new_document(dev, doc)
+        self.assertTrue(attempted)
+        self.assertIsNone(result)
+        self.assertEqual(call.call_count, 1)
+        request = self.conn.execute(
+            "SELECT pending_json FROM document_read_requests WHERE content_key='md5:one'"
+        ).fetchone()
+        self.assertIsNone(request["pending_json"])
+
     def test_stale_classification_and_cv_cannot_overwrite_newer_version(self):
         old = self.doc(role="developer_profile")
         new = self.doc(digest="two", role="developer_profile")

@@ -179,11 +179,86 @@ def reserve(doc, *, force_id=None):
         content = key(doc)
         for request in ([f"force:{force_id}:{content}", content] if force_id else [content]):
             inserted = conn.execute(
-                "INSERT OR IGNORE INTO document_read_requests VALUES (?,?,?,?)",
+                """INSERT OR IGNORE INTO document_read_requests
+                   (content_key,dev_slug,drive_file_id,requested_at) VALUES (?,?,?,?)""",
                 (request, doc["dev_slug"], doc["drive_file_id"], db._now()))
             if not inserted.rowcount and request != content:
                 return False
-        return True
+    return True
+
+
+def save_pending(doc, result, *, force_id=None):
+    """Commit a parsed successful reader result before applying catalog views."""
+    content = key(doc)
+    if not content or not current(doc):
+        return False
+    request_key = f"force:{force_id}:{content}" if force_id else content
+    with _write() as conn:
+        if not current(doc):
+            return False
+        cursor = conn.execute(
+            """UPDATE document_read_requests
+                  SET pending_json=?, pending_version=?, pending_role=?, pending_force_id=?
+                WHERE content_key=? AND dev_slug=? AND drive_file_id=? AND applied=0""",
+            (json.dumps(result, ensure_ascii=False, sort_keys=True), version(doc),
+             doc.get("doc_type_override") or doc["doc_type"],
+             str(force_id) if force_id is not None else None,
+             request_key, doc["dev_slug"], doc["drive_file_id"]))
+        return bool(cursor.rowcount)
+
+
+def consume_pending(doc, apply, *, force_id=None):
+    """Read, validate, apply, and clear a receipt under one write lock."""
+    content = key(doc)
+    if not content:
+        return None
+    request_key = f"force:{force_id}:{content}" if force_id else content
+    with _write() as conn:
+        row = conn.execute(
+            """SELECT request.pending_json, request.pending_version,
+                      request.pending_role, request.pending_force_id
+                 FROM document_read_requests request
+                WHERE request.content_key=? AND request.dev_slug=? AND request.drive_file_id=?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM document_read_requests newer
+                     WHERE newer.rowid > request.rowid AND newer.applied=1
+                       AND newer.dev_slug=request.dev_slug
+                       AND newer.drive_file_id=request.drive_file_id
+                       AND newer.pending_version=request.pending_version
+                       AND newer.pending_role=request.pending_role
+                  )""",
+            (request_key, doc["dev_slug"], doc["drive_file_id"])).fetchone()
+        role = doc.get("doc_type_override") or doc["doc_type"]
+        expected_force = str(force_id) if force_id is not None else None
+        if (not row or not row["pending_json"]
+                or row["pending_version"] != version(doc)
+                or row["pending_role"] != role
+                or row["pending_force_id"] != expected_force
+                or not current(doc)):
+            return None
+        result = json.loads(row["pending_json"])
+        applied = apply(conn, result)
+        if applied is None or applied is False:
+            return None
+        conn.execute(
+            "UPDATE document_read_requests SET pending_json=NULL, applied=1 WHERE content_key=?",
+            (request_key,))
+        if force_id is not None:
+            # A successful forced read supersedes any ordinary interrupted
+            # receipt for these exact bytes/ID/role in this same commit.
+            _clear_superseded_ordinary(conn, doc)
+        return result if applied is True else applied
+
+
+def _clear_superseded_ordinary(conn, doc):
+    """Discard an ordinary receipt superseded by a successful forced read."""
+    conn.execute(
+        """UPDATE document_read_requests
+              SET pending_json=NULL,pending_version=NULL,pending_role=NULL,pending_force_id=NULL
+            WHERE content_key=? AND dev_slug=? AND drive_file_id=?
+              AND applied=0 AND pending_version=? AND pending_role=?""",
+        (key(doc), doc["dev_slug"], doc["drive_file_id"], version(doc),
+         doc.get("doc_type_override") or doc["doc_type"]))
 
 
 def claim(doc, *, force_id=None):
