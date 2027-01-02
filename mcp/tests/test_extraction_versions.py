@@ -254,9 +254,21 @@ class StaleExtractionTest(_Base):
 
 
 class CandidateBuilderTest(_Base):
+    def test_pricing_sample_is_not_listing_size_evidence(self):
+        self._insert_document()
+        self._price_list()
+        payload = self._fresh_payload()
+        self.assertEqual(payload["structured"]["price_range"], "3,150,000 - 3,150,000 MXN")
+        self.assertEqual(price_sqm.current_prices(self.slug)["size_m2_min"], 90)
+        for field in ("size_m2_min", "size_m2_max"):
+            self.assertIsNone(payload[field])
+            self.assertIsNone(payload["structured"][field])
+
     def test_explicitly_withheld_bound_does_not_revive_the_approved_range(self):
         self._insert_document()
         self._price_list()
+        self._extract({"size_m2_min": 90, "size_m2_max": 120,
+                       "unit_types": "2 Bedroom"})
         approved = self._fresh_payload()
         self.assertEqual((approved["size_m2_min"], approved["size_m2_max"]), (90, 120))
         self._approve(approved)

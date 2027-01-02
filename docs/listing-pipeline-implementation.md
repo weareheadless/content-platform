@@ -345,6 +345,22 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   (suite 106); that is not proof of current inventory or full project
   bounds. Two isolated reader/preflight passes omitted the conflated
   range with price, gallery, blockers, history and ledgers unchanged.
+- **Price samples are not listing dimensions (#27).** Removed the catalog
+  branch that promoted total-area price denominators to development interior
+  bounds. Price and price-per-m² retain the original typed measurements.
+  The regression failed on the old branch; 217 focused tests passed after
+  removal. Lua 3030 pin 1807 still has legacy readings for the same totals:
+  exact November 2026 sheet p.1 prints 35.20 m² interior / 38.20 m² total
+  for studio 302 and 74.40 m² interior / 82.00 m² total for penthouse 604.
+  Two isolated passes withheld just the unsupported interior pair, keeping
+  the distinct lot fact, price, media, blockers, Magia control and ledgers.
+  Bakabá’s saved local derivative does not match the pinned brochure and
+  Drive returned 404. Do not verify the area from the derivative.
+  The next implementation is to eliminate semantic fallback authority from
+  document regex results: the narrative extractor still fills missing values
+  and overwrites listing type, and the catalog independently reads text for
+  dimensions. Keep exact quotes, version/mapping checks and operator precedence;
+  migrate demonstrated facts through existing readings, never another parser.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.

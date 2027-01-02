@@ -617,13 +617,8 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
 
 
 class ResolvedSizeProjectionTest(unittest.TestCase):
-    def test_top_level_size_is_the_resolved_view_never_the_sampled_range(self):
-        """INV-3: a document range and a priced list's range are one resolved view.
-
-        The old code published a sampled 31–59 under an unread document
-        70–130. Now both are development-scope observations in one resolver and
-        the top-level size is its output, not the sampler's.
-        """
+    def test_price_sample_does_not_override_or_conflict_with_listing_size(self):
+        """A price denominator is not a listing-wide dimension observation."""
         doc = {**_doc("brochure", "Brochure.pdf", "/srv/unit/brochure.pdf"),
                "publicly_shareable": 1}
         extraction = {
@@ -635,8 +630,7 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
                      "description": "A useful description", "amenities": [],
                      "confidence": 0.9},
         }
-        # The units the current list actually prices: 31–59 m², which disagrees
-        # with the brochure's unread 70–130 range.
+        # The priced unit sample has a different range from the brochure.
         priced = _price_sqm_row(
             dev_slug="unit",
             types={"2_bed": _range_type(5_000_000, 5_000_000, size_min=31,
@@ -657,10 +651,7 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
         resolved = facts.resolve_facts(structured)["values"]
         self.assertEqual(payload["size_m2_min"], resolved["size_m2_min"])
         self.assertEqual(payload["size_m2_max"], resolved["size_m2_max"])
-        # The two ranges disagree, so the resolved bound is withheld — never
-        # the sampled one.
-        self.assertIsNone(payload["size_m2_min"])
-        self.assertNotEqual(payload["size_m2_min"], 31)
+        self.assertEqual((payload["size_m2_min"], payload["size_m2_max"]), (70, 130))
         self.assertEqual(structured["size_m2_min"],
                          resolved["size_m2_min"])
 

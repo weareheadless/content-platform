@@ -1242,7 +1242,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
         pass
 
     # The top-level size is the one resolved view from `_build_structured`: a
-    # settled reading and the document/sampled observations were already
+    # settled reading and the document observations were already
     # classified there, so nothing here re-decides authority.
     size_range = {
         "min": structured.get("size_m2_min"),
@@ -2358,25 +2358,6 @@ def _build_structured(slug: str, documents: list[dict],
         unit_types = brochure["unit_types"]
     elif price_list and price_list.get("unit_types"):
         unit_types = price_list["unit_types"]
-
-    # The resolved size/bedroom/lot view is one projection of typed observations:
-    # a document range (scope from its own unit_types), the sampled price/sqm
-    # range and operator overrides. There is no overlap/tolerance union, no
-    # "publish the sampled range" branch and no filename typology; the resolver
-    # applies the one precedence rule and every field below reads its output.
-    # The surface range of the units the current price lists price. It is a
-    # size, not a price, so it is read from the served groups themselves rather
-    # than from an older sheet or a stored legacy column.
-    sampled_min = current.get("size_m2_min")
-    sampled_max = current.get("size_m2_max")
-    for field, value in (("size_m2_min", sampled_min), ("size_m2_max", sampled_max)):
-        if value is not None:
-            dimension_evidence.append({
-                "field": field, "value": value,
-                "source_kind": "price_sqm",
-                "source_document": "sampled price list units",
-                "scope": "development",
-            })
 
     # The unit-type list is the development's own bedroom mix; it is one typed
     # observation, so a document value outside the mix is a conflict the resolver
