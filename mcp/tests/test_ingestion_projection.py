@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from unittest import mock
@@ -45,7 +46,7 @@ def _make_dev(slug: str, name: str = "Jade") -> None:
     conn.commit()
 
 
-def _add_extracted_doc(slug: str, file_id: str = "price-1") -> None:
+def _add_extracted_doc(slug: str, file_id: str = "price-1", *, text_path="") -> None:
     db.upsert_document({
         "dev_slug": slug,
         "drive_file_id": file_id,
@@ -53,7 +54,7 @@ def _add_extracted_doc(slug: str, file_id: str = "price-1") -> None:
         "doc_type": "price_list",
         "mime_type": "application/pdf",
         "local_path": "",
-        "text_path": "",
+        "text_path": text_path,
         "md5": "md5-jade-price",
         "modified_time": "2026-12-15T00:00:00Z",
         "publicly_shareable": 1,
@@ -84,6 +85,11 @@ def _add_extracted_doc(slug: str, file_id: str = "price-1") -> None:
         "financing_plan": "30% down, balance on delivery",
         "confidence": 0.9,
     }
+    if text_path:
+        data["dimension_evidence"] = {
+            field: {"scope": "development", "quote": quote}
+            for field, quote in _DIMENSIONS.items()
+        }
     now = datetime.now(timezone.utc).isoformat()
     conn = db.get_conn()
     conn.execute(
@@ -116,6 +122,13 @@ def _add_price(slug: str, file_id: str = "price-1", *, currency_basis="printed",
         },
         source_md5="md5-jade-price",
     )
+
+
+_DIMENSIONS = {
+    "bedrooms_min": "1 to 3 bedrooms", "bedrooms_max": "1 to 3 bedrooms",
+    "size_m2_min": "62 to 138 m²", "size_m2_max": "62 to 138 m²",
+    "bathrooms": "2 bathrooms",
+}
 
 
 def _missing(result: dict) -> dict[str, str]:
@@ -319,7 +332,11 @@ class IngestionProjectionTests(unittest.TestCase):
     def test_projects_catalog_facts_price_and_media_without_inventing_copy(self):
         slug = "ing-proj-day-one-basic"
         _make_dev(slug)
-        _add_extracted_doc(slug)
+        text = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")
+        self.addCleanup(text.close)
+        text.write("\n".join(_DIMENSIONS.values()))
+        text.flush()
+        _add_extracted_doc(slug, text_path=text.name)
         _add_price(slug)
         media = [{
             "sha256": "a" * 64,

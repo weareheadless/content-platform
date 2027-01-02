@@ -950,6 +950,119 @@ class OperatorPriceTest(unittest.TestCase):
         self.assertIsNone(structured["currency"])
 
 
+class StandaloneResaleBrochureTest(unittest.TestCase):
+    """A current resale brochure can bind a standalone property as a unit."""
+
+    def _payload(self, *, ask=True, current=True, status="Resale", verdict=None):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            text_path = Path(temp_dir) / "resale-brochure.txt"
+            text_path.write_text(
+                "Casa independiente en venta\n"
+                "Construcción: 142 m²\n"
+                "3 recámaras\n"
+                "Precio de venta: MXN 4,250,000\n",
+                encoding="utf-8",
+            )
+            doc = {
+                **_doc("brochure", "Casa resale.pdf", "/docs/casa-resale.pdf"),
+                "modified_time": "2026-12-31T00:00:00Z",
+                "md5": "current-brochure" if current else "newer-brochure",
+                "text_path": str(text_path),
+                "publicly_shareable": 1,
+            }
+            data = {
+                "listing_type": "Resale",
+                "listing_type_basis": "unit_for_sale_ready_for_occupancy",
+                "listing_type_source_quote": "Casa independiente en venta",
+                "size_m2_min": 142,
+                "size_m2_max": 142,
+                "size_m2_source_quote": "Construcción: 142 m²",
+                "bedrooms_min": 3,
+                "bedrooms_max": 3,
+                "bedrooms_source_quote": "3 recámaras",
+                "dimension_evidence": {},
+                "property_details": [{
+                    "kind": "private",
+                    "en": "Detached house",
+                    "es": "Casa independiente",
+                    "source_quote": "Casa independiente en venta",
+                }],
+            }
+            if ask:
+                data["resale_ask"] = {
+                    "amount": 4_250_000,
+                    "currency": "MXN",
+                    "source_quote": "Precio de venta: MXN 4,250,000",
+                }
+            extraction = {
+                "drive_file_id": doc["drive_file_id"],
+                "doc_type": "brochure",
+                "document_hash": "current-brochure",
+                "data": data,
+            }
+            # This is a stored development row with an operator-confirmed resale
+            # status, not a pre-classified unit or a fabricated parent record.
+            payload = self._build(doc, extraction, status, verdict)
+        return payload
+
+    @staticmethod
+    def _build(doc, extraction, status, verdict):
+        with mock.patch("mcp_server.freshness.state_for", return_value={"state": "fresh"}), \
+             mock.patch.object(catalog.db, "get_documents", return_value=[doc]), \
+             mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
+                               return_value=[extraction]), \
+             mock.patch.object(catalog, "_current_sale_class", return_value=verdict), \
+             _stored_price_lists(), \
+             mock.patch.object(catalog, "links") as mlinks:
+            mlinks.make_document_url.side_effect = lambda path, lead_id=None: f"url:{path}"
+            return catalog.build_payload(
+                {"slug": "standalone-resale", "name": "Casa Resale",
+                 "subject_kind": "development", "status": status,
+                 "source": "manual"},
+                include_published=False,
+            )
+
+    def test_current_exact_resale_ask_binds_standalone_listing_as_unit(self):
+        payload = self._payload()
+        structured = payload["structured"]
+
+        self.assertEqual(structured["subject_kind"], "unit")
+        self.assertEqual(structured["listing_type"], "Resale")
+        self.assertIsNone(structured.get("parent_slug"))
+        self.assertIsNone(structured.get("unit_code"))
+        self.assertEqual(structured["size_m2_min"], 142)
+        self.assertEqual(structured["size_m2_max"], 142)
+        self.assertEqual(structured["bedrooms_min"], 3)
+        self.assertEqual(structured["bedrooms_max"], 3)
+        self.assertEqual(structured["property_details"][0]["en"], "Detached house")
+        self.assertEqual(structured["price"]["subject_kind"], "unit")
+        self.assertEqual(structured["price"]["amount_min"], 4_250_000)
+        self.assertEqual(structured["price"]["amount_max"], 4_250_000)
+        self.assertEqual(structured["price"]["currency"], "MXN")
+        self.assertEqual(payload["development"]["subject_kind"], "unit")
+        self.assertEqual(payload["size_m2_min"], 142)
+        self.assertEqual(payload["size_m2_max"], 142)
+
+    def test_current_reader_verdict_needs_no_operator_status(self):
+        structured = self._payload(status=None, verdict={
+            "sale_class": "resale", "evidence": []})["structured"]
+        self.assertEqual(structured["subject_kind"], "unit")
+        self.assertEqual(structured["price"]["amount_min"], 4_250_000)
+        self.assertEqual(structured["listing_type"], "Resale")
+
+    def test_missing_or_stale_resale_ask_does_not_reuse_legacy_bounds(self):
+        for ask, current in ((False, True), (True, False)):
+            with self.subTest(ask=ask, current=current):
+                payload = self._payload(ask=ask, current=current)
+                structured = payload["structured"]
+
+                self.assertEqual(structured["subject_kind"], "development")
+                self.assertIsNone(structured["size_m2_min"])
+                self.assertIsNone(structured["size_m2_max"])
+                self.assertIsNone(structured["bedrooms_min"])
+                self.assertIsNone(structured["bedrooms_max"])
+
+
 class SaleClassPayloadReadTest(unittest.TestCase):
     """Sale-class overlays work for pinned and current payload reads."""
 

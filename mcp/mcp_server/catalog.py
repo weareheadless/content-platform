@@ -1322,7 +1322,7 @@ def build_payload(dev: dict, lead_id: int | None = None, *,
             "price_range": structured.get("price_range"),
             "unit_configs": dev.get("unit_configs"),
             # Listing subject identity (S11): what this row is selling.
-            "subject_kind": subject.get("subject_kind"),
+            "subject_kind": structured.get("subject_kind") or subject.get("subject_kind"),
             "parent_slug": subject.get("parent_slug"),
             "unit_code": subject.get("unit_code"),
             # The asking price as published over time (mcp_server/price_history).
@@ -1875,14 +1875,47 @@ def _build_structured(slug: str, documents: list[dict],
         str(doc.get("drive_file_id")): doc.get("drive_name")
         for doc in documents if doc.get("drive_file_id")
     }
+    reading = _current_brochure(documents, brochure_exts)
+    read_data = reading.get("data") or {}
+    ask = read_data.get("resale_ask")
+    manual_fact_overrides = db.get_development_fact_overrides(slug)
+    withheld_groups = facts.active_withholding_groups(slug)
+    class_withheld = _class_withheld(
+        withheld_groups, development_row, {"manual_fact_overrides": manual_fact_overrides})
+    sale_class_fact = None if class_withheld else _current_sale_class(slug, documents)
+    operator_resale = _operator_resale_status(development_row)
+    explicit_resale = operator_resale or (
+        (sale_class_fact or {}).get("sale_class") == "resale"
+        and extract_info.normalize_listing_type(development_row.get("status")) not in ("Presale", "Rental"))
+    standalone_id = None
+    if (explicit_resale and subject_kind == "development" and ask
+            and _modified(reading) and not read_data.get("listing_type_conflict")):
+        # The reader's resale_ask contract identifies one specific home.
+        # Its own brochure is the binding, not a guessed parent or slug suffix.
+        candidate = reading["drive_file_id"]
+        checked = {"resale_ask": ask}
+        extract_info._verified_details(checked, document_text_by_id.get(candidate, ""))
+        if document_text_by_id.get(candidate):
+            ask = checked.get("resale_ask")
+        if checked.get("resale_ask"):
+            standalone_id = candidate
+            subject_kind = "unit"
+            subject = dict(subject, subject_kind=subject_kind)
     for extraction in extractions:
         data = extraction.get("data") or {}
         file_id = str(extraction.get("drive_file_id") or "")
         source_text = document_text_by_id.get(file_id)
+        if standalone_id and file_id == standalone_id and not data.get("dimension_evidence"):
+            # Legacy reader stored one field quote for both ends of a range.
+            data = dict(data, dimension_evidence={
+                field: {"scope": "unit", "quote": data.get(
+                    field.removesuffix("_min").removesuffix("_max") + "_source_quote")}
+                for field in dimension_fields
+            })
         for field, evidence in extract_info.verified_dimension_evidence(
             data, source_text or "",
         ).items():
-            if evidence["scope"] == subject_kind:
+            if evidence["scope"] == subject_kind and (not standalone_id or file_id == standalone_id):
                 observation = {
                     "field": field, "value": data[field], "source_kind": "extraction",
                     "scope": evidence["scope"], "source_quote": evidence["quote"],
@@ -1914,7 +1947,6 @@ def _build_structured(slug: str, documents: list[dict],
                 }
                 if with_source not in destination:
                     destination.append(with_source)
-    manual_fact_overrides = db.get_development_fact_overrides(slug)
     for field, override in manual_fact_overrides.items():
         dimension_evidence.append({
             "field": field, "value": override.get("value"),
@@ -2084,8 +2116,7 @@ def _build_structured(slug: str, documents: list[dict],
     current_price = current.get("price") or {}
     low = current_price.get("min_price")
     high = current_price.get("max_price")
-    explicit_resale = _operator_resale_status(development_row)
-    explicit_resale_development = explicit_resale and subject_kind != "unit"
+    explicit_resale_development = explicit_resale and (subject_kind != "unit" or bool(standalone_id))
     if (low is not None or high is not None) and not explicit_resale_development:
         low = low if low is not None else high
         high = high if high is not None else low
@@ -2111,9 +2142,6 @@ def _build_structured(slug: str, documents: list[dict],
             scope="development",
         )
 
-    reading = _current_brochure(documents, brochure_exts)
-    read_data = reading.get("data") or {}
-    ask = read_data.get("resale_ask")
     if (ask and explicit_resale
             and _modified(reading)
             and not read_data.get("listing_type_conflict")):
@@ -2211,7 +2239,8 @@ def _build_structured(slug: str, documents: list[dict],
         # subject, with its shape and currency typed once (S11).
         "price_observations": price_observations,
         **subject,
-    }, documents=documents)
+    }, documents=documents, standalone_id=standalone_id,
+       standalone_text=document_text_by_id.get(standalone_id, ""))
     price_fact = resolved_view.get("price") or {}
     price_range = resolved_view.get("price_range")
     currency = resolved_view.get("currency")
@@ -2409,19 +2438,8 @@ def _build_structured(slug: str, documents: list[dict],
     # `club-aqua`, `torre-48`). The reader was describing the building; the CRM was
     # describing the unit on offer. An operator statement wins, and the reading is
     # kept as evidence of what the building is.
-    withheld_groups = facts.active_withholding_groups(slug)
-    class_withheld = _class_withheld(
-        withheld_groups, development_row,
-        {"manual_fact_overrides": manual_fact_overrides},
-    )
-    if class_withheld:
-        listing_type = None
-        listing_type_evidence = []
-        listing_type_conflicts = []
-        sale_class_fact = None
-    else:
-        sale_class_fact = _current_sale_class(slug, documents)
-    operator_resale = _operator_resale_status(development_row)
+    if standalone_id and not class_withheld:
+        listing_type = "Resale"
     if sale_class_fact and sale_class_fact.get("sale_class") and not operator_resale:
         listing_type = {
             "presale": "Presale", "completed": "ForSale", "resale": "Resale",
@@ -2494,6 +2512,7 @@ def _build_structured(slug: str, documents: list[dict],
 
 
 def _apply_fact_readings(slug: str, structured: dict, *,
+                         standalone_id: str | None = None, standalone_text: str = "",
                          documents: list[dict] | None = None) -> dict:
     """The single resolved view: readings over observations, once.
 
@@ -2555,15 +2574,29 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         if scope == "unit":
             locator = reading.get("locator") or {}
             source = documents_by_id.get(reading.get("source_id"))
+            if standalone_id and isinstance(locator, dict):
+                page = locator.get("page")
+                pages = standalone_text.split("\f")
+                bound = (reading.get("source_id") == standalone_id
+                         and locator.get("doc_type", "brochure") == "brochure"
+                         and not locator.get("parent_slug") and not locator.get("unit_code")
+                         and type(page) is int and 1 <= page <= len(pages)
+                         and field_name in extract_info.verified_dimension_evidence({
+                             field_name: reading.get("value"),
+                             "dimension_evidence": {field_name: {
+                                 "quote": reading.get("source_quote"), "scope": "unit"}},
+                         }, pages[page - 1]))
+            else:
+                bound = (isinstance(locator, dict) and source and locator.get("doc_type")
+                         and locator["doc_type"] == (source.get("doc_type_override") or source.get("doc_type"))
+                         and all(structured.get(k) and locator.get(k) == structured[k]
+                                 for k in ("parent_slug", "unit_code")))
             if (not isinstance(locator, dict) or not source
                     or not db.public_source(source) or _developer_source(source)
                     or not reading.get("source_hash") or mapping_revision is None
                     or mapping.get("mapping_state") != "verified"
                     or reading.get("mapping_revision") != mapping_revision
-                    or locator.get("doc_type") != (source.get("doc_type_override") or source.get("doc_type"))
-                    or not locator.get("doc_type")
-                    or any(not structured.get(k) or locator.get(k) != structured[k]
-                           for k in ("parent_slug", "unit_code"))):
+                    or not bound):
                 suppressed.append({"field": field_name, "reason": "unverified unit binding"})
                 continue
         current, reason = db.fact_reading_is_current(

@@ -420,9 +420,14 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   437 isolated tests passed. The latest saved review packets match current
   ID/hash/role on 30/121 Baay, 31/188 Beh Keech, 43/44 Magia and 17/39 Ikebana
   documents. They do not establish complete current coverage. Baay requests
-  evidence; Beh Keech omits both size bounds. Magia's saved unit parking
-  correction has a page but no parent/code binding. No parent record named
-  `magia` exists. Obtain confirmed parent and unit identity before applying.
+  evidence; Beh Keech omits both size bounds.
+  **Standalone resale:** a parent relationship is optional, not a prerequisite
+  for identifying the home. Use the existing reader's exact-home ask and
+  current verified brochure on a resale listing. Bind legacy field quotes and
+  reviewed unit facts to that same source, not to a guessed parent or unit
+  suffix. Verify the page, value, version and mapping for reviewed facts.
+  Do not ask the operator to repeat documented information. Replay Magia
+  through the normal fresh record and preflight without injected readings.
   Recover only separately versioned class decisions, not inherited packet
   labels, and verify the remaining omissions against current originals.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
