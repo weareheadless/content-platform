@@ -2696,7 +2696,8 @@ def _apply_fact_readings(slug: str, structured: dict, *,
             except OSError:
                 pass
         pages = []
-        if reading.get("method") == "review" and "\f" in text.rstrip():
+        if (reading.get("method") == "review" and text.strip()
+                and ("\f" in text.rstrip() or _verified_single_page(source))):
             # A review can quote a Markdown table rendered from the PDF.
             # Keep every matching page; repeated text cannot pick one for us.
             quote = " ".join((reading.get("source_quote") or "").replace("|", " ").split())
