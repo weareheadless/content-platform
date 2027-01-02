@@ -549,6 +549,44 @@ class ScannerVerdictIdentityTest(unittest.TestCase):
             )
         return result, downloads, paid_read
 
+    def test_unchanged_flat_pdf_repairs_once_from_exact_original_without_a_read(self):
+        import hashlib
+        import fitz
+
+        root = Path(self.temp.name)
+        media = root / "compressed.pdf"
+        flat = root / "flat.txt"
+        flat.write_text("First page Second page")
+        with fitz.open() as pdf:
+            for line in ("First page", "Second page"):
+                pdf.new_page().insert_text((72, 72), line)
+            original = pdf.tobytes()
+            pdf.set_metadata({"title": "derivative"})
+            pdf.save(media)
+        md5 = hashlib.md5(original).hexdigest()
+        self.conn.execute("""UPDATE documents SET md5=?, relevance=NULL, local_path=?,
+                             text_path=? WHERE drive_file_id='file-1'""",
+                          (md5, str(media), str(flat)))
+        self.conn.commit()
+        meta = dict(id="file-1", mimeType="application/pdf", md5Checksum=md5)
+
+        def download(meta, path):
+            path.write_bytes(original)
+            return path
+
+        with mock.patch.object(scanner.config, "STORAGE_DIR", root), \
+             mock.patch.object(scanner.config, "TEXT_MIN_CHARS", 1), \
+             mock.patch.object(scanner.drive, "download_file", side_effect=download) as fetch, \
+             mock.patch.object(scanner.sync, "read_new_document") as reader:
+            for _ in range(2):
+                scanner._repair_flat_pdf(self.stored(), meta)
+            fetch.assert_called_once()
+            reader.assert_not_called()
+        text = Path(self.stored()["text_path"]).read_text()
+        self.assertIn("Second page", text.split("\f")[1])
+        self.assertEqual(self.stored()["local_path"], str(media))
+        self.assertEqual(flat.read_text(), "First page Second page")
+
     def test_delivery_replay_requires_the_scanned_mapping_revision(self):
         self.conn.execute("UPDATE developments SET drive_folder_id='folder' WHERE slug='dev'")
         self.conn.commit()

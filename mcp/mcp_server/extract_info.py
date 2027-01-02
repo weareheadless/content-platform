@@ -1253,7 +1253,8 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     if text_path:
         tp = Path(text_path)
         if tp.exists():
-            text = tp.read_text(encoding="utf-8", errors="ignore").strip()
+            # A leading form feed represents a blank cover, not whitespace.
+            text = tp.read_text(encoding="utf-8", errors="ignore").strip(" \t\r\n").rstrip("\f")
     text = public_document_text(text)
 
     if len(text) < 50 or not _looks_like_real_text(text):

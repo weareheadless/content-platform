@@ -8,9 +8,11 @@ documents whose Drive file disappeared. The cycle itself (seeding, target
 selection, delivery recomputation, job queueing) lives in
 ``mcp_server.scanner_service``.
 """
+import hashlib
 import json
 import logging
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -174,6 +176,55 @@ def _process_sub_development(parent_slug: str, sub: dict, all_files: list[dict])
     return True
 
 
+def _repair_flat_pdf(doc: dict, meta: dict) -> None:
+    """Restore lost page boundaries without replacing media or invoking a reader."""
+    import fitz
+
+    md5 = doc.get("md5")
+    if (not md5 or md5 != meta.get("md5Checksum")
+            or meta.get("mimeType") != "application/pdf"
+            or not doc.get("text_path") or not doc.get("local_path")
+            or not db.public_source(doc)):
+        return
+    old = Path(doc["text_path"])
+    media = Path(doc["local_path"])
+    if not old.is_file() or not media.is_file():
+        return
+    flat = old.read_text(encoding="utf-8", errors="replace")
+    if "\f" in flat or not flat.strip():
+        return
+    # The derivative can signal missing pages, never prove their contents.
+    with fitz.open(str(media)) as pdf:
+        if pdf.page_count < 2:
+            return
+    folder = config.STORAGE_DIR / doc["dev_slug"] / config.TEXT_DIR_NAME
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        original = media
+        if hashlib.md5(media.read_bytes()).hexdigest() != md5:
+            original = drive.download_file(meta, Path(tmp) / "original.pdf")
+        if not original or hashlib.md5(original.read_bytes()).hexdigest() != md5:
+            return
+        text, engine = extractor.extract_text(original, doc_type=doc["doc_type"], local_only=True)
+        with fitz.open(str(original)) as pdf:
+            if pdf.page_count < 2 or len(text.rstrip("\f").split("\f")) != pdf.page_count:
+                return
+        # Repair pagination only. Never replace richer OCR or a differently
+        # ordered table with a truncated or rearranged text layer.
+        if "".join(text.split()) != "".join(flat.split()):
+            return
+        target = folder / f"{doc['drive_file_id']}.{md5}.txt"
+        staged = Path(tmp) / "pages.txt"
+        extractor.save_text(text, staged)
+        staged.replace(target)
+    conn = db.get_conn()
+    conn.execute("""UPDATE documents SET text_path=?, text_chars=?, ocr_engine=?
+                    WHERE dev_slug=? AND drive_file_id=? AND md5=? AND text_path=?""",
+                 (str(target), len(text), engine, doc["dev_slug"], doc["drive_file_id"],
+                  md5, doc["text_path"]))
+    conn.commit()
+
+
 def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
                       run_id: int | None = None,
                       mapping_revision: int | None = None,
@@ -270,6 +321,12 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             if (existing and f.get("mimeType") in drive.IMAGE_MIMES
                     and not relevance_disputed and db.public_source(existing)):
                 observe_image(existing, f)
+            elif existing and not relevance_disputed and f.get("mimeType") == "application/pdf":
+                try:
+                    _repair_flat_pdf(existing, f)
+                except Exception:
+                    stats["failed"] += 1
+                    log.exception("[%s] page repair failed for %s", slug, file_id)
             continue  # unchanged
 
         mime = f.get("mimeType", "")
@@ -301,9 +358,7 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
             log.warning(f"[{slug}] download failed for {file_id}")
             continue
 
-        if result.suffix.lower() == ".pdf":
-            compressor.compress_pdf(result, result)
-        elif mime in drive.IMAGE_MIMES:
+        if mime in drive.IMAGE_MIMES:
             webp_path = result.with_suffix(".webp")
             compressed = image_compressor.compress_image(result, webp_path)
             if compressed is not None:
@@ -322,6 +377,8 @@ def process_new_files(dev: dict, snapshot: drive.DriveSnapshot | None = None, *,
                 extractor.save_text(text, text_path)
                 text_chars = len(text)
                 ocr_engine = engine
+            # Extract from the verified download, not the compressed derivative.
+            compressor.compress_pdf(result, result)
 
         db.upsert_document({
             "dev_slug": slug,
