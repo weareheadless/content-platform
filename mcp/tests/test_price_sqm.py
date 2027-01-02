@@ -257,6 +257,30 @@ class PriceSqmHistoryTest(_WithTempDb):
 
 
 class ResolveCurrencyTest(_WithTempDb):
+    def test_vision_only_currency_cannot_relabel_a_typed_price(self):
+        self._conn.execute(
+            """INSERT INTO documents (dev_slug, drive_file_id, doc_type, md5, created_at)
+               VALUES ('aak','vision','availability_map','version-a','2026-08-08')""")
+        self._conn.commit()
+        source = db.get_document_by_drive_id("aak", "vision")
+        vision = dict(currency="MXN", listing_type_basis="unverified_vision_only")
+        price_sqm.extract_info.store_extraction(
+            "aak", "vision", "availability_map", vision, "test", source=source)
+
+        def assert_reader_currency_only():
+            self.assertEqual(price_sqm.resolve_currency("aak", "vision", None, {})[0], "unknown")
+            printed = dict(currency="USD", currency_basis="printed")
+            price_sqm.apply_reader_currency(printed, "aak", "vision")
+            self.assertEqual(printed["currency"], "USD")
+
+        assert_reader_currency_only()
+        legacy = dict(vision, listing_type_basis="insufficient_source_evidence",
+                      listing_type_source_fingerprint="version-a")
+        self._conn.execute("UPDATE extracted SET data=? WHERE drive_file_id='vision'",
+                           (json.dumps(legacy),))
+        self._conn.commit()
+        assert_reader_currency_only()
+
     def test_reuses_extract_info_currency(self):
         # Main extraction detected MXN for this file.
         self._conn.execute(

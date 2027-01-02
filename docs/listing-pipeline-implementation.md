@@ -279,6 +279,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   establish this lineage by equality; keep them open for evidence review.
   Both focused regressions failed on baseline and passed in the clean
   346-test matrix. No live verdicts changed or semantic approvals were inferred.
+- **Currency reuse (#28).** Currency fallback now ignores both marked
+  vision-only narratives and exact archive matches that lost the marker.
+  Independently printed or converted typed prices keep their currency.
+  None of the three matching vision rows with a currency is in the fixed
+  benchmark. One has a separate typed MXN result, but its original bytes
+  are unavailable in the local cache. Regression reproduced before the
+  fix; 215 isolated pricing and reader tests passed afterward.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.

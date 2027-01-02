@@ -3840,8 +3840,8 @@ def resolve_currency(dev_slug: str, drive_file_id: str,
     """Resolve the currency for a price/sqm extraction.
 
     Priority:
-      1. Reuse the currency already detected by extract_info for the SAME
-         document (the main extraction reads full context and is authoritative).
+      1. Reuse the currency detected by a current, non-vision-only extraction
+         for the same document.
       2. Post-check: if the LLM's price/sqm magnitude is implausible for the
          currency it guessed, flag it (e.g. ~$258/m2 in USD is almost certainly
          a sq-ft / wrong-currency artifact). We don't silently rewrite — we
@@ -3857,8 +3857,11 @@ def resolve_currency(dev_slug: str, drive_file_id: str,
         from . import document_reads
         doc = db.get_document_by_drive_id(dev_slug, drive_file_id)
         ext = document_reads.matching_extraction(doc) if doc else None
-        if ext and ext.get("data", {}).get("currency"):
-            reused = _reader_currency(ext["data"]["currency"])
+        data = (ext or {}).get("data") or {}
+        detected = _reader_currency(data.get("currency"))
+        if (detected and data.get("listing_type_basis") != "unverified_vision_only"
+                and not extract_info.legacy_vision_only_matches(dev_slug, [doc], [ext])):
+            reused = detected
     except Exception:
         reused = None
 
