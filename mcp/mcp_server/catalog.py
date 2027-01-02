@@ -799,7 +799,7 @@ CURRENT_PRICE_KEYS = (
 )
 
 
-def _current_property_details(documents, extractions):
+def _current_property_details(documents, extractions, *, document_text_by_id=None):
     """Collect quoted bilingual facts from all current public property sources."""
     rows = {e.get("drive_file_id"): e for e in extractions}
     details = {}
@@ -813,12 +813,23 @@ def _current_property_details(documents, extractions):
                 or not row or row.get("doc_type") != role or not document_reads.version(doc)
                 or row.get("document_hash") != document_reads.version(doc)):
             continue
-        for item in row["data"].get("property_details") or []:
+        items = row["data"].get("property_details") or []
+        text = (document_text_by_id or {}).get(str(doc["drive_file_id"]), "")
+        # An unchanged scan can recover page boundaries after the reading.
+        # Recheck citations without editing the receipt or buying another read.
+        pages = extract_info.detail_pages(text) if items and "\f" in text.rstrip() else None
+        for item in items:
             if (not isinstance(item, dict) or not isinstance(item.get("source_quote"), str)
                     or not item["source_quote"].strip()):
                 continue
             identity = tuple(item.get(k) for k in ("kind", "en", "es"))
             if all(isinstance(s, str) and s.strip() for s in identity):
+                if pages:
+                    item = dict(item)
+                    item.pop("source_pages", None)
+                    matches = extract_info.matching_detail_pages(pages, item["source_quote"])
+                    if matches:
+                        item["source_pages"] = matches
                 details.setdefault(identity, dict(item, source_id=row["drive_file_id"],
                                                   document_hash=row["document_hash"],
                                                   source_kind=role))
@@ -2471,7 +2482,8 @@ def _build_structured(slug: str, documents: list[dict],
         # text (None when the subject may not state a price), never an
         # independent computation.
         "price": price_fact or None,
-        "property_details": _current_property_details(documents, extractions),
+        "property_details": _current_property_details(
+            documents, extractions, document_text_by_id=document_text_by_id),
         "price_range": price_range,
         "currency": currency,
         "currency_source": currency_source,

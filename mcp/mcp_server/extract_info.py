@@ -946,21 +946,32 @@ def verified_dimension_evidence(data: dict, text: str) -> dict:
     return verified
 
 
+def detail_quote(text):
+    import unicodedata
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+def detail_pages(text):
+    return [detail_quote(page).casefold() for page in text.split("\f")]
+
+
+def matching_detail_pages(pages, quote):
+    needle = detail_quote(quote).casefold()
+    return [i for i, page in enumerate(pages, 1) if needle and needle in page]
+
+
 def _verified_details(result, text):
     from . import price_sqm
-    import unicodedata
-    pages = [" ".join(page.split()).casefold()
-             for page in unicodedata.normalize("NFKC", text).split("\f")]
+    pages = detail_pages(text)
 
     def verified(items, required):
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict) or not isinstance(item.get("source_quote"), str):
                 continue
-            quote = " ".join(unicodedata.normalize("NFKC", item["source_quote"]).split())
+            quote = detail_quote(item["source_quote"])
             if not quote or any(item.get(key) in (None, "") for key in required):
                 continue
-            matching_pages = [index for index, page in enumerate(pages, 1)
-                              if quote.casefold() in page]
+            matching_pages = matching_detail_pages(pages, quote)
             if matching_pages:
                 yield {**item, "source_quote": quote}, matching_pages
 

@@ -465,6 +465,33 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
             extract_info._verified_details(data, line)
             self.assertNotIn("resale_ask", data)
 
+    def test_current_property_details_refreshes_paginated_source_pages_without_mutation(self):
+        from mcp_server import catalog
+
+        doc = dict(drive_file_id="fid", md5="a", modified_time="2026-12-01",
+                   doc_type="brochure")
+        details = [
+            dict(kind="shared", en="Pool", es="Alberca", source_quote="Pool",
+                 source_pages=[1]),
+            dict(kind="shared", en="Gym", es="Gimnasio", source_quote="Gym",
+                 source_pages=[1]),
+        ]
+        reading = dict(drive_file_id="fid", document_hash="a", doc_type="brochure",
+                       data={"property_details": details})
+        original_reading = dict(reading, data={"property_details": [dict(item) for item in details]})
+
+        result = catalog._current_property_details(
+            [doc], [reading], document_text_by_id={"fid": "\fPool\fPool"})
+
+        self.assertEqual(result, [
+            dict(details[0], source_pages=[2, 3], source_id="fid",
+                 document_hash="a", source_kind="brochure"),
+            dict(kind="shared", en="Gym", es="Gimnasio", source_quote="Gym",
+                 source_id="fid", document_hash="a",
+                 source_kind="brochure"),
+        ])
+        self.assertEqual(reading, original_reading)
+
     def test_detail_evidence_keeps_page_numbers_and_cannot_bridge_pages(self):
         detail = dict(kind="shared", en="Pool", es="Alberca", source_quote="Shared pool")
         result = {"property_details": [detail, dict(detail, source_quote="plan Shared")],
