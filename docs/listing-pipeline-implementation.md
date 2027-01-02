@@ -260,9 +260,25 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   unquoted legacy image amenities (`pool`, `terrace`). A second diagnostic
   classified the old reading as vision-only, not the asset itself: two
   passes excluded the unquoted amenities without changing price, gallery
-  order or accounting. Investigate the legacy reading provenance before
-  promoting the verdict. The unbranded Central Condo Living coworking render
-  remains held; no direct corroboration was found.
+  order or accounting. Separately, two exact brochure replays restored only
+  the scoped pool design detail with its p.10 label, leaving the hold intact.
+  The unbranded Central Condo Living coworking render remains held.
+- **Legacy vision provenance (#27).** A listing-type refresh could erase
+  the vision-only marker without replacing the underlying narrative. Keep
+  that marker on refresh, and exclude an older scrubbed projection only
+  when its exact source and reader archive match the narrative after
+  normalizing listing metadata and generated absence flags. The offline
+  check identified 23 such readings, five in the pins; none is in the
+  75-reference price benchmark. Across two draft passes, four pinned
+  drafts changed and the five controls did not. Bojo lost the unquoted
+  pool claim; Selva fell back to its separately supported developer name.
+  Prices, ordered galleries and accounting stayed unchanged, as did basic
+  preflight (54/73 pins, 2/5 controls). A simulated Alux listing verdict
+  no longer reintroduces the unquoted pool and terrace from the image.
+  Seven other archive/current pairs differ in narrative content and cannot
+  establish this lineage by equality; keep them open for evidence review.
+  Both focused regressions failed on baseline and passed in the clean
+  346-test matrix. No live verdicts changed or semantic approvals were inferred.
 - **Representative proof (#27).** Preserve Magia 102G's 13 verified details,
   exact USD 319,000 ask, location and photo provenance. Explain omitted facts
   and frozen versus current media selection. Recheck after relevant changes.

@@ -87,6 +87,27 @@ class NeedsDeliveryTest(unittest.TestCase):
 
 
 class ListingTypeSyncTest(_WithTempDb):
+    def test_listing_type_refresh_preserves_vision_only_payload(self):
+        slug = "test-dev"
+        self._insert_dev(slug)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text("Apartamento en venta.", encoding="utf-8")
+            self._insert_doc(slug, "vision", "brochure", text_path=str(path))
+            doc = db.get_document_by_drive_id(slug, "vision")
+            data = {
+                "description": "A rendered pool scene.",
+                "amenities": ["pool"],
+                "listing_type_basis": "unverified_vision_only",
+            }
+            extract_info.store_extraction(slug, "vision", "brochure", data, "vision-model",
+                                          source=doc)
+            self.assertFalse(sync.needs_listing_type({"slug": slug}, [doc]))
+            with mock.patch.object(extract_info, "_listing_type_facts") as facts:
+                self.assertEqual(sync._do_listing_type_extraction({"slug": slug}, doc), data)
+            facts.assert_not_called()
+            self.assertEqual(document_reads.matching_extraction(doc)["data"], data)
+
     def test_source_classification_fills_generic_canonical_type(self):
         slug = "test-dev"
         self._insert_dev(slug)

@@ -1714,6 +1714,9 @@ def _build_structured(slug: str, documents: list[dict],
     ]
 
     extractions = extract_info.get_extractions_for_dev(slug)
+    legacy_vision_ids = extract_info.legacy_vision_only_matches(
+        slug, public_documents, extractions,
+    )
     developer_document_by_id = {
         str(doc.get("drive_file_id")): doc for doc in developer_documents
         if doc.get("drive_file_id")
@@ -1721,6 +1724,7 @@ def _build_structured(slug: str, documents: list[dict],
     developer_extractions = [
         extraction for extraction in extractions
         if str(extraction.get("drive_file_id") or "") in developer_document_by_id
+        and str(extraction.get("drive_file_id") or "") not in legacy_vision_ids
         and (extraction.get("data") or {}).get("listing_type_basis") != "unverified_vision_only"
         and document_reads.matches(
             developer_document_by_id[str(extraction.get("drive_file_id"))],
@@ -1780,10 +1784,9 @@ def _build_structured(slug: str, documents: list[dict],
                 "document_id": file_id, "name": name, "gap": "stale_extraction",
                 "detail": "the reading lacks a matching source version or category",
             })
-        elif (extraction.get("data") or {}).get("listing_type_basis") == "unverified_vision_only":
-            # These archived summaries came from a rendered image without
-            # searchable evidence. Keep the reading for replay, but do not
-            # turn inferred room counts, areas or amenities into public facts.
+        elif ((extraction.get("data") or {}).get("listing_type_basis") == "unverified_vision_only"
+              or file_id in legacy_vision_ids):
+            # Keep the reading for replay/charge protection, not public facts.
             stale_file_ids.add(file_id)
             evidence_gaps.append({
                 "document_id": file_id, "name": name, "gap": "unverified_vision_only",

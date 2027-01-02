@@ -198,6 +198,8 @@ def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
         extraction = document_reads.matching_extraction(doc)
         data = (extraction or {}).get("data") or {}
         fingerprint = doc.get("md5") or doc.get("modified_time")
+        if data.get("listing_type_basis") == "unverified_vision_only":
+            continue
         if (not data.get("listing_type_checked")
                 or (fingerprint and data.get("listing_type_source_fingerprint") != fingerprint)):
             return True
@@ -393,6 +395,10 @@ def _do_listing_type_extraction(dev: dict, doc: dict) -> dict:
     slug = dev["slug"]
     existing = document_reads.matching_extraction(doc)
     data = dict((existing or {}).get("data") or {})
+    if data.get("listing_type_basis") == "unverified_vision_only":
+        # Catalog reads deterministic type evidence independently. A text-only
+        # metadata refresh cannot verify or relabel the underlying narrative.
+        return data
     text_path = doc.get("text_path")
     text = ""
     if text_path and Path(text_path).is_file():

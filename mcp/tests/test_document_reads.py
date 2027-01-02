@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from mcp_server import (config, db, developer_entity, document_reads as reads,
+from mcp_server import (catalog, config, db, developer_entity, document_reads as reads,
                         extract_info, improve_drip, llm_chain, price_sqm, sync)
 
 _stage_spec = spec_from_file_location(
@@ -48,6 +48,39 @@ class DocumentReadTests(unittest.TestCase):
                    local_path="", md5=digest, modified_time="2026-12-12")
         db.upsert_document(doc)
         return doc
+
+    def test_catalog_holds_scrubbed_vision_narrative_not_a_text_replacement(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        self.doc("vision", "vision-hash")
+        source = db.get_document_by_drive_id("dev", "vision")
+        vision = {
+            "description": "A rendered pool scene.", "amenities": ["pool"],
+            "financing_plan": None, "listing_type_basis": "unverified_vision_only",
+        }
+        extract_info.store_extraction("dev", "vision", "brochure", vision, "vision-model",
+                                      source=source)
+        current = dict(vision, listing_type_basis="insufficient_source_evidence",
+                       listing_type_source_fingerprint="vision-hash", no_financing_plan=True)
+        self.conn.execute("UPDATE extracted SET data=? WHERE dev_slug='dev' AND drive_file_id='vision'",
+                          (json.dumps(current),))
+        self.conn.commit()
+
+        def structured():
+            return catalog._build_structured("dev", db.get_documents("dev"))
+
+        held = structured()
+        self.assertNotIn("pool", held["amenities"])
+        self.assertIn("unverified_vision_only", {e["gap"] for e in held["evidence_gaps"]})
+        self.assertEqual(reads.matching_extraction(source)["data"], current)
+
+        current.update(description="The brochure text names parking.", amenities=["parking"])
+        self.conn.execute("UPDATE extracted SET data=? WHERE dev_slug='dev' AND drive_file_id='vision'",
+                          (json.dumps(current),))
+        self.conn.commit()
+        verified = structured()
+        self.assertIn("parking", verified["amenities"])
+        self.assertNotIn("unverified_vision_only", {e["gap"] for e in verified["evidence_gaps"]})
 
     def test_caption_preview_excludes_held_images(self):
         photo = dict(mime_type="image/jpeg", publicly_shareable=1)

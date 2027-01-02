@@ -1563,3 +1563,61 @@ def get_extractions_for_dev(dev_slug: str) -> list[dict]:
         d["data"] = json.loads(d["data"])
         out.append(d)
     return out
+
+
+_LISTING_TYPE_METADATA = frozenset({
+    "listing_type", "listing_type_basis", "listing_type_checked",
+    "listing_type_conflict", "listing_type_source_fingerprint",
+    "listing_type_source_quote", "listing_type_supporting_quote",
+})
+
+
+def _narrative_without_listing_type(data: dict) -> dict:
+    normalized = {key: value for key, value in data.items() if key not in _LISTING_TYPE_METADATA}
+    if normalized.get("no_financing_plan") is True and normalized.get("financing_plan") in (None, ""):
+        normalized.pop("no_financing_plan")
+    if normalized.get("no_amenities") is True and not normalized.get("amenities"):
+        normalized.pop("no_amenities")
+    return normalized
+
+
+def legacy_vision_only_matches(dev_slug: str, documents: list[dict],
+                               extractions: list[dict]) -> set[str]:
+    """Recover lost vision provenance only for an identical exact-source narrative."""
+    documents_by_id = {
+        str(doc["drive_file_id"]): doc for doc in documents if doc.get("drive_file_id")
+    }
+    candidates = {}
+    for extraction in extractions:
+        fid = str(extraction.get("drive_file_id") or "")
+        doc = documents_by_id.get(fid)
+        data = extraction.get("data") or {}
+        if (doc and document_reads.matches(doc, extraction)
+                and data.get("listing_type_basis") != "unverified_vision_only"
+                and data.get("listing_type_source_fingerprint") == document_reads.version(doc)):
+            candidates[fid] = extraction
+    if not candidates:
+        return set()
+
+    conn = db.get_conn()
+    candidate_ids = list(candidates)
+    matched = set()
+    for offset in range(0, len(candidate_ids), 500):
+        batch = candidate_ids[offset:offset + 500]
+        for row in conn.execute(
+            f"""SELECT drive_file_id, doc_type, document_hash, model, extractor_version, data_json
+                  FROM extraction_versions
+                 WHERE dev_slug=? AND drive_file_id IN ({','.join('?' for _ in batch)})
+                   AND CASE WHEN json_valid(data_json)
+                            THEN json_extract(data_json, '$.listing_type_basis') END
+                       = 'unverified_vision_only'""",
+            (dev_slug, *batch),
+        ):
+            fid = row["drive_file_id"]
+            current = candidates[fid]
+            if (all(row[key] == current.get(key) for key in
+                    ("document_hash", "doc_type", "model", "extractor_version"))
+                    and _narrative_without_listing_type(json.loads(row["data_json"]))
+                    == _narrative_without_listing_type(current["data"])):
+                matched.add(fid)
+    return matched
