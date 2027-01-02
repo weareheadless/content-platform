@@ -2767,6 +2767,30 @@ def _unit_status(value) -> str | None:
     return status or None
 
 
+_OPTION_NUMBER = re.compile(
+    rf"{_COMMA_SPACED_NUMBER.pattern}|{_SPACED_NUMBER.pattern}|\d+(?:[.,]\d+)*")
+
+
+def _option_amount_matches(amount, quote, text):
+    # A suffix like 599,000 is not evidence for a second price in $2´599,000.
+    quote = _normalize_whitespace(quote)
+    source = text if text is not None else quote
+    start = source.find(quote)
+    while start >= 0:
+        end = start + len(quote)
+        left = start
+        while left and (source[left - 1].isdigit() or source[left - 1] in " .,´’'"):
+            left -= 1
+        for match in _OPTION_NUMBER.finditer(source, left):
+            if match.start() >= end:
+                break
+            if (match.start() >= start and match.end() <= end
+                    and amount in _token_values(match.group())):
+                return True
+        start = source.find(quote, start + 1)
+    return False
+
+
 def _checked_options(unit, text):
     """Bind each full amount and its terms to the reader's own excerpts."""
     if "price_options" not in unit:
@@ -2785,7 +2809,7 @@ def _checked_options(unit, text):
             continue
         excerpts = [q for q in (quote, terms, *extra) if q]
         until = item.get("valid_until")
-        if not amount or not quote or amount not in _numbers_in_text(quote):
+        if not amount or not quote or not _option_amount_matches(amount, quote, text):
             continue
         if (item.get("condition") or item["kind"] in ("financing", "cash")) and not (terms or extra):
             continue

@@ -5,6 +5,13 @@ from test_current_prices import _WithDb
 
 
 class PrintedOptionsTest(_WithDb):
+    def test_price_token_cannot_be_split_into_cheaper_offer(self):
+        for source in ("$2´599,000", "$2,599,000", "$2 599 000"):
+            for quote in (source, source[3:]):
+                option = dict(kind="promotion", amount=599000, quote=quote)
+                self.assertFalse(prices._checked_options(
+                    dict(price_options=[option]), source)["price_options"])
+
     def test_repeated_batch_rows_retain_distinct_plans_once(self):
         a = dict(unit="A", type="1_bed", price=None, currency="MXN",
                  price_options=[dict(kind="financing", amount=2400000)])
