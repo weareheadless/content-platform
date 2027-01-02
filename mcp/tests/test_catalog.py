@@ -75,6 +75,10 @@ def _stored_price_lists(*rows):
                              return_value=list(rows))
 
 
+def _dimensions(scope="development", **quotes):
+    return {field: {"quote": quote, "scope": scope} for field, quote in quotes.items()}
+
+
 class BuildPayloadDocSplitTest(unittest.TestCase):
     def _payload(self, docs, price_lists=(), **dev_fields):
         dev = {"slug": "test-dev", "name": "Test Dev", **dev_fields}
@@ -223,6 +227,20 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                 "data": {
                     "price_range": "from 319,000 USD", "currency": "USD",
                     "unit_types": "2 Bedrooms (convertible to 3)",
+                    "size_m2_min": 118, "size_m2_max": 118,
+                    "bedrooms_min": 2, "bedrooms_max": 3, "bathrooms": 5,
+                    "dimension_evidence": _dimensions(
+                        "unit", size_m2_min="Construction Size: 118 m²",
+                        size_m2_max="Construction Size: 118 m²",
+                        bedrooms_min="Bedrooms: 2 (with option for a 3rd)",
+                        bedrooms_max="Bedrooms: 2 (with option for a 3rd)",
+                        bathrooms="Bathrooms: 5",
+                    ),
+                    "operating_costs": [
+                        {"type": "hoa_fee", "amount": 380, "period": "year", "currency": "USD", "source_quote": "HOA USD 380/yr"},
+                        {"type": "property_tax", "amount": 400, "period": "year", "currency": "USD", "source_quote": "Property tax USD 400/yr"},
+                        {"type": "water", "amount": 50, "period": "month", "currency": "USD", "source_quote": "Water USD 50/mo."},
+                    ],
                     "description": "A 118 m² condo with two bedrooms.",
                     "amenities": [], "confidence": 0.9,
                 },
@@ -233,10 +251,16 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                  mock.patch.object(catalog, "links") as mlinks:
                 mlinks.make_document_url.return_value = "https://static.example/brochure.pdf"
                 payload = catalog.build_payload(
-                    {"slug": "magia-102g", "name": "Magia 102G", "location": "Playa del Carmen"},
+                    {"slug": "magia-102g", "name": "Magia 102G", "location": "Playa del Carmen",
+                     "subject_kind": "unit"},
                     include_published=False,
                 )
+                wrong_subject = catalog._build_structured(
+                    "magia-102g", [doc], dev={"subject_kind": "development"},
+                )
 
+        self.assertIsNone(wrong_subject["size_m2_min"])
+        self.assertIsNone(wrong_subject["bedrooms_max"])
         self.assertEqual(payload["structured"]["size_m2_min"], 118.0)
         self.assertEqual(payload["structured"]["size_m2_max"], 118.0)
         self.assertEqual(payload["structured"]["bedrooms_min"], 2)
@@ -277,7 +301,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertIsNone(structured["price_range"])
         self.assertIsNone(structured["price"]["amount_min"])
         self.assertEqual(structured["unit_types"], "5-Bedroom Villa")
-        self.assertEqual(structured["size_m2_min"], 360)
+        self.assertIsNone(structured["size_m2_min"])
         self.assertIsNone(structured["lot_area_m2_min"])
 
     def test_the_current_price_list_states_the_price_brochures_do_not(self):
@@ -323,6 +347,11 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
                     "size_m2_max": 360, "lot_area_m2_min": 565.03,
                     "lot_area_m2_max": 565.03, "bedrooms_min": 5,
                     "bedrooms_max": 5, "bathrooms": 5,
+                    "dimension_evidence": _dimensions(
+                        size_m2_min="Built area: 360 m²", size_m2_max="Built area: 360 m²",
+                        lot_area_m2_min="Lot size: 565.03 m²", lot_area_m2_max="Lot size: 565.03 m²",
+                        bedrooms_min="5 bedrooms", bedrooms_max="5 bedrooms", bathrooms="5 bathrooms",
+                    ),
                     "description": "The villa has 360 m² built area on a 565.03 m² lot, "
                                    "with 5 bedrooms and 5 bathrooms.",
                     "amenities": [], "confidence": 0.9,
@@ -363,7 +392,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         self.assertIn("500 m² lot", structured["description"])
         self.assertNotIn("360 m² built area", structured["description"])
 
-    def test_dimension_evidence_carries_proved_scope_and_source_hash(self):
+    def test_legacy_dimensions_do_not_gain_scope_from_unit_type_labels(self):
         docs = [
             {**_doc("brochure", "Brochure MAIA.pdf", "/s/maia/brochure.pdf"),
              "md5": "hash-brochure", "publicly_shareable": 1},
@@ -389,18 +418,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
 
         evidence = [item for item in structured["fact_evidence"]
                     if item.get("field") == "size_m2_min"]
-        by_name = {item.get("source_document"): item for item in evidence}
-        self.assertEqual(by_name["Brochure MAIA.pdf"]["scope"], "development")
-        self.assertEqual(by_name["Brochure MAIA.pdf"]["unit_types"],
-                         "Suites, Studios, 1 & 2 Bedrooms")
-        self.assertEqual(by_name["Brochure MAIA.pdf"]["document_hash"], "hash-brochure")
-        self.assertEqual(by_name["1-Bedroom-D.png"]["scope"], "1_bed")
-        self.assertEqual(by_name["1-Bedroom-D.png"]["document_hash"], "hash-d")
-        # The R1 paired case survives the richer evidence: a studio-range
-        # brochure and a one-bedroom sheet are a compatible range, not a conflict.
-        typed = facts.typed_facts(structured)
-        statuses = {item["field"]: item["status"] for item in typed["conflicts"]}
-        self.assertEqual(statuses.get("size_m2_min"), "range")
+        self.assertEqual(evidence, [])
 
     def test_video_tour_pdf_is_a_document_but_video_file_is_a_video(self):
         docs = [
@@ -415,7 +433,7 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
         )
         self.assertEqual([item["name"] for item in payload["videos"]], ["Tour.mp4"])
 
-    def test_developer_profile_text_contributes_to_fallback_facts(self):
+    def test_raw_developer_profile_cannot_supply_a_listing_fact(self):
         with tempfile.TemporaryDirectory() as tmp:
             text_path = Path(tmp) / "profile.txt"
             text_path.write_text("Developer profile source", encoding="utf-8")
@@ -424,15 +442,10 @@ class BuildPayloadDocSplitTest(unittest.TestCase):
             )
             document["text_path"] = str(text_path)
             with mock.patch.object(catalog.extract_info, "get_extractions_for_dev",
-                                   return_value=[]), \
-                 mock.patch.object(
-                     catalog.extract_info, "extract_document_facts",
-                     return_value={"developer_name": "Namus"},
-                 ) as extract_facts:
+                                   return_value=[]):
                 structured = catalog._build_structured("test-dev", [document])
 
-        self.assertEqual(structured["developer_name"], "Namus")
-        self.assertIn("Developer profile source", extract_facts.call_args.args[0])
+        self.assertIsNone(structured["developer_name"])
 
     def test_public_payload_does_not_alias_marketer_to_developer(self):
         payload = self._payload(
@@ -565,8 +578,8 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
         # A project-wide starting price in technical specifications is not
         # promoted to the current asking price of a particular unit.
         self.assertIsNone(structured["price_range"])
-        self.assertEqual(structured["listing_type"], "Resale")
-        self.assertTrue(structured["listing_type_evidence"])
+        self.assertIsNone(structured["listing_type"])
+        self.assertFalse(structured["listing_type_evidence"])
 
     def test_empty_technical_description_falls_back_to_typed_source_facts(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -592,6 +605,11 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
                     "description": "", "unit_types": "1 Bedroom",
                     "size_m2_min": 68, "size_m2_max": 68,
                     "bedrooms_min": 1, "bedrooms_max": 1, "bathrooms": 1,
+                    "dimension_evidence": _dimensions(
+                        "unit", size_m2_min="68 m² of interior area",
+                        size_m2_max="68 m² of interior area", bedrooms_min="1-bedroom",
+                        bedrooms_max="1-bedroom", bathrooms="1-bathroom",
+                    ),
                     "total_units": 30, "amenities": ["furnished"],
                     "listing_type": "Resale",
                     "listing_type_basis": "unit_for_sale_ready_for_occupancy",
@@ -602,7 +620,7 @@ class EffectiveDocumentTypeTest(unittest.TestCase):
             with mock.patch.object(
                 catalog.db, "get_development",
                 return_value={"name": "AAK G01", "location": "Tulum",
-                              "zone": "Region 15", "property_type": "Condo"},
+                              "zone": "Region 15", "property_type": "Condo", "subject_kind": "unit"},
             ), mock.patch.object(
                 catalog.extract_info, "get_extractions_for_dev", return_value=[extraction],
             ):
@@ -621,11 +639,20 @@ class ResolvedSizeProjectionTest(unittest.TestCase):
         """A price denominator is not a listing-wide dimension observation."""
         doc = {**_doc("brochure", "Brochure.pdf", "/srv/unit/brochure.pdf"),
                "publicly_shareable": 1}
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        text_path = Path(folder.name) / "brochure.txt"
+        text_path.write_text("Interior areas 70–130 m²", encoding="utf-8")
+        doc["text_path"] = str(text_path)
         extraction = {
             "drive_file_id": "Brochure.pdf", "doc_type": "brochure",
             "document_hash": doc["modified_time"],
             "data": {"unit_types": "2 & 3 Bedrooms",
                      "size_m2_min": 70, "size_m2_max": 130,
+                     "dimension_evidence": _dimensions(
+                         size_m2_min="Interior areas 70–130 m²",
+                         size_m2_max="Interior areas 70–130 m²",
+                     ),
                      "price_range": "from 5,000,000 MXN", "currency": "MXN",
                      "description": "A useful description", "amenities": [],
                      "confidence": 0.9},
@@ -1130,6 +1157,10 @@ class DeveloperRoleCandidateEvidenceTest(unittest.TestCase):
                 "bedrooms_max": 3,
                 "bathrooms": 3,
                 "garage_spaces": 2,
+                "dimension_evidence": _dimensions(
+                    size_m2_min="140 m2", size_m2_max="140 m2", bedrooms_min="3 bedrooms",
+                    bedrooms_max="3 bedrooms", bathrooms="3 bathrooms", garage_spaces="2 garages",
+                ),
                 "property_details": [{
                     "kind": "amenity", "en": "Listing Garden", "es": "Jardín",
                     "source_quote": "The current listing includes a garden.",

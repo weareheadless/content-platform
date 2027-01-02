@@ -1639,45 +1639,6 @@ def _count_value(value):
     return int(number) if number.is_integer() else number
 
 
-def _unit_type_bedroom_bounds(unit_types) -> tuple[int | None, int | None]:
-    """Bedroom bounds named by the source's unit-type list.
-
-    "Studio, 1 Bedroom" means 0–1; "1, 2 & 3 Bedrooms" means 1–3; a
-    "convertible to 3" two-bedroom means 2–3. This is a development mix, not a
-    single unit, so the resolver can compare a document value against it.
-    """
-    try:
-        values = sorted({int(value) for value in extract_info.bedroom_values(unit_types)})
-    except (TypeError, ValueError):
-        values = []
-    if not values:
-        return None, None
-    return min(values), max(values)
-
-
-def _dimension_observation(*, document_name, file_id, unit_types=None,
-                           quote=None, document_hash=None) -> dict:
-    """Identity keys for one dimension observation, with its scope proved here.
-
-    The catalogue is where a document's own unit-type list, filename and content
-    hash are available together, so the scope is derived once here instead of
-    leaving `facts.normalize_conflicts` to guess "development" from a filename.
-    The keys are additive: `source_id` and `source_document` still identify the
-    document, and `document_hash` is its content hash.
-    """
-    identity = {
-        "source_document": document_name,
-        "source_id": file_id or None,
-        "unit_types": unit_types or None,
-        "source_quote": quote if quote else None,
-    }
-    observation = {key: value for key, value in identity.items() if value is not None}
-    observation["scope"] = facts.observation_scope(identity)
-    if document_hash:
-        observation["document_hash"] = str(document_hash)
-    return observation
-
-
 def _build_structured(slug: str, documents: list[dict],
                       dev: dict | None = None) -> dict:
     """Merge lightweight extraction results into a clean per-development view.
@@ -1752,11 +1713,6 @@ def _build_structured(slug: str, documents: list[dict],
         if not extraction.get("drive_file_id")
         or str(extraction.get("drive_file_id")) in visible_file_ids
     ]
-    if not extractions:
-        # Deterministic facts can still be recovered from local source text;
-        # keep the structured result useful even when LLM extraction failed.
-        extractions = []
-
     # §3a 6.2 — evidence gaps are explicit. A document whose text cannot be read,
     # that has no extraction at all, or whose current extraction was produced
     # from a different document version is recorded here. A *stale* extraction
@@ -1866,36 +1822,11 @@ def _build_structured(slug: str, documents: list[dict],
         and e["data"].get("description")
     ]
 
-    # Some older extractions predate the explicit identity/unit fields. Recover
-    # those facts from the same local source text so existing developments do
-    # not lose facts that are already present in their brochure.
-    fact_text_parts = []
-    listing_type_observations = []
-    source_listing_type_conflicts = []
-    dimension_fields = (
-        "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
-        "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
-    )
-    source_quotes = {
-        "size_m2_min": "size_m2_source_quote",
-        "size_m2_max": "size_m2_source_quote",
-        "lot_area_m2_min": "lot_area_m2_source_quote",
-        "lot_area_m2_max": "lot_area_m2_source_quote",
-        "bedrooms_min": "bedrooms_source_quote",
-        "bedrooms_max": "bedrooms_source_quote",
-        "bathrooms": "bathrooms_source_quote",
-        "garage_spaces": "garage_spaces_source_quote",
-    }
-    # Scope needs the document's own unit-type list, and content identity needs
-    # its hash, so build both lookups once for the evidence collection below.
-    unit_types_by_file_id = {}
+    # Recheck the reader's evidence against current public source text.
+    subject_kind = db.subject_identity(development_row)["subject_kind"]
+    dimension_fields = extract_info.DIMENSION_FIELDS
     hash_by_file_id = {str(d["drive_file_id"]): document_reads.version(d)
                        for d in documents if d.get("drive_file_id")}
-    for extraction in extractions:
-        file_id = str(extraction.get("drive_file_id") or "")
-        data = extraction.get("data") if isinstance(extraction.get("data"), dict) else {}
-        if file_id and data.get("unit_types"):
-            unit_types_by_file_id[file_id] = data.get("unit_types")
 
     dimension_evidence = []
     document_text_by_id = {}
@@ -1911,77 +1842,10 @@ def _build_structured(slug: str, documents: list[dict],
                 source_text = extract_info.public_document_text(
                     Path(text_path).read_text(encoding="utf-8", errors="ignore")
                 )
-                fact_text_parts.append(source_text)
                 if document.get("drive_file_id"):
                     document_text_by_id[str(document["drive_file_id"])] = source_text
-                source_facts = extract_info.extract_document_facts(
-                    source_text, slug.replace("-", " "),
-                )
-                # Primary listing materials can determine the listing type.
-                # A technical-spec sheet may do so only when it explicitly
-                # pairs a singular unit-for-sale heading with a ready/turnkey
-                # statement; a generic mention of another project's sale
-                # status is not evidence about this unit.
-                primary_listing_types = {
-                    "brochure", "price_list", "availability_map",
-                }
-                ready_unit_spec = (
-                    document.get("doc_type") == "technical_specs"
-                    and source_facts.get("listing_type_basis")
-                    == "unit_for_sale_ready_for_occupancy"
-                )
-                if ((document.get("doc_type") in primary_listing_types or ready_unit_spec)
-                        and source_facts.get("listing_type")):
-                    listing_type_observations.append({
-                        "value": source_facts["listing_type"],
-                        "basis": source_facts.get("listing_type_basis"),
-                        "source_kind": "document",
-                        "source_document": document.get("drive_name"),
-                        "source_id": document.get("drive_file_id"),
-                        "source_quote": source_facts.get("listing_type_source_quote"),
-                        "supporting_quote": source_facts.get("listing_type_supporting_quote"),
-                    })
-                elif (document.get("doc_type") in primary_listing_types
-                      and source_facts.get("listing_type_conflict")):
-                    source_listing_type_conflicts.append({
-                        "source_kind": "document",
-                        "source_document": document.get("drive_name"),
-                        "source_id": document.get("drive_file_id"),
-                        "presale_quote": source_facts.get("listing_type_source_quote"),
-                        "resale_quote": source_facts.get("listing_type_supporting_quote"),
-                    })
-                for field in dimension_fields:
-                    value = source_facts.get(field)
-                    if value is None:
-                        continue
-                    file_id = str(document.get("drive_file_id") or "")
-                    dimension_evidence.append({
-                        "field": field, "value": value,
-                        "source_kind": "document",
-                        **_dimension_observation(
-                            document_name=document.get("drive_name"),
-                            file_id=document.get("drive_file_id"),
-                            unit_types=unit_types_by_file_id.get(file_id),
-                            quote=source_facts.get(source_quotes[field]),
-                            document_hash=hash_by_file_id.get(file_id),
-                        ),
-                    })
-                for cost in source_facts.get("operating_costs") or []:
-                    operating_costs.append({
-                        **cost, "source_kind": "document",
-                        "source_document": document.get("drive_name"),
-                        "source_id": document.get("drive_file_id"),
-                    })
             except OSError:
                 pass
-    fact_text_parts.extend(
-        str(e["data"].get("description") or "")
-        for e in extractions
-        if isinstance(e.get("data"), dict) and e["data"].get("description")
-    )
-    document_facts = extract_info.extract_document_facts(
-        "\n".join(fact_text_parts), slug.replace("-", " "),
-    )
     document_names = {
         str(doc.get("drive_file_id")): doc.get("drive_name")
         for doc in documents if doc.get("drive_file_id")
@@ -1989,71 +1853,20 @@ def _build_structured(slug: str, documents: list[dict],
     for extraction in extractions:
         data = extraction.get("data") or {}
         file_id = str(extraction.get("drive_file_id") or "")
-        listing_type_value = extract_info.normalize_listing_type(
-            data.get("listing_type") if isinstance(data, dict) else None,
-        )
         source_text = document_text_by_id.get(file_id)
-        extraction_type = _extraction_type(extraction)
-        ready_unit_spec = (
-            extraction_type == "technical_specs"
-            and data.get("listing_type_basis")
-            == "unit_for_sale_ready_for_occupancy"
-        )
-        if (listing_type_value in {"Resale", "Presale", "ForSale"}
-                and source_text
-                and (extraction_type in {
-                    "brochure", "price_list", "availability_map",
-                } or ready_unit_spec)):
-            normalized_source = " ".join(source_text.split()).casefold()
-            quote = " ".join(str(data.get("listing_type_source_quote") or "").split())
-            support = " ".join(str(data.get("listing_type_supporting_quote") or "").split())
-            basis = str(data.get("listing_type_basis") or "")
-            quotes_verified = bool(quote) and quote.casefold() in normalized_source
-            if basis == "unit_for_sale_ready_for_occupancy":
-                quotes_verified = (
-                    quotes_verified and bool(support)
-                    and support.casefold() in normalized_source
-                )
-            if quotes_verified:
+        for field, evidence in extract_info.verified_dimension_evidence(
+            data, source_text or "",
+        ).items():
+            if evidence["scope"] == subject_kind:
                 observation = {
-                    "value": listing_type_value,
-                    "basis": basis,
-                    "source_kind": "extraction",
+                    "field": field, "value": data[field], "source_kind": "extraction",
+                    "scope": evidence["scope"], "source_quote": evidence["quote"],
                     "source_document": document_names.get(file_id),
-                    "source_id": file_id,
-                    "source_quote": quote,
-                    "supporting_quote": support or None,
+                    "source_id": file_id, "document_hash": hash_by_file_id.get(file_id),
                 }
-                if not any(
-                    item.get("source_id") == file_id
-                    and item.get("value") == listing_type_value
-                    for item in listing_type_observations
-                ):
-                    listing_type_observations.append(observation)
-        for field in dimension_fields:
-            value = data.get(field) if isinstance(data, dict) else None
-            if value is None:
-                continue
-            # Source text may have yielded the same deterministic fact. Avoid
-            # duplicating an identical observation from the same document.
-            duplicate = any(
-                item.get("field") == field and item.get("source_id") == file_id
-                and str(item.get("value")) == str(value)
-                for item in dimension_evidence
-            )
-            if not duplicate:
-                dimension_evidence.append({
-                    "field": field, "value": value, "source_kind": "extraction",
-                    **_dimension_observation(
-                        document_name=document_names.get(file_id),
-                        file_id=file_id,
-                        unit_types=(data.get("unit_types")
-                                    if isinstance(data, dict) else None),
-                        quote=(data.get(source_quotes[field])
-                               if isinstance(data, dict) else None),
-                        document_hash=hash_by_file_id.get(file_id),
-                    ),
-                })
+                if evidence.get("source_pages"):
+                    observation["source_pages"] = evidence["source_pages"]
+                dimension_evidence.append(observation)
         for field, destination in (("operating_costs", operating_costs),
                                   ("investment_metrics", investment_metrics)):
             source_text = document_text_by_id.get(file_id)
@@ -2125,7 +1938,7 @@ def _build_structured(slug: str, documents: list[dict],
             value = data.get(field) if isinstance(data, dict) else None
             if value not in (None, "", "unknown", []):
                 return value
-        return document_facts.get(field)
+        return None
 
     developer_name = _first_fact("developer_name")
     total_units = _first_fact("total_units")
@@ -2156,9 +1969,6 @@ def _build_structured(slug: str, documents: list[dict],
             value_norm = re.sub(r"[^a-z0-9]+", "", value.casefold())
             if value and value_norm != current_name and value not in completed_projects:
                 completed_projects.append(value)
-    for project in document_facts.get("completed_projects", []):
-        if project not in completed_projects:
-            completed_projects.append(project)
     completed_projects = completed_projects[:8]
 
     # ── price: one typed fact about this listing's subject (S11) ─────────────
@@ -2168,8 +1978,6 @@ def _build_structured(slug: str, documents: list[dict],
     # an exact asking price. Each candidate is now a typed observation carrying
     # the scope its own source proves; `facts.resolve_price` decides once, and
     # refuses an observation whose scope cannot describe the subject.
-    subject = db.subject_identity(development_row)
-    subject_kind = subject.get("subject_kind") or "development"
     price_observations: list[dict] = []
     # A price observation is dated by its own source. When a fixture (or a
     # legacy row) carries no date, the payload date is used instead of `now()`:
@@ -2359,23 +2167,6 @@ def _build_structured(slug: str, documents: list[dict],
     elif price_list and price_list.get("unit_types"):
         unit_types = price_list["unit_types"]
 
-    # The unit-type list is the development's own bedroom mix; it is one typed
-    # observation, so a document value outside the mix is a conflict the resolver
-    # reports instead of a rule that silently substitutes the value or the mix.
-    unit_bed_min, unit_bed_max = _unit_type_bedroom_bounds(unit_types)
-    if unit_bed_min is not None:
-        mix_scope = facts.observation_scope({"unit_types": unit_types})
-        for field, value in (("bedrooms_min", unit_bed_min),
-                             ("bedrooms_max", unit_bed_max)):
-            dimension_evidence.append({
-                "field": field, "value": value,
-                "source_kind": "unit_types",
-                "source_document": "unit type list",
-                "source_quote": unit_types,
-                "unit_types": unit_types,
-                "scope": mix_scope,
-            })
-
     dimension_conflicts = []
     for field in dimension_fields:
         observations = [item for item in dimension_evidence
@@ -2486,10 +2277,6 @@ def _build_structured(slug: str, documents: list[dict],
             summary_parts.append("The listed location is " + ", ".join(location_parts) + ".")
         if any("furnish" in str(item).casefold() for item in amenities):
             summary_parts.append("The source describes the unit as furnished.")
-        if any(item.get("value") == "Resale" for item in listing_type_observations):
-            summary_parts.append(
-                "The listing source classifies the specific unit as for sale and turnkey ready."
-            )
         if summary_parts:
             description = " ".join(summary_parts)
     if description and manual_fact_overrides:
@@ -2580,19 +2367,9 @@ def _build_structured(slug: str, documents: list[dict],
     confidences = [e["data"].get("confidence") for e in extractions
                    if e["data"].get("confidence") is not None]
     confidence = min(confidences) if confidences else None
-    listing_type_values = {
-        item.get("value") for item in listing_type_observations
-        if item.get("value") in {"Resale", "Presale", "ForSale"}
-    }
-    listing_type = next(iter(listing_type_values)) if len(listing_type_values) == 1 else None
-    listing_type_conflicts = list(source_listing_type_conflicts)
-    if len(listing_type_values) > 1:
-        listing_type_conflicts.extend(listing_type_observations)
-    listing_type_evidence = (
-        [item for item in listing_type_observations
-         if item.get("value") == listing_type]
-        if listing_type else []
-    )
+    listing_type = None
+    listing_type_conflicts = []
+    listing_type_evidence = []
 
     # The sale class is a reading judgement, not a label lookup: rules on the same
     # catalogue produced both false resales (a salesbook's "on-resale prices") and
@@ -2607,9 +2384,6 @@ def _build_structured(slug: str, documents: list[dict],
     # `club-aqua`, `torre-48`). The reader was describing the building; the CRM was
     # describing the unit on offer. An operator statement wins, and the reading is
     # kept as evidence of what the building is.
-    # The caller already holds the row (build_payload/find/search); reuse it
-    # rather than reading it again.
-    development_row = dev if isinstance(dev, dict) else (db.get_development(slug) or {})
     withheld_groups = facts.active_withholding_groups(slug)
     class_withheld = _class_withheld(
         withheld_groups, development_row,

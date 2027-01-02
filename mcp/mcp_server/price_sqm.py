@@ -1596,7 +1596,6 @@ def extract_price_data(dev_name: str, price_list_path: str,
     # prices, areas, plans, extras and scope were credited to this file
     # (2026-12-20 hand check: buongiorno, baikal, akua-reserve, alba, aldea-om).
     # The argument is kept so callers keep working; it is ignored.
-    extra_texts: list[str] = []
     source_text = text
     prompt = PRICE_DATA_PROMPT.format(
         dev_name=dev_name,
@@ -1628,35 +1627,12 @@ def extract_price_data(dev_name: str, price_list_path: str,
     if result and _has_any_value(result.get("price_per_sqm")):
         # Safety net: only keep values computable from real price+size data
         # (the prompt already refuses to invent; this catches the edge case).
-        result = _reject_invented_psqm(result, text, extra_texts)
+        result = _reject_invented_psqm(result, text, [])
     if result:
-        # Unit size ranges may still come from the document's own markdown or
-        # explicit text; this is surface area, not a price/currency override.
-        size_sources = [text]
-        if not _text_has_size_context(text):
-            size_sources.extend(
-                source for source in extra_texts
-                if _has_non_land_size_context(source)
-            )
-        size_ranges = [extract_size_range_from_markdown(candidate)
-                       for candidate in size_sources]
-        size_ranges = [value for value in size_ranges if value]
-        if not size_ranges:
-            explicit_ranges = [
-                extract_size_range_from_explicit_text(
-                    candidate, require_total=index > 0,
-                )
-                for index, candidate in enumerate(size_sources)
-            ]
-            size_ranges = [value for value in explicit_ranges if value]
-        if size_ranges:
-            result.update({
-                "size_m2_min": min(value["size_m2_min"] for value in size_ranges),
-                "size_m2_max": max(value["size_m2_max"] for value in size_ranges),
-            })
-        elif not any(_has_non_land_size_context(value)
-                     for value in [text, *extra_texts]):
-            # Do not persist a size range the text path cannot substantiate.
+        # Normalization must not turn a missing or unprinted bound into a range.
+        numbers = _numbers_in_text(source_text)
+        if not all(_coerce_size(result.get(field)) in numbers
+                   for field in ("size_m2_min", "size_m2_max")):
             result.pop("size_m2_min", None)
             result.pop("size_m2_max", None)
         normalize_size_range(result)

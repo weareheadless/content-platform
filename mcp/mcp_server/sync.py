@@ -185,27 +185,6 @@ def needs_delivery(dev: dict) -> bool:
     return not (dev.get("delivery") or "").strip()
 
 
-_LISTING_TYPE_SOURCE_TYPES = {"brochure", "price_list", "availability_map"}
-
-
-def needs_listing_type(dev: dict, docs: list[dict] | None = None) -> bool:
-    """Check whether a primary source still needs a resale/presale pass."""
-    for doc in docs if docs is not None else db.get_documents(dev.get("slug")):
-        if (str(doc.get("relevance") or "").strip().lower() == "developer"
-                or doc.get("doc_type") not in _LISTING_TYPE_SOURCE_TYPES
-                or not _doc_readable(doc)):
-            continue
-        extraction = document_reads.matching_extraction(doc)
-        data = (extraction or {}).get("data") or {}
-        fingerprint = doc.get("md5") or doc.get("modified_time")
-        if data.get("listing_type_basis") == "unverified_vision_only":
-            continue
-        if (not data.get("listing_type_checked")
-                or (fingerprint and data.get("listing_type_source_fingerprint") != fingerprint)):
-            return True
-    return False
-
-
 # ── Shared store helpers ───────────────────────────────────────────────────
 
 def store_price_reading(dev: dict, doc: dict, result: dict, *, _conn=None) -> None:
@@ -352,69 +331,6 @@ def _apply_delivery(dev: dict, result: dict | None, source: dict, mapping: tuple
     return True
 
 
-def _apply_listing_type(dev: dict, listing_type: str | None,
-                        evidence: list[dict] | None = None) -> bool:
-    """Fill a generic/missing canonical type from a unanimous source result.
-
-    Existing specific Resale/Presale/Rental values remain authoritative. A
-    conflicting source result is recorded for review in the event stream, not
-    used to silently flip the canonical listing.
-    """
-    normalized = extract_info.normalize_listing_type(listing_type)
-    if normalized not in {"Resale", "Presale"}:
-        return False
-    current = extract_info.normalize_listing_type(dev.get("status"))
-    if current in {"Resale", "Presale", "Rental"}:
-        if current != normalized:
-            db.record_change_event(
-                "listing_type_source_conflict", "warning", "extraction",
-                f"Source listing type conflicts with canonical type for {dev['slug']}",
-                dev_slug=dev["slug"],
-                details={"canonical": current, "source": normalized,
-                         "evidence": evidence or []},
-                dedupe_key=f"listing_type_conflict:{dev['slug']}:{current}:{normalized}",
-            )
-        return False
-    if not db.update_development_fields(
-        dev["slug"], {"status": normalized}, allow_empty=False,
-    ):
-        return False
-    db.record_change_event(
-        "listing_type_extracted", "info", "extraction",
-        f"Source documents classified {dev['slug']} as {normalized}",
-        dev_slug=dev["slug"],
-        details={"listing_type": normalized, "evidence": evidence or []},
-        dedupe_key=f"listing_type_extracted:{dev['slug']}:{normalized}",
-    )
-    log.info(f"[{dev['slug']}] listing type set from source: {normalized}")
-    return True
-
-
-def _do_listing_type_extraction(dev: dict, doc: dict) -> dict:
-    """Persist source-rule listing classification without a full LLM pass."""
-    slug = dev["slug"]
-    existing = document_reads.matching_extraction(doc)
-    data = dict((existing or {}).get("data") or {})
-    if data.get("listing_type_basis") == "unverified_vision_only":
-        # Catalog reads deterministic type evidence independently. A text-only
-        # metadata refresh cannot verify or relabel the underlying narrative.
-        return data
-    text_path = doc.get("text_path")
-    text = ""
-    if text_path and Path(text_path).is_file():
-        text = Path(text_path).read_text(encoding="utf-8", errors="ignore")
-    data.update(extract_info._listing_type_facts(text))
-    data["listing_type_checked"] = True
-    data["listing_type_source_fingerprint"] = (
-        doc.get("md5") or doc.get("modified_time")
-    )
-    extract_info.store_extraction(
-        slug, doc["drive_file_id"], doc.get("doc_type"), data,
-        (existing or {}).get("model") or "source_rules", source=doc,
-    )
-    return data
-
-
 # ── Fill helpers (the actual work) ─────────────────────────────────────────
 
 def _do_price_data(dev: dict, doc: dict, *, force_id=None) -> dict | None:
@@ -511,9 +427,8 @@ def _do_llm_extraction(dev: dict, doc: dict, *, force_id=None) -> dict | None:
         log.warning("[%s] no provider answer; reservation retained for %s", slug, doc.get("drive_name"))
         return None
     if result:
-        result["listing_type_source_fingerprint"] = (
-            doc.get("md5") or doc.get("modified_time")
-        )
+        if result.get("listing_type_basis") == "unverified_vision_only":
+            result["listing_type_source_fingerprint"] = document_reads.version(doc)
         # Negative markers — the full-doc pass just READ this doc, so if the
         # model found no financing plan and no amenities, record it. Without
         # these, gap detection re-sends the same doc to the LLM on every smart
@@ -660,10 +575,8 @@ def sync_development(dev: dict, dry_run: bool = False,
             doc["doc_type"] = refined_type
 
     want_delivery = delivery_mapping is not None
-    want_listing_type = needs_listing_type(dev, docs)
     want_financing = needs_financing_plan(dev["slug"])
     delivery_tried = False
-    listing_type_tried = False
     financing_tried = False
 
     for doc in docs:
@@ -731,26 +644,7 @@ def sync_development(dev: dict, dry_run: bool = False,
                     if not needs_financing_plan(dev["slug"], {}):
                         stats["financing_plan"] += 1
 
-        if (want_listing_type and not listing_type_tried
-                and doc_type in _LISTING_TYPE_SOURCE_TYPES and _doc_readable(doc)):
-            if dry_run:
-                log.info(f"[{slug}] WOULD classify listing type: {doc.get('drive_name')}")
-            else:
-                result = _do_listing_type_extraction(dev, doc)
-                if result.get("listing_type"):
-                    stats["listing_type"] += 1
-            listing_type_tried = True
-
         time.sleep(DELAY)
-
-    if not dry_run and (want_listing_type or force_full):
-        current_dev = db.get_development(slug) or dev
-        structured = catalog._build_structured(slug, db.get_documents(slug))
-        if _apply_listing_type(
-            current_dev, structured.get("listing_type"),
-            structured.get("listing_type_evidence") or [],
-        ):
-            stats["listing_type"] = max(1, stats["listing_type"])
 
     # ── Image captions + category (once per dev, capped) ──
     if changed_only:

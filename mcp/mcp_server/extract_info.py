@@ -72,6 +72,7 @@ Return ONLY JSON with this exact schema:
   "bedrooms_max": null,
   "bathrooms": null,
   "garage_spaces": null,
+  "dimension_evidence": {{"size_m2_min": {{"quote": "exact excerpt", "scope": "development"}}}},
   "developer_name": "exact developer name explicitly stated in the document, or null",
   "total_units": null,
   "total_units_source": "short exact quote supporting total_units, or null",
@@ -101,12 +102,12 @@ Rules:
   Exclude balconies, terraces, storage rooms, lot/land area, and common areas. If the
   document gives only one interior area without a clear label/context, use it only when
   the text explicitly identifies it as the unit's construction/interior area; otherwise
-  return null for both. Do not convert square feet unless the document gives an exact
-   conversion or the value can be converted deterministically (1 sq ft = 0.092903 m²).
+  return null for both. Only return a scalar in square metres when that value is printed.
 - lot_area_m2_min / lot_area_m2_max: the smallest/largest explicitly stated private
   lot/land/plot/terreno area in square metres. Keep it separate from interior/built
   area. A value labelled lot/land/plot/terreno must never be put in size_m2_min/max.
-  For one property, use the same value for both. Convert ft² only by the exact factor above.
+  For one property, use the same value for both. Only return a scalar in square
+  metres when that value is printed.
 - bedrooms_min / bedrooms_max: the minimum/maximum bedroom count of the documented unit
   configurations. For "2 bedrooms (convertible to 3)", return 2 and 3. For one fixed
   two-bedroom unit, return 2 and 2. Do not count a TV room as a bedroom unless the source
@@ -116,6 +117,14 @@ Rules:
   or the source is unclear, null.
 - garage_spaces: exact number of dedicated garage/parking spaces for this property, only
   when explicitly stated. Do not count nearby/public parking; unclear = null.
+- dimension_evidence: for every non-null size, lot area, bedroom, bathroom or garage
+  field, provide its own contiguous exact quote containing the stated number and
+  its label, and scope "development" (whole project, not an inventory sample) or
+  "unit" (the single home being listed, not an example typology). If only a model,
+  component, sample or other property is described, preserve it in property_details
+  with its qualifiers, not in the scalar fields. Return {{}} if none qualify.
+  Use only numbers printed in the source for scalar fields; preserve converted or
+  spelled-out quantities as quoted details instead.
 - operating_costs: extract only explicit property-specific recurring costs such as HOA,
   property tax/predial, water, insurance or maintenance. Each item needs its type, exact
   numeric amount, explicit currency, normalized period (month/year/one_time), whether the
@@ -371,7 +380,6 @@ def _vision_full_extraction(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
-    _merge_dimension_facts(result, "")
     return result
 
 
@@ -426,7 +434,6 @@ def _vision_single_image_extraction(dev_name: str, image_path: Path) -> dict | N
     result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
-    _merge_dimension_facts(result, "")
     return result
 
 
@@ -903,6 +910,42 @@ def _verify_quoted_items(items, text: str, *, required_keys: tuple[str, ...]) ->
     return verified
 
 
+DIMENSION_FIELDS = (
+    "size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
+    "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces",
+)
+
+
+def verified_dimension_evidence(data: dict, text: str) -> dict:
+    """Verify the reader's quote, printed number and explicit scope; infer none."""
+    from . import price_sqm
+
+    evidence = data.get("dimension_evidence")
+    if not isinstance(evidence, dict):
+        return {}
+    pages = [" ".join(page.split()).casefold() for page in text.split("\f")]
+    verified = {}
+    for field in DIMENSION_FIELDS:
+        item = evidence.get(field)
+        if not isinstance(item, dict) or item.get("scope") not in ("development", "unit"):
+            continue
+        quote = item.get("quote")
+        value = data.get(field)
+        if type(value) not in (int, float) or not isinstance(quote, str):
+            continue
+        quote = " ".join(quote.split())
+        # The exponent in a unit symbol is not a printed measurement.
+        numeric_text = re.sub(r"\b(m|ft)2\b", r"\1²", quote, flags=re.I)
+        if not quote or value < 0 or value not in price_sqm._numbers_in_text(numeric_text):
+            continue
+        matches = [i for i, page in enumerate(pages, 1) if quote.casefold() in page]
+        if matches:
+            verified[field] = {"quote": quote, "scope": item["scope"]}
+            if len(pages) > 1:
+                verified[field]["source_pages"] = matches
+    return verified
+
+
 def _verified_details(result, text):
     from . import price_sqm
     import unicodedata
@@ -1083,31 +1126,6 @@ def _document_dimension_facts(text: str) -> dict:
     return facts
 
 
-def _merge_dimension_facts(result: dict, text: str) -> dict:
-    facts = _document_dimension_facts(text)
-    for field in ("size_m2_min", "size_m2_max", "lot_area_m2_min", "lot_area_m2_max",
-                  "bedrooms_min", "bedrooms_max", "bathrooms", "garage_spaces"):
-        if result.get(field) is None and facts.get(field) is not None:
-            result[field] = facts[field]
-    for field in (
-        "size_m2_source_quote", "lot_area_m2_source_quote",
-        "bedrooms_source_quote", "bathrooms_source_quote",
-        "garage_spaces_source_quote",
-    ):
-        if not result.get(field) and facts.get(field):
-            result[field] = facts[field]
-    # Parsed unit_types are more precise than a broad brochure-wide line scan.
-    values = bedroom_values(result.get("unit_types"))
-    if values:
-        result.setdefault("bedrooms_min", min(values))
-        result.setdefault("bedrooms_max", max(values))
-        if result.get("bedrooms_min") is None:
-            result["bedrooms_min"] = min(values)
-        if result.get("bedrooms_max") is None:
-            result["bedrooms_max"] = max(values)
-    return result
-
-
 def _fact_name(value: object) -> str:
     """Normalize a short source fact without turning prose into a name."""
     value = re.split(
@@ -1270,39 +1288,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     )
     result = _call_llm_json(prompt, dev_slug=doc.get("dev_slug"), ref=doc.get("drive_file_id"))
     if result is None:
-        source_facts = extract_document_facts(text, dev_name)
-        return {
-            "price_range": None,
-            "currency": "unknown",
-            "unit_types": None,
-            "size_m2_min": source_facts.get("size_m2_min"),
-            "size_m2_max": source_facts.get("size_m2_max"),
-            "lot_area_m2_min": source_facts.get("lot_area_m2_min"),
-            "lot_area_m2_max": source_facts.get("lot_area_m2_max"),
-            "bedrooms_min": source_facts.get("bedrooms_min"),
-            "bedrooms_max": source_facts.get("bedrooms_max"),
-            "bathrooms": source_facts.get("bathrooms"),
-            "garage_spaces": source_facts.get("garage_spaces"),
-            "operating_costs": source_facts.get("operating_costs", []),
-            "investment_metrics": [],
-            "developer_name": source_facts.get("developer_name"),
-            "total_units": source_facts.get("total_units"),
-            "total_units_source": source_facts.get("total_units_source"),
-            "completed_projects": source_facts.get("completed_projects", []),
-            "developer_experience_years": source_facts.get("developer_experience_years"),
-            "amenities": [],
-            "region": None,
-            "description": "",
-            "delivery": None,
-            "financing_plan": None,
-            "listing_type": source_facts.get("listing_type"),
-            "listing_type_basis": source_facts.get("listing_type_basis"),
-            "listing_type_source_quote": source_facts.get("listing_type_source_quote"),
-            "listing_type_supporting_quote": source_facts.get("listing_type_supporting_quote"),
-            "listing_type_conflict": bool(source_facts.get("listing_type_conflict")),
-            "listing_type_checked": True,
-            "confidence": 0.1,
-        }
+        return None
 
     _verified_details(result, text)
     # Ensure schema fields exist.
@@ -1331,46 +1317,21 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     result.setdefault("financing_plan", None)
     result.setdefault("confidence", None)
 
-    # Preserve explicit facts even when the compact model omitted one of them.
-    # These are extracted from the same source text, not inferred from model
-    # output or from the number of price/sqm columns.
-    source_facts = extract_document_facts(text, dev_name)
-    # Never let a generative summary guess this categorical field. The type
-    # and its evidence are derived from the same source text by the constrained
-    # classifier above; ambiguous/unsupported documents stay unclassified.
-    result["listing_type"] = source_facts.get("listing_type")
-    result["listing_type_basis"] = source_facts.get("listing_type_basis")
-    result["listing_type_source_quote"] = source_facts.get("listing_type_source_quote")
-    result["listing_type_supporting_quote"] = source_facts.get("listing_type_supporting_quote")
-    result["listing_type_conflict"] = bool(source_facts.get("listing_type_conflict"))
-    result["listing_type_checked"] = True
-    for field in ("developer_name", "total_units", "total_units_source",
-                  "developer_experience_years", "size_m2_min", "size_m2_max",
-                  "lot_area_m2_min", "lot_area_m2_max", "bedrooms_min",
-                  "bedrooms_max", "bathrooms", "garage_spaces"):
-        if result.get(field) in (None, "", "unknown") and source_facts.get(field) is not None:
-            result[field] = source_facts[field]
-    _merge_dimension_facts(result, text)
-    deterministic_costs = source_facts.get("operating_costs") or []
-    quoted_costs = _verify_quoted_items(
+    # Sale class has its own existing LLM reading. Do not infer or overwrite it.
+    for field in _LISTING_TYPE_METADATA:
+        result.pop(field, None)
+    result["dimension_evidence"] = verified_dimension_evidence(result, text)
+    for field in DIMENSION_FIELDS:
+        if field not in result["dimension_evidence"]:
+            result[field] = None
+    result["operating_costs"] = _verify_quoted_items(
         result.get("operating_costs"), text,
         required_keys=("type", "amount", "currency", "period"),
     )
-    operating_costs = []
-    for item in deterministic_costs + quoted_costs:
-        if item not in operating_costs:
-            operating_costs.append(item)
-    result["operating_costs"] = operating_costs
     result["investment_metrics"] = _verify_quoted_items(
         result.get("investment_metrics"), text,
         required_keys=("metric", "value"),
     )
-    projects = []
-    for project in (result.get("completed_projects") or []) + source_facts.get("completed_projects", []):
-        if project and project not in projects:
-            projects.append(project)
-    result["completed_projects"] = projects
-
     # Canonicalize amenities to the fixed vocabulary (see NORMALIZATION.md).
     result["amenities"] = normalize.normalize_amenities(result.get("amenities") or [])
 

@@ -483,7 +483,7 @@ class ExtractPriceDataTest(_WithTempDb):
             result = price_sqm.extract_price_data("Test Dev", str(pl), [])
         self.assertIsNone(result)
 
-    def test_markdown_table_supplies_exact_surface_range(self):
+    def test_markdown_table_does_not_replace_the_readers_missing_surface_range(self):
         def fake_llm(prompt, max_tokens=4000, **_kwargs):
             return {
                 "price_range": "2,000,000 - 3,000,000 MXN",
@@ -505,8 +505,8 @@ class ExtractPriceDataTest(_WithTempDb):
             with mock.patch.object(price_sqm, "_call_llm_json", side_effect=fake_llm):
                 result = price_sqm.extract_price_data("Test Dev", str(pl), [])
 
-        self.assertEqual(result["size_m2_min"], 68)
-        self.assertEqual(result["size_m2_max"], 92)
+        self.assertNotIn("size_m2_min", result)
+        self.assertNotIn("size_m2_max", result)
 
     def test_markdown_table_does_not_use_amenity_area_as_unit_surface(self):
         text = (

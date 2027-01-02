@@ -375,6 +375,37 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   it now preserves the unknown price and currency without a second call.
   The typed pricing path and benchmark are unchanged; 244 focused tests
   passed in isolation.
+- **Scoped reader output (#27, #28).** Removed the narrative and catalog
+  raw-text fact fallbacks, the sync regex sale-class pass, and scope inference
+  from typology strings. Use the existing sale-class reading and canonical
+  status; do not rewrite a stored status or approved history. Reader dimensions
+  require an explicit subject scope and a matching number in a contiguous
+  source quote; catalog rechecks the current document version and role before
+  using it. Previously reviewed decisions and operator facts still win. The
+  typed price reader also stopped filling a missing surface range from table
+  position or unscoped text; calculations from transcribed unit rows are
+  unchanged.
+- **Cohort impact (#27).** Compared the previous and new code on private
+  read-only-source copies through normal draft generation and preflight.
+  Across 73 pins and five controls, fresh dimensions changed on 31 listings
+  and draft dimensions on 15; three fresh classes changed and no draft class
+  changed. Prices, ordered galleries, saved details and preflight blockers
+  were identical between trees. Magia's six scalar values lack the new scope
+  envelope in the legacy extraction, but its saved model reading still
+  carries the exact quoted values, including two assigned spaces. A private
+  restore into the existing typed reading store was correctly not returned as
+  a development fact: Magia's canonical subject is still `development`. Do
+  not relabel these unit quotes as development evidence. The draft preserves
+  Magia's approved area, bedrooms and bathrooms pending review; the parking
+  count remains in the bilingual detail rather than a draft scalar. Ikebana's
+  unversioned ask remains unset.
+  Baay still passes basic preflight on the older approved fallback; it is
+  not semantically accepted. Its matching source verdicts have only been
+  tested in isolation. Two runs on each tree were identical after reusing
+  Magia's reading through sync; request, call and publication-revision rows
+  were unchanged. Three regressions failed against the baseline as expected
+  and 428 focused tests passed against the change. This measures fallback
+  removal, not semantic acceptance.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.

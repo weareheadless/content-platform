@@ -102,7 +102,10 @@ class AmenityInterpretationTest(unittest.TestCase):
                         "Example", {"doc_type": "brochure", "text_path": str(path)},
                     )
                     reader.assert_called_once()
-                    self.assertEqual(result["amenities"], [])
+                    if response is None:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertEqual(result["amenities"], [])
 
 
 class PriceInterpretationTest(unittest.TestCase):
@@ -125,6 +128,22 @@ class PriceInterpretationTest(unittest.TestCase):
 
 
 class SourceFactsTest(unittest.TestCase):
+    def test_dimension_quote_cannot_join_pages_or_use_a_unit_exponent(self):
+        reading = {
+            "size_m2_min": 118, "bedrooms_min": 2,
+            "dimension_evidence": {
+                "size_m2_min": {"quote": "Interior: 118 m2", "scope": "unit"},
+                "bedrooms_min": {"quote": "Interior: 118 m2", "scope": "unit"},
+            },
+        }
+        self.assertEqual(
+            set(extract_info.verified_dimension_evidence(reading, "Interior: 118 m2")),
+            {"size_m2_min"},
+        )
+        self.assertEqual(
+            extract_info.verified_dimension_evidence(reading, "Interior:\f118 m2"), {},
+        )
+
     def test_wide_blank_columns_preserve_dimension_matches_and_quotes(self):
         blank = " " * 256
         text = f"1{blank}column\n2\t-  car{blank}garages\n1,5 - full bathrooms"
@@ -224,7 +243,7 @@ class SourceFactsTest(unittest.TestCase):
         # Delivery is still never *inferred*: a date passing is not a statement.
         self.assertIsNone(extract_info.normalize_listing_type("2026-01-01"))
 
-    def test_document_extraction_overrides_model_type_with_verified_source_result(self):
+    def test_narrative_does_not_classify_a_listing(self):
         text = (
             "Departamento en Venta en Condominio Magia. "
             "Unidad lista para uso habitacional. Construction Size: 118 m². "
@@ -241,9 +260,7 @@ class SourceFactsTest(unittest.TestCase):
                     "Magia 102G", {"doc_type": "brochure", "text_path": str(path)},
                 )
 
-        self.assertEqual(result["listing_type"], "Resale")
-        self.assertEqual(result["listing_type_basis"], "unit_for_sale_ready_for_occupancy")
-        self.assertTrue(result["listing_type_checked"])
+        self.assertNotIn("listing_type", result)
 
     def test_extracts_developer_total_and_completed_projects(self):
         text = (
@@ -360,7 +377,7 @@ class SourceFactsTest(unittest.TestCase):
         self.assertAlmostEqual(facts["lot_area_m2_max"], 565.04, places=2)
         self.assertEqual(facts["bathrooms"], 5)
 
-    def test_extraction_result_gets_dimensions_even_if_model_only_returns_unit_types(self):
+    def test_reader_must_state_and_quote_the_dimension(self):
         text = ("Construction Size: 118 m². Bedrooms: 2 (with option for a 3rd). "
                 "Condominio Magia is a condo in Playa del Carmen with a private balcony.")
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,12 +388,18 @@ class SourceFactsTest(unittest.TestCase):
                 "price_range": "from 319,000 USD", "currency": "USD",
                 "unit_types": "2 Bedrooms (convertible to 3)",
                 "amenities": [], "confidence": 0.9,
+                "size_m2_min": 118, "size_m2_max": 119,
+                "dimension_evidence": {
+                    "size_m2_min": {"quote": "Construction Size: 118 m²", "scope": "unit"},
+                    "size_m2_max": {"quote": "Construction Size: 118 m²", "scope": "unit"},
+                },
             }
             with mock.patch.object(extract_info, "_call_llm_json", return_value=result):
                 extracted = extract_info.extract_document_info("Magia 102G", doc)
         self.assertEqual(extracted["size_m2_min"], 118.0)
-        self.assertEqual(extracted["bedrooms_min"], 2)
-        self.assertEqual(extracted["bedrooms_max"], 3)
+        self.assertIsNone(extracted["size_m2_max"])
+        self.assertIsNone(extracted["bedrooms_min"])
+        self.assertIsNone(extracted["bedrooms_max"])
 
 
 class CallLlmJsonBudgetTest(unittest.TestCase):

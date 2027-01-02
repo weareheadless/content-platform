@@ -430,8 +430,7 @@ class DocumentReadTests(unittest.TestCase):
         doc = dict(self.doc(role="brochure"), text_path=str(text))
         db.upsert_document(doc)
         payload = {"total_units": 7, "amenities": ["pool"]}
-        expected = dict(payload, listing_type_source_fingerprint="one",
-                        no_financing_plan=True)
+        expected = dict(payload, no_financing_plan=True)
         with patch.object(sync.catalog, "effective_document_type", return_value="brochure"), \
                 patch.object(extract_info, "extract_document_info", return_value=dict(payload)) as call, \
                 patch.object(extract_info, "store_extraction",
@@ -1109,13 +1108,11 @@ class DocumentReadTests(unittest.TestCase):
         self.assertTrue(reads.save_pending(source, saved))
         source = db.get_document_by_drive_id("dev", "a")
         with patch.object(price_sqm, "_extract_price_sqm_with_fallback",
-                          side_effect=AssertionError("price provider must not run")) as call, \
-                patch.object(sync, "_do_listing_type_extraction") as listing_type:
+                          side_effect=AssertionError("price provider must not run")) as call:
             self.assertEqual(sync.read_new_document(
                 {"slug": "dev", "name": "Fixture"}, source), (False, None))
             sync.sync_development({"slug": "dev", "name": "Fixture"}, changed_only=True)
         call.assert_not_called()
-        listing_type.assert_not_called()
         with patch.object(sync, "store_price_reading",
                           side_effect=AssertionError("ineligible receipt must not apply")) as apply:
             self.assertIsNone(reads.consume_pending(source, lambda *args: apply()))

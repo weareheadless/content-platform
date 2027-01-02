@@ -263,13 +263,13 @@ class ComparisonTest(unittest.TestCase):
             "field": "size_m2_min",
             "observations": [
                 {"value": 20, "source_document": "MAIA ESP.pdf",
-                 "unit_types": "Suites, Studios, 1 & 2 Bedrooms, Penthouses"},
+                 "scope": "development"},
                 {"value": 20, "source_document": "Suite-Hotelera.png",
-                 "unit_types": "Suite Hotelera"},
+                 "scope": "studio"},
                 {"value": 36, "source_document": "1-Bedroom-D.png",
-                 "unit_types": "1 Bedroom", "subject": "1-Bedroom-D"},
+                 "scope": "1_bed", "subject": "1-Bedroom-D"},
                 {"value": 38, "source_document": "1-Bedroom-B.png",
-                 "unit_types": "1 Bedroom", "subject": "1-Bedroom-B"},
+                 "scope": "1_bed", "subject": "1-Bedroom-B"},
             ],
         }]
         result = facts.normalize_conflicts(conflicts)[0]
@@ -282,7 +282,7 @@ class ComparisonTest(unittest.TestCase):
     def test_maia_studio_and_one_bedroom_are_a_compatible_range(self):
         """A studio's 20 m² and a one-bedroom's 36–38 m² are both true."""
         observations = [
-            {"value": 20, "unit_types": "Suite Hotelera"},
+            {"value": 20, "scope": "studio"},
             {"value": 36, "unit_types": "1 Bedroom", "subject": "1-Bedroom-D"},
             {"value": 38, "unit_types": "1 Bedroom", "subject": "1-Bedroom-B"},
         ]
@@ -380,20 +380,20 @@ class ComparisonTest(unittest.TestCase):
         self.assertFalse(facts.narrows_range("size_m2_min", 20, 20))
         self.assertFalse(facts.narrows_range("price_range", 100, 90))
 
-    def test_a_brochure_listing_several_types_is_development_scope(self):
+    def test_scope_is_not_inferred_from_a_brochures_unit_types(self):
         self.assertEqual(
             facts.observation_scope({
                 "unit_types": "Suites, Studios, 1 & 2 Bedrooms, Penthouses",
             }),
-            "development",
+            "unknown",
         )
         self.assertEqual(
             facts.observation_scope({"unit_types": "Suite Hotelera"}),
-            "studio",
+            "unknown",
         )
         self.assertEqual(
             facts.observation_scope({"unit_types": "1 Bedroom"}),
-            "1_bed",
+            "unknown",
         )
         # An inventory scope must be stated; a filename is never identity.
         self.assertEqual(
@@ -441,9 +441,9 @@ class ResolverTest(unittest.TestCase):
 
     def test_same_one_bedroom_documents_that_disagree_are_unresolved(self):
         structured = {"fact_evidence": [
-            {"field": "size_m2_min", "value": 36, "unit_types": "1 Bedroom",
+            {"field": "size_m2_min", "value": 36, "scope": "1_bed",
              "source_document": "a.pdf"},
-            {"field": "size_m2_min", "value": 45, "unit_types": "1 Bedroom",
+            {"field": "size_m2_min", "value": 45, "scope": "1_bed",
              "source_document": "b.pdf"},
         ]}
         resolved = facts.resolve_facts(structured)

@@ -186,8 +186,8 @@ def active_withholding_groups(dev_slug: str | None, *,
             result[group] = reading
     return result
 
-# Scopes a settled reading may be written at. The coarse `SCOPES` enums plus the
-# concrete typologies `observation_scope` derives, so a typology reading can be
+# Scopes a settled reading may be written at. The coarse `SCOPES` enums plus
+# explicitly identified typologies, so a typology reading can be
 # stored without being applied to the development field. `unknown` is not a
 # settled scope and is refused.
 READING_SCOPES = (
@@ -779,67 +779,9 @@ def narrows_range(field_name: str, current, proposed) -> bool:
         return proposed_bounds[1] < current_bounds[1]
     return False
 
-# The bedroom word that makes a preceding number a typology, not a price or a
-# unit count. Only the document's own `unit_types` content is parsed: a filename
-# is never identity (that is how `maia`'s studio and one-bedroom became one unit).
-_BEDROOM_WORD = (r"(?:bed|beds|bedroom|bedrooms|rec[aá]mara|rec[aá]maras|"
-                 r"recamara|recamaras|dormitorio|dormitorios)")
-_TYPOLOGY_SINGLETONS = (
-    ("studio", re.compile(r"\b(?:studios?|estudios?|suites?|lofts?)\b", re.IGNORECASE)),
-    ("penthouse", re.compile(r"\b(?:penthouses?|ph)\b", re.IGNORECASE)),
-)
-_TYPOLOGY_BED_RE = re.compile(
-    r"([\d\s,&/.\-]+?)\s*(?:" + _BEDROOM_WORD + r")\b", re.IGNORECASE)
-
-
-def typologies_named(unit_types) -> list[str]:
-    """The typologies a document's own unit-type list names, sorted.
-
-    `1 Bedroom` names one; `1 & 2 Bedrooms` and `Suites, Studios, 1 & 2
-    Bedrooms, Penthouses` name several. Numbers without a bedroom word (a
-    price, a unit total) are not typologies and are ignored.
-    """
-    text = str(unit_types or "")
-    if not text:
-        return []
-    found: set[str] = set()
-    for scope, pattern in _TYPOLOGY_SINGLETONS:
-        if pattern.search(text):
-            found.add(scope)
-    for match in _TYPOLOGY_BED_RE.finditer(text):
-        for token in re.findall(r"\d+", match.group(1)):
-            try:
-                number = int(token)
-            except ValueError:
-                continue
-            if 1 <= number <= 9:
-                found.add(f"{number}_bed")
-    return sorted(found)
-
-
-def _scope_from_unit_types(unit_types) -> str:
-    """One named typology is that typology; several are `development`; none is
-    `unknown`."""
-    found = typologies_named(unit_types)
-    if len(found) == 1:
-        return found[0]
-    if len(found) > 1:
-        return "development"
-    return SCOPE_UNKNOWN
-
-
 def observation_scope(observation: dict) -> str:
-    """The identity an observation's own source proves, or `unknown`.
-
-    Only an explicitly stated `scope`/`subject` or the document's own
-    `unit_types` list decides this. A filename or quote is never identity: that
-    is what let a reviewer flatten a real development range (`maia`). An
-    inventory or unit scope must be stated by the source, not inferred.
-    """
-    scope = str(observation.get("scope") or "").strip().casefold()
-    if scope and scope != SCOPE_UNKNOWN:
-        return scope
-    return _scope_from_unit_types(observation.get("unit_types"))
+    """Normalize stated scope without inferring it from labels or filenames."""
+    return str(observation.get("scope") or "").strip().casefold() or SCOPE_UNKNOWN
 
 
 # ---------------------------------------------------------------------------

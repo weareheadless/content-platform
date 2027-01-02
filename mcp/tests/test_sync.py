@@ -102,13 +102,12 @@ class ListingTypeSyncTest(_WithTempDb):
             }
             extract_info.store_extraction(slug, "vision", "brochure", data, "vision-model",
                                           source=doc)
-            self.assertFalse(sync.needs_listing_type({"slug": slug}, [doc]))
-            with mock.patch.object(extract_info, "_listing_type_facts") as facts:
-                self.assertEqual(sync._do_listing_type_extraction({"slug": slug}, doc), data)
-            facts.assert_not_called()
+            with mock.patch.object(sync, "_do_llm_extraction") as reader:
+                sync.sync_development(db.get_development(slug), changed_only=True)
+            reader.assert_not_called()
             self.assertEqual(document_reads.matching_extraction(doc)["data"], data)
 
-    def test_source_classification_fills_generic_canonical_type(self):
+    def test_narrative_read_does_not_classify_a_generic_listing(self):
         slug = "test-dev"
         self._insert_dev(slug)
         text = (
@@ -132,27 +131,10 @@ class ListingTypeSyncTest(_WithTempDb):
             ):
                 stats = sync.sync_development(db.get_development(slug))
 
-        self.assertEqual(stats["listing_type"], 1)
-        self.assertEqual(db.get_development(slug)["status"], "Resale")
+        self.assertEqual(stats["listing_type"], 0)
+        self.assertNotEqual(db.get_development(slug)["status"], "Resale")
         extraction = extract_info.get_extraction(slug, "brochure")
-        self.assertEqual(extraction["data"]["listing_type"], "Resale")
-        self.assertTrue(extraction["data"]["listing_type_checked"])
-
-    def test_source_classification_does_not_overwrite_specific_canonical_type(self):
-        self._insert_dev()
-        db.update_development_fields("test-dev", {"status": "Resale"})
-
-        changed = sync._apply_listing_type(
-            db.get_development("test-dev"), "Presale",
-            [{"source_quote": "Preventa"}],
-        )
-
-        self.assertFalse(changed)
-        self.assertEqual(db.get_development("test-dev")["status"], "Resale")
-        events = db.list_change_events(dev_slug="test-dev", limit=10)
-        self.assertIn("listing_type_source_conflict", {
-            event.get("event_type") for event in events
-        })
+        self.assertNotIn("listing_type", extraction["data"])
 
     def test_listing_type_backfill_does_not_call_full_llm_extractor(self):
         slug = "test-dev"
@@ -178,52 +160,9 @@ class ListingTypeSyncTest(_WithTempDb):
                 stats = sync.sync_development(db.get_development(slug))
 
         full.assert_not_called()
-        self.assertEqual(stats["listing_type"], 1)
-        self.assertEqual(
-            extract_info.get_extraction(slug, "brochure")["data"]["listing_type"],
-            "Resale",
-        )
-        self.assertTrue(
-            extract_info.get_extraction(slug, "brochure")["data"]["listing_type_checked"],
-        )
-
-    def test_unknown_listing_type_is_only_rechecked_until_source_was_read(self):
-        self._insert_dev()
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "brochure.txt"
-            path.write_text("Apartment for sale; type not stated.", encoding="utf-8")
-            self._insert_doc("test-dev", "brochure", "brochure", text_path=str(path))
-            dev = db.get_development("test-dev")
-            docs = db.get_documents("test-dev")
-
-            self.assertTrue(sync.needs_listing_type(dev, docs))
-            extract_info.store_extraction(
-                "test-dev", "brochure", "brochure",
-                {"listing_type": None, "listing_type_checked": True,
-                 "listing_type_source_fingerprint": "abc"}, "test",
-            )
-            self.assertFalse(sync.needs_listing_type(dev, docs))
-
-    def test_specific_canonical_type_does_not_skip_first_source_extraction(self):
-        self._insert_dev()
-        db.update_development_fields("test-dev", {"status": "Resale"})
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "brochure.txt"
-            path.write_text(
-                "Departamento en Venta en Condominio Example. "
-                "Unidad lista para uso habitacional.", encoding="utf-8",
-            )
-            self._insert_doc("test-dev", "brochure", "brochure", text_path=str(path))
-            dev = db.get_development("test-dev")
-            docs = db.get_documents("test-dev")
-
-            self.assertTrue(sync.needs_listing_type(dev, docs))
-            extract_info.store_extraction(
-                "test-dev", "brochure", "brochure",
-                {"listing_type": "Resale", "listing_type_checked": True,
-                 "listing_type_source_fingerprint": "abc"}, "test",
-            )
-            self.assertFalse(sync.needs_listing_type(dev, docs))
+        self.assertEqual(stats["listing_type"], 0)
+        self.assertEqual(db.get_development(slug)["status"], "Resale")
+        self.assertNotIn("listing_type", extract_info.get_extraction(slug, "brochure")["data"])
 
 
 class StoreExtractionClassificationTest(_WithTempDb):

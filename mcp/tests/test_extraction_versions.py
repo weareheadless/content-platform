@@ -80,6 +80,11 @@ class _Base(unittest.TestCase):
             self.slug, drive_file_id, doc_type, data, "test-model",
         )
 
+    def _read_dimensions(self, quote, **values):
+        self._extract({**values, "dimension_evidence": {
+            field: {"quote": quote, "scope": "development"} for field in values
+        }})
+
     def _price_list(self, *, drive_file_id="d1", currency="MXN",
                     as_of="2026-11-19", low=3_150_000, high=None,
                     size_min=90, size_max=120, scope=None, unit="2 Bedroom"):
@@ -223,8 +228,8 @@ class StaleExtractionTest(_Base):
     """
 
     def test_a_hash_change_makes_the_extraction_stale_and_keeps_approved(self):
-        self._insert_document(md5="hash-1")
-        self._extract({"bathrooms": 2, "unit_types": "2 Bedroom"})
+        self._insert_document(md5="hash-1", text="2 bathrooms")
+        self._read_dimensions("2 bathrooms", bathrooms=2)
         approved = self._fresh_payload()
         self.assertEqual(approved["structured"]["bathrooms"], 2)
         self._approve(approved)
@@ -265,10 +270,9 @@ class CandidateBuilderTest(_Base):
             self.assertIsNone(payload["structured"][field])
 
     def test_explicitly_withheld_bound_does_not_revive_the_approved_range(self):
-        self._insert_document()
+        self._insert_document(text="Interior areas 90 to 120 m²")
         self._price_list()
-        self._extract({"size_m2_min": 90, "size_m2_max": 120,
-                       "unit_types": "2 Bedroom"})
+        self._read_dimensions("Interior areas 90 to 120 m²", size_m2_min=90, size_m2_max=120)
         approved = self._fresh_payload()
         self.assertEqual((approved["size_m2_min"], approved["size_m2_max"]), (90, 120))
         self._approve(approved)
@@ -303,8 +307,8 @@ class CandidateBuilderTest(_Base):
                          fresh["structured"]["price_range"])
 
     def test_a_fewer_field_reextraction_keeps_the_approved_value_pending(self):
-        self._insert_document(text="A residential development in Tulum.\n")
-        self._extract({"bathrooms": 2, "unit_types": "2 Bedroom"})
+        self._insert_document(text="A residential development in Tulum with 2 bathrooms.\n")
+        self._read_dimensions("2 bathrooms", bathrooms=2)
         approved = self._fresh_payload()
         self._approve(approved)
 
@@ -348,13 +352,13 @@ class CandidateBuilderTest(_Base):
 
     def test_a_changed_bound_value_is_replaced_and_reports_changed(self):
         """Fresh evidence for a bound replaces the approved value, not kept."""
-        self._insert_document(text="A residential development in Tulum.\n")
-        self._extract({"size_m2_min": 50, "size_m2_max": 50,
-                       "unit_types": "1 Bedroom"})
+        self._insert_document(text="Interior area 50 m²")
+        self._read_dimensions("Interior area 50 m²", size_m2_min=50, size_m2_max=50)
         self._approve(self._fresh_payload())
 
-        self._extract({"size_m2_min": 65, "size_m2_max": 65,
-                       "unit_types": "1 Bedroom"})
+        self._set_md5("d1", "hash-2")
+        Path(self.dir.name, "d1.txt").write_text("Interior area 65 m²", encoding="utf-8")
+        self._read_dimensions("Interior area 65 m²", size_m2_min=65, size_m2_max=65)
         candidate = catalog.build_candidate_payload(self.slug)
 
         self.assertEqual(candidate["structured"]["size_m2_min"], 65)
@@ -421,18 +425,22 @@ class CandidateBuilderTest(_Base):
         self._insert_document(
             name="pricelist.pdf", doc_type="price_list",
             text="This is a presale development in Tulum.\n")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN",
-                       "listing_type": "Presale",
-                       "listing_type_source_quote": "presale development"})
+        db.save_development_sale_class(
+            self.slug, sale_class="presale", confidence="high", reasoning=None,
+            evidence=[{"quote": "presale development", "document": "pricelist.pdf"}],
+            prompt_version="test",
+        )
         approved = self._fresh_payload()
         self.assertEqual(approved["structured"]["listing_type"], "Presale")
         self._approve(approved)
 
         Path(self.dir.name, "d1.txt").write_text(
             "This is a resale development in Tulum.\n", encoding="utf-8")
-        self._extract({"price_range": "3,150,000 MXN", "currency": "MXN",
-                       "listing_type": "Resale",
-                       "listing_type_source_quote": "resale development"})
+        db.save_development_sale_class(
+            self.slug, sale_class="resale", confidence="high", reasoning=None,
+            evidence=[{"quote": "resale development", "document": "pricelist.pdf"}],
+            prompt_version="test",
+        )
         candidate = catalog.build_candidate_payload(self.slug)
 
         self.assertEqual(candidate["structured"]["listing_type"], "Presale")
