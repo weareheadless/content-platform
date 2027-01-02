@@ -321,7 +321,7 @@ def _read_price(runner, doc: dict) -> str:
     dev = {"slug": doc["dev_slug"], "name": doc.get("dev_name") or doc["dev_slug"],
            "zone": doc.get("dev_zone"), "location": doc.get("dev_location")}
     if runner._store_pending_result(dev, doc, result, "text") is None:
-        raise RuntimeError("Pending price reading was not applied")
+        return "projection_held"
     has_prices = price_sqm._has_any_value(result.get("price_per_sqm") or {})
     return "stored" if has_prices else "stored_no_prices"
 
@@ -332,8 +332,16 @@ def _read_facts(doc: dict) -> str:
         "slug": doc["dev_slug"], "name": doc.get("dev_name")}
     result = sync._do_llm_extraction(dev, doc)
     if result is None:
+        pending = db.get_conn().execute(
+            """SELECT 1 FROM document_read_requests
+                WHERE content_key=? AND dev_slug=? AND drive_file_id=?
+                  AND pending_version=? AND pending_role=? AND pending_force_id IS NULL
+                  AND applied=0 AND pending_json IS NOT NULL""",
+            (document_reads.key(doc), doc["dev_slug"], doc["drive_file_id"],
+             document_reads.version(doc), doc.get("doc_type_override") or doc["doc_type"]),
+        ).fetchone()
         # The reservation remains even if no charge was reported.
-        return "provider_failure"
+        return "projection_held" if pending else "provider_failure"
     return "stored"
 
 

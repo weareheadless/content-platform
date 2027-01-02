@@ -1102,6 +1102,79 @@ class DocumentReadTests(unittest.TestCase):
         self.assertFalse(attempted)
         self.assertEqual({k: result[k] for k in saved}, saved)
 
+    def test_verdict_race_retains_reader_answers_until_listing_verdict_returns(self):
+        dev = {"slug": "dev", "name": "Fixture"}
+        db.insert_development(dev, lifecycle_state="active", canonical_source="test")
+        other = self.connect()
+        self.addCleanup(other.close)
+        for role, verdict, expected in (
+            ("brochure", "review", {"total_units": 7, "amenities": ["pool"]}),
+            ("price_list", "mismatch", {"price_per_sqm": {"studio": 2200}, "input": "text"}),
+        ):
+            with self.subTest(role=role, verdict=verdict):
+                fid = f"{role}-{verdict}"
+                text = self.root / f"{fid}.txt"
+                text.write_text("Fixture source facts.")
+                db.upsert_document(dict(self.doc(fid=fid, digest=fid, role=role),
+                                        text_path=str(text), local_path=str(text)))
+
+                def source():
+                    return db.get_document_by_drive_id("dev", fid)
+
+                def receipt():
+                    return self.conn.execute(
+                        "SELECT applied,pending_json FROM document_read_requests WHERE content_key=?",
+                        (f"md5:{fid}",)).fetchone()
+
+                def change_relevance(value):
+                    other.execute("UPDATE documents SET relevance=? WHERE dev_slug='dev' AND drive_file_id=?",
+                                  (value, fid))
+                    other.commit()
+
+                def answer(*args, **kwargs):
+                    change_relevance(verdict)
+                    return dict(expected)
+
+                with patch.object(sync.catalog, "effective_document_type", return_value=role), \
+                     patch.object(extract_info, "extract_document_info", side_effect=answer) as narrative, \
+                     patch.object(price_sqm, "_extract_price_sqm_with_fallback", side_effect=answer) as price:
+                    self.assertEqual(sync.read_new_document(dev, source()), (True, None))
+                    held = receipt()
+                    self.assertEqual(held["applied"], 0)
+                    payload = json.loads(held["pending_json"])
+                    self.assertEqual({k: payload[k] for k in expected}, expected)
+                    self.assertEqual(sync.read_new_document(dev, source()), (False, None))
+                    self.assertEqual(tuple(receipt()), tuple(held))
+                    self.assertIsNone(extract_info.get_extraction("dev", fid))
+                    self.assertIsNone(db.get_price_sqm("dev", fid))
+
+                    change_relevance("listing")
+                    text.unlink()
+                    attempted, replayed = sync.read_new_document(dev, source())
+                    self.assertFalse(attempted)
+                    self.assertEqual({k: replayed[k] for k in expected}, expected)
+                    self.assertEqual(tuple(receipt()), (1, None))
+                    self.assertEqual(sync.read_new_document(dev, source()), (False, None))
+                    self.assertEqual((narrative.call_count, price.call_count),
+                                     (1, 0) if role == "brochure" else (0, 1))
+
+    def test_save_pending_rejects_private_changed_version_role_and_remap(self):
+        self.assertTrue(reads.reserve(self.doc()))
+        source = db.get_document_by_drive_id("dev", "a")
+        other = self.connect()
+        self.addCleanup(other.close)
+        for assignment in ("publicly_shareable=0,relevance='review'", "md5='changed'",
+                           "doc_type_override='technical_specs'"):
+            with self.subTest(assignment=assignment):
+                other.execute(f"UPDATE documents SET {assignment} WHERE dev_slug='dev' AND drive_file_id='a'")
+                other.commit()
+                self.assertFalse(reads.save_pending(source, {"total_units": 1}))
+                other.execute("UPDATE documents SET publicly_shareable=1,relevance='review',"
+                              "md5='one',doc_type_override=NULL WHERE dev_slug='dev' AND drive_file_id='a'")
+                other.commit()
+        with patch.object(db, "remap_pending", return_value=True):
+            self.assertFalse(reads.save_pending(source, {"total_units": 1}))
+
     def test_developer_verdict_blocks_compatible_price_donor(self):
         donor = self.price()
         db.update_document_relevance("dev", "a", "developer")

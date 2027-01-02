@@ -161,6 +161,26 @@ class BackfillRunnerTest(unittest.TestCase):
         self.assertEqual(second["skipped_resume"], 1)
         self.assertEqual(second["read"], 0)
 
+    def test_zero_limit_does_not_reserve_read_or_estimate_a_document(self):
+        pdf = self._root / "zero.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("eligible", str(pdf))
+        with mock.patch.object(self.runner, "read_document",
+                               side_effect=AssertionError("zero budget read")):
+            estimate = self.runner.estimate_run(dev_slug="dev", limit=0)
+            stats = self.runner.run_backfill(dev_slug="dev", limit=0)
+        self.assertEqual((estimate["documents"], estimate["estimated_calls"]), (0, 0))
+        self.assertEqual((stats["selected"], stats["read"]), (0, 0))
+        self.assertEqual(self._conn.execute(
+            "SELECT count(*) FROM document_read_requests").fetchone()[0], 0)
+
+    def test_negative_limit_is_rejected_before_selection(self):
+        with mock.patch.object(self.runner, "list_price_documents",
+                               side_effect=AssertionError("invalid budget selected sources")):
+            for command in (self.runner.run_backfill, self.runner.estimate_run):
+                with self.assertRaisesRegex(ValueError, "non-negative"):
+                    command(dev_slug="dev", limit=-1)
+
     def test_resume_applies_saved_receipt_after_price_apply_failure(self):
         pdf = self._root / "lista.pdf"
         pdf.write_bytes(b"%PDF-1.4 fake")
@@ -193,6 +213,47 @@ class BackfillRunnerTest(unittest.TestCase):
         self.assertIsNone(self._conn.execute(
             "SELECT pending_json FROM document_read_requests WHERE dev_slug='dev'"
         ).fetchone()[0])
+
+    def test_held_receipt_does_not_stop_backfill_or_trigger_another_read(self):
+        pdf = self._root / "list.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        self._add_doc("first", str(pdf))
+        self._add_doc("second", str(pdf))
+        read_ids = []
+
+        def answer(doc, *_):
+            fid = doc["drive_file_id"]
+            read_ids.append(fid)
+            if len(read_ids) == 1:
+                with contextlib.closing(sqlite3.connect(str(self._path))) as other:
+                    other.execute(
+                        "UPDATE documents SET relevance='review' WHERE dev_slug='dev' AND drive_file_id=?",
+                        (fid,))
+                    other.commit()
+            return self._result()
+
+        with mock.patch.object(self.runner, "read_document", side_effect=answer):
+            stats = self.runner.run_backfill(dev_slug="dev", reader="text")
+        self.assertCountEqual(read_ids, ["first", "second"])
+        held, eligible = read_ids
+        self.assertEqual((stats["read"], stats["stored"], stats["pending"]), (2, 1, 1))
+        self.assertIsNone(db.get_price_sqm("dev", held))
+        self.assertIsNotNone(db.get_price_sqm("dev", eligible))
+        receipt = self._conn.execute(
+            "SELECT applied,pending_json FROM document_read_requests WHERE drive_file_id=?",
+            (held,)).fetchone()
+        self.assertEqual(receipt["applied"], 0)
+        self.assertIsNotNone(receipt["pending_json"])
+        pdf.unlink()
+        with mock.patch.object(self.runner, "read_document", side_effect=AssertionError("new read")):
+            self.assertEqual(self.runner.run_backfill(dev_slug="dev")["read"], 0)
+            self.assertIsNone(db.get_price_sqm("dev", held))
+            db.update_document_relevance("dev", held, "listing")
+            self.assertEqual(self.runner.run_backfill(dev_slug="dev")["read"], 0)
+        self.assertIsNotNone(db.get_price_sqm("dev", held))
+        self.assertEqual(tuple(self._conn.execute(
+            "SELECT applied,pending_json FROM document_read_requests WHERE drive_file_id=?",
+            (held,)).fetchone()), (1, None))
 
     def test_improve_price_path_applies_pending_receipt(self):
         pdf = self._root / "improve.pdf"

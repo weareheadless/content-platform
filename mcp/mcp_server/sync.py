@@ -434,10 +434,8 @@ def _do_price_data(dev: dict, doc: dict, *, force_id=None) -> dict | None:
     except extractor.ProviderUnavailable:
         log.warning("[%s] no provider answer; reservation retained for %s", slug, doc.get("drive_name"))
         return None
-    if not document_reads.current(doc):
-        return None
     if not result:
-        if used_vision:
+        if used_vision and document_reads.current(doc):
             _mark_vision_tried(slug, doc)
         return None
     price_sqm.normalize_size_range(result)
@@ -505,8 +503,6 @@ def _do_llm_extraction(dev: dict, doc: dict, *, force_id=None) -> dict | None:
         )
     except extractor.ProviderUnavailable:
         log.warning("[%s] no provider answer; reservation retained for %s", slug, doc.get("drive_name"))
-        return None
-    if not document_reads.current(doc):
         return None
     if result:
         result["listing_type_source_fingerprint"] = (

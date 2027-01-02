@@ -177,6 +177,14 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   applied. A later listing verdict can replay it without another read.
   A clean 527-test matrix passed; the Selva draft stayed held and its company
   name, price and accounting stayed unchanged on two isolated passes.
+- **Interrupted reading follow-up (#26).** A second SQLite connection
+  reproduced loss of a reader's answer when relevance changed mid-read.
+  Retain the reserved answer for matching public bytes and role while held;
+  keep projection blocked until a listing verdict returns. Isolated sync,
+  price backfill and improvement runs now replay the receipt without another
+  provider call, even with no local source cache. Backfill can continue past
+  a held receipt, a zero limit selects nothing, and a negative limit fails
+  before selection. The clean 254-test receipt/scanner matrix passed.
 - **Additional source identity checks.** The original Selva Escondida II
   brochure matches the disputed lock (p.17), gym (p.33), and basketball
   court (p.37, a different edit of the image). Simulated listing verdicts

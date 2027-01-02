@@ -168,15 +168,19 @@ def _write():
 def current(doc, *, saving_receipt=False):
     role = doc.get("doc_type_override") or doc["doc_type"]
     live = db.get_document_by_drive_id(doc["dev_slug"], doc["drive_file_id"])
+    relevance = str((live or {}).get("relevance") or "").strip().lower()
+    held_receipt = saving_receipt and relevance in ("review", "mismatch")
     if (not live or not key(doc) or key(live) != key(doc)
-            or db.remap_pending(doc["dev_slug"]) or not db.public_source(live)
+            or db.remap_pending(doc["dev_slug"])
+            or not live.get("publicly_shareable", 1)
+            or (not db.public_source(live) and not held_receipt)
             or (live.get("doc_type_override") or live["doc_type"]) != role):
         return False
     if role in PRICE_TYPES:
         # A verdict change must not apply a price, but can still retain the
         # result of a request reserved before the verdict changed.
         return db.is_price_document(live) or (
-            saving_receipt and str(live.get("relevance") or "").strip().lower() == "developer")
+            held_receipt or (saving_receipt and relevance == "developer"))
     return live.get("is_real_estate") != 0
 
 

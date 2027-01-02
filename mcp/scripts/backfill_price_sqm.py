@@ -244,8 +244,10 @@ def run_backfill(
     """Read each previously unrequested version once. Resumable."""
     if reader not in READERS:
         raise ValueError(f"unsupported reader: {reader}")
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative")
     started_iso = datetime.now(timezone.utc).isoformat()
-    docs = list_price_documents(dev_slug, doc_types, include_missing=True)
+    docs = [] if limit == 0 else list_price_documents(dev_slug, doc_types, include_missing=True)
     selected: list[dict] = []
     seen = set()
     skipped_resume = 0
@@ -273,6 +275,7 @@ def run_backfill(
         "selected": len(selected),
         "read": 0,
         "stored": 0,
+        "pending": 0,
         "with_priced_units": 0,
         "no_prices": 0,
         "provider_failures": 0,
@@ -349,7 +352,10 @@ def run_backfill(
             "location": doc.get("dev_location"),
         }
         if _store_pending_result(dev, doc, result, reader) is None:
-            raise RuntimeError("Pending price reading was not applied")
+            stats["pending"] += 1
+            log.info("[%s] %s price receipt saved; projection held", slug, drive_file_id)
+            time.sleep(CALL_DELAY)
+            continue
         stats["stored"] += 1
         if price_sqm._has_any_value(result.get("price_per_sqm") or {}):
             stats["with_priced_units"] += 1
@@ -361,12 +367,13 @@ def run_backfill(
         )
         time.sleep(CALL_DELAY)
 
-    stats["spend"] = _spend_since(started_iso)
+    if limit != 0:
+        stats["spend"] = _spend_since(started_iso)
     log.info(
-        "Price re-read summary: reader=%s read=%d stored=%d "
+        "Price re-read summary: reader=%s read=%d stored=%d pending=%d "
         "with_priced_units=%d no_prices=%d provider_failures=%d "
         "truncated=%d no_result=%d errors=%d skipped_resume=%d spend=$%.4f",
-        reader, stats["read"], stats["stored"], stats["with_priced_units"],
+        reader, stats["read"], stats["stored"], stats["pending"], stats["with_priced_units"],
         stats["no_prices"], stats["provider_failures"], stats["truncated"],
         stats["no_result"], stats["errors"], stats["skipped_resume"],
         stats["spend"],
@@ -392,7 +399,9 @@ def estimate_run(*, reader: str = "text", dev_slug: str | None = None,
     """Estimate documents and model calls without calling any model."""
     if reader not in READERS:
         raise ValueError(f"unsupported reader: {reader}")
-    docs = list_price_documents(dev_slug, doc_types)
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative")
+    docs = [] if limit == 0 else list_price_documents(dev_slug, doc_types)
     selected: list[dict] = []
     seen = set()
     skipped_resume = 0
@@ -507,6 +516,13 @@ def main():
     args = parser.parse_args()
     if args.force:
         parser.error("Use Operations force extraction for an approved development")
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
+    if args.limit == 0:
+        if args.estimate:
+            print_estimate(estimate_run(reader=args.reader, limit=0,
+                                        doc_types=parse_doc_types(args.doc_types)))
+        return
 
     if args.sizes_only:
         config.ensure_dirs()
@@ -557,9 +573,9 @@ def main():
         doc_types=parse_doc_types(args.doc_types),
     )
     log.info(
-        "Done: read=%d stored=%d with_priced_units=%d no_prices=%d "
+        "Done: read=%d stored=%d pending=%d with_priced_units=%d no_prices=%d "
         "provider_failures=%d spend=$%.4f",
-        stats["read"], stats["stored"], stats["with_priced_units"],
+        stats["read"], stats["stored"], stats["pending"], stats["with_priced_units"],
         stats["no_prices"], stats["provider_failures"], stats["spend"],
     )
 

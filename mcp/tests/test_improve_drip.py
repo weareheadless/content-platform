@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import db, document_reads, improve_drip, price_sqm
+from mcp_server import db, document_reads, improve_drip, price_sqm, sync
 
 
 class ImproveDripTest(unittest.TestCase):
@@ -211,6 +211,28 @@ class ImproveDripTest(unittest.TestCase):
         self.assertIsNotNone(other_pending)
         paid_price.assert_not_called()
         paid_facts.assert_not_called()
+
+    def test_held_narrative_receipt_is_reported_and_recovered_without_a_read(self):
+        def held_answer(_dev, doc):
+            db.update_document_relevance(doc["dev_slug"], doc["drive_file_id"], "review")
+            self.assertTrue(document_reads.save_pending(doc, {"no_amenities": True}))
+            return None
+
+        with mock.patch.object(improve_drip, "_read_price", return_value="no_result"), \
+             mock.patch.object(sync, "_do_llm_extraction", side_effect=held_answer) as read:
+            first = improve_drip.run(budget=2, dev_slug="linked")
+            facts = [item for item in first["items"] if item["kind"] == "facts"]
+            self.assertEqual([item["outcome"] for item in facts], ["projection_held"])
+            self.assertIsNone(document_reads.matching_extraction(
+                db.get_document_by_drive_id("linked", "l-bro")))
+            self.assertEqual(improve_drip.run(budget=0, dev_slug="linked")["receipts_recovered"], 0)
+            db.update_document_relevance("linked", "l-bro", "listing")
+            self.file.unlink()
+            self.assertEqual(improve_drip.run(budget=0, dev_slug="linked")["receipts_recovered"], 1)
+            self.assertEqual(improve_drip.run(budget=0, dev_slug="linked")["receipts_recovered"], 0)
+            read.assert_called_once()
+        self.assertTrue(document_reads.matching_extraction(
+            db.get_document_by_drive_id("linked", "l-bro"))["data"]["no_amenities"])
 
 
 class CommandCodeSessionTest(unittest.TestCase):
