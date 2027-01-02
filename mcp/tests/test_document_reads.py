@@ -556,6 +556,39 @@ class DocumentReadTests(unittest.TestCase):
             "AND drive_file_id=?", (reads.key(doc), doc["drive_file_id"])
         ).fetchone()[0])
 
+    def test_plan_only_receipt_survives_reader_change_and_duplicate_file(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "plans.txt"
+        text.write_text("USD Unit A 40 m2: $100,000 cash only, $120,000 20% down.")
+        doc = dict(self.doc(role="price_list"), text_path=str(text))
+        db.upsert_document(doc)
+        row = dict(unit="A", type="studio", area_m2=40, currency="USD", price=None,
+                   price_options=[
+                       dict(kind="cash", amount=100000, quote="$100,000",
+                            condition_quote="cash only"),
+                       dict(kind="financing", amount=120000, quote="$120,000",
+                            condition_quote="20% down")])
+        with patch.object(sync.catalog, "effective_document_type", return_value="price_list"), \
+                patch.object(price_sqm, "_call_llm_json", return_value=dict(
+                    currency="USD", currency_quote="USD", units=[row])) as call:
+            with patch.object(db, "record_extraction_version", side_effect=RuntimeError("fault")):
+                with self.assertRaisesRegex(RuntimeError, "fault"):
+                    sync.read_new_document(dev, doc)
+            with patch.object(price_sqm, "PRICE_READER_VERSION", "future"), \
+                    patch.object(config, "LLM_TEXT_MODEL", "different-model"):
+                self.assertFalse(sync.read_new_document(dev, doc)[0])
+                copy = dict(self.doc("copy", role="price_list"), text_path=str(text))
+                db.upsert_document(copy)
+                self.assertFalse(sync.read_new_document(dev, copy)[0])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM document_read_requests").fetchone()[0], 1)
+        for fid in ("a", "copy"):
+            stored = json.loads(db.get_price_sqm("dev", fid)["units_json"])
+            self.assertEqual([o["condition_quote"] for o in stored[0]["price_options"]],
+                             ["cash only", "20% down"])
+
     def test_normal_price_receipt_replays_after_apply_failure_without_second_call(self):
         db.insert_development({"slug": "dev", "name": "Fixture"},
                               lifecycle_state="active", canonical_source="test")
