@@ -2510,6 +2510,8 @@ def _build_structured(slug: str, documents: list[dict],
     }
     if resolved_view.get("applied_readings"):
         result["applied_readings"] = resolved_view["applied_readings"]
+    if resolved_view.get("reviewed_size"):
+        result["reviewed_size"] = resolved_view["reviewed_size"]
     if current.get("blocked") and not current_price and not price_range and not explicit_resale_development:
         result["price_list_blocked"] = current["blocked"]
     if resolved_view.get("suppressed_readings"):
@@ -2630,6 +2632,18 @@ def _apply_fact_readings(slug: str, structured: dict, *,
     for field_name, value in resolved["values"].items():
         structured[field_name] = value
     structured["resolution"] = resolved["provenance"]
+    structured.pop("reviewed_size", None)
+    bounds = ("size_m2_min", "size_m2_max")
+    if all(resolved["provenance"].get(k, {}).get("kind") == "reading" for k in bounds):
+        low, high = (readings.get(f"{k}:{subject_kind}") or {} for k in bounds)
+        if low.get("method") == high.get("method") == "review":
+            kind = db.reviewed_size_kind(slug, low, high)
+            if kind in ("interior", "built", "total"):
+                structured["reviewed_size"] = {
+                    "kind": kind, "min": low["value"], "max": high["value"],
+                    "scope": subject_kind, "source": low.get("source_label"),
+                    "observed_at": low.get("evidence_as_of"),
+                }
     structured["unresolved"] = resolved["unresolved"]
     # One typed price, and the display string derived from it. A subject that
     # may not state the amount it was offered (a unit against a project price)

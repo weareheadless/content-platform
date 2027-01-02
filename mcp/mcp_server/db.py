@@ -3215,6 +3215,41 @@ def save_fact_readings(records: list[dict]) -> list[dict]:
         raise
 
 
+def reviewed_size_kind(dev_slug: str, low: dict, high: dict) -> str | None:
+    """Recover only the explicit metric for a pair of already-current readings."""
+    keys = ("review_input_hash", "source_id", "source_hash", "source_quote",
+            "scope", "evidence_as_of", "mapping_revision")
+    if any(low.get(k) != high.get(k) for k in keys) or not low.get("review_input_hash"):
+        return None
+    kinds = set()
+    for row in get_conn().execute(
+        """SELECT payload_json FROM listing_review_decisions
+           WHERE dev_slug=? AND json_valid(payload_json)
+             AND json_extract(payload_json,'$.packet.input_hash')=?""",
+        (dev_slug, low["review_input_hash"]),
+    ):
+        fields = _decode_json(row[0]).get("fields")
+        if not isinstance(fields, list):
+            continue
+        for field in fields:
+            if not isinstance(field, dict) or field.get("name") != "areas":
+                continue
+            evidence = field.get("evidence")
+            if (field.get("action") != "correct" or field.get("scope") != low["scope"]
+                    or not isinstance(evidence, dict)
+                    or evidence.get("document_id") != low["source_id"]
+                    or evidence.get("quote") != low["source_quote"]):
+                continue
+            if not isinstance(field.get("value"), list):
+                continue
+            for area in field["value"]:
+                if (isinstance(area, dict) and area.get("unit") == "m2"
+                        and area.get("scope") == low["scope"]
+                        and area.get("min") == low["value"] and area.get("max") == high["value"]):
+                    kinds.add(str(area.get("kind") or ""))
+    return next(iter(kinds)) if len(kinds) == 1 else None
+
+
 def get_active_fact_readings(dev_slug: str) -> dict:
     """The active readings for one development, keyed `field:scope`."""
     rows = get_conn().execute(

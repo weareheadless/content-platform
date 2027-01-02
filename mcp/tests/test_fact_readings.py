@@ -301,6 +301,66 @@ class DiffTest(_DbTest):
 
 
 class ReadingCurrencyTest(_DbTest):
+    def test_review_area_correction_uses_bound_readings_and_evidence_metadata(self):
+        self._insert_document()
+        self._insert_mapping()
+        db.save_fact_readings([
+            _review_reading(field_name="size_m2_min", value=20),
+            _review_reading(field_name="size_m2_max", value=50),
+        ])
+        db.save_listing_review_decision({
+            "dev_slug": "d", "input_hash": "review-record-hash",
+            "review_version": "listing-review-1:areas",
+            "decision": "correction",
+            "payload": {
+                "packet": {"input_hash": "review-input-1"},
+                "fields": [{
+                    "name": "areas", "action": "correct", "scope": "development",
+                    "evidence": {"document_id": "doc-1", "quote": "20 m2"},
+                    "value": [{
+                        "kind": "interior", "min": 20, "max": 50,
+                        "unit": "m2", "scope": "development",
+                    }],
+                }],
+            },
+        })
+
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 60, "as_of": "2099-01-01"})
+        typed = facts.typed_facts(structured)
+        self.assertEqual(typed["areas"][0]["kind"], "interior")
+        self.assertEqual(typed["areas"][0]["source"], "MAIA ESP.pdf")
+        self.assertEqual(typed["areas"][0]["observed_at"], "2026-12-08")
+
+    def test_review_area_correction_does_not_label_mismatched_bounds(self):
+        self._insert_document()
+        self._insert_mapping()
+        db.save_fact_readings([
+            _review_reading(field_name="size_m2_min", value=20),
+            _review_reading(field_name="size_m2_max", value=50),
+        ])
+        db.save_listing_review_decision({
+            "dev_slug": "d", "input_hash": "review-record-hash",
+            "review_version": "listing-review-1:areas",
+            "decision": "correction",
+            "payload": {
+                "packet": {"input_hash": "review-input-1"},
+                "fields": [{
+                    "name": "areas", "action": "correct", "scope": "development",
+                    "evidence": {"document_id": "doc-1", "quote": "20 m2"},
+                    "value": [{
+                        "kind": "interior", "min": 20, "max": 51,
+                        "unit": "m2", "scope": "development",
+                    }],
+                }],
+            },
+        })
+
+        structured = catalog._apply_fact_readings(
+            "d", {"size_m2_min": 30, "size_m2_max": 60})
+        typed = facts.typed_facts(structured)
+        self.assertNotEqual(typed["areas"][0]["kind"], "interior")
+
     def test_dispute_reading_expires_when_other_evidence_changes(self):
         from mcp_server import dispute_corrections
 

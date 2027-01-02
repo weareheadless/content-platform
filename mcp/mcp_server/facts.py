@@ -1629,9 +1629,16 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
 
     areas = []
     area_scope = "unit" if structured.get("subject_kind") == "unit" else "development"
+    reviewed = structured.get("reviewed_size") or {}
+    if (not isinstance(reviewed, dict) or reviewed.get("scope") != area_scope
+            or reviewed.get("kind") not in ("interior", "built", "total")
+            or reviewed.get("min") != structured.get("size_m2_min")
+            or reviewed.get("max") != structured.get("size_m2_max")):
+        reviewed = {}
     size = build_area_fact(
-        "unspecified", structured.get("size_m2_min"), structured.get("size_m2_max"),
-        scope=area_scope, source=source, observed_at=observed,
+        reviewed.get("kind", "unspecified"), structured.get("size_m2_min"), structured.get("size_m2_max"),
+        scope=area_scope, source=reviewed.get("source", source),
+        observed_at=reviewed.get("observed_at", observed),
     )
     if size:
         areas.append(size)
