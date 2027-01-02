@@ -338,6 +338,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   does not label these as interior areas or establish current availability.
   Two isolated reader/preflight passes omitted each unsupported interior
   range without changing prices, galleries, blockers, history or ledgers.
+- **Ixuh, pin 1803 (#27).** Exact inventory map p.1 gives suite 105
+  41.07 m² interior and 46.62 m² total. P.2 gives sold lock-off suite
+  103 80.58 m² interior and 95.64 m² total. The advertised-for-sale
+  sample instead tops out at 80.75 m² interior and 91.66 m² total
+  (suite 106); that is not proof of current inventory or full project
+  bounds. Two isolated reader/preflight passes omitted the conflated
+  range with price, gallery, blockers, history and ledgers unchanged.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
