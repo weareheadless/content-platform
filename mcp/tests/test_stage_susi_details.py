@@ -248,6 +248,11 @@ class RecoveryTest(unittest.TestCase):
             pdf.new_page()
             raw = pdf.tobytes()
         doc["md5"] = hashlib.md5(raw).hexdigest()
+        # The old cache was checksum-valid but discarded the empty first page.
+        (self.root / (doc["md5"] + ".json")).write_text(json.dumps({
+            "md5": doc["md5"], "text": "Pool",
+            "sha256": hashlib.sha256(b"Pool").hexdigest(),
+        }))
         from types import SimpleNamespace
         with patch.object(verify.subprocess, "run", side_effect=[
                 SimpleNamespace(stdout=b"\f"), SimpleNamespace(stdout=b"Pool\n\f")]):

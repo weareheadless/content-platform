@@ -228,6 +228,40 @@ class ReadingStorageTest(_DbTest):
 
 
 class ApplyTest(_DbTest):
+    def test_single_page_requires_exact_original_bytes(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        import fitz
+
+        with tempfile.TemporaryDirectory() as folder, fitz.open() as pdf:
+            path = Path(folder) / "original.pdf"
+            pdf.new_page()
+            path.write_bytes(pdf.tobytes())
+            source = {"local_path": str(path), "md5": hashlib.md5(path.read_bytes()).hexdigest()}
+            self.assertTrue(catalog._verified_single_page(source))
+            pdf.new_page()
+            path.write_bytes(pdf.tobytes())
+            self.assertFalse(catalog._verified_single_page(source))
+            source["md5"] = hashlib.md5(path.read_bytes()).hexdigest()
+            self.assertFalse(catalog._verified_single_page(source))
+
+    def test_flattened_text_does_not_verify_standalone_page_one(self):
+        self._insert_document()
+        self._insert_mapping()
+        db.save_fact_reading(_review_reading(
+            field_name="bathrooms", value=2, source_quote="2 bathrooms",
+            scope="unit", locator={"page": 1, "doc_type": "brochure"}))
+
+        def applied(text):
+            return catalog._apply_fact_readings(
+                "d", {"subject_kind": "unit"}, standalone_id="doc-1",
+                standalone_text=text).get("applied_readings")
+
+        self.assertFalse(applied("Cover\n2 bathrooms"))
+        self.assertFalse(applied("Cover\f2 bathrooms"))
+        self.assertTrue(applied("2 bathrooms\fOther details"))
+
     def test_unit_requires_its_own_current_reading(self):
         self._insert_document()
         self._insert_mapping()

@@ -41,6 +41,8 @@ def verify(doc, root, fetch):
     if path.exists():
         saved = json.loads(path.read_text())
         if (saved["text"].strip() and saved["md5"] == md5
+                and type(saved.get("page_count")) is int
+                and saved["page_count"] == saved["text"].count("\f") + 1
                 and saved["sha256"] == hashlib.sha256(saved["text"].encode()).hexdigest()):
             return "cached"
     with TemporaryDirectory(dir=root) as tmp:

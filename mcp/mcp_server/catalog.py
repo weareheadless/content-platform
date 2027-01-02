@@ -2519,6 +2519,23 @@ def _build_structured(slug: str, documents: list[dict],
     return result
 
 
+def _verified_single_page(source: dict) -> bool:
+    """An unpaginated export can represent page one only for a proven single page."""
+    import hashlib
+    import fitz
+
+    if not source.get("local_path") or not source.get("md5"):
+        return False
+    try:
+        raw = Path(source["local_path"]).read_bytes()
+        if hashlib.md5(raw).hexdigest() != source["md5"]:
+            return False
+        with fitz.open(stream=raw, filetype="pdf") as pdf:
+            return pdf.page_count == 1
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _apply_fact_readings(slug: str, structured: dict, *,
                          standalone_id: str | None = None, standalone_text: str = "",
                          documents: list[dict] | None = None) -> dict:
@@ -2592,11 +2609,14 @@ def _apply_fact_readings(slug: str, structured: dict, *,
             source = documents_by_id.get(reading.get("source_id"))
             if standalone_id and isinstance(locator, dict):
                 page = locator.get("page")
-                pages = standalone_text.split("\f")
+                # A legacy flattened export is not evidence for page one.
+                # Treat a terminal form feed alone as an end marker.
+                pages = standalone_text.rstrip().split("\f")
                 bound = (reading.get("source_id") == standalone_id
                          and locator.get("doc_type", "brochure") == "brochure"
                          and not locator.get("parent_slug") and not locator.get("unit_code")
                          and type(page) is int and 1 <= page <= len(pages)
+                         and (len(pages) > 1 or _verified_single_page(source or {}))
                          and field_name in extract_info.verified_dimension_evidence({
                              field_name: reading.get("value"),
                              "dimension_evidence": {field_name: {
