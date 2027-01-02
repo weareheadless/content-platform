@@ -515,6 +515,18 @@ class OperationsDbTest(unittest.TestCase):
         })
         db.update_development_fields(dev["slug"], {"status": "Development"})
 
+        # Raw brochure prose cannot classify the property without a reader.
+        unclassified = operations_service.catalog.build_payload(
+            db.get_development(dev["slug"]), include_published=False)
+        self.assertIsNone(unclassified["structured"]["listing_type"])
+        db.save_development_sale_class(
+            dev["slug"], sale_class="resale", confidence="high", reasoning=None,
+            prompt_version="test", evidence=[{
+                "document": brochure["drive_name"], "drive_file_id": "brochure",
+                "document_hash": brochure["md5"], "doc_type": "brochure",
+                "mapping_revision": db.get_current_drive_mapping(dev["slug"])["revision"],
+                "quote": "Departamento en Venta en Condominio Example.",
+            }])
         payload = operations_service.catalog.build_payload(
             db.get_development(dev["slug"]), include_published=False,
         )
@@ -523,7 +535,7 @@ class OperationsDbTest(unittest.TestCase):
         self.assertEqual(payload["development"]["status"], "Resale")
         self.assertEqual(
             payload["structured"]["listing_type_evidence"][0]["basis"],
-            "unit_for_sale_ready_for_occupancy",
+            "document_reading_high",
         )
 
     def test_image_review_exposes_caption_ranked_recommendations(self):

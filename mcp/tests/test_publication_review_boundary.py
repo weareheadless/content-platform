@@ -167,6 +167,24 @@ class RetiredReviewGateTest(_Base):
 
 
 class HardGateTest(_Base):
+    def test_read_only_preflight_previews_regeneration_with_saved_overrides(self):
+        generated = operations_service.build_mcp_generated_payload(self.slug)
+        stale = copy.deepcopy(generated)
+        stale["structured"]["garage_spaces"] = 9
+        overrides = {"development": {"summary": "Reviewed summary"}}
+        saved = db.save_publication_draft(
+            self.slug, "mcp", generated_payload=stale, overrides=overrides,
+            effective_payload=operations_service._merge(stale, overrides),
+            validation_result={"valid": True}, content_hash="old")
+        preview = operations_service.listing_publication_preflight(self.slug)
+        self.assertEqual(db.get_publication_draft(self.slug, "mcp")["id"], saved["id"])
+        self.assertEqual(preview["mcp_effective"]["structured"].get("garage_spaces"),
+                         generated["structured"].get("garage_spaces"))
+        self.assertEqual(preview["mcp_effective"]["development"]["summary"], "Reviewed summary")
+        actual = operations_service.listing_publication_preflight(self.slug, materialize=True)
+        self.assertEqual(preview["mcp_effective"]["structured"], actual["mcp_effective"]["structured"])
+        self.assertEqual(preview["blockers"], actual["blockers"])
+
     def test_rental_listing_is_refused_by_the_preflight(self):
         db.update_development_fields(self.slug, {"status": "Rental"})
         payload = copy.deepcopy(operations_service.build_mcp_generated_payload(self.slug))
@@ -184,7 +202,7 @@ class HardGateTest(_Base):
         payload = copy.deepcopy(operations_service.build_mcp_generated_payload(self.slug))
         payload["gallery"] = []
         db.save_publication_draft(
-            self.slug, "mcp", generated_payload=payload, overrides={},
+            self.slug, "mcp", generated_payload=payload, overrides={"gallery": []},
             effective_payload=payload, validation_result={"valid": True},
             content_hash="invalid-hash",
         )

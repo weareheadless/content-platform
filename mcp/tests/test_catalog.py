@@ -1040,6 +1040,7 @@ class StandaloneResaleBrochureTest(unittest.TestCase):
         self.assertEqual(structured["price"]["amount_max"], 4_250_000)
         self.assertEqual(structured["price"]["currency"], "MXN")
         self.assertEqual(payload["development"]["subject_kind"], "unit")
+        self.assertEqual([a["scope"] for a in payload["typed_facts"]["areas"]], ["unit"])
         self.assertEqual(payload["size_m2_min"], 142)
         self.assertEqual(payload["size_m2_max"], 142)
 

@@ -470,6 +470,14 @@ extraction. Keep it off during recovery. Use saved source evidence first.
 
 ### Verification and handoff
 
+At each checkpoint record the next executable check for #26, #27 and #28
+on #25, with its owner or specific missing dependency. Start the next ready
+check before reporting a milestone. A final handoff must account for all
+three issues: evidence of acceptance or an external dependency for every
+remaining check, unless the user paused work. Count generated, effective
+and materialized drafts separately; compare the latter two in isolation,
+preserving overrides. A generated record alone does not prove preflight.
+
 From `mcp/` with the project virtual environment active, run focused tests
 with isolated storage and the two read-only
 measurements below. Add tests for each changed path. Repeat scoring against

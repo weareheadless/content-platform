@@ -359,7 +359,12 @@ def listing_publication_preflight(dev_slug: str, *, materialize: bool = False,
         _materialize_mcp_draft(dev_slug, actor=actor)
         if materialize else current_mcp
     )
-    mcp_effective = _draft_effective_payload(mcp_draft, generated_mcp)
+    if not materialize and (not current_mcp or current_mcp.get("generated_payload") != generated_mcp):
+        # Preview exactly what regeneration would save, without changing the
+        # stored revision or losing edits made against the previous snapshot.
+        mcp_effective = _sanitize(_merge(generated_mcp, (current_mcp or {}).get("overrides") or {}))
+    else:
+        mcp_effective = _draft_effective_payload(mcp_draft, generated_mcp)
     mcp_validation = validate_mcp_payload(dev_slug, mcp_effective)
     preflight = {
         "dev": dev,

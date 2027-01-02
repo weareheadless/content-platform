@@ -1628,15 +1628,16 @@ def typed_facts(structured: dict | None, dev: dict | None = None, *,
     price = {**price, "observed_at": price.get("observed_at") or observed}
 
     areas = []
+    area_scope = "unit" if structured.get("subject_kind") == "unit" else "development"
     size = build_area_fact(
         "unspecified", structured.get("size_m2_min"), structured.get("size_m2_max"),
-        source=source, observed_at=observed,
+        scope=area_scope, source=source, observed_at=observed,
     )
     if size:
         areas.append(size)
     lot = build_area_fact(
         "lot", structured.get("lot_area_m2_min"), structured.get("lot_area_m2_max"),
-        source=source, observed_at=observed,
+        scope=area_scope, source=source, observed_at=observed,
     )
     if lot:
         areas.append(lot)
