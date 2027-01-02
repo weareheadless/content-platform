@@ -2684,6 +2684,17 @@ def _apply_fact_readings(slug: str, structured: dict, *,
             continue
         reading = readings.get(f"{field_name}:{subject_kind}") or {}
         text = (document_text_by_id or {}).get(reading.get("source_id"), "")
+        source = documents_by_id.get(reading.get("source_id")) or {}
+        # Unclassified PDFs are documents, but not general extraction inputs.
+        # Consult their public text only for an already eligible review citation.
+        if (not text and reading.get("method") == "review"
+                and source.get("doc_type") == "other" and source.get("text_path")
+                and str(source.get("local_path") or "").lower().endswith(".pdf")):
+            try:
+                text = extract_info.public_document_text(
+                    Path(source["text_path"]).read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                pass
         pages = []
         if reading.get("method") == "review" and "\f" in text.rstrip():
             # A review can quote a Markdown table rendered from the PDF.
