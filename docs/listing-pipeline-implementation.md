@@ -33,8 +33,17 @@ entry and private preflight, using the protected existing brochure reading:
 USD 319,000, 13 bilingual details, and 30 photos reproduced exactly from
 the Drive originals. No new request. Both 78-record cohorts retained 833
 original-page citations and matched their effective materializations. These
-checks establish pipeline behavior; the fixed pricing benchmark remains a
-separate open acceptance gate.
+checks establish pipeline behavior.
+
+**Stage 1 sign-off (owner, January 2):** Judge the pipeline on correct
+handling of current evidence: serve only supported facts with provenance
+and qualifiers, hold unsupported claims, report confidence and its reasons,
+and never buy another read of the same unchanged bytes. Accept the isolated
+whole-path and current-source proof on this basis and open Stage 2 validation.
+Keep the fixed 75-case price benchmark, the former 72/75 target and the
+64/75 stored and 67/75 corrected results for historical comparison. Do not
+treat benchmark disagreement as a release blocker by itself or use sign-off
+to clear known bad readings, holds, or any production restriction.
 
 ### Saved-evidence recovery — #27
 
@@ -481,7 +490,7 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   Report source correctness separately from the unchanged historical score.
   Preserve every printed full price with its terms and source. A current
   promotion is a price; struck-through amounts are historical, not active.
-  Stored baseline 64/75; isolated corrections 67/75; required 72/75.
+  Stored baseline 64/75; isolated corrections 67/75; historical target 72/75.
   The latest isolated check matched 69/75 sizes, 69/75 priced-unit counts
   and 263/313 extras with zero provider calls. Of eight resale asks,
   only Magia 102G and AAK G01 had verified exact asks in that check.
@@ -490,8 +499,9 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   promotion to one more sale. Its three reference minima use only 20/80.
   Cocay Óox page 2 prints PREVENTA 2,999,000–3,399,000; the reference uses
   3,199,000–3,599,000. Currency is inferred, not printed. With three withdrawn
-  Sonni cases these are seven misses. Keep all 75 references and the threshold
-  fixed. Leave #28 open and continue #26/#27. Never select a plan to pass.
+  Sonni cases these are seven misses. Keep all 75 references and the former
+  target in reporting. Continue #28 for known bad stored readings; never
+  select a plan to match the historical reference.
 
 #### Current-source check, separate from the historical score
 
@@ -539,7 +549,8 @@ prevents progress. Never declare a failed gate passed.
 
 ## Stage 2 and release
 
-Keep #30, #29 and #31 gated on Stage 1 acceptance. Then generate both
+With Stage 1 accepted, verify #30 and #29 for Susi in isolation before
+comparing a reprocess with the current consumer records. Generate both
 languages from approved records, independently review and freeze each revision,
 and verify delivery, updates, withdrawals and replay on a disposable consumer.
 Release additionally requires the full isolated suite, semantic comparison

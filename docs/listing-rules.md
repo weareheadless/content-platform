@@ -187,8 +187,11 @@ the data is over 90 days old. History supports trends only.
    failures, budget exhaustion, malformed evidence and changes during review.
 2. Compare meaning and detail against all 73 pinned December revisions
    (1769–1841) and five negative controls. Report omissions and unsupported
-   claims by language. Require correct holds on controls and at least 95%
-   exact price ranges on the fixed hand check. Never drop hard cases.
+   claims by language. Require correct holds on controls, source-backed amounts
+   and conditions, and confidence with reasons in both languages. Report the
+   fixed price hand check and its former 95% target separately; it measures
+   agreement with historical references, not correctness against current
+   evidence. Never drop hard cases or conceal unsupported prices.
 3. Prove unattended discovery through disposable consumer readback. Exercise
    create, update, withdrawal, partial writes, duplicate events, retry and
    rollback. Verify both languages, prices, attributes, notices and photos.
