@@ -2660,16 +2660,17 @@ def _apply_fact_readings(slug: str, structured: dict, *,
     for field_name, entry in resolved["provenance"].items():
         if entry.get("kind") != "reading":
             continue
-        reading = next(
-            (item for item in readings.values()
-             if item.get("field_name") == field_name), None,
-        )
+        reading = readings.get(f"{field_name}:{subject_kind}") or {}
         applied.append({
             "field": field_name,
             "value": resolved["values"].get(field_name),
-            "source": (reading or {}).get("source_label") or entry.get("source"),
-            "quote": (reading or {}).get("source_quote"),
-            "reading_version": (reading or {}).get("reading_version"),
+            "source": reading.get("source_label") or entry.get("source"),
+            "quote": reading.get("source_quote"),
+            # Preserve the join to history, not an unverified legacy page number.
+            **{key: reading[key] for key in (
+                "reading_version", "source_id", "source_hash", "scope", "mapping_revision",
+                "review_input_hash", "input_hash", "evidence_as_of",
+            ) if reading.get(key) is not None},
         })
     if applied:
         structured["applied_readings"] = applied

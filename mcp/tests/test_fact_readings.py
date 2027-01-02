@@ -301,6 +301,18 @@ class DiffTest(_DbTest):
 
 
 class ReadingCurrencyTest(_DbTest):
+    def test_applied_review_identifies_source_without_asserting_legacy_page(self):
+        self._insert_document()
+        self._insert_mapping()
+        saved = db.save_fact_reading(_review_reading(locator={"page": 1}))
+        result = catalog._apply_fact_readings("d", {"size_m2_min": 30, "size_m2_max": 50})
+        applied = result["applied_readings"][0]
+        for key in ("source_id", "source_hash", "scope", "mapping_revision",
+                    "review_input_hash", "input_hash", "evidence_as_of"):
+            self.assertEqual(applied[key], saved[key])
+        self.assertNotIn("page", applied)
+        self.assertNotIn("locator", applied)
+
     def test_changed_review_identity_cannot_override_current_evidence(self):
         self._insert_document()
         self._insert_mapping()
