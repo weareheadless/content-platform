@@ -335,6 +335,17 @@ class DiffTest(_DbTest):
 
 
 class ReadingCurrencyTest(_DbTest):
+    def test_review_pages_come_from_quote_not_flattened_locator(self):
+        self._insert_document()
+        self._insert_mapping()
+        db.save_fact_reading(_review_reading(locator={"page": 1}, source_quote="| 20 | m2 |"))
+        result = catalog._apply_fact_readings(
+            "d", {"size_m2_max": 50},
+            document_text_by_id={"doc-1": "Cover\f20 m2\fOther\f20\nm2"})
+        self.assertEqual(result["applied_readings"][0]["source_pages"], [2, 4])
+        self.assertEqual(db.get_active_fact_readings("d")["size_m2_min:development"]["locator"],
+                         {"page": 1})
+
     def test_applied_review_identifies_source_without_asserting_legacy_page(self):
         self._insert_document()
         self._insert_mapping()

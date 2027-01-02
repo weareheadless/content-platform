@@ -2244,6 +2244,7 @@ def _build_structured(slug: str, documents: list[dict],
         "price_observations": price_observations,
         **subject,
     }, documents=documents, standalone_id=standalone_id,
+       document_text_by_id=document_text_by_id,
        standalone_text=document_text_by_id.get(standalone_id, ""))
     price_fact = resolved_view.get("price") or {}
     price_range = resolved_view.get("price_range")
@@ -2538,6 +2539,7 @@ def _verified_single_page(source: dict) -> bool:
 
 def _apply_fact_readings(slug: str, structured: dict, *,
                          standalone_id: str | None = None, standalone_text: str = "",
+                         document_text_by_id: dict | None = None,
                          documents: list[dict] | None = None) -> dict:
     """The single resolved view: readings over observations, once.
 
@@ -2681,11 +2683,21 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         if entry.get("kind") != "reading":
             continue
         reading = readings.get(f"{field_name}:{subject_kind}") or {}
+        text = (document_text_by_id or {}).get(reading.get("source_id"), "")
+        pages = []
+        if reading.get("method") == "review" and "\f" in text.rstrip():
+            # A review can quote a Markdown table rendered from the PDF.
+            # Keep every matching page; repeated text cannot pick one for us.
+            quote = " ".join((reading.get("source_quote") or "").replace("|", " ").split())
+            if quote:
+                pages = [i for i, page in enumerate(text.split("\f"), 1)
+                         if quote in " ".join(page.replace("|", " ").split())]
         applied.append({
             "field": field_name,
             "value": resolved["values"].get(field_name),
             "source": reading.get("source_label") or entry.get("source"),
             "quote": reading.get("source_quote"),
+            **({"source_pages": pages} if pages else {}),
             # Preserve the join to history, not an unverified legacy page number.
             **{key: reading[key] for key in (
                 "reading_version", "source_id", "source_hash", "scope", "mapping_revision",
