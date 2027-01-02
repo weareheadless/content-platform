@@ -311,6 +311,14 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   terrace and 188.16 m² total. Those scoped figures do not substantiate
   the draft’s fused 20–148.04 m² range. Two isolated replays withheld
   it without changing price, gallery, history or accounting.
+- **Corazón de Playa and Beh Keech, pins 1791 and 1782 (#27).**
+  Corazón’s exact plan p.1 prints 16.90 m² total for commercial spaces
+  01/02, while p.4 prints 83.71 m² total for apartment D07 (72.89 m²
+  interior; 10.82 m² terrace). Two isolated replays withheld the mixed
+  generic range without changing price, gallery, history or accounting.
+  Beh Keech’s exact sheet p.1 corroborates 59.47–80.50 m² as the
+  interior range of its listed sample, not as current availability.
+  The adjacent total and promotional price columns are separate.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
