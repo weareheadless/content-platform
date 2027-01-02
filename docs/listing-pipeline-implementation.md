@@ -493,6 +493,22 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   Sonni cases these are seven misses. Keep all 75 references and the threshold
   fixed. Leave #28 open and continue #26/#27. Never select a plan to pass.
 
+#### Current-source check, separate from the historical score
+
+Classified the eight misses in the corrected **stored** 67/75 run:
+
+| Ranges | Current-source verdict |
+| --- | --- |
+| Sonni studio, one- and two-bedroom | Correct hold of the withdrawn benchmark sheet. Its historical rows are expired, the local PDF does not match their checksum, and the current draft cites a different sheet. The historical values remain unverified. |
+| Cocay Óox one- and three-bedroom | The stored one-bedroom range is not the p.1 PREVENTA range (2,599,000–2,999,000); the p.3 PREVENTA range (5,099,000–5,799,000) is missing. Both are visible in the matching original. The effective draft correctly blocks the inferred currency. On p.2 the historical reference agrees with `PRECIO`, not `PREVENTA`; retain both labels and all printed payment options. |
+| Xacté one-, two- and three-bedroom | The stored legacy reading serves struck-out amounts as active. The matching p.1 original prints four payment options and limits the promotion to one additional sale. The 20/80 reference is a real offer, not the only offer. The private reviewed hold removes incorrect amounts without deleting the old answer or authorizing another read. The live catalog was not changed. |
+
+Do not read the 67 matching historical ranges as 67 independent source checks.
+The prior controlled replay verifies the corrected price-option structure,
+not a recovered semantic reading for these protected PDFs. A current,
+source-bound answer is still needed to replace the incorrect stored figures;
+until then the Xacté hold is the verified safe draft behavior in isolation.
+
 ### Verification and handoff
 
 At each checkpoint record the next executable check for #26, #27 and #28

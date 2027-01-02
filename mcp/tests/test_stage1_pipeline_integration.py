@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 from unittest import mock
 
-from mcp_server import db, llm_chain, operations_service, sync
+from mcp_server import db, llm_chain, operations_service, price_sqm, sync
 from test_sync import _WithTempDb
 
 
@@ -110,6 +110,30 @@ class Stage1PipelineIntegrationTest(_WithTempDb):
                     attempted, _ = sync.read_new_document(
                         db.get_development(slug), db.get_document_by_drive_id(slug, fid))
                     self.assertFalse(attempted)
+
+                # A review of the unchanged original may reject an old
+                # reading. Withhold its amounts, but retain both the receipt
+                # and stored answer so neither alias can buy a replacement.
+                stored = db.get_price_sqm(slug, "sale-prices")
+                price_sqm.suppress_price_reading(
+                    slug, "sale-prices", "sale-prices-md5",
+                    reason="Original price is struck through", actor="source-check",
+                )
+                self.assertEqual(db.get_price_sqm(slug, "sale-prices"), stored)
+                for fid in ("sale-prices", "prices-alias"):
+                    attempted, _ = sync.read_new_document(
+                        db.get_development(slug), db.get_document_by_drive_id(slug, fid))
+                    self.assertFalse(attempted)
+                held = operations_service.listing_publication_preflight(slug)
+                saved_hold = operations_service.listing_publication_preflight(slug, materialize=True)
+                self.assertEqual(held["blockers"], saved_hold["blockers"])
+                self.assertIn("price_on_request",
+                              {item["code"] for item in held["mcp_validation"]["warnings"]})
+                for key in ("mcp_generated", "mcp_effective"):
+                    self.assertEqual(held[key]["structured"], saved_hold[key]["structured"])
+                    price = held[key]["structured"]["price"]
+                    self.assertIsNone(price.get("min"))
+                    self.assertFalse(price.get("terms"))
 
             self.assertEqual([call.kwargs["purpose"] for call in reader.call_args_list],
                              ["document_facts", "price_list"])
