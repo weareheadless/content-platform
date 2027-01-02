@@ -3227,6 +3227,41 @@ def get_active_fact_readings(dev_slug: str) -> dict:
         f"{row['field_name']}:{row['scope']}": _fact_reading_row(row)
         for row in rows
     }
+    # Older dispute corrections stored the evidence-set binding only on
+    # the decision. Recover that restriction, never a value or an omission.
+    reviewed = [r for r in result.values() if r.get("method") == "review"
+                and r.get("review_input_hash") and r.get("action") == "value"]
+    if reviewed:
+        for row in get_conn().execute(
+            """SELECT payload_json FROM listing_review_decisions
+               WHERE dev_slug=? AND decision='correction' AND review_version LIKE '%:dispute'""",
+            (dev_slug,),
+        ):
+            payload = _decode_json(row[0]) or {}
+            if not isinstance(payload, dict):
+                continue
+            packet = payload.get("packet")
+            packet_hash = packet.get("input_hash") if isinstance(packet, dict) else None
+            review_hash = payload.get("review_input_hash", packet_hash)
+            for resolution in payload.get("resolutions") or []:
+                if not isinstance(resolution, dict) or resolution.get("outcome") != "corrected":
+                    continue
+                field = resolution.get("field")
+                for reading in reviewed:
+                    name = reading["field_name"]
+                    if (reading["review_input_hash"] not in (packet_hash, review_hash)
+                            or name not in (field, f"{field}_min", f"{field}_max")):
+                        continue
+                    stamps = reading.setdefault("dispute_manifests", [])
+                    evidence = resolution.get("evidence")
+                    value = resolution.get("supported_value")
+                    if isinstance(value, list) and len(value) == 2 and name != field:
+                        value = value[1 if name.endswith("_max") else 0]
+                    if (packet_hash == review_hash and isinstance(evidence, dict)
+                            and reading["source_id"] == evidence.get("document_id")
+                            and reading["value"] == value
+                            and reading["source_quote"] == resolution.get("quote")):
+                        stamps.append(payload.get("source_manifest_hash"))
     predicate = _fact_reading_filter.get()
     if predicate is not None:
         result = {key: reading for key, reading in result.items()
@@ -3280,6 +3315,9 @@ def fact_reading_is_current(reading: dict, *,
     locator = reading.get("locator")
     locator = locator if isinstance(locator, dict) else {}
     bound_manifest = str(locator.get("source_manifest_hash") or "").strip()
+    if "dispute_manifests" in reading and (
+            not source_manifest_hash or source_manifest_hash not in reading["dispute_manifests"]):
+        return False, "dispute source manifest changed or unavailable"
     stored_revision = reading.get("mapping_revision")
     if stored_revision is not None and mapping_revision is not None:
         try:

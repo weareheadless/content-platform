@@ -301,6 +301,42 @@ class DiffTest(_DbTest):
 
 
 class ReadingCurrencyTest(_DbTest):
+    def test_dispute_reading_expires_when_other_evidence_changes(self):
+        from mcp_server import dispute_corrections
+
+        self._insert_document()
+        self._insert_mapping()
+        db.save_fact_reading(_review_reading())
+        db.save_listing_review_decision({
+            "dev_slug": "d", "input_hash": "after-correction",
+            "review_version": "listing-review-1:dispute", "decision": "correction",
+            "payload": {
+                "packet": {"input_hash": "review-input-1"},
+                "source_manifest_hash": dispute_corrections.source_manifest_hash("d"),
+                "resolutions": [{"field": "size_m2", "outcome": "corrected",
+                                 "supported_value": [20, 50],
+                                 "quote": "20 m2", "evidence": {"document_id": "doc-1"}}],
+            },
+        })
+
+        def projected():
+            return catalog._apply_fact_readings("d", {"size_m2_min": 30, "size_m2_max": 50})
+
+        self.assertEqual(projected()["size_m2_min"], 20)
+        decision = db.get_conn().execute("SELECT payload_json FROM listing_review_decisions WHERE dev_slug='d'").fetchone()
+        payload = json.loads(decision[0])
+        payload["resolutions"][0]["supported_value"] = [21, 50]
+        with db.transaction() as conn:
+            conn.execute("UPDATE listing_review_decisions SET payload_json=? WHERE dev_slug='d'",
+                         (json.dumps(payload),))
+        self.assertEqual(projected()["size_m2_min"], 30)
+        with db.transaction() as conn:
+            conn.execute("UPDATE listing_review_decisions SET payload_json=? WHERE dev_slug='d'",
+                         (decision[0],))
+        self._insert_document(file_id="doc-2", md5="additional")
+        self.assertEqual(projected()["size_m2_min"], 30)
+        self.assertIn("size_m2_min:development", db.get_active_fact_readings("d"))
+
     def test_legacy_review_cannot_borrow_current_document_identity(self):
         self._insert_document(md5="hash-1")
         self._insert_mapping(revision=1)
