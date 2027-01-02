@@ -279,13 +279,31 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   establish this lineage by equality; keep them open for evidence review.
   Both focused regressions failed on baseline and passed in the clean
   346-test matrix. No live verdicts changed or semantic approvals were inferred.
-- **Unmatched image sources (#27).** All seven available WebP caches fail
-  their original Drive checksums. IIK's one-bedroom render remains unverified.
-  Separate checksum-matched Aldea Premium plans (each p.1) give Lot 8
-  2,007.8671 m² and 20 assigned dwellings and Lot 10 1,679.4865 m² and
-  17 assigned dwellings. They neither name Mirea nor show current inventory.
-  Simulating review for the two plans and disputed flyer put the Mirea
-  draft on hold on two passes with price, unset lot area and accounting intact.
+- **Unmatched image sources (#27).** The derivative WebPs failed checksum
+  verification; a read-only Drive retrieval recovered all seven originals.
+  These sources affect eight properties outside the fixed cohort. IIK's
+  standalone render depicts one bed but has no printed room label or unit ID.
+  Its separate brochure labels typologies on pp.15–19, not this image.
+  Mirea's flyer repeats Lot 8 and 10 planning figures from the exact Aldea
+  Premium plans (each p.1), which neither name Mirea nor show inventory.
+  Akasha and Humana's images depict pools but do not independently establish
+  project or phase attribution; Erena's staged room is not a furnished-sale
+  promise. Manik's rooftop drawing does not label a jacuzzi; Terra's branded
+  flyer places it in Playa del Carmen near Fifth Avenue and the sea without
+  identifying a rooftop amenity or terrace specification. On two passes
+  with 11 simulated review rows, the normal reader declined all calls and
+  four previously ready drafts became held; eight drafts preserved price,
+  gallery order/metadata and both accounting tables.
+- **Alba, pinned revision 1774 (#27).** The checksum-matched September 1,
+  2025 price sheet (p.1) lists unit 108 with 159.00 m² interior, 8.30 m²
+  terrace, 56.10 m² roof garden and 223.40 m² habitable. The active reading
+  misused 8.30 m² as the development minimum. Simulated reviewed
+  withholdings revealed that candidate composition revived the old
+  approved range. The shared draft builder now honors explicit reviewed
+  omissions and preserves the pending-review fallback for ordinary missing
+  evidence. Two normal-reader/draft replays left both general area bounds
+  unset, preserving price, gallery, accounting and the historical revision.
+  This neither corrects a live record nor establishes an available size range.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
@@ -304,6 +322,9 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   Simulate one purchase for new bytes and zero on replay. Unknown charges
   and legacy NULL hashes prevent automatic repurchase; they cannot prove
   current facts. Preserve holds and accounting across retries.
+  Clean focused runs covered 102 reader/sync and 25 mocked outage/transport
+  checks, including receipt apply failure, no-cache recovery, uncertain
+  billing without provider fallback, and distinct quota-exhaustion handling.
 - **Pricing (#28).** Reproduce Casa Chaak and Woha corrections through the
   version-checked store in isolation. Test unit status, extras, precision and
   inferred currency. Check the eight resale asks, four removals and two

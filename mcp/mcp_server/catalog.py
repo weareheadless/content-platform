@@ -1423,7 +1423,9 @@ def build_candidate_payload(dev_slug: str) -> dict:
     the fresh composition withheld it. The approved payload is the base, so a
     field an approved review omitted is never resurrected. The kept value is not
     presented as current: `structured["candidate_basis"]` records it, and the
-    field's resolution is tagged `approved_pending_review`.
+    field's resolution is tagged `approved_pending_review`. An explicit current
+    reviewed withholding is a decision, not an evidence gap: it stays omitted,
+    including the other bound of an unresolved range.
 
     `currency` and `listing_type` are review-gated: a fresh value that *differs*
     from the approved revision is kept from the approved revision and recorded
@@ -1453,10 +1455,17 @@ def build_candidate_payload(dev_slug: str) -> dict:
         return payload
     withheld_groups = facts.active_withholding_groups(dev_slug)
     class_withheld = _class_withheld(withheld_groups, dev, structured)
+    unresolved_entries = [
+        item for item in (structured.get("unresolved") or [])
+        if isinstance(item, dict)
+    ]
     unresolved_by_field = {
         str(item.get("field")): item
-        for item in (structured.get("unresolved") or [])
-        if isinstance(item, dict)
+        for item in unresolved_entries
+    }
+    reviewed_withheld = {
+        item.get("field") for item in unresolved_entries
+        if item.get("status") == "withheld"
     }
     resolution = structured.setdefault("resolution", {})
     if not isinstance(resolution, dict):
@@ -1544,9 +1553,10 @@ def build_candidate_payload(dev_slug: str) -> dict:
             changed.append(field)
             continue
         withheld.append(field)
-        if approved_value is None:
-            # Fresh is withheld and the approved payload has no value: an approved
-            # omission stays omitted; nothing is resurrected.
+        if (approved_value is None or field in reviewed_withheld
+                or facts.BOUND_COMPANIONS.get(field) in reviewed_withheld):
+            # Never revive an approved value over an explicit omission. A
+            # reviewed withholding of either bound leaves no publishable pair.
             continue
         _keep(field, approved_value, _candidate_withheld_reason(
             field, unresolved_by_field))

@@ -23,7 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import (catalog, config, db, extract_info, operations_service,
+from mcp_server import (catalog, config, db, extract_info, facts, operations_service,
                         price_sqm)
 
 
@@ -254,6 +254,33 @@ class StaleExtractionTest(_Base):
 
 
 class CandidateBuilderTest(_Base):
+    def test_explicitly_withheld_bound_does_not_revive_the_approved_range(self):
+        self._insert_document()
+        self._price_list()
+        approved = self._fresh_payload()
+        self.assertEqual((approved["size_m2_min"], approved["size_m2_max"]), (90, 120))
+        self._approve(approved)
+
+        db.save_fact_reading({
+            "dev_slug": self.slug, "field_name": "size_m2_min",
+            "action": "withhold", "source_label": "Price sheet",
+            "source_id": "d1", "source_hash": "hash-1",
+            "source_quote": "The quoted measurement is terrace area.",
+            "locator": {"page": 1}, "reading_version": facts.READING_VERSION,
+            "review_input_hash": "reviewed-price-sheet", "evidence_as_of": "2026-11-19",
+        })
+
+        preflight = operations_service.listing_publication_preflight(self.slug)
+        candidate = preflight["mcp_generated"]
+        for field in ("size_m2_min", "size_m2_max"):
+            self.assertIsNone(candidate[field])
+            self.assertIsNone(candidate["structured"][field])
+            self.assertNotIn(field, self._kept(candidate))
+        self.assertEqual(candidate["typed_facts"]["areas"], [])
+        self.assertEqual(candidate["structured"]["price"], approved["structured"]["price"])
+        self.assertEqual(db.get_latest_publication_revision(self.slug, "mcp")["payload"],
+                         approved)
+
     def test_no_approved_revision_returns_the_ordinary_fresh_payload(self):
         self._insert_document()
         self._extract({"price_range": "3,150,000 MXN", "currency": "MXN"})
