@@ -14,6 +14,8 @@ from unittest.mock import patch
 from mcp_server import (catalog, config, db, developer_entity, document_reads as reads,
                         extract_info, improve_drip, llm_chain, price_sqm, sync)
 
+_REAL_LLM_CHAT = llm_chain.chat
+
 _stage_spec = spec_from_file_location(
     "stage_susi_details", Path(__file__).resolve().parents[1] / "scripts/stage_susi_details.py")
 stage = module_from_spec(_stage_spec)
@@ -458,6 +460,57 @@ class DocumentReadTests(unittest.TestCase):
             "SELECT pending_json FROM document_read_requests WHERE content_key=? "
             "AND drive_file_id=?", (reads.key(doc), doc["drive_file_id"])
         ).fetchone()[0])
+
+    def test_timeout_holds_same_bytes_across_drive_id_replay_without_fallback(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        dev = db.get_development("dev")
+        text = self.root / "timeout-source.txt"
+        text.write_text(
+            "A residential project brochure containing source text for a fixture. "
+            "The document describes layouts and shared spaces but gives no verified "
+            "unit count, amenities, delivery date, or price."
+        )
+        original = dict(self.doc("archive-a", "same-bytes", role="brochure"),
+                        text_path=str(text))
+        db.upsert_document(original)
+        provider = llm_chain.Provider(
+            name="fake-provider", base_url="https://fake.invalid/v1",
+            api_key="fake-key", model="fake-model",
+        )
+        backup = llm_chain.Provider(
+            name="unused-backup", base_url="https://backup.invalid/v1",
+            api_key="fake-key", model="backup-model",
+        )
+        with patch.object(sync.catalog, "effective_document_type",
+                          return_value="brochure"), \
+                patch.object(llm_chain, "chat", _REAL_LLM_CHAT), \
+                patch.object(llm_chain, "chain", return_value=[provider, backup]), \
+                patch.object(llm_chain.requests, "post",
+                             side_effect=llm_chain.requests.Timeout("uncertain")) as post:
+            with self.assertRaises(llm_chain.LLMUnavailable):
+                sync.read_new_document(dev, original)
+
+            # A retry discovers the same bytes under another Drive ID. The
+            # committed content reservation must prevent a second paid attempt.
+            alternate = dict(original, drive_file_id="archive-b", drive_name="archive-b")
+            db.upsert_document(alternate)
+            attempted, result = sync.read_new_document(dev, alternate)
+            self.assertFalse(attempted)
+            self.assertIsNone(result)
+
+        self.assertEqual(post.call_count, 1)
+        request = self.conn.execute(
+            "SELECT content_key,dev_slug,drive_file_id,pending_json,applied "
+            "FROM document_read_requests WHERE content_key=?",
+            (reads.key(original),),
+        ).fetchone()
+        self.assertEqual(tuple(request), (reads.key(original), "dev", "archive-a", None, 0))
+        self.assertIsNone(extract_info.get_extraction("dev", "archive-a"))
+        self.assertIsNone(extract_info.get_extraction("dev", "archive-b"))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM extraction_versions"
+        ).fetchone()[0], 0)
 
     def test_sync_applies_interrupted_receipts_without_calls_or_dry_run_writes(self):
         db.insert_development({"slug": "dev", "name": "Fixture"},
