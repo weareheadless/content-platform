@@ -87,6 +87,24 @@ class LooksLikeRealTextTest(unittest.TestCase):
         self.assertIn("technical_specs", extract_info.EXTRACT_TYPES)
 
 
+class AmenityInterpretationTest(unittest.TestCase):
+    def test_rental_pool_is_not_added_when_the_reader_does_not_identify_an_amenity(self):
+        text = ("Owners may enroll their apartment in the Rental Pool program. "
+                "The management team coordinates guest reservations and rental income.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brochure.txt"
+            path.write_text(text, encoding="utf-8")
+            for response in (None, {"amenities": [], "confidence": 0.9}):
+                with self.subTest(response=response), mock.patch.object(
+                    extract_info, "_call_llm_json", return_value=response,
+                ) as reader:
+                    result = extract_info.extract_document_info(
+                        "Example", {"doc_type": "brochure", "text_path": str(path)},
+                    )
+                    reader.assert_called_once()
+                    self.assertEqual(result["amenities"], [])
+
+
 class SourceFactsTest(unittest.TestCase):
     def test_wide_blank_columns_preserve_dimension_matches_and_quotes(self):
         blank = " " * 256

@@ -361,6 +361,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   and overwrites listing type, and the catalog independently reads text for
   dimensions. Keep exact quotes, version/mapping checks and operator precedence;
   migrate demonstrated facts through existing readings, never another parser.
+- **Amenity interpretation (#27).** Removed keyword-generated amenities
+  from both empty and failed narrative reader responses. A match can still
+  surface an excerpt for the LLM or check its answer, not add a claim.
+  A regression based on Bojo’s quoted rental-program phrase produced a
+  swimming pool on both old paths; neither now does. The 158-test isolated
+  extractor/catalog/sync matrix passed. Existing saved readings were not
+  repurchased or rewritten.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.

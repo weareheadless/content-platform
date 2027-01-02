@@ -595,23 +595,6 @@ def _amenity_aware_text(text: str) -> str:
     return joined[:max_chars]
 
 
-def _keyword_amenities(text: str) -> list[str]:
-    """Deterministic amenity extraction via keyword scan (EN/ES).
-
-    Scans the full text for amenity keywords and maps them to canonical
-    categories. Used as a fallback when the LLM returns [] for amenities
-    despite them being present (deepseek-v4-flash is sometimes inconsistent).
-    """
-    low = text.lower()
-    found: list[str] = []
-    for canonical, synonyms in normalize.AMENITY_SYNONYMS.items():
-        for syn in synonyms:
-            if syn in low:
-                found.append(canonical)
-                break
-    return normalize.normalize_amenities(found)
-
-
 # Contexts where an amenity word is NOT evidence of the development itself
 # having it — e.g. a corporate portfolio naming OTHER properties ("Grand
 # Aston Larimar City Golf Hotel & Residences | Punta Cana"), or "views of the
@@ -1287,10 +1270,6 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     )
     result = _call_llm_json(prompt, dev_slug=doc.get("dev_slug"), ref=doc.get("drive_file_id"))
     if result is None:
-        # LLM extraction failed entirely (e.g. repeated truncation). Still
-        # return a minimal record with keyword-derived amenities so the dev
-        # isn't completely empty — better to have partial data than none.
-        kw_amenities = _keyword_amenities(text)
         source_facts = extract_document_facts(text, dev_name)
         return {
             "price_range": None,
@@ -1311,7 +1290,7 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
             "total_units_source": source_facts.get("total_units_source"),
             "completed_projects": source_facts.get("completed_projects", []),
             "developer_experience_years": source_facts.get("developer_experience_years"),
-            "amenities": kw_amenities,
+            "amenities": [],
             "region": None,
             "description": "",
             "delivery": None,
@@ -1399,19 +1378,6 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     # (e.g. "golf" that only appears inside ANOTHER property's hotel name in a
     # corporate portfolio brochure). Never adds, only removes clear noise.
     result["amenities"] = verify_amenities(result["amenities"], text)
-
-    # Deterministic fallback: deepseek-v4-flash is sometimes inconsistent and
-    # returns [] for amenities even when they're clearly in the text. If the
-    # LLM found none but the text contains amenity keywords, fill them in from
-    # a keyword scan so amenities are never lost to model flakiness.
-    if not result["amenities"]:
-        kw_amenities = _keyword_amenities(text)
-        if kw_amenities:
-            result["amenities"] = kw_amenities
-            # Downgrade confidence slightly since amenities came from a
-            # heuristic rather than the LLM.
-            if result.get("confidence") is not None:
-                result["confidence"] = round(result["confidence"] * 0.9, 2)
 
     # Legacy callers can use local text only. Never buy a second reading.
     if not result.get("price_range") and doc_type == "price_list":
