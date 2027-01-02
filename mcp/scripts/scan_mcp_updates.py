@@ -11,6 +11,7 @@ selection, delivery recomputation, job queueing) lives in
 import hashlib
 import json
 import logging
+import shutil
 import sys
 import tempfile
 import time
@@ -207,7 +208,11 @@ def _repair_flat_pdf(doc: dict, meta: dict) -> None:
             return
         text, engine = extractor.extract_text(original, doc_type=doc["doc_type"], local_only=True)
         with fitz.open(str(original)) as pdf:
-            if pdf.page_count < 2 or len(text.rstrip("\f").split("\f")) != pdf.page_count:
+            # pdftotext terminates every page; fitz and local OCR join pages.
+            # Removing all trailing separators would erase blank back covers.
+            if engine == "layout" and shutil.which("pdftotext"):
+                text = text.removesuffix("\f")
+            if pdf.page_count < 2 or len(text.split("\f")) != pdf.page_count:
                 return
         # Repair pagination only. Never replace richer OCR or a differently
         # ordered table with a truncated or rearranged text layer.

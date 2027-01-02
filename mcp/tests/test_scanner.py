@@ -560,6 +560,7 @@ class ScannerVerdictIdentityTest(unittest.TestCase):
         with fitz.open() as pdf:
             for line in ("First page", "Second page"):
                 pdf.new_page().insert_text((72, 72), line)
+            pdf.new_page()  # A blank back cover still counts as a page.
             original = pdf.tobytes()
             pdf.set_metadata({"title": "derivative"})
             pdf.save(media)
