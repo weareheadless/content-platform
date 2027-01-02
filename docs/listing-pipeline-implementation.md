@@ -319,6 +319,15 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   Beh Keech’s exact sheet p.1 corroborates 59.47–80.50 m² as the
   interior range of its listed sample, not as current availability.
   The adjacent total and promotional price columns are separate.
+- **Petrus and Costera, pins 1824 and 1793 (#27).** Petrus’s exact list
+  gives 43.65 m² total for unit 205 (36.65 m² interior, p.3)
+  and 136.00 m² total for the sold penthouse (120.00 m² interior, p.8).
+  Costera’s exact sheet p.2 gives 25.83 m² interior for studio 104
+  and 66.92 m² total for apartment 106 (61.24 m² interior).
+  Costera’s legacy readings lack their own source hash; the sheet
+  independently matches the frozen manifest. Both mixed or mis-scoped
+  ranges stayed omitted on two isolated replays. Price, media, published
+  history and both ledgers were unchanged.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
