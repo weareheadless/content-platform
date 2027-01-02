@@ -24,6 +24,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
@@ -330,56 +332,66 @@ def _luna_usage(reply):
                       + cached * hit + out * output) / 1e6
 
 
+_LUNA_OAUTH = Provider("chatgpt-oauth", "", "", "gpt-6-luna")
+_STAGE1_OAUTH_PURPOSES = ("document_facts", "price_list", "document")
+
+
 def luna_text(messages, *, purpose, dev_slug, ref, before_send):
-    """One metered Responses call. No provider rotation or transport retries."""
+    """Send one text prompt through the CLI's existing ChatGPT login."""
     from . import db
-    gateway = _read_env(os.getenv("LLM_GATEWAY_FILE", DEFAULT_GATEWAY_FILE))
-    url = gateway.get("AI_GATEWAY_URL", "").rstrip("/")
-    token = gateway.get("AI_GATEWAY_TOKEN", "").strip()
-    key = os.getenv("OPENAI_API_KEY", "").strip()
-    if not key or not token or not url.startswith("https://gateway.ai.cloudflare.com/"):
-        raise LLMUnavailable("OpenAI key and AI Gateway required; no request sent")
-    headers = {"Authorization": f"Bearer {key}", "cf-aig-authorization": f"Bearer {token}",
-               "User-Agent": USER_AGENT, "Content-Type": "application/json",
-               "cf-aig-collect-log": "false", "cf-aig-request-timeout": "900000",
-               "cf-aig-skip-cache": "true"}
-    model = "gpt-6-luna"
-    body = {"model": model, "input": messages, "store": False, "service_tier": "default",
-            "instructions": "Respond in raw JSON only, without Markdown."}
-    attempt = dict(provider="openai-api", model=model, purpose=purpose,
-                   dev_slug=dev_slug, ref=ref, list_cost=None)
-    before_send()
-    try:
-        with requests.Session() as client:
-            client.trust_env = False
-            result = client.post(url + "/openai/responses", json=body, headers=headers,
-                                 allow_redirects=False, timeout=(10, 900))
-        if result.status_code != 200:
-            raise LLMUnavailable(f"HTTP {result.status_code}")
-        reply = result.json()
-        inp, out, cost = _luna_usage(reply)
-        attempt.update(prompt_tokens=inp, completion_tokens=out, list_cost=cost)
-        if reply.get("model") != model:
-            raise LLMUnavailable("unexpected response model")
-        if reply.get("status") != "completed":
-            raise LLMUnavailable("provider truncated completion")
-        answer = "".join(part["text"] for item in reply["output"]
-                         if item.get("type") == "message" and item.get("role") == "assistant"
-                         for part in item["content"] if part.get("type") == "output_text").strip()
-        if not answer:
-            raise LLMUnavailable("empty answer")
-    except (LLMUnavailable, requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
-        error = str(exc) if isinstance(exc, LLMUnavailable) else type(exc).__name__
-        attempt.update(ok=0, error=error)
-        raise LLMUnavailable(f"Luna: {error}; no fallback") from None
-    finally:
-        with _PROCESS_SPEND_LOCK:
-            _PROCESS_SPEND["cost"] += attempt["list_cost"] or 0
-            _PROCESS_SPEND["calls"] += 1
-            if attempt["list_cost"] is None:
+
+    if (not isinstance(messages, (list, tuple)) or len(messages) != 1
+            or not isinstance(messages[0], dict)
+            or set(messages[0]) != {"role", "content"}
+            or messages[0]["role"] != "user"
+            or not isinstance(messages[0]["content"], str)
+            or not messages[0]["content"].strip()):
+        raise LLMUnavailable("Luna OAuth requires one nonempty user text message")
+
+    env = {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "CODEX_HOME")
+           if key in os.environ}
+    with tempfile.TemporaryDirectory(prefix="luna-oauth-") as cwd:
+        options = dict(cwd=cwd, env=env, capture_output=True, encoding="utf-8",
+                       errors="replace", shell=False)
+        try:
+            status = subprocess.run(["codex", "login", "status"],
+                                    stdin=subprocess.DEVNULL, **options)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise LLMUnavailable("Luna OAuth login check failed; no request sent") from None
+        if (status.returncode != 0 or not any(
+                line.strip() == "Logged in using ChatGPT"
+                for line in (status.stdout + "\n" + status.stderr).splitlines())):
+            raise LLMUnavailable("Luna requires ChatGPT OAuth login; no request sent")
+
+        output = Path(cwd) / "answer"
+        command = ["codex", "exec", "--ignore-user-config", "--ephemeral",
+                   "--skip-git-repo-check", "-s", "read-only", "-m", _LUNA_OAUTH.model,
+                   "-c", 'model_provider="openai"', "-o", str(output), "-"]
+        prompt = "No tools. Return only raw JSON, without Markdown.\n\n" + messages[0]["content"]
+        before_send()
+        error = "interrupted OAuth command"
+        try:
+            result = subprocess.run(command, input=prompt, **options)
+            if result.returncode != 0:
+                error = "OAuth command failed"
+            else:
+                answer = output.read_text(encoding="utf-8").strip() if output.is_file() else ""
+                error = None if answer else "empty answer"
+        except (OSError, subprocess.SubprocessError, ValueError):
+            error = "OAuth command or answer read failed"
+        finally:
+            with _PROCESS_SPEND_LOCK:
+                _PROCESS_SPEND["calls"] += 1
                 _PROCESS_SPEND["unpriced"] += 1
-        db.record_model_call(**attempt)
-    return answer, "openai/" + model
+            # Keep accounting failures visible to callers holding durable
+            # reservations. OAuth supplies no reliable usage or dollar cost.
+            db.record_model_call(provider=_LUNA_OAUTH.name, model=_LUNA_OAUTH.model,
+                                 purpose=purpose, dev_slug=dev_slug, ref=ref,
+                                 list_cost=None, prompt_tokens=None, completion_tokens=None,
+                                 ok=int(error is None), error=error)
+        if error is not None:
+            raise LLMUnavailable(f"Luna: {error}; no fallback")
+    return answer, "openai/" + _LUNA_OAUTH.model
 
 
 def _completion(response):
@@ -432,6 +444,13 @@ def chat(
     caller's `max_tokens` / `max_completion_tokens` is therefore dropped here,
     and a potentially billed completion ends the request, even if unusable.
     """
+    if os.getenv("MCP_STAGE1_OAUTH") == "1" and purpose in _STAGE1_OAUTH_PURPOSES:
+        answer, model = luna_text(messages, purpose=purpose, dev_slug=dev_slug, ref=ref,
+                                  before_send=lambda: None)
+        return {"model": model, "choices": [{
+            "message": {"role": "assistant", "content": answer}, "finish_reason": "stop",
+        }]}, _LUNA_OAUTH
+
     candidates = list(providers) if providers is not None else chain()
     text_only = all(
         part.get("type") == "text"

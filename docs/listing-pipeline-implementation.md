@@ -13,6 +13,29 @@ paths. Use a private database copy for replay and fake providers for tests.
 Keep the live catalog read-only. This plan authorizes no purchases, live jobs,
 schema changes, consumer writes, publication, restart or merge. Wix stays held.
 
+### Whole-path verification
+
+On a private catalog, enable `MCP_STAGE1_OAUTH=1` to exercise the normal
+scanner's text document readers through the existing Codex ChatGPT login.
+The validation route has no API-key fallback, does not infer OAuth costs,
+and holds unsupported inputs. Keep production routing and jobs untouched.
+
+January 2: a new disposable development passed the scanner, receipt,
+generated/effective preflight and private materialization flow. Two Luna
+OAuth calls covered a new brochure and price PDF; both receipts applied.
+Two bilingual details and the MXN 2,400,000 list, 2,100,000 cash promotion and
+2,300,000 financing total survived. Preflight had no blockers. Unchanged
+replay made no calls, changed no receipts and wrote no publication revisions.
+This proves the fresh path with controlled originals, not the price benchmark.
+
+The separate real-source Magia proof passed twice through the same scanner
+entry and private preflight, using the protected existing brochure reading:
+USD 319,000, 13 bilingual details, and 30 photos reproduced exactly from
+the Drive originals. No new request. Both 78-record cohorts retained 833
+original-page citations and matched their effective materializations. These
+checks establish pipeline behavior; the fixed pricing benchmark remains a
+separate open acceptance gate.
+
 ### Saved-evidence recovery — #27
 
 January 1 floor-plan check: all 293 rows matched 288 distinct original

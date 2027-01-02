@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,45 @@ spec = importlib.util.spec_from_file_location(
     "stage_susi_details", Path(__file__).resolve().parents[1] / "scripts/stage_susi_details.py")
 stage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stage)
+
+USER_TEXT = [{"role": "user", "content": "Extract facts"}]
+
+
+class OAuthChatTest(unittest.TestCase):
+    def test_opt_in_chat_bypasses_provider_resolution_only_for_stage1_purposes(self):
+        llm = stage.llm_chain
+        with patch.dict(os.environ, MCP_STAGE1_OAUTH="1"), \
+                patch.object(llm, "chain", return_value=[]) as chain, \
+                patch.object(llm, "luna_text", return_value=("{}", "openai/gpt-6-luna")) as transport:
+            for purpose in ("document_facts", "price_list", "document"):
+                reply, provider = llm.chat(messages=USER_TEXT, purpose=purpose, dev_slug="test", ref="ref")
+                self.assertEqual(reply["choices"][0], {
+                    "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"})
+                self.assertEqual((provider.name, provider.model, provider.api_key),
+                                 ("chatgpt-oauth", "gpt-6-luna", ""))
+                self.assertEqual(transport.call_args.kwargs["purpose"], purpose)
+                self.assertEqual(transport.call_args.kwargs["ref"], "ref")
+            chain.assert_not_called()
+            with self.assertRaisesRegex(llm.LLMUnavailable, "no LLM provider"):
+                llm.chat(messages=USER_TEXT, purpose="unrelated")
+            with patch.dict(os.environ, MCP_STAGE1_OAUTH="0"):
+                with self.assertRaisesRegex(llm.LLMUnavailable, "no LLM provider"):
+                    llm.chat(messages=USER_TEXT, purpose="document_facts")
+            self.assertEqual(chain.call_count, 2)
+            self.assertEqual(transport.call_count, 3)
+
+    def test_opt_in_rejects_unsupported_content_without_resolving_providers(self):
+        llm = stage.llm_chain
+        with patch.dict(os.environ, MCP_STAGE1_OAUTH="1"), \
+                patch.object(llm, "chain") as chain, patch.object(llm.subprocess, "run") as cli:
+            for messages in ([], USER_TEXT * 2, [{"role": "system", "content": "facts"}],
+                             [{"role": "user", "content": " "}],
+                             [{"role": "user", "content": [{"type": "image_url"}]}]):
+                with self.subTest(messages=messages), self.assertRaisesRegex(
+                        llm.LLMUnavailable, "one nonempty user text message"):
+                    llm.chat(messages=messages, purpose="document")
+            chain.assert_not_called()
+            cli.assert_not_called()
 
 
 class RecoveryTest(unittest.TestCase):
@@ -54,21 +94,23 @@ class RecoveryTest(unittest.TestCase):
         self.conn.execute("INSERT INTO model_calls(ref,provider,ok,list_cost) VALUES(?,'commandcode',0,0)", (key,))
         with self.assertRaises(stage.MissingReading):
             stage.completion(*args, [])
-        self.client.post.assert_not_called()
+        self.cli.assert_not_called()
 
     def test_pending_is_durable_before_transmission_and_survives_interruption(self):
         pending = stage.READ_CACHE / "luna.pending"
-        key = stage.digest(["example", "susi_detail_write", []])
-        def interrupt(*args, **kwargs):
+        key = stage.digest(["example", "susi_detail_write", USER_TEXT])
+        def interrupt(command, **kwargs):
+            if command[1] == "login":
+                return self.login
             self.assertEqual(pending.read_text(), key)
             self.assertEqual(sync.call_count, 2)
             raise KeyboardInterrupt
-        self.client.post.side_effect = interrupt
+        self.cli.side_effect = interrupt
         with patch.object(os, "fsync", wraps=os.fsync) as sync, self.assertRaises(KeyboardInterrupt):
-            stage.completion(self.root, self.conn, "example", "susi_detail_write", [])
+            stage.completion(self.root, self.conn, "example", "susi_detail_write", USER_TEXT)
         with self.assertRaises(stage.BudgetStop):
             stage.completion(self.root, self.conn, "other", "susi_detail_read", [], "abc")
-        self.client.post.assert_called_once()
+        self.assertEqual(self.cli.call_count, 2)
 
     def test_luna_uses_cached_version_without_deepseek(self):
         with patch.object(stage.llm_chain, "luna_text", return_value=("{}", "openai/gpt-6-luna")) as call:
@@ -77,39 +119,50 @@ class RecoveryTest(unittest.TestCase):
                                                  [], "abc"), "{}")
             call.assert_called_once()
 
-    def test_missing_key_stops_before_reservation(self):
-        with patch.dict(os.environ, OPENAI_API_KEY=""):
-            with self.assertRaises(stage.llm_chain.LLMUnavailable):
-                stage.completion(self.root, self.conn, "example", "read", [], "abc")
-            self.client.post.assert_not_called()
-            self.assertFalse(list(stage.READ_CACHE.glob("*.requested")))
+    def test_api_key_login_stops_before_reservation(self):
+        self.login.stderr = "Logged in using an API key"
+        with self.assertRaisesRegex(stage.llm_chain.LLMUnavailable, "requires ChatGPT OAuth"):
+            stage.completion(self.root, self.conn, "example", "read", USER_TEXT, "abc")
+        self.cli.assert_called_once()
+        self.log.assert_not_called()
+        self.assertFalse(list(stage.READ_CACHE.glob("*.requested")))
 
-    def test_api_accounts_for_cached_input_and_reasoning_without_caps(self):
-        def send(url, **kwargs):
+    def test_oauth_isolated_exec_after_reservation_with_unknown_cost(self):
+        def send(command, **kwargs):
+            self.assertEqual(kwargs["env"], {"HOME": "/home/fake", "PATH": "/bin",
+                                             "LANG": "C", "CODEX_HOME": "/fake/codex"})
+            self.assertFalse(kwargs["shell"])
+            self.assertEqual(list(Path(kwargs["cwd"]).iterdir()), [])
+            if command[1] == "login":
+                self.assertFalse(list(stage.READ_CACHE.glob("*.requested")))
+                return self.login
             self.assertTrue(list(stage.READ_CACHE.glob("content-*.requested")))
-            self.assertEqual(url, "https://gateway.ai.cloudflare.com/test/openai/responses")
-            self.assertFalse(kwargs["allow_redirects"])
-            self.assertFalse(self.client.trust_env)
-            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test")
-            self.assertEqual(kwargs["headers"]["cf-aig-authorization"], "Bearer gateway")
-            self.assertFalse(set(kwargs["json"]) & (stage.llm_chain.OUTPUT_CAP_KEYS | {"reasoning", "temperature"}))
-            return self.client.post.return_value
-        self.client.post.side_effect = send
-        self.assertEqual(stage.completion(self.root, self.conn, "example", "read", [], "abc"), "{}")
-        self.assertEqual(self.client.post.call_count, 1)
-        self.assertAlmostEqual(self.log.call_args.kwargs["list_cost"], .000141)
-        self.assertEqual(self.log.call_args.kwargs["provider"], "openai-api")
+            self.assertEqual(command, ["codex", "exec", "--ignore-user-config", "--ephemeral",
+                                       "--skip-git-repo-check", "-s", "read-only", "-m", "gpt-6-luna",
+                                       "-c", 'model_provider="openai"', "-o",
+                                       str(Path(kwargs["cwd"]) / "answer"), "-"])
+            self.assertTrue(kwargs["input"].endswith("\n\nExtract facts"))
+            return self.fake_cli(command, **kwargs)
+        self.cli.side_effect = send
+        with patch.dict(os.environ, {"HOME": "/home/fake", "PATH": "/bin", "LANG": "C",
+                                     "CODEX_HOME": "/fake/codex", "OPENAI_API_KEY": "not passed",
+                                     "AI_GATEWAY_TOKEN": "not passed"}, clear=True):
+            self.assertEqual(stage.completion(self.root, self.conn, "example", "read", USER_TEXT, "abc"), "{}")
+        self.assertEqual(self.cli.call_count, 2)
+        self.assertFalse(Path(self.cli.call_args.kwargs["cwd"]).exists())
+        self.log.assert_called_once()
+        self.assertIsNone(self.log.call_args.kwargs["list_cost"])
+        self.assertEqual(self.log.call_args.kwargs["provider"], "chatgpt-oauth")
 
     def test_unpriced_answer_is_saved_then_stops_spending(self):
-        self.reply.pop("usage")
         self.log.side_effect = lambda **kw: self.conn.execute(
             "INSERT INTO model_calls VALUES(date('now'),1,?,?,NULL,NULL)", (kw["list_cost"], kw["ref"]))
         with self.assertRaises(stage.BudgetStop):
-            stage.completion(self.root, self.conn, "example", "read", [], "abc")
+            stage.completion(self.root, self.conn, "example", "read", USER_TEXT, "abc")
         self.assertEqual(stage.completion(self.root, self.conn, "example", "read", [], "abc"), "{}")
         with self.assertRaises(stage.BudgetStop):
             stage.completion(self.root, self.conn, "example", "read", [], "different")
-        self.client.post.assert_called_once()
+        self.assertEqual(self.cli.call_count, 2)
 
     def test_cache_writes_long_context_and_inconsistent_usage(self):
         usage = self.reply["usage"]
@@ -132,12 +185,12 @@ class RecoveryTest(unittest.TestCase):
     def test_accounting_failure_blocks_other_work_and_editorial_repurchase(self):
         self.log.side_effect = sqlite3.OperationalError("disk full")
         with self.assertRaises(sqlite3.OperationalError):
-            stage.completion(self.root, self.conn, "example", "susi_detail_revise", [])
+            stage.completion(self.root, self.conn, "example", "susi_detail_revise", USER_TEXT)
         with self.assertRaises(stage.MissingReading):
-            stage.completion(self.root / "other", self.conn, "example", "susi_detail_revise", [])
+            stage.completion(self.root / "other", self.conn, "example", "susi_detail_revise", USER_TEXT)
         with self.assertRaises(stage.BudgetStop):
             stage.completion(self.root, self.conn, "example", "susi_detail_recheck", [])
-        self.client.post.assert_called_once()
+        self.assertEqual(self.cli.call_count, 2)
 
     def test_separate_reader_sees_committed_empty_answers_and_stops_mid_listing(self):
         path = self.root / "snapshot.db"
@@ -146,16 +199,14 @@ class RecoveryTest(unittest.TestCase):
         self.conn.backup(writer)
         reader = stage.susi_preview.open_readonly_db(path)
         self.addCleanup(reader.close)
-        def record(**kw):
-            with writer:
-                writer.execute("INSERT INTO model_calls VALUES(date('now'),0,?,?,?,?)",
-                               (kw["list_cost"], kw["ref"], kw["error"], kw["completion_tokens"]))
-        self.log.side_effect = record
-        self.reply["output"] = []
-        for version, error in (("1", stage.EmptyAnswer), ("2", stage.BudgetStop), ("3", stage.BudgetStop)):
-            with self.assertRaises(error):
-                stage.completion(self.root, reader, "example", "susi_detail_read", [], version)
-        self.assertEqual(self.client.post.call_count, 2)
+        with writer:
+            for version in ("1", "2"):
+                ref = stage.digest(["example", "susi_detail_read", version])
+                writer.execute("INSERT INTO model_calls VALUES(date('now'),0,.01,?,'empty answer',10)", (ref,))
+        self.assertTrue(stage.empty_answer(reader, ref))
+        with self.assertRaises(stage.BudgetStop):
+            stage.check_budget(reader)
+        self.cli.assert_not_called()
 
     def test_revision_budget_stop_does_not_mark_revision_complete(self):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -172,15 +223,16 @@ class RecoveryTest(unittest.TestCase):
             self.assertFalse(stage.run(self.root, revise_held=True))
         self.assertFalse(list(self.root.glob("*-revised-*")))
 
-    def test_incomplete_answer_is_charged_and_never_retried(self):
-        self.reply["status"] = "incomplete"
-        with self.assertRaises(stage.llm_chain.LLMUnavailable):
-            stage.completion(self.root, self.conn, "example", "read", [], "abc")
+    def test_failed_command_is_scrubbed_and_never_retried(self):
+        self.cli.side_effect = [self.login, subprocess.CompletedProcess([], 1, "private", "secret")]
+        with self.assertRaisesRegex(stage.llm_chain.LLMUnavailable, r"^Luna: OAuth command failed; no fallback$"):
+            stage.completion(self.root, self.conn, "example", "read", USER_TEXT, "abc")
         self.assertEqual(self.log.call_args.kwargs["ok"], 0)
-        self.assertAlmostEqual(self.log.call_args.kwargs["list_cost"], .000141)
+        self.assertIsNone(self.log.call_args.kwargs["list_cost"])
+        self.assertEqual(self.log.call_args.kwargs["error"], "OAuth command failed")
         with self.assertRaises(stage.MissingReading):
             stage.completion(self.root, self.conn, "example", "read", [], "abc")
-        self.client.post.assert_called_once()
+        self.assertEqual(self.cli.call_count, 2)
 
     def test_lost_or_interrupted_read_never_buys_a_replacement(self):
         key = stage.digest(["example", "read", "v1"])
@@ -302,6 +354,12 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(verify.verify(doc, self.root, lambda *_: None), "cached")
             self.assertEqual(calls.call_count, 16)
 
+    def fake_cli(self, command, **kwargs):
+        if command[1] == "login":
+            return self.login
+        Path(command[command.index("-o") + 1]).write_text("{}", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "not the answer", "")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -316,20 +374,16 @@ class RecoveryTest(unittest.TestCase):
         self.conn.execute("CREATE TABLE documents(dev_slug,md5)")
         mocks = ExitStack()
         self.addCleanup(mocks.close)
-        mocks.enter_context(patch.dict(os.environ, OPENAI_API_KEY="test"))
-        mocks.enter_context(patch.object(stage.llm_chain, "_read_env", return_value={
-            "AI_GATEWAY_URL": "https://gateway.ai.cloudflare.com/test", "AI_GATEWAY_TOKEN": "gateway"}))
         mocks.enter_context(patch.dict(stage.llm_chain._PROCESS_SPEND))
         self.log = mocks.enter_context(patch("mcp_server.db.record_model_call"))
-        session = mocks.enter_context(patch.object(stage.llm_chain.requests, "Session"))
-        self.client = session.return_value.__enter__.return_value
-        self.client.post.return_value.status_code = 200
+        self.login = subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT\n")
+        self.cli = mocks.enter_context(patch.object(stage.llm_chain.subprocess, "run",
+                                                  side_effect=self.fake_cli))
         self.reply = dict(model="gpt-6-luna", status="completed",
                           usage=dict(input_tokens=1000, input_tokens_details=dict(cached_tokens=100),
                                      output_tokens=100, output_tokens_details=dict(reasoning_tokens=90)),
                           output=[dict(type="reasoning"), dict(type="message", role="assistant",
                                   content=[dict(type="output_text", text="{}")])])
-        self.client.post.return_value.json.return_value = self.reply
         guard = patch.object(stage.llm_chain, "chat", side_effect=AssertionError("live call"))
         guard.start()
         self.addCleanup(guard.stop)
@@ -346,7 +400,7 @@ class RecoveryTest(unittest.TestCase):
         self.conn.execute("INSERT INTO model_calls VALUES(date('now'),0,.02,?,'empty answer',32768)", (key,))
         with self.assertRaises(stage.EmptyAnswer):
             stage.completion(self.root, self.conn, "example", "read", [], "version")
-        self.client.post.assert_not_called()
+        self.cli.assert_not_called()
 
     def test_cached_reading_survives_prompt_changes(self):
         key = stage.digest(["example", "read", "version"])
@@ -369,7 +423,7 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaises(stage.MissingReading):
             stage.completion(self.root, self.conn, "example", purpose, [], "version",
                              source=dict(source, kind="technical_specs"))
-        self.client.post.assert_not_called()
+        self.cli.assert_not_called()
 
     def linked_item(self):
         self.conn.execute("CREATE TABLE wix_links(item_id,dev_slug,collection_id,link_state,site_id)")
@@ -382,9 +436,9 @@ class RecoveryTest(unittest.TestCase):
         self.conn.execute("INSERT INTO model_calls VALUES(date('now'),1,2.1,'other',NULL,1)")
         self.conn.commit()
         for _ in range(2):
-            stage.completion(self.root, self.conn, "example", "susi_detail_read", [], "abc",
+            stage.completion(self.root, self.conn, "example", "susi_detail_read", USER_TEXT, "abc",
                              owner_approved=True)
-        self.client.post.assert_called_once()
+        self.assertEqual(self.cli.call_count, 2)
         with self.assertRaises(stage.BudgetStop):
             stage.check_budget(self.conn)
         (stage.READ_CACHE / "luna.pending").touch()

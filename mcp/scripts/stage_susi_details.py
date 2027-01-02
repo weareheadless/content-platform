@@ -37,7 +37,7 @@ def empty_answer(conn, key):
     return conn.execute(
         """SELECT 1 FROM model_calls WHERE ref=? AND ok=0
            AND error IN ('empty answer','provider truncated completion')
-           AND (completion_tokens>0 OR provider='openai-api') LIMIT 1""", (key,)
+           AND (completion_tokens>0 OR provider IN ('openai-api','chatgpt-oauth')) LIMIT 1""", (key,)
     ).fetchone() is not None
 
 
@@ -75,7 +75,8 @@ def check_budget(conn, *, owner_approved=False):
         raise BudgetStop("Interrupted Luna accounting; reconcile luna.pending before spending")
     spent, unknown = conn.execute(
         """SELECT coalesce(sum(list_cost),0),
-                  count(*) FILTER (WHERE list_cost IS NULL AND (ok OR provider='openai-api'))
+                  count(*) FILTER (WHERE list_cost IS NULL
+                                   AND (ok OR provider IN ('openai-api','chatgpt-oauth')))
            FROM model_calls WHERE called_at>=date('now','-1 day')
              AND called_at<date('now','+2 days') AND date(called_at)=date('now')""").fetchone()
     # The remaining $0.20 covers a full-length Luna response without imposing
@@ -83,7 +84,7 @@ def check_budget(conn, *, owner_approved=False):
     if not owner_approved and (unknown or spent >= 1.80):
         raise BudgetStop(f"${spent:.4f} recorded today, {unknown} unpriced calls")
     last = conn.execute(
-        """SELECT error FROM model_calls WHERE provider='openai-api'
+        """SELECT error FROM model_calls WHERE provider IN ('openai-api','chatgpt-oauth')
            AND purpose LIKE 'susi_detail_%' ORDER BY rowid DESC LIMIT 2""").fetchall()
     if len(last) == 2 and all(r[0] in ("empty answer", "provider truncated completion") for r in last):
         raise BudgetStop("Stopped after consecutive empty or truncated Luna answers")
