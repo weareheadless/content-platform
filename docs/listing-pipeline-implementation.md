@@ -328,6 +328,16 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   independently matches the frozen manifest. Both mixed or mis-scoped
   ranges stayed omitted on two isolated replays. Price, media, published
   history and both ledgers were unchanged.
+- **Acacia and Alux 33, pins 1770 and 1776 (#27).** Both originals
+  match the frozen manifest independently of the hashless legacy readings.
+  Acacia’s sheet prints July 21, 2025 despite its filename. On p.2,
+  Finch 303 and Oriol Plus 230 have 70 and 130 m² total but 62 and
+  119 m² interior; p.3 lists a 143 m² interior / 260 m² total penthouse.
+  Alux’s brochure p.6 prints 48.48 m² beside 53.54 for Fuego and Agua;
+  pp.7–8 print 107.08 m² for two- and three-bedroom models. The brochure
+  does not label these as interior areas or establish current availability.
+  Two isolated reader/preflight passes omitted each unsupported interior
+  range without changing prices, galleries, blockers, history or ledgers.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
