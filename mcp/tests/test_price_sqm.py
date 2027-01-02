@@ -452,6 +452,23 @@ class ResolveCurrencyTest(_WithTempDb):
         self.assertEqual(len(duplicate["groups"]), 1)
         self.assertEqual(duplicate["price"]["min_price"], 5_000_000)
 
+        # Re-uploading an unchanged printed list must not win a same-day
+        # tie over an intervening suppression from another source.
+        self._conn.execute("UPDATE documents SET modified_time='2026-12-01' "
+                           "WHERE drive_file_id='copy-b'")
+        self._conn.execute(
+            """INSERT INTO documents (dev_slug, drive_file_id, doc_type, md5,
+                                      created_at, modified_time, drive_name)
+               VALUES ('aak','held','price_list','distinct','2026-11-20',
+                       '2026-11-20','held.pdf')""")
+        self._conn.commit()
+        db.upsert_price_sqm(
+            "aak", "held", "MXN", {}, source_md5="distinct",
+            type_ranges_json=json.dumps(dict(envelope, status_needs_image=True)))
+        held = price_sqm.current_prices("aak")
+        self.assertTrue(held["blocked"])
+        self.assertFalse(held["price"])
+
 
 class ExtractPriceDataTest(_WithTempDb):
     """The simple pipeline: one LLM call answers all price questions."""

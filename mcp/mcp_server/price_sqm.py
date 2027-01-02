@@ -999,6 +999,7 @@ def _price_candidates(dev_slug: str, today: date, conn=None) -> list[dict]:
         digest = candidate["row"].get("document_md5")
         if digest:
             copies.setdefault(digest, []).append(candidate)
+    redundant = set()
     for group in copies.values():
         if len(group) < 2 or not any(c["priced"] or c["units"] for c in group):
             continue
@@ -1006,7 +1007,12 @@ def _price_candidates(dev_slug: str, today: date, conn=None) -> list[dict]:
         if any(_copy_reading(c) != first for c in group[1:]):
             for c in group:
                 c["suppressed"] = c["suppressed"] or "Conflicting readings of identical source bytes"
-    return candidates
+        else:
+            # Keep the original evidence and its date together. A re-upload
+            # cannot refresh a notice or outrank a newer inventory update.
+            original = min(group, key=lambda c: (c["sort_key"], c["drive_file_id"]))
+            redundant.update(c["drive_file_id"] for c in group if c is not original)
+    return [c for c in candidates if c["drive_file_id"] not in redundant]
 
 
 def _served_candidates(dev_slug: str, today: date,

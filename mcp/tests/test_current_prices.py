@@ -218,6 +218,84 @@ class NewestListWinsTest(_WithDb):
         self.assertEqual(served["groups"][0]["date_basis"], "drive_modified")
         self.assertEqual(served["as_of"], "2026-11-01")
 
+    def test_reupload_copy_does_not_make_old_bytes_newer_than_a_valid_list(self):
+        self._row("original", self._envelope(as_of=None),
+                  created_at="2026-10-01 00:00:00",
+                  modified_time="2026-10-01T00:00:00Z")
+        self._row("reupload", self._envelope(
+            as_of=None,
+            types={"2_bed": self._type(500_000, 600_000, 100, 120)}),
+            created_at="2026-12-01 00:00:00",
+            modified_time="2026-12-01T00:00:00Z")
+        self._row("november", self._envelope(
+            as_of="2026-11-15",
+            types={"2_bed": self._type(700_000, 800_000, 100, 120)}),
+            created_at="2026-11-15 00:00:00",
+            modified_time="2026-11-15T00:00:00Z")
+        self._conn.execute(
+            "UPDATE documents SET md5='same-current-bytes' "
+            "WHERE drive_file_id IN ('original','reupload')"
+        )
+        self._conn.execute(
+            "UPDATE price_sqm SET source_md5='same-current-bytes' "
+            "WHERE drive_file_id IN ('original','reupload')"
+        )
+        self._conn.commit()
+
+        served = self._served()
+        self.assertEqual(served["groups"][0]["source"]["drive_file_id"], "november")
+        self.assertEqual(served["price"]["min_price"], 700_000)
+        self.assertEqual(served["as_of"], "2026-11-15")
+
+    def test_identical_undated_copies_keep_original_date_and_stale_notice(self):
+        self._row("original", self._envelope(as_of=None),
+                  created_at="2026-10-01 00:00:00",
+                  modified_time="2026-10-01T00:00:00Z")
+        self._row("reupload", self._envelope(as_of=None),
+                  created_at="2026-12-01 00:00:00",
+                  modified_time="2026-12-01T00:00:00Z")
+        self._conn.execute(
+            "UPDATE documents SET md5='same-current-bytes' "
+            "WHERE drive_file_id IN ('original','reupload')"
+        )
+        self._conn.execute(
+            "UPDATE price_sqm SET source_md5='same-current-bytes' "
+            "WHERE drive_file_id IN ('original','reupload')"
+        )
+        self._conn.commit()
+
+        today = date(2027, 1, 5)
+        served = self._served(today=today)
+        self.assertEqual(served["groups"][0]["date_basis"], "drive_modified")
+        self.assertEqual(served["as_of"], "2026-10-01")
+        self.assertTrue(served["stale"])
+        self.assertEqual(served["groups"][0]["notice"], {
+            "en": "Prices as of 2026-10-01; may have changed",
+            "es": "Precios a 2026-10-01; pueden haber cambiado",
+        })
+
+    def test_identical_copies_do_not_replace_the_printed_date(self):
+        self._row("original", self._envelope(as_of="2026-11-10"),
+                  created_at="2026-10-01 00:00:00",
+                  modified_time="2026-10-01T00:00:00Z")
+        self._row("reupload", self._envelope(as_of="2026-11-10"),
+                  created_at="2026-12-01 00:00:00",
+                  modified_time="2026-12-01T00:00:00Z")
+        self._conn.execute(
+            "UPDATE documents SET md5='same-current-bytes' "
+            "WHERE drive_file_id IN ('original','reupload')"
+        )
+        self._conn.execute(
+            "UPDATE price_sqm SET source_md5='same-current-bytes' "
+            "WHERE drive_file_id IN ('original','reupload')"
+        )
+        self._conn.commit()
+
+        served = self._served()
+        self.assertEqual(served["as_of"], "2026-11-10")
+        self.assertEqual(served["groups"][0]["date_basis"], "printed")
+        self.assertFalse(served["stale"])
+
     def test_first_appearance_when_drive_gives_no_date(self):
         self._row("undated", self._envelope(as_of=None),
                   created_at="2026-11-01 00:00:00", modified_time=None)
