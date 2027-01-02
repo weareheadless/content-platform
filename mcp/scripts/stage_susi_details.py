@@ -9,7 +9,7 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 
-from mcp_server import (catalog, classifier, config, document_reads, drip_job, extract_info, freshness, llm_chain, site_text,
+from mcp_server import (catalog, classifier, config, db, document_reads, drip_job, extract_info, freshness, llm_chain, site_text,
                         susi_preview, susi_validate)
 
 READ_CACHE = config.DATA_DIR / "reports" / "susi-readings"
@@ -89,28 +89,49 @@ def check_budget(conn, *, owner_approved=False):
         raise BudgetStop("Stopped after consecutive empty or truncated Luna answers")
 
 
-def saved_document_evidence(roots, slug, source):
+def saved_document_evidence(roots, slug, source, *, records=None, revision=None):
     """Recover legacy detail answers only from results with an explicit source role."""
     fields = ("drive_file_id", "md5", "kind")
     identity = tuple(source.get(key) for key in fields)
     candidates = set()
-    for directory in roots:
-        for path in directory.glob("result-*.json"):
-            record = json.loads(path.read_text())
-            if record.get("slug") != slug:
+    if records is None:
+        records = (json.loads(path.read_text()) for directory in roots
+                   for path in directory.glob("result-*.json"))
+    for record in records:
+        if record.get("slug") != slug:
+            continue
+        rows = record.get("sources") or []
+        keep = record.get("keep")
+        if revision is not None:
+            total = sum(len(row.get("details") or []) for row in rows)
+            if (not isinstance(keep, list) or not keep
+                    or any(type(i) is not int or not 0 <= i < total for i in keep)
+                    or len(set(keep)) != len(keep)
+                    or ("selection" in record and (not isinstance(record["selection"], dict)
+                        or record["selection"].get("concerns") != []
+                        or record["selection"].get("keep") != keep))):
+                if any(tuple(row.get(key) for key in fields) == identity for row in rows):
+                    raise MissingReading(f"{slug}: unresolved scope selection")
                 continue
-            for row in record.get("sources") or []:
-                if (tuple(row.get(key) for key in fields) == identity
-                        and isinstance(row.get("details"), list)):
-                    # Page numbers are recomputed from the verified original.
-                    details = [{k: v for k, v in item.items() if k != "source_pages"}
-                               for item in row["details"] if isinstance(item, dict)]
-                    ask = row.get("ask")
-                    if isinstance(ask, dict):
-                        ask = {k: v for k, v in ask.items() if k != "source_pages"}
-                    candidates.add(json.dumps(
-                        {"property_details": details, "resale_ask": ask},
-                        ensure_ascii=False, sort_keys=True))
+        offset = 0
+        for row in rows:
+            start = offset
+            offset += len(row.get("details") or [])
+            if (tuple(row.get(key) for key in fields) == identity
+                    and isinstance(row.get("details"), list)):
+                if revision is not None and any(item.get("mapping_revision", revision) != revision
+                                                for item in (record, row)):
+                    raise MissingReading(f"{slug}: stale saved mapping")
+                # Page numbers are recomputed from the verified original.
+                details = [{k: v for k, v in item.items() if k != "source_pages"}
+                           for i, item in enumerate(row["details"], start)
+                           if isinstance(item, dict) and (revision is None or i in keep)]
+                ask = row.get("ask")
+                if isinstance(ask, dict):
+                    ask = {k: v for k, v in ask.items() if k != "source_pages"}
+                candidates.add(json.dumps(
+                    {"property_details": details, "resale_ask": ask},
+                    ensure_ascii=False, sort_keys=True))
     if len(candidates) > 1:
         raise MissingReading(f"{slug}: conflicting saved document interpretations")
     return next(iter(candidates), None)
@@ -327,6 +348,81 @@ def original_text(original):
         # Other legacy batches used newlines between terminated pages.
         return text.removesuffix("\f")
     return text
+
+
+def replay_saved(root: Path, slugs: set[str] | None = None) -> Counter:
+    """Rebuild private extraction views from quoted document answers, never drafts."""
+    if config.CATALOG_DB.resolve() == db._LIVE_CATALOG_DB:
+        raise ValueError("Saved replay requires a private catalog")
+    verification = json.loads((root / "verification.json").read_text())
+    counts = Counter()
+    records = {}
+    for path in root.glob("result-*.json"):
+        record = json.loads(path.read_text())
+        if record.get("slug"):
+            records.setdefault(record["slug"], []).append(record)
+    for slug in sorted(records.keys() & slugs if slugs is not None else records):
+        dev = db.get_development(slug) or {}
+        mapping = db.get_current_drive_mapping(slug) or {}
+        scan = db.get_drive_scan_state(slug) or {}
+        if (mapping.get("mapping_state") != "verified" or not mapping.get("verified_at")
+                or mapping.get("folder_kind") != "development_root"
+                or not mapping.get("folder_id") or mapping["folder_id"] != dev.get("drive_folder_id")
+                or mapping.get("revision") is None or scan.get("mapping_revision") != mapping["revision"]):
+            counts["mapping_hold"] += 1
+            continue
+        for source in sources(db.get_conn(), slug):
+            fid, md5, role = source["drive_file_id"], source["md5"], source["kind"]
+            if not md5 or verification.get(md5) not in ("cached", "drive", "local"):
+                counts["unverified"] += 1
+                continue
+            doc = db.get_document_by_drive_id(slug, fid)
+            if (not doc or doc.get("md5") != md5 or not document_reads.current(doc)
+                    or (doc.get("doc_type_override") or doc["doc_type"]) != role
+                    or (doc.get("relevance") or "listing") != "listing"):
+                counts["source_hold"] += 1
+                continue
+            if source.get("reading_conflict"):
+                counts["conflict"] += 1
+                continue
+            if source.get("data"):
+                counts["existing"] += 1
+                continue
+            try:
+                saved = saved_document_evidence([root], slug, source, records=records[slug],
+                                                revision=mapping["revision"])
+            except MissingReading:
+                counts["conflict"] += 1
+                continue
+            if not saved:
+                counts["no_answer"] += 1
+                continue
+            path = root / "originals" / (md5 + ".json")
+            original = json.loads(path.read_text()) if path.is_file() else {}
+            if (original.get("md5") != md5 or original.get("drive_file_id") != fid
+                    or not isinstance(original.get("text"), str)
+                    or hashlib.sha256(original["text"].encode()).hexdigest() != original.get("sha256")):
+                counts["original_hold"] += 1
+                continue
+            answer = json.loads(saved)
+            extract_info._verified_details(answer, extract_info.public_document_text(original_text(original)))
+            if not answer["property_details"]:
+                counts["no_quotes"] += 1
+                continue
+            current = document_reads.matching_extraction(doc)
+            data = dict((current or {}).get("data") or {})
+            if (data.get("listing_type_basis") == "unverified_vision_only"
+                    or any(row["document_hash"] == md5 and row["doc_type"] == role
+                           and row["extractor_version"] == extract_info.EXTRACTOR_VERSION
+                           for row in db.get_extraction_versions(slug, drive_file_id=fid))):
+                counts["reader_hold"] += 1
+                continue
+            # An editorial answer cannot change the price or any scalar fact.
+            data["property_details"] = answer["property_details"]
+            extract_info.store_extraction(slug, fid, role, data, "saved_recovery", source=doc)
+            counts["enriched" if current else "restored"] += 1
+            counts["quotes"] += len(data["property_details"])
+    return counts
 
 
 def recover(root, conn, slug, name, old, *, owner_approved=False):
@@ -733,12 +829,27 @@ def _run_locked(root, conn, revise_held, *, owner_approved=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--luna", action="store_true", required=True,
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--replay-saved", type=Path, metavar="SOURCE_DB",
+                      help="Replay saved details only into a new MCP_DATA_DIR catalog, without a provider")
+    mode.add_argument("--luna", action="store_true",
                         help="Use only metered OpenAI Luna for the authorized recovery pass")
     parser.add_argument("--revise-held", action="store_true", help="Correct held drafts once using cached quotes")
     parser.add_argument("--owner-approved-over-budget", action="store_true",
                         help="Explicit one-pass owner authorization to exceed the daily spend limit")
     args = parser.parse_args()
+    if args.replay_saved:
+        if args.revise_held or args.owner_approved_over_budget or not os.environ.get("MCP_DATA_DIR"):
+            parser.error("Offline replay requires a fresh MCP_DATA_DIR and no paid options")
+        if config.CATALOG_DB.resolve() == db._LIVE_CATALOG_DB or config.CATALOG_DB.exists():
+            parser.error("Offline replay cannot replace an existing or production catalog")
+        config.CATALOG_DB.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(args.replay_saved.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+            config.CATALOG_DB.touch(exist_ok=False)
+            src.backup(db.get_conn())
+        db.init_db()
+        print(json.dumps(replay_saved(args.directory), sort_keys=True))
+        raise SystemExit(0)
     if not run(args.directory, revise_held=args.revise_held,
                owner_approved=args.owner_approved_over_budget):
         raise SystemExit(2)
