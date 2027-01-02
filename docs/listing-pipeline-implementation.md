@@ -406,6 +406,25 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   were unchanged. Three regressions failed against the baseline as expected
   and 428 focused tests passed against the change. This measures fallback
   removal, not semantic acceptance.
+- **Subject and sale-class replay (#27).** Reproduced a unit taking its
+  development's bathroom count and a changed sheet overriding a frozen class.
+  Unit readings require the reviewed parent, code, role, source hash and
+  mapping; project holds still win. Sale-class quotes must occur on one page
+  in the named excerpt shown to the reader. Both fresh and pinned overlays
+  check source ID, version, effective role, relevance and verified mapping.
+  None of the 435 historical verdicts stores a source hash. Keep them as
+  history, not a reason to reread. Against 89507d8, the 78 fixed entries plus
+  Ikebana lost 55 fresh Presale and 19 fresh ForSale labels. Draft classes,
+  dimensions, prices, details, gallery paths and blocker lists did not change.
+  Two private replays were stable with unchanged accounting and revisions;
+  437 isolated tests passed. The latest saved review packets match current
+  ID/hash/role on 30/121 Baay, 31/188 Beh Keech, 43/44 Magia and 17/39 Ikebana
+  documents. They do not establish complete current coverage. Baay requests
+  evidence; Beh Keech omits both size bounds. Magia's saved unit parking
+  correction has a page but no parent/code binding. No parent record named
+  `magia` exists. Obtain confirmed parent and unit identity before applying.
+  Recover only separately versioned class decisions, not inherited packet
+  labels, and verify the remaining omissions against current originals.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.

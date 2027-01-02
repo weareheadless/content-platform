@@ -228,6 +228,35 @@ class ReadingStorageTest(_DbTest):
 
 
 class ApplyTest(_DbTest):
+    def test_unit_requires_its_own_current_reading(self):
+        self._insert_document()
+        self._insert_mapping()
+        db.save_fact_reading(_reading(field_name="bathrooms", value=3))
+        db.save_fact_reading(_review_reading(
+            field_name="bathrooms", value=2, source_quote="Two full bathrooms",
+            scope="unit", mapping_revision=1,
+            locator={"unit_code": "G01", "parent_slug": "parent", "doc_type": "brochure"}))
+        doc = {"drive_file_id": "doc-1", "md5": "hash-1", "doc_type": "brochure"}
+        def value(**changes):
+            subject = {"subject_kind": "unit", "unit_code": "G01",
+                       "parent_slug": "parent", **changes}
+            return catalog._apply_fact_readings(
+                "d", subject, documents=[doc])["bathrooms"]
+        self.assertEqual(value(), 2)
+        self.assertIsNone(value(unit_code="G02"))
+        self.assertIsNone(value(parent_slug="other"))
+        self.assertEqual(value(subject_kind="development"), 3)
+        doc["relevance"] = "developer"
+        self.assertIsNone(value())
+        doc["relevance"] = "review"
+        self.assertIsNone(value())
+        doc["relevance"] = "match"
+        doc["doc_type_override"] = "developer_profile"
+        self.assertIsNone(value())
+        del doc["doc_type_override"]
+        self._insert_mapping(revision=2)
+        self.assertIsNone(value())
+
     def test_a_development_reading_overrides_the_composed_field(self):
         db.save_fact_reading(_reading())
         structured = catalog._apply_fact_readings(

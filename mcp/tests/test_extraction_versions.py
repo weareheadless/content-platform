@@ -422,23 +422,28 @@ class CandidateBuilderTest(_Base):
                          candidate["structured"]["candidate_basis"]["changed"])
 
     def test_a_listing_type_change_is_held_for_review(self):
+        mapping = db.add_drive_mapping(self.slug, "folder", "url",
+                                       mapping_state="verified", is_current=True)
+        binding = {"drive_file_id": "d1", "doc_type": "price_list",
+                   "mapping_revision": mapping["revision"]}
         self._insert_document(
             name="pricelist.pdf", doc_type="price_list",
             text="This is a presale development in Tulum.\n")
         db.save_development_sale_class(
             self.slug, sale_class="presale", confidence="high", reasoning=None,
-            evidence=[{"quote": "presale development", "document": "pricelist.pdf"}],
+            evidence=[{**binding, "document_hash": "hash-1",
+                       "quote": "presale development", "document": "pricelist.pdf"}],
             prompt_version="test",
         )
         approved = self._fresh_payload()
         self.assertEqual(approved["structured"]["listing_type"], "Presale")
         self._approve(approved)
 
-        Path(self.dir.name, "d1.txt").write_text(
-            "This is a resale development in Tulum.\n", encoding="utf-8")
+        self._insert_document(md5="hash-2", text="This is a resale development in Tulum.\n")
         db.save_development_sale_class(
             self.slug, sale_class="resale", confidence="high", reasoning=None,
-            evidence=[{"quote": "resale development", "document": "pricelist.pdf"}],
+            evidence=[{**binding, "document_hash": "hash-2",
+                       "quote": "resale development", "document": "pricelist.pdf"}],
             prompt_version="test",
         )
         candidate = catalog.build_candidate_payload(self.slug)

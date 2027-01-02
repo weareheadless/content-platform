@@ -13,14 +13,20 @@ verification of every quote, and the refusal to answer without evidence.
 from __future__ import annotations
 
 import unittest
+import tempfile
 from pathlib import Path
 from unittest import mock
 
 from mcp_server import sale_class
 
 
-def _doc(name, text, doc_type="brochure"):
-    return {"name": name, "type": doc_type, "text": text, "doc": {"drive_name": name}}
+_MAPPING = {"mapping_state": "verified", "revision": 17}
+
+
+def _doc(name, text, doc_type="brochure", **metadata):
+    return {"name": name, "type": doc_type, "text": text,
+            "drive_file_id": name, "document_hash": "hash",
+            "doc": {"drive_name": name}, **metadata}
 
 
 class DocumentSelectionTest(unittest.TestCase):
@@ -37,6 +43,43 @@ class DocumentSelectionTest(unittest.TestCase):
         }]), mock.patch.object(Path, "read_text", return_value="VILLA EN REVENTA"):
             docs = sale_class._documents_for_reading("x")
         self.assertEqual([d["name"] for d in docs], ["VILLA REVENTA.pdf"])
+
+    def test_effective_role_override_and_source_metadata_are_kept(self):
+        row = {"drive_name": "prices.pdf", "doc_type": "other",
+               "doc_type_override": "price_list", "drive_file_id": "file-7",
+               "md5": "deadbeef", "text_path": "/dev/null",
+               "publicly_shareable": 1}
+        with mock.patch.object(sale_class.db, "get_documents", return_value=[row]), \
+             mock.patch.object(Path, "read_text", return_value="current price list"):
+            doc = sale_class._documents_for_reading("x")[0]
+        self.assertEqual(doc["type"], "price_list")
+        self.assertEqual(doc["drive_file_id"], "file-7")
+        self.assertEqual(doc["document_hash"], "deadbeef")
+
+    def test_actual_text_path_keeps_form_feed_and_developer_relevance_is_excluded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "actual.txt"
+            path.write_text("first page phrase\fsecond page phrase")
+            rows = [
+                {"drive_name": "pages.pdf", "doc_type": "brochure",
+                 "drive_file_id": "pages", "md5": "v1",
+                 "text_path": str(path), "publicly_shareable": 1},
+                {"drive_name": "developer.pdf", "doc_type": "brochure",
+                 "text_path": str(path), "publicly_shareable": 1,
+                 "relevance": "developer"},
+            ]
+            with mock.patch.object(sale_class.db, "get_documents", return_value=rows):
+                docs = sale_class._documents_for_reading("x")
+        self.assertEqual([doc["name"] for doc in docs], ["pages.pdf"])
+        self.assertIn("\f", docs[0]["text"])
+        self.assertEqual(len(sale_class._shown_excerpts(docs[0])), 2)
+        with mock.patch.object(sale_class, "_documents_for_reading", return_value=docs), \
+             mock.patch.object(sale_class.db, "get_development", return_value={"slug": "x"}), \
+             mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=_MAPPING), \
+             mock.patch.object(sale_class, "_complete", return_value={
+                 "saleClass": "resale", "evidence": [{"document": "pages.pdf",
+                     "quote": "first page phrase second page phrase"}]}):
+            self.assertIsNone(sale_class.read_sale_class("x"))
 
     def test_a_developer_profile_is_skipped(self):
         with mock.patch.object(sale_class.db, "get_documents", return_value=[{
@@ -81,6 +124,7 @@ class VerificationTest(unittest.TestCase):
                                return_value=[_doc("a.pdf", corpus)]), \
              mock.patch.object(sale_class.db, "get_development",
                                return_value={"slug": "x", "name": "X"}), \
+             mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=_MAPPING), \
              mock.patch.object(sale_class, "_complete", return_value=answer):
             return sale_class.read_sale_class("x")
 
@@ -121,6 +165,45 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(result["sale_class"], "presale")
         self.assertEqual(len(result["rejected_quotes"]), 1)
 
+    def test_quote_must_name_the_unique_source(self):
+        docs = [_doc("actual.pdf", "A source quote is definitely present")]
+        with mock.patch.object(sale_class, "_documents_for_reading", return_value=docs), \
+             mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=_MAPPING), \
+             mock.patch.object(sale_class.db, "get_development", return_value={"slug": "x"}), \
+             mock.patch.object(sale_class, "_complete", return_value={
+                 "saleClass": "resale", "evidence": [{"document": "wrong.pdf",
+                     "quote": "A source quote is definitely present"}]}):
+            self.assertIsNone(sale_class.read_sale_class("x"))
+
+    def test_quotes_must_be_contiguous_in_shown_excerpt_and_not_header(self):
+        text = "A" * sale_class._HEAD_CHARS + " OMITTED MIDDLE " + "B" * sale_class._TAIL_CHARS
+        docs = [_doc("a.pdf", text)]
+        for quote in ("A" * 30 + " OMITTED MIDDLE " + "B" * 30,
+                      "DOCUMENT 1: a.pdf (type: brochure)"):
+            with self.subTest(quote=quote[:20]), \
+                 mock.patch.object(sale_class, "_documents_for_reading", return_value=docs), \
+                 mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=_MAPPING), \
+                 mock.patch.object(sale_class.db, "get_development", return_value={"slug": "x"}), \
+                 mock.patch.object(sale_class, "_complete", return_value={
+                     "saleClass": "resale", "evidence": [{"document": "a.pdf", "quote": quote}]}):
+                self.assertIsNone(sale_class.read_sale_class("x"))
+
+    def test_evidence_carries_source_identity_and_effective_role(self):
+        docs = [_doc("a.pdf", "VILLA EN REVENTA, single existing unit.",
+                     "other", drive_file_id="drive-1", document_hash="abc123")]
+        with mock.patch.object(sale_class, "_documents_for_reading", return_value=docs), \
+             mock.patch.object(sale_class.db, "get_current_drive_mapping",
+                               return_value=_MAPPING), \
+             mock.patch.object(sale_class.db, "get_development", return_value={"slug": "x"}), \
+             mock.patch.object(sale_class, "_complete", return_value={
+                 "saleClass": "resale", "evidence": [{"document": "a.pdf",
+                     "quote": "VILLA EN REVENTA, single existing unit."}]}):
+            evidence = sale_class.read_sale_class("x")["evidence"][0]
+        self.assertEqual(evidence["drive_file_id"], "drive-1")
+        self.assertEqual(evidence["document_hash"], "abc123")
+        self.assertEqual(evidence["doc_type"], "other")
+        self.assertEqual(evidence["mapping_revision"], 17)
+
     def test_an_unknown_class_is_refused(self):
         result = self._run(
             {"saleClass": "for-sale", "evidence": [{"quote": "entrega inmediata", "document": "a.pdf"}]},
@@ -134,6 +217,7 @@ class VerificationTest(unittest.TestCase):
 
     def test_no_documents_means_no_verdict(self):
         with mock.patch.object(sale_class, "_documents_for_reading", return_value=[]), \
+             mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=_MAPPING), \
              mock.patch.object(sale_class.db, "get_development", return_value={"slug": "x"}):
             self.assertIsNone(sale_class.read_sale_class("x"))
 
@@ -142,10 +226,20 @@ class VerificationTest(unittest.TestCase):
         verdict with fabricated quotes for a development with no documents at all.
         The call must not be made, not merely be verified afterwards."""
         with mock.patch.object(sale_class, "_documents_for_reading", return_value=[]), \
+             mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=_MAPPING), \
              mock.patch.object(sale_class.db, "get_development", return_value={"slug": "x"}), \
              mock.patch.object(sale_class, "_complete") as complete:
             self.assertIsNone(sale_class.read_sale_class("x"))
         complete.assert_not_called()
+
+    def test_unbound_inputs_never_call_the_model(self):
+        for mapping, digest in ((None, "hash"), (_MAPPING, None)):
+            with mock.patch.object(sale_class.db, "get_current_drive_mapping", return_value=mapping), \
+                 mock.patch.object(sale_class, "_documents_for_reading", return_value=[
+                     _doc("a.pdf", "VILLA EN REVENTA", document_hash=digest)]), \
+                 mock.patch.object(sale_class, "_complete") as complete:
+                self.assertIsNone(sale_class.read_sale_class("x", dev={"slug": "x"}))
+                complete.assert_not_called()
 
 
 class PromptTest(unittest.TestCase):

@@ -109,12 +109,12 @@ def _documents_for_reading(slug: str) -> list[dict]:
     """The documents worth reading, with enough text to judge and not more."""
     usable = []
     for doc in db.get_documents(slug):
-        if not db.public_source(doc):
+        if not db.public_source(doc) or str(doc.get("relevance") or "").strip().lower() == "developer":
             continue
         path = doc.get("text_path")
         if not path:
             continue
-        doc_type = str(doc.get("doc_type") or "other")
+        doc_type = str(doc.get("doc_type_override") or doc.get("doc_type") or "other")
         # Billable reading: everything except two document kinds that cannot
         # answer the question — a developer profile describes the builder and a
         # video tour has no text. `other` is deliberately *included*: the decisive
@@ -126,11 +126,14 @@ def _documents_for_reading(slug: str) -> list[dict]:
             text = Path(path).read_text(errors="ignore")
         except OSError:
             continue
-        text = " ".join(text.split())
+        text = "\f".join(" ".join(page.split()) for page in text.split("\f"))
+        text = text.strip("\f ")
         if not text:
             continue
         usable.append({"name": str(doc.get("drive_name") or path),
-                       "type": doc_type, "text": text, "doc": doc})
+                       "type": doc_type, "text": text, "doc": doc,
+                       "drive_file_id": doc.get("drive_file_id"),
+                       "document_hash": doc.get("md5")})
 
     # Prefer the documents that answer the question, then the longest. `other` sits
     # mid-list: it is often decisive, but a stray image caption should not crowd
@@ -142,8 +145,8 @@ def _documents_for_reading(slug: str) -> list[dict]:
     return usable[:_MAX_DOCS]
 
 
-def _render(documents: list[dict]) -> str:
-    parts, total = [], 0
+def _render_with_sources(documents: list[dict]) -> tuple[str, list[dict]]:
+    parts, shown, total = [], [], 0
     for index, doc in enumerate(documents, 1):
         text = doc["text"]
         if len(text) > _HEAD_CHARS + _TAIL_CHARS:
@@ -152,8 +155,21 @@ def _render(documents: list[dict]) -> str:
         if total + len(block) > _MAX_TOTAL:
             break
         parts.append(block)
+        shown.append(doc)
         total += len(block)
-    return "\n\n".join(parts)
+    return "\n\n".join(parts), shown
+
+
+def _render(documents: list[dict]) -> str:
+    return _render_with_sources(documents)[0]
+
+
+def _shown_excerpts(doc: dict) -> list[str]:
+    """Return separate source spans actually included by _render."""
+    text = doc["text"]
+    if len(text) > _HEAD_CHARS + _TAIL_CHARS:
+        text = text[:_HEAD_CHARS] + "\f" + text[-_TAIL_CHARS:]
+    return [page for page in text.split("\f") if page]
 
 
 def _complete(prompt: str) -> dict | None:
@@ -197,7 +213,12 @@ def read_sale_class(slug: str, *, dev: dict | None = None) -> dict | None:
     dev = dev or db.get_development(slug)
     if not dev:
         return None
-    documents = _documents_for_reading(slug)
+    mapping = db.get_current_drive_mapping(slug) or {}
+    mapping_revision = mapping.get("revision")
+    if mapping.get("mapping_state") != "verified" or mapping_revision is None:
+        return None
+    documents = [doc for doc in _documents_for_reading(slug)
+                 if doc.get("drive_file_id") and doc.get("document_hash")]
     if not documents:
         # No readable source. Refuse before asking: a model given an empty
         # "DOCUMENTS" section will still answer, and measured 2026-12-03 it
@@ -207,7 +228,9 @@ def read_sale_class(slug: str, *, dev: dict | None = None) -> dict | None:
         log.warning("%s has no readable document; no sale class", slug)
         return None
 
-    body = _render(documents)
+    body, shown_documents = _render_with_sources(documents)
+    if not body:
+        return None
     prompt = PROMPT.format(
         name=dev.get("name") or slug,
         city=dev.get("location") or "the Riviera Maya",
@@ -223,7 +246,6 @@ def read_sale_class(slug: str, *, dev: dict | None = None) -> dict | None:
                     answer.get("saleClass"), slug)
         return None
 
-    corpus = " ".join(doc["text"].casefold() for doc in documents)
     verified, rejected = [], []
     for item in answer.get("evidence") or []:
         if not isinstance(item, dict):
@@ -235,18 +257,26 @@ def read_sale_class(slug: str, *, dev: dict | None = None) -> dict | None:
         if len(quote) < 12:
             rejected.append(quote)
             continue
-        if quote.casefold() in corpus:
+        named = [doc for doc in shown_documents if item.get("document") == doc["name"]]
+        # A name must identify exactly one shown source, and the full quote must
+        # occur inside one contiguous excerpt actually included in the prompt.
+        source = named[0] if len(named) == 1 else None
+        if source and any(quote.casefold() in excerpt.casefold()
+                          for excerpt in _shown_excerpts(source)):
             verified.append({
                 "quote": quote,
-                "document": item.get("document") or "",
+                "document": source["name"],
                 "why": str(item.get("why") or "")[:300],
+                "drive_file_id": source["drive_file_id"],
+                "document_hash": source["document_hash"],
+                "doc_type": source["type"],
+                "mapping_revision": mapping_revision,
             })
         else:
             rejected.append(quote)
 
     if not verified:
-        log.warning("sale-class reader for %s gave no verifiable quote; kept the "
-                    "deterministic answer", slug)
+        log.warning("sale-class reader for %s gave no verifiable quote", slug)
         return None
 
     return {
@@ -256,5 +286,5 @@ def read_sale_class(slug: str, *, dev: dict | None = None) -> dict | None:
         "evidence": verified,
         "rejected_quotes": rejected,
         "prompt_version": PROMPT_VERSION,
-        "source_documents": [doc["name"] for doc in documents],
+        "source_documents": [doc["name"] for doc in shown_documents],
     }

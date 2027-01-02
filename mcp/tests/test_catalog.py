@@ -969,10 +969,18 @@ class SaleClassPayloadReadTest(unittest.TestCase):
              "property_type": "Condo"},
             lifecycle_state="active", canonical_source="test",
         )
+        mapping = db.add_drive_mapping("sale-class-read", "folder", "url",
+                                       mapping_state="verified", is_current=True)
+        db.upsert_document({"dev_slug": "sale-class-read", "drive_file_id": "list",
+                            "drive_name": "Lista.pdf", "doc_type": "price_list",
+                            "md5": "v1", "local_path": "docs/list.pdf"})
+        self.evidence = [{"document": "Lista.pdf", "quote": "Listo para entregar",
+                          "drive_file_id": "list", "document_hash": "v1",
+                          "doc_type": "price_list", "mapping_revision": mapping["revision"]}]
         db.save_development_sale_class(
             "sale-class-read", sale_class="completed", confidence="high",
             reasoning="Delivery is complete", prompt_version="test",
-            evidence=[{"document": "Lista.pdf", "quote": "Listo para entregar"}],
+            evidence=self.evidence,
         )
         # Original schema without the additive fact_readings.action column.
         conn = db.get_conn()
@@ -1020,8 +1028,33 @@ class SaleClassPayloadReadTest(unittest.TestCase):
         self.assertEqual(published["structured"]["sale_class"], "completed")
         self.assertEqual(
             published["structured"]["sale_class_evidence"],
-            [{"document": "Lista.pdf", "quote": "Listo para entregar"}],
+            self.evidence,
         )
+
+    def test_changed_source_cannot_override_a_pin_or_supply_fresh_class(self):
+        self._insert_publication({"development": {"name": "Sale Class Read"},
+                                  "structured": {"listing_type": "Presale"}})
+        dev = db.get_development("sale-class-read")
+        conn = db.get_conn()
+        for change in ("md5='v2'", "md5='v1', relevance='developer'",
+                       "relevance='review'", "relevance=NULL, doc_type_override='other'"):
+            conn.execute(f"UPDATE documents SET {change} WHERE drive_file_id='list'")
+            conn.commit()
+            self.assertEqual(catalog.build_payload(dev, include_published=True)
+                             ["structured"]["listing_type"], "Presale")
+            self.assertIsNone(catalog.build_payload(dev, include_published=False)
+                              ["structured"]["listing_type"])
+
+    def test_remapping_or_missing_version_holds_the_stored_verdict(self):
+        slug = "sale-class-read"
+        db.add_drive_mapping(slug, "new", "url2", mapping_state="verified", is_current=True)
+        self.assertIsNone(catalog._current_sale_class(slug))
+        db.save_development_sale_class(
+            slug, sale_class="completed", confidence="high", reasoning=None,
+            prompt_version="legacy", evidence=[{"document": "Lista.pdf",
+                                                "quote": "Listo para entregar"}])
+        self.assertIsNone(catalog._current_sale_class(slug))
+        self.assertEqual(db.get_development_sale_class(slug)["sale_class"], "completed")
 
 
 class VisionOnlyPropertyDetailsTest(unittest.TestCase):

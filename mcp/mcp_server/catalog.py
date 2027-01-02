@@ -729,6 +729,30 @@ def _apply_withholdings(slug: str, payload: dict, *,
     return result
 
 
+def _current_sale_class(slug: str, documents=None) -> dict | None:
+    """A saved verdict can only speak for the sources it actually reviewed."""
+    fact = db.get_development_sale_class(slug)
+    evidence = (fact or {}).get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return None
+    mapping = db.get_current_drive_mapping(slug) or {}
+    if mapping.get("mapping_state") != "verified" or mapping.get("revision") is None:
+        return None
+    if documents is None:
+        documents = db.get_documents(slug)
+    by_id = {d["drive_file_id"]: d for d in documents if d.get("drive_file_id")}
+    for item in evidence:
+        if not isinstance(item, dict) or not isinstance(item.get("drive_file_id"), str):
+            return None
+        doc = by_id.get(item["drive_file_id"])
+        if (not doc or not db.public_source(doc) or _developer_source(doc)
+                or not doc.get("md5") or not document_reads.matches(doc, item)
+                or item.get("mapping_revision") != mapping["revision"]
+                or not isinstance(item.get("quote"), str) or len(item["quote"].strip()) < 12):
+            return None
+    return fact
+
+
 def _apply_sale_class(slug: str, payload: dict) -> dict:
     """Overlay the document-read sale class on a pinned payload.
 
@@ -752,7 +776,7 @@ def _apply_sale_class(slug: str, payload: dict) -> dict:
         payload.get("structured"), dict) else {}
     if _class_withheld(withheld, development_row, structured):
         return payload
-    fact = db.get_development_sale_class(slug)
+    fact = _current_sale_class(slug)
     if not fact or not fact.get("sale_class"):
         return payload
     structured = dict(payload.get("structured") or {})
@@ -1823,7 +1847,8 @@ def _build_structured(slug: str, documents: list[dict],
     ]
 
     # Recheck the reader's evidence against current public source text.
-    subject_kind = db.subject_identity(development_row)["subject_kind"]
+    subject = db.subject_identity(development_row)
+    subject_kind = subject["subject_kind"]
     dimension_fields = extract_info.DIMENSION_FIELDS
     hash_by_file_id = {str(d["drive_file_id"]): document_reads.version(d)
                        for d in documents if d.get("drive_file_id")}
@@ -2185,7 +2210,7 @@ def _build_structured(slug: str, documents: list[dict],
         # Price is resolved by the same single call: one amount, for one
         # subject, with its shape and currency typed once (S11).
         "price_observations": price_observations,
-        "subject_kind": subject_kind,
+        **subject,
     }, documents=documents)
     price_fact = resolved_view.get("price") or {}
     price_range = resolved_view.get("price_range")
@@ -2395,7 +2420,7 @@ def _build_structured(slug: str, documents: list[dict],
         listing_type_conflicts = []
         sale_class_fact = None
     else:
-        sale_class_fact = db.get_development_sale_class(slug)
+        sale_class_fact = _current_sale_class(slug, documents)
     operator_resale = _operator_resale_status(development_row)
     if sale_class_fact and sale_class_fact.get("sale_class") and not operator_resale:
         listing_type = {
@@ -2477,9 +2502,8 @@ def _apply_fact_readings(slug: str, structured: dict, *,
     exactly once and writes every resolved field plus its provenance, the
     unresolved fields and the suppressed readings into `structured`.
 
-    Only development-scope readings for a readable field apply. A typology
-    reading stays available in the payload for the consumer but does not replace
-    the development value. A current owner override wins over an AI reading.
+    Values must match the subject; a project-wide withholding still applies.
+    A current owner override wins over an AI reading.
     A field's already-composed numeric value is treated by the resolver as its
     extracted observation, so overlaying a reading does not drop it.
 
@@ -2519,12 +2543,29 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         active = db.get_active_fact_readings(slug)
     except Exception:  # additive table; a legacy process may not have it yet
         active = {}
+    subject_kind = str(structured.get("subject_kind") or "development")
     for key, reading in (active or {}).items():
         field_name = reading.get("field_name")
-        if reading.get("scope") != "development":
-            continue
         if field_name not in facts.READABLE_FIELDS:
             continue
+        scope = reading.get("scope")
+        project_hold = scope == "development" and reading.get("action") == "withhold"
+        if scope != subject_kind and not project_hold:
+            continue
+        if scope == "unit":
+            locator = reading.get("locator") or {}
+            source = documents_by_id.get(reading.get("source_id"))
+            if (not isinstance(locator, dict) or not source
+                    or not db.public_source(source) or _developer_source(source)
+                    or not reading.get("source_hash") or mapping_revision is None
+                    or mapping.get("mapping_state") != "verified"
+                    or reading.get("mapping_revision") != mapping_revision
+                    or locator.get("doc_type") != (source.get("doc_type_override") or source.get("doc_type"))
+                    or not locator.get("doc_type")
+                    or any(not structured.get(k) or locator.get(k) != structured[k]
+                           for k in ("parent_slug", "unit_code"))):
+                suppressed.append({"field": field_name, "reason": "unverified unit binding"})
+                continue
         current, reason = db.fact_reading_is_current(
             reading, documents_by_id=documents_by_id,
             mapping_revision=mapping_revision,
@@ -2535,7 +2576,6 @@ def _apply_fact_readings(slug: str, structured: dict, *,
             continue
         readings[key] = reading
 
-    subject_kind = str(structured.get("subject_kind") or "development")
     resolved = facts.resolve_facts(
         structured, current_readings=readings, overrides=overrides,
         subject_kind=subject_kind,

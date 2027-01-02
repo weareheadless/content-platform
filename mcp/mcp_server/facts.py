@@ -1390,13 +1390,8 @@ def _observations_by_field(structured: dict) -> dict[str, list[dict]]:
     return by_field
 
 
-def _readings_by_field(current_readings) -> dict[str, dict]:
-    """Active readings the caller has already filtered for freshness.
-
-    Only development-scope readings apply to the resolved development fields; a
-    typology-scope reading is kept for the consumer but does not replace the
-    development value.
-    """
+def _readings_by_field(current_readings, subject_kind) -> dict[str, dict]:
+    """Current subject readings, with project-wide holds taking precedence."""
     readings: dict[str, dict] = {}
     if isinstance(current_readings, dict):
         candidates = list(current_readings.values())
@@ -1408,12 +1403,13 @@ def _readings_by_field(current_readings) -> dict[str, dict]:
         if not isinstance(reading, dict):
             continue
         field = str(reading.get("field_name") or "")
-        if not field or field in readings:
+        if not field:
             continue
-        scope = str(reading.get("scope") or "").strip()
-        if scope and scope != "development":
-            continue
-        readings[field] = reading
+        scope = str(reading.get("scope") or "development").strip()
+        if scope == "development" and reading.get("action") == "withhold":
+            readings[field] = reading
+        elif scope == subject_kind and scope in {"development", "unit"}:
+            readings.setdefault(field, reading)
     return readings
 
 
@@ -1435,7 +1431,8 @@ def resolve_facts(structured: dict | None, *, current_readings=None,
     structured = structured or {}
     overrides = overrides if isinstance(overrides, dict) else {}
     by_field = _observations_by_field(structured)
-    readings = _readings_by_field(current_readings)
+    readings = _readings_by_field(
+        current_readings, subject_kind or structured.get("subject_kind") or "development")
 
     values: dict[str, float | None] = {}
     provenance: dict[str, dict] = {}
